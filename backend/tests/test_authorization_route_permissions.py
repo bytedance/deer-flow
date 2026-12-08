@@ -1,11 +1,13 @@
 """Route-level authorization tests for the Gateway permission decorators."""
 
+import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
+from support.run_start import reporting_reuse
 
 from app.gateway.auth.models import User
 from app.gateway.auth_middleware import AuthMiddleware
@@ -16,9 +18,12 @@ from app.gateway.authz import (
     require_permission,
     resolve_route_permissions,
 )
+from app.gateway.routers import runs, scheduled_tasks
 from deerflow.authz.provider import AuthzDecision, AuthzReason
 from deerflow.authz.rbac import RbacAuthorizationProvider
+from deerflow.config.app_config import AppConfig, pop_current_app_config, push_current_app_config
 from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
+from deerflow.config.sandbox_config import SandboxConfig
 
 
 class _RecordingProvider:
@@ -90,6 +95,13 @@ async def test_route_permissions_disabled_preserves_all_permissions(monkeypatch)
         Permissions.RUNS_CREATE,
         Permissions.RUNS_READ,
         Permissions.RUNS_CANCEL,
+        Permissions.MEMORY_READ,
+        Permissions.MEMORY_WRITE,
+        Permissions.AGENTS_READ,
+        Permissions.AGENTS_WRITE,
+        Permissions.PROJECTS_READ,
+        Permissions.PROJECTS_WRITE,
+        Permissions.PROJECTS_DELETE,
     ]
     cached.assert_not_called()
 
@@ -106,6 +118,13 @@ async def test_route_permissions_use_async_provider_and_trusted_principal(monkey
         Permissions.THREADS_WRITE,
         Permissions.RUNS_CREATE,
         Permissions.RUNS_READ,
+        Permissions.MEMORY_READ,
+        Permissions.MEMORY_WRITE,
+        Permissions.AGENTS_READ,
+        Permissions.AGENTS_WRITE,
+        Permissions.PROJECTS_READ,
+        Permissions.PROJECTS_WRITE,
+        Permissions.PROJECTS_DELETE,
     ]
     assert [(request.resource, request.action, request.target) for request in provider.requests] == [
         ("route", "read", Permissions.THREADS_READ),
@@ -114,6 +133,13 @@ async def test_route_permissions_use_async_provider_and_trusted_principal(monkey
         ("route", "create", Permissions.RUNS_CREATE),
         ("route", "read", Permissions.RUNS_READ),
         ("route", "cancel", Permissions.RUNS_CANCEL),
+        ("route", "read", Permissions.MEMORY_READ),
+        ("route", "write", Permissions.MEMORY_WRITE),
+        ("route", "read", Permissions.AGENTS_READ),
+        ("route", "write", Permissions.AGENTS_WRITE),
+        ("route", "read", Permissions.PROJECTS_READ),
+        ("route", "write", Permissions.PROJECTS_WRITE),
+        ("route", "delete", Permissions.PROJECTS_DELETE),
     ]
     principal = provider.requests[0].principal
     assert principal.user_id == "user-123"
@@ -136,6 +162,13 @@ async def test_route_permissions_fail_closed_denies_only_the_failed_permission(m
         Permissions.THREADS_DELETE,
         Permissions.RUNS_CREATE,
         Permissions.RUNS_READ,
+        Permissions.MEMORY_READ,
+        Permissions.MEMORY_WRITE,
+        Permissions.AGENTS_READ,
+        Permissions.AGENTS_WRITE,
+        Permissions.PROJECTS_READ,
+        Permissions.PROJECTS_WRITE,
+        Permissions.PROJECTS_DELETE,
     ]
 
 
@@ -153,6 +186,13 @@ async def test_route_permissions_fail_open_allows_the_failed_permission(monkeypa
         Permissions.RUNS_CREATE,
         Permissions.RUNS_READ,
         Permissions.RUNS_CANCEL,
+        Permissions.MEMORY_READ,
+        Permissions.MEMORY_WRITE,
+        Permissions.AGENTS_READ,
+        Permissions.AGENTS_WRITE,
+        Permissions.PROJECTS_READ,
+        Permissions.PROJECTS_WRITE,
+        Permissions.PROJECTS_DELETE,
     ]
 
 
@@ -170,6 +210,13 @@ async def test_route_permissions_fail_open_allows_the_failed_permission(monkeypa
                 Permissions.RUNS_CREATE,
                 Permissions.RUNS_READ,
                 Permissions.RUNS_CANCEL,
+                Permissions.MEMORY_READ,
+                Permissions.MEMORY_WRITE,
+                Permissions.AGENTS_READ,
+                Permissions.AGENTS_WRITE,
+                Permissions.PROJECTS_READ,
+                Permissions.PROJECTS_WRITE,
+                Permissions.PROJECTS_DELETE,
             ],
         ),
     ],
@@ -206,6 +253,44 @@ async def test_route_permissions_use_builtin_rbac_route_policy(monkeypatch):
     permissions = await resolve_route_permissions(_user(), is_internal=False)
 
     assert permissions == [Permissions.THREADS_READ, Permissions.RUNS_READ]
+
+
+@pytest.mark.asyncio
+async def test_route_permissions_read_config_in_a_worker_with_the_caller_context(monkeypatch):
+    """The config read runs off the loop thread and still sees a runtime config override."""
+    import app.gateway.authz as authz_module
+
+    monkeypatch.setattr(authz_module, "_route_provider_cache", {})
+    monkeypatch.setattr(authz_module, "_route_provider_config_id", None)
+    monkeypatch.setattr(authz_module, "_route_provider_config_sig", None)
+    read_threads: list[int] = []
+    read_config = authz_module._get_route_authorization_config
+
+    def recording_read():
+        read_threads.append(threading.get_ident())
+        return read_config()
+
+    monkeypatch.setattr(authz_module, "_get_route_authorization_config", recording_read)
+    override = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        authorization=AuthorizationConfig(
+            enabled=True,
+            default_role="user",
+            provider=AuthorizationProviderConfig(
+                use="deerflow.authz.rbac:RbacAuthorizationProvider",
+                config={"roles": {"user": {"routes": {"allow": [Permissions.THREADS_READ]}}}},
+            ),
+        ),
+    )
+
+    push_current_app_config(override)
+    try:
+        permissions = await resolve_route_permissions(_user(), is_internal=False)
+    finally:
+        pop_current_app_config()
+
+    assert read_threads and threading.get_ident() not in read_threads
+    assert permissions == [Permissions.THREADS_READ]
 
 
 @pytest.mark.asyncio
@@ -266,6 +351,107 @@ def test_auth_middleware_marks_internal_route_principal(monkeypatch):
     assert response.status_code == 200
     permission_resolver.assert_awaited_once()
     assert permission_resolver.await_args.kwargs == {"is_internal": True}
+
+
+_STATELESS_RUN_PATHS = ("/api/runs/stream", "/api/runs/wait")
+
+
+def _enable_auth_disabled_for_route_test(monkeypatch) -> None:
+    monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "1")
+    monkeypatch.delenv("DEER_FLOW_ENV", raising=False)
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+
+
+def _make_stateless_runs_app() -> FastAPI:
+    app = FastAPI()
+    app.add_middleware(AuthMiddleware)
+    app.include_router(runs.router)
+    app.state.stream_bridge = MagicMock()
+    app.state.run_manager = MagicMock()
+    return app
+
+
+@pytest.mark.parametrize("path", _STATELESS_RUN_PATHS)
+def test_stateless_run_creation_requires_runs_create(monkeypatch, path):
+    _enable_auth_disabled_for_route_test(monkeypatch)
+    monkeypatch.setattr(
+        "app.gateway.auth_middleware.resolve_route_permissions",
+        AsyncMock(return_value=[Permissions.RUNS_READ]),
+    )
+    start_run = AsyncMock(side_effect=HTTPException(status_code=418, detail="run creation reached"))
+    monkeypatch.setattr(runs, "start_run_reporting_reuse", reporting_reuse(start_run))
+
+    with TestClient(_make_stateless_runs_app()) as client:
+        response = client.post(path, json={})
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Permission denied: runs:create"}
+    start_run.assert_not_awaited()
+
+
+@pytest.mark.parametrize("path", _STATELESS_RUN_PATHS)
+def test_stateless_run_creation_allows_runs_create(monkeypatch, path):
+    _enable_auth_disabled_for_route_test(monkeypatch)
+    monkeypatch.setattr(
+        "app.gateway.auth_middleware.resolve_route_permissions",
+        AsyncMock(return_value=[Permissions.RUNS_CREATE]),
+    )
+    start_run = AsyncMock(side_effect=HTTPException(status_code=418, detail="run creation reached"))
+    monkeypatch.setattr(runs, "start_run_reporting_reuse", reporting_reuse(start_run))
+
+    with TestClient(_make_stateless_runs_app()) as client:
+        response = client.post(path, json={})
+
+    assert response.status_code == 418
+    assert response.json() == {"detail": "run creation reached"}
+    start_run.assert_awaited_once()
+
+
+_SCHEDULED_RUN_CREATION_REQUESTS = (
+    (
+        "POST",
+        "/api/scheduled-tasks",
+        {
+            "title": "Daily summary",
+            "prompt": "Summarize the latest activity",
+            "schedule_type": "cron",
+            "schedule_spec": {"cron": "0 9 * * *"},
+            "timezone": "UTC",
+        },
+    ),
+    ("PATCH", "/api/scheduled-tasks/task-1", {"title": "Updated summary"}),
+    ("POST", "/api/scheduled-tasks/task-1/resume", None),
+    ("POST", "/api/scheduled-tasks/task-1/trigger", None),
+)
+
+
+def _make_scheduled_tasks_app() -> FastAPI:
+    app = FastAPI()
+    app.add_middleware(AuthMiddleware)
+    app.include_router(scheduled_tasks.router)
+    return app
+
+
+@pytest.mark.parametrize(("method", "path", "payload"), _SCHEDULED_RUN_CREATION_REQUESTS)
+@pytest.mark.parametrize(
+    ("permissions", "denied_permission"),
+    [
+        ([Permissions.THREADS_WRITE], Permissions.RUNS_CREATE),
+        ([Permissions.RUNS_CREATE], Permissions.THREADS_WRITE),
+    ],
+)
+def test_scheduled_run_creation_requires_thread_write_and_runs_create(monkeypatch, method, path, payload, permissions, denied_permission):
+    _enable_auth_disabled_for_route_test(monkeypatch)
+    monkeypatch.setattr(
+        "app.gateway.auth_middleware.resolve_route_permissions",
+        AsyncMock(return_value=permissions),
+    )
+
+    with TestClient(_make_scheduled_tasks_app()) as client:
+        response = client.request(method, path, json=payload)
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": f"Permission denied: {denied_permission}"}
 
 
 # ── Provider cache tests ────────────────────────────────────────────────

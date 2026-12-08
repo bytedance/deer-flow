@@ -2,6 +2,36 @@
 
 DEFAULT_SKILLS_CONTAINER_PATH = "/mnt/skills"
 
+# Framework-owned placeholder the tool-output budget middleware substitutes for
+# an elided ``write_file`` payload in the model-bound request (issue #5328), and
+# which ``write_file`` refuses to write back out (issue #7319). The model
+# occasionally imitates its own elided history and submits the placeholder as
+# content, leaving a ~200-byte deliverable; a rejection the model can act on is
+# better than a silent empty file. Rendering and rejection both derive from this
+# one string so the wording cannot drift out of sync with the guard.
+WRITE_ELISION_PLACEHOLDER_TEMPLATE = "[content elided: {chars} chars; this write_file call succeeded and the file was read or modified again afterwards, so the on-disk file is the current version; call read_file on its path to see it]"
+
+# Framework-owned placeholder the read-before-write gate substitutes for the
+# payload of a call it just blocked, in the model-bound request only. Same
+# imitation hazard as the tool-output placeholder above, and the same consequence
+# if the model copies it back: a real deliverable replaced by one line of
+# framework text (issue #8832). It lives here rather than beside the middleware
+# that renders it because the write tools must reject it too, and importing the
+# middleware from the sandbox package would be circular.
+READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE = "[payload elided: {chars} chars; this {tool_name} call was blocked by the read-before-write gate and nothing was written]"
+
+# Host-only per-run capability. Keep this dependency-free: the runtime worker
+# must not initialize the tool/subagent packages while importing this key.
+CONVERSATION_READER_CONTEXT_KEY = "__conversation_reader"
+CONVERSATION_TOOL_USE = "deerflow.tools.conversation:read_conversation"
+# The Gateway sizes reader pages by this tool's tool-output budget entry.
+CONVERSATION_TOOL_NAME = "read_conversation"
+
+# Only these tools' successful presentation paths count as verified delivery in
+# worker receipts and Gateway archive downloads. Keep the tuple ordered for
+# stable receipt projections.
+DELIVERY_PRESENTATION_TOOL_NAMES = ("present_files", "present_shared_artifact")
+
 # Hidden subdirectory (under a thread's outputs dir) that holds the browser
 # tools' per-step screenshots. These are transient live-progress frames, not
 # deliverables, so the workspace-changes scanner excludes this directory. Both
@@ -19,6 +49,22 @@ BROWSER_FRAMES_DIRNAME = ".browser-frames"
 # them; a custom configured ``storage_subdir`` is threaded through the
 # snapshot capture as an extra excluded dir name.
 TOOL_RESULTS_DIRNAME = ".tool-results"
+
+# Hidden directory under a thread workspace owned by stdio MCP runtimes. The
+# default subprocess temp directory lives at ``.mcp/tmp``; these files are
+# process-internal state rather than workspace deliverables, so the
+# workspace-changes scanner excludes the whole reserved namespace. MCP launch
+# paths and the scanner share this name so writes and filtering cannot drift.
+MCP_INTERNAL_DIRNAME = ".mcp"
+
+# Default subprocess temp subdirectory pinned into stdio MCP environments
+# (``TMPDIR``/``TMP``/``TEMP``). Both stdio launch paths (persistent sessions
+# and background task calls) import this instead of composing the suffix
+# themselves. Pinning the process temp dir here (alongside its cwd) makes
+# tools that write to ``os.tmpdir()`` / ``tempfile.gettempdir()`` land inside
+# the mounted user-data tree, where their output is resolvable by the
+# sandbox/artifact API — instead of on an unreachable host temp path.
+MCP_TMP_SUBDIR = f"{MCP_INTERNAL_DIRNAME}/tmp"
 
 # Default timeout (seconds) for MCP server bring-up: tool discovery (subprocess
 # spawn + initialize + tools/list) and persistent-session initialization. A hung

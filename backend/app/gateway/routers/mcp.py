@@ -1,28 +1,49 @@
 import asyncio
+import copy
 import json
 import logging
 import os
 import re
+import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal, NamedTuple, NoReturn
 
 from fastapi import APIRouter, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from app.gateway.deps import require_admin_user
+from app.gateway.mcp_oauth_tokens import forget_unconfigured_mcp_oauth_tokens
+from app.gateway.persistent_writes import run_drained_write
+from app.gateway.secret_masking import MASKED_VALUE, mask_secret_values, normalize_config_key
 from deerflow.config.extensions_config import (
+    MCP_CODE_INJECTING_ENV_VARS,
     ExtensionsConfig,
     McpRoutingConfig,
     McpTaskToolsetConfig,
     McpToolOverride,
     atomic_write_extensions_config,
+    extensions_config_file_lock,
     extensions_config_write_lock,
     get_extensions_config,
     normalize_mcp_transport_alias,
+    read_raw_extensions_config,
     reload_extensions_config,
+    validate_mcp_credential_env_var,
+    validate_raw_extensions_config,
 )
 from deerflow.constants import DEFAULT_MCP_SESSION_INIT_TIMEOUT
-from deerflow.mcp.cache import reset_mcp_tools_cache
+from deerflow.mcp.cache import (
+    McpReconciliationPending,
+    fail_mcp_reconciliation,
+    finish_mcp_reconciliation,
+    prepare_mcp_reconciliation,
+    publish_mcp_tools_cache_reset,
+    reset_mcp_tools_cache,  # noqa: F401 - retained module attribute for compatibility/tests
+)
+from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
+from deerflow.mcp.tasks.runtime import McpTaskConfigurationError, validate_mcp_task_config_snapshot
+from deerflow.utils.file_io import await_drained
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["mcp"])
@@ -301,49 +322,71 @@ _EXEC_ARGS_OUTSIDE_PACKAGE_LAUNCHERS = frozenset({"-p"})
 # new single-letter entry above cannot forget its clustered spelling.
 _CLUSTERED_EXEC_LETTERS = frozenset(flag[1] for flag in _ARBITRARY_EXEC_ARGS | _EXEC_ARGS_OUTSIDE_PACKAGE_LAUNCHERS if len(flag) == 2 and flag.startswith("-"))
 
-# Environment variables that inject code into a process at startup, which is
-# the same bypass as an exec flag by another name.
-#
-# `PYTHONPATH` matters most: `site` imports `sitecustomize.py` from any
-# `sys.path` entry before the tool's entry point runs, so a caller-controlled
-# directory is code execution under `uvx` -- on the *default* allowlist.
-# `PYTHONSTARTUP` is inert for the non-interactive launchers in scope and is
-# kept only as belt-and-braces for an operator who allowlists a REPL.
-#
-# Known residual, accepted. Every entry below executes code *unconditionally*
-# at process startup. Caller-controlled *search paths* are a different, weaker
-# shape -- they reach code only if the process happens to load a name the
-# caller can shadow -- and they stay out:
-#
-#   `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` run a shadowed library's constructor,
-#   and native-dependency servers legitimately set them.
-#
-#   `NODE_PATH` is narrower still, and not for the reason it first looks like.
-#   Node searches it *after* the local `node_modules` chain -- the resolver
-#   unshifts the requiring module's own paths ahead of it -- so it cannot
-#   shadow an installed dependency, and ESM `import` ignores it entirely. It
-#   can only supply a CJS module that would otherwise fail to resolve, i.e. an
-#   optional `try { require(...) } catch {}` dependency absent from the install.
-#
-# Adding them would make the "unconditional" rule above untrue, and a
-# defense-in-depth list that grows because each entry was cheap is how it ends
-# up mistaken for a boundary. A denylist is not what makes MCP registration
-# safe for an untrusted admin anyway.
-_CODE_INJECTING_ENV_VARS = frozenset(
-    {
-        "BASH_ENV",
-        "DYLD_INSERT_LIBRARIES",
-        "ENV",
-        "LD_AUDIT",
-        "LD_PRELOAD",
-        "NODE_OPTIONS",
-        "PERL5OPT",
-        "PYTHONHOME",
-        "PYTHONPATH",
-        "PYTHONSTARTUP",
-        "RUBYOPT",
-    }
-)
+
+class McpUserScopedAuthConfigResponse(BaseModel):
+    """Per-user credential injection configuration for an MCP server."""
+
+    enabled: bool = Field(default=True, description="Whether user-scoped credential injection is enabled")
+    header: str = Field(default="Authorization", description="HTTP header to set with the resolved user credential")
+    env_var: str | None = Field(default=None, description="Environment variable receiving the user's credential for a stdio MCP server")
+    users: dict[str, str] = Field(default_factory=dict, description="Map of DeerFlow user id to credential header value")
+    on_missing: Literal["deny", "passthrough"] = Field(default="deny", description="Behavior when the calling user has no mapped credential")
+    # Mirror the harness-side McpUserScopedAuthConfig (extra="allow"): without
+    # this, an operator's unknown key inside user_auth would be silently
+    # stripped by the next admin PUT, while server-level extras are preserved.
+    model_config = ConfigDict(extra="allow")
+
+    # Mirror the harness-side non-blank check: a blank header accepted here
+    # would be persisted, then fail ExtensionsConfig validation on reload —
+    # wedging every subsequent config load until the file is hand-edited.
+    @field_validator("header")
+    @classmethod
+    def _validate_header_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("user_auth.header must not be empty")
+        return value
+
+    @field_validator("env_var")
+    @classmethod
+    def _validate_env_var(cls, value: str | None) -> str | None:
+        return validate_mcp_credential_env_var(value)
+
+
+class McpContextHeadersConfigResponse(BaseModel):
+    """Per-request credential injection configuration for an MCP server.
+
+    Holds header names and run-context key names only — never a credential —
+    so unlike ``user_auth`` its declared fields are returned unmasked by GET.
+    """
+
+    enabled: bool = Field(default=True, description="Whether request-scoped header injection is enabled")
+    headers: dict[str, str] = Field(
+        default_factory=dict,
+        description="Map of HTTP header name to the key read from the run request's config.context.secrets",
+    )
+    on_missing: Literal["deny", "passthrough"] = Field(default="deny", description="Behavior when a mapped key is absent from the request secrets")
+    # Mirror the harness-side McpContextHeadersConfig (extra="allow"): without
+    # this, an operator's unknown key inside headers_from_context would be
+    # silently stripped by the next admin PUT.
+    model_config = ConfigDict(extra="allow")
+
+    # Mirror the harness-side entry check: a blank name accepted here would be
+    # persisted, then fail ExtensionsConfig validation on reload — wedging every
+    # subsequent config load until the file is hand-edited.
+    @field_validator("headers")
+    @classmethod
+    def _validate_mapping_entries(cls, value: dict[str, str]) -> dict[str, str]:
+        seen: dict[str, str] = {}
+        for header_name, secret_key in value.items():
+            if not header_name.strip():
+                raise ValueError("headers_from_context.headers must not contain a blank header name")
+            if not isinstance(secret_key, str) or not secret_key.strip():
+                raise ValueError(f"headers_from_context.headers[{header_name!r}] must name a non-blank secret key from config.context.secrets")
+            lowered = header_name.lower()
+            if lowered in seen:
+                raise ValueError(f"headers_from_context.headers maps the same HTTP header under two spellings ({seen[lowered]!r} and {header_name!r}); header names are case-insensitive, so keep only one")
+            seen[lowered] = header_name
+        return value
 
 
 class McpOAuthConfigResponse(BaseModel):
@@ -363,6 +406,9 @@ class McpOAuthConfigResponse(BaseModel):
     default_token_type: str = Field(default="Bearer", description="Default token type when response omits token_type")
     refresh_skew_seconds: int = Field(default=60, description="Refresh this many seconds before expiry")
     extra_token_params: dict[str, str] = Field(default_factory=dict, description="Additional form params sent to token endpoint")
+    # Mirror the harness-side McpOAuthConfig (extra="allow"): provider-specific
+    # OAuth fields must survive the Gateway's GET -> edit -> PUT round-trip.
+    model_config = ConfigDict(extra="allow")
 
 
 class McpServerConfigResponse(BaseModel):
@@ -376,6 +422,9 @@ class McpServerConfigResponse(BaseModel):
     url: str | None = Field(default=None, description="URL of the MCP server (for sse or http type)")
     headers: dict[str, str] = Field(default_factory=dict, description="HTTP headers to send (for sse or http type)")
     oauth: McpOAuthConfigResponse | None = Field(default=None, description="OAuth configuration for MCP HTTP/SSE servers")
+    agent_auth: bool = Field(default=False, description="Require an administrator-granted agent credential on this deployment HTTP server")
+    user_auth: McpUserScopedAuthConfigResponse | None = Field(default=None, description="Per-user credential injection for HTTP/SSE headers or stdio child-process environment variables")
+    headers_from_context: McpContextHeadersConfigResponse | None = Field(default=None, description="Per-request credential injection for MCP HTTP/SSE servers: map header names to config.context.secrets keys")
     description: str = Field(default="", description="Human-readable description of what this MCP server provides")
     routing: McpRoutingConfig = Field(default_factory=McpRoutingConfig, description="Soft routing hints for tools from this MCP server")
     tools: dict[str, McpToolOverride] = Field(default_factory=dict, description="Per-original-tool MCP configuration overrides")
@@ -396,6 +445,22 @@ class McpServerConfigResponse(BaseModel):
         description="Raw submit/status/cancel tool groups managed as durable background tasks",
     )
     model_config = ConfigDict(extra="allow")
+
+    @field_validator("headers")
+    @classmethod
+    def _validate_header_names(cls, value: dict[str, str]) -> dict[str, str]:
+        # Mirror the harness-side McpServerConfig check: HTTP field names are
+        # case-insensitive, so a config carrying one header under two spellings
+        # would persist, reload into a connection with both fields, and let a
+        # later override replace only one of them. Reject at the API boundary
+        # instead of wedging the next ExtensionsConfig reload.
+        seen: dict[str, str] = {}
+        for header_name in value:
+            lowered = header_name.lower()
+            if lowered in seen:
+                raise ValueError(f"headers maps the same HTTP header under two spellings ({seen[lowered]!r} and {header_name!r}); header names are case-insensitive, so keep only one")
+            seen[lowered] = header_name
+        return value
 
     @model_validator(mode="before")
     @classmethod
@@ -427,42 +492,105 @@ class McpServerStateUpdateRequest(BaseModel):
 
     server_name: str = Field(
         ...,
-        min_length=1,
         description="Name of the MCP server to update",
     )
     enabled: bool = Field(..., description="Whether the MCP server is enabled")
+
+
+class McpServerConfigUpdateRequest(BaseModel):
+    """Request model for replacing one MCP server configuration."""
+
+    server_name: str = Field(
+        ...,
+        description="Name of the existing MCP server to update",
+    )
+    server: McpServerConfigResponse = Field(
+        ...,
+        description="Complete replacement configuration for the selected MCP server",
+    )
 
 
 class McpCacheResetResponse(BaseModel):
     """Response model for resetting the MCP tools cache."""
 
     success: bool = Field(description="Whether the MCP tools cache was reset")
+    scope: Literal["shared_config", "process"] = Field(description="Whether the reset was published through the shared config directory or only this process")
     message: str = Field(description="Human-readable reset status")
 
 
-_MASKED_VALUE = "***"
+_MASKED_VALUE = MASKED_VALUE
 _SENSITIVE_EXTRA_KEY_RE = re.compile(
     r"(^|_)(api_key|apikey|access_key|private_key|client_secret|secret|token|password|passwd|credential|credentials|authorization|bearer)(_|$)",
     re.IGNORECASE,
 )
 
 
-def _normalize_config_key(key: str) -> str:
-    with_boundaries = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", key)
-    with_boundaries = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", with_boundaries)
-    return re.sub(r"[^a-z0-9]+", "_", with_boundaries.lower()).strip("_")
-
-
 def _is_sensitive_extra_key(key: str) -> bool:
-    return bool(_SENSITIVE_EXTRA_KEY_RE.search(_normalize_config_key(key)))
+    return bool(_SENSITIVE_EXTRA_KEY_RE.search(normalize_config_key(key)))
 
 
 def _mask_sensitive_extra_value(value: Any) -> Any:
+    return mask_secret_values(value, _is_sensitive_extra_key)
+
+
+def _contains_masked_sensitive_extra_value(key: str, value: Any) -> bool:
+    if value == _MASKED_VALUE and _is_sensitive_extra_key(key):
+        return True
     if isinstance(value, dict):
-        return {key: _MASKED_VALUE if _is_sensitive_extra_key(str(key)) else _mask_sensitive_extra_value(nested) for key, nested in value.items()}
+        return any(_contains_masked_sensitive_extra_value(str(nested_key), nested_value) for nested_key, nested_value in value.items())
     if isinstance(value, list):
-        return [_mask_sensitive_extra_value(item) for item in value]
-    return value
+        return any(_contains_masked_sensitive_extra_value(key, item) for item in value)
+    return False
+
+
+def _ensure_no_masked_secrets(server: McpServerConfigResponse) -> None:
+    """Reject request-only masked placeholders before config persistence."""
+
+    def reject(location: str) -> None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot persist masked secret placeholder for {location}; provide a real value.",
+        )
+
+    for key, value in server.env.items():
+        if value == _MASKED_VALUE:
+            reject(f"env key '{key}'")
+    for key, value in server.headers.items():
+        if value == _MASKED_VALUE:
+            reject(f"header '{key}'")
+    for key, value in (server.model_extra or {}).items():
+        if _contains_masked_sensitive_extra_value(str(key), value):
+            reject(f"extra config key '{key}'")
+
+    if server.oauth is not None:
+        if server.oauth.client_secret == _MASKED_VALUE:
+            reject("oauth client_secret")
+        if server.oauth.refresh_token == _MASKED_VALUE:
+            reject("oauth refresh_token")
+        for key, value in server.oauth.extra_token_params.items():
+            if value == _MASKED_VALUE:
+                reject(f"oauth extra_token_params key '{key}'")
+        for key, value in (server.oauth.model_extra or {}).items():
+            if _contains_masked_sensitive_extra_value(str(key), value):
+                reject(f"oauth extra config key '{key}'")
+
+    if server.user_auth is not None:
+        for key, value in server.user_auth.users.items():
+            if value == _MASKED_VALUE:
+                reject(f"user_auth credential '{key}'")
+        for key, value in (server.user_auth.model_extra or {}).items():
+            if _contains_masked_sensitive_extra_value(str(key), value):
+                reject(f"user_auth extra config key '{key}'")
+
+    if server.headers_from_context is not None:
+        for key, value in (server.headers_from_context.model_extra or {}).items():
+            if _contains_masked_sensitive_extra_value(str(key), value):
+                reject(f"headers_from_context extra config key '{key}'")
+
+    for tool_name, tool_override in server.tools.items():
+        for key, value in (tool_override.model_extra or {}).items():
+            if _contains_masked_sensitive_extra_value(str(key), value):
+                reject(f"tools override '{tool_name}' extra config key '{key}'")
 
 
 def _merge_extra_value_preserving_masked(key: str, incoming_value: Any, existing_value: Any, *, existing_present: bool) -> Any:
@@ -486,8 +614,15 @@ def _merge_extra_value_preserving_masked(key: str, incoming_value: Any, existing
             )
         return merged
 
-    if isinstance(incoming_value, list) and isinstance(existing_value, list) and len(incoming_value) == len(existing_value):
-        return [_merge_extra_value_preserving_masked(key, nested_value, existing_value[index], existing_present=True) for index, nested_value in enumerate(incoming_value)]
+    if isinstance(incoming_value, list) and isinstance(existing_value, list):
+        if _contains_masked_sensitive_extra_value(key, incoming_value):
+            if incoming_value != _mask_sensitive_extra_value(existing_value):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Cannot edit extra config array '{key}' while masked secrets remain; provide real values for every masked secret.",
+                )
+            return existing_value
+        return incoming_value
 
     return incoming_value
 
@@ -596,40 +731,62 @@ def _arbitrary_exec_arg(args: list[str], *, command: str) -> str | None:
     return None
 
 
-def _validate_mcp_update_request(request: McpConfigUpdateRequest) -> None:
+def _validate_mcp_update_request(
+    request: McpConfigUpdateRequest,
+    *,
+    enforce_execution_policy: bool = True,
+) -> None:
     """Validate API-submitted MCP config before it is persisted.
 
     Local config files can still express arbitrary advanced setups, but the
     HTTP API is an untrusted boundary. Restricting stdio commands here reduces
     the blast radius of a compromised authenticated browser session.
 
-    The command name alone is not a meaningful restriction, so the launcher's
-    ``args`` and ``env`` are screened for the flags and variables that turn an
-    allowlisted binary into an arbitrary code evaluator.
+    Command shape and code-injecting environment variables are invalid at the
+    API boundary even while a server remains disabled. The allowlist and its
+    companion argument screen are execution policy, so targeted offline edits
+    may defer only those checks until the server is enabled.
     """
-    allowed_commands = _allowed_stdio_commands()
+    allowed_commands = _allowed_stdio_commands() if enforce_execution_policy else set()
     for name, server in request.mcp_servers.items():
         transport_type = (server.type or "stdio").lower()
         if transport_type != "stdio":
             continue
 
-        command_name = _stdio_command_name(server.command, server_name=name)
-        if command_name not in allowed_commands:
-            allowed = ", ".join(sorted(allowed_commands)) or "<none>"
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(f"MCP server '{name}' uses disallowed stdio command '{command_name}'. Allowed commands: {allowed}. Configure {_MCP_STDIO_COMMAND_ALLOWLIST_ENV} to extend this list."),
-            )
+        from deerflow.capabilities.business import is_bundled_connection
 
-        exec_flag = _arbitrary_exec_arg(server.args, command=command_name)
-        if exec_flag is not None:
+        # This exact isolated interpreter/module/provider tuple is generated by
+        # our bundled adapter, never an arbitrary API-supplied executable path.
+        if is_bundled_connection(server.command, server.args, server.env):
+            continue
+        if enforce_execution_policy and is_bundled_connection(sys.executable, server.args, server.env):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(f"MCP server '{name}' passes '{exec_flag}' to '{command_name}', which would run arbitrary code. Point the server at a package or module instead."),
+                detail=(
+                    f"Bundled MCP server '{name}' uses a different Python interpreter. "
+                    f"Edit this server's JSON and set 'command' to {json.dumps(sys.executable)} "
+                    f"(raw path for terminal use: {sys.executable}). "
+                    "Keep its capability metadata and credentials unchanged to preserve Agent selections; do not delete and reinstall it."
+                ),
             )
+        command_name = _stdio_command_name(server.command, server_name=name)
+        if enforce_execution_policy:
+            if command_name not in allowed_commands:
+                allowed = ", ".join(sorted(allowed_commands)) or "<none>"
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(f"MCP server '{name}' uses disallowed stdio command '{command_name}'. Allowed commands: {allowed}. Configure {_MCP_STDIO_COMMAND_ALLOWLIST_ENV} to extend this list."),
+                )
+
+            exec_flag = _arbitrary_exec_arg(server.args, command=command_name)
+            if exec_flag is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(f"MCP server '{name}' passes '{exec_flag}' to '{command_name}', which would run arbitrary code. Point the server at a package or module instead."),
+                )
 
         for env_name in server.env:
-            if env_name.strip().upper() in _CODE_INJECTING_ENV_VARS:
+            if env_name.strip().upper() in MCP_CODE_INJECTING_ENV_VARS:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=(f"MCP server '{name}' sets environment variable '{env_name}', which would run arbitrary code at process startup."),
@@ -646,18 +803,48 @@ def _mask_server_config(server: McpServerConfigResponse) -> McpServerConfigRespo
     masked_headers = {k: _MASKED_VALUE for k in server.headers}
     masked_oauth = None
     if server.oauth is not None:
+        # These values are arbitrary form fields sent directly to the token
+        # endpoint. Treat the whole map as credential-bearing instead of
+        # trying to recognize secrets from an open-ended key vocabulary.
+        masked_extra_token_params = {key: _MASKED_VALUE for key in server.oauth.extra_token_params}
+        masked_oauth_extra = {key: _MASKED_VALUE if _is_sensitive_extra_key(key) else _mask_sensitive_extra_value(value) for key, value in (server.oauth.model_extra or {}).items()}
         masked_oauth = server.oauth.model_copy(
             update={
                 "client_secret": None,
                 "refresh_token": None,
+                "extra_token_params": masked_extra_token_params,
+                **masked_oauth_extra,
             }
         )
+    masked_user_auth = None
+    if server.user_auth is not None:
+        # Extras inside user_auth get the same sensitive-key masking as
+        # server-level extras: they round-trip through PUT (extra="allow"), so
+        # an operator-stored secret-bearing key must not come back in
+        # cleartext from GET while the identical key at server level is masked.
+        masked_ua_extra = {key: _MASKED_VALUE if _is_sensitive_extra_key(key) else _mask_sensitive_extra_value(value) for key, value in (server.user_auth.model_extra or {}).items()}
+        masked_user_auth = server.user_auth.model_copy(update={"users": {k: _MASKED_VALUE for k in server.user_auth.users}, **masked_ua_extra})
+    masked_headers_from_context = None
+    if server.headers_from_context is not None:
+        # The declared fields hold names only and stay in cleartext — masking
+        # them would show operators `***` where a header name belongs. Extras
+        # get the same treatment as everywhere else, since `extra="allow"` lets
+        # an operator store a secret-bearing key that round-trips through PUT.
+        masked_ch_extra = {key: _MASKED_VALUE if _is_sensitive_extra_key(key) else _mask_sensitive_extra_value(value) for key, value in (server.headers_from_context.model_extra or {}).items()}
+        masked_headers_from_context = server.headers_from_context.model_copy(update=masked_ch_extra)
+    masked_tools = {}
+    for tool_name, tool_override in server.tools.items():
+        masked_tool_extra = {key: _MASKED_VALUE if _is_sensitive_extra_key(key) else _mask_sensitive_extra_value(value) for key, value in (tool_override.model_extra or {}).items()}
+        masked_tools[tool_name] = tool_override.model_copy(update=masked_tool_extra)
     masked_extra = {key: _MASKED_VALUE if _is_sensitive_extra_key(key) else _mask_sensitive_extra_value(value) for key, value in (server.model_extra or {}).items()}
     return server.model_copy(
         update={
             "env": masked_env,
             "headers": masked_headers,
             "oauth": masked_oauth,
+            "user_auth": masked_user_auth,
+            "headers_from_context": masked_headers_from_context,
+            "tools": masked_tools,
             **masked_extra,
         }
     )
@@ -666,6 +853,8 @@ def _mask_server_config(server: McpServerConfigResponse) -> McpServerConfigRespo
 def _merge_preserving_secrets(
     incoming: McpServerConfigResponse,
     existing: McpServerConfigResponse,
+    *,
+    preserve_omitted_fields: bool = True,
 ) -> McpServerConfigResponse:
     """Merge incoming config with existing, preserving secrets masked by GET.
 
@@ -681,6 +870,11 @@ def _merge_preserving_secrets(
     so masked GET responses can be safely round-tripped. To explicitly clear
     a stored secret, clients may send an empty string, which is converted
     to ``None`` before persisting.
+
+    ``preserve_omitted_fields`` keeps the legacy bulk PUT's partial-update
+    behavior. Targeted PUT disables it because that endpoint is a complete
+    replacement: omissions must delete/reset ordinary fields, while explicit
+    masked placeholders still restore only their matching stored secrets.
     """
     merged_env = {}
     for k, v in incoming.env.items():
@@ -709,24 +903,182 @@ def _merge_preserving_secrets(
             merged_headers[k] = v
 
     merged_oauth = incoming.oauth
-    if incoming.oauth is not None and existing.oauth is not None:
-        # None = preserve (masked round-trip), "" = explicitly clear, else = new value
-        merged_client_secret = existing.oauth.client_secret if incoming.oauth.client_secret is None else (None if incoming.oauth.client_secret == "" else incoming.oauth.client_secret)
-        merged_refresh_token = existing.oauth.refresh_token if incoming.oauth.refresh_token is None else (None if incoming.oauth.refresh_token == "" else incoming.oauth.refresh_token)
-        merged_oauth = incoming.oauth.model_copy(
+    if incoming.oauth is not None:
+        incoming_oauth = incoming.oauth
+        base_oauth = existing.oauth
+        base_extra_token_params = base_oauth.extra_token_params if base_oauth is not None else {}
+        merged_extra_token_params: dict[str, str] = {}
+        for key, value in incoming_oauth.extra_token_params.items():
+            if value == _MASKED_VALUE:
+                if key not in base_extra_token_params:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Cannot set oauth extra_token_params key '{key}' to masked value '***'; provide a real value.",
+                    )
+                merged_extra_token_params[key] = base_extra_token_params[key]
+            else:
+                merged_extra_token_params[key] = value
+        if preserve_omitted_fields and "extra_token_params" not in incoming_oauth.model_fields_set:
+            merged_extra_token_params = dict(base_extra_token_params)
+
+        base_oauth_extra = (base_oauth.model_extra or {}) if base_oauth is not None else {}
+        merged_oauth_extra: dict[str, Any] = {}
+        for key, value in (incoming_oauth.model_extra or {}).items():
+            merged_oauth_extra[key] = _merge_extra_value_preserving_masked(
+                key,
+                value,
+                base_oauth_extra.get(key),
+                existing_present=key in base_oauth_extra,
+            )
+        if preserve_omitted_fields:
+            for key, value in base_oauth_extra.items():
+                if key not in (incoming_oauth.model_extra or {}):
+                    merged_oauth_extra[key] = value
+
+        if base_oauth is not None:
+            # None = preserve (masked round-trip), "" = explicitly clear,
+            # else = new value.
+            merged_client_secret = base_oauth.client_secret if incoming_oauth.client_secret is None else (None if incoming_oauth.client_secret == "" else incoming_oauth.client_secret)
+            merged_refresh_token = base_oauth.refresh_token if incoming_oauth.refresh_token is None else (None if incoming_oauth.refresh_token == "" else incoming_oauth.refresh_token)
+        else:
+            merged_client_secret = incoming_oauth.client_secret
+            merged_refresh_token = incoming_oauth.refresh_token
+        merged_oauth = incoming_oauth.model_copy(
             update={
                 "client_secret": merged_client_secret,
                 "refresh_token": merged_refresh_token,
+                "extra_token_params": merged_extra_token_params,
+                **merged_oauth_extra,
             }
         )
+    merged_user_auth = incoming.user_auth
+    if incoming.user_auth is not None:
+        incoming_ua = incoming.user_auth
+        base = existing.user_auth
+        set_fields = incoming_ua.model_fields_set
+        base_extra = (base.model_extra or {}) if base is not None else {}
+        merged_extra: dict[str, Any] = {}
+        for key, value in (incoming_ua.model_extra or {}).items():
+            merged_extra[key] = _merge_extra_value_preserving_masked(
+                key,
+                value,
+                base_extra.get(key),
+                existing_present=key in base_extra,
+            )
+
+        existing_users = base.users if base is not None else {}
+        merged_users = {}
+        for k, v in incoming_ua.users.items():
+            if v == _MASKED_VALUE:
+                if k in existing_users:
+                    merged_users[k] = existing_users[k]
+                else:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Cannot set user_auth credential for '{k}' to masked value '***'; provide a real value.",
+                    )
+            else:
+                merged_users[k] = v
+
+        if preserve_omitted_fields:
+            # A partial user_auth payload (for example only enabled=false)
+            # inherits omitted sub-fields under the legacy bulk PUT contract.
+            effective: dict[str, Any] = {}
+            if base is not None:
+                effective.update({name: getattr(base, name) for name in ("enabled", "header", "env_var", "users", "on_missing")})
+                effective.update(base_extra)
+            for name in ("enabled", "header", "env_var", "on_missing"):
+                if name in set_fields:
+                    effective[name] = getattr(incoming_ua, name)
+            effective.update(merged_extra)
+            if "users" in set_fields:
+                effective["users"] = merged_users
+            merged_user_auth = McpUserScopedAuthConfigResponse(**effective)
+        else:
+            # Targeted PUT is a complete replacement. Start from the incoming
+            # block so omitted ordinary sub-fields reset and omitted extras or
+            # users disappear; only explicit masked values above are restored.
+            merged_user_auth = incoming_ua.model_copy(
+                update={"users": merged_users, **merged_extra},
+            )
+
+    merged_context_headers = incoming.headers_from_context
+    if incoming.headers_from_context is not None:
+        incoming_ch = incoming.headers_from_context
+        base_ch = existing.headers_from_context
+        set_fields = incoming_ch.model_fields_set
+        # Extras are masked by GET (see _mask_server_config), so a round-trip
+        # PUT must swap masked sentinel values back for the stored ones — the
+        # same contract user_auth extras and server-level extras get.
+        base_ch_extra = (base_ch.model_extra or {}) if base_ch is not None else {}
+        merged_ch_extra: dict[str, Any] = {}
+        for key, value in (incoming_ch.model_extra or {}).items():
+            merged_ch_extra[key] = _merge_extra_value_preserving_masked(
+                key,
+                value,
+                base_ch_extra.get(key),
+                existing_present=key in base_ch_extra,
+            )
+
+        if preserve_omitted_fields:
+            # The legacy bulk PUT accepts partial nested blocks. Only fields
+            # the request set are replaced, while omitted fields carry over.
+            effective: dict[str, Any] = {}
+            if base_ch is not None:
+                effective.update({name: getattr(base_ch, name) for name in ("enabled", "headers", "on_missing")})
+                effective.update(base_ch_extra)
+            for name in ("enabled", "headers", "on_missing"):
+                if name in set_fields:
+                    effective[name] = getattr(incoming_ch, name)
+            effective.update(merged_ch_extra)
+            merged_context_headers = McpContextHeadersConfigResponse(**effective)
+        else:
+            # The targeted PUT is a complete replacement. Omitted ordinary
+            # fields and extras reset/disappear; explicit masked extras alone
+            # are restored from the stored block.
+            merged_context_headers = incoming_ch.model_copy(update=merged_ch_extra)
+
+    merged_tools = {}
+    for tool_name, incoming_tool in incoming.tools.items():
+        base_tool = existing.tools.get(tool_name)
+        base_tool_extra = (base_tool.model_extra or {}) if base_tool is not None else {}
+        merged_tool_extra: dict[str, Any] = {}
+        for key, value in (incoming_tool.model_extra or {}).items():
+            merged_tool_extra[key] = _merge_extra_value_preserving_masked(
+                key,
+                value,
+                base_tool_extra.get(key),
+                existing_present=key in base_tool_extra,
+            )
+        if preserve_omitted_fields:
+            for key, value in base_tool_extra.items():
+                if key not in (incoming_tool.model_extra or {}):
+                    merged_tool_extra[key] = value
+        merged_routing = incoming_tool.routing
+        if preserve_omitted_fields and base_tool is not None and "routing" not in incoming_tool.model_fields_set:
+            merged_routing = base_tool.routing
+        merged_tools[tool_name] = incoming_tool.model_copy(
+            update={"routing": merged_routing, **merged_tool_extra},
+        )
+
     update = {
         "env": merged_env,
         "headers": merged_headers,
         "oauth": merged_oauth,
+        "user_auth": merged_user_auth,
+        "headers_from_context": merged_context_headers,
+        "tools": merged_tools,
     }
-    if "routing" not in incoming.model_fields_set:
+    if preserve_omitted_fields and "user_auth" not in incoming.model_fields_set:
+        update["user_auth"] = existing.user_auth
+    # Changing an ordinary field must not silently remove credential enforcement.
+    if "agent_auth" not in incoming.model_fields_set:
+        update["agent_auth"] = existing.agent_auth
+    if preserve_omitted_fields and "headers_from_context" not in incoming.model_fields_set:
+        update["headers_from_context"] = existing.headers_from_context
+    if preserve_omitted_fields and "routing" not in incoming.model_fields_set:
         update["routing"] = existing.routing
-    if "tools" not in incoming.model_fields_set:
+    if preserve_omitted_fields and "tools" not in incoming.model_fields_set:
         update["tools"] = existing.tools
     incoming_extra = incoming.model_extra or {}
     existing_extra = existing.model_extra or {}
@@ -737,10 +1089,20 @@ def _merge_preserving_secrets(
             existing_extra.get(key),
             existing_present=key in existing_extra,
         )
-    for key, value in (existing.model_extra or {}).items():
-        if key not in (incoming.model_extra or {}):
-            update[key] = value
-    return incoming.model_copy(update=update)
+    if preserve_omitted_fields:
+        for key, value in (existing.model_extra or {}).items():
+            if key not in (incoming.model_extra or {}):
+                update[key] = value
+    # Installation identity belongs to the registry, not the editable transport
+    # settings. Older clients omit it; neither bulk nor targeted edits may drop
+    # it and silently detach an Agent's capability selection.
+    if isinstance(existing_extra.get("capability"), dict):
+        update["capability"] = existing_extra["capability"]
+    if "user_oauth" not in incoming_extra and "user_oauth" in existing_extra:
+        update["user_oauth"] = existing_extra["user_oauth"]
+    merged = incoming.model_copy(update=update)
+    _ensure_no_masked_secrets(merged)
+    return merged
 
 
 @router.get(
@@ -772,10 +1134,120 @@ async def get_mcp_configuration(request: Request) -> McpConfigResponse:
     """
     await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
 
-    config = get_extensions_config()
-
-    servers = {name: _mask_server_config(McpServerConfigResponse(**server.model_dump())) for name, server in config.mcp_servers.items()}
+    raw_servers = await asyncio.to_thread(_load_raw_mcp_server_responses)
+    servers = {name: _mask_server_config(server) for name, server in raw_servers.items()}
     return McpConfigResponse(mcp_servers=servers)
+
+
+def _raise_invalid_mcp_configuration(detail: str, *, cause: Exception | None = None) -> NoReturn:
+    error = HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail=f"Invalid MCP configuration: {detail}",
+    )
+    if cause is not None:
+        raise error from cause
+    raise error
+
+
+def _validation_error_summary(exc: ValidationError) -> str:
+    errors = exc.errors(include_url=False, include_input=False)
+    return "; ".join(f"{'.'.join(str(part) for part in error['loc']) or 'config'}: {error['msg']}" for error in errors)
+
+
+def _mcp_server_response_from_raw(server_name: str, raw_server: Any) -> McpServerConfigResponse:
+    try:
+        return McpServerConfigResponse.model_validate(raw_server)
+    except ValidationError as exc:
+        _raise_invalid_mcp_configuration(f"mcpServers.{server_name}: {_validation_error_summary(exc)}", cause=exc)
+
+
+def _validate_extensions_config_candidate(raw_data: dict, *, check_installation_ids: bool = True) -> ExtensionsConfig:
+    """Reject a runtime-invalid candidate without changing its placeholders."""
+    from deerflow.capabilities.runtime import ambiguous_installation_ids
+
+    try:
+        candidate = validate_raw_extensions_config(raw_data)
+    except ValidationError as exc:
+        _raise_invalid_mcp_configuration(_validation_error_summary(exc), cause=exc)
+    if check_installation_ids and ambiguous_installation_ids(_raw_mcp_servers(raw_data)):
+        _raise_invalid_mcp_configuration("Duplicate MCP installation IDs; remove conflicting entries or assign unique capability IDs in the deployment configuration")
+    try:
+        validate_mcp_task_config_snapshot(candidate)
+    except McpTaskConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return candidate
+
+
+class _McpCommittedReconciliationError(RuntimeError):
+    """A committed config could not install its local binding fence."""
+
+    def __init__(self, pending: McpReconciliationPending) -> None:
+        super().__init__("MCP configuration was saved, but local cache reconciliation failed")
+        self.pending = pending
+
+
+def _commit_mcp_config_write(
+    config_path: Path,
+    raw_data: dict,
+    *,
+    previous_raw: dict,
+    check_installation_ids: bool = True,
+) -> McpReconciliationPending:
+    """Persist one validated candidate and install its committed binding fence.
+
+    ``previous_raw`` is the raw pre-mutation snapshot and is required: a
+    controlled MCP write must never be able to silently skip the lifecycle
+    generation update by omitting it.
+
+    Must be called while the extensions-config write and file locks are held.
+    The parsed candidate and the bytes on disk therefore describe the same
+    transition even if another writer is waiting to re-add an identical server.
+    """
+    candidate = _validate_extensions_config_candidate(
+        raw_data,
+        check_installation_ids=check_installation_ids,
+    )
+    raw_data[LIFECYCLE_KEY] = plan_mcp_lifecycle(previous_raw, raw_data, candidate_config=candidate)
+    # Re-parse so the committed fence sees the ledger we just wrote.
+    candidate = validate_raw_extensions_config(raw_data)
+    atomic_write_extensions_config(config_path, raw_data)
+    # Disabled servers keep their stored OAuth tokens; removed ones cannot use them again.
+    forget_unconfigured_mcp_oauth_tokens(None, candidate.mcp_servers.keys())
+    try:
+        reload_extensions_config()
+        return prepare_mcp_reconciliation(candidate, config_path=config_path)
+    except Exception as exc:
+        # The file is already committed. Detach local state under the cache
+        # condition here; the worker's outer drained wrapper closes the pool
+        # after this critical section has released the config locks.
+        raise _McpCommittedReconciliationError(fail_mcp_reconciliation(exc)) from exc
+
+
+async def _run_drained_mcp_apply[**P, T](action: str, apply: Callable[P, T], /, *args: P.args) -> T:
+    """Run one MCP config mutation drained across caller cancellation.
+
+    The worker installs the committed transition while the extensions-config
+    locks are held, then finishes teardown after those locks are released.
+    ``await_drained`` keeps both phases attached to the request even when the
+    client disconnects. Caller-facing ``HTTPException`` contracts and committed
+    reconciliation failures already logged by the recovery layer re-raise
+    unlogged through the persistence helper.
+    """
+
+    async def _apply_and_finish() -> T:
+        try:
+            return await run_drained_write(action, apply, (HTTPException, _McpCommittedReconciliationError), *args)
+        except _McpCommittedReconciliationError as exc:
+            # The write landed, but local state was only detached. Finish the
+            # conservative teardown outside the config locks, then report the
+            # uncertain outcome instead of returning success.
+            await asyncio.to_thread(finish_mcp_reconciliation, exc.pending)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=("MCP configuration was saved, but local cache reconciliation failed; retry or restart DeerFlow before relying on the changed server."),
+            ) from exc
+
+    return await await_drained(_apply_and_finish())
 
 
 def _apply_mcp_config_update(body: McpConfigUpdateRequest) -> dict:
@@ -787,83 +1259,91 @@ def _apply_mcp_config_update(body: McpConfigUpdateRequest) -> dict:
     lives here too so the whole read-modify-write is a single worker hop.
     Returns the reloaded MCP server configs for the response.
     """
-    with extensions_config_write_lock:
-        # Get the current config path (or determine where to save it)
-        config_path = ExtensionsConfig.resolve_config_path()
+    # Resolve before entering the critical section so every writer locks the
+    # same sidecar path for the complete read-modify-write cycle.
+    config_path = ExtensionsConfig.resolve_config_path()
+    if config_path is None:
+        config_path = ExtensionsConfig.default_config_path()
+        logger.info(f"No existing extensions config found. Creating new config at: {config_path}")
 
-        # If no config file exists, create one in the parent directory (project root)
-        if config_path is None:
-            config_path = Path.cwd().parent / "extensions_config.json"
-            logger.info(f"No existing extensions config found. Creating new config at: {config_path}")
-
-        # Load current config to preserve skills
-        current_config = get_extensions_config()
-
+    with extensions_config_write_lock, extensions_config_file_lock(config_path):
         # Load raw (un-resolved) JSON from disk to use as the merge source.
         # This preserves $VAR placeholders in env values and top-level keys
         # like mcpInterceptors that would otherwise be lost.
-        raw_servers: dict[str, dict] = {}
+        raw_data = _load_raw_extensions_config(config_path, create=True)
+        raw_servers = _raw_mcp_servers(raw_data)
         raw_other_keys: dict = {}
-        if config_path is not None and config_path.exists():
-            with open(config_path, encoding="utf-8") as f:
-                raw_data = json.load(f)
-            raw_servers = raw_data.get("mcpServers", {})
-            # Preserve any top-level keys beyond mcpServers/skills
-            for key, value in raw_data.items():
-                if key not in ("mcpServers", "skills"):
-                    raw_other_keys[key] = value
+        raw_skills: dict[str, dict] | None = None
+        if isinstance(raw_data.get("skills"), dict):
+            raw_skills = raw_data["skills"]
+        # Preserve any top-level keys beyond mcpServers/skills
+        for key, value in raw_data.items():
+            if key not in ("mcpServers", "skills"):
+                raw_other_keys[key] = value
 
         # Merge incoming server configs with raw on-disk secrets
         merged_servers: dict[str, McpServerConfigResponse] = {}
         for name, incoming in body.mcp_servers.items():
             raw_server = raw_servers.get(name)
             if raw_server is not None:
-                merged_servers[name] = _merge_preserving_secrets(
+                merged = _merge_preserving_secrets(
                     incoming,
-                    McpServerConfigResponse(**raw_server),
+                    _mcp_server_response_from_raw(name, raw_server),
                 )
             else:
-                merged_servers[name] = incoming
+                merged = incoming
+            _ensure_no_masked_secrets(merged)
+            merged_servers[name] = merged
 
         # Build config data preserving all top-level keys from the original file
         config_data = dict(raw_other_keys)
         config_data["mcpServers"] = {name: server.model_dump() for name, server in merged_servers.items()}
-        config_data["skills"] = {name: {"enabled": skill.enabled} for name, skill in current_config.skills.items()}
+        if raw_skills is None:
+            current_config = get_extensions_config()
+            raw_skills = {name: {"enabled": skill.enabled} for name, skill in current_config.skills.items()}
+        config_data["skills"] = raw_skills
 
-        atomic_write_extensions_config(config_path, config_data)
+        pending = _commit_mcp_config_write(config_path, config_data, previous_raw=copy.deepcopy(raw_data))
 
+    try:
         logger.info(f"MCP configuration updated and saved to: {config_path}")
+        committed = _mcp_server_responses_from_committed_raw(config_data)
+        from app.gateway.computer_capability import warn_raw_cua_driver_mcp
 
-        # Reload the Gateway configuration and update the global cache. The
-        # agent runtime lives in Gateway, so this keeps API reads and tool
-        # execution aligned after extensions_config.json changes.
-        reloaded_config = reload_extensions_config()
-        return reloaded_config.mcp_servers
+        warn_raw_cua_driver_mcp(committed, source="api")
+        return committed
+    finally:
+        finish_mcp_reconciliation(pending)
 
 
 def _apply_mcp_server_state_update(body: McpServerStateUpdateRequest) -> dict:
     """Update one server state while preserving the raw extensions config."""
-    with extensions_config_write_lock:
-        config_path = ExtensionsConfig.resolve_config_path()
-        if config_path is None or not config_path.exists():
+    config_path = ExtensionsConfig.resolve_config_path()
+    if config_path is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"MCP server '{body.server_name}' not found",
+        )
+
+    with extensions_config_write_lock, extensions_config_file_lock(config_path):
+        if not config_path.exists():
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"MCP server '{body.server_name}' not found",
             )
 
-        with open(config_path, encoding="utf-8") as f:
-            raw_data = json.load(f)
-
-        raw_servers = raw_data.get("mcpServers", {})
-        raw_server = raw_servers.get(body.server_name) if isinstance(raw_servers, dict) else None
-        if not isinstance(raw_server, dict):
+        raw_data = _load_raw_extensions_config(config_path, create=False)
+        previous_raw = copy.deepcopy(raw_data)
+        raw_servers = _raw_mcp_servers(raw_data)
+        if body.server_name not in raw_servers:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"MCP server '{body.server_name}' not found",
             )
+        raw_server = raw_servers[body.server_name]
+        target_server = _mcp_server_response_from_raw(body.server_name, raw_server)
 
         if body.enabled:
-            target_server = McpServerConfigResponse(**raw_server)
             _validate_mcp_update_request(
                 McpConfigUpdateRequest(
                     mcp_servers={body.server_name: target_server},
@@ -871,31 +1351,216 @@ def _apply_mcp_server_state_update(body: McpServerStateUpdateRequest) -> dict:
             )
 
         raw_server["enabled"] = body.enabled
-        atomic_write_extensions_config(config_path, raw_data)
+        pending = _commit_mcp_config_write(config_path, raw_data, previous_raw=previous_raw)
 
+    try:
         logger.info("MCP server %s enabled state updated to %s", body.server_name, body.enabled)
-        reloaded_config = reload_extensions_config()
-        return reloaded_config.mcp_servers
+        committed = _mcp_server_responses_from_committed_raw(raw_data)
+        if body.enabled and body.server_name in committed:
+            from app.gateway.computer_capability import warn_raw_cua_driver_mcp
+
+            warn_raw_cua_driver_mcp({body.server_name: committed[body.server_name]}, source="api")
+        return committed
+    finally:
+        finish_mcp_reconciliation(pending)
+
+
+def _mcp_config_path(*, create: bool) -> Path:
+    """Resolve the shared extensions config path for a targeted mutation."""
+    config_path = ExtensionsConfig.resolve_config_path()
+    if config_path is None:
+        if create:
+            config_path = ExtensionsConfig.default_config_path()
+            logger.info("No existing extensions config found. Creating new config at: %s", config_path)
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="MCP configuration not found",
+            )
+    return config_path
+
+
+def _load_raw_extensions_config(config_path: Path, *, create: bool) -> dict:
+    if config_path.exists():
+        try:
+            return read_raw_extensions_config(config_path)
+        except ValueError as exc:
+            _raise_invalid_mcp_configuration(str(exc), cause=exc)
+    if not create:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="MCP configuration not found",
+        )
+    return {}
+
+
+def _raw_mcp_servers(raw_data: dict) -> dict[str, dict]:
+    raw_servers = raw_data.get("mcpServers", {})
+    if not isinstance(raw_servers, dict):
+        _raise_invalid_mcp_configuration("`mcpServers` must be a JSON object")
+    return raw_servers
+
+
+def _mcp_server_responses_from_raw(raw_data: dict) -> dict[str, McpServerConfigResponse]:
+    """Build editable API models without expanding environment placeholders."""
+    return {name: _mcp_server_response_from_raw(name, server) for name, server in _raw_mcp_servers(raw_data).items()}
+
+
+def _mcp_server_responses_from_committed_raw(raw_data: dict) -> dict[str, McpServerConfigResponse]:
+    """Build a committed write's response without exposing conversion errors."""
+    try:
+        return _mcp_server_responses_from_raw(raw_data)
+    except Exception as exc:
+        logger.error("MCP configuration was saved, but response construction failed (%s)", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="MCP configuration was saved, but constructing the response failed; retry or inspect Gateway logs.",
+        ) from exc
+
+
+def _load_raw_mcp_server_responses() -> dict[str, McpServerConfigResponse]:
+    """Read editable MCP server definitions under the shared config lock."""
+    config_path = ExtensionsConfig.resolve_config_path()
+    if config_path is None:
+        return {}
+
+    with extensions_config_write_lock, extensions_config_file_lock(config_path):
+        raw_data = _load_raw_extensions_config(config_path, create=False)
+        return _mcp_server_responses_from_raw(raw_data)
+
+
+def _ensure_skills_key(raw_data: dict) -> None:
+    if isinstance(raw_data.get("skills"), dict):
+        return
+    current_config = get_extensions_config()
+    raw_data["skills"] = {name: {"enabled": skill.enabled} for name, skill in current_config.skills.items()}
+
+
+def _apply_mcp_servers_create(body: McpConfigUpdateRequest) -> dict:
+    """Atomically add servers without replacing entries already on disk."""
+    config_path = _mcp_config_path(create=True)
+    with extensions_config_write_lock, extensions_config_file_lock(config_path):
+        raw_data = _load_raw_extensions_config(config_path, create=True)
+        previous_raw = copy.deepcopy(raw_data)
+        raw_servers = _raw_mcp_servers(raw_data)
+        duplicate = next((name for name in body.mcp_servers if name in raw_servers), None)
+        if duplicate is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"MCP server '{duplicate}' already exists",
+            )
+
+        for name, incoming in body.mcp_servers.items():
+            _ensure_no_masked_secrets(incoming)
+            raw_servers[name] = incoming.model_dump()
+        raw_data["mcpServers"] = raw_servers
+        _ensure_skills_key(raw_data)
+        pending = _commit_mcp_config_write(config_path, raw_data, previous_raw=previous_raw)
+
+    try:
+        logger.info("Added MCP servers: %s", ", ".join(body.mcp_servers))
+        committed = _mcp_server_responses_from_committed_raw(raw_data)
+        from app.gateway.computer_capability import warn_raw_cua_driver_mcp
+
+        warn_raw_cua_driver_mcp({name: committed[name] for name in body.mcp_servers if name in committed}, source="api")
+        return committed
+    finally:
+        finish_mcp_reconciliation(pending)
+
+
+def _apply_mcp_server_config_update(body: McpServerConfigUpdateRequest) -> dict:
+    """Atomically replace one server while preserving concurrent sibling edits."""
+    config_path = _mcp_config_path(create=False)
+    with extensions_config_write_lock, extensions_config_file_lock(config_path):
+        raw_data = _load_raw_extensions_config(config_path, create=False)
+        previous_raw = copy.deepcopy(raw_data)
+        raw_servers = _raw_mcp_servers(raw_data)
+        if body.server_name not in raw_servers:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"MCP server '{body.server_name}' not found",
+            )
+        existing_server = _mcp_server_response_from_raw(body.server_name, raw_servers[body.server_name])
+
+        merged = _merge_preserving_secrets(
+            body.server,
+            existing_server,
+            preserve_omitted_fields=False,
+        )
+        _ensure_no_masked_secrets(merged)
+        raw_servers[body.server_name] = merged.model_dump()
+        raw_data["mcpServers"] = raw_servers
+        pending = _commit_mcp_config_write(config_path, raw_data, previous_raw=previous_raw)
+
+    try:
+        logger.info("Updated MCP server: %s", body.server_name)
+        committed = _mcp_server_responses_from_committed_raw(raw_data)
+        if body.server_name in committed:
+            from app.gateway.computer_capability import warn_raw_cua_driver_mcp
+
+            warn_raw_cua_driver_mcp({body.server_name: committed[body.server_name]}, source="api")
+        return committed
+    finally:
+        finish_mcp_reconciliation(pending)
+
+
+def _apply_mcp_server_delete(server_name: str) -> dict:
+    """Atomically remove one server while preserving every sibling entry."""
+    config_path = _mcp_config_path(create=False)
+    with extensions_config_write_lock, extensions_config_file_lock(config_path):
+        raw_data = _load_raw_extensions_config(config_path, create=False)
+        previous_raw = copy.deepcopy(raw_data)
+        raw_servers = _raw_mcp_servers(raw_data)
+        if server_name not in raw_servers:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"MCP server '{server_name}' not found",
+            )
+
+        del raw_servers[server_name]
+        raw_data["mcpServers"] = raw_servers
+        # Removal cannot introduce an ID collision; permit incremental recovery
+        # even when another legacy collision pair remains. Keep schema validation.
+        pending = _commit_mcp_config_write(
+            config_path,
+            raw_data,
+            previous_raw=previous_raw,
+            check_installation_ids=False,
+        )
+
+    try:
+        logger.info("Deleted MCP server: %s", server_name)
+        return _mcp_server_responses_from_committed_raw(raw_data)
+    finally:
+        finish_mcp_reconciliation(pending)
 
 
 @router.post(
     "/mcp/cache/reset",
     response_model=McpCacheResetResponse,
     summary="Reset MCP Tools Cache",
-    description=("Reset cached MCP tools and pooled sessions process-wide so tools are reloaded on next use. This affects all threads and users in the current Gateway process."),
+    description=("Publish an MCP cache generation beside the runtime config and retire cached tools and pooled sessions so workers sharing that directory reload on next use."),
 )
 async def reset_mcp_tools_cache_endpoint(request: Request) -> McpCacheResetResponse:
-    """Reset cached MCP tools and persistent sessions process-wide.
+    """Reset cached MCP tools and persistent sessions across Gateway workers.
 
     The next agent run or tool lookup will reload tools from the configured MCP
-    servers. This affects all threads and users in the current Gateway process,
-    and avoids relying on extensions_config.json mtime changes.
+    servers. A durable marker next to the runtime-editable extensions config
+    carries the invalidation to peer workers even when the config itself did
+    not change (for example, a remote server changed ``tools/list``).
     """
     await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
-    reset_mcp_tools_cache()
+    generation = await asyncio.to_thread(publish_mcp_tools_cache_reset)
+    if generation is None:
+        return McpCacheResetResponse(
+            success=True,
+            scope="process",
+            message="MCP tools cache reset in the current Gateway process. Tools will reload on next use.",
+        )
     return McpCacheResetResponse(
         success=True,
-        message="MCP tools cache reset. Tools will reload on next use.",
+        scope="shared_config",
+        message="MCP tools cache reset published through the shared config directory. Tools will reload on next use.",
     )
 
 
@@ -946,17 +1611,84 @@ async def update_mcp_configuration(request: Request, body: McpConfigUpdateReques
         # worker takes extensions_config_write_lock for the whole RMW, so it stays
         # atomic and serialized against the skills router (the other writer of
         # this file) even if this request is cancelled mid-write.
-        reloaded_servers = await asyncio.to_thread(_apply_mcp_config_update, body)
+        reloaded_servers = await _run_drained_mcp_apply("MCP configuration update", _apply_mcp_config_update, body)
 
         servers = {name: _mask_server_config(McpServerConfigResponse(**server.model_dump())) for name, server in reloaded_servers.items()}
-        reset_mcp_tools_cache()
         return McpConfigResponse(mcp_servers=servers)
 
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Failed to update MCP configuration: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to update MCP configuration: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to update MCP configuration")
+
+
+@router.post(
+    "/mcp/config/servers",
+    response_model=McpConfigResponse,
+    summary="Add MCP Servers",
+    description="Add one or more MCP servers without replacing existing configurations.",
+)
+async def create_mcp_servers(request: Request, body: McpConfigUpdateRequest) -> McpConfigResponse:
+    """Add servers atomically and reject names that already exist."""
+    try:
+        await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
+        _validate_mcp_update_request(body)
+        reloaded_servers = await _run_drained_mcp_apply("MCP servers create", _apply_mcp_servers_create, body)
+
+        servers = {name: _mask_server_config(McpServerConfigResponse(**server.model_dump())) for name, server in reloaded_servers.items()}
+        return McpConfigResponse(mcp_servers=servers)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("Failed to add MCP servers: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to add MCP servers")
+
+
+@router.put(
+    "/mcp/config/server",
+    response_model=McpConfigResponse,
+    summary="Update MCP Server",
+    description="Replace one MCP server without replacing sibling configurations.",
+)
+async def update_mcp_server(request: Request, body: McpServerConfigUpdateRequest) -> McpConfigResponse:
+    """Update one existing server and reload the MCP tool cache."""
+    try:
+        await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
+        _validate_mcp_update_request(
+            McpConfigUpdateRequest(mcp_servers={body.server_name: body.server}),
+            enforce_execution_policy=body.server.enabled,
+        )
+        reloaded_servers = await _run_drained_mcp_apply("MCP server config update", _apply_mcp_server_config_update, body)
+
+        servers = {name: _mask_server_config(McpServerConfigResponse(**server.model_dump())) for name, server in reloaded_servers.items()}
+        return McpConfigResponse(mcp_servers=servers)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("Failed to update MCP server %s: %s", body.server_name, e, exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to update MCP server")
+
+
+@router.delete(
+    "/mcp/config/servers/{server_name:path}",
+    response_model=McpConfigResponse,
+    summary="Delete MCP Server",
+    description="Delete one MCP server without replacing sibling configurations.",
+)
+async def delete_mcp_server(request: Request, server_name: str) -> McpConfigResponse:
+    """Delete one existing server and reload the MCP tool cache."""
+    try:
+        await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
+        reloaded_servers = await _run_drained_mcp_apply("MCP server delete", _apply_mcp_server_delete, server_name)
+
+        servers = {name: _mask_server_config(McpServerConfigResponse(**server.model_dump())) for name, server in reloaded_servers.items()}
+        return McpConfigResponse(mcp_servers=servers)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("Failed to delete MCP server %s: %s", server_name, e, exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to delete MCP server")
 
 
 @router.patch(
@@ -969,13 +1701,12 @@ async def update_mcp_server_state(request: Request, body: McpServerStateUpdateRe
     """Enable or disable one MCP server and reload the MCP tool cache."""
     try:
         await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
-        reloaded_servers = await asyncio.to_thread(_apply_mcp_server_state_update, body)
+        reloaded_servers = await _run_drained_mcp_apply("MCP server state update", _apply_mcp_server_state_update, body)
 
         servers = {name: _mask_server_config(McpServerConfigResponse(**server.model_dump())) for name, server in reloaded_servers.items()}
-        reset_mcp_tools_cache()
         return McpConfigResponse(mcp_servers=servers)
     except HTTPException:
         raise
     except Exception as e:
         logger.error("Failed to update MCP server %s state: %s", body.server_name, e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to update MCP server state: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to update MCP server state")

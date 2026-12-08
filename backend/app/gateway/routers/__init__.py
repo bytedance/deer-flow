@@ -7,10 +7,12 @@ from . import (
     models,
     scheduled_tasks,
     skills,
+    subagent_batches,
     suggestions,
     thread_runs,
     threads,
     uploads,
+    voice_input,
 )
 
 __all__ = [
@@ -18,10 +20,12 @@ __all__ = [
     "assistants_compat",
     "browser",
     "input_polish",
+    "voice_input",
     "mcp",
     "models",
     "scheduled_tasks",
     "skills",
+    "subagent_batches",
     "suggestions",
     "threads",
     "thread_runs",

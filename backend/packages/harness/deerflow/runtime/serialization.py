@@ -10,29 +10,47 @@ Consumers: ``deerflow.runtime.runs.worker`` (SSE publishing) and
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 
 def serialize_lc_object(obj: Any) -> Any:
-    """Recursively serialize a LangChain object to a JSON-serialisable dict."""
+    """Recursively serialize a LangChain object to a JSON-serialisable dict.
+
+    Non-finite floats (``NaN`` / ``inf`` / ``-inf``) are normalized to ``None``.
+    They are not valid JSON (RFC 8259) and reach this serializer from ordinary
+    runtime data — e.g. ``json.loads("1e400")`` yields ``inf`` for a tool parsing
+    external JSON, or a provider logprob of ``-inf`` for a zero-probability token.
+    Left untouched they break both display paths that share this serializer: the
+    SSE wire (``format_sse`` / the Redis bridge encode with the lenient default,
+    emitting bare ``NaN`` / ``Infinity`` tokens the ``langgraph-sdk`` / useStream
+    decoder rejects) and the REST surface (Starlette's ``JSONResponse`` uses
+    ``allow_nan=False`` and raises, turning a thread read into HTTP 500). This is
+    a display/wire normalization only; persisted checkpoint state is never routed
+    through here.
+    """
     if obj is None:
         return None
-    if isinstance(obj, (str, int, float, bool)):
+    # ``bool`` is a subclass of ``int``, so it passes through unchanged here.
+    if isinstance(obj, (str, int)):
         return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
     if isinstance(obj, dict):
         return {k: serialize_lc_object(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [serialize_lc_object(item) for item in obj]
-    # Pydantic v2
+    # Pydantic v2 — recurse so non-finite floats nested in the dump (e.g. a
+    # message's ``response_metadata``) are normalized too, not returned raw.
     if hasattr(obj, "model_dump"):
         try:
-            return obj.model_dump()
+            return serialize_lc_object(obj.model_dump())
         except Exception:
             pass
     # Pydantic v1 / older objects
     if hasattr(obj, "dict"):
         try:
-            return obj.dict()
+            return serialize_lc_object(obj.dict())
         except Exception:
             pass
     # Interrupt is a __slots__ class — no model_dump/dict/__dict__, so it
@@ -61,11 +79,13 @@ def serialize_channel_values(channel_values: dict[str, Any]) -> dict[str, Any]:
 
     Only ``__pregel_*`` keys are removed — ``__interrupt__`` is deliberately
     preserved so the LangGraph SDK can detect interrupt events from values
-    chunks (see issue #3595).
+    chunks (see issue #3595). The middleware-owned ``durable_context_snapshot``
+    channel is also removed because it is model/checkpoint state, not public
+    API data.
     """
     result: dict[str, Any] = {}
     for key, value in channel_values.items():
-        if key.startswith("__pregel_"):
+        if key.startswith("__pregel_") or key == "durable_context_snapshot":
             continue
         result[key] = serialize_lc_object(value)
     return result
@@ -75,9 +95,11 @@ def strip_data_url_image_blocks(messages: list[dict[str, Any]]) -> list[dict[str
     """Remove ``data:``-scheme ``image_url`` blocks from *hide_from_ui* messages.
 
     The history and run-wait endpoints return checkpoint-persisted messages to
-    the frontend.  ``ViewImageMiddleware`` stores full base64 image payloads in
-    ``hide_from_ui`` human messages — these are internal model context and must
-    not be sent over the wire (huge response bodies, no UI value).
+    the frontend.  ``ViewImageMiddleware`` now keeps its base64 image payloads
+    inside the model request, but threads checkpointed by earlier versions still
+    hold them in ``hide_from_ui`` human messages — these are internal model
+    context and must not be sent over the wire (huge response bodies, no UI
+    value).
 
     Only content blocks of type ``image_url`` whose URL starts with ``data:``
     are stripped.  Text blocks, ``https://`` image URLs, and non-hidden
@@ -122,11 +144,32 @@ def serialize_channel_values_for_api(channel_values: dict[str, Any]) -> dict[str
 
 
 def serialize_messages_tuple(obj: Any) -> Any:
-    """Serialize a messages-mode tuple ``(chunk, metadata)``."""
+    """Serialize a messages-mode tuple ``(chunk, metadata)``.
+
+    The metadata dict rides the same wire as the chunk, so it goes through the
+    same canonical serializer: a non-finite float in metadata (LangGraph merges
+    caller-supplied run metadata, which can carry one) would otherwise reach
+    ``format_sse`` / the Redis bridge encode and emit a bare ``NaN`` /
+    ``Infinity`` token the SSE decoder rejects. Real LangGraph metadata also
+    contains tuples (``langgraph_triggers`` / ``langgraph_path``); they become
+    lists here, their JSON wire shape anyway.
+    """
     if isinstance(obj, tuple) and len(obj) == 2:
         chunk, metadata = obj
-        return [serialize_lc_object(chunk), metadata if isinstance(metadata, dict) else {}]
+        return [
+            serialize_lc_object(chunk),
+            serialize_lc_object(metadata) if isinstance(metadata, dict) else {},
+        ]
     return serialize_lc_object(obj)
+
+
+def _serialize_state_frame(frame: Any, state_keys: frozenset[str]) -> Any:
+    """Filter only documented state-bearing fields on one public stream frame."""
+    if isinstance(frame, (list, tuple)):
+        return [_serialize_state_frame(item, state_keys) for item in frame]
+    if not isinstance(frame, dict):
+        return serialize_lc_object(frame)
+    return {key: serialize_channel_values(value) if key in state_keys and isinstance(value, dict) else serialize_lc_object(value) for key, value in frame.items()}
 
 
 def serialize(obj: Any, *, mode: str = "") -> Any:
@@ -135,6 +178,9 @@ def serialize(obj: Any, *, mode: str = "") -> Any:
     * ``messages`` — obj is ``(message_chunk, metadata_dict)``
     * ``values`` — obj is the full state dict; ``__pregel_*`` keys stripped and
       base64 ``data:`` image blocks dropped from hide_from_ui messages
+    * ``updates``: node state writes have internal channels stripped
+    * ``checkpoints`` / ``tasks`` / ``debug``: the same channel filter applies
+      only to their documented state-bearing fields, not to nested app data
     * everything else — recursive ``model_dump()`` / ``dict()`` fallback
     """
     if mode == "messages":
@@ -143,4 +189,12 @@ def serialize(obj: Any, *, mode: str = "") -> Any:
         # ``values`` snapshots stream the full state to the frontend, so they
         # must drop base64 image payloads the same way the REST endpoints do.
         return serialize_channel_values_for_api(obj) if isinstance(obj, dict) else serialize_lc_object(obj)
+    if mode == "updates" and isinstance(obj, dict):
+        return {node: serialize_channel_values(update) if isinstance(update, dict) else serialize_lc_object(update) for node, update in obj.items()}
+    if mode == "checkpoints":
+        return _serialize_state_frame(obj, frozenset({"values", "channel_values"}))
+    if mode == "tasks":
+        return _serialize_state_frame(obj, frozenset({"input", "result"}))
+    if mode == "debug" and isinstance(obj, dict):
+        return {key: _serialize_state_frame(value, frozenset({"values", "channel_values", "input", "result"})) if key == "payload" else serialize_lc_object(value) for key, value in obj.items()}
     return serialize_lc_object(obj)

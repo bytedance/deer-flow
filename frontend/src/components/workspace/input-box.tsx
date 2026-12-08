@@ -4,16 +4,16 @@ import type { Message } from "@langchain/langgraph-sdk";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ChatStatus } from "ai";
 import {
+  AtSignIcon,
   CheckIcon,
+  ChevronDownIcon,
   GraduationCapIcon,
   LightbulbIcon,
   Loader2Icon,
-  MicIcon,
   PaperclipIcon,
   PlusIcon,
   RocketIcon,
   SparklesIcon,
-  SquareIcon,
   TargetIcon,
   Undo2Icon,
   XIcon,
@@ -22,17 +22,20 @@ import {
 import { useSearchParams } from "next/navigation";
 import {
   useCallback,
+  useId,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ChangeEvent,
   type ComponentProps,
   type ClipboardEvent,
   type FormEvent,
   type KeyboardEvent,
 } from "react";
+import { flushSync } from "react-dom";
 import { toast } from "sonner";
 
 import {
@@ -41,7 +44,6 @@ import {
   PromptInputActionMenuContent,
   PromptInputActionMenuItem,
   PromptInputActionMenuTrigger,
-  PromptInputAttachment,
   PromptInputAttachments,
   PromptInputButton,
   PromptInputFooter,
@@ -68,20 +70,60 @@ import {
   DropdownMenuLabel,
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
+import type { Agent } from "@/core/agents/types";
 import { fetch } from "@/core/api/fetcher";
 import { useAuth } from "@/core/auth/AuthProvider";
 import { getBackendBaseURL } from "@/core/config";
+import {
+  buildConversationReferenceMetadata,
+  type ConversationReference,
+} from "@/core/conversation-references";
+import {
+  extensionMentionId,
+  MAX_EXTENSION_MENTIONS,
+} from "@/core/extensions/mentions";
+import { useConversationReferencesCapability } from "@/core/features/hooks";
 import { useI18n } from "@/core/i18n/hooks";
 import { polishInputDraft } from "@/core/input-polish/api";
-import { isHiddenFromUIMessage } from "@/core/messages/utils";
+import {
+  isHiddenFromUIMessage,
+  type FileInMessage,
+} from "@/core/messages/utils";
 import { useModels } from "@/core/models/hooks";
+import {
+  getReasoningEffortOptions,
+  getResolvedMode,
+  type InputMode,
+  isThinkingRequired,
+  type ReasoningEffortValue,
+  reasoningEffortForMode,
+  resolveReasoningEffort,
+  supportsThinking as modelSupportsThinking,
+} from "@/core/models/reasoning";
+import { attachProjectDocument } from "@/core/projects/api";
+import {
+  retireProjectAttachments,
+  useStagedProjectAttachments,
+} from "@/core/projects/composer-attach";
+import {
+  getThreadEffortOverride,
+  reconcileThreadEffort,
+  subscribe,
+} from "@/core/settings/store";
 import {
   buildReferenceMessageMetadata,
   type SidecarContext,
 } from "@/core/sidecar";
+import { parseSlashSkillReference } from "@/core/skills";
 import { useSkills } from "@/core/skills/hooks";
 import { DEFAULT_MAX_SUGGESTIONS } from "@/core/suggestions/api";
 import { useSuggestionsConfig } from "@/core/suggestions/hooks";
+import {
+  moveSuggestionTemplatePlaceholder,
+  moveSuggestionTemplatePlaceholderThroughEdits,
+  SuggestionTemplateEditHistory,
+  type SuggestionTemplatePlaceholder,
+} from "@/core/suggestions/placeholders";
 import type { AgentThreadContext, GoalState } from "@/core/threads";
 import { compactThreadContext } from "@/core/threads/api";
 import {
@@ -90,9 +132,11 @@ import {
   getSessionComposerDraftStorage,
   readComposerDraft,
   resolveComposerDraft,
+  retireSentComposerDraft,
   type ComposerDraft,
   writeComposerDraft,
 } from "@/core/threads/composer-draft";
+import type { RunInputMode } from "@/core/threads/run-inputs";
 import { threadTokenUsageQueryKey } from "@/core/threads/token-usage";
 import { textOfMessage } from "@/core/threads/utils";
 import {
@@ -103,28 +147,13 @@ import {
   type UploadLimits,
   type UploadLimitViolation,
 } from "@/core/uploads";
-import {
-  appendSpeechTranscript,
-  getSpeechRecognitionConstructor,
-  getSpeechRecognitionLanguage,
-  mapSpeechRecognitionError,
-  readSpeechRecognitionTranscript,
-  shouldRestartSpeechRecognition,
-  type BrowserSpeechRecognition,
-  type SpeechRecognitionErrorKind,
-} from "@/core/voice-input/speech-recognition";
-import { isIMEComposing } from "@/lib/ime";
+import { AttachmentUploadSession } from "@/core/uploads/attachment-upload-session";
+import { appendVoiceTranscript } from "@/core/voice-input/api";
+import { useVoiceInputCapability } from "@/core/voice-input/capability";
+import { useVoiceInput } from "@/core/voice-input/use-voice-input";
+import { isCompositionConfirmEnter, isIMEComposing } from "@/lib/ime";
 import { cn } from "@/lib/utils";
 
-import {
-  ModelSelector,
-  ModelSelectorContent,
-  ModelSelectorInput,
-  ModelSelectorItem,
-  ModelSelectorList,
-  ModelSelectorName,
-  ModelSelectorTrigger,
-} from "../ai-elements/model-selector";
 import { Suggestion, Suggestions } from "../ai-elements/suggestion";
 import {
   DropdownMenu,
@@ -133,6 +162,7 @@ import {
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu";
 
+import { InputAttachment } from "./input-attachment";
 import {
   abortGoalRequest,
   beginGoalRequest,
@@ -140,27 +170,62 @@ import {
   createGoalRequestState,
   findSuggestionTemplatePlaceholder,
   finishGoalRequest,
+  filterSkillsForAgent,
   getGoalObjectiveCounter,
   getInputSubmitAction,
-  getLeadingSlashSkillQuery,
-  getMatchingSkillSuggestions,
+  getLeadingSlashCommandQuery,
+  getMatchingSlashCommands,
   type GoalCommand,
   isAbortError,
   isCurrentGoalRequest,
   isGoalObjectiveTooLong,
   MAX_GOAL_OBJECTIVE_CHARS,
   readGoalResponseError,
-  type SlashSuggestion,
+  type SlashCommandSuggestion,
 } from "./input-box-helpers";
+import {
+  extensionMentionMetadata,
+  findUniqueTextOutsideReferences,
+  inlineReferences,
+  reconcileConversationReferences,
+  MAX_EXPLICIT_SKILLS,
+  REFERENCE_TRAILING_BREAK_ATTRIBUTE,
+  referenceToken,
+  readableReferences,
+  restoreReferenceLabels,
+  readReferenceEditor,
+  referenceCaret,
+  referenceSelection,
+  focusReferenceAt,
+  renderReferenceEditor,
+  selectReferenceForDeletion,
+} from "./mentions/inline-references";
+import {
+  MentionPicker,
+  type MentionPickerHandle,
+  type MentionSelection,
+} from "./mentions/mention-picker";
+import { getMentionQuery, type MentionQuery } from "./mentions/query";
 import { useThread } from "./messages/context";
 import { ModeHoverGuide } from "./mode-hover-guide";
+import {
+  ModelPicker,
+  ModelPickerContent,
+  ModelPickerTrigger,
+} from "./model-picker-content";
 import { ReferenceAttachmentSummary, useMaybeSidecar } from "./sidecar";
-import { SlashSkillChip } from "./slash-skill-chip";
+import { ToolApprovalMode } from "./tool-approval-mode";
 import { Tooltip } from "./tooltip";
-
-type InputMode = "flash" | "thinking" | "pro" | "ultra";
+import {
+  normalizeGoalStatusRead,
+  type GoalChangeKind,
+} from "./use-active-goal";
+import { VoiceInputButton, VoiceInputStatus } from "./voice-input-controls";
 
 const COMPOSER_DRAFT_SAVE_DELAY_MS = 300;
+
+/** A `/goal` request either saved, failed (toast shown), or went stale. */
+type GoalCommandResult = "saved" | "failed" | "stale";
 
 function focusContentEditableEnd(element: HTMLElement | null) {
   if (!element) {
@@ -202,19 +267,6 @@ function insertPlainTextAtSelection(container: HTMLElement, text: string) {
   return true;
 }
 
-function getResolvedMode(
-  mode: InputMode | undefined,
-  supportsThinking: boolean,
-): InputMode {
-  if (!supportsThinking && mode !== "flash") {
-    return "flash";
-  }
-  if (mode) {
-    return mode;
-  }
-  return supportsThinking ? "pro" : "flash";
-}
-
 function escapeXmlAttribute(value: string) {
   return value
     .replace(/&/g, "&amp;")
@@ -224,13 +276,12 @@ function escapeXmlAttribute(value: string) {
 }
 
 export type InputBoxSubmitOptions = {
+  attachmentUploads?: AttachmentUploadSession;
   additionalKwargs?: Record<string, unknown>;
   additionalInputMessages?: Message[];
+  /** Thread IDs attached through the conversation picker; sent as run context. */
+  conversationReferences?: string[];
   onSent?: () => void;
-};
-
-type VoiceRecognitionStartOptions = {
-  focusAfterStart?: boolean;
 };
 
 function buildHiddenConversationQuoteMessage({
@@ -291,25 +342,39 @@ export function InputBox({
   isWelcomeMode,
   threadId,
   draftThreadId = threadId,
+  projectId,
   draftAgentName,
   defaultModelName,
+  agentReasoning,
+  knowledgeScopeControl,
   initialValue,
   onContextChange,
   onFollowupsVisibilityChange,
   onGoalChange,
+  onPrepareThread,
+  onReferenceFileAttached,
   onSubmit,
+  onBusySubmit,
   onStop,
+  canStopStreaming = true,
+  canCreateRuns = true,
+  inputLocked = false,
+  agentSkillNames,
+  agentSkillsLoading = false,
   ...props
 }: Omit<ComponentProps<typeof PromptInput>, "onSubmit"> & {
   assistantId?: string | null;
   status?: ChatStatus;
   disabled?: boolean;
+  /** Prevent new input while retaining cancellation of a live run. */
+  inputLocked?: boolean;
   context: Omit<
     AgentThreadContext,
     "thread_id" | "is_plan_mode" | "thinking_enabled" | "subagent_enabled"
   > & {
     mode: "flash" | "thinking" | "pro" | "ultra" | undefined;
-    reasoning_effort?: "minimal" | "low" | "medium" | "high";
+    tool_approval_mode?: "ask" | "auto" | "full";
+    reasoning_effort?: ReasoningEffortValue;
   };
   extraHeader?: React.ReactNode;
   /**
@@ -320,7 +385,10 @@ export function InputBox({
   isWelcomeMode?: boolean;
   threadId: string;
   draftThreadId?: string;
+  projectId?: string | null;
   draftAgentName?: string | null;
+  agentSkillNames?: string[] | null;
+  agentSkillsLoading?: boolean;
   /**
    * The active custom agent's configured default model, if any. Used as the
    * auto-selection fallback so an agent chat honors the agent's own default
@@ -328,27 +396,88 @@ export function InputBox({
    * (issue #4336). ``null`` / undefined = no agent default → use models[0].
    */
   defaultModelName?: string | null;
+  agentReasoning?: Pick<Agent, "thinking_enabled" | "reasoning_effort"> | null;
+  /** Optional knowledge-scope control rendered directly after mode. */
+  knowledgeScopeControl?: React.ReactNode;
   initialValue?: string;
   onContextChange?: (
-    context: Omit<
-      AgentThreadContext,
-      "thread_id" | "is_plan_mode" | "thinking_enabled" | "subagent_enabled"
-    > & {
-      mode: "flash" | "thinking" | "pro" | "ultra" | undefined;
-      reasoning_effort?: "minimal" | "low" | "medium" | "high";
-    },
+    // Explicit selections contain only the fields changed by that action,
+    // never the whole thread-resolved context (which may override the account).
+    context: Partial<
+      Omit<
+        AgentThreadContext,
+        "thread_id" | "is_plan_mode" | "thinking_enabled" | "subagent_enabled"
+      > & {
+        mode: "flash" | "thinking" | "pro" | "ultra" | undefined;
+        reasoning_effort?: ReasoningEffortValue;
+      }
+    >,
+    options?: { automatic: boolean },
   ) => void;
   onFollowupsVisibilityChange?: (visible: boolean) => void;
-  onGoalChange?: (goal: GoalState | null) => void;
+  onGoalChange?: (goal: GoalState | null, kind: GoalChangeKind) => void;
+  /**
+   * Prepare a not-yet-materialized thread before a builtin command creates
+   * it server-side. The `/goal <condition>` PUT endpoint materializes a
+   * missing thread row itself, so a project-scoped new chat uses this to
+   * assign membership first — the later idempotent thread create would
+   * otherwise return that unassigned row without the project. Only runs for
+   * goal-set: status/clear never create a thread server-side. Rejecting
+   * aborts the command and keeps the composer's text for a retry.
+   */
+  onPrepareThread?: () => void | Promise<void>;
+  /** Move a prepared new project chat to its durable URL after file ingestion. */
+  onReferenceFileAttached?: () => void;
   onSubmit?: (
     message: PromptInputMessage,
     options?: InputBoxSubmitOptions,
   ) => void | Promise<void>;
   onStop?: () => void;
+  onBusySubmit?: (
+    text: string,
+    mode: RunInputMode,
+    files: File[],
+  ) => Promise<unknown>;
+  /**
+   * Whether the caller's role holds `runs:cancel` (RFC #4063 Phase 4).
+   * Defaults to true so callers that don't resolve permissions (pre-Phase-4
+   * backends, storybook) keep today's behavior; the Gateway route guard
+   * stays the enforcement point.
+   */
+  canStopStreaming?: boolean;
+  /**
+   * Whether the caller's role holds `runs:create` (RFC #4063 Phase 4).
+   * Defaults to true so callers that don't resolve permissions (pre-Phase-4
+   * backends, storybook) keep today's behavior; the Gateway route guard
+   * stays the enforcement point.
+   */
+  canCreateRuns?: boolean;
 }) {
   const { locale, t } = useI18n();
+  const [runInputMode, setRunInputMode] = useState<RunInputMode>("queue");
+  const [runInputSending, setRunInputSending] = useState(false);
+  const runInputInFlight = useRef(false);
+  const canSendBusyInput = !!onBusySubmit && canCreateRuns;
+  useEffect(() => setRunInputMode("queue"), [threadId]);
   const queryClient = useQueryClient();
   const searchParams = useSearchParams();
+  const mentionListId = useId();
+  const mentionPickerRef = useRef<MentionPickerHandle>(null);
+  const [activeMentionOption, setActiveMentionOption] = useState<
+    string | undefined
+  >();
+  const conversationCapability = useConversationReferencesCapability();
+  const [mentionQuery, setMentionQuery] = useState<MentionQuery | null>(null);
+  const [mentionButtonOpen, setMentionButtonOpen] = useState(false);
+  const [mentionBusy, setMentionBusy] = useState(false);
+  const [mentionPlacement, setMentionPlacement] = useState({
+    above: true,
+    maxHeight: 400,
+  });
+  const [mentionError, setMentionError] = useState<string | null>(null);
+  const mentionEpoch = useRef(0);
+  const mentionInFlight = useRef(false);
+  const dismissedMention = useRef<string | null>(null);
   const [modelDialogOpen, setModelDialogOpen] = useState(false);
   const { models } = useModels();
   const { user } = useAuth();
@@ -357,13 +486,220 @@ export function InputBox({
   const setTextInput = textInput.setInput;
   const sidecar = useMaybeSidecar();
   const attachmentParts = attachments.files;
+  // References belong to the draft and clear only when its send proceeds.
+  const [conversationReferences, setConversationReferences] = useState<
+    ConversationReference[]
+  >([]);
+
+  useLayoutEffect(() => {
+    mentionEpoch.current += 1;
+    mentionInFlight.current = false;
+    setMentionBusy(false);
+    setMentionQuery(null);
+    setMentionButtonOpen(false);
+    setMentionError(null);
+    return () => {
+      mentionEpoch.current += 1;
+    };
+  }, [threadId, projectId]);
   const removeAttachment = attachments.remove;
-  const { skills, isLoading: skillsLoading } = useSkills();
+  // Project documents attached from the shelf arrive already ingested
+  // thread-side (spec §9): the composer shows them as completed attachments
+  // and includes them in the next send without a re-upload. Staged only on
+  // attach success; the hook consumes the staged entry once per thread and
+  // keeps it across a Strict-Mode effect replay.
+  const [projectAttachments, setProjectAttachments] =
+    useStagedProjectAttachments(threadId);
+  const {
+    skills,
+    isLoading: skillsLoading,
+    isFetching: skillsFetching,
+    error: skillsError,
+    refetch: refetchSkills,
+  } = useSkills();
   const { data: uploadLimits } = useUploadLimits(threadId);
   const promptRootRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const inlineSkillTextRef = useRef<HTMLSpanElement | null>(null);
   const inlineSkillComposingRef = useRef(false);
+  const suggestionPlaceholderRef = useRef<{
+    draft: string;
+    placeholder: SuggestionTemplatePlaceholder;
+  } | null>(null);
+  const suggestionEditHistoryRef = useRef<{
+    editor: HTMLElement;
+    history: SuggestionTemplateEditHistory;
+  } | null>(null);
+  const unfinishedSuggestionSubmissions = useRef(new WeakSet<Event>());
+  const beforeSuggestionEditRef = useRef<
+    { start: number; end: number } | undefined
+  >(undefined);
+  const setSuggestionPlaceholder = useCallback(
+    (draft: string, placeholder?: SuggestionTemplatePlaceholder) => {
+      beforeSuggestionEditRef.current = undefined;
+      suggestionEditHistoryRef.current = null;
+      suggestionPlaceholderRef.current = placeholder
+        ? { draft, placeholder }
+        : null;
+    },
+    [],
+  );
+  const suggestionPlaceholderFor = useCallback((text: string) => {
+    const tracked = suggestionPlaceholderRef.current;
+    return tracked?.draft === text ? tracked.placeholder : undefined;
+  }, []);
+  const focusSuggestionPlaceholder = useCallback(
+    (draft: string, timing: "immediate" | "next-frame" = "next-frame") => {
+      const focus = () => {
+        const placeholder = suggestionPlaceholderFor(draft);
+        if (!placeholder) return;
+        const { start, end } = placeholder;
+        const textarea = textareaRef.current;
+        if (textarea?.value === draft) {
+          textarea.focus();
+          textarea.setSelectionRange(start, end);
+          return;
+        }
+        const inlineEditor = inlineSkillTextRef.current;
+        if (inlineEditor && readReferenceEditor(inlineEditor) === draft) {
+          focusReferenceAt(inlineEditor, start, end);
+        }
+      };
+      if (timing === "immediate") focus();
+      else requestAnimationFrame(focus);
+    },
+    [suggestionPlaceholderFor],
+  );
+  const rejectUnfinishedSuggestion = useCallback(
+    (draft: string): never => {
+      toast.warning(t.inputBox.suggestionPlaceholderRequired);
+      focusSuggestionPlaceholder(draft);
+      throw new Error("Suggestion template placeholder is unresolved.");
+    },
+    [focusSuggestionPlaceholder, t.inputBox.suggestionPlaceholderRequired],
+  );
+  const updateSuggestionPlaceholder = useCallback(
+    (text: string, selection?: { start: number; end: number }) => {
+      if (suggestionEditHistoryRef.current?.history.draft !== text) {
+        suggestionEditHistoryRef.current = null;
+      }
+      const tracked = suggestionPlaceholderRef.current;
+      if (!tracked || (tracked.draft === text && !selection)) return;
+      const placeholder = moveSuggestionTemplatePlaceholder(
+        tracked.placeholder,
+        tracked.draft,
+        text,
+        selection,
+      );
+      suggestionPlaceholderRef.current = placeholder
+        ? { draft: text, placeholder }
+        : null;
+    },
+    [],
+  );
+  useLayoutEffect(() => {
+    // Programmatic edits such as adding a reference also change the draft.
+    updateSuggestionPlaceholder(textInput.value);
+  }, [textInput.value, updateSuggestionPlaceholder]);
+  const composerSelection = useCallback((target: EventTarget | null) => {
+    const textarea = textareaRef.current;
+    if (textarea && target === textarea) {
+      return { start: textarea.selectionStart, end: textarea.selectionEnd };
+    }
+    const inlineEditor = inlineSkillTextRef.current;
+    return inlineEditor && target === inlineEditor
+      ? referenceSelection(inlineEditor)
+      : undefined;
+  }, []);
+  useEffect(() => {
+    const root = promptRootRef.current;
+    if (!root) return;
+    const captureSelection = (event: Event) => {
+      if (
+        !suggestionPlaceholderRef.current &&
+        !suggestionEditHistoryRef.current
+      )
+        return;
+      beforeSuggestionEditRef.current = composerSelection(event.target);
+    };
+    root.addEventListener("beforeinput", captureSelection);
+    return () => root.removeEventListener("beforeinput", captureSelection);
+  }, [composerSelection]);
+  const composerCaretRef = useRef(0);
+  const inlineRefs = useMemo(
+    () => inlineReferences(textInput.value),
+    [textInput.value],
+  );
+  const hasInlineReferences = inlineRefs.length > 0;
+  const conversationReferencesUnavailable =
+    (!conversationCapability.isSuccess || conversationCapability.isLoading) &&
+    inlineRefs.some((ref) => ref.kind === "conversation");
+  const reconciledConversations = useMemo(
+    () =>
+      reconcileConversationReferences(
+        textInput.value,
+        conversationReferences,
+        {
+          enabled: conversationCapability.enabled,
+          maxReferences: conversationCapability.maxReferences,
+          isLoading: conversationCapability.isLoading,
+          isSuccess: conversationCapability.isSuccess,
+        },
+        threadId,
+      ),
+    [
+      textInput.value,
+      conversationReferences,
+      conversationCapability.enabled,
+      conversationCapability.maxReferences,
+      conversationCapability.isLoading,
+      conversationCapability.isSuccess,
+      threadId,
+    ],
+  );
+  useEffect(() => {
+    const { text, edits } = reconciledConversations;
+    if (text === textInput.value) return;
+    const placeholder = suggestionPlaceholderFor(textInput.value);
+    if (placeholder) {
+      setSuggestionPlaceholder(
+        text,
+        moveSuggestionTemplatePlaceholderThroughEdits(placeholder, edits),
+      );
+    }
+    setTextInput(text);
+  }, [
+    reconciledConversations,
+    setSuggestionPlaceholder,
+    setTextInput,
+    suggestionPlaceholderFor,
+    textInput.value,
+  ]);
+  const [inlineEditorActive, setInlineEditorActive] = useState(false);
+  const projectReferenceCache = useRef(
+    new Map<string, (typeof projectAttachments)[number]>(),
+  );
+  const conversationReferenceCache = useRef(
+    new Map<string, ConversationReference>(),
+  );
+  useLayoutEffect(() => {
+    projectReferenceCache.current.clear();
+    setInlineEditorActive(false);
+  }, [threadId, user?.id]);
+  useLayoutEffect(() => {
+    for (const attachment of projectAttachments) {
+      if (attachment.source_document_id)
+        projectReferenceCache.current.set(
+          attachment.source_document_id,
+          attachment,
+        );
+    }
+  }, [projectAttachments]);
+  useLayoutEffect(() => {
+    for (const reference of conversationReferences)
+      conversationReferenceCache.current.set(reference.threadId, reference);
+  }, [conversationReferences]);
+  const inlineCompositionEndedAt = useRef(-Infinity);
   const goalRequestStateRef = useRef(createGoalRequestState());
   const compactRequestStateRef = useRef(createGoalRequestState());
   const inputPolishRequestRef = useRef<{
@@ -373,26 +709,29 @@ export function InputBox({
     controller: null,
     sequence: 0,
   });
-  const voiceRecognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const voiceBaseTextRef = useRef("");
-  const voiceLatestTextRef = useRef("");
-  const voiceLastErrorKindRef = useRef<SpeechRecognitionErrorKind | null>(null);
-  const voiceStopRequestedRef = useRef(false);
-  const voiceRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
-    null,
-  );
-  const startVoiceRecognitionRef = useRef<
-    ((options?: VoiceRecognitionStartOptions) => boolean) | null
-  >(null);
   const promptHistoryIndexRef = useRef<number | null>(null);
   const promptHistoryDraftRef = useRef("");
-  const pendingDraftSubmissionKeyRef = useRef<string | null>(null);
+  const pendingDraftSubmissionRef = useRef<{
+    key: string;
+    text: string;
+    skillName: string | null;
+  } | null>(null);
+  const acceptedDraftRef = useRef<{
+    key: string;
+    text: string;
+    skillName: string | null;
+  } | null>(null);
   const latestDraftRef = useRef<{
     key: string;
-    draft: { text: string; skillName: string | null };
+    draft: ComposerDraft;
   } | null>(null);
   const draftSaveTimerRef = useRef<number | null>(null);
   const draftSaveGenerationRef = useRef(0);
+  // Bumped whenever the composer stops showing a conversation (switch or
+  // unmount). A send's onSent can arrive after an attachment upload, when
+  // the composer that sent it shows another conversation or is gone.
+  const composerLifetimeRef = useRef(0);
 
   const [followups, setFollowups] = useState<string[]>([]);
   const { data: suggestionsConfig } = useSuggestionsConfig();
@@ -403,17 +742,15 @@ export function InputBox({
   const [followupsHidden, setFollowupsHidden] = useState(false);
   const [followupsLoading, setFollowupsLoading] = useState(false);
   const [polishingInput, setPolishingInput] = useState(false);
-  const [voiceListening, setVoiceListening] = useState(false);
   const [inputPolishUndo, setInputPolishUndo] = useState<{
     originalText: string;
     rewrittenText: string;
+    suggestionPlaceholder?: SuggestionTemplatePlaceholder;
   } | null>(null);
   const [textareaFocused, setTextareaFocused] = useState(false);
-  const [skillSuggestionIndex, setSkillSuggestionIndex] = useState(0);
-  const [selectedSlashSkill, setSelectedSlashSkill] =
-    useState<SlashSuggestion | null>(null);
+  const [commandSuggestionIndex, setCommandSuggestionIndex] = useState(0);
   const [hydratedDraftKey, setHydratedDraftKey] = useState<string | null>(null);
-  const [dismissedSkillSuggestionValue, setDismissedSkillSuggestionValue] =
+  const [dismissedCommandSuggestionValue, setDismissedCommandSuggestionValue] =
     useState<string | null>(null);
   const lastGeneratedForAiIdRef = useRef<string | null>(null);
   const wasStreamingRef = useRef(false);
@@ -422,73 +759,59 @@ export function InputBox({
   const stoppedByUserRef = useRef(false);
   const messagesRef = useRef(thread.messages);
 
-  const clearVoiceRestartTimer = useCallback(() => {
-    if (voiceRestartTimerRef.current === null) {
-      return;
-    }
-    clearTimeout(voiceRestartTimerRef.current);
-    voiceRestartTimerRef.current = null;
-  }, []);
-
-  const cleanupVoiceRecognition = useCallback(
-    (
-      recognition: BrowserSpeechRecognition | null,
-      options: { keepListening?: boolean } = {},
-    ) => {
-      clearVoiceRestartTimer();
-      if (!recognition) {
-        if (!options.keepListening) {
-          voiceLastErrorKindRef.current = null;
-          voiceStopRequestedRef.current = false;
-          setVoiceListening(false);
-        }
-        return;
-      }
-      recognition.onend = null;
-      recognition.onerror = null;
-      recognition.onresult = null;
-      if (voiceRecognitionRef.current === recognition) {
-        voiceRecognitionRef.current = null;
-      }
-      if (!options.keepListening) {
-        voiceLastErrorKindRef.current = null;
-        voiceStopRequestedRef.current = false;
-        setVoiceListening(false);
-      }
-    },
-    [clearVoiceRestartTimer],
+  const voiceCapability = useVoiceInputCapability(
+    user?.id,
+    !isMock && canCreateRuns,
   );
-
-  const abortVoiceInput = useCallback(() => {
-    const recognition = voiceRecognitionRef.current;
-    voiceStopRequestedRef.current = true;
-    if (!recognition) {
-      cleanupVoiceRecognition(null);
-      return;
-    }
-    cleanupVoiceRecognition(recognition);
-    try {
-      recognition.abort();
-    } catch {
-      // Browser implementations can throw when the recognizer already ended.
-    }
-  }, [cleanupVoiceRecognition]);
+  const {
+    phase: voicePhase,
+    supported: voiceInputSupported,
+    start: startVoiceInput,
+    stop: stopVoiceInput,
+    abort: abortVoiceInput,
+  } = useVoiceInput({
+    enabled: voiceCapability !== null,
+    scope: `${user?.id ?? ""}:${threadId}:${projectId ?? ""}`,
+    maxBytes: voiceCapability?.max_audio_bytes ?? 0,
+    maxSeconds: voiceCapability?.max_duration_seconds ?? 0,
+    onTranscript: (transcript) => {
+      textInput.setInput(
+        appendVoiceTranscript(voiceBaseTextRef.current, transcript),
+      );
+    },
+    onError: (code) => {
+      const messages = {
+        permission_denied: t.inputBox.voiceInputPermissionDenied,
+        microphone_unavailable: t.inputBox.voiceInputMicrophoneUnavailable,
+        unsupported: t.inputBox.voiceInputUnsupported,
+        too_large: t.inputBox.voiceInputTooLarge,
+        unavailable: t.inputBox.voiceInputUnavailable,
+        no_speech: t.inputBox.voiceInputNoSpeech,
+        failed: t.inputBox.voiceInputFailed,
+      };
+      toast.error(messages[code]);
+    },
+  });
+  const voiceListening = voicePhase !== "idle";
+  useLayoutEffect(() => {
+    // Reference pickers and history can edit the draft without a typing event.
+    if (voiceListening && textInput.value !== voiceBaseTextRef.current)
+      abortVoiceInput();
+  }, [abortVoiceInput, textInput.value, voiceListening]);
 
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [pendingSuggestion, setPendingSuggestion] = useState<string | null>(
     null,
   );
-  const builtinSlashCommands = useMemo<SlashSuggestion[]>(
+  const builtinSlashCommands = useMemo<SlashCommandSuggestion[]>(
     () => [
       {
         name: "goal",
         description: t.inputBox.goalCommandDescription,
-        kind: "builtin",
       },
       {
         name: "compact",
         description: t.inputBox.compactCommandDescription,
-        kind: "builtin",
       },
     ],
     [t.inputBox.compactCommandDescription, t.inputBox.goalCommandDescription],
@@ -554,6 +877,11 @@ export function InputBox({
     uploadLimits,
   ]);
 
+  const threadEffort = useSyncExternalStore(
+    subscribe,
+    () => getThreadEffortOverride(threadId),
+    () => undefined,
+  );
   useEffect(() => {
     if (models.length === 0) {
       return;
@@ -566,20 +894,43 @@ export function InputBox({
       ? models.find((m) => m.name === defaultModelName)
       : undefined;
     const fallbackModel = currentModel ?? agentDefaultModel ?? models[0]!;
-    const supportsThinking = fallbackModel.supports_thinking ?? false;
+    if (threadEffort && typeof context.model_name === "string") {
+      reconcileThreadEffort(threadId, context.model_name, fallbackModel);
+    }
     const nextModelName = fallbackModel.name;
-    const nextMode = getResolvedMode(context.mode, supportsThinking);
+    const nextMode = getResolvedMode(context.mode, fallbackModel);
+    // A remembered effort may not exist in this model's contract (issue #5073);
+    // map it through the aliases / default instead of sending it verbatim.
+    const nextEffort = resolveReasoningEffort(
+      fallbackModel,
+      context.reasoning_effort,
+    );
 
-    if (context.model_name === nextModelName && context.mode === nextMode) {
+    if (
+      context.model_name === nextModelName &&
+      context.mode === nextMode &&
+      context.reasoning_effort === nextEffort
+    ) {
       return;
     }
 
-    onContextChange?.({
-      ...context,
-      model_name: nextModelName,
-      mode: nextMode,
-    });
-  }, [context, models, defaultModelName, onContextChange]);
+    onContextChange?.(
+      {
+        ...context,
+        model_name: nextModelName,
+        mode: nextMode,
+        reasoning_effort: nextEffort,
+      },
+      { automatic: true },
+    );
+  }, [
+    context,
+    models,
+    defaultModelName,
+    onContextChange,
+    threadId,
+    threadEffort,
+  ]);
 
   const selectedModel = useMemo(() => {
     if (models.length === 0) {
@@ -591,13 +942,88 @@ export function InputBox({
   const resolvedModelName = selectedModel?.name;
 
   const supportThinking = useMemo(
-    () => selectedModel?.supports_thinking ?? false,
+    () => modelSupportsThinking(selectedModel),
     [selectedModel],
   );
 
-  const supportReasoningEffort = useMemo(
-    () => selectedModel?.supports_reasoning_effort ?? false,
+  const thinkingRequired = useMemo(
+    () => isThinkingRequired(selectedModel),
     [selectedModel],
+  );
+
+  // Effort choices come from the model's reasoning contract (issue #5073), so
+  // a provider that only accepts e.g. low/high/max never sees a generic value.
+  const reasoningEffortOptions = useMemo(
+    () => getReasoningEffortOptions(selectedModel),
+    [selectedModel],
+  );
+
+  const supportReasoningEffort = reasoningEffortOptions.length > 0;
+  const thinkingForRun =
+    thinkingRequired ||
+    (supportThinking &&
+      (agentReasoning?.thinking_enabled ?? context.mode !== "flash"));
+
+  const effectiveReasoningEffort = useMemo(
+    () =>
+      resolveReasoningEffort(
+        selectedModel,
+        threadEffort ??
+          agentReasoning?.reasoning_effort ??
+          context.reasoning_effort ??
+          reasoningEffortForMode(context.mode ?? "pro", selectedModel),
+      ),
+    [
+      threadEffort,
+      agentReasoning?.reasoning_effort,
+      context.mode,
+      context.reasoning_effort,
+      selectedModel,
+    ],
+  );
+
+  const reasoningEffortLabel = useCallback(
+    (effort: string | undefined) => {
+      switch (effort) {
+        case "minimal":
+          return t.inputBox.reasoningEffortMinimal;
+        case "low":
+          return t.inputBox.reasoningEffortLow;
+        case "medium":
+          return t.inputBox.reasoningEffortMedium;
+        case "high":
+          return t.inputBox.reasoningEffortHigh;
+        case "xhigh":
+          return t.inputBox.reasoningEffortXhigh;
+        case "max":
+          return t.inputBox.reasoningEffortMax;
+        default:
+          return effort ?? "";
+      }
+    },
+    [t],
+  );
+
+  const reasoningEffortDescription = useCallback(
+    (effort: string) => {
+      switch (effort) {
+        case "minimal":
+          return t.inputBox.reasoningEffortMinimalDescription;
+        case "low":
+          return t.inputBox.reasoningEffortLowDescription;
+        case "medium":
+          return t.inputBox.reasoningEffortMediumDescription;
+        case "high":
+          return t.inputBox.reasoningEffortHighDescription;
+        case "xhigh":
+          return t.inputBox.reasoningEffortXhighDescription;
+        case "max":
+          return t.inputBox.reasoningEffortMaxDescription;
+        default:
+          return null;
+      }
+    },
+    [t],
   );
 
   const draftKey = useMemo(
@@ -611,12 +1037,37 @@ export function InputBox({
       }),
     [context.agent_name, draftAgentName, draftThreadId, user?.id],
   );
+  // A different draft owns a fresh cache, even when its files have the same names.
+  const attachmentUploads = useMemo(
+    () => new AttachmentUploadSession(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [draftKey],
+  );
+  useLayoutEffect(() => {
+    attachmentUploads.activate();
+    return () => attachmentUploads.deactivate();
+  }, [attachmentUploads]);
+  const agentScopedSkills = useMemo(
+    () =>
+      agentSkillsLoading ? [] : filterSkillsForAgent(skills, agentSkillNames),
+    [agentSkillNames, agentSkillsLoading, skills],
+  );
+  const mentionSkills = useMemo(
+    () =>
+      agentScopedSkills.filter(
+        (skill) =>
+          parseSlashSkillReference(`/${skill.name}`)?.name === skill.name,
+      ),
+    [agentScopedSkills],
+  );
   const enabledSkillNames = useMemo(
     () =>
       new Set(
-        skills.filter((skill) => skill.enabled).map((skill) => skill.name),
+        mentionSkills
+          .filter((skill) => skill.enabled)
+          .map((skill) => skill.name),
       ),
-    [skills],
+    [mentionSkills],
   );
   const cancelDraftSaveTimer = useCallback(() => {
     if (draftSaveTimerRef.current === null) {
@@ -631,17 +1082,52 @@ export function InputBox({
   }, [cancelDraftSaveTimer]);
   const scheduleDraftSave = useCallback(
     (draft: ComposerDraft, key = draftKey) => {
+      // An accepted attachment send keeps its text visible until its submit
+      // resolves. Reference cleanup can rerun this effect meanwhile; do not
+      // resurrect the accepted snapshot. Actual input edits release it, even
+      // for identical text.
+      const accepted = acceptedDraftRef.current;
+      if (
+        accepted?.key === key &&
+        accepted.text === draft.text &&
+        accepted.skillName === draft.skillName
+      )
+        return null;
+      if (accepted?.key === key && !draft.text && !draft.skillName) {
+        acceptedDraftRef.current = null;
+      }
       if (
         !draft.text &&
         !draft.skillName &&
-        pendingDraftSubmissionKeyRef.current === key
+        pendingDraftSubmissionRef.current?.key === key
       ) {
         return null;
       }
-      if (draft.text || draft.skillName) {
-        pendingDraftSubmissionKeyRef.current = null;
+      const pending = pendingDraftSubmissionRef.current;
+      if (
+        pending?.key === key &&
+        (draft.text !== pending.text || draft.skillName !== pending.skillName)
+      ) {
+        pendingDraftSubmissionRef.current = null;
       }
 
+      const reconciled = reconcileConversationReferences(
+        draft.text,
+        conversationReferences,
+        conversationCapability,
+        threadId,
+      );
+      draft = {
+        ...draft,
+        text: reconciled.text,
+        conversationReferences: reconciled.references,
+        suggestionPlaceholder:
+          suggestionPlaceholderFor(reconciled.text) ??
+          moveSuggestionTemplatePlaceholderThroughEdits(
+            suggestionPlaceholderFor(draft.text),
+            reconciled.edits,
+          ),
+      };
       latestDraftRef.current = { key, draft };
       cancelDraftSaveTimer();
       draftSaveGenerationRef.current += 1;
@@ -659,7 +1145,14 @@ export function InputBox({
       draftSaveTimerRef.current = timer;
       return timer;
     },
-    [cancelDraftSaveTimer, draftKey],
+    [
+      cancelDraftSaveTimer,
+      draftKey,
+      suggestionPlaceholderFor,
+      conversationReferences,
+      conversationCapability,
+      threadId,
+    ],
   );
   const flushLatestDraft = useCallback(
     (expectedKey?: string) => {
@@ -703,17 +1196,37 @@ export function InputBox({
   }, [thread.messages]);
 
   useLayoutEffect(() => {
+    composerLifetimeRef.current += 1;
+    setSuggestionPlaceholder("");
     promptHistoryIndexRef.current = null;
     promptHistoryDraftRef.current = "";
     setTextInput("");
-    setSelectedSlashSkill(null);
+    conversationReferenceCache.current.clear();
+    setConversationReferences([]);
+    setMentionQuery(null);
+    setMentionButtonOpen(false);
+    setMentionError(null);
+    setMentionBusy(false);
+    mentionInFlight.current = false;
+    mentionEpoch.current += 1;
     setInputPolishUndo(null);
     setHydratedDraftKey(null);
-    pendingDraftSubmissionKeyRef.current = null;
+    pendingDraftSubmissionRef.current = null;
+    acceptedDraftRef.current = null;
     latestDraftRef.current = null;
     invalidateDraftSaveTimer();
-    return () => flushLatestDraft(draftKey);
-  }, [draftKey, flushLatestDraft, invalidateDraftSaveTimer, setTextInput]);
+    return () => {
+      composerLifetimeRef.current += 1;
+      mentionEpoch.current += 1;
+      flushLatestDraft(draftKey);
+    };
+  }, [
+    draftKey,
+    flushLatestDraft,
+    invalidateDraftSaveTimer,
+    setSuggestionPlaceholder,
+    setTextInput,
+  ]);
 
   useLayoutEffect(() => {
     const handlePageHide = () => flushLatestDraft();
@@ -722,7 +1235,7 @@ export function InputBox({
   }, [flushLatestDraft]);
 
   useEffect(() => {
-    if (skillsLoading || hydratedDraftKey === draftKey) {
+    if (skillsLoading || agentSkillsLoading || hydratedDraftKey === draftKey) {
       return;
     }
 
@@ -739,29 +1252,59 @@ export function InputBox({
     }
 
     const resolvedDraft = resolveComposerDraft(savedDraft, enabledSkillNames);
-    setTextInput(resolvedDraft.text);
-    const restoredSkill = resolvedDraft.skillName
-      ? skills.find(
-          (skill) => skill.enabled && skill.name === resolvedDraft.skillName,
-        )
-      : undefined;
-    setSelectedSlashSkill(
-      restoredSkill
-        ? {
-            name: restoredSkill.name,
-            description: restoredSkill.description,
-            kind: "skill",
-          }
-        : null,
+    const restoredText =
+      resolvedDraft.skillName &&
+      !inlineReferences(resolvedDraft.text).some(
+        (ref) => ref.kind === "skill" && ref.id === resolvedDraft.skillName,
+      )
+        ? referenceToken(
+            "skill",
+            resolvedDraft.skillName,
+            resolvedDraft.skillName,
+          ) + (resolvedDraft.text ? ` ${resolvedDraft.text}` : "")
+        : resolvedDraft.text;
+    setConversationReferences(savedDraft.conversationReferences ?? []);
+    const existingReferences = inlineReferences(restoredText);
+    const legacyReferences = (savedDraft.conversationReferences ?? []).filter(
+      (ref) =>
+        !existingReferences.some(
+          (item) => item.kind === "conversation" && item.id === ref.threadId,
+        ),
     );
+    const draftText =
+      legacyReferences
+        .map(
+          (ref) =>
+            referenceToken("conversation", ref.threadId, ref.title) + " ",
+        )
+        .join("") + restoredText;
+    // Draft restoration can finish after the user starts browsing history.
+    promptHistoryIndexRef.current = null;
+    promptHistoryDraftRef.current = "";
+    setSuggestionPlaceholder(
+      draftText,
+      moveSuggestionTemplatePlaceholderThroughEdits(
+        savedDraft.suggestionPlaceholder,
+        [
+          {
+            start: 0,
+            end: 0,
+            delta: draftText.length - savedDraft.text.length,
+          },
+        ],
+      ),
+    );
+    setTextInput(draftText);
     setHydratedDraftKey(draftKey);
   }, [
     draftKey,
     enabledSkillNames,
     hydratedDraftKey,
     initialValue,
+    setSuggestionPlaceholder,
     setTextInput,
-    skills,
+    agentScopedSkills,
+    agentSkillsLoading,
     skillsLoading,
     textInput.value,
   ]);
@@ -773,8 +1316,7 @@ export function InputBox({
 
     const draft: ComposerDraft = {
       text: textInput.value ?? "",
-      skillName:
-        selectedSlashSkill?.kind === "skill" ? selectedSlashSkill.name : null,
+      skillName: null,
     };
     const timer = scheduleDraftSave(draft, draftKey);
     return () => {
@@ -786,13 +1328,7 @@ export function InputBox({
         draftSaveTimerRef.current = null;
       }
     };
-  }, [
-    draftKey,
-    hydratedDraftKey,
-    scheduleDraftSave,
-    selectedSlashSkill,
-    textInput.value,
-  ]);
+  }, [draftKey, hydratedDraftKey, scheduleDraftSave, textInput.value]);
 
   useEffect(() => {
     const goalRequestState = goalRequestStateRef.current;
@@ -814,6 +1350,11 @@ export function InputBox({
     return () => abortInputPolishRequest();
   }, [abortInputPolishRequest, threadId]);
 
+  useLayoutEffect(() => {
+    // Draft changes made by composer actions also invalidate a pending rewrite.
+    if (inputPolishRequestRef.current.controller) abortInputPolishRequest();
+  }, [abortInputPolishRequest, draftKey, textInput.value]);
+
   useEffect(() => {
     const currentIndex = promptHistoryIndexRef.current;
     if (currentIndex !== null && currentIndex >= promptHistory.length) {
@@ -831,11 +1372,17 @@ export function InputBox({
       if (!model) {
         return;
       }
+      const mode = getResolvedMode(context.mode, model);
+      const reasoning_effort = resolveReasoningEffort(
+        model,
+        context.reasoning_effort,
+      );
       onContextChange?.({
-        ...context,
         model_name,
-        mode: getResolvedMode(context.mode, model.supports_thinking ?? false),
-        reasoning_effort: context.reasoning_effort,
+        ...(mode !== context.mode ? { mode } : {}),
+        ...(reasoning_effort !== context.reasoning_effort
+          ? { reasoning_effort }
+          : {}),
       });
       setModelDialogOpen(false);
     },
@@ -847,39 +1394,38 @@ export function InputBox({
       if (disabled || polishingInput) {
         return;
       }
+      const nextMode = getResolvedMode(mode, selectedModel);
       onContextChange?.({
-        ...context,
-        mode: getResolvedMode(mode, supportThinking),
-        reasoning_effort:
-          mode === "ultra"
-            ? "high"
-            : mode === "pro"
-              ? "medium"
-              : mode === "thinking"
-                ? "low"
-                : "minimal",
+        mode: nextMode,
+        reasoning_effort: reasoningEffortForMode(nextMode, selectedModel),
       });
     },
-    [disabled, onContextChange, context, polishingInput, supportThinking],
+    [disabled, onContextChange, polishingInput, selectedModel],
   );
 
   const handleReasoningEffortSelect = useCallback(
-    (effort: "minimal" | "low" | "medium" | "high") => {
+    (effort: ReasoningEffortValue) => {
       if (disabled || polishingInput) {
         return;
       }
       onContextChange?.({
-        ...context,
         reasoning_effort: effort,
       });
     },
-    [disabled, onContextChange, context, polishingInput],
+    [disabled, onContextChange, polishingInput],
   );
 
   const handleGoalCommand = useCallback(
-    async (command: GoalCommand): Promise<boolean> => {
+    async (command: GoalCommand): Promise<GoalCommandResult> => {
       const request = beginGoalRequest(goalRequestStateRef.current, threadId);
       const signal = request.controller.signal;
+      // A 409 means a run this tab is not streaming is still in flight.
+      const requestError = async (response: Response) =>
+        new Error(
+          response.status === 409
+            ? t.inputBox.goalBar.busy
+            : await readGoalResponseError(response),
+        );
       try {
         let goal: GoalState | null = null;
         if (command.kind === "status") {
@@ -890,11 +1436,11 @@ export function InputBox({
             { method: "GET", signal },
           );
           if (!response.ok) {
-            throw new Error(await readGoalResponseError(response));
+            throw await requestError(response);
           }
-          goal =
-            ((await response.json()) as { goal?: GoalState | null }).goal ??
-            null;
+          goal = normalizeGoalStatusRead(
+            ((await response.json()) as { goal?: unknown }).goal,
+          );
           if (
             !isCurrentGoalRequest(
               goalRequestStateRef.current,
@@ -902,7 +1448,7 @@ export function InputBox({
               threadId,
             )
           ) {
-            return false;
+            return "stale";
           }
           const objective = goal?.objective;
           toast.info(
@@ -912,7 +1458,7 @@ export function InputBox({
                 t.inputBox.goalActive.replace("{goal}", () => objective)
               : t.inputBox.goalNone,
           );
-          onGoalChange?.(goal);
+          onGoalChange?.(goal, "status");
         } else if (command.kind === "clear") {
           const response = await fetch(
             `${getBackendBaseURL()}/api/threads/${encodeURIComponent(
@@ -921,7 +1467,7 @@ export function InputBox({
             { method: "DELETE", signal },
           );
           if (!response.ok) {
-            throw new Error(await readGoalResponseError(response));
+            throw await requestError(response);
           }
           if (
             !isCurrentGoalRequest(
@@ -930,10 +1476,10 @@ export function InputBox({
               threadId,
             )
           ) {
-            return false;
+            return "stale";
           }
           toast.success(t.inputBox.goalCleared);
-          onGoalChange?.(null);
+          onGoalChange?.(null, "clear");
         } else {
           const response = await fetch(
             `${getBackendBaseURL()}/api/threads/${encodeURIComponent(
@@ -947,7 +1493,7 @@ export function InputBox({
             },
           );
           if (!response.ok) {
-            throw new Error(await readGoalResponseError(response));
+            throw await requestError(response);
           }
           goal =
             ((await response.json()) as { goal?: GoalState | null }).goal ??
@@ -959,24 +1505,24 @@ export function InputBox({
               threadId,
             )
           ) {
-            return false;
+            return "stale";
           }
           toast.success(t.inputBox.goalSet);
-          onGoalChange?.(goal);
+          onGoalChange?.(goal, "set");
         }
         textInput.setInput("");
-        return true;
+        return "saved";
       } catch (error) {
         if (
           isAbortError(error) ||
           !isCurrentGoalRequest(goalRequestStateRef.current, request, threadId)
         ) {
-          return false;
+          return "stale";
         }
         toast.error(
           error instanceof Error ? error.message : t.inputBox.goalFailed,
         );
-        return false;
+        return "failed";
       } finally {
         finishGoalRequest(goalRequestStateRef.current, request);
       }
@@ -984,6 +1530,7 @@ export function InputBox({
     [
       onGoalChange,
       t.inputBox.goalActive,
+      t.inputBox.goalBar.busy,
       t.inputBox.goalCleared,
       t.inputBox.goalFailed,
       t.inputBox.goalNone,
@@ -1066,21 +1613,6 @@ export function InputBox({
         reportUploadLimitViolations(uploadValidation.violations);
         return Promise.reject(new Error("Attachment limits exceeded."));
       }
-      const placeholder = findSuggestionTemplatePlaceholder(message.text);
-      if (placeholder) {
-        toast.warning(t.inputBox.suggestionPlaceholderRequired);
-        requestAnimationFrame(() => {
-          const textarea = textareaRef.current;
-          if (!textarea) {
-            return;
-          }
-          textarea.focus();
-          textarea.setSelectionRange(placeholder.start, placeholder.end);
-        });
-        return Promise.reject(
-          new Error("Suggestion template placeholder is unresolved."),
-        );
-      }
       promptHistoryIndexRef.current = null;
       promptHistoryDraftRef.current = "";
       setInputPolishUndo(null);
@@ -1090,11 +1622,93 @@ export function InputBox({
       const quotes = sidecar?.conversationQuotes ?? [];
       const quoteIds = quotes.map((quote) => quote.id);
       const quoteContexts = quotes.map((quote) => quote.context);
-      pendingDraftSubmissionKeyRef.current = draftKey;
+      const currentReferences = inlineReferences(textInput.value);
+      if (
+        (!conversationCapability.isSuccess ||
+          conversationCapability.isLoading) &&
+        currentReferences.some((ref) => ref.kind === "conversation")
+      ) {
+        return Promise.reject(
+          new Error(
+            "Conversation capability is not available. Retry discovery before sending.",
+          ),
+        );
+      }
+      const reconciledDraft = reconcileConversationReferences(
+        textInput.value,
+        conversationReferences,
+        conversationCapability,
+        threadId,
+      );
+      const activeConversations = reconciledDraft.references;
+      const referenceIds = activeConversations.map(
+        (reference) => reference.threadId,
+      );
+      // Project-shelf attachments are already ingested thread-side (§9):
+      // they join ``additional_kwargs.files`` as completed uploads without a
+      // re-upload, and merge with any files uploaded in this send
+      // (buildThreadSubmitMessages concatenates the two lists).
+      const stagedFiles: FileInMessage[] = projectAttachments
+        .filter(
+          (file) =>
+            !file.source_document_id ||
+            currentReferences.some(
+              (ref) =>
+                ref.kind === "file" && ref.id === file.source_document_id,
+            ),
+        )
+        .map((attachment) => ({
+          filename: attachment.filename,
+          size: attachment.size_bytes,
+          path: attachment.virtual_path,
+          status: "uploaded" as const,
+        }));
+      const skillReferences = [
+        ...new Set(
+          currentReferences
+            .filter((ref) => ref.kind === "skill")
+            .map((ref) => ref.id),
+        ),
+      ];
+      if (skillReferences.length > MAX_EXPLICIT_SKILLS) {
+        toast.warning(t.inputBox.mentionMultipleSkills);
+        return Promise.reject(new Error("Too many skill references."));
+      }
+      const extensionMetadata = extensionMentionMetadata(textInput.value);
+      if (
+        (extensionMetadata.extension_mentions?.length ?? 0) >
+        MAX_EXTENSION_MENTIONS
+      ) {
+        toast.warning(t.inputBox.mentionExtensionsLimit);
+        return Promise.reject(new Error("Too many extension mentions"));
+      }
+      pendingDraftSubmissionRef.current = {
+        key: draftKey,
+        text: textInput.value,
+        skillName: null,
+      };
+      // What this send carries, so a late onSent retires only that.
+      const sendingLifetime = composerLifetimeRef.current;
+      const sentDraftTexts = [textInput.value, reconciledDraft.text];
+      const sentAttachmentPaths = new Set(
+        projectAttachments.map((attachment) => attachment.virtual_path),
+      );
+      const additionalKwargs = {
+        ...extensionMetadata,
+        ...(skillReferences.length
+          ? { skill_references: skillReferences }
+          : {}),
+        ...(quotes.length ? buildReferenceMessageMetadata(quoteContexts) : {}),
+        ...(referenceIds.length
+          ? buildConversationReferenceMetadata(activeConversations)
+          : {}),
+        ...(stagedFiles.length > 0 ? { files: stagedFiles } : {}),
+      };
       const submitOptions: InputBoxSubmitOptions = {
+        attachmentUploads,
+        ...(Object.keys(additionalKwargs).length ? { additionalKwargs } : {}),
         ...(quotes.length
           ? {
-              additionalKwargs: buildReferenceMessageMetadata(quoteContexts),
               additionalInputMessages: [
                 buildHiddenConversationQuoteMessage({
                   contexts: quoteContexts,
@@ -1102,16 +1716,46 @@ export function InputBox({
               ],
             }
           : {}),
-        // Clear one-time state only once the send genuinely proceeds. If the
-        // send is dropped by the in-flight guard, `onSent` never fires.
+        ...(referenceIds.length
+          ? { conversationReferences: referenceIds }
+          : {}),
+        // Clear one-time state only once the send is genuinely dispatched.
+        // `onSent` never fires for a dropped send or a failed attachment
+        // upload, so a retry keeps its quotes, references and staged files.
         onSent: () => {
-          if (pendingDraftSubmissionKeyRef.current === draftKey) {
-            pendingDraftSubmissionKeyRef.current = null;
+          if (composerLifetimeRef.current !== sendingLifetime) {
+            // The upload finished after the composer moved to another
+            // conversation or unmounted. Leave live state alone and retire
+            // only what this send persisted, keeping anything a later
+            // composer saved or staged since.
+            retireSentComposerDraft(
+              getSessionComposerDraftStorage(),
+              draftKey,
+              sentDraftTexts,
+            );
+            retireProjectAttachments(threadId, projectAttachments);
+            return;
+          }
+          setMentionQuery(null);
+          setMentionButtonOpen(false);
+          if (pendingDraftSubmissionRef.current?.key === draftKey) {
+            acceptedDraftRef.current = {
+              key: draftKey,
+              text: textInput.value,
+              skillName: null,
+            };
+            pendingDraftSubmissionRef.current = null;
             latestDraftRef.current = null;
             invalidateDraftSaveTimer();
             clearComposerDraft(getSessionComposerDraftStorage(), draftKey);
           }
           sidecar?.clearConversationQuotes(quoteIds);
+          setConversationReferences([]);
+          setProjectAttachments((previous) =>
+            previous.filter(
+              (attachment) => !sentAttachmentPaths.has(attachment.virtual_path),
+            ),
+          );
         },
       };
       const submit = () => onSubmit?.(message, submitOptions);
@@ -1119,14 +1763,14 @@ export function InputBox({
       // Guard against submitting before the initial model auto-selection
       // effect has flushed thread settings to storage/state.
       if (resolvedModelName && context.model_name !== resolvedModelName) {
-        onContextChange?.({
-          ...context,
-          model_name: resolvedModelName,
-          mode: getResolvedMode(
-            context.mode,
-            selectedModel?.supports_thinking ?? false,
-          ),
-        });
+        onContextChange?.(
+          {
+            ...context,
+            model_name: resolvedModelName,
+            mode: getResolvedMode(context.mode, selectedModel),
+          },
+          { automatic: true },
+        );
         return new Promise<void>((resolve, reject) => {
           setTimeout(() => {
             Promise.resolve(submit()).then(resolve).catch(reject);
@@ -1138,20 +1782,36 @@ export function InputBox({
     },
     [
       context,
+      textInput.value,
+      conversationReferences,
       draftKey,
+      attachmentUploads,
       invalidateDraftSaveTimer,
       onContextChange,
       onSubmit,
+      projectAttachments,
+      setProjectAttachments,
       reportUploadLimitViolations,
       resolvedModelName,
-      selectedModel?.supports_thinking,
+      selectedModel,
       sidecar,
-      t.inputBox.suggestionPlaceholderRequired,
+      t.inputBox.mentionMultipleSkills,
+      t.inputBox.mentionExtensionsLimit,
+      conversationCapability,
+      threadId,
       uploadLimits,
     ],
   );
 
   const handleStopStreaming = useCallback(() => {
+    // Roles denied runs:cancel must not interrupt the in-progress turn —
+    // the Gateway would 403 the cancel anyway. The submit-button click is
+    // the only live entry point today (handleSubmit returns early with the
+    // pleaseWaitStreaming toast while streaming), but gate in the handler
+    // as defense-in-depth so any future stop path is covered too.
+    if (!canStopStreaming) {
+      return;
+    }
     // Mark the in-progress turn as user-interrupted so the next
     // streaming->ready transition does not suggest follow-ups for it.
     stoppedByUserRef.current = true;
@@ -1159,26 +1819,99 @@ export function InputBox({
     setFollowupsHidden(true);
     setFollowupsLoading(false);
     onStop?.();
-  }, [onStop]);
+  }, [canStopStreaming, onStop]);
 
   const handleSubmit = useCallback(
-    async (message: PromptInputMessage) => {
+    async (message: PromptInputMessage, event: FormEvent<HTMLFormElement>) => {
+      // Keep the draft until recording and transcription have completed.
+      if (voiceListening)
+        return Promise.reject(new Error("voice-input-active"));
+      if (mentionInFlight.current)
+        return Promise.reject(new Error("Reference is loading"));
+      const draftText = message.text;
+      const unfinishedSuggestion = unfinishedSuggestionSubmissions.current.has(
+        event.nativeEvent,
+      );
       if (status === "streaming") {
+        if (canSendBusyInput && onBusySubmit) {
+          if (runInputInFlight.current)
+            return Promise.reject(new Error("input-in-flight"));
+          if (
+            projectAttachments.length ||
+            conversationReferences.length ||
+            inlineRefs.length ||
+            (sidecar?.conversationQuotes.length ?? 0) ||
+            message.text.trimStart().startsWith("/")
+          ) {
+            toast.info(t.inputBox.runInputUnsupported);
+            return Promise.reject(new Error("busy-input-unsupported"));
+          }
+          if (
+            runInputMode === "steer" &&
+            (!message.text.trim() || message.files.length)
+          ) {
+            toast.info(t.inputBox.runInputTextOnly);
+            return Promise.reject(new Error("text-input-required"));
+          }
+          const files = message.files.flatMap(({ file }) =>
+            file instanceof File ? [file] : [],
+          );
+          if (files.length !== message.files.length) {
+            toast.error(t.uploads.notReady);
+            return Promise.reject(new Error("Attachments not ready."));
+          }
+          if (!files.length && !message.text.trim()) {
+            return Promise.reject(new Error("empty-input"));
+          }
+          const { violations } = validateUploadLimits([], files, uploadLimits);
+          if (violations.length) {
+            reportUploadLimitViolations(violations);
+            return Promise.reject(new Error("Attachment limits exceeded."));
+          }
+          if (unfinishedSuggestion) rejectUnfinishedSuggestion(draftText);
+          abortVoiceInput();
+          runInputInFlight.current = true;
+          setRunInputSending(true);
+          try {
+            await onBusySubmit(message.text, runInputMode, files);
+            return;
+          } finally {
+            runInputInFlight.current = false;
+            setRunInputSending(false);
+          }
+        }
         toast.info(t.inputBox.pleaseWaitStreaming);
         return Promise.reject(new Error("streaming"));
       }
       abortVoiceInput();
-      const messageWithSlashSkill = selectedSlashSkill
-        ? {
-            ...message,
-            text: `/${selectedSlashSkill.name} ${message.text}`,
-          }
-        : message;
+      message = { ...message, text: readableReferences(message.text) };
       const submitAction = getInputSubmitAction({
-        text: messageWithSlashSkill.text,
-        fileCount: messageWithSlashSkill.files.length,
+        text: message.text,
+        // Staged project-shelf attachments count exactly like uploaded
+        // files: submitThreadMessage maps them into the outgoing message's
+        // ``additional_kwargs.files``, so an attachment-only submit must not
+        // read as empty, and /goal or /compact must not intercept while an
+        // attach chip or explicit conversation reference is present.
+        fileCount:
+          message.files.length +
+          projectAttachments.length +
+          conversationReferences.length +
+          inlineRefs.length,
         status,
       });
+      // Check run-starting actions before goal preparation or persistence:
+      // saving a goal also clears the draft and announces success. Status,
+      // clear, and compact commands do not start runs and keep their own gates.
+      const startsRun =
+        submitAction.kind === "message" ||
+        (submitAction.kind === "goal" && submitAction.command.kind === "set");
+      if (startsRun && !canCreateRuns) {
+        toast.info(t.inputBox.startTurnUnavailable);
+        return Promise.reject(new Error("runs-create-denied"));
+      }
+      if (startsRun && unfinishedSuggestion) {
+        rejectUnfinishedSuggestion(draftText);
+      }
       if (submitAction.kind === "goal") {
         if (
           submitAction.command.kind === "set" &&
@@ -1193,14 +1926,49 @@ export function InputBox({
           // clearing it (PromptInput only preserves input on a rejected submit).
           return Promise.reject(new Error("goal-too-long"));
         }
+        if (submitAction.command.kind === "set") {
+          // A goal-set PUT creates the thread server-side when missing, so a
+          // project-scoped new chat must assign membership first. The prepare
+          // callback toasts its own failure; reject so the composer keeps the
+          // text for a retry instead of issuing an unassigned goal.
+          //
+          // Fence against conversation switches while preparation runs: the
+          // goal PUT registers its AbortController only when it starts, so
+          // the thread-change/unmount cleanup cannot cancel an in-flight
+          // prepare. Capture the goal-request epoch before the await — the
+          // cleanup bumps it via abortGoalRequest — and drop the stale
+          // continuation before it can clear the new conversation's composer
+          // or launch the abandoned submission.
+          const requestEpoch = goalRequestStateRef.current.sequence;
+          try {
+            await onPrepareThread?.();
+          } catch (error) {
+            return Promise.reject(
+              error instanceof Error
+                ? error
+                : new Error("thread preparation failed"),
+            );
+          }
+          if (goalRequestStateRef.current.sequence !== requestEpoch) {
+            // Reject (not resolve) so PromptInput keeps the current
+            // conversation's composer text untouched.
+            return Promise.reject(new Error("goal-preparation-stale"));
+          }
+        }
         promptHistoryIndexRef.current = null;
         promptHistoryDraftRef.current = "";
         setFollowups([]);
         setFollowupsHidden(false);
         setFollowupsLoading(false);
-        const saved = await handleGoalCommand(submitAction.command);
+        const result = await handleGoalCommand(submitAction.command);
+        if (result !== "saved") {
+          // Reject so PromptInput leaves the composer alone: a failed command
+          // keeps the /goal text for a retry, and a stale one leaves it to the
+          // request or conversation that replaced it.
+          return Promise.reject(new Error(`goal-command-${result}`));
+        }
         // Only start a run when a goal was actually saved; status/clear never run.
-        if (saved && submitAction.command.kind === "set") {
+        if (submitAction.command.kind === "set") {
           return submitThreadMessage({
             ...message,
             text: submitAction.command.objective,
@@ -1212,28 +1980,47 @@ export function InputBox({
       if (submitAction.kind === "compact") {
         return handleCompactCommand();
       }
-      if (submitAction.kind === "stop") {
-        handleStopStreaming();
-        return;
-      }
       if (submitAction.kind === "empty") {
         return;
       }
-      await submitThreadMessage(messageWithSlashSkill);
-      if (selectedSlashSkill) {
-        setSelectedSlashSkill(null);
+      await submitThreadMessage(message);
+      if (suggestionPlaceholderFor(draftText)) {
+        // This handler holds the same attachment snapshot as PromptInput's
+        // submit. Remove those files before opting out of its text clearing.
+        for (const { id } of attachmentParts) {
+          removeAttachment(id);
+        }
+        throw new Error("Preserving a newer suggestion template draft.");
       }
     },
     [
       abortVoiceInput,
+      attachmentParts,
+      removeAttachment,
+      suggestionPlaceholderFor,
+      rejectUnfinishedSuggestion,
+      voiceListening,
+      canCreateRuns,
+      canSendBusyInput,
+      onBusySubmit,
+      runInputMode,
       handleCompactCommand,
       handleGoalCommand,
-      handleStopStreaming,
-      selectedSlashSkill,
+      onPrepareThread,
+      projectAttachments.length,
+      conversationReferences.length,
+      inlineRefs.length,
+      reportUploadLimitViolations,
+      sidecar?.conversationQuotes.length,
       status,
       submitThreadMessage,
       t.inputBox.goalTooLong,
       t.inputBox.pleaseWaitStreaming,
+      t.inputBox.runInputTextOnly,
+      t.inputBox.runInputUnsupported,
+      t.inputBox.startTurnUnavailable,
+      t.uploads.notReady,
+      uploadLimits,
     ],
   );
 
@@ -1260,322 +2047,525 @@ export function InputBox({
     [requestFormSubmit, status, textInput],
   );
 
-  const confirmReplaceAndSend = useCallback(() => {
-    if (!pendingSuggestion) {
+  const confirmFollowupSend = useCallback(
+    (mode: "append" | "replace") => {
       setConfirmOpen(false);
-      return;
-    }
-    textInput.setInput(pendingSuggestion);
-    setFollowupsHidden(true);
-    setConfirmOpen(false);
-    setPendingSuggestion(null);
-    setTimeout(() => requestFormSubmit(), 0);
-  }, [pendingSuggestion, requestFormSubmit, textInput]);
+      if (!pendingSuggestion) return;
 
-  const confirmAppendAndSend = useCallback(() => {
-    if (!pendingSuggestion) {
-      setConfirmOpen(false);
-      return;
-    }
-    const current = (textInput.value ?? "").trim();
-    const next = current
-      ? `${current}\n${pendingSuggestion}`
-      : pendingSuggestion;
-    textInput.setInput(next);
-    setFollowupsHidden(true);
-    setConfirmOpen(false);
-    setPendingSuggestion(null);
-    setTimeout(() => requestFormSubmit(), 0);
-  }, [pendingSuggestion, requestFormSubmit, textInput]);
+      const draft = textInput.value;
+      const current = mode === "append" ? draft.trim() : "";
+      const leadingWhitespace = draft.length - draft.trimStart().length;
+      const next = current
+        ? `${current}\n${pendingSuggestion}`
+        : pendingSuggestion;
+      setSuggestionPlaceholder(
+        next,
+        current
+          ? moveSuggestionTemplatePlaceholderThroughEdits(
+              suggestionPlaceholderFor(draft),
+              [{ start: 0, end: leadingWhitespace, delta: -leadingWhitespace }],
+            )
+          : undefined,
+      );
+      textInput.setInput(next);
+      setFollowupsHidden(true);
+      setPendingSuggestion(null);
+      setTimeout(() => requestFormSubmit(), 0);
+    },
+    [
+      pendingSuggestion,
+      requestFormSubmit,
+      setSuggestionPlaceholder,
+      suggestionPlaceholderFor,
+      textInput,
+    ],
+  );
 
-  const slashSkillQuery = useMemo(
-    () => getLeadingSlashSkillQuery(textInput.value ?? ""),
+  const slashCommandQuery = useMemo(
+    () => getLeadingSlashCommandQuery(textInput.value ?? ""),
     [textInput.value],
   );
   const goalObjectiveCounter = useMemo(
     () => getGoalObjectiveCounter(textInput.value ?? ""),
     [textInput.value],
   );
-  const skillSuggestions = useMemo(() => {
-    if (slashSkillQuery === null) {
-      return [];
-    }
-    const matches = getMatchingSkillSuggestions(
-      skills,
-      slashSkillQuery,
-      builtinSlashCommands,
-    );
-    // Builtin commands own the whole composer line, so they cannot be combined
-    // with a skill activation: `/goal` behind a selected skill would submit as
-    // chat text instead of running the command. Drop them from the result
-    // rather than withholding them from the helper, which needs the list to
-    // reserve their names — a skill named after a builtin is unusable for the
-    // mirrored reason, its submitted text runs the command, not the skill.
-    return selectedSlashSkill
-      ? matches.filter(({ kind }) => kind === "skill")
-      : matches;
-  }, [builtinSlashCommands, selectedSlashSkill, skills, slashSkillQuery]);
-  // A selected skill does not close the catalog: `/` reopens it so a skill can
-  // be found by browsing and swapped without first clearing the chip.
-  const showSkillSuggestions =
+  const commandSuggestions = useMemo(
+    () =>
+      slashCommandQuery === null || hasInlineReferences
+        ? []
+        : getMatchingSlashCommands(slashCommandQuery, builtinSlashCommands),
+    [builtinSlashCommands, hasInlineReferences, slashCommandQuery],
+  );
+  const showCommandSuggestions =
     !disabled &&
     textareaFocused &&
-    slashSkillQuery !== null &&
-    skillSuggestions.length > 0 &&
-    dismissedSkillSuggestionValue !== textInput.value;
+    slashCommandQuery !== null &&
+    commandSuggestions.length > 0 &&
+    dismissedCommandSuggestionValue !== textInput.value;
   const isComposerDisabled = disabled === true;
   const isMockThread = isMock === true;
-  const composerLocked = isComposerDisabled || polishingInput;
+  const composerLocked =
+    isComposerDisabled ||
+    inputLocked ||
+    polishingInput ||
+    mentionBusy ||
+    runInputSending;
+  const showMentions =
+    !disabled &&
+    !polishingInput &&
+    (mentionButtonOpen || mentionQuery !== null);
+  useLayoutEffect(() => {
+    if (!showMentions) return;
+    const place = () => {
+      const box = promptRootRef.current?.getBoundingClientRect();
+      if (!box) return;
+      const top = box.top - 12;
+      const bottom = window.innerHeight - box.bottom - 12;
+      const above = top >= bottom;
+      setMentionPlacement({
+        above,
+        maxHeight: Math.max(100, above ? top : bottom),
+      });
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [showMentions]);
+  const closeMentions = useCallback(() => {
+    if (mentionInFlight.current) return;
+    dismissedMention.current = `${textInput.value}:${mentionQuery?.end}`;
+    setMentionQuery(null);
+    setMentionButtonOpen(false);
+    setMentionError(null);
+  }, [textInput.value, mentionQuery]);
+  const openMentions = useCallback(() => {
+    dismissedMention.current = null;
+    const caret = inlineSkillTextRef.current
+      ? referenceCaret(inlineSkillTextRef.current)
+      : textareaRef.current?.selectionStart;
+    if (caret != null) composerCaretRef.current = caret;
+    setMentionQuery(null);
+    setMentionButtonOpen(true);
+    setMentionError(null);
+  }, []);
+  const updateMentionQuery = useCallback(
+    (value: string, caret: number | null) => {
+      if (caret !== null) composerCaretRef.current = caret;
+      if (dismissedMention.current === `${value}:${caret}`) return;
+      dismissedMention.current = null;
+      setMentionButtonOpen(false);
+      setMentionError(null);
+      setMentionQuery(caret === null ? null : getMentionQuery(value, caret));
+    },
+    [],
+  );
+  const focusComposerAt = useCallback((offset: number) => {
+    const textarea = textareaRef.current;
+    if (textarea) {
+      textarea.focus();
+      textarea.setSelectionRange(offset, offset);
+    } else if (inlineSkillTextRef.current)
+      focusReferenceAt(inlineSkillTextRef.current, offset);
+  }, []);
+  const selectMention = useCallback(
+    async (selection: MentionSelection) => {
+      if (mentionInFlight.current || disabled || polishingInput) return;
+      const epoch = mentionEpoch.current;
+      const originalText = textInput.value;
+      const caret =
+        mentionQuery?.start ??
+        Math.min(composerCaretRef.current, originalText.length);
+      const selectionId =
+        selection.kind === "skill"
+          ? selection.skill.name
+          : selection.kind === "conversation"
+            ? selection.reference.threadId
+            : selection.kind === "extension"
+              ? extensionMentionId(selection.reference)
+              : null;
+      const selected = inlineRefs.filter(
+        (ref) => ref.kind === selection.kind && ref.id === selectionId,
+      );
+      if (selected.length > 0) {
+        const removals = mentionQuery ? [...selected, mentionQuery] : selected;
+        removals.sort((a, b) => b.start - a.start);
+        let next = originalText;
+        for (const { start, end } of removals) {
+          next = next.slice(0, start) + next.slice(end);
+        }
+        const placeholder = suggestionPlaceholderFor(originalText);
+        if (placeholder) {
+          setSuggestionPlaceholder(
+            next,
+            moveSuggestionTemplatePlaceholderThroughEdits(
+              placeholder,
+              removals.map(({ start, end }) => ({
+                start,
+                end,
+                delta: start - end,
+              })),
+            ),
+          );
+        }
+        if (selection.kind === "conversation")
+          setConversationReferences((previous) =>
+            previous.filter((ref) => ref.threadId !== selectionId),
+          );
+        flushSync(() => {
+          textInput.setInput(next);
+          setMentionQuery(null);
+          setMentionButtonOpen(false);
+        });
+        focusComposerAt(Math.min(caret, next.length));
+        return;
+      }
+      let token = "";
+      if (selection.kind === "skill")
+        token = referenceToken(
+          "skill",
+          selection.skill.name,
+          selection.skill.name,
+        );
+      if (selection.kind === "conversation")
+        token = referenceToken(
+          "conversation",
+          selection.reference.threadId,
+          selection.reference.title,
+        );
+      if (selection.kind === "extension")
+        token = referenceToken(
+          "extension",
+          extensionMentionId(selection.reference),
+          selection.reference.label,
+        );
+      if (selection.kind === "file")
+        token = referenceToken(
+          "file",
+          selection.document.id,
+          selection.document.name,
+        );
+      const inserted = token ? token + " " : "";
+      const nextText =
+        originalText.slice(0, caret) +
+        inserted +
+        originalText.slice(mentionQuery?.end ?? caret);
+      if (selection.kind === "file") {
+        if (!projectId) return;
+        const duplicate = projectAttachments.some(
+          (file) =>
+            file.source_document_id === selection.document.id &&
+            file.source_project_id === projectId,
+        );
+        if (!duplicate) {
+          const allSizes = [
+            ...projectAttachments.map((file) => file.size_bytes),
+            ...attachments.files.map((file) => file.file?.size ?? 0),
+            selection.document.size_bytes,
+          ];
+          if (
+            uploadLimits &&
+            (allSizes.length > uploadLimits.max_files ||
+              allSizes.reduce((a, b) => a + b, 0) >
+                uploadLimits.max_total_size ||
+              selection.document.size_bytes > uploadLimits.max_file_size)
+          ) {
+            setMentionError(
+              t.uploads.limitsHint(
+                uploadLimits.max_files,
+                formatUploadSize(uploadLimits.max_file_size),
+                formatUploadSize(uploadLimits.max_total_size),
+              ),
+            );
+            return;
+          }
+          mentionInFlight.current = true;
+          setMentionBusy(true);
+          setMentionError(null);
+          try {
+            await onPrepareThread?.();
+            if (epoch !== mentionEpoch.current) return;
+            const attached = await attachProjectDocument(
+              projectId,
+              selection.document.id,
+              threadId,
+            );
+            if (epoch !== mentionEpoch.current) return;
+            setProjectAttachments((previous) => [
+              ...previous.filter(
+                (file) => file.virtual_path !== attached.virtual_path,
+              ),
+              {
+                ...attached,
+                source_document_id: selection.document.id,
+                source_project_id: projectId,
+              },
+            ]);
+          } catch {
+            if (epoch === mentionEpoch.current)
+              setMentionError(t.inputBox.mentionAttachFailed);
+            return;
+          } finally {
+            if (epoch === mentionEpoch.current) {
+              mentionInFlight.current = false;
+              setMentionBusy(false);
+            }
+          }
+        }
+      } else if (selection.kind === "conversation") {
+        setConversationReferences((previous) =>
+          previous.some(
+            (item) => item.threadId === selection.reference.threadId,
+          )
+            ? previous
+            : [...previous, selection.reference],
+        );
+      } else if (selection.kind === "upload") {
+        // Keep the native file dialog in the user gesture for browser permission.
+        attachments.openFileDialog();
+      }
+      updateSuggestionPlaceholder(nextText, {
+        start: caret,
+        end: mentionQuery?.end ?? caret,
+      });
+      if (
+        selection.kind === "file" &&
+        onReferenceFileAttached &&
+        draftThreadId !== threadId
+      ) {
+        // A prepared new conversation now owns real files. Move its draft to
+        // the durable identity before the page replaces /new with that ID.
+        const storage = getSessionComposerDraftStorage();
+        const nextKey = buildComposerDraftKey({
+          userId: user?.id ?? "anonymous",
+          agentName:
+            draftAgentName ??
+            (typeof context.agent_name === "string"
+              ? context.agent_name
+              : null),
+          threadId,
+        });
+        writeComposerDraft(storage, nextKey, {
+          text: nextText,
+          skillName: null,
+          suggestionPlaceholder: suggestionPlaceholderFor(nextText),
+          ...(conversationReferences.length ? { conversationReferences } : {}),
+        });
+        invalidateDraftSaveTimer();
+        latestDraftRef.current = null;
+        clearComposerDraft(storage, draftKey);
+      }
+      // Commit the replacement editor before restoring its selection. Deferring
+      // to the next frame can misplace typing or overwrite a later caret move.
+      flushSync(() => {
+        textInput.setInput(nextText);
+        setMentionQuery(null);
+        setMentionButtonOpen(false);
+        setMentionError(null);
+      });
+      focusComposerAt(caret + inserted.length);
+      if (selection.kind === "file") onReferenceFileAttached?.();
+    },
+    [
+      attachments,
+      context.agent_name,
+      conversationReferences,
+      draftAgentName,
+      draftKey,
+      draftThreadId,
+      inlineRefs,
+      setSuggestionPlaceholder,
+      suggestionPlaceholderFor,
+      updateSuggestionPlaceholder,
+      invalidateDraftSaveTimer,
+      onReferenceFileAttached,
+      user?.id,
+      disabled,
+      focusComposerAt,
+      mentionQuery,
+      onPrepareThread,
+      polishingInput,
+      projectAttachments,
+      projectId,
+      setProjectAttachments,
+      t,
+      textInput,
+      threadId,
+      uploadLimits,
+    ],
+  );
+  useEffect(() => {
+    if (!showMentions) return;
+    const dismiss = (event: PointerEvent) => {
+      if (
+        event.target instanceof Node &&
+        !promptRootRef.current?.contains(event.target)
+      )
+        closeMentions();
+    };
+    document.addEventListener("pointerdown", dismiss);
+    return () => document.removeEventListener("pointerdown", dismiss);
+  }, [showMentions, closeMentions]);
+  // A denied runs:cancel role sees a disabled stop affordance, not a removed
+  // one — the composer must still show that a turn is in flight.
+  const stopDenied = status === "streaming" && !canStopStreaming;
+  // Mirror for runs:create on the send side. While streaming the button is
+  // the stop affordance (gated above), so the send denial only applies to
+  // the send state.
+  const sendDenied = status !== "streaming" && !canCreateRuns;
+  const submitTitle = stopDenied
+    ? t.inputBox.stopStreamingUnavailable
+    : sendDenied
+      ? t.inputBox.startTurnUnavailable
+      : status === "streaming"
+        ? t.inputBox.stopRun
+        : undefined;
   const inputPolishUndoAvailable =
     !polishingInput &&
     inputPolishUndo !== null &&
     (textInput.value ?? "") === inputPolishUndo.rewrittenText;
   const inputPolishDisabled =
+    voiceListening ||
     isComposerDisabled ||
     isMockThread ||
     polishingInput ||
     (!inputPolishUndoAvailable &&
       (status === "streaming" ||
-        slashSkillQuery !== null ||
+        slashCommandQuery !== null ||
         !canPolishInput(textInput.value ?? "")));
-  const speechRecognitionConstructor = useMemo(
-    () =>
-      typeof window === "undefined"
-        ? null
-        : getSpeechRecognitionConstructor(window),
-    [],
-  );
-  const voiceInputSupported = speechRecognitionConstructor !== null;
-
-  const getVoiceInputErrorMessage = useCallback(
-    (kind: SpeechRecognitionErrorKind) => {
-      switch (kind) {
-        case "permission_denied":
-          return t.inputBox.voiceInputPermissionDenied;
-        case "microphone_unavailable":
-          return t.inputBox.voiceInputMicrophoneUnavailable;
-        case "unsupported_language":
-          return t.inputBox.voiceInputUnsupportedLanguage;
-        case "network":
-          return t.inputBox.voiceInputNetworkError;
-        case "no_speech":
-          return t.inputBox.voiceInputNoSpeech;
-        case "cancelled":
-          return null;
-        default:
-          return t.inputBox.voiceInputFailed;
-      }
-    },
-    [t],
-  );
-
-  const startVoiceRecognition = useCallback(
-    (options: VoiceRecognitionStartOptions = {}) => {
-      if (composerLocked || !speechRecognitionConstructor) {
-        return false;
-      }
-
-      const recognition = new speechRecognitionConstructor();
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      recognition.lang = getSpeechRecognitionLanguage(locale);
-      recognition.maxAlternatives = 1;
-      voiceLastErrorKindRef.current = null;
-      voiceLatestTextRef.current = voiceBaseTextRef.current;
-      voiceRecognitionRef.current = recognition;
-
-      recognition.onresult = (event) => {
-        if (voiceRecognitionRef.current !== recognition) {
-          return;
-        }
-        const transcript = readSpeechRecognitionTranscript(event.results).text;
-        const nextValue = appendSpeechTranscript(
-          voiceBaseTextRef.current,
-          transcript,
-        );
-        voiceLatestTextRef.current = nextValue;
-        textInput.setInput(nextValue);
-      };
-      recognition.onerror = (event) => {
-        const errorKind = mapSpeechRecognitionError(event.error);
-        voiceLastErrorKindRef.current = errorKind;
-        if (
-          !voiceStopRequestedRef.current &&
-          shouldRestartSpeechRecognition(errorKind)
-        ) {
-          return;
-        }
-
-        const message = getVoiceInputErrorMessage(errorKind);
-        if (message) {
-          toast.error(message);
-        }
-      };
-      recognition.onend = () => {
-        const shouldRestart =
-          voiceRecognitionRef.current === recognition &&
-          !voiceStopRequestedRef.current &&
-          shouldRestartSpeechRecognition(voiceLastErrorKindRef.current);
-        if (shouldRestart) {
-          voiceBaseTextRef.current = voiceLatestTextRef.current;
-          cleanupVoiceRecognition(recognition, { keepListening: true });
-          voiceRestartTimerRef.current = setTimeout(() => {
-            voiceRestartTimerRef.current = null;
-            if (voiceStopRequestedRef.current) {
-              cleanupVoiceRecognition(null);
-              return;
-            }
-            const restarted = startVoiceRecognitionRef.current?.() ?? false;
-            if (!restarted) {
-              cleanupVoiceRecognition(null);
-            }
-          }, 150);
-          return;
-        }
-        cleanupVoiceRecognition(recognition);
-      };
-
-      setVoiceListening(true);
-      try {
-        recognition.start();
-        if (options.focusAfterStart) {
-          requestAnimationFrame(() => {
-            if (selectedSlashSkill) {
-              focusContentEditableEnd(inlineSkillTextRef.current);
-            } else {
-              textareaRef.current?.focus();
-            }
-          });
-        }
-        return true;
-      } catch {
-        cleanupVoiceRecognition(recognition);
-        toast.error(t.inputBox.voiceInputFailed);
-        return false;
-      }
-    },
-    [
-      cleanupVoiceRecognition,
-      composerLocked,
-      getVoiceInputErrorMessage,
-      locale,
-      selectedSlashSkill,
-      speechRecognitionConstructor,
-      t.inputBox.voiceInputFailed,
-      textInput,
-    ],
-  );
-
-  useEffect(() => {
-    startVoiceRecognitionRef.current = startVoiceRecognition;
-  }, [startVoiceRecognition]);
-
-  const stopVoiceInput = useCallback(() => {
-    const recognition = voiceRecognitionRef.current;
-    voiceStopRequestedRef.current = true;
-    if (!recognition) {
-      cleanupVoiceRecognition(null);
-      return;
-    }
-    try {
-      recognition.stop();
-    } catch {
-      cleanupVoiceRecognition(recognition);
-    }
-  }, [cleanupVoiceRecognition]);
-
   const toggleVoiceInput = useCallback(() => {
     if (voiceListening) {
       stopVoiceInput();
       return;
     }
-    if (composerLocked) {
-      return;
-    }
-    if (!speechRecognitionConstructor) {
-      toast.error(t.inputBox.voiceInputUnsupported);
-      return;
-    }
-
+    if (composerLocked || !voiceCapability || !voiceInputSupported) return;
     abortInputPolishRequest();
     setInputPolishUndo(null);
     promptHistoryIndexRef.current = null;
     promptHistoryDraftRef.current = "";
-    voiceStopRequestedRef.current = false;
     voiceBaseTextRef.current = textInput.value ?? "";
-    voiceLatestTextRef.current = voiceBaseTextRef.current;
-    startVoiceRecognition({ focusAfterStart: true });
+    setMentionQuery(null);
+    setMentionButtonOpen(false);
+    void startVoiceInput();
+    if (inlineSkillTextRef.current)
+      focusContentEditableEnd(inlineSkillTextRef.current);
+    else textareaRef.current?.focus();
   }, [
     abortInputPolishRequest,
     composerLocked,
-    speechRecognitionConstructor,
-    startVoiceRecognition,
+    voiceCapability,
+    voiceInputSupported,
+    startVoiceInput,
     stopVoiceInput,
-    t.inputBox.voiceInputUnsupported,
-    textInput,
+    textInput.value,
     voiceListening,
   ]);
 
-  useEffect(() => {
-    if (composerLocked && voiceListening) {
-      stopVoiceInput();
-    }
-  }, [composerLocked, stopVoiceInput, voiceListening]);
+  const cancelVoiceInput = useCallback(() => {
+    abortVoiceInput();
+    if (inlineSkillTextRef.current)
+      focusContentEditableEnd(inlineSkillTextRef.current);
+    else textareaRef.current?.focus();
+  }, [abortVoiceInput]);
 
-  useEffect(() => {
-    return () => abortVoiceInput();
-  }, [abortVoiceInput, threadId]);
-
-  useEffect(() => {
-    setSkillSuggestionIndex(0);
-  }, [slashSkillQuery, skillSuggestions.length]);
-
-  const applySkillSuggestion = useCallback(
-    (suggestion: SlashSuggestion) => {
-      if (suggestion.kind === "skill") {
-        setSelectedSlashSkill(suggestion);
-        textInput.setInput("");
-        setDismissedSkillSuggestionValue(null);
-        requestAnimationFrame(() => {
-          focusContentEditableEnd(inlineSkillTextRef.current);
-        });
+  const handleVoiceKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLDivElement>) => {
+      if (
+        !voiceCapability ||
+        !voiceInputSupported ||
+        !(event.target instanceof Node) ||
+        !event.currentTarget.contains(event.target) ||
+        isIMEComposing(event) ||
+        event.repeat
+      )
         return;
+      if (
+        event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "m"
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleVoiceInput();
+      } else if (voiceListening && event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelVoiceInput();
+      } else if (
+        voiceListening &&
+        event.key === "Enter" &&
+        !event.shiftKey &&
+        (event.target === textareaRef.current ||
+          inlineSkillTextRef.current?.contains(event.target))
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        stopVoiceInput();
       }
-
-      const nextValue = `/${suggestion.name} `;
-      textInput.setInput(nextValue);
-      setDismissedSkillSuggestionValue(nextValue);
-      requestAnimationFrame(() => {
-        const textarea = textareaRef.current;
-        if (!textarea) {
-          return;
-        }
-        textarea.focus();
-        textarea.setSelectionRange(nextValue.length, nextValue.length);
-      });
     },
-    [textInput],
+    [
+      cancelVoiceInput,
+      stopVoiceInput,
+      toggleVoiceInput,
+      voiceListening,
+      voiceCapability,
+      voiceInputSupported,
+    ],
   );
 
-  const handleSkillSuggestionKeyDown = useCallback(
+  useEffect(() => {
+    if (composerLocked && voiceListening) {
+      abortVoiceInput();
+    }
+  }, [abortVoiceInput, composerLocked, voiceListening]);
+
+  useEffect(() => {
+    setCommandSuggestionIndex(0);
+  }, [slashCommandQuery, commandSuggestions.length]);
+
+  const applyCommandSuggestion = useCallback(
+    (suggestion: SlashCommandSuggestion) => {
+      const nextValue = `/${suggestion.name} `;
+      // Commit the controlled text before moving the caret so React's selection
+      // restoration cannot put fast typing back inside the command name.
+      flushSync(() => {
+        textInput.setInput(nextValue);
+        setDismissedCommandSuggestionValue(nextValue);
+      });
+      const editor = inlineSkillTextRef.current;
+      if (editor) {
+        focusReferenceAt(editor, nextValue.length);
+      } else {
+        focusComposerAt(nextValue.length);
+      }
+    },
+    [focusComposerAt, textInput],
+  );
+
+  const handleCommandSuggestionKeyDown = useCallback(
     (event: KeyboardEvent<HTMLElement>) => {
-      if (!showSkillSuggestions) {
+      if (!showCommandSuggestions) {
         return;
       }
 
       if (event.key === "ArrowDown") {
         event.preventDefault();
-        setSkillSuggestionIndex(
-          (index) => (index + 1) % skillSuggestions.length,
+        setCommandSuggestionIndex(
+          (index) => (index + 1) % commandSuggestions.length,
         );
         return;
       }
 
       if (event.key === "ArrowUp") {
         event.preventDefault();
-        setSkillSuggestionIndex(
+        setCommandSuggestionIndex(
           (index) =>
-            (index - 1 + skillSuggestions.length) % skillSuggestions.length,
+            (index - 1 + commandSuggestions.length) % commandSuggestions.length,
         );
         return;
       }
@@ -1585,40 +2575,42 @@ export function InputBox({
           return;
         }
         event.preventDefault();
-        const selectedSkill = skillSuggestions[skillSuggestionIndex];
-        if (selectedSkill) {
-          applySkillSuggestion(selectedSkill);
+        const selectedCommand = commandSuggestions[commandSuggestionIndex];
+        if (selectedCommand) {
+          applyCommandSuggestion(selectedCommand);
         }
         return;
       }
 
       if (event.key === "Escape") {
         event.preventDefault();
-        setDismissedSkillSuggestionValue(textInput.value);
+        setDismissedCommandSuggestionValue(textInput.value);
       }
     },
     [
-      applySkillSuggestion,
-      showSkillSuggestions,
-      skillSuggestionIndex,
-      skillSuggestions,
+      applyCommandSuggestion,
+      showCommandSuggestions,
+      commandSuggestionIndex,
+      commandSuggestions,
       textInput.value,
     ],
   );
 
   const setPromptHistoryValue = useCallback(
-    (value: string) => {
+    (value: string, placeholder?: SuggestionTemplatePlaceholder) => {
+      setSuggestionPlaceholder(value, placeholder);
       textInput.setInput(value);
       requestAnimationFrame(() => {
-        const textarea = textareaRef.current;
-        if (!textarea) {
-          return;
+        if (inlineSkillTextRef.current)
+          focusReferenceAt(inlineSkillTextRef.current, value.length);
+        else {
+          const textarea = textareaRef.current;
+          textarea?.focus();
+          textarea?.setSelectionRange(value.length, value.length);
         }
-        textarea.focus();
-        textarea.setSelectionRange(value.length, value.length);
       });
     },
-    [textInput],
+    [setSuggestionPlaceholder, textInput],
   );
 
   const handlePolishInput = useCallback(async () => {
@@ -1639,7 +2631,7 @@ export function InputBox({
     try {
       const result = await polishInputDraft(
         {
-          text: originalText,
+          text: readableReferences(originalText),
           locale,
           thread_id: threadId,
         },
@@ -1650,14 +2642,35 @@ export function InputBox({
         inputPolishRequestRef.current.controller === controller &&
         inputPolishRequestRef.current.sequence === sequence &&
         !controller.signal.aborted;
-      if (!isCurrentRequest || (textInput.value ?? "") !== originalText) {
+      if (!isCurrentRequest) {
         return;
       }
 
-      const rewrittenText = result.rewritten_text.trim();
-      if (!rewrittenText || !result.changed) {
+      const rewrittenText = restoreReferenceLabels(
+        originalText,
+        result.rewritten_text.trim(),
+      );
+      if (!rewrittenText || rewrittenText === originalText || !result.changed) {
         toast.info(t.inputBox.inputPolishNoChanges);
         return;
+      }
+      const originalPlaceholder = suggestionPlaceholderFor(originalText);
+      let rewrittenPlaceholder: SuggestionTemplatePlaceholder | undefined;
+      if (originalPlaceholder) {
+        const { text } = originalPlaceholder;
+        const start = findUniqueTextOutsideReferences(rewrittenText, text);
+        // A rewrite can reorder the text. Carry the field forward only when
+        // its occurrence is unambiguous in both versions.
+        if (
+          start === undefined ||
+          findUniqueTextOutsideReferences(originalText, text) !==
+            originalPlaceholder.start
+        ) {
+          toast.warning(t.inputBox.suggestionPlaceholderRequired);
+          focusSuggestionPlaceholder(originalText);
+          return;
+        }
+        rewrittenPlaceholder = { text, start, end: start + text.length };
       }
 
       // Applying the rewrite replaces the draft outside the textarea change
@@ -1665,11 +2678,12 @@ export function InputBox({
       // stale index would let the next ArrowDown overwrite the rewrite.
       promptHistoryIndexRef.current = null;
       promptHistoryDraftRef.current = "";
-      setPromptHistoryValue(rewrittenText);
       setInputPolishUndo({
         originalText,
         rewrittenText,
+        suggestionPlaceholder: originalPlaceholder,
       });
+      setPromptHistoryValue(rewrittenText, rewrittenPlaceholder);
     } catch (error) {
       const isCurrentRequest =
         inputPolishRequestRef.current.controller === controller &&
@@ -1690,11 +2704,14 @@ export function InputBox({
       }
     }
   }, [
+    focusSuggestionPlaceholder,
     inputPolishDisabled,
     locale,
     setPromptHistoryValue,
+    suggestionPlaceholderFor,
     t.inputBox.inputPolishFailed,
     t.inputBox.inputPolishNoChanges,
+    t.inputBox.suggestionPlaceholderRequired,
     textInput,
     threadId,
   ]);
@@ -1705,7 +2722,10 @@ export function InputBox({
     }
     promptHistoryIndexRef.current = null;
     promptHistoryDraftRef.current = "";
-    setPromptHistoryValue(inputPolishUndo.originalText);
+    setPromptHistoryValue(
+      inputPolishUndo.originalText,
+      inputPolishUndo.suggestionPlaceholder,
+    );
     setInputPolishUndo(null);
   }, [inputPolishUndo, inputPolishUndoAvailable, setPromptHistoryValue]);
 
@@ -1717,7 +2737,6 @@ export function InputBox({
         event.metaKey ||
         event.shiftKey ||
         isIMEComposing(event) ||
-        selectedSlashSkill ||
         promptHistory.length === 0 ||
         (event.key !== "ArrowUp" && event.key !== "ArrowDown")
       ) {
@@ -1761,50 +2780,40 @@ export function InputBox({
       promptHistoryIndexRef.current = nextIndex;
       setPromptHistoryValue(promptHistory[nextIndex] ?? "");
     },
-    [promptHistory, selectedSlashSkill, setPromptHistoryValue, textInput.value],
-  );
-
-  const handleSelectedSlashSkillKeyDown = useCallback(
-    (event: KeyboardEvent<HTMLElement>) => {
-      if (
-        event.key !== "Backspace" ||
-        !selectedSlashSkill ||
-        textInput.value.length > 0 ||
-        isIMEComposing(event)
-      ) {
-        return;
-      }
-
-      event.preventDefault();
-      setSelectedSlashSkill(null);
-      requestAnimationFrame(() => {
-        textareaRef.current?.focus();
-      });
-    },
-    [selectedSlashSkill, textInput.value],
+    [promptHistory, setPromptHistoryValue, textInput.value],
   );
 
   const handlePromptTextareaKeyDown = useCallback(
     (event: KeyboardEvent<HTMLElement>) => {
-      handleSkillSuggestionKeyDown(event);
-      if (event.defaultPrevented) {
-        return;
+      // Same rule as the inline-skill editor: the catalog's navigation keys must
+      // win over Enter-to-submit, but not mid-composition, where Enter belongs
+      // to the IME candidate rather than the list. Safari's confirming Enter
+      // carries neither composition flag; PromptInputTextarea drops it before
+      // this handler runs.
+      if (!isIMEComposing(event)) {
+        if (showMentions) mentionPickerRef.current?.onKeyDown(event);
+        if (event.defaultPrevented) return;
+        handleCommandSuggestionKeyDown(event);
+        if (event.defaultPrevented) {
+          return;
+        }
       }
-      handleSelectedSlashSkillKeyDown(event);
       if (event.defaultPrevented) {
         return;
       }
       handlePromptHistoryKeyDown(event);
     },
-    [
-      handlePromptHistoryKeyDown,
-      handleSelectedSlashSkillKeyDown,
-      handleSkillSuggestionKeyDown,
-    ],
+    [showMentions, handlePromptHistoryKeyDown, handleCommandSuggestionKeyDown],
   );
 
   const handlePromptTextareaChange = useCallback(
     (event: ChangeEvent<HTMLTextAreaElement>) => {
+      acceptedDraftRef.current = null;
+      pendingDraftSubmissionRef.current = null;
+      updateMentionQuery(
+        event.currentTarget.value,
+        event.currentTarget.selectionStart,
+      );
       if (voiceListening) {
         abortVoiceInput();
       }
@@ -1814,57 +2823,130 @@ export function InputBox({
       promptHistoryDraftRef.current = "";
       scheduleDraftSave({
         text: event.currentTarget.value,
-        skillName:
-          selectedSlashSkill?.kind === "skill" ? selectedSlashSkill.name : null,
+        skillName: null,
       });
     },
     [
       abortInputPolishRequest,
       abortVoiceInput,
       scheduleDraftSave,
-      selectedSlashSkill,
+      updateMentionQuery,
       voiceListening,
     ],
   );
 
   const updateInlineSkillTextInput = useCallback(
-    (element: HTMLElement) => {
+    (element: HTMLElement, selection?: { start: number; end: number }) => {
+      acceptedDraftRef.current = null;
+      pendingDraftSubmissionRef.current = null;
       if (voiceListening) {
         abortVoiceInput();
       }
       promptHistoryIndexRef.current = null;
       promptHistoryDraftRef.current = "";
-      const nextText = element.textContent ?? "";
+      const nextText = readReferenceEditor(element);
+      updateSuggestionPlaceholder(nextText, selection);
+      const refs = inlineReferences(nextText);
+      setConversationReferences((previous) => {
+        const known = new Map(conversationReferenceCache.current);
+        for (const reference of previous)
+          known.set(reference.threadId, reference);
+        return reconcileConversationReferences(
+          nextText,
+          [...known.values()],
+          conversationCapability,
+          threadId,
+        ).references;
+      });
+      setProjectAttachments((previous) => {
+        const ids = new Set(
+          refs.filter((ref) => ref.kind === "file").map((ref) => ref.id),
+        );
+        return [
+          ...previous.filter((file) => !file.source_document_id),
+          ...[...ids].flatMap((id) => {
+            const file = projectReferenceCache.current.get(id);
+            return file ? [file] : [];
+          }),
+        ];
+      });
+      abortInputPolishRequest();
+      setInputPolishUndo(null);
+      const caret = referenceCaret(element);
       textInput.setInput(nextText);
+      updateMentionQuery(nextText, caret);
+      // The inline editor stays mounted after its last reference is removed.
+      // Keep its native caret instead of scheduling a stale position that can
+      // overwrite the caret set by a subsequently selected command.
       scheduleDraftSave({
         text: nextText,
-        skillName:
-          selectedSlashSkill?.kind === "skill" ? selectedSlashSkill.name : null,
+        skillName: null,
       });
     },
     [
+      conversationCapability,
+      threadId,
       abortVoiceInput,
+      abortInputPolishRequest,
+      setProjectAttachments,
       scheduleDraftSave,
-      selectedSlashSkill,
       textInput,
+      updateMentionQuery,
+      updateSuggestionPlaceholder,
       voiceListening,
     ],
   );
 
-  useEffect(() => {
-    if (!selectedSlashSkill) {
-      return;
-    }
-
+  useLayoutEffect(() => {
+    if (hasInlineReferences) setInlineEditorActive(true);
     const element = inlineSkillTextRef.current;
-    if (element && element.textContent !== textInput.value) {
-      element.textContent = textInput.value;
-    }
-  }, [selectedSlashSkill, textInput.value]);
+    if (element && !inlineSkillComposingRef.current)
+      renderReferenceEditor(element, textInput.value);
+  }, [hasInlineReferences, textInput.value]);
 
   const handleInlineSkillInput = useCallback(
     (event: FormEvent<HTMLSpanElement>) => {
       updateInlineSkillTextInput(event.currentTarget);
+    },
+    [updateInlineSkillTextInput],
+  );
+
+  const insertInlineSkillText = useCallback(
+    (element: HTMLElement, text: string) => {
+      const selection = referenceSelection(element);
+      if (selection && element.ownerDocument.activeElement === element) {
+        // Keep pasted text and line breaks in native undo history. Serialize
+        // only plain text, with explicit breaks for the reference editor.
+        const plainText = text.replace(/\r\n?/g, "\n");
+        const escaped = element.ownerDocument.createElement("div");
+        escaped.textContent = plainText;
+        let html = escaped.innerHTML.replace(/\n/g, "<br>");
+        const trailingBreak =
+          plainText.endsWith("\n") &&
+          selection.end === readReferenceEditor(element).length;
+        if (trailingBreak) {
+          // A terminal BR is a caret placeholder in Chromium. Give the real
+          // newline a separate placeholder that stays out of the draft text.
+          html += `<br ${REFERENCE_TRAILING_BREAK_ATTRIBUTE}>`;
+        }
+        beforeSuggestionEditRef.current = selection;
+        const inserted = element.ownerDocument.execCommand?.(
+          "insertHTML",
+          false,
+          html,
+        );
+        beforeSuggestionEditRef.current = undefined;
+        if (inserted) {
+          const end = selection.start + plainText.length;
+          if (trailingBreak && referenceCaret(element) !== end) {
+            focusReferenceAt(element, end);
+          }
+          return;
+        }
+      }
+      if (insertPlainTextAtSelection(element, text)) {
+        updateInlineSkillTextInput(element, selection);
+      }
     },
     [updateInlineSkillTextInput],
   );
@@ -1896,33 +2978,45 @@ export function InputBox({
       }
 
       event.preventDefault();
-      if (insertPlainTextAtSelection(event.currentTarget, text)) {
-        updateInlineSkillTextInput(event.currentTarget);
-      }
+      insertInlineSkillText(event.currentTarget, text);
     },
-    [attachments, updateInlineSkillTextInput],
+    [attachments, insertInlineSkillText],
   );
 
   const handleInlineSkillKeyDown = useCallback(
     (event: KeyboardEvent<HTMLSpanElement>) => {
+      if (isCompositionConfirmEnter(event, inlineCompositionEndedAt.current)) {
+        event.preventDefault();
+        return;
+      }
       // The catalog can be reopened from here, so its navigation keys must win
       // over Enter-to-submit. Skip it mid-composition, where Enter belongs to
       // the IME candidate rather than the list.
       if (!isIMEComposing(event, inlineSkillComposingRef.current)) {
-        handleSkillSuggestionKeyDown(event);
+        if (
+          !composerLocked &&
+          !event.altKey &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.shiftKey &&
+          (event.key === "Backspace" || event.key === "Delete") &&
+          selectReferenceForDeletion(event.currentTarget, event.key)
+        )
+          return;
+        if (showMentions) mentionPickerRef.current?.onKeyDown(event);
+        if (event.defaultPrevented) return;
+        handleCommandSuggestionKeyDown(event);
         if (event.defaultPrevented) {
           return;
         }
       }
 
-      handleSelectedSlashSkillKeyDown(event);
       if (event.defaultPrevented) {
         return;
       }
 
-      if (event.key !== "Enter") {
-        return;
-      }
+      handlePromptHistoryKeyDown(event);
+      if (event.defaultPrevented || event.key !== "Enter") return;
 
       if (isIMEComposing(event, inlineSkillComposingRef.current)) {
         return;
@@ -1931,33 +3025,26 @@ export function InputBox({
       event.preventDefault();
 
       if (event.shiftKey) {
-        if (insertPlainTextAtSelection(event.currentTarget, "\n")) {
-          updateInlineSkillTextInput(event.currentTarget);
-        }
+        insertInlineSkillText(event.currentTarget, "\n");
         return;
       }
 
       event.currentTarget.closest("form")?.requestSubmit();
     },
     [
-      handleSelectedSlashSkillKeyDown,
-      handleSkillSuggestionKeyDown,
-      updateInlineSkillTextInput,
+      composerLocked,
+      showMentions,
+      handlePromptHistoryKeyDown,
+      handleCommandSuggestionKeyDown,
+      insertInlineSkillText,
     ],
   );
-
-  const clearSelectedSlashSkill = useCallback(() => {
-    setSelectedSlashSkill(null);
-    requestAnimationFrame(() => {
-      textareaRef.current?.focus();
-    });
-  }, []);
 
   const showFollowups =
     !disabled &&
     !isWelcomeMode &&
-    !showSkillSuggestions &&
-    !selectedSlashSkill &&
+    !showCommandSuggestions &&
+    !showMentions &&
     !followupsHidden &&
     // Never show stale follow-up chips while a turn is streaming: a message
     // sent before the previous response finished would otherwise leave the
@@ -2075,21 +3162,137 @@ export function InputBox({
     threadId,
   ]);
 
-  const onSelectPlaceholder = useCallback((newText: string) => {
-    const placeholder = findSuggestionTemplatePlaceholder(newText);
-    if (placeholder) {
-      requestAnimationFrame(() => {
-        const textarea = textareaRef.current;
-        if (!textarea) return;
-        textarea.focus();
-        textarea.setSelectionRange(placeholder.start, placeholder.end);
+  const handleSuggestionEdit = (event: FormEvent<HTMLDivElement>) => {
+    const tracked = suggestionPlaceholderRef.current;
+    let entry = suggestionEditHistoryRef.current;
+    const selectionBefore = beforeSuggestionEditRef.current;
+    beforeSuggestionEditRef.current = undefined;
+    if (!tracked && !entry) return;
+
+    const textarea = textareaRef.current;
+    const inlineEditor = inlineSkillTextRef.current;
+    const editor = event.target;
+    if (
+      !(editor instanceof HTMLElement) ||
+      (editor !== textarea && editor !== inlineEditor)
+    )
+      return;
+    const text =
+      editor === textarea ? textarea.value : readReferenceEditor(editor);
+    if (entry?.editor !== editor) {
+      if (!tracked) {
+        suggestionEditHistoryRef.current = null;
+        return;
+      }
+      entry = {
+        editor,
+        history: new SuggestionTemplateEditHistory(tracked.draft),
+      };
+      suggestionEditHistoryRef.current = entry;
+    }
+
+    const inputType =
+      event.nativeEvent instanceof InputEvent
+        ? event.nativeEvent.inputType
+        : undefined;
+    const undo = inputType === "historyUndo";
+    const before = entry.history.draft;
+    const selectionAfter = composerSelection(editor);
+    let placeholder = tracked?.placeholder;
+    if (undo || inputType === "historyRedo") {
+      const restored = entry.history.restore(text, undo, selectionAfter);
+      if (restored) {
+        placeholder = restored.placeholder;
+      } else {
+        // After a programmatic change the browser may still restore an older
+        // edit. Move any current field through the observed text change.
+        suggestionEditHistoryRef.current = null;
+        if (placeholder) {
+          const delta = text.length - before.length;
+          const start =
+            selectionAfter &&
+            (delta > 0 ? selectionAfter.end - delta : selectionAfter.start);
+          const selection =
+            start !== undefined && start >= 0 && delta !== 0
+              ? { start, end: start + Math.max(0, -delta) }
+              : undefined;
+          placeholder = moveSuggestionTemplatePlaceholder(
+            placeholder,
+            before,
+            text,
+            selection,
+          );
+        }
+      }
+    } else {
+      placeholder = entry.history.record(text, placeholder, {
+        inputType,
+        selectionBefore,
+        selectionAfter,
       });
     }
-  }, []);
+
+    suggestionPlaceholderRef.current = placeholder
+      ? { draft: text, placeholder }
+      : null;
+    if (undo && placeholder) {
+      // A restored template is a new draft even when an earlier send used
+      // the same text.
+      acceptedDraftRef.current = null;
+      pendingDraftSubmissionRef.current = null;
+    }
+    if (
+      (undo && placeholder) ||
+      (text === before && placeholder !== tracked?.placeholder)
+    ) {
+      // A same-text edit can skip the normal draft save in onChange.
+      scheduleDraftSave({ text, skillName: null });
+    }
+  };
+
+  const onSelectPlaceholder = useCallback(
+    (newText: string) => {
+      // Choosing a template starts a fresh draft even when the text matches.
+      abortInputPolishRequest();
+      setInputPolishUndo(null);
+      const range = findSuggestionTemplatePlaceholder(newText);
+      setSuggestionPlaceholder(
+        newText,
+        range
+          ? { ...range, text: newText.slice(range.start, range.end) }
+          : undefined,
+      );
+      acceptedDraftRef.current = null;
+      pendingDraftSubmissionRef.current = null;
+      // Commit the template before selecting, so later caret moves win.
+      flushSync(() => setTextInput(newText));
+      scheduleDraftSave({ text: newText, skillName: null });
+      if (range) focusSuggestionPlaceholder(newText, "immediate");
+    },
+    [
+      abortInputPolishRequest,
+      focusSuggestionPlaceholder,
+      scheduleDraftSave,
+      setSuggestionPlaceholder,
+      setTextInput,
+    ],
+  );
 
   return (
     <div
       ref={promptRootRef}
+      onDragEndCapture={() =>
+        suggestionEditHistoryRef.current?.history.endDrag()
+      }
+      onInputCapture={handleSuggestionEdit}
+      onKeyDownCapture={handleVoiceKeyDown}
+      onSubmitCapture={(event) => {
+        // PromptInput captures the text before resolving attachments. Capture
+        // its validation state in the same event so later edits stay separate.
+        if (suggestionPlaceholderFor(textInput.value)) {
+          unfinishedSuggestionSubmissions.current.add(event.nativeEvent);
+        }
+      }}
       className={cn(
         "relative flex min-w-0 flex-col",
         isWelcomeMode ? "gap-4" : "gap-2",
@@ -2127,15 +3330,53 @@ export function InputBox({
           </div>
         </div>
       )}
-      {showSkillSuggestions && (
+      {showMentions && (
+        <div
+          className={cn(
+            "absolute right-0 left-0 z-50 overflow-y-auto px-1",
+            mentionPlacement.above ? "bottom-full mb-2" : "top-full mt-2",
+          )}
+          style={{ maxHeight: mentionPlacement.maxHeight }}
+        >
+          <MentionPicker
+            selectedExtensions={inlineReferences(textInput.value)
+              .filter((ref) => ref.kind === "extension")
+              .map((ref) => ref.id)}
+            ref={mentionPickerRef}
+            listId={mentionListId}
+            query={mentionQuery?.query ?? ""}
+            searchInput={mentionButtonOpen}
+            skills={mentionSkills}
+            selectedSkills={inlineRefs
+              .filter((ref) => ref.kind === "skill")
+              .map((ref) => ref.id)}
+            references={reconciledConversations.references}
+            capability={conversationCapability}
+            skillsLoading={skillsLoading || skillsFetching}
+            skillsError={skillsError}
+            onRetrySkills={refetchSkills}
+            onActiveOptionChange={setActiveMentionOption}
+            threadId={threadId}
+            projectId={projectId}
+            busy={mentionBusy}
+            error={mentionError}
+            onSelect={(selection) => void selectMention(selection)}
+            onClose={() => {
+              closeMentions();
+              focusComposerAt(mentionQuery?.end ?? textInput.value.length);
+            }}
+          />
+        </div>
+      )}
+      {showCommandSuggestions && !showMentions && (
         <div className="absolute right-0 bottom-full left-0 z-40 mb-2 px-1">
           <div
-            aria-label="Skill suggestions"
+            aria-label="Command suggestions"
             className="bg-popover/95 text-popover-foreground border-border max-h-72 overflow-y-auto rounded-xl border p-1 shadow-lg backdrop-blur-sm"
             role="listbox"
           >
-            {skillSuggestions.map((suggestion, index) => {
-              const selected = index === skillSuggestionIndex;
+            {commandSuggestions.map((suggestion, index) => {
+              const selected = index === commandSuggestionIndex;
               return (
                 <button
                   aria-selected={selected}
@@ -2145,18 +3386,14 @@ export function InputBox({
                       ? "bg-accent text-accent-foreground"
                       : "text-popover-foreground hover:bg-accent/70 hover:text-accent-foreground",
                   )}
-                  key={`${suggestion.kind}:${suggestion.name}`}
-                  onClick={() => applySkillSuggestion(suggestion)}
+                  key={suggestion.name}
+                  onClick={() => applyCommandSuggestion(suggestion)}
                   onMouseDown={(event) => event.preventDefault()}
-                  onMouseEnter={() => setSkillSuggestionIndex(index)}
+                  onMouseEnter={() => setCommandSuggestionIndex(index)}
                   role="option"
                   type="button"
                 >
-                  {suggestion.kind === "builtin" ? (
-                    <TargetIcon className="text-muted-foreground size-4 shrink-0" />
-                  ) : (
-                    <SparklesIcon className="text-muted-foreground size-4 shrink-0" />
-                  )}
+                  <TargetIcon className="text-muted-foreground size-4 shrink-0" />
                   <span className="min-w-0 flex-1">
                     <span className="block truncate text-sm font-medium">
                       /{suggestion.name}
@@ -2200,13 +3437,57 @@ export function InputBox({
           </div>
         )}
         <PromptInputHeader className="flex-wrap px-3 pt-3 pb-0 empty:hidden">
+          {!!conversationCapability.error &&
+            inlineRefs.some((ref) => ref.kind === "conversation") && (
+              <div role="alert" className="w-full text-xs">
+                {t.inputBox.mentionFailed}{" "}
+                <button
+                  type="button"
+                  className="underline"
+                  data-testid="retry-conversation-capability"
+                  onClick={() => void conversationCapability.refetch()}
+                >
+                  {t.inputBox.mentionRetry}
+                </button>
+              </div>
+            )}
           <PromptInputAttachments className="contents p-0">
             {(attachment) => (
               <div className="max-w-60">
-                <PromptInputAttachment data={attachment} />
+                <InputAttachment
+                  data={attachment}
+                  uploadSession={attachmentUploads}
+                />
               </div>
             )}
           </PromptInputAttachments>
+          {projectAttachments
+            .filter((attachment) => !attachment.source_document_id)
+            .map((attachment) => (
+              <div
+                key={attachment.virtual_path}
+                className="bg-muted text-muted-foreground flex h-7 items-center gap-1.5 rounded-full border py-0 pr-1 pl-2.5 text-xs font-medium"
+                data-testid="project-attachment-chip"
+              >
+                <PaperclipIcon className="size-3" />
+                <span className="max-w-40 truncate">{attachment.filename}</span>
+                <button
+                  aria-label={t.inputBox.removeProjectAttachment}
+                  className="hover:bg-primary/20 focus-visible:ring-primary/40 -mr-0.5 ml-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors focus-visible:ring-2 focus-visible:outline-none"
+                  type="button"
+                  onClick={() =>
+                    setProjectAttachments((previous) =>
+                      previous.filter(
+                        (candidate) =>
+                          candidate.virtual_path !== attachment.virtual_path,
+                      ),
+                    )
+                  }
+                >
+                  <XIcon className="size-3" />
+                </button>
+              </div>
+            ))}
           {polishingInput && (
             <div
               aria-live="polite"
@@ -2235,20 +3516,15 @@ export function InputBox({
           )}
         </PromptInputHeader>
         <div className="min-h-16 w-full min-w-0 px-3 py-3">
-          {selectedSlashSkill ? (
+          {hasInlineReferences || inlineEditorActive ? (
             <div
-              className="max-h-48 min-h-6 w-full min-w-0 cursor-text overflow-y-auto text-base leading-6 break-all whitespace-pre-wrap md:text-sm"
+              className="max-h-48 min-h-6 w-full min-w-0 cursor-text overflow-y-auto text-base leading-7 break-words whitespace-pre-wrap md:text-sm"
               onClick={(event) => {
                 if (event.target === event.currentTarget) {
                   focusContentEditableEnd(inlineSkillTextRef.current);
                 }
               }}
             >
-              <SlashSkillChip
-                name={selectedSlashSkill.name}
-                className="mr-2 max-w-[min(11rem,45%)] align-top"
-                onRemove={clearSelectedSlashSkill}
-              />
               <span
                 aria-label={t.inputBox.placeholder}
                 aria-multiline="true"
@@ -2259,11 +3535,33 @@ export function InputBox({
                 onBlur={() => setTextareaFocused(false)}
                 onCompositionEnd={() => {
                   inlineSkillComposingRef.current = false;
+                  inlineCompositionEndedAt.current = Date.now();
                 }}
                 onCompositionStart={() => {
                   inlineSkillComposingRef.current = true;
                 }}
                 onFocus={() => setTextareaFocused(true)}
+                aria-controls={showMentions ? mentionListId : undefined}
+                aria-activedescendant={
+                  showMentions ? activeMentionOption : undefined
+                }
+                onClick={(event) =>
+                  updateMentionQuery(
+                    readReferenceEditor(event.currentTarget),
+                    referenceCaret(event.currentTarget),
+                  )
+                }
+                onKeyUp={(event) => {
+                  if (
+                    ["ArrowLeft", "ArrowRight", "Home", "End"].includes(
+                      event.key,
+                    )
+                  )
+                    updateMentionQuery(
+                      readReferenceEditor(event.currentTarget),
+                      referenceCaret(event.currentTarget),
+                    );
+                }}
                 onInput={handleInlineSkillInput}
                 onKeyDown={handleInlineSkillKeyDown}
                 onPaste={handleInlineSkillPaste}
@@ -2272,7 +3570,7 @@ export function InputBox({
                 role="textbox"
                 suppressContentEditableWarning
                 className={cn(
-                  "outline-none",
+                  "block min-h-6 outline-none",
                   "before:text-muted-foreground before:pointer-events-none",
                   "data-[empty=true]:before:content-[attr(data-placeholder)]",
                   composerLocked && "cursor-not-allowed opacity-50",
@@ -2288,6 +3586,20 @@ export function InputBox({
               autoFocus={autoFocus}
               defaultValue={initialValue}
               onBlur={() => setTextareaFocused(false)}
+              aria-controls={showMentions ? mentionListId : undefined}
+              aria-activedescendant={
+                showMentions ? activeMentionOption : undefined
+              }
+              onSelect={(event) => {
+                const input = event.currentTarget;
+                if (!mentionButtonOpen && !mentionInFlight.current)
+                  updateMentionQuery(
+                    input.value,
+                    input.selectionStart === input.selectionEnd
+                      ? input.selectionStart
+                      : null,
+                  );
+              }}
               onChange={handlePromptTextareaChange}
               onFocus={() => setTextareaFocused(true)}
               onKeyDown={handlePromptTextareaKeyDown}
@@ -2295,27 +3607,23 @@ export function InputBox({
             />
           )}
         </div>
-        <PromptInputFooter className="flex flex-wrap gap-2 sm:flex-nowrap">
-          <PromptInputTools className="min-w-0 flex-1 flex-wrap">
-            {/* TODO: Add more connectors here
-          <PromptInputActionMenu>
-            <PromptInputActionMenuTrigger className="px-2!" />
-            <PromptInputActionMenuContent>
-              <PromptInputActionAddAttachments
-                label={t.inputBox.addAttachments}
-              />
-            </PromptInputActionMenuContent>
-          </PromptInputActionMenu> */}
+        <VoiceInputStatus phase={voicePhase} onCancel={cancelVoiceInput} />
+        <PromptInputFooter className="flex flex-col gap-2 sm:flex-row sm:flex-nowrap">
+          <PromptInputTools className="w-full min-w-0 flex-wrap sm:w-auto sm:flex-1">
+            <Tooltip content={t.inputBox.mentionPicker}>
+              <PromptInputButton
+                aria-label={t.inputBox.mentionPicker}
+                data-testid="mention-button"
+                disabled={composerLocked}
+                onClick={openMentions}
+              >
+                <AtSignIcon className="size-4" />
+              </PromptInputButton>
+            </Tooltip>
             <AddAttachmentsButton
               className="px-2!"
               disabled={composerLocked}
               uploadLimits={uploadLimits}
-            />
-            <VoiceInputButton
-              disabled={composerLocked}
-              listening={voiceListening}
-              supported={voiceInputSupported}
-              onToggle={toggleVoiceInput}
             />
             <Tooltip
               content={
@@ -2350,6 +3658,14 @@ export function InputBox({
                 )}
               </PromptInputButton>
             </Tooltip>
+            <ToolApprovalMode
+              value={context.tool_approval_mode}
+              onChange={(mode) =>
+                onContextChange?.({ tool_approval_mode: mode })
+              }
+              threadId={isWelcomeMode ? undefined : threadId}
+              disabled={composerLocked}
+            />
             <PromptInputActionMenu>
               <ModeHoverGuide
                 mode={
@@ -2397,35 +3713,37 @@ export function InputBox({
                     {t.inputBox.mode}
                   </DropdownMenuLabel>
                   <PromptInputActionMenu>
-                    <PromptInputActionMenuItem
-                      className={cn(
-                        context.mode === "flash"
-                          ? "text-accent-foreground"
-                          : "text-muted-foreground/65",
-                      )}
-                      onSelect={() => handleModeSelect("flash")}
-                    >
-                      <div className="flex flex-col gap-2">
-                        <div className="flex items-center gap-1 font-bold">
-                          <ZapIcon
-                            className={cn(
-                              "mr-2 size-4",
-                              context.mode === "flash" &&
-                                "text-accent-foreground",
-                            )}
-                          />
-                          {t.inputBox.flashMode}
+                    {!thinkingRequired && (
+                      <PromptInputActionMenuItem
+                        className={cn(
+                          context.mode === "flash"
+                            ? "text-accent-foreground"
+                            : "text-muted-foreground/65",
+                        )}
+                        onSelect={() => handleModeSelect("flash")}
+                      >
+                        <div className="flex flex-col gap-2">
+                          <div className="flex items-center gap-1 font-bold">
+                            <ZapIcon
+                              className={cn(
+                                "mr-2 size-4",
+                                context.mode === "flash" &&
+                                  "text-accent-foreground",
+                              )}
+                            />
+                            {t.inputBox.flashMode}
+                          </div>
+                          <div className="pl-7 text-xs">
+                            {t.inputBox.flashModeDescription}
+                          </div>
                         </div>
-                        <div className="pl-7 text-xs">
-                          {t.inputBox.flashModeDescription}
-                        </div>
-                      </div>
-                      {context.mode === "flash" ? (
-                        <CheckIcon className="ml-auto size-4" />
-                      ) : (
-                        <div className="ml-auto size-4" />
-                      )}
-                    </PromptInputActionMenuItem>
+                        {context.mode === "flash" ? (
+                          <CheckIcon className="ml-auto size-4" />
+                        ) : (
+                          <div className="ml-auto size-4" />
+                        )}
+                      </PromptInputActionMenuItem>
+                    )}
                     {supportThinking && (
                       <PromptInputActionMenuItem
                         className={cn(
@@ -2524,23 +3842,16 @@ export function InputBox({
                 </DropdownMenuGroup>
               </PromptInputActionMenuContent>
             </PromptInputActionMenu>
-            {supportReasoningEffort && context.mode !== "flash" && (
+            {knowledgeScopeControl}
+            {supportReasoningEffort && thinkingForRun && (
               <PromptInputActionMenu>
                 <PromptInputActionMenuTrigger
                   className="hidden gap-1! px-2! sm:inline-flex"
                   disabled={composerLocked}
                 >
                   <div className="text-xs font-normal">
-                    {t.inputBox.reasoningEffort}:
-                    {context.reasoning_effort === "minimal" &&
-                      " " + t.inputBox.reasoningEffortMinimal}
-                    {context.reasoning_effort === "low" &&
-                      " " + t.inputBox.reasoningEffortLow}
-                    {(context.reasoning_effort === "medium" ||
-                      !context.reasoning_effort) &&
-                      " " + t.inputBox.reasoningEffortMedium}
-                    {context.reasoning_effort === "high" &&
-                      " " + t.inputBox.reasoningEffortHigh}
+                    {t.inputBox.reasoningEffort}:{" "}
+                    {reasoningEffortLabel(effectiveReasoningEffort)}
                   </div>
                 </PromptInputActionMenuTrigger>
                 <PromptInputActionMenuContent className="w-70">
@@ -2549,103 +3860,40 @@ export function InputBox({
                       {t.inputBox.reasoningEffort}
                     </DropdownMenuLabel>
                     <PromptInputActionMenu>
-                      <PromptInputActionMenuItem
-                        className={cn(
-                          context.reasoning_effort === "minimal"
-                            ? "text-accent-foreground"
-                            : "text-muted-foreground/65",
-                        )}
-                        onSelect={() => handleReasoningEffortSelect("minimal")}
-                      >
-                        <div className="flex flex-col gap-2">
-                          <div className="flex items-center gap-1 font-bold">
-                            {t.inputBox.reasoningEffortMinimal}
+                      {reasoningEffortOptions.map((effort) => (
+                        <PromptInputActionMenuItem
+                          key={effort}
+                          className={cn(
+                            effectiveReasoningEffort === effort
+                              ? "text-accent-foreground"
+                              : "text-muted-foreground/65",
+                          )}
+                          onSelect={() => handleReasoningEffortSelect(effort)}
+                        >
+                          <div className="flex flex-col gap-2">
+                            <div className="flex items-center gap-1 font-bold">
+                              {reasoningEffortLabel(effort)}
+                            </div>
+                            {reasoningEffortDescription(effort) && (
+                              <div className="pl-2 text-xs">
+                                {reasoningEffortDescription(effort)}
+                              </div>
+                            )}
                           </div>
-                          <div className="pl-2 text-xs">
-                            {t.inputBox.reasoningEffortMinimalDescription}
-                          </div>
-                        </div>
-                        {context.reasoning_effort === "minimal" ? (
-                          <CheckIcon className="ml-auto size-4" />
-                        ) : (
-                          <div className="ml-auto size-4" />
-                        )}
-                      </PromptInputActionMenuItem>
-                      <PromptInputActionMenuItem
-                        className={cn(
-                          context.reasoning_effort === "low"
-                            ? "text-accent-foreground"
-                            : "text-muted-foreground/65",
-                        )}
-                        onSelect={() => handleReasoningEffortSelect("low")}
-                      >
-                        <div className="flex flex-col gap-2">
-                          <div className="flex items-center gap-1 font-bold">
-                            {t.inputBox.reasoningEffortLow}
-                          </div>
-                          <div className="pl-2 text-xs">
-                            {t.inputBox.reasoningEffortLowDescription}
-                          </div>
-                        </div>
-                        {context.reasoning_effort === "low" ? (
-                          <CheckIcon className="ml-auto size-4" />
-                        ) : (
-                          <div className="ml-auto size-4" />
-                        )}
-                      </PromptInputActionMenuItem>
-                      <PromptInputActionMenuItem
-                        className={cn(
-                          context.reasoning_effort === "medium" ||
-                            !context.reasoning_effort
-                            ? "text-accent-foreground"
-                            : "text-muted-foreground/65",
-                        )}
-                        onSelect={() => handleReasoningEffortSelect("medium")}
-                      >
-                        <div className="flex flex-col gap-2">
-                          <div className="flex items-center gap-1 font-bold">
-                            {t.inputBox.reasoningEffortMedium}
-                          </div>
-                          <div className="pl-2 text-xs">
-                            {t.inputBox.reasoningEffortMediumDescription}
-                          </div>
-                        </div>
-                        {context.reasoning_effort === "medium" ||
-                        !context.reasoning_effort ? (
-                          <CheckIcon className="ml-auto size-4" />
-                        ) : (
-                          <div className="ml-auto size-4" />
-                        )}
-                      </PromptInputActionMenuItem>
-                      <PromptInputActionMenuItem
-                        className={cn(
-                          context.reasoning_effort === "high"
-                            ? "text-accent-foreground"
-                            : "text-muted-foreground/65",
-                        )}
-                        onSelect={() => handleReasoningEffortSelect("high")}
-                      >
-                        <div className="flex flex-col gap-2">
-                          <div className="flex items-center gap-1 font-bold">
-                            {t.inputBox.reasoningEffortHigh}
-                          </div>
-                          <div className="pl-2 text-xs">
-                            {t.inputBox.reasoningEffortHighDescription}
-                          </div>
-                        </div>
-                        {context.reasoning_effort === "high" ? (
-                          <CheckIcon className="ml-auto size-4" />
-                        ) : (
-                          <div className="ml-auto size-4" />
-                        )}
-                      </PromptInputActionMenuItem>
+                          {effectiveReasoningEffort === effort ? (
+                            <CheckIcon className="ml-auto size-4" />
+                          ) : (
+                            <div className="ml-auto size-4" />
+                          )}
+                        </PromptInputActionMenuItem>
+                      ))}
                     </PromptInputActionMenu>
                   </DropdownMenuGroup>
                 </PromptInputActionMenuContent>
               </PromptInputActionMenu>
             )}
           </PromptInputTools>
-          <PromptInputTools className="min-w-0 justify-end">
+          <PromptInputTools className="w-full min-w-0 justify-end sm:w-auto">
             {goalObjectiveCounter && (
               <span
                 aria-label={t.inputBox.goalLengthCounter
@@ -2664,52 +3912,119 @@ export function InputBox({
                 {goalObjectiveCounter.length}/{goalObjectiveCounter.max}
               </span>
             )}
-            <ModelSelector
+            <ModelPicker
               open={modelDialogOpen}
               onOpenChange={setModelDialogOpen}
             >
-              <ModelSelectorTrigger asChild>
+              <ModelPickerTrigger asChild>
                 <PromptInputButton
-                  className="max-w-40 min-w-0 sm:max-w-56"
+                  className={cn(
+                    "max-w-40 min-w-0 sm:max-w-56",
+                    status === "streaming" &&
+                      canSendBusyInput &&
+                      "max-sm:max-w-28",
+                  )}
                   disabled={composerLocked}
                 >
-                  <div className="flex min-w-0 flex-col items-start text-left">
-                    <ModelSelectorName className="text-xs font-normal">
+                  <div className="flex min-w-0 flex-col text-left">
+                    <span className="flex-1 truncate text-left text-xs font-normal">
                       {selectedModel?.display_name}
-                    </ModelSelectorName>
+                    </span>
                   </div>
                 </PromptInputButton>
-              </ModelSelectorTrigger>
-              <ModelSelectorContent>
-                <ModelSelectorInput placeholder={t.inputBox.searchModels} />
-                <ModelSelectorList>
-                  {models.map((m) => (
-                    <ModelSelectorItem
-                      key={m.name}
-                      value={m.name}
-                      onSelect={() => handleModelSelect(m.name)}
+              </ModelPickerTrigger>
+              <ModelPickerContent
+                open={modelDialogOpen}
+                models={models}
+                selectedModelName={selectedModel?.name}
+                onModelSelect={handleModelSelect}
+              />
+            </ModelPicker>
+            {status === "streaming" && canSendBusyInput && (
+              <>
+                <PromptInputActionMenu>
+                  <PromptInputActionMenuTrigger
+                    aria-label={t.inputBox.runInputMode}
+                    disabled={composerLocked}
+                  >
+                    {runInputMode === "queue"
+                      ? t.inputBox.queueMode
+                      : t.inputBox.steerMode}
+                    <ChevronDownIcon className="ml-1 size-3" aria-hidden />
+                  </PromptInputActionMenuTrigger>
+                  <PromptInputActionMenuContent>
+                    <PromptInputActionMenuItem
+                      onSelect={() => setRunInputMode("queue")}
                     >
-                      <div className="flex min-w-0 flex-1 flex-col">
-                        <ModelSelectorName>{m.display_name}</ModelSelectorName>
-                        <span className="text-muted-foreground truncate text-[10px]">
-                          {m.model}
-                        </span>
+                      <div>
+                        <div>{t.inputBox.queueMode}</div>
+                        <div className="text-muted-foreground text-xs">
+                          {t.inputBox.queueModeHelp}
+                        </div>
                       </div>
-                      {m.name === context.model_name ? (
+                      {runInputMode === "queue" && (
                         <CheckIcon className="ml-auto size-4" />
-                      ) : (
-                        <div className="ml-auto size-4" />
                       )}
-                    </ModelSelectorItem>
-                  ))}
-                </ModelSelectorList>
-              </ModelSelectorContent>
-            </ModelSelector>
+                    </PromptInputActionMenuItem>
+                    <PromptInputActionMenuItem
+                      onSelect={() => setRunInputMode("steer")}
+                    >
+                      <div>
+                        <div>{t.inputBox.steerMode}</div>
+                        <div className="text-muted-foreground text-xs">
+                          {t.inputBox.steerModeHelp}
+                        </div>
+                      </div>
+                      {runInputMode === "steer" && (
+                        <CheckIcon className="ml-auto size-4" />
+                      )}
+                    </PromptInputActionMenuItem>
+                  </PromptInputActionMenuContent>
+                </PromptInputActionMenu>
+                <PromptInputSubmit
+                  aria-label={t.inputBox.runInputSend}
+                  title={
+                    runInputMode === "queue"
+                      ? t.inputBox.queueModeHelp
+                      : t.inputBox.steerModeHelp
+                  }
+                  className="rounded-full"
+                  variant="outline"
+                  status={runInputSending ? "submitted" : "ready"}
+                  disabled={
+                    composerLocked ||
+                    voiceListening ||
+                    (!textInput.value.trim() &&
+                      (runInputMode !== "queue" || !attachmentParts.length))
+                  }
+                />
+              </>
+            )}
+            {voiceCapability && (
+              <VoiceInputButton
+                disabled={composerLocked && !voiceListening}
+                phase={voicePhase}
+                supported={voiceInputSupported}
+                onToggle={toggleVoiceInput}
+              />
+            )}
             <PromptInputSubmit
               className="rounded-full"
-              disabled={composerLocked}
+              disabled={
+                (status === "streaming"
+                  ? isComposerDisabled ||
+                    polishingInput ||
+                    mentionBusy ||
+                    runInputSending
+                  : composerLocked || voiceListening) ||
+                stopDenied ||
+                sendDenied ||
+                (status !== "streaming" && conversationReferencesUnavailable)
+              }
               variant="outline"
               status={status}
+              aria-label={submitTitle ?? t.inputBox.send}
+              title={submitTitle}
               onClick={(e) => {
                 if (status === "streaming") {
                   e.preventDefault();
@@ -2726,8 +4041,8 @@ export function InputBox({
 
       {isWelcomeMode &&
         searchParams.get("mode") !== "skill" &&
-        !selectedSlashSkill &&
-        !showSkillSuggestions && (
+        !showCommandSuggestions &&
+        !showMentions && (
           <div className="flex items-center justify-center pt-2">
             <SuggestionList onSelectPlaceholder={onSelectPlaceholder} />
           </div>
@@ -2754,10 +4069,13 @@ export function InputBox({
             <Button variant="outline" onClick={() => setConfirmOpen(false)}>
               {t.common.cancel}
             </Button>
-            <Button variant="secondary" onClick={confirmAppendAndSend}>
+            <Button
+              variant="secondary"
+              onClick={() => confirmFollowupSend("append")}
+            >
               {t.inputBox.followupConfirmAppend}
             </Button>
-            <Button onClick={confirmReplaceAndSend}>
+            <Button onClick={() => confirmFollowupSend("replace")}>
               {t.inputBox.followupConfirmReplace}
             </Button>
           </DialogFooter>
@@ -2767,64 +4085,18 @@ export function InputBox({
   );
 }
 
-function VoiceInputButton({
-  disabled,
-  listening,
-  supported,
-  onToggle,
-}: {
-  disabled?: boolean;
-  listening: boolean;
-  supported: boolean;
-  onToggle: () => void;
-}) {
-  const { t } = useI18n();
-  const tooltipContent = !supported
-    ? t.inputBox.voiceInputUnsupported
-    : listening
-      ? t.inputBox.voiceInputListening
-      : t.inputBox.voiceInputStart;
-  const label = listening
-    ? t.inputBox.voiceInputStopLabel
-    : t.inputBox.voiceInputStartLabel;
-
-  return (
-    <Tooltip content={<span className="block max-w-72">{tooltipContent}</span>}>
-      <PromptInputButton
-        aria-label={label}
-        aria-pressed={listening}
-        className={cn(
-          "px-2!",
-          listening && "text-primary bg-primary/10 hover:bg-primary/15",
-        )}
-        data-testid="voice-input-button"
-        disabled={(disabled ?? false) || !supported}
-        onClick={onToggle}
-      >
-        {listening ? (
-          <SquareIcon className="size-3 fill-current" />
-        ) : (
-          <MicIcon className="size-3" />
-        )}
-      </PromptInputButton>
-    </Tooltip>
-  );
-}
-
 function SuggestionList({
   onSelectPlaceholder,
 }: {
   onSelectPlaceholder: (newText: string) => void;
 }) {
   const { t } = useI18n();
-  const { textInput } = usePromptInputController();
+  const menuPromptRef = useRef<string | undefined>(undefined);
   const handleSuggestionClick = useCallback(
     (prompt: string | undefined) => {
-      if (!prompt) return;
-      textInput.setInput(prompt);
-      onSelectPlaceholder(prompt);
+      if (prompt) onSelectPlaceholder(prompt);
     },
-    [textInput, onSelectPlaceholder],
+    [onSelectPlaceholder],
   );
   return (
     <Suggestions className="min-h-16 w-full max-w-full justify-center px-4 sm:w-fit sm:px-0">
@@ -2848,7 +4120,16 @@ function SuggestionList({
         <DropdownMenuTrigger asChild>
           <Suggestion icon={PlusIcon} suggestion={t.common.create} />
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start">
+        <DropdownMenuContent
+          align="start"
+          onCloseAutoFocus={(event) => {
+            const prompt = menuPromptRef.current;
+            menuPromptRef.current = undefined;
+            if (!prompt) return;
+            event.preventDefault();
+            handleSuggestionClick(prompt);
+          }}
+        >
           <DropdownMenuGroup>
             {t.inputBox.suggestionsCreate.map((suggestion, index) =>
               "type" in suggestion && suggestion.type === "separator" ? (
@@ -2857,7 +4138,15 @@ function SuggestionList({
                 !("type" in suggestion) && (
                   <DropdownMenuItem
                     key={suggestion.suggestion}
-                    onClick={() => handleSuggestionClick(suggestion.prompt)}
+                    onSelect={() => {
+                      if (
+                        findSuggestionTemplatePlaceholder(suggestion.prompt)
+                      ) {
+                        menuPromptRef.current = suggestion.prompt;
+                      } else {
+                        handleSuggestionClick(suggestion.prompt);
+                      }
+                    }}
                   >
                     {suggestion.icon && <suggestion.icon className="size-4" />}
                     {suggestion.suggestion}

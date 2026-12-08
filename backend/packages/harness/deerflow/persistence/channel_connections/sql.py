@@ -12,9 +12,12 @@ from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from deerflow.config.credentials_key import CredentialsCipher
 from deerflow.persistence.channel_connections.model import (
     ChannelConnectionRow,
     ChannelConversationRow,
@@ -31,28 +34,34 @@ logger = logging.getLogger(__name__)
 # now-visible state, so a small bound converges under realistic contention.
 _UPSERT_MAX_ATTEMPTS = 3
 
+# Legacy upserts replace capabilities, which the browser API already omits.
+# A legacy rebind therefore clears the generation used by earlier receipts.
+_BINDING_GENERATION = "_deerflow_binding_generation"
 
-class ChannelCredentialCipher:
-    """Encrypts provider credentials before they are persisted."""
+
+class ChannelCredentialCipher(CredentialsCipher):
+    """Historical constructors for the channel-credentials cipher.
+
+    Production passes the deployment cipher from
+    ``deerflow.config.credentials_key`` (``DEER_FLOW_CREDENTIALS_KEY``); this
+    subclass only keeps the earlier API: a single ``Fernet`` and ``from_key``'s
+    SHA-256 passphrase derivation. New values carry ``fernet:v2:``; the
+    ``fernet:v1:`` values it wrote before remain readable under the same key.
+    """
 
     def __init__(self, fernet: Fernet) -> None:
-        self._fernet = fernet
+        super().__init__([fernet])
 
     @classmethod
     def from_key(cls, key: str) -> ChannelCredentialCipher:
         digest = hashlib.sha256(key.encode("utf-8")).digest()
         return cls(Fernet(base64.urlsafe_b64encode(digest)))
 
-    def encrypt_text(self, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return "fernet:v1:" + self._fernet.encrypt(value.encode("utf-8")).decode("ascii")
+    def encrypt_text(self, value: str | None) -> str | None:  # type: ignore[override]  # historical None passthrough
+        return None if value is None else super().encrypt_text(value)
 
-    def decrypt_text(self, value: str | None) -> str | None:
-        if value is None:
-            return None
-        token = value.removeprefix("fernet:v1:")
-        return self._fernet.decrypt(token.encode("ascii")).decode("utf-8")
+    def decrypt_text(self, value: str | None) -> str | None:  # type: ignore[override]  # historical None passthrough
+        return None if value is None else super().decrypt_text(value)
 
 
 class ChannelConnectionRepository:
@@ -62,15 +71,10 @@ class ChannelConnectionRepository:
         self,
         session_factory: async_sessionmaker[AsyncSession],
         *,
-        cipher: ChannelCredentialCipher | None = None,
+        cipher: CredentialsCipher | None = None,
     ) -> None:
         self.session_factory = session_factory
         self._cipher = cipher
-
-    async def close(self) -> None:
-        from deerflow.persistence.engine import close_engine
-
-        await close_engine()
 
     @staticmethod
     def _new_id() -> str:
@@ -93,13 +97,19 @@ class ChannelConnectionRepository:
             raise RuntimeError("channel connection encryption key is required")
         return self._cipher.encrypt_text(value)
 
+    def _decrypt_optional_secret(self, value: str | None) -> str | None:
+        if value is None or self._cipher is None:
+            return None
+        return self._cipher.decrypt_text(value)
+
     @staticmethod
     def _connection_to_dict(row: ChannelConnectionRow) -> dict[str, Any]:
         data = row.to_dict()
         data["external_account_id"] = data["external_account_id"] or None
         data["workspace_id"] = data["workspace_id"] or None
         data["scopes"] = data.pop("scopes_json") or []
-        data["capabilities"] = data.pop("capabilities_json") or {}
+        data["capabilities"] = dict(data.pop("capabilities_json") or {})
+        data["capabilities"].pop(_BINDING_GENERATION, None)
         data["metadata"] = data.pop("metadata_json") or {}
         for key in ("created_at", "updated_at", "last_seen_at", "last_error_at"):
             value = data.get(key)
@@ -121,17 +131,22 @@ class ChannelConnectionRepository:
         capabilities: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
         status: str = "connected",
+        binding_attempt_id: str | None = None,
     ) -> dict[str, Any]:
         external_account_id_value = self._normalize_optional_identity(external_account_id)
         workspace_id_value = self._normalize_optional_identity(workspace_id)
+        confirming = binding_attempt_id is not None and status == "connected"
 
-        def _apply(row: ChannelConnectionRow) -> None:
+        def _apply(row: ChannelConnectionRow, generation: str | None) -> None:
             row.status = status
             row.external_account_name = external_account_name
             row.workspace_name = workspace_name
             row.bot_user_id = bot_user_id
             row.scopes_json = list(scopes or [])
             row.capabilities_json = dict(capabilities or {})
+            row.capabilities_json.pop(_BINDING_GENERATION, None)
+            if generation:
+                row.capabilities_json[_BINDING_GENERATION] = generation
             row.metadata_json = dict(metadata or {})
 
         async def _revoke_other_active_owners(session: AsyncSession) -> None:
@@ -159,11 +174,18 @@ class ChannelConnectionRepository:
             ChannelConnectionRow.external_account_id == external_account_id_value,
             ChannelConnectionRow.workspace_id == workspace_id_value,
         )
+        if confirming:
+            stmt = stmt.with_for_update()
 
         async with self.session_factory() as session:
             last_error: IntegrityError | None = None
             for _ in range(_UPSERT_MAX_ATTEMPTS):
                 try:
+                    # SQLite ignores FOR UPDATE. Reserve its writer before two
+                    # fresh attempts can read and replace the same generation.
+                    if confirming and session.get_bind().dialect.name == "sqlite":
+                        connection = await session.connection()
+                        await connection.exec_driver_sql("BEGIN IMMEDIATE")
                     row = (await session.execute(stmt)).scalar_one_or_none()
                     # Revoke any other owner's active row for this external identity
                     # *before* our connected row is flushed, so the partial unique
@@ -177,8 +199,24 @@ class ChannelConnectionRepository:
                             external_account_id=external_account_id_value,
                             workspace_id=workspace_id_value,
                         )
-                        session.add(row)
-                    _apply(row)
+                    generation = None
+                    if confirming:
+                        attempt = await session.scalar(
+                            select(ChannelOAuthStateRow)
+                            .where(
+                                ChannelOAuthStateRow.state_hash == binding_attempt_id,
+                                ChannelOAuthStateRow.owner_user_id == owner_user_id,
+                                ChannelOAuthStateRow.provider == provider,
+                                ChannelOAuthStateRow.consumed_at.is_not(None),
+                            )
+                            .with_for_update()
+                        )
+                        if attempt is not None:
+                            current_generation = (row.capabilities_json or {}).get(_BINDING_GENERATION) if row.status == "connected" else None
+                            generation = current_generation or self._new_id()
+                            attempt.metadata_json = {**(attempt.metadata_json or {}), "connection_id": row.id, _BINDING_GENERATION: generation}
+                    _apply(row, generation)
+                    session.add(row)
                     await session.commit()
                     await session.refresh(row)
                     return self._connection_to_dict(row)
@@ -227,6 +265,49 @@ class ChannelConnectionRepository:
             await session.commit()
             return len(connection_ids)
 
+    async def store_connection_context(
+        self,
+        connection_id: str,
+        *,
+        owner_user_id: str,
+        provider: str,
+        external_account_id: str,
+        workspace_id: str | None,
+        extra: dict[str, Any],
+    ) -> bool:
+        """Merge private context only while the captured binding is still connected."""
+        if self._cipher is None:
+            raise RuntimeError("channel connection encryption key is required")
+        async with self.session_factory() as session:
+            # The guarded write locks the parent on both SQLite and PostgreSQL.
+            # Transfer/disconnect must finish before this check or wait until
+            # our credential write commits, then revoke and delete it normally.
+            result = await session.execute(
+                update(ChannelConnectionRow)
+                .where(
+                    ChannelConnectionRow.id == connection_id,
+                    ChannelConnectionRow.owner_user_id == owner_user_id,
+                    ChannelConnectionRow.provider == provider,
+                    ChannelConnectionRow.external_account_id == self._normalize_optional_identity(external_account_id),
+                    ChannelConnectionRow.workspace_id == self._normalize_optional_identity(workspace_id),
+                    ChannelConnectionRow.status == "connected",
+                )
+                .values(updated_at=ChannelConnectionRow.updated_at)
+            )
+            if result.rowcount != 1:
+                return False
+            row = await session.get(ChannelCredentialRow, connection_id)
+            if row is None:
+                row = ChannelCredentialRow(connection_id=connection_id)
+                session.add(row)
+            previous = self._decrypt_optional_secret(row.encrypted_extra_json)
+            merged = json.loads(previous) if previous else {}
+            merged.update(extra)
+            row.encrypted_extra_json = self._encrypt_optional_secret(json.dumps(merged, ensure_ascii=False))
+            row.version = (row.version or 0) + 1
+            await session.commit()
+            return True
+
     async def store_credentials(
         self,
         connection_id: str,
@@ -245,12 +326,12 @@ class ChannelConnectionRepository:
             if row is None:
                 row = ChannelCredentialRow(connection_id=connection_id)
                 session.add(row)
-            row.encrypted_access_token = self._cipher.encrypt_text(access_token)
-            row.encrypted_refresh_token = self._cipher.encrypt_text(refresh_token)
+            row.encrypted_access_token = self._encrypt_optional_secret(access_token)
+            row.encrypted_refresh_token = self._encrypt_optional_secret(refresh_token)
             row.token_type = token_type
             row.expires_at = expires_at
             row.refresh_expires_at = refresh_expires_at
-            row.encrypted_extra_json = self._cipher.encrypt_text(json.dumps(extra or {}, ensure_ascii=False))
+            row.encrypted_extra_json = self._encrypt_optional_secret(json.dumps(extra or {}, ensure_ascii=False))
             row.version = (row.version or 0) + 1
             await session.commit()
 
@@ -262,11 +343,11 @@ class ChannelConnectionRepository:
             if row is None:
                 return None
             try:
-                extra_raw = self._cipher.decrypt_text(row.encrypted_extra_json)
+                extra_raw = self._decrypt_optional_secret(row.encrypted_extra_json)
                 return {
                     "connection_id": row.connection_id,
-                    "access_token": self._cipher.decrypt_text(row.encrypted_access_token),
-                    "refresh_token": self._cipher.decrypt_text(row.encrypted_refresh_token),
+                    "access_token": self._decrypt_optional_secret(row.encrypted_access_token),
+                    "refresh_token": self._decrypt_optional_secret(row.encrypted_refresh_token),
                     "token_type": row.token_type,
                     "expires_at": self._coerce_datetime(row.expires_at),
                     "refresh_expires_at": self._coerce_datetime(row.refresh_expires_at),
@@ -471,11 +552,31 @@ class ChannelConnectionRepository:
                 return None
             return {
                 "owner_user_id": row.owner_user_id,
+                "attempt_id": state_hash,
                 "provider": row.provider,
                 "requested_scopes": row.requested_scopes_json or [],
                 "metadata": row.metadata_json or {},
                 "redirect_after": row.redirect_after,
             }
+
+    async def get_binding_connection_id(self, *, owner_user_id: str, provider: str, attempt_id: str, now: datetime | None = None) -> str | None:
+        """Read the active connection confirmed by this owner's short-lived binding attempt."""
+        async with self.session_factory() as session:
+            return await session.scalar(
+                select(ChannelConnectionRow.id)
+                .join(ChannelOAuthStateRow, ChannelConnectionRow.id == ChannelOAuthStateRow.metadata_json["connection_id"].as_string())
+                .where(
+                    ChannelOAuthStateRow.state_hash == attempt_id,
+                    ChannelOAuthStateRow.owner_user_id == owner_user_id,
+                    ChannelOAuthStateRow.provider == provider,
+                    ChannelOAuthStateRow.consumed_at.is_not(None),
+                    ChannelOAuthStateRow.expires_at >= (now or datetime.now(UTC)),
+                    ChannelConnectionRow.owner_user_id == owner_user_id,
+                    ChannelConnectionRow.provider == provider,
+                    ChannelConnectionRow.status == "connected",
+                    ChannelConnectionRow.capabilities_json[_BINDING_GENERATION].as_string() == ChannelOAuthStateRow.metadata_json[_BINDING_GENERATION].as_string(),
+                )
+            )
 
     async def find_connection_by_external_identity(
         self,
@@ -509,16 +610,73 @@ class ChannelConnectionRepository:
         thread_id: str,
         external_topic_id: str | None = None,
     ) -> None:
+        """Bind a conversation to ``thread_id``, creating or updating its row.
+
+        Two writers binding a new conversation (a first message racing ``/new``
+        on another task, or two Gateway instances) can both miss the SELECT;
+        the later INSERT then violates
+        ``uq_channel_conversation_connection_external``. Like
+        ``upsert_connection``, that writer rolls back and retries as an update.
+        """
+        topic_id = external_topic_id or ""
+        stmt = select(ChannelConversationRow).where(
+            ChannelConversationRow.connection_id == connection_id,
+            ChannelConversationRow.external_conversation_id == external_conversation_id,
+            ChannelConversationRow.external_topic_id == topic_id,
+        )
+        async with self.session_factory() as session:
+            last_error: IntegrityError | None = None
+            for _ in range(_UPSERT_MAX_ATTEMPTS):
+                try:
+                    row = (await session.execute(stmt)).scalar_one_or_none()
+                    if row is None:
+                        row = ChannelConversationRow(
+                            id=self._new_id(),
+                            connection_id=connection_id,
+                            owner_user_id=owner_user_id,
+                            provider=provider,
+                            external_conversation_id=external_conversation_id,
+                            external_topic_id=topic_id,
+                            thread_id=thread_id,
+                        )
+                        session.add(row)
+                    else:
+                        row.thread_id = thread_id
+                        row.owner_user_id = owner_user_id
+                        row.provider = provider
+                    await session.commit()
+                    return
+                except IntegrityError as exc:
+                    last_error = exc
+                    await session.rollback()
+            raise last_error  # type: ignore[misc]  # loop runs at least once
+
+    async def claim_thread_id(
+        self,
+        *,
+        connection_id: str,
+        owner_user_id: str,
+        provider: str,
+        external_conversation_id: str,
+        thread_id: str,
+        external_topic_id: str | None = None,
+    ) -> str:
+        """Bind a conversation to ``thread_id`` unless it is bound already; return its thread.
+
+        The first binding of a conversation, unlike ``set_thread_id``'s
+        rebinding (``/new``): two Gateway instances that both created a thread
+        for one new conversation must converge on one of them. A single
+        ``INSERT ... ON CONFLICT DO NOTHING`` lets the first writer win, and
+        the SELECT in the same transaction returns whichever row won (Postgres
+        READ COMMITTED reads the peer's committed row; SQLite serializes
+        writers).
+        """
         topic_id = external_topic_id or ""
         async with self.session_factory() as session:
-            stmt = select(ChannelConversationRow).where(
-                ChannelConversationRow.connection_id == connection_id,
-                ChannelConversationRow.external_conversation_id == external_conversation_id,
-                ChannelConversationRow.external_topic_id == topic_id,
-            )
-            row = (await session.execute(stmt)).scalar_one_or_none()
-            if row is None:
-                row = ChannelConversationRow(
+            insert = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+            await session.execute(
+                insert(ChannelConversationRow)
+                .values(
                     id=self._new_id(),
                     connection_id=connection_id,
                     owner_user_id=owner_user_id,
@@ -527,12 +685,19 @@ class ChannelConnectionRepository:
                     external_topic_id=topic_id,
                     thread_id=thread_id,
                 )
-                session.add(row)
-            else:
-                row.thread_id = thread_id
-                row.owner_user_id = owner_user_id
-                row.provider = provider
+                .on_conflict_do_nothing(index_elements=["connection_id", "external_conversation_id", "external_topic_id"])
+            )
+            bound = (
+                await session.execute(
+                    select(ChannelConversationRow.thread_id).where(
+                        ChannelConversationRow.connection_id == connection_id,
+                        ChannelConversationRow.external_conversation_id == external_conversation_id,
+                        ChannelConversationRow.external_topic_id == topic_id,
+                    )
+                )
+            ).scalar_one()
             await session.commit()
+            return bound
 
     async def get_thread_id(
         self,

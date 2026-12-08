@@ -1,6 +1,9 @@
 "use client";
 
-import { Client as LangGraphClient } from "@langchain/langgraph-sdk/client";
+import {
+  Client as LangGraphClient,
+  RunsClient,
+} from "@langchain/langgraph-sdk/client";
 
 import { getLangGraphBaseURL } from "../config";
 import { isStaticWebsiteOnly } from "../static-mode";
@@ -12,30 +15,35 @@ import {
 import type { AgentThreadState } from "../threads/types";
 
 import { isStateChangingMethod, readCsrfCookie } from "./fetcher";
-import { sanitizeRunStreamOptions } from "./stream-mode";
+import { forceChatRunStreamOptions } from "./stream-mode";
 
 /**
- * SDK ``onRequest`` hook that mints the ``X-CSRF-Token`` header from the
- * live ``csrf_token`` cookie just before each outbound fetch.
+ * SDK ``onRequest`` hook that sends the Gateway session with every LangGraph
+ * request, the way ``fetcher.ts:fetch`` does for the REST endpoints.
  *
- * Reading the cookie per-request (rather than baking it into the SDK's
- * ``defaultHeaders`` at construction) handles login / logout / password
- * change cookie rotation transparently. Both the ``/api/langgraph/*`` SDK
- * path and the direct REST endpoints in ``fetcher.ts:fetchWithAuth``
- * share :func:`readCsrfCookie` and :const:`STATE_CHANGING_METHODS` so
- * the contract stays in lockstep.
+ * - ``credentials: "include"``: the SDK leaves fetch at the browser default
+ *   (``same-origin``). A directly configured Gateway URL such as
+ *   ``http://localhost:8001/api`` is a different origin from the frontend, so
+ *   without this the session cookie stays behind and every chat request 401s.
+ * - ``X-CSRF-Token``: minted from the live ``csrf_token`` cookie for
+ *   state-changing methods. Reading the cookie per request (rather than
+ *   baking it into the SDK's ``defaultHeaders`` at construction) handles
+ *   login / logout / password change cookie rotation transparently. The SDK
+ *   path and ``fetcher.ts`` share :func:`readCsrfCookie` and
+ *   :const:`STATE_CHANGING_METHODS` so the contract stays in lockstep.
  */
-function injectCsrfHeader(_url: URL, init: RequestInit): RequestInit {
+function withGatewaySession(_url: URL, init: RequestInit): RequestInit {
+  const prepared: RequestInit = { ...init, credentials: "include" };
   if (!isStateChangingMethod(init.method ?? "GET")) {
-    return init;
+    return prepared;
   }
   const token = readCsrfCookie();
-  if (!token) return init;
+  if (!token) return prepared;
   const headers = new Headers(init.headers);
   if (!headers.has("X-CSRF-Token")) {
     headers.set("X-CSRF-Token", token);
   }
-  return { ...init, headers };
+  return { ...prepared, headers };
 }
 
 // Run statuses that have reached a terminal state where no further streaming
@@ -56,7 +64,7 @@ function injectCsrfHeader(_url: URL, init: RequestInit): RequestInit {
 //
 // ``error``/``timeout`` are terminal too, so a reload within the ~60s
 // bridge-reap window no longer replays the buffered error event through
-// ``onError`` — the transient error toast (``getStreamErrorMessage``) is
+// ``onError`` — the transient error toast (``getStreamErrorToastMessage``) is
 // dropped. The persisted error state still loads from the checkpoint via
 // ``useThreadHistory``, so only the toast is lost; that is intentional, since
 // surfacing a stale error toast on every reload is noise rather than signal.
@@ -65,6 +73,7 @@ const TERMINAL_RUN_STATUSES = new Set([
   "error",
   "timeout",
   "interrupted",
+  "waiting_for_input",
 ]);
 
 // This is a rejoin budget: the original stream is not counted, so exhausting
@@ -75,8 +84,8 @@ export type StreamReplayGapData = {
   code: "stream_replay_gap";
   run_id: string;
   requested_event_id: string | null;
-  earliest_available_event_id: string;
-  latest_available_event_id: string;
+  earliest_available_event_id: string | null;
+  latest_available_event_id: string | null;
   recovery: "reload_durable_state";
 };
 
@@ -86,6 +95,107 @@ type StreamPart = {
   data: unknown;
 };
 
+type ReconnectInputSnapshot = Record<string, unknown> & {
+  messages: unknown[];
+};
+
+function streamOptionSignal(options: unknown): AbortSignal | undefined {
+  if (typeof AbortSignal === "undefined") {
+    return undefined;
+  }
+  if (options instanceof AbortSignal) {
+    return options;
+  }
+  if (typeof options !== "object" || options === null) {
+    return undefined;
+  }
+  const signal = Reflect.get(options, "signal");
+  return signal instanceof AbortSignal ? signal : undefined;
+}
+
+/**
+ * Recover the submitted input before replaying an active run. The incremental
+ * chat stream intentionally omits `values`, so a page reload can otherwise
+ * receive the run's AI/tool chunks before its human message has reached the
+ * durable history feed. Initial streams supply the sanitized `submittedInput`
+ * directly, avoiding a run-metadata read. Otherwise, use `kwargs.input` from
+ * the supplied run record, falling back to `runs.get` when needed. Merge the
+ * input into the latest durable values for one synthetic snapshot. Any read
+ * failure is deliberately ignored so reconnect semantics remain unchanged for
+ * deployments without run metadata.
+ */
+async function loadReconnectInputSnapshot(
+  client: LangGraphClient,
+  threadId: string,
+  runId: string,
+  run?: Awaited<ReturnType<LangGraphClient["runs"]["get"]>>,
+  durableValues?: unknown,
+  signal?: AbortSignal,
+  submittedInput?: unknown,
+): Promise<ReconnectInputSnapshot | undefined> {
+  try {
+    let input = submittedInput;
+    if (input === undefined) {
+      const resolvedRun =
+        run ?? (await client.runs.get(threadId, runId, { signal }));
+      const runKwargs = Reflect.get(resolvedRun, "kwargs");
+      input =
+        typeof runKwargs === "object" && runKwargs !== null
+          ? Reflect.get(runKwargs, "input")
+          : undefined;
+    }
+    const inputMessages =
+      typeof input === "object" && input !== null
+        ? Reflect.get(input, "messages")
+        : undefined;
+    if (!Array.isArray(inputMessages) || inputMessages.length === 0) {
+      return undefined;
+    }
+
+    const resolvedDurableValues =
+      durableValues ??
+      (await client.threads.getState(threadId, undefined, { signal })).values;
+    const normalizedDurableValues =
+      typeof resolvedDurableValues === "object" &&
+      resolvedDurableValues !== null
+        ? resolvedDurableValues
+        : {};
+    const durableMessages = Array.isArray(
+      Reflect.get(normalizedDurableValues, "messages"),
+    )
+      ? (Reflect.get(normalizedDurableValues, "messages") as unknown[])
+      : [];
+    const seenIds = new Set(
+      durableMessages.flatMap((message) => {
+        const id =
+          typeof message === "object" && message !== null
+            ? Reflect.get(message, "id")
+            : undefined;
+        return typeof id === "string" && id.length > 0 ? [id] : [];
+      }),
+    );
+    const messages = [
+      ...durableMessages,
+      ...inputMessages.filter((message) => {
+        const id =
+          typeof message === "object" && message !== null
+            ? Reflect.get(message, "id")
+            : undefined;
+        if (typeof id !== "string" || id.length === 0) return true;
+        if (seenIds.has(id)) return false;
+        seenIds.add(id);
+        return true;
+      }),
+    ];
+    return { ...normalizedDurableValues, messages } as ReconnectInputSnapshot;
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      throw error;
+    }
+    return undefined;
+  }
+}
+
 export class StreamReplayGapError extends Error {
   constructor(
     readonly gap: StreamReplayGapData,
@@ -93,7 +203,7 @@ export class StreamReplayGapError extends Error {
     readonly recoveryCause?: unknown,
   ) {
     super(
-      `Unable to recover SSE history after ${recoveryAttempts} attempts (requested ${gap.requested_event_id ?? "initial stream"}, earliest ${gap.earliest_available_event_id})`,
+      `Unable to recover SSE history after ${recoveryAttempts} attempts (requested ${gap.requested_event_id ?? "initial stream"}, earliest ${gap.earliest_available_event_id ?? "none"})`,
     );
     this.name = "StreamReplayGapError";
   }
@@ -106,12 +216,16 @@ function parseStreamReplayGap(data: unknown): StreamReplayGapData {
 
   const value = data as Record<string, unknown>;
   const requestedEventId = value.requested_event_id;
+  const earliestAvailableEventId = value.earliest_available_event_id;
+  const latestAvailableEventId = value.latest_available_event_id;
   if (
     value.code !== "stream_replay_gap" ||
     typeof value.run_id !== "string" ||
     (requestedEventId !== null && typeof requestedEventId !== "string") ||
-    typeof value.earliest_available_event_id !== "string" ||
-    typeof value.latest_available_event_id !== "string" ||
+    (earliestAvailableEventId !== null &&
+      typeof earliestAvailableEventId !== "string") ||
+    (latestAvailableEventId !== null &&
+      typeof latestAvailableEventId !== "string") ||
     value.recovery !== "reload_durable_state"
   ) {
     throw new Error("Invalid stream replay gap payload.");
@@ -180,26 +294,25 @@ export function isRunNotCancellableError(error: unknown): boolean {
 }
 
 /**
- * Preflight a reconnect: if the run already reached a terminal state, there is
- * nothing to rejoin. Returns ``true`` when the caller should skip the
- * underlying ``joinStream`` so the SDK's ``onSuccess`` path runs and
- * ``isLoading`` flips back to false — instead of blocking forever on a drained
- * stream bridge.
+ * Preflight a reconnect and return the run record when it can be read. A
+ * missing record or failed request returns ``undefined`` so a legitimately
+ * active reconnect falls back to the original join and the terminal-state
+ * check remains owned by the caller.
  *
  * Any error (404 for an evicted record, network blip, auth hiccup, …) falls
  * back to the original join so a legitimately active reconnect is never
  * silently suppressed.
  */
-async function shouldSkipReconnect(
+async function getReconnectRun(
   client: LangGraphClient,
   threadId: string,
   runId: string,
-): Promise<boolean> {
+  signal?: AbortSignal,
+): Promise<Awaited<ReturnType<LangGraphClient["runs"]["get"]>> | undefined> {
   try {
-    const run = await client.runs.get(threadId, runId);
-    return TERMINAL_RUN_STATUSES.has(run.status);
+    return await client.runs.get(threadId, runId, { signal });
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -227,7 +340,12 @@ function rememberReconnectRun(
   if (typeof window === "undefined" || !threadId) return;
 
   try {
-    window.sessionStorage.setItem(`lg:stream:${threadId}`, runId);
+    const storage = window.sessionStorage;
+    const key = `lg:stream:${threadId}`;
+    const rememberedRunId = storage.getItem(key);
+    // Another run may claim the pointer while durable state is loading.
+    if (rememberedRunId !== null && rememberedRunId !== runId) return;
+    storage.setItem(key, runId);
   } catch {
     // Ignore storage access failures so gap recovery remains usable.
   }
@@ -239,12 +357,18 @@ async function* recoverStreamReplayGaps({
   expectedRunId,
   initialStream,
   resume,
+  signal,
+  reconnectRun,
+  submittedInput,
 }: {
   client: LangGraphClient;
   threadId: string | null | undefined;
   expectedRunId: () => string | undefined;
   initialStream: AsyncIterable<StreamPart>;
-  resume: (runId: string, lastEventId: string) => AsyncIterable<StreamPart>;
+  resume: (runId: string, lastEventId?: string) => AsyncIterable<StreamPart>;
+  signal?: AbortSignal;
+  reconnectRun?: Awaited<ReturnType<LangGraphClient["runs"]["get"]>>;
+  submittedInput?: unknown;
 }): AsyncGenerator<StreamPart> {
   let stream = initialStream;
   let recoveryAttempts = 0;
@@ -276,8 +400,8 @@ async function* recoverStreamReplayGaps({
 
     // The SDK would otherwise ignore an unknown `gap` event and report a
     // normal finish. Surface a custom control event to DeerFlow's hook, reload
-    // durable values, then explicitly follow only events newer than the
-    // retained tail captured by the server.
+    // durable values, then resume after the retained tail when it exists
+    // (or rejoin without a cursor if the buffer is empty).
     clearReconnectRun(threadId, runId);
     yield {
       event: "custom",
@@ -285,16 +409,37 @@ async function* recoverStreamReplayGaps({
     };
 
     const durableState = await client.threads
-      .getState(threadId)
+      .getState(threadId, undefined, { signal })
       .catch((error: unknown) => {
+        if (error instanceof Error && error.name === "AbortError") {
+          throw error;
+        }
         throw new StreamReplayGapError(gap, recoveryAttempts, error);
       });
     if (durableState.values != null) {
-      yield { event: "values", data: durableState.values };
+      // A gap can arrive after the initial hydration frame but before the
+      // input reaches the checkpoint. Rebuild the snapshot from submitted or
+      // saved run input so recovery cannot overwrite the human message.
+      const recoveredSnapshot =
+        reconnectRun || submittedInput !== undefined
+          ? await loadReconnectInputSnapshot(
+              client,
+              threadId,
+              runId,
+              reconnectRun,
+              durableState.values,
+              signal,
+              submittedInput,
+            )
+          : undefined;
+      yield {
+        event: "values",
+        data: recoveredSnapshot ?? durableState.values,
+      };
     }
 
     rememberReconnectRun(threadId, runId);
-    stream = resume(runId, gap.latest_available_event_id);
+    stream = resume(runId, gap.latest_available_event_id ?? undefined);
   }
 }
 
@@ -319,24 +464,50 @@ async function* handleInactiveRunStream({
   }
 }
 
+// Reuse the SDK's retry budget, backoff and HTTP error handling for recovery
+// requests that have already been prepared by the run-creation client.
+class StreamRecoveryClient extends RunsClient {
+  fetchWithRetries(...args: Parameters<typeof fetch>): Promise<Response> {
+    return this.asyncCaller.fetch(...args);
+  }
+}
+
 function createCompatibleClient(isMock?: boolean): LangGraphClient {
-  if (isStaticWebsiteOnly() && !isMock) {
+  if (isStaticWebsiteOnly()) {
     return createStaticClient();
   }
 
   const apiUrl = getLangGraphBaseURL(isMock);
   const client = new LangGraphClient({
     apiUrl,
-    onRequest: injectCsrfHeader,
+    onRequest: withGatewaySession,
   });
 
-  const originalRunStream = client.runs.stream.bind(client.runs);
+  // Creating a run is not idempotent. Retrying an ambiguous gateway failure
+  // can create the same run more than once after the backend accepted the
+  // original request. The SDK also uses this client's transport for recovery
+  // GETs, which must retain normal HTTP retries (including transient 5xx).
+  // Those GETs arrive already prepared by ``withGatewaySession`` below, so the
+  // recovery client needs no hook of its own.
+  const streamRecoveryClient = new StreamRecoveryClient({ apiUrl });
+  const runCreationClient = new RunsClient({
+    apiUrl,
+    callerOptions: {
+      maxRetries: 0,
+      fetch: (...args: Parameters<typeof fetch>) =>
+        args[1]?.method === "GET"
+          ? streamRecoveryClient.fetchWithRetries(...args)
+          : fetch(...args),
+    },
+    onRequest: withGatewaySession,
+  });
+  const originalRunStream = runCreationClient.stream.bind(runCreationClient);
   const originalJoinStream = client.runs.joinStream.bind(client.runs);
   // Preserve the SDK's lazy AsyncIterable contract. Its StreamManager consumes
   // this return value with `for await`, so run creation still starts on first
   // iteration rather than when `runs.stream()` is called.
   client.runs.stream = async function* (threadId, assistantId, payload) {
-    const sanitizedPayload = sanitizeRunStreamOptions(payload);
+    const sanitizedPayload = forceChatRunStreamOptions(payload);
     const originalOnRunCreated = sanitizedPayload?.onRunCreated;
     let runId: string | undefined;
     const initialStream = originalRunStream(threadId, assistantId, {
@@ -352,6 +523,9 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
       threadId,
       expectedRunId: () => runId,
       initialStream,
+      signal: streamOptionSignal(sanitizedPayload),
+      reconnectRun: undefined,
+      submittedInput: sanitizedPayload?.input,
       resume: (resolvedRunId, lastEventId) => {
         // Keep the recovery run id available to the shared inactive-stream
         // handler even if the SDK omitted its onRunCreated callback.
@@ -394,11 +568,32 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
     // reload after the backend's stream bridge is reaped blocks forever on a
     // drained condition variable, pinning ``isLoading`` true so the first
     // post-reload message is routed to ``stop`` instead of ``submit``.
-    if (threadId && (await shouldSkipReconnect(client, threadId, runId))) {
+    const reconnectSignal = streamOptionSignal(options);
+    const reconnectRun = threadId
+      ? await getReconnectRun(client, threadId, runId, reconnectSignal)
+      : undefined;
+    if (reconnectRun && TERMINAL_RUN_STATUSES.has(reconnectRun.status)) {
       clearReconnectRun(threadId, runId);
       return;
     }
-    const sanitizedOptions = sanitizeRunStreamOptions(options);
+    if (threadId && reconnectRun) {
+      const reconnectSnapshot = await loadReconnectInputSnapshot(
+        client,
+        threadId,
+        runId,
+        reconnectRun,
+        undefined,
+        reconnectSignal,
+      );
+      if (reconnectSnapshot) {
+        // This is an internal hydration frame. The requested network stream
+        // remains incremental; the SDK receives the current input before any
+        // replayed messages-tuple AI/tool chunks and deduplicates it against
+        // later history or stream copies by message id.
+        yield { event: "values", data: reconnectSnapshot };
+      }
+    }
+    const sanitizedOptions = forceChatRunStreamOptions(options);
     yield* handleInactiveRunStream({
       threadId,
       expectedRunId: () => runId,
@@ -407,6 +602,8 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
         threadId,
         expectedRunId: () => runId,
         initialStream: originalJoinStream(threadId, runId, sanitizedOptions),
+        signal: reconnectSignal,
+        reconnectRun,
         resume: (resolvedRunId, lastEventId) =>
           originalJoinStream(threadId, resolvedRunId, {
             ...sanitizedOptions,
@@ -447,6 +644,7 @@ function createStaticClient(): LangGraphClient {
   }) as typeof client.threads.update;
 
   client.runs.list = (async () => []) as typeof client.runs.list;
+  client.runs.cancel = (async () => undefined) as typeof client.runs.cancel;
   client.runs.stream = async function* () {
     /* empty */
   } as typeof client.runs.stream;
@@ -459,7 +657,11 @@ function createStaticClient(): LangGraphClient {
 
 const _clients = new Map<string, LangGraphClient>();
 export function getAPIClient(isMock?: boolean): LangGraphClient {
-  const cacheKey = isMock ? "mock" : "default";
+  const cacheKey = isStaticWebsiteOnly()
+    ? "static"
+    : isMock
+      ? "mock"
+      : "default";
   let client = _clients.get(cacheKey);
 
   if (!client) {

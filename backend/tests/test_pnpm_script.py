@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PNPM_SCRIPT = REPO_ROOT / "scripts" / "pnpm.py"
 FRONTEND_DIR = REPO_ROOT / "frontend"
+PNPM_MODULE = runpy.run_path(str(PNPM_SCRIPT))
 
 
 def _write_fake_command(bin_dir: Path, name: str, label: str, exit_code: int = 0) -> Path:
@@ -57,6 +63,109 @@ def test_runner_prefers_direct_pnpm_and_forwards_arguments(tmp_path: Path):
     assert result.returncode == 0
     assert result.stdout.strip() == f"direct|{FRONTEND_DIR}|run dev --host 127.0.0.1"
     assert "via Corepack" not in result.stderr
+
+
+@pytest.mark.parametrize("direct_version", ["11.25.0", "10.26.2-rc.1"])
+def test_runner_uses_corepack_when_direct_pnpm_conflicts_with_package_manager(tmp_path: Path, direct_version: str):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    direct = _write_fake_command(bin_dir, "pnpm", "direct")
+    if os.name == "nt":
+        direct.write_text(
+            f'@echo off\r\nif "%1"=="--version" (echo {direct_version} & exit /b 0)\r\necho direct^|%CD%^|%*\r\n',
+            encoding="utf-8",
+        )
+    else:
+        direct.write_text(
+            f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo {direct_version}; exit 0; fi\nprintf "direct|%s|%s\\n" "$PWD" "$*"\n',
+            encoding="utf-8",
+        )
+    _write_fake_command(bin_dir, "corepack", "corepack")
+
+    result = _run_pnpm(bin_dir, "install", "--frozen-lockfile")
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == f"corepack|{FRONTEND_DIR}|pnpm install --frozen-lockfile"
+    assert "via Corepack" in result.stderr
+
+
+def test_runner_rejects_mismatched_pnpm_without_corepack(tmp_path: Path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    direct = _write_fake_command(bin_dir, "pnpm", "direct")
+    if os.name == "nt":
+        direct.write_text("@echo off\r\necho 11.25.0\r\n", encoding="utf-8")
+    else:
+        direct.write_text("#!/bin/sh\necho 11.25.0\n", encoding="utf-8")
+
+    result = _run_pnpm(bin_dir, "install")
+
+    assert result.returncode == 127
+    assert "pnpm 11.25.0 is on PATH" in result.stderr
+    assert "pins 10.26.2" in result.stderr
+
+
+@pytest.mark.parametrize("package_content", [None, "{", "{}"])
+def test_runner_reports_unreadable_or_unpinned_package_manifest(tmp_path: Path, monkeypatch, capsys, package_content: str | None):
+    package_json = tmp_path / "package.json"
+    if package_content is not None:
+        package_json.write_text(package_content, encoding="utf-8")
+    run_pnpm = PNPM_MODULE["run_pnpm"]
+    monkeypatch.setitem(run_pnpm.__globals__, "PACKAGE_JSON_PATH", package_json)
+    monkeypatch.setitem(run_pnpm.__globals__, "find_pnpm_command", lambda: ["pnpm"])
+
+    assert run_pnpm(["install"]) != 0
+    assert "frontend/package.json" in capsys.readouterr().err
+
+
+def test_runner_warns_when_direct_pnpm_version_is_unparseable(tmp_path: Path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_fake_command(bin_dir, "pnpm", "direct")
+
+    result = _run_pnpm(bin_dir, "install")
+
+    assert result.returncode == 0
+    assert "could not determine pnpm version" in result.stderr.lower()
+
+
+def test_version_probe_does_not_read_stdin(monkeypatch):
+    run_pnpm = PNPM_MODULE["run_pnpm"]
+    calls = []
+
+    def fake_run(*args, **kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(returncode=0, stdout="10.26.2\n")
+
+    monkeypatch.setitem(run_pnpm.__globals__, "find_pnpm_command", lambda: ["pnpm"])
+    monkeypatch.setitem(run_pnpm.__globals__, "subprocess", SimpleNamespace(run=fake_run, DEVNULL=-3))
+
+    assert run_pnpm(["install"]) == 0
+    assert calls[0]["stdin"] == -3
+
+
+def test_runner_prefers_cmd_shim_on_windows(monkeypatch):
+    paths = {
+        "pnpm": r"C:\tools\pnpm.exe",
+        "pnpm.cmd": r"C:\tools\pnpm.cmd",
+    }
+    find_pnpm_command = PNPM_MODULE["find_pnpm_command"]
+    monkeypatch.setitem(find_pnpm_command.__globals__, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setitem(find_pnpm_command.__globals__, "shutil", SimpleNamespace(which=paths.get))
+
+    assert find_pnpm_command() == [paths["pnpm.cmd"]]
+
+
+def test_runner_prefers_corepack_cmd_shim_on_windows(monkeypatch):
+    paths = {
+        "corepack": r"C:\tools\corepack.exe",
+        "corepack.cmd": r"C:\tools\corepack.cmd",
+    }
+    find_pnpm_command = PNPM_MODULE["find_pnpm_command"]
+    monkeypatch.setitem(find_pnpm_command.__globals__, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setitem(find_pnpm_command.__globals__, "shutil", SimpleNamespace(which=paths.get))
+
+    assert find_pnpm_command() == [paths["corepack.cmd"], "pnpm"]
 
 
 def test_runner_uses_corepack_pnpm_from_frontend_directory(tmp_path: Path):
@@ -120,12 +229,13 @@ def test_official_entrypoints_route_pnpm_through_shared_runner():
     assert "PNPM = $(PYTHON) ../scripts/pnpm.py" in frontend_makefile
     assert '"$DEERFLOW_PNPM_PYTHON" "$DEERFLOW_PNPM_RUNNER" install --silent' in serve_script
     assert 'DEERFLOW_PNPM_RUNNER="$REPO_ROOT/scripts/pnpm.py"' in serve_script
-    assert 'FRONTEND_CMD=\'env PORT=3000 "$DEERFLOW_PNPM_PYTHON" "$DEERFLOW_PNPM_RUNNER" run dev\'' in serve_script
-    assert '"\\$DEERFLOW_PNPM_RUNNER\\" run preview"' in serve_script
+    assert 'FRONTEND_CMD=\'env PORT=3000 "$DEERFLOW_PNPM_PYTHON" "$DEERFLOW_PNPM_RUNNER" run dev --hostname 127.0.0.1\'' in serve_script
+    assert '"\\$DEERFLOW_PNPM_RUNNER\\" run preview --hostname 127.0.0.1"' in serve_script
     assert 'Path(__file__).resolve().with_name("pnpm.py")' in doctor_script
     assert 'project_root / "scripts" / "pnpm.py"' in support_bundle_script
 
 
+@pytest.mark.skipif(shutil.which("make") is None, reason="GNU make is not on PATH (not bundled with Git Bash on Windows)")
 def test_make_install_dry_run_does_not_invoke_bare_pnpm():
     result = subprocess.run(
         ["make", "-n", "install"],

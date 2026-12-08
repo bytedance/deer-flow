@@ -1,9 +1,11 @@
 """Tests for RunManager."""
 
 import asyncio
+import itertools
 import logging
 import re
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -294,6 +296,20 @@ async def test_create_and_get(manager: RunManager):
 
     fetched = await manager.get(record.run_id)
     assert fetched is record
+
+
+@pytest.mark.anyio
+async def test_create_or_reject_uses_preallocated_run_id():
+    store = MemoryRunStore()
+    manager = RunManager(store=store)
+
+    record = await manager.create_or_reject(
+        "thread-preallocated",
+        run_id="preallocated-run",
+    )
+
+    assert record.run_id == "preallocated-run"
+    assert (await store.get("preallocated-run"))["thread_id"] == "thread-preallocated"
 
 
 @pytest.mark.anyio
@@ -616,8 +632,18 @@ async def test_cancel_not_inflight(manager: RunManager):
 
 
 @pytest.mark.anyio
-async def test_list_by_thread(manager: RunManager):
+async def test_list_by_thread(manager: RunManager, monkeypatch: pytest.MonkeyPatch):
     """Same thread should return multiple runs."""
+    # Advance the fake clock 1ms per call so r2 gets a strictly newer
+    # created_at than r1 even on hosts with coarse wall-clock granularity
+    # (Windows timestamps can repeat across consecutive creates).
+    base = datetime.now(UTC)
+    calls = itertools.count()
+    monkeypatch.setattr(
+        "deerflow.runtime.runs.manager._now_iso",
+        lambda: (base + timedelta(milliseconds=next(calls))).isoformat(),
+    )
+
     r1 = await manager.create("thread-1")
     r2 = await manager.create("thread-1")
     await manager.create("thread-2")
@@ -631,14 +657,14 @@ async def test_list_by_thread(manager: RunManager):
 
 @pytest.mark.anyio
 async def test_list_by_thread_is_stable_when_timestamps_tie(manager: RunManager, monkeypatch: pytest.MonkeyPatch):
-    """Ordering should be stable (insertion order) even when timestamps tie."""
+    """Timestamp ties break on run_id so keyset pagination has a total order."""
     monkeypatch.setattr("deerflow.runtime.runs.manager._now_iso", lambda: "2026-01-01T00:00:00+00:00")
 
     r1 = await manager.create("thread-1")
     r2 = await manager.create("thread-1")
 
     runs = await manager.list_by_thread("thread-1")
-    assert [run.run_id for run in runs] == [r1.run_id, r2.run_id]
+    assert [run.run_id for run in runs] == sorted([r1.run_id, r2.run_id], reverse=True)
 
 
 @pytest.mark.anyio
@@ -662,13 +688,215 @@ async def test_has_inflight_ignores_checkpoint_write_reservation(manager: RunMan
 
 
 @pytest.mark.anyio
-async def test_cleanup(manager: RunManager):
-    """After cleanup, the run should be gone."""
+async def test_cleanup_evicts_with_store(manager_with_store: RunManager):
+    """With a store, cleanup releases the record and history stays readable."""
+    mgr = manager_with_store
+    record = await mgr.create("thread-1")
+    run_id = record.run_id
+    # Mirrors the production sequence: run_agent only schedules cleanup once
+    # the run is terminal and its store row has been finalized.
+    await mgr.set_status(run_id, RunStatus.success)
+
+    await mgr.cleanup(run_id, delay=0)
+    assert run_id not in mgr._runs
+    hydrated = await mgr.get(run_id, user_id=record.user_id)
+    assert hydrated is not None
+    assert hydrated.run_id == run_id
+    assert hydrated.status is RunStatus.success
+
+
+@pytest.mark.anyio
+async def test_cleanup_without_store_preserves_history(manager: RunManager):
+    """Without a store there is no fallback, so cleanup must not erase history.
+
+    ``run_agent`` schedules cleanup for every terminal run. Evicting in
+    memory-only mode would drop the record from ``_runs`` with nothing left to
+    hydrate it from, making completed runs disappear from history instead of
+    being released from a durable copy.
+    """
     record = await manager.create("thread-1")
     run_id = record.run_id
+    await manager.set_status(run_id, RunStatus.success)
 
     await manager.cleanup(run_id, delay=0)
-    assert await manager.get(run_id) is None
+
+    assert await manager.get(run_id) is record
+    assert [r.run_id for r in await manager.list_by_thread("thread-1")] == [run_id]
+
+
+@pytest.mark.anyio
+async def test_discard_thread_runs_keeps_internal_operation_rows(manager_with_store: RunManager):
+    """Only the thread's historical runs go; the release path owns the rest.
+
+    The deletion that calls this holds a ``delete`` reservation, and a
+    checkpoint write or a branch operation may be indexed for the same thread.
+    Inverting the ``operation_kind`` guard must fail here rather than being
+    absorbed by a later release: the reservation's own ``finally`` would prune
+    its bucket anyway, which is why the router-level tests cannot pin it.
+    """
+    mgr = manager_with_store
+    thread_id = "thread-1"
+    finished = await mgr.create(thread_id, kwargs={"input": "keep me out of memory"})
+    await mgr.set_status(finished.run_id, RunStatus.success)
+
+    async with mgr.reserve_thread_operation(thread_id, kind=ThreadOperationKind.delete):
+        dropped = await mgr.discard_thread_runs(thread_id)
+
+        assert dropped == 1
+        assert finished.run_id not in mgr._runs
+        assert finished.run_id not in mgr._runs_by_thread.get(thread_id, {})
+        internal = [record for record in mgr._runs.values() if record.thread_id == thread_id]
+        assert [record.operation_kind for record in internal] == [ThreadOperationKind.delete]
+        # The reservation still protects the request that is running.
+        assert [record.run_id for record in internal] == [next(iter(mgr._runs_by_thread[thread_id]))]
+
+    # Its own release path removes it once the reservation exits.
+    assert thread_id not in mgr._runs_by_thread
+    # The run's history survives through the store fallback.
+    hydrated = await mgr.get(finished.run_id, user_id=finished.user_id)
+    assert hydrated is not None
+    assert hydrated.status is RunStatus.success
+
+
+@pytest.mark.anyio
+async def test_discard_thread_runs_leaves_a_live_finalize_tail_attached(manager: RunManager):
+    """A finished record whose task is mid-tail is not severed.
+
+    ``worker.py`` clears ``finalizing`` before publishing the terminal frame and
+    releasing the sandbox lease, so popping here would turn the tail's
+    manager-mediated writes into ``set_status called for unknown run`` warnings.
+    """
+    record = await manager.create("thread-1")
+    await manager.set_status(record.run_id, RunStatus.success)
+
+    async def tail() -> None:
+        await asyncio.sleep(0)
+
+    tail_task = asyncio.create_task(tail())
+    record.task = tail_task
+    try:
+        assert await manager.discard_thread_runs("thread-1") == 0
+        assert manager._runs.get(record.run_id) is record
+    finally:
+        await tail_task
+
+    # Once the tail finishes, the next pass drops it.
+    assert await manager.discard_thread_runs("thread-1") == 1
+    assert record.run_id not in manager._runs
+
+
+@pytest.mark.anyio
+async def test_discard_thread_runs_hides_a_live_finalize_tail_from_reads(manager_with_store: RunManager):
+    """A delete during the finalize tail must not leave the run readable.
+
+    ``discard_thread_runs`` cannot pop the record while ``worker.py``'s tail is
+    still running, so the record stays registered as its write target. Every
+    public read must treat it as deleted anyway: the durable row is gone and the
+    user only sees a 404 for the thread they just deleted.
+    """
+    mgr = manager_with_store
+    record = await mgr.create("thread-1", kwargs={"input": "the user's prompt"})
+    await mgr.set_status(record.run_id, RunStatus.success)
+
+    async def tail() -> None:
+        await asyncio.sleep(0.05)
+
+    tail_task = asyncio.create_task(tail())
+    record.task = tail_task
+    # The router deletes the durable rows before evicting this worker's copies.
+    await mgr._store.delete_by_thread("thread-1")
+    try:
+        assert await mgr.discard_thread_runs("thread-1") == 0
+
+        assert await mgr.get(record.run_id, user_id=record.user_id) is None
+        assert await mgr.list_by_thread("thread-1", user_id=record.user_id) == []
+        assert await mgr.get_many_by_thread("thread-1", {record.run_id}) == {}
+    finally:
+        await tail_task
+
+    # The tail's completion evicts it; no second delete pass and no 300s wait.
+    await asyncio.wait_for(_wait_for_eviction(mgr, record.run_id), timeout=1)
+    assert record.run_id not in mgr._runs
+    assert "thread-1" not in mgr._runs_by_thread
+
+
+async def _wait_for_eviction(manager: RunManager, run_id: str) -> None:
+    while run_id in manager._runs:
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.anyio
+async def test_hidden_record_read_stays_quiet_without_a_store(manager: RunManager, caplog: pytest.LogCaptureFixture):
+    """A store-less manager must not reach for a store it does not have.
+
+    The hidden record is authoritative for "this run is deleted", so ``get``
+    settles on it before any store call. Narrowing that to a missing record let
+    a store-less read fall through to ``None.get`` and log a hydration warning
+    with a traceback, misattributing a local invariant to a store failure.
+    """
+    record = await manager.create("thread-1")
+    await manager.set_status(record.run_id, RunStatus.success)
+
+    async def tail() -> None:
+        await asyncio.sleep(0.05)
+
+    record.task = asyncio.create_task(tail())
+    try:
+        assert await manager.discard_thread_runs("thread-1") == 0
+        assert record.evicted
+
+        with caplog.at_level(logging.WARNING):
+            assert await manager.get(record.run_id) is None
+            assert await manager.aget(record.run_id) is None
+        assert [r.message for r in caplog.records if "Failed to hydrate" in r.message] == []
+    finally:
+        await record.task
+
+
+@pytest.mark.anyio
+async def test_get_many_by_thread_never_rebuilds_a_hidden_record(manager_with_store: RunManager):
+    """Batch reads skip evicted runs even when the store still has a row.
+
+    ``list_by_thread`` already refuses to rebuild a hidden record from a store
+    row, because the durable row is deleted before the flag is set and anything
+    left is a stale or partial read. The batch reader must keep that invariant
+    uniform, or a stale row resurrects a run the user just deleted.
+    """
+    mgr = manager_with_store
+    record = await mgr.create("thread-1", kwargs={"input": "the user's prompt"})
+    await mgr.set_status(record.run_id, RunStatus.success)
+
+    async def tail() -> None:
+        await asyncio.sleep(0.05)
+
+    record.task = asyncio.create_task(tail())
+    try:
+        assert await mgr.discard_thread_runs("thread-1") == 0
+        # A stale row surviving the delete must not satisfy the batch read.
+        await mgr._store.put(
+            record.run_id,
+            thread_id="thread-1",
+            assistant_id=record.assistant_id,
+            status="success",
+            multitask_strategy=record.multitask_strategy,
+            metadata={},
+            user_id=record.user_id,
+        )
+        assert await mgr.get_many_by_thread("thread-1", {record.run_id}) == {}
+    finally:
+        await record.task
+
+
+@pytest.mark.anyio
+async def test_discard_thread_runs_ignores_other_threads(manager: RunManager):
+    mine = await manager.create("thread-1")
+    theirs = await manager.create("thread-2")
+
+    assert await manager.discard_thread_runs("thread-1") == 1
+
+    assert mine.run_id not in manager._runs
+    assert manager._runs.get(theirs.run_id) is theirs
+    assert [r.run_id for r in await manager.list_by_thread("thread-2")] == [theirs.run_id]
 
 
 @pytest.mark.anyio
@@ -890,6 +1118,108 @@ async def test_list_by_thread_limit_does_not_let_old_memory_hide_new_store_run()
 
 
 @pytest.mark.anyio
+async def test_list_by_thread_keyset_returns_older_page():
+    """A (created_at, run_id) cursor walks past the newest page."""
+    store = MemoryRunStore()
+    manager = RunManager(store=store)
+    for run_id, created_at in (
+        ("r1", "2026-01-01T00:00:00+00:00"),
+        ("r2", "2026-01-02T00:00:00+00:00"),
+        ("r3", "2026-01-03T00:00:00+00:00"),
+    ):
+        await store.put(run_id, thread_id="thread-1", status="success", created_at=created_at)
+
+    first = await manager.list_by_thread("thread-1", limit=2)
+    assert [run.run_id for run in first] == ["r3", "r2"]
+
+    second = await manager.list_by_thread(
+        "thread-1",
+        limit=2,
+        before_created_at=first[-1].created_at,
+        before_run_id=first[-1].run_id,
+    )
+    assert [run.run_id for run in second] == ["r1"]
+
+
+@pytest.mark.anyio
+async def test_list_by_thread_keyset_is_stable_when_timestamps_tie():
+    """Tied created_at values must not skip or duplicate across pages."""
+    store = MemoryRunStore()
+    manager = RunManager(store=store)
+    tied = "2026-01-01T00:00:00+00:00"
+    for run_id in ("a", "b", "c"):
+        await store.put(run_id, thread_id="thread-1", status="success", created_at=tied)
+
+    first = await manager.list_by_thread("thread-1", limit=2)
+    assert [run.run_id for run in first] == ["c", "b"]
+    second = await manager.list_by_thread(
+        "thread-1",
+        limit=2,
+        before_created_at=first[-1].created_at,
+        before_run_id=first[-1].run_id,
+    )
+    assert [run.run_id for run in second] == ["a"]
+
+
+@pytest.mark.anyio
+async def test_list_by_thread_rejects_one_sided_keyset_cursor():
+    """A one-sided cursor would silently drop the bound; fail instead of paging from the start."""
+    manager = RunManager()
+    with pytest.raises(
+        ValueError,
+        match="before_created_at and before_run_id must be provided together",
+    ):
+        await manager.list_by_thread(
+            "thread-1",
+            before_created_at="2026-01-02T00:00:00+00:00",
+        )
+    with pytest.raises(
+        ValueError,
+        match="before_created_at and before_run_id must be provided together",
+    ):
+        await manager.list_by_thread("thread-1", before_run_id="r2")
+    with pytest.raises(
+        ValueError,
+        match="before_created_at and before_run_id must be provided together",
+    ):
+        await manager.list_by_thread(
+            "thread-1",
+            before_created_at="2026-01-02T00:00:00+00:00",
+            before_run_id="",
+        )
+    with pytest.raises(
+        ValueError,
+        match="before_created_at must be an ISO-8601 timestamp",
+    ):
+        await manager.list_by_thread(
+            "thread-1",
+            before_created_at="not-a-timestamp",
+            before_run_id="r2",
+        )
+
+
+@pytest.mark.anyio
+async def test_list_by_thread_keyset_accepts_space_decoded_offset():
+    """Query-decoded '+00:00' (a space) must still walk to the older page."""
+    store = MemoryRunStore()
+    manager = RunManager(store=store)
+    for run_id, created_at in (
+        ("r1", "2026-01-01T00:00:00+00:00"),
+        ("r2", "2026-01-02T00:00:00+00:00"),
+        ("r3", "2026-01-03T00:00:00+00:00"),
+    ):
+        await store.put(run_id, thread_id="thread-1", status="success", created_at=created_at)
+
+    older = await manager.list_by_thread(
+        "thread-1",
+        limit=2,
+        before_created_at="2026-01-02T00:00:00 00:00",
+        before_run_id="r2",
+    )
+    assert [run.run_id for run in older] == ["r1"]
+
+
+@pytest.mark.anyio
 async def test_create_defaults(manager: RunManager):
     """Create with no optional args should use defaults."""
     record = await manager.create("thread-1")
@@ -993,6 +1323,17 @@ async def test_create_or_reject_does_not_interrupt_old_run_when_new_run_store_wr
     assert stored_old["status"] == "running"
 
 
+def cancel_after_registration(monkeypatch, manager, old):
+    original_index = manager._index_run_locked
+
+    def index_and_cancel(record):
+        original_index(record)
+        if record is not old:
+            asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+
+    monkeypatch.setattr(manager, "_index_run_locked", index_and_cancel)
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("strategy", ["interrupt", "rollback"])
 async def test_create_or_reject_cancellation_after_registration_interrupts_replacement(
@@ -1004,20 +1345,8 @@ async def test_create_or_reject_cancellation_after_registration_interrupts_repla
     manager = RunManager(store=store)
     old = await manager.create("thread-1")
     await manager.set_status(old.run_id, RunStatus.running)
-    persist_started = asyncio.Event()
-    release_persist = asyncio.Event()
-    original_persist_status = manager._persist_status
-
-    async def blocking_persist_status(record: Any, status: RunStatus, **kwargs: Any) -> bool:
-        persist_started.set()
-        await asyncio.wait_for(release_persist.wait(), timeout=1)
-        return await original_persist_status(record, status, **kwargs)
-
-    monkeypatch.setattr(manager, "_persist_status", blocking_persist_status)
+    cancel_after_registration(monkeypatch, manager, old)
     create_task = asyncio.create_task(manager.create_or_reject("thread-1", multitask_strategy=strategy))
-    await asyncio.wait_for(persist_started.wait(), timeout=1)
-    create_task.cancel()
-    release_persist.set()
 
     with pytest.raises(asyncio.CancelledError):
         _ = await create_task
@@ -1041,33 +1370,23 @@ async def test_create_or_reject_repeated_cancellation_drains_replacement_cleanup
     manager = RunManager(store=store)
     old = await manager.create("thread-1")
     await manager.set_status(old.run_id, RunStatus.running)
-    old_persist_started = asyncio.Event()
-    release_old_persist = asyncio.Event()
     replacement_persist_started = asyncio.Event()
     release_replacement_persist = asyncio.Event()
     original_persist_status = manager._persist_status
 
     async def staged_persist_status(record: Any, status: RunStatus, **kwargs: Any) -> bool:
-        if record.run_id == old.run_id:
-            old_persist_started.set()
-            await asyncio.wait_for(release_old_persist.wait(), timeout=1)
-        else:
-            replacement_persist_started.set()
-            await asyncio.wait_for(release_replacement_persist.wait(), timeout=1)
+        replacement_persist_started.set()
+        await asyncio.wait_for(release_replacement_persist.wait(), timeout=1)
         return await original_persist_status(record, status, **kwargs)
 
     monkeypatch.setattr(manager, "_persist_status", staged_persist_status)
+    cancel_after_registration(monkeypatch, manager, old)
     create_task = asyncio.create_task(manager.create_or_reject("thread-1", multitask_strategy="interrupt"))
-    await asyncio.wait_for(old_persist_started.wait(), timeout=1)
-    replacement = next(record for record in manager._runs.values() if record.run_id != old.run_id)
-
-    create_task.cancel()
-    release_old_persist.set()
     await asyncio.wait_for(replacement_persist_started.wait(), timeout=1)
+    replacement = next(record for record in manager._runs.values() if record.run_id != old.run_id)
     create_task.cancel()
     await asyncio.sleep(0)
     assert not create_task.done()
-
     release_replacement_persist.set()
     with pytest.raises(asyncio.CancelledError):
         _ = await asyncio.wait_for(create_task, timeout=1)
@@ -1104,31 +1423,18 @@ async def test_create_or_reject_retries_replacement_when_cancel_status_cannot_pe
     manager = RunManager(store=store)
     old = await manager.create("thread-1", user_id="owner-1")
     await manager.set_status(old.run_id, RunStatus.running)
-    old_persist_started = asyncio.Event()
-    release_old_persist = asyncio.Event()
-    original_persist_status = manager._persist_status
-
-    async def block_old_persist(record: Any, status: RunStatus, **kwargs: Any) -> bool:
-        if record.run_id != old.run_id:
-            return await original_persist_status(record, status, **kwargs)
-        old_persist_started.set()
-        await asyncio.wait_for(release_old_persist.wait(), timeout=1)
-        return await original_persist_status(record, status, **kwargs)
-
-    monkeypatch.setattr(manager, "_persist_status", block_old_persist)
+    cancel_after_registration(monkeypatch, manager, old)
     create_task = asyncio.create_task(manager.create_or_reject("thread-1", multitask_strategy="interrupt", user_id="owner-1"))
-    await asyncio.wait_for(old_persist_started.wait(), timeout=1)
-    replacement = next(record for record in manager._runs.values() if record.run_id != old.run_id)
-    create_task.cancel()
-    release_old_persist.set()
 
     with pytest.raises(asyncio.CancelledError):
         _ = await asyncio.wait_for(create_task, timeout=1)
 
+    replacement = next(record for record in manager._runs.values() if record.run_id != old.run_id)
     stored_replacement = await store.get(replacement.run_id, user_id="owner-1")
     assert stored_replacement is not None
     assert stored_replacement["status"] == RunStatus.interrupted.value
     assert replacement.status == RunStatus.interrupted
+    assert replacement.terminal_status_persisted is True
     assert not await manager.has_inflight("thread-1")
 
 
@@ -1158,22 +1464,8 @@ async def test_create_or_reject_cleanup_failure_preserves_caller_cancellation(
     manager = RunManager(store=store)
     old = await manager.create("thread-1")
     await manager.set_status(old.run_id, RunStatus.running)
-    old_persist_started = asyncio.Event()
-    release_old_persist = asyncio.Event()
-    original_persist_status = manager._persist_status
-
-    async def block_old_persist(record: Any, status: RunStatus, **kwargs: Any) -> bool:
-        if record.run_id != old.run_id:
-            return await original_persist_status(record, status, **kwargs)
-        old_persist_started.set()
-        await asyncio.wait_for(release_old_persist.wait(), timeout=1)
-        return await original_persist_status(record, status, **kwargs)
-
-    monkeypatch.setattr(manager, "_persist_status", block_old_persist)
+    cancel_after_registration(monkeypatch, manager, old)
     create_task = asyncio.create_task(manager.create_or_reject("thread-1", multitask_strategy="interrupt"))
-    await asyncio.wait_for(old_persist_started.wait(), timeout=1)
-    create_task.cancel()
-    release_old_persist.set()
 
     with pytest.raises(asyncio.CancelledError):
         _ = await asyncio.wait_for(create_task, timeout=1)
@@ -1202,27 +1494,13 @@ async def test_create_or_reject_preserves_peer_terminal_status_during_cancel_ret
     manager = RunManager(store=store)
     old = await manager.create("thread-1")
     await manager.set_status(old.run_id, RunStatus.running)
-    old_persist_started = asyncio.Event()
-    release_old_persist = asyncio.Event()
-    original_persist_status = manager._persist_status
-
-    async def block_old_persist(record: Any, status: RunStatus, **kwargs: Any) -> bool:
-        if record.run_id != old.run_id:
-            return await original_persist_status(record, status, **kwargs)
-        old_persist_started.set()
-        await asyncio.wait_for(release_old_persist.wait(), timeout=1)
-        return await original_persist_status(record, status, **kwargs)
-
-    monkeypatch.setattr(manager, "_persist_status", block_old_persist)
+    cancel_after_registration(monkeypatch, manager, old)
     create_task = asyncio.create_task(manager.create_or_reject("thread-1", multitask_strategy="interrupt"))
-    await asyncio.wait_for(old_persist_started.wait(), timeout=1)
-    replacement = next(record for record in manager._runs.values() if record.run_id != old.run_id)
-    create_task.cancel()
-    release_old_persist.set()
 
     with pytest.raises(asyncio.CancelledError):
         _ = await asyncio.wait_for(create_task, timeout=1)
 
+    replacement = next(record for record in manager._runs.values() if record.run_id != old.run_id)
     stored_replacement = await store.get(replacement.run_id)
     assert stored_replacement is not None
     assert stored_replacement["status"] == RunStatus.error.value
@@ -1399,6 +1677,19 @@ async def test_aget_store_failure_is_graceful():
 
 
 @pytest.mark.anyio
+async def test_get_can_surface_store_failure_for_lifecycle_callers():
+    """Lifecycle code must distinguish a missing run from an unavailable store."""
+    from unittest.mock import AsyncMock
+
+    store = MemoryRunStore()
+    store.get = AsyncMock(side_effect=RuntimeError("db down"))
+    mgr = RunManager(store=store)
+
+    with pytest.raises(RuntimeError, match="db down"):
+        await mgr.get("some-id", raise_on_store_error=True)
+
+
+@pytest.mark.anyio
 async def test_list_by_thread_store_failure_is_graceful():
     """If the store raises, list_by_thread should return only in-memory runs."""
     from unittest.mock import AsyncMock
@@ -1468,18 +1759,21 @@ async def test_thread_index_preserves_insertion_order(manager: RunManager):
 
 
 @pytest.mark.anyio
-async def test_thread_index_cleanup_prunes_run_and_empty_bucket(manager: RunManager):
-    a1 = await manager.create("thread-a")
-    a2 = await manager.create("thread-a")
+async def test_thread_index_cleanup_prunes_run_and_empty_bucket(manager_with_store: RunManager):
+    mgr = manager_with_store
+    a1 = await mgr.create("thread-a")
+    a2 = await mgr.create("thread-a")
 
-    await manager.cleanup(a1.run_id, delay=0)
-    assert a1.run_id not in manager._runs
-    assert set(manager._runs_by_thread["thread-a"]) == {a2.run_id}
+    await mgr.cleanup(a1.run_id, delay=0)
+    assert a1.run_id not in mgr._runs
+    assert set(mgr._runs_by_thread["thread-a"]) == {a2.run_id}
 
-    await manager.cleanup(a2.run_id, delay=0)
+    await mgr.cleanup(a2.run_id, delay=0)
     # Empty buckets are pruned so the index cannot grow without bound.
-    assert "thread-a" not in manager._runs_by_thread
-    assert await manager.list_by_thread("thread-a") == []
+    assert "thread-a" not in mgr._runs_by_thread
+    # Both records survive as store-only history; the store does not promise
+    # to preserve the in-memory insertion order.
+    assert {r.run_id for r in await mgr.list_by_thread("thread-a")} == {a1.run_id, a2.run_id}
 
 
 @pytest.mark.anyio

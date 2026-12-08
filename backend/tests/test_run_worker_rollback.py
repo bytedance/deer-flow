@@ -1,6 +1,10 @@
 import asyncio
 import copy
+import logging
+import threading
+import weakref
 from contextlib import suppress
+from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Annotated, Any, NotRequired, TypedDict
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -17,9 +21,12 @@ from langgraph.types import Overwrite
 
 from deerflow.agents.thread_state import merge_artifacts, merge_message_writes
 from deerflow.config.run_ownership_config import RunOwnershipConfig
-from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
-from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
+from deerflow.runtime import context_compaction
+from deerflow.runtime.checkpoint_state import CheckpointStateAccessor, build_state_mutation_graph
+from deerflow.runtime.context_compaction import compact_thread_context
+from deerflow.runtime.context_keys import CHECKPOINT_AGENT_NAME_METADATA_KEY, CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
+from deerflow.runtime.journal import RunJournal
 from deerflow.runtime.runs.manager import CancelOutcome, ConflictError, RunManager
 from deerflow.runtime.runs.schemas import RunStatus
 from deerflow.runtime.runs.store.memory import MemoryRunStore
@@ -37,8 +44,16 @@ from deerflow.runtime.runs.worker import (
     _LargeFileToolChunkBatcher,
     _rollback_to_pre_run_checkpoint,
     _try_extract_from_message,
+    persist_run_durations,
     run_agent,
 )
+from deerflow.sandbox.lease import (
+    SANDBOX_COMMAND_SCOPE_CONTEXT_KEY,
+    SANDBOX_LEASE_OWNER_CONTEXT_KEY,
+    ensure_sandbox_lease_owner,
+    get_sandbox_lease_manager,
+)
+from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
 
 
 class FakeCheckpointer:
@@ -46,6 +61,262 @@ class FakeCheckpointer:
         self.adelete_thread = AsyncMock()
         self.aget_tuple = AsyncMock(return_value=None)
         self.aput_writes = AsyncMock()
+
+
+def _lease_test_bridge():
+    return SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+
+
+@pytest.mark.anyio
+async def test_admission_hook_holds_durable_thread_exclusivity_until_checkpoint_preflight() -> None:
+    """A peer cannot admit a run while retention is paused in the pre-read hook."""
+    store = MemoryRunStore()
+    owner = RunManager(store=store, worker_id="owner")
+    peer = RunManager(store=store, worker_id="peer")
+    record = await owner.create_or_reject("retention-admission-race")
+    hook_entered = asyncio.Event()
+    release_hook = asyncio.Event()
+
+    async def hold_admission(_record, _config) -> None:
+        hook_entered.set()
+        await release_hook.wait()
+
+    class EmptyAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, config, stream_mode, subgraphs
+            yield {"messages": []}
+
+    task = asyncio.create_task(
+        run_agent(
+            _lease_test_bridge(),
+            owner,
+            record,
+            ctx=RunContext(checkpointer=None, on_run_admitted=hold_admission),
+            agent_factory=lambda **_kwargs: EmptyAgent(),
+            graph_input={},
+            config={},
+        )
+    )
+    await asyncio.wait_for(hook_entered.wait(), timeout=1)
+    with pytest.raises(ConflictError, match="active run"):
+        await peer.create_or_reject("retention-admission-race")
+
+    release_hook.set()
+    await asyncio.wait_for(task, timeout=1)
+    assert record.status == RunStatus.success
+
+
+@pytest.mark.anyio
+async def test_admission_cleanup_finishes_before_first_checkpoint_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A real saver is pruned while admission is exclusive, before preflight reads."""
+    from app.gateway.checkpoint_retention import enforce_completed_run_retention
+
+    checkpointer = InMemorySaver()
+    thread_id = "retention-real-checkpointer"
+    config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+    checkpoint = empty_checkpoint()
+    checkpoint["id"] = "00000000-0000-0000-0000-000000000001"
+    await checkpointer.aput(config, checkpoint, {"source": "input", "step": -1, "parents": {}}, {})
+    assert await persist_run_durations(checkpointer=checkpointer, thread_id=thread_id, durations={"prior": 1})
+    duration_head = await checkpointer.aget_tuple(config)
+    assert duration_head is not None
+    duration_id = duration_head.checkpoint["id"]
+
+    store = MemoryRunStore()
+    manager = RunManager(store=store, worker_id="owner")
+    peer = RunManager(store=store, worker_id="peer")
+    record = await manager.create_or_reject(thread_id)
+
+    async def admission_hook(_record, _config) -> None:
+        await enforce_completed_run_retention(checkpointer=checkpointer, thread_id=thread_id)
+
+    async def observe_preflight(*_args, **_kwargs):
+        head = await checkpointer.aget_tuple(config)
+        assert head is not None
+        assert head.checkpoint["id"] != duration_id
+        with pytest.raises(ConflictError, match="active run"):
+            await peer.create_or_reject(thread_id)
+        return None
+
+    monkeypatch.setattr("deerflow.runtime.runs.worker._capture_rollback_point", observe_preflight)
+
+    class EmptyAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, config, stream_mode, subgraphs
+            yield {"messages": []}
+
+    await run_agent(
+        _lease_test_bridge(),
+        manager,
+        record,
+        ctx=RunContext(checkpointer=checkpointer, on_run_admitted=admission_hook),
+        agent_factory=lambda **_kwargs: EmptyAgent(),
+        graph_input={},
+        config=config,
+    )
+
+    assert record.status == RunStatus.success
+
+
+@pytest.mark.anyio
+async def test_run_agent_releases_execution_lease_when_graph_raises():
+    provider = MagicMock()
+    provider.get.return_value = MagicMock()
+    manager = get_sandbox_lease_manager(provider)
+    run_manager = RunManager()
+    record = await run_manager.create("thread-lead-error")
+    owner_ids: list[str] = []
+
+    class FailingAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, stream_mode, subgraphs
+            context = config["configurable"]["__pregel_runtime"].context
+            owner_id = ensure_sandbox_lease_owner(context)
+            assert owner_id is not None
+            owner_ids.append(owner_id)
+            context["sandbox_id"] = "shared"
+            manager.retain(
+                owner_id,
+                "shared",
+                thread_id=record.thread_id,
+                user_id="anonymous",
+            )
+            raise RuntimeError("lead model failed")
+            yield  # pragma: no cover
+
+    set_sandbox_provider(provider)
+    try:
+        await run_agent(
+            _lease_test_bridge(),
+            run_manager,
+            record,
+            ctx=RunContext(checkpointer=None),
+            agent_factory=lambda **_kwargs: FailingAgent(),
+            graph_input={},
+            config={},
+        )
+        await asyncio.sleep(0)
+
+        assert len(owner_ids) == 1
+        assert manager.binding_for(owner_ids[0]) is None
+        provider.get.return_value.release_command_scope.assert_called_once_with(owner_ids[0])
+        provider.release.assert_called_once_with("shared")
+    finally:
+        reset_sandbox_provider()
+
+
+@pytest.mark.anyio
+async def test_run_agent_releases_execution_lease_when_cancelled():
+    provider = MagicMock()
+    provider.get.return_value = MagicMock()
+    manager = get_sandbox_lease_manager(provider)
+    run_manager = RunManager()
+    record = await run_manager.create("thread-lead-cancel")
+    lease_bound = asyncio.Event()
+    owner_ids: list[str] = []
+
+    class BlockingAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, stream_mode, subgraphs
+            context = config["configurable"]["__pregel_runtime"].context
+            owner_id = ensure_sandbox_lease_owner(context)
+            assert owner_id is not None
+            owner_ids.append(owner_id)
+            context["sandbox_id"] = "shared"
+            manager.retain(
+                owner_id,
+                "shared",
+                thread_id=record.thread_id,
+                user_id="anonymous",
+            )
+            lease_bound.set()
+            await asyncio.Event().wait()
+            yield  # pragma: no cover
+
+    set_sandbox_provider(provider)
+    try:
+        task = asyncio.create_task(
+            run_agent(
+                _lease_test_bridge(),
+                run_manager,
+                record,
+                ctx=RunContext(checkpointer=None),
+                agent_factory=lambda **_kwargs: BlockingAgent(),
+                graph_input={},
+                config={},
+            )
+        )
+        await asyncio.wait_for(lease_bound.wait(), timeout=1)
+        task.cancel()
+        await task
+        await asyncio.sleep(0)
+
+        assert len(owner_ids) == 1
+        assert manager.binding_for(owner_ids[0]) is None
+        provider.get.return_value.release_command_scope.assert_called_once_with(owner_ids[0])
+        provider.release.assert_called_once_with("shared")
+    finally:
+        reset_sandbox_provider()
+
+
+@pytest.mark.anyio
+async def test_run_agent_cleans_up_when_mcp_task_projection_is_cancelled():
+    class CleanupTrackingRunManager(RunManager):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cleanup_calls: list[tuple[str, float]] = []
+
+        async def cleanup(self, run_id: str, *, delay: float = 300) -> None:
+            self.cleanup_calls.append((run_id, delay))
+
+    projection_started = asyncio.Event()
+
+    class BlockingTaskRepository:
+        async def list_by_thread(self, thread_id, *, user_id, thread_incarnation, limit):
+            del thread_id, user_id, thread_incarnation, limit
+            projection_started.set()
+            await asyncio.Event().wait()
+
+    run_manager = CleanupTrackingRunManager()
+    record = await run_manager.create("thread-mcp-projection-cancelled", user_id="alice")
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+    agent_factory = MagicMock(side_effect=AssertionError("cancelled preflight built the agent"))
+    run_task = asyncio.create_task(
+        run_agent(
+            bridge,
+            run_manager,
+            record,
+            ctx=RunContext(
+                checkpointer=None,
+                event_store=MemoryRunEventStore(),
+                mcp_task_repo=BlockingTaskRepository(),
+            ),
+            agent_factory=agent_factory,
+            graph_input={},
+            config={},
+            thread_incarnation=None,
+        )
+    )
+    await asyncio.wait_for(projection_started.wait(), timeout=1)
+
+    run_task.cancel("MCP projection interrupted")
+    await run_task
+    await asyncio.sleep(0)
+
+    agent_factory.assert_not_called()
+    assert record.status == RunStatus.interrupted
+    assert record.finalizing is False
+    bridge.publish_end.assert_awaited_once_with(record.run_id)
+    bridge.cleanup.assert_awaited_once_with(record.run_id, delay=60)
+    assert run_manager.cleanup_calls == [(record.run_id, 300)]
 
 
 @pytest.mark.anyio
@@ -158,6 +429,59 @@ async def test_remote_cancel_wins_when_graph_finishes_before_owner_heartbeat():
     assert record.status == RunStatus.error
 
 
+@pytest.mark.anyio
+async def test_running_task_executes_the_durable_winner_not_the_replacement_strategy():
+    """A peer's accepted rollback wins over a later interrupt-strategy
+    replacement: the running worker must restore the checkpoint (the durable
+    winner) rather than execute the replacement's strategy, and a peer retry
+    must see the same acceptance the worker executed."""
+    store = MemoryRunStore()
+    ownership = RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=30, grace_seconds=10)
+    owner = RunManager(store=store, worker_id="worker-a", run_ownership_config=ownership)
+    peer = RunManager(store=store, worker_id="worker-b", run_ownership_config=ownership)
+    record = await owner.create_or_reject("thread-winner")
+    bridge = SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock())
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _BlockingAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, config, stream_mode, subgraphs
+            started.set()
+            await release.wait()
+            yield {"messages": []}
+
+    task = asyncio.create_task(
+        run_agent(
+            bridge,
+            owner,
+            record,
+            ctx=RunContext(checkpointer=None, event_store=MemoryRunEventStore()),
+            agent_factory=lambda **_kwargs: _BlockingAgent(),
+            graph_input={},
+            config={},
+        )
+    )
+    record.task = task
+    await asyncio.wait_for(started.wait(), timeout=5)
+
+    assert await peer.cancel(record.run_id, action="rollback") == CancelOutcome.requested
+    await owner.create_or_reject("thread-winner", multitask_strategy="interrupt")
+    assert record.abort_action == "rollback"
+    assert await peer.cancel(record.run_id, action="rollback") == CancelOutcome.requested
+
+    release.set()
+    await asyncio.wait_for(task, timeout=5)
+
+    # The worker executed the durable winner: rollback finalizes as error.
+    stored = await store.get(record.run_id)
+    assert stored is not None
+    assert stored["cancel_action"] == "rollback"
+    assert stored["status"] == "error"
+    assert stored["error"] == "Rolled back by user"
+    assert record.status == RunStatus.error
+
+
 def _make_rollback_point(*, checkpoint_id="ckpt-1", messages=("before",), pending_writes=()):
     materialized_messages = tuple(messages)
     return RollbackPoint(
@@ -196,6 +520,14 @@ class _DeltaChannelState(TypedDict):
 
 class _FullChannelState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
+
+
+class _CompactionFullState(_FullChannelState):
+    summary_text: NotRequired[str | None]
+
+
+class _CompactionDeltaState(_DeltaChannelState):
+    summary_text: NotRequired[str | None]
 
 
 def _build_message_append_graph(state_schema: type, checkpointer: Any):
@@ -443,8 +775,84 @@ def test_install_runtime_context_overrides_internal_pre_existing_message_ids():
     assert config["context"][CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY] == frozenset({"old-ai"})
 
 
+def test_install_runtime_context_removes_caller_sandbox_execution_identities():
+    config = {
+        "context": {
+            SANDBOX_LEASE_OWNER_CONTEXT_KEY: "forged-owner",
+            SANDBOX_COMMAND_SCOPE_CONTEXT_KEY: "forged-scope",
+            "__deerflow_sandbox_prewarm": "forged-prewarm",
+        }
+    }
+
+    _install_runtime_context(
+        config,
+        {
+            "thread_id": "record-thread",
+            "run_id": "run-1",
+        },
+    )
+
+    assert SANDBOX_LEASE_OWNER_CONTEXT_KEY not in config["context"]
+    assert SANDBOX_COMMAND_SCOPE_CONTEXT_KEY not in config["context"]
+    assert "__deerflow_sandbox_prewarm" not in config["context"]
+
+
+def test_build_runtime_context_ignores_caller_project_context_key():
+    """The worker merge refuses a caller-supplied pinned project snapshot (§12)."""
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
+
+    ctx = _build_runtime_context("thread-1", "run-1", {PROJECT_CONTEXT_KEY: {"project_id": "forged"}, "agent_name": "kept"})
+
+    assert PROJECT_CONTEXT_KEY not in ctx
+    assert ctx["agent_name"] == "kept"
+
+
+def test_install_runtime_context_removes_caller_project_context_key_when_unpinned():
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
+
+    config = {"context": {PROJECT_CONTEXT_KEY: {"project_id": "forged"}}}
+
+    _install_runtime_context(config, {"thread_id": "record-thread", "run_id": "run-1"})
+
+    assert PROJECT_CONTEXT_KEY not in config["context"]
+
+
+def test_install_runtime_context_preserves_the_pinned_project_context():
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
+
+    stamped = {"project_id": "p-1", "name": "Roadmap", "instructions": "x"}
+    config = {"context": {PROJECT_CONTEXT_KEY: stamped}}
+
+    _install_runtime_context(config, {"thread_id": "record-thread", "run_id": "run-1", PROJECT_CONTEXT_KEY: stamped})
+
+    assert config["context"][PROJECT_CONTEXT_KEY] is stamped
+
+
+def test_pin_admission_project_context_hoists_only_the_stamped_value():
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
+    from deerflow.runtime.runs.worker import _pin_admission_project_context
+
+    stamped = {"project_id": "p-1", "name": "Roadmap", "instructions": "x"}
+    runtime_ctx = {"thread_id": "record-thread", "run_id": "run-1"}
+    _pin_admission_project_context({"context": {PROJECT_CONTEXT_KEY: stamped}}, runtime_ctx)
+    assert runtime_ctx[PROJECT_CONTEXT_KEY] is stamped
+
+    empty = {"thread_id": "record-thread", "run_id": "run-1"}
+    _pin_admission_project_context({"context": {}}, empty)
+    _pin_admission_project_context({}, empty)
+    _pin_admission_project_context({"context": "not-a-mapping"}, empty)
+    assert PROJECT_CONTEXT_KEY not in empty
+
+
+@pytest.mark.parametrize(
+    ("stream_modes", "emit_values"),
+    [
+        (["messages-tuple", "values"], True),
+        (["messages-tuple", "updates", "custom"], False),
+    ],
+)
 @pytest.mark.anyio
-async def test_run_agent_batches_incremental_file_args_and_keeps_complete_values():
+async def test_run_agent_batches_incremental_file_args_and_keeps_complete_values(stream_modes: list[str], emit_values: bool):
     run_manager = RunManager()
     record = await run_manager.create("thread-file-stream")
     bridge = SimpleNamespace(
@@ -500,7 +908,10 @@ async def test_run_agent_batches_incremental_file_args_and_keeps_complete_values
                     {},
                 ),
             )
-            yield ("values", {"messages": [complete_message]})
+            if emit_values:
+                yield ("values", {"messages": [complete_message]})
+            else:
+                yield ("updates", {"agent": {}})
 
     await run_agent(
         bridge,
@@ -510,14 +921,15 @@ async def test_run_agent_batches_incremental_file_args_and_keeps_complete_values
         agent_factory=lambda **_kwargs: DummyAgent(),
         graph_input={},
         config={},
-        stream_modes=["messages-tuple", "values"],
+        stream_modes=stream_modes,
     )
 
     message_events = [call.args for call in bridge.publish.await_args_list if call.args[1] == "messages"]
     assert len(message_events) == 1
     assert message_events[0][2][0]["tool_calls"][0]["args"]["content"] == "Hello world"
-    values_events = [call.args[2] for call in bridge.publish.await_args_list if call.args[1] == "values"]
-    assert any(event["messages"][0]["tool_calls"][0]["args"]["content"] == "Hello world" for event in values_events)
+    if emit_values:
+        values_events = [call.args[2] for call in bridge.publish.await_args_list if call.args[1] == "values"]
+        assert any(event["messages"][0]["tool_calls"][0]["args"]["content"] == "Hello world" for event in values_events)
 
 
 @pytest.mark.parametrize(
@@ -679,6 +1091,665 @@ async def test_run_agent_threads_explicit_app_config_into_config_only_factory():
 
 
 @pytest.mark.anyio
+async def test_run_agent_schedules_terminal_run_record_cleanup():
+    class CleanupTrackingRunManager(RunManager):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cleanup_calls: list[tuple[str, float]] = []
+
+        async def cleanup(self, run_id: str, *, delay: float = 300) -> None:
+            self.cleanup_calls.append((run_id, delay))
+
+    run_manager = CleanupTrackingRunManager()
+    record = await run_manager.create("thread-terminal-cleanup")
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+
+    class DummyAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, config, stream_mode, subgraphs
+            yield {"messages": []}
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None),
+        agent_factory=lambda **_kwargs: DummyAgent(),
+        graph_input={},
+        config={},
+    )
+    await asyncio.sleep(0)
+
+    assert run_manager.cleanup_calls == [(record.run_id, 300)]
+
+
+@pytest.mark.anyio
+async def test_run_agent_schedules_terminal_cleanup_when_publish_end_fails(monkeypatch):
+    import deerflow.runtime.runs.worker as worker_module
+
+    class CleanupTrackingRunManager(RunManager):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cleanup_calls: list[tuple[str, float]] = []
+
+        async def cleanup(self, run_id: str, *, delay: float = 300) -> None:
+            self.cleanup_calls.append((run_id, delay))
+
+    run_manager = CleanupTrackingRunManager()
+    record = await run_manager.create("thread-terminal-publish-failure")
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(side_effect=RuntimeError("end publication unavailable")),
+        cleanup=AsyncMock(),
+    )
+    schedule_collection = MagicMock()
+    monkeypatch.setattr(worker_module, "_schedule_terminal_cycle_collection", schedule_collection)
+
+    class DummyAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, config, stream_mode, subgraphs
+            yield {"messages": []}
+
+    with pytest.raises(RuntimeError, match="end publication unavailable"):
+        await run_agent(
+            bridge,
+            run_manager,
+            record,
+            ctx=RunContext(checkpointer=None),
+            agent_factory=lambda **_kwargs: DummyAgent(),
+            graph_input={},
+            config={},
+        )
+    await asyncio.sleep(0)
+
+    bridge.publish_end.assert_awaited_once_with(record.run_id)
+    bridge.cleanup.assert_awaited_once_with(record.run_id, delay=60)
+    assert run_manager.cleanup_calls == [(record.run_id, 300)]
+    schedule_collection.assert_called_once_with()
+
+
+@pytest.mark.anyio
+async def test_run_agent_schedules_terminal_cleanup_when_completion_hook_is_cancelled(monkeypatch):
+    import deerflow.runtime.runs.worker as worker_module
+    from deerflow.runtime.journal import RunJournal
+
+    class CleanupTrackingRunManager(RunManager):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cleanup_calls: list[tuple[str, float]] = []
+
+        async def cleanup(self, run_id: str, *, delay: float = 300) -> None:
+            self.cleanup_calls.append((run_id, delay))
+
+    completion_hook_entered = asyncio.Event()
+
+    async def block_completion(_record) -> None:
+        completion_hook_entered.set()
+        await asyncio.Event().wait()
+
+    run_manager = CleanupTrackingRunManager()
+    record = await run_manager.create("thread-terminal-completion-cancelled")
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+    schedule_collection = MagicMock()
+    monkeypatch.setattr(worker_module, "_schedule_terminal_cycle_collection", schedule_collection)
+    captured: dict[str, Any] = {}
+
+    class DummyAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, stream_mode, subgraphs
+            callbacks = config.get("callbacks") or []
+            captured["journal"] = next(callback for callback in callbacks if isinstance(callback, RunJournal))
+            yield {"messages": []}
+
+    config: dict[str, Any] = {}
+    run_task = asyncio.create_task(
+        run_agent(
+            bridge,
+            run_manager,
+            record,
+            ctx=RunContext(
+                checkpointer=None,
+                event_store=MemoryRunEventStore(),
+                on_run_completed=block_completion,
+            ),
+            agent_factory=lambda **_kwargs: DummyAgent(),
+            graph_input={},
+            config=config,
+        )
+    )
+    await asyncio.wait_for(completion_hook_entered.wait(), timeout=1)
+    run_task.cancel("completion hook interrupted")
+    with pytest.raises(asyncio.CancelledError, match="completion hook interrupted"):
+        await run_task
+    await asyncio.sleep(0)
+
+    journal = captured["journal"]
+    assert "__pregel_runtime" not in config["configurable"]
+    assert journal not in config["callbacks"]
+    assert journal._closed is True
+    assert journal._store is None
+    assert record.finalizing is False
+    bridge.publish_end.assert_awaited_once_with(record.run_id)
+    bridge.cleanup.assert_awaited_once_with(record.run_id, delay=60)
+    assert run_manager.cleanup_calls == [(record.run_id, 300)]
+    schedule_collection.assert_called_once_with()
+
+
+@pytest.mark.anyio
+async def test_run_agent_closes_stream_when_abort_breaks_iteration():
+    run_manager = RunManager()
+    record = await run_manager.create("thread-stream-close")
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+
+    class CloseTrackingStream:
+        def __init__(self) -> None:
+            self.yielded = False
+            self.closed = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.yielded:
+                raise StopAsyncIteration
+            self.yielded = True
+            record.abort_event.set()
+            return {"messages": []}
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream = CloseTrackingStream()
+
+    class DummyAgent:
+        def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, config, stream_mode, subgraphs
+            return stream
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None),
+        agent_factory=lambda **_kwargs: DummyAgent(),
+        graph_input={},
+        config={},
+        stream_modes=["values"],
+    )
+
+    assert stream.closed is True
+    assert record.status == RunStatus.interrupted
+
+
+@pytest.mark.anyio
+async def test_run_agent_persists_visible_partial_response_when_interrupted():
+    run_manager = RunManager()
+    record = await run_manager.create("thread-partial-response")
+    event_store = MemoryRunEventStore()
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+
+    class PartialResponseAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, config, stream_mode, subgraphs
+            metadata = {"langgraph_node": "agent"}
+            yield ("messages", (AIMessageChunk(content="A useful ", id="partial-ai"), metadata))
+            yield ("messages", (AIMessageChunk(content="partial answer", id="partial-ai"), metadata))
+            record.abort_event.set()
+            # The worker observes the abort before publishing or capturing this
+            # frame, so only text the client actually saw may be recovered.
+            yield ("messages", (AIMessageChunk(content=" unseen", id="partial-ai"), metadata))
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None, event_store=event_store),
+        agent_factory=lambda **_kwargs: PartialResponseAgent(),
+        graph_input={},
+        config={},
+        stream_modes=["messages-tuple", "values"],
+    )
+
+    messages = await event_store.list_messages(record.thread_id)
+    assert record.status == RunStatus.interrupted
+    assert len(messages) == 1
+    assert messages[0]["run_id"] == record.run_id
+    assert messages[0]["content"]["id"] == "partial-ai"
+    assert messages[0]["content"]["content"] == "A useful partial answer"
+    assert messages[0]["metadata"] == {
+        "caller": "lead_agent",
+        "interrupted": True,
+        "latency_ms": None,
+        "llm_call_index": 1,
+        "partial": True,
+        "usage": {},
+    }
+
+
+@pytest.mark.anyio
+async def test_run_agent_does_not_persist_hidden_partial_response():
+    run_manager = RunManager()
+    record = await run_manager.create("thread-hidden-partial-response")
+    event_store = MemoryRunEventStore()
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+
+    class HiddenPartialResponseAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, config, stream_mode, subgraphs
+            yield (
+                "messages",
+                (
+                    AIMessageChunk(
+                        content="internal context",
+                        id="hidden-ai",
+                        additional_kwargs={"hide_from_ui": True},
+                    ),
+                    {"langgraph_node": "agent"},
+                ),
+            )
+            record.abort_event.set()
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None, event_store=event_store),
+        agent_factory=lambda **_kwargs: HiddenPartialResponseAgent(),
+        graph_input={},
+        config={},
+        stream_modes=["messages-tuple", "values"],
+    )
+
+    assert record.status == RunStatus.interrupted
+    assert await event_store.list_messages(record.thread_id) == []
+
+
+@pytest.mark.parametrize("stream_modes", [["values"], ["messages-tuple", "values"]])
+@pytest.mark.parametrize("close_fails", [False, True], ids=["close-succeeds", "close-fails"])
+@pytest.mark.anyio
+async def test_run_agent_repeated_cancellation_waits_for_stream_close(stream_modes, close_fails, caplog):
+    run_manager = RunManager()
+    record = await run_manager.create("thread-stream-close-cancellation")
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+    iteration_started = asyncio.Event()
+    close_started = asyncio.Event()
+    allow_close = asyncio.Event()
+
+    class BlockingStream:
+        def __init__(self) -> None:
+            self.close_cancelled = False
+            self.closed = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            iteration_started.set()
+            await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            close_started.set()
+            try:
+                await allow_close.wait()
+            except asyncio.CancelledError:
+                self.close_cancelled = True
+                raise
+            if close_fails:
+                raise RuntimeError("stream close failed")
+            self.closed = True
+
+    stream = BlockingStream()
+
+    class DummyAgent:
+        def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, config, stream_mode, subgraphs
+            return stream
+
+    run_task = asyncio.create_task(
+        run_agent(
+            bridge,
+            run_manager,
+            record,
+            ctx=RunContext(checkpointer=None),
+            agent_factory=lambda **_kwargs: DummyAgent(),
+            graph_input={},
+            config={},
+            stream_modes=stream_modes,
+        )
+    )
+    await iteration_started.wait()
+    run_task.cancel("first")
+    await close_started.wait()
+
+    run_task.cancel("second")
+    await asyncio.sleep(0)
+    run_task.cancel("third")
+    await asyncio.sleep(0)
+
+    assert not run_task.done()
+    assert not stream.close_cancelled
+    assert not stream.closed
+    bridge.publish_end.assert_not_awaited()
+
+    with caplog.at_level(logging.DEBUG, logger="deerflow.runtime.runs.worker"):
+        allow_close.set()
+        await run_task
+
+    assert not stream.close_cancelled
+    assert record.status == RunStatus.interrupted
+    if close_fails:
+        assert not stream.closed
+        assert "Could not close agent stream" in caplog.text
+        assert "stream close failed" in caplog.text
+    else:
+        assert stream.closed
+        assert "Could not close agent stream" not in caplog.text
+    bridge.publish_end.assert_awaited_once_with(record.run_id)
+
+
+@pytest.mark.parametrize("stream_modes", [["values"], ["messages-tuple", "values"]])
+@pytest.mark.parametrize("abort_before_break", [True, False], ids=["early-break", "exhaustion-race"])
+@pytest.mark.anyio
+async def test_run_agent_ignores_stream_close_failure_after_abort(stream_modes, abort_before_break, caplog):
+    run_manager = RunManager()
+    record = await run_manager.create("thread-stream-close-failure")
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+
+    class CloseFailingStream:
+        def __init__(self) -> None:
+            self.yielded = False
+            self.close_attempted = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.yielded:
+                if not abort_before_break:
+                    record.abort_event.set()
+                raise StopAsyncIteration
+            self.yielded = True
+            if abort_before_break:
+                record.abort_event.set()
+            chunk = {"messages": []}
+            return chunk if len(stream_modes) == 1 else ("values", chunk)
+
+        async def aclose(self) -> None:
+            self.close_attempted = True
+            raise RuntimeError("stream close failed")
+
+    stream = CloseFailingStream()
+
+    class DummyAgent:
+        def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, config, stream_mode, subgraphs
+            return stream
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.runtime.runs.worker"):
+        await run_agent(
+            bridge,
+            run_manager,
+            record,
+            ctx=RunContext(checkpointer=None),
+            agent_factory=lambda **_kwargs: DummyAgent(),
+            graph_input={},
+            config={},
+            stream_modes=stream_modes,
+        )
+
+    assert stream.close_attempted is True
+    assert record.status == RunStatus.interrupted
+    assert record.error is None
+    assert "Could not close aborted agent stream" in caplog.text
+    bridge.publish_end.assert_awaited_once_with(record.run_id)
+
+
+@pytest.mark.parametrize("stream_modes", [["values"], ["messages-tuple", "values"]])
+@pytest.mark.parametrize("synchronous_close", [False, True], ids=["async-close", "sync-close"])
+@pytest.mark.anyio
+async def test_run_agent_treats_stream_originated_close_cancellation_as_error(stream_modes, synchronous_close):
+    run_manager = RunManager()
+    record = await run_manager.create("thread-stream-self-cancel")
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+
+    class SelfCancellingCloseStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+        def aclose(self):
+            if synchronous_close:
+                raise asyncio.CancelledError("stream cancelled its own close")
+
+            async def cancel_close() -> None:
+                raise asyncio.CancelledError("stream cancelled its own close")
+
+            return cancel_close()
+
+    stream = SelfCancellingCloseStream()
+
+    class DummyAgent:
+        def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, config, stream_mode, subgraphs
+            return stream
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None),
+        agent_factory=lambda **_kwargs: DummyAgent(),
+        graph_input={},
+        config={},
+        stream_modes=stream_modes,
+    )
+
+    assert record.status == RunStatus.error
+    assert record.error == "Agent stream cancelled its own close operation"
+    error_events = [call.args for call in bridge.publish.await_args_list if call.args[1] == "error"]
+    assert len(error_events) == 1
+    error_event = error_events[0]
+    assert error_event[1] == "error"
+    assert error_event[2]["name"] == "AgentStreamCloseCancelledError"
+    bridge.publish_end.assert_awaited_once_with(record.run_id)
+
+
+@pytest.mark.anyio
+async def test_terminal_cleanup_tasks_do_not_inherit_run_context():
+    marker: ContextVar[str | None] = ContextVar("run_cleanup_marker", default=None)
+    seen: dict[str, str | None] = {}
+    bridge_cleaned = asyncio.Event()
+    manager_cleaned = asyncio.Event()
+
+    class CleanupTrackingRunManager(RunManager):
+        async def cleanup(self, run_id: str, *, delay: float = 300) -> None:
+            seen["manager"] = marker.get()
+            await super().cleanup(run_id, delay=0)
+            manager_cleaned.set()
+
+    class CleanupTrackingBridge:
+        async def publish(self, *args, **kwargs) -> None:
+            pass
+
+        async def publish_end(self, run_id: str) -> None:
+            pass
+
+        async def cleanup(self, run_id: str, *, delay: float = 0) -> None:
+            seen["bridge"] = marker.get()
+            bridge_cleaned.set()
+
+    class DummyAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, config, stream_mode, subgraphs
+            yield {"messages": []}
+
+    run_manager = CleanupTrackingRunManager()
+    record = await run_manager.create("thread-contextless-cleanup")
+    token = marker.set("run-context")
+    try:
+        await run_agent(
+            CleanupTrackingBridge(),
+            run_manager,
+            record,
+            ctx=RunContext(checkpointer=None),
+            agent_factory=lambda **_kwargs: DummyAgent(),
+            graph_input={},
+            config={},
+        )
+        await asyncio.wait_for(
+            asyncio.gather(bridge_cleaned.wait(), manager_cleaned.wait()),
+            timeout=1,
+        )
+    finally:
+        marker.reset(token)
+
+    assert seen == {"bridge": None, "manager": None}
+
+
+@pytest.mark.anyio
+async def test_terminal_cycle_collection_is_coalesced_contextless_and_off_loop(monkeypatch, caplog):
+    import deerflow.runtime.runs.worker as worker_module
+
+    marker: ContextVar[str | None] = ContextVar("terminal_gc_marker", default=None)
+    loop_thread_id = threading.get_ident()
+    seen: list[tuple[str | None, int]] = []
+    loop = asyncio.get_running_loop()
+    collected = asyncio.Event()
+
+    def collect() -> int:
+        seen.append((marker.get(), threading.get_ident()))
+        loop.call_soon_threadsafe(collected.set)
+        return 7
+
+    monkeypatch.setattr(worker_module, "_TERMINAL_CYCLE_COLLECTION_INTERVAL_SECONDS", 0.0)
+    monkeypatch.setattr(worker_module, "_TERMINAL_CYCLE_COLLECTION_INFO_THRESHOLD_SECONDS", 0.0)
+    monkeypatch.setattr(worker_module, "_terminal_cycle_collection_last_at", 0.0)
+    monkeypatch.setattr(worker_module.gc, "collect", collect)
+    with worker_module._terminal_cycle_collection_guard:
+        worker_module._terminal_cycle_collection_scheduled_loops.discard(loop)
+
+    caplog.set_level(logging.INFO, logger=worker_module.__name__)
+    token = marker.set("run-context")
+    try:
+        worker_module._schedule_terminal_cycle_collection()
+        worker_module._schedule_terminal_cycle_collection()
+        await asyncio.wait_for(collected.wait(), timeout=1)
+
+        async def wait_until_finished() -> None:
+            while True:
+                with worker_module._terminal_cycle_collection_guard:
+                    if loop not in worker_module._terminal_cycle_collection_scheduled_loops:
+                        return
+                await asyncio.sleep(0)
+
+        await asyncio.wait_for(wait_until_finished(), timeout=1)
+    finally:
+        marker.reset(token)
+
+    assert len(seen) == 1
+    assert seen[0][0] is None
+    assert seen[0][1] != loop_thread_id
+    assert "Terminal cyclic GC collected 7 object(s)" in caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fail_checkpoint_inspection", [False, True])
+async def test_run_agent_releases_terminal_runtime_callbacks(caplog, fail_checkpoint_inspection):
+    from deerflow.runtime.journal import RunJournal
+
+    caplog.set_level(logging.DEBUG, logger="deerflow.runtime.runs.worker")
+    run_manager = RunManager()
+    record = await run_manager.create("thread-runtime-release")
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+    captured: dict[str, Any] = {}
+
+    class DummyAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, stream_mode, subgraphs
+            captured["config"] = config
+            callbacks = config.get("callbacks") or []
+            captured["journal"] = next(callback for callback in callbacks if isinstance(callback, RunJournal))
+            yield {"messages": []}
+
+        async def aget_state(self, _config):
+            # A real checkpoint failure can retain the worker frame through a
+            # diagnostic traceback, just as a missing mock method can.
+            if fail_checkpoint_inspection:
+                raise RuntimeError("checkpoint inspection unavailable")
+            return SimpleNamespace(values={"messages": []})
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(
+            checkpointer=None,
+            event_store=MemoryRunEventStore(),
+        ),
+        agent_factory=lambda **_kwargs: DummyAgent(),
+        graph_input={},
+        config={},
+    )
+
+    stream_config = captured["config"]
+    journal = captured["journal"]
+    if fail_checkpoint_inspection:
+        assert any(record.exc_info and "Failed to inspect trailing human_input_request" in record.message for record in caplog.records)
+    else:
+        assert "Failed to inspect trailing human_input_request" not in caplog.text
+    assert "__pregel_runtime" not in stream_config["configurable"]
+    assert "__run_journal" not in stream_config["context"]
+    assert journal not in (stream_config.get("callbacks") or [])
+    assert journal._closed is True
+    assert journal._store is None
+    assert journal._progress_reporter is None
+
+    journal_ref = weakref.ref(journal)
+    captured.clear()
+    del journal
+    await asyncio.sleep(0)
+    assert journal_ref() is None
+
+
+@pytest.mark.anyio
 async def test_run_agent_threads_pre_existing_message_ids_into_runtime_context():
     run_manager = RunManager()
     record = await run_manager.create("thread-1")
@@ -722,7 +1793,7 @@ async def test_run_agent_threads_pre_existing_message_ids_into_runtime_context()
             )
 
         async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
-            captured["context"] = config["context"]
+            captured["pre_existing_message_ids"] = config["context"][CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY]
             yield {"messages": []}
 
     def factory(*, config):
@@ -738,8 +1809,7 @@ async def test_run_agent_threads_pre_existing_message_ids_into_runtime_context()
         config={},
     )
 
-    context = captured["context"]
-    assert context[CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY] == frozenset({"h1", "a1"})
+    assert captured["pre_existing_message_ids"] == frozenset({"h1", "a1"})
 
 
 @pytest.mark.anyio
@@ -807,6 +1877,77 @@ async def test_run_agent_marks_rollback_unusable_when_capture_fails():
 
 
 @pytest.mark.anyio
+async def test_run_agent_cancel_before_snapshot_capture_does_not_delete_thread(monkeypatch):
+    """A rollback cancel before the pre-run capture must not wipe the thread.
+
+    The worker has already transitioned to ``running`` but has not captured a
+    rollback point yet, so ``rollback_point`` is None. That must never be
+    mistaken for "the thread had no pre-run checkpoint" — the only case where
+    rollback resets the thread to empty state.
+    """
+    run_manager = RunManager()
+    record = await run_manager.create("thread-1")
+    checkpointer = FakeCheckpointer()
+
+    async def _cancel_before_capture(*_args, **_kwargs):
+        record.abort_action = "rollback"
+        record.abort_event.set()
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(
+        "deerflow.runtime.runs.worker.aensure_checkpoint_mode_compatible",
+        _cancel_before_capture,
+    )
+
+    await run_agent(
+        _lease_test_bridge(),
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=checkpointer),
+        agent_factory=lambda **_kwargs: SimpleNamespace(),
+        graph_input={},
+        config={},
+    )
+
+    checkpointer.adelete_thread.assert_not_awaited()
+    assert record.status == RunStatus.error
+    assert record.error == "Rolled back by user"
+
+
+@pytest.mark.anyio
+async def test_run_agent_cancel_during_snapshot_capture_does_not_delete_thread():
+    """Cancellation raised inside the capture await still disables rollback.
+
+    ``_capture_rollback_point`` is an await chain; a ``CancelledError`` raised
+    there is a ``BaseException`` that the capture's ``except Exception`` does
+    not catch, so no rollback point exists afterwards.
+    """
+    run_manager = RunManager()
+    record = await run_manager.create("thread-1")
+    checkpointer = FakeCheckpointer()
+
+    class CancelledCaptureAgent:
+        async def aget_state(self, _config):
+            record.abort_action = "rollback"
+            record.abort_event.set()
+            raise asyncio.CancelledError()
+
+    await run_agent(
+        _lease_test_bridge(),
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=checkpointer),
+        agent_factory=lambda **_kwargs: CancelledCaptureAgent(),
+        graph_input={},
+        config={},
+    )
+
+    checkpointer.adelete_thread.assert_not_awaited()
+    assert record.status == RunStatus.error
+    assert record.error == "Rolled back by user"
+
+
+@pytest.mark.anyio
 async def test_run_agent_overrides_spoofed_pre_existing_message_ids_without_snapshot():
     run_manager = RunManager()
     record = await run_manager.create("thread-1")
@@ -819,7 +1960,7 @@ async def test_run_agent_overrides_spoofed_pre_existing_message_ids_without_snap
 
     class DummyAgent:
         async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
-            captured["context"] = config["context"]
+            captured["pre_existing_message_ids"] = config["context"][CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY]
             yield {"messages": []}
 
     def factory(*, config):
@@ -835,12 +1976,12 @@ async def test_run_agent_overrides_spoofed_pre_existing_message_ids_without_snap
         config={"context": {CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY: {"spoofed"}}},
     )
 
-    context = captured["context"]
-    assert context[CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY] == frozenset()
+    assert captured["pre_existing_message_ids"] == frozenset()
 
 
+@pytest.mark.parametrize("stream_modes", [["values"], ["values", "updates"]], ids=["values-only", "values+updates"])
 @pytest.mark.anyio
-async def test_run_agent_marks_llm_error_fallback_as_error_status():
+async def test_run_agent_marks_llm_error_fallback_as_error_status(stream_modes):
     run_manager = RunManager()
     record = await run_manager.create("thread-1")
     bridge = SimpleNamespace(
@@ -851,19 +1992,28 @@ async def test_run_agent_marks_llm_error_fallback_as_error_status():
 
     class DummyAgent:
         async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
-            yield {
-                "messages": [
-                    AIMessage(
-                        content="The configured LLM provider is temporarily unavailable after multiple retries.",
-                        additional_kwargs={
-                            "deerflow_error_fallback": True,
-                            "error_type": "APIConnectionError",
-                            "error_reason": "transient",
-                            "error_detail": "Connection error.",
-                        },
-                    )
-                ]
-            }
+            frames = [
+                {"messages": []},
+                {
+                    "messages": [
+                        AIMessage(
+                            content="The configured LLM provider is temporarily unavailable after multiple retries.",
+                            additional_kwargs={
+                                "deerflow_error_fallback": True,
+                                "error_type": "APIConnectionError",
+                                "error_reason": "transient",
+                                "error_detail": "Connection error.",
+                            },
+                        )
+                    ]
+                },
+            ]
+            if isinstance(stream_mode, (list, tuple)):
+                for frame in frames:
+                    yield ("values", frame)
+            else:
+                for frame in frames:
+                    yield frame
 
     def factory(*, config):
         return DummyAgent()
@@ -876,6 +2026,7 @@ async def test_run_agent_marks_llm_error_fallback_as_error_status():
         agent_factory=factory,
         graph_input={},
         config={},
+        stream_modes=stream_modes,
     )
 
     fetched = await run_manager.get(record.run_id)
@@ -883,6 +2034,122 @@ async def test_run_agent_marks_llm_error_fallback_as_error_status():
     assert fetched.status == RunStatus.error
     assert fetched.error == "Connection error."
     bridge.publish_end.assert_awaited_once_with(record.run_id)
+
+
+@pytest.mark.anyio
+async def test_task_stop_carries_final_status_error_and_run_metadata_for_llm_error_fallback():
+    """The graph ends normally, so only on_task_stop can see that the run failed."""
+    from deerflow_extension_api import TaskOutcome
+
+    from deerflow.extensions.registry import ExtensionRegistry
+
+    run_manager = RunManager()
+    scheduled = {"scheduled_task_id": "task-1", "scheduled_task_run_id": "occurrence-1", "scheduled_trigger": "scheduled"}
+    record = await run_manager.create("thread-1", "researcher", metadata=dict(scheduled))
+    bridge = SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock())
+
+    class DummyAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            yield {
+                "messages": [
+                    AIMessage(
+                        content="The configured LLM provider is temporarily unavailable after multiple retries.",
+                        additional_kwargs={"deerflow_error_fallback": True, "error_detail": "Connection error."},
+                    )
+                ]
+            }
+
+    class Recorder:
+        def __init__(self):
+            self.starts = []
+            self.stops = []
+
+        async def on_task_start(self, _app_store, _task_store, info):
+            self.starts.append(info)
+
+        async def on_task_stop(self, _app_store, _task_store, info, outcome):
+            self.stops.append((info, outcome))
+
+    recorder = Recorder()
+    registry = ExtensionRegistry()
+    with registry.attributed_to("test:task-stop-detail"):
+        registry.task_lifecycle(recorder)
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None, extensions=registry.build()),
+        agent_factory=lambda *, config: DummyAgent(),
+        graph_input={},
+        config={},
+    )
+
+    [start] = recorder.starts
+    assert start.stop is None
+    assert {key: start.metadata[key] for key in scheduled} == scheduled
+    with pytest.raises(TypeError):
+        start.metadata["scheduled_task_id"] = "other"  # type: ignore[index]
+    [(info, outcome)] = recorder.stops
+    assert outcome is TaskOutcome.FAILED
+    assert info.stop is not None
+    assert info.stop.status == "error"
+    assert info.stop.error == "Connection error."
+    assert info.stop.goal_verdict is None
+    assert info.metadata == start.metadata
+    assert info.stop.persisted is True
+    assert info == start
+
+
+@pytest.mark.anyio
+async def test_task_stop_flags_a_staged_status_the_run_store_did_not_confirm(monkeypatch):
+    """A rejected terminal write must not reach observers as a confirmed final status."""
+    from deerflow_extension_api import TaskOutcome
+
+    from deerflow.extensions.registry import ExtensionRegistry
+
+    run_manager = RunManager()
+    record = await run_manager.create("thread-1", "researcher")
+    bridge = SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock())
+    original_persist = run_manager._persist_status
+
+    async def reject_terminal_writes(rec, status, **kwargs):
+        if status not in (RunStatus.pending, RunStatus.running):
+            return False
+        return await original_persist(rec, status, **kwargs)
+
+    monkeypatch.setattr(run_manager, "_persist_status", reject_terminal_writes)
+
+    class DummyAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            yield {"messages": [AIMessage(content="done")]}
+
+    stops = []
+
+    class Recorder:
+        async def on_task_stop(self, _app_store, _task_store, info, outcome):
+            stops.append((info, outcome))
+
+    registry = ExtensionRegistry()
+    with registry.attributed_to("test:task-stop-unconfirmed"):
+        registry.task_lifecycle(Recorder())
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None, extensions=registry.build()),
+        agent_factory=lambda *, config: DummyAgent(),
+        graph_input={},
+        config={},
+    )
+
+    assert record.terminal_status_persisted is False
+    [(info, outcome)] = stops
+    assert outcome is TaskOutcome.COMPLETED
+    assert info.stop is not None
+    assert info.stop.status == "success"
+    assert info.stop.persisted is False
 
 
 @pytest.mark.anyio
@@ -1583,6 +2850,97 @@ async def test_rollback_linearizes_delta_restore_onto_cancelled_head():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "mode,state_schema",
+    [("full", _CompactionFullState), ("delta", _CompactionDeltaState)],
+)
+async def test_rollback_preserves_agent_binding_for_manual_compaction(monkeypatch, mode, state_schema):
+    """A state-only rollback must keep the policy that produced its state."""
+    import deerflow.config.agents_config as agents_config
+
+    checkpointer = InMemorySaver()
+
+    async def _finish(_state: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+    builder = StateGraph(state_schema)
+    builder.add_node("finish", _finish)
+    builder.set_entry_point("finish")
+    builder.set_finish_point("finish")
+    graph = builder.compile(checkpointer=checkpointer)
+    accessor = CheckpointStateAccessor.bind(graph, checkpointer, mode=mode)
+    thread_config = {"configurable": {"thread_id": "thread-binding"}}
+    seeded_config = {
+        **thread_config,
+        "metadata": {CHECKPOINT_AGENT_NAME_METADATA_KEY: "stateless-worker"},
+    }
+    original_messages = [
+        HumanMessage(content="old question", id="h1"),
+        AIMessage(content="old answer", id="a1"),
+        HumanMessage(content="latest question", id="h2"),
+    ]
+    await graph.ainvoke({"messages": original_messages}, seeded_config)
+    rollback_point = await _capture_rollback_point(accessor, checkpointer, thread_config)
+    assert rollback_point is not None
+
+    await graph.ainvoke(
+        {"messages": [AIMessage(content="cancelled answer", id="a2")]},
+        thread_config,
+    )
+    await _rollback_to_pre_run_checkpoint(
+        accessor=accessor,
+        checkpointer=checkpointer,
+        thread_id="thread-binding",
+        run_id="run-binding",
+        rollback_point=rollback_point,
+        snapshot_capture_failed=False,
+    )
+
+    restored = await accessor.aget(thread_config)
+    assert restored.metadata[CHECKPOINT_AGENT_NAME_METADATA_KEY] == "stateless-worker"
+    assert [message.id for message in restored.values["messages"]] == ["h1", "a1", "h2"]
+
+    config_reads: list[tuple[str, str | None]] = []
+
+    def _load_agent_config(name, *, user_id=None):
+        config_reads.append((name, user_id))
+        return SimpleNamespace(model=None, memory_enabled=False)
+
+    monkeypatch.setattr(agents_config, "load_agent_config", _load_agent_config)
+    captured: dict[str, Any] = {}
+
+    class _CompactionMiddleware:
+        async def acompact_state(self, state, runtime, *, force=False, raise_on_failure=False):
+            del runtime, force, raise_on_failure
+            return SimpleNamespace(
+                summary_text="summary",
+                messages_to_summarize=tuple(state["messages"][:-1]),
+                preserved_messages=tuple(state["messages"][-1:]),
+                total_tokens=42,
+            )
+
+    def _create_compaction_middleware(**kwargs):
+        captured.update(kwargs)
+        return _CompactionMiddleware()
+
+    monkeypatch.setattr(context_compaction, "_create_compaction_middleware", _create_compaction_middleware)
+    compaction_graph = build_state_mutation_graph("manual_compaction", mode, state_schema)
+    compaction_accessor = CheckpointStateAccessor.bind(compaction_graph, checkpointer, mode=mode)
+
+    result = await compact_thread_context(
+        compaction_accessor,
+        "thread-binding",
+        app_config=SimpleNamespace(models=[]),
+        user_id="user-1",
+        agent_name="memory-enabled-impostor",
+    )
+
+    assert result.compacted is True
+    assert captured["skip_memory_flush"] is True
+    assert config_reads == [("stateless-worker", "user-1")]
+
+
+@pytest.mark.anyio
 async def test_rollback_restores_pre_run_pending_writes_for_delta_checkpoints():
     """Pre-run pending writes are re-attached to the restored checkpoint; writes
     attached to the cancelled run are not."""
@@ -1692,6 +3050,81 @@ def test_build_runtime_context_defaults_to_thread_and_run_id():
     assert ctx == {"thread_id": "thread-1", "run_id": "run-1"}
 
 
+@pytest.mark.parametrize("forged_reader", [lambda: None, {"allowed_ids": ["other-thread"]}])
+@pytest.mark.parametrize("carrier", ["context", "configurable"])
+def test_embedded_caller_cannot_supply_conversation_reader(forged_reader, carrier):
+    key = "__conversation_reader"
+    config = {carrier: {key: forged_reader}}
+
+    runtime_context = _build_runtime_context("thread-1", "run-1", config.get("context"))
+    _install_runtime_context(config, runtime_context)
+
+    assert key not in runtime_context
+    assert key not in config["context"]
+    assert key not in config.get("configurable", {})
+
+
+def test_host_conversation_reader_replaces_caller_value_in_both_contexts():
+    key = "__conversation_reader"
+    reader = AsyncMock()
+    config = {"context": {key: AsyncMock()}, "configurable": {key: AsyncMock()}}
+
+    runtime_context = _build_runtime_context("thread-1", "run-1", config["context"], conversation_reader=reader)
+    _install_runtime_context(config, runtime_context)
+
+    assert runtime_context[key] is reader
+    assert config["context"][key] is reader
+    assert key not in config["configurable"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("outcome", ["success", "error", "cancel"])
+async def test_run_agent_scopes_conversation_reader_to_the_active_run(outcome):
+    key = "__conversation_reader"
+    reader = AsyncMock(return_value="authorized conversation")
+    run_manager = RunManager()
+    record = await run_manager.create(f"thread-conversation-{outcome}")
+    captured: dict[str, Any] = {}
+    config = {"context": {key: AsyncMock()}}
+
+    class DummyAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, stream_mode, subgraphs
+            captured["stream_config"] = config
+            runtime_context = config["configurable"]["__pregel_runtime"].context
+            captured["runtime_context"] = runtime_context
+            assert config["context"][key] is reader
+            assert runtime_context[key] is reader
+            assert await runtime_context[key]("allowed-thread") == "authorized conversation"
+            if outcome == "error":
+                raise RuntimeError("model failed")
+            if outcome == "cancel":
+                record.abort_event.set()
+            yield {"messages": []}
+
+    def factory(*, config):
+        captured["factory_context"] = config["context"]
+        assert config["context"][key] is reader
+        return DummyAgent()
+
+    await run_agent(
+        _lease_test_bridge(),
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None, conversation_reader=reader),
+        agent_factory=factory,
+        graph_input={},
+        config=config,
+    )
+    await asyncio.sleep(0)
+
+    reader.assert_awaited_once_with("allowed-thread")
+    expected_status = {"success": RunStatus.success, "error": RunStatus.error, "cancel": RunStatus.interrupted}[outcome]
+    assert record.status == expected_status
+    for context in (config["context"], captured["factory_context"], captured["stream_config"]["context"], captured["runtime_context"]):
+        assert key not in context
+
+
 def test_build_runtime_context_merges_caller_context():
     """Regression for issue #2677: keys from ``config['context']`` (e.g. ``agent_name``)
     must be merged into the Runtime's context so that ``ToolRuntime.context`` — which
@@ -1719,12 +3152,55 @@ def test_build_runtime_context_caller_cannot_override_thread_id_or_run_id():
     assert ctx["agent_name"] == "ok"
 
 
+def test_build_runtime_context_uses_server_owned_thread_incarnation():
+    ctx = _build_runtime_context(
+        "thread-1",
+        "run-1",
+        {
+            "thread_incarnation": "spoofed",
+            "__deerflow_thread_incarnation_metadata_guard": True,
+        },
+        thread_incarnation="server-incarnation",
+    )
+
+    assert ctx["thread_incarnation"] == "server-incarnation"
+    assert "__deerflow_thread_incarnation_metadata_guard" not in ctx
+
+
 def test_build_runtime_context_ignores_caller_pre_existing_message_ids():
     caller_context = {CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY: {"spoofed"}}
 
     ctx = _build_runtime_context("thread-1", "run-1", caller_context)
 
     assert CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY not in ctx
+
+
+def test_build_runtime_context_ignores_caller_sandbox_execution_identities():
+    caller_context = {
+        SANDBOX_LEASE_OWNER_CONTEXT_KEY: "forged-owner",
+        SANDBOX_COMMAND_SCOPE_CONTEXT_KEY: "forged-scope",
+        "__deerflow_sandbox_prewarm": "forged-prewarm",
+    }
+
+    ctx = _build_runtime_context("thread-1", "run-1", caller_context)
+
+    assert SANDBOX_LEASE_OWNER_CONTEXT_KEY not in ctx
+    assert SANDBOX_COMMAND_SCOPE_CONTEXT_KEY not in ctx
+    assert "__deerflow_sandbox_prewarm" not in ctx
+
+
+def test_build_runtime_context_ignores_caller_audit_attribution_and_recorders():
+    caller_context = {
+        "is_subagent": True,
+        "agent_id": "forged-agent",
+        "__run_loop_detection_recorder": object(),
+        "__run_tool_promotion_recorder": object(),
+        "__run_tool_progress_recorder": object(),
+    }
+
+    ctx = _build_runtime_context("thread-1", "run-1", caller_context)
+
+    assert set(caller_context).isdisjoint(ctx)
 
 
 def test_build_runtime_context_ignores_non_dict_caller_context():
@@ -1996,8 +3472,10 @@ def test_collect_pre_existing_message_ids_handles_missing_pieces():
     assert _collect_pre_existing_message_ids({"messages": None}) == set()
 
 
+@pytest.mark.parametrize("capture_fails", [False, True], ids=["capture-ok", "capture-failed"])
+@pytest.mark.parametrize("stream_modes", [["values"], ["values", "updates"]], ids=["values-only", "values+updates"])
 @pytest.mark.anyio
-async def test_run_agent_ignores_stale_llm_error_fallback_from_prior_run():
+async def test_run_agent_ignores_stale_llm_error_fallback_from_prior_run(capture_fails, stream_modes):
     """A stale fallback marker checkpointed by an earlier run on the same thread
     must NOT cause a successful current run to be reported as ``error``.
 
@@ -2039,6 +3517,8 @@ async def test_run_agent_ignores_stale_llm_error_fallback_from_prior_run():
 
     class DummyAgent:
         async def aget_state(self, _config):
+            if capture_fails:
+                raise RuntimeError("snapshot capture failed")
             return SimpleNamespace(
                 values={"messages": [stale_fallback]},
                 config={
@@ -2057,13 +3537,23 @@ async def test_run_agent_ignores_stale_llm_error_fallback_from_prior_run():
 
         async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
             # Replay the prior fallback message (as LangGraph would when using
-            # stream_mode="values") and then yield a fresh successful AIMessage.
-            yield {
-                "messages": [
-                    stale_fallback,
-                    AIMessage(id="fresh-ok", content="Hello — the run succeeded."),
-                ]
-            }
+            # stream_mode="values") as an initial boundary frame, then emit a
+            # fresh successful AIMessage.
+            frames = [
+                {"messages": [stale_fallback]},
+                {
+                    "messages": [
+                        stale_fallback,
+                        AIMessage(id="fresh-ok", content="Hello — the run succeeded."),
+                    ]
+                },
+            ]
+            if isinstance(stream_mode, (list, tuple)):
+                for frame in frames:
+                    yield ("values", frame)
+            else:
+                for frame in frames:
+                    yield frame
 
     def factory(*, config):
         return DummyAgent()
@@ -2076,12 +3566,191 @@ async def test_run_agent_ignores_stale_llm_error_fallback_from_prior_run():
         agent_factory=factory,
         graph_input={},
         config={},
+        stream_modes=stream_modes,
     )
 
     fetched = await run_manager.get(record.run_id)
     assert fetched is not None
     assert fetched.status == RunStatus.success, f"Stale fallback marker from prior run should not flip current run to error, got status={fetched.status} error={fetched.error!r}"
     bridge.publish_end.assert_awaited_once_with(record.run_id)
+
+
+@pytest.mark.parametrize("stream_modes", [["updates"], ["values", "updates"]], ids=["updates-only", "values+updates"])
+@pytest.mark.anyio
+async def test_run_agent_ignores_replayed_fallback_in_updates_frame(tmp_path, stream_modes):
+    from deerflow.agents.middlewares.thread_data_middleware import ThreadDataMiddleware
+
+    run_manager = RunManager()
+    record = await run_manager.create("thread-1")
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+    stale_fallback = AIMessage(
+        id="stale-update-fallback",
+        content="Old failure.",
+        additional_kwargs={
+            "deerflow_error_fallback": True,
+            "error_type": "IndexError",
+            "error_reason": "transient",
+            "error_detail": "list index out of range",
+        },
+    )
+
+    class MinimalCheckpointer:
+        async def aget_tuple(self, _config):
+            return None
+
+    class DummyAgent:
+        async def aget_state(self, _config):
+            raise RuntimeError("snapshot capture failed")
+
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            history = ThreadDataMiddleware(base_dir=str(tmp_path)).before_agent(
+                {"messages": [stale_fallback]},
+                SimpleNamespace(context={"thread_id": "thread-1", "user_id": "user-1"}),
+            )
+            frames = [
+                ("updates", {"ThreadDataMiddleware.before_agent": history}),
+                (
+                    "updates",
+                    {"model": {"messages": [AIMessage(id="fresh-update", content="The run succeeded.")]}},
+                ),
+            ]
+            if "values" in stream_modes:
+                frames.insert(
+                    1,
+                    (
+                        "values",
+                        {"messages": [stale_fallback, AIMessage(id="fresh-value", content="The run succeeded.")]},
+                    ),
+                )
+            for mode, frame in frames:
+                if isinstance(stream_mode, (list, tuple)):
+                    yield (mode, frame)
+                elif mode == "updates":
+                    yield frame
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=MinimalCheckpointer()),
+        agent_factory=lambda *, config: DummyAgent(),
+        graph_input={},
+        config={},
+        stream_modes=stream_modes,
+    )
+
+    fetched = await run_manager.get(record.run_id)
+    assert fetched is not None
+    assert fetched.status == RunStatus.success
+
+
+@pytest.mark.parametrize("stream_modes", [["values"], ["updates"], ["values", "updates"]], ids=["values-only", "updates-only", "values+updates"])
+@pytest.mark.anyio
+async def test_run_agent_keeps_fresh_fallback_after_empty_boundary_frame(stream_modes):
+    run_manager = RunManager()
+    record = await run_manager.create("thread-1")
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+    fallback = AIMessage(
+        id="fresh-boundary-fallback",
+        content="Provider unavailable.",
+        additional_kwargs={"deerflow_error_fallback": True, "error_detail": "Connection error."},
+    )
+
+    class MinimalCheckpointer:
+        async def aget_tuple(self, _config):
+            return None
+
+    class DummyAgent:
+        async def aget_state(self, _config):
+            raise RuntimeError("snapshot capture failed")
+
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            frames = []
+            if "values" in stream_modes:
+                frames.append(("values", {"messages": []}))
+            else:
+                frames.append(("updates", {}))
+            if "updates" in stream_modes:
+                frames.append(("updates", {"model": {"messages": [fallback]}}))
+            else:
+                frames.append(("values", {"messages": [fallback]}))
+            for mode, frame in frames:
+                if isinstance(stream_mode, (list, tuple)):
+                    yield (mode, frame)
+                elif mode == stream_mode:
+                    yield frame
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=MinimalCheckpointer()),
+        agent_factory=lambda *, config: DummyAgent(),
+        graph_input={},
+        config={},
+        stream_modes=stream_modes,
+    )
+
+    fetched = await run_manager.get(record.run_id)
+    assert fetched is not None
+    assert fetched.status == RunStatus.error
+    assert fetched.error == "Connection error."
+
+
+@pytest.mark.parametrize("inspect_mode", ["checkpoints", "debug"], ids=["checkpoints", "debug"])
+@pytest.mark.anyio
+async def test_run_agent_filters_checkpoint_history_before_values(inspect_mode):
+    run_manager = RunManager()
+    record = await run_manager.create("thread-1")
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+    stale_fallback = AIMessage(
+        id="checkpoint-stale-fallback",
+        content="Old failure.",
+        additional_kwargs={"deerflow_error_fallback": True, "error_detail": "old"},
+    )
+
+    class MinimalCheckpointer:
+        async def aget_tuple(self, _config):
+            return None
+
+    class DummyAgent:
+        async def aget_state(self, _config):
+            raise RuntimeError("snapshot capture failed")
+
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            frames = [
+                (inspect_mode, {"values": {"messages": [stale_fallback]}}),
+                ("values", {"messages": [stale_fallback, AIMessage(id="fresh-ok", content="The run succeeded.")]}),
+            ]
+            for mode, frame in frames:
+                yield (mode, frame)
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=MinimalCheckpointer()),
+        agent_factory=lambda *, config: DummyAgent(),
+        graph_input={},
+        config={},
+        stream_modes=[inspect_mode, "values"],
+    )
+
+    fetched = await run_manager.get(record.run_id)
+    assert fetched is not None
+    assert fetched.status == RunStatus.success
 
 
 class _FakeCheckpointTuple:
@@ -3069,7 +4738,7 @@ async def test_worker_finally_block_swallows_helper_exceptions(monkeypatch):
 
 @pytest.mark.anyio
 async def test_worker_skips_execution_and_finalization_after_ownership_loss():
-    """A fenced worker closes its stream without starting or finalizing work."""
+    """A fenced worker leaves terminal publication to durable recovery."""
     run_manager = RunManager()
     record = await run_manager.create("thread-lease-lost")
     record.ownership_lost = True
@@ -3106,4 +4775,56 @@ async def test_worker_skips_execution_and_finalization_after_ownership_loss():
     thread_store.update_display_name.assert_not_awaited()
     thread_store.update_status.assert_not_awaited()
     on_run_completed.assert_not_awaited()
-    bridge.publish_end.assert_awaited_once_with(record.run_id)
+    bridge.publish_end.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_worker_discards_buffered_journal_events_after_ownership_loss(monkeypatch):
+    """A fenced worker detaches its journal without appending buffered events."""
+
+    class TrackingRunEventStore(MemoryRunEventStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.put_batch_calls = 0
+
+        async def put_batch(self, events):
+            self.put_batch_calls += 1
+            return await super().put_batch(events)
+
+    journals: list[RunJournal] = []
+
+    class BufferedRunJournal(RunJournal):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self.record_middleware("buffered", name="test", hook="after", action="record", changes={})
+            journals.append(self)
+
+    monkeypatch.setattr("deerflow.runtime.journal.RunJournal", BufferedRunJournal)
+
+    event_store = TrackingRunEventStore()
+    run_manager = RunManager()
+    record = await run_manager.create("thread-lease-lost-buffered")
+    record.ownership_lost = True
+    record.abort_event.set()
+    record.status = RunStatus.error
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None, event_store=event_store),
+        agent_factory=MagicMock(side_effect=AssertionError("fenced worker started the agent")),
+        graph_input={"messages": []},
+        config={},
+    )
+
+    assert event_store.put_batch_calls == 0
+    assert len(journals) == 1
+    assert journals[0]._closed is True
+    assert journals[0]._store is None
+    assert journals[0]._buffer == []

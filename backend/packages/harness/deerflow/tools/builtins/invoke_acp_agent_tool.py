@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import shutil
+from pathlib import Path
 from typing import Annotated, Any
 
 from langchain_core.runnables import RunnableConfig
@@ -12,10 +13,38 @@ from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
+# After the agent process exits, how long the SDK receive loop may keep reading
+# responses still buffered in the stdout pipe before the call is declared failed.
+_EXIT_DRAIN_SECONDS = 2.0
+
 
 class _InvokeACPAgentInput(BaseModel):
     agent: str = Field(description="Name of the ACP agent to invoke")
     prompt: str = Field(description="The concise task prompt to send to the agent")
+
+
+class _ModelSelectionError(ValueError):
+    """A local model-selection check failed, without including agent-supplied text."""
+
+
+async def _select_session_model(conn, session, model: str) -> None:
+    select_options = [option for option in (getattr(session, "config_options", None) or []) if option.type == "select"]
+    model_option = next((option for option in select_options if option.category == "model"), None)
+    if model_option is None:
+        # The category is optional; a conventional ID can identify the
+        # selector, but an option explicitly categorized otherwise cannot.
+        model_option = next((option for option in select_options if option.category is None and option.id == "model"), None)
+    if model_option is None:
+        await conn.set_session_model(model_id=model, session_id=session.session_id)
+        return
+
+    # ACP exposes either a list of choices or a list of named choice groups.
+    if not any(choice.value == model for item in model_option.options for choice in getattr(item, "options", (item,))):
+        raise _ModelSelectionError("The configured model is not an advertised choice")
+
+    result = await conn.set_config_option(config_id=model_option.id, session_id=session.session_id, value=model)
+    if not any(option.id == model_option.id and option.type == "select" and option.current_value == model for option in result.config_options):
+        raise _ModelSelectionError("The agent did not confirm the configured model")
 
 
 def _get_work_dir(thread_id: str | None) -> str:
@@ -69,10 +98,12 @@ def _build_acp_mcp_servers() -> list[dict[str, Any]]:
     from deerflow.config.extensions_config import ExtensionsConfig
 
     extensions_config = ExtensionsConfig.from_file()
-    enabled_servers = extensions_config.get_enabled_mcp_servers()
+    enabled_servers = extensions_config.get_discoverable_mcp_servers()
 
     mcp_servers: list[dict[str, Any]] = []
     for name, server_config in enabled_servers.items():
+        if server_config.uses_user_scoped_stdio_auth:
+            continue
         transport_type = server_config.type or "stdio"
         payload: dict[str, Any] = {"name": name, "type": transport_type}
 
@@ -125,15 +156,110 @@ def _build_permission_response(options: list[Any], *, auto_approve: bool) -> Any
     return RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled"))
 
 
+def _agent_path(env: dict[str, str] | None) -> str | None:
+    """Return the ``PATH`` the ACP SDK will give the agent subprocess.
+
+    The SDK builds the child environment by inheriting a trimmed copy of the
+    Gateway's environment and then applying ``acp_agents.<name>.env`` on top, so
+    a configured ``PATH`` -- not the Gateway's -- decides which launcher the
+    agent actually finds. ``None`` means the agent does not override ``PATH``,
+    which lets ``shutil.which`` fall back to the Gateway's own.
+
+    The lookup is case-insensitive because environment variable names are on
+    Windows, where ``Path`` and ``PATH`` name the same variable.
+    """
+    if not env:
+        return None
+    return next((value for key, value in env.items() if key.upper() == "PATH"), None)
+
+
+def _resolve_agent_command(command: str, path: str | None = None) -> str:
+    """Locate the configured launcher using the Gateway's working directory.
+
+    Resolve the executable before changing the child's working directory.
+    shutil.which also selects Windows PATHEXT shims. Keep symlink/..
+    traversal intact when anchoring a relative PATH entry.
+    """
+    resolved = shutil.which(command, path=path)
+    if not resolved:
+        raise FileNotFoundError(command)
+    # Path.absolute also anchors drive-relative and rooted Windows paths.
+    return str(Path(resolved).absolute())
+
+
+async def _drain_agent_stderr(stream: asyncio.StreamReader) -> None:
+    """Keep a verbose subprocess's stderr pipe flowing without retaining its contents."""
+    while await stream.read(65536):
+        pass
+
+
+class _AgentExitedError(Exception):
+    """The agent process ended before answering an outstanding ACP request."""
+
+    def __init__(self, returncode: int | None) -> None:
+        super().__init__(returncode)
+        self.returncode = returncode
+
+
+async def _await_while_agent_runs(awaitable: Any, proc: asyncio.subprocess.Process) -> Any:
+    """Await an ACP exchange, failing fast if the agent process goes away.
+
+    Older SDK releases never fail a pending request when the agent closes its
+    stdout, so a crash at startup would otherwise wait out the whole timeout.
+    Newer releases raise ``ConnectionError`` instead; both are reported as the
+    agent having exited, which is what the operator needs to know.
+    """
+    exchange = asyncio.ensure_future(awaitable)
+    exited = asyncio.ensure_future(proc.wait())
+    try:
+        await asyncio.wait({exchange, exited}, return_when=asyncio.FIRST_COMPLETED)
+        if not exchange.done():
+            # A response may still sit in the stdout pipe behind the exit.
+            await asyncio.wait({exchange}, timeout=_EXIT_DRAIN_SECONDS)
+        if exchange.done() and not isinstance(exchange.exception(), ConnectionError):
+            return exchange.result()
+        await asyncio.wait({exited}, timeout=_EXIT_DRAIN_SECONDS)
+        raise _AgentExitedError(proc.returncode)
+    finally:
+        exchange.cancel()
+        exited.cancel()
+        await asyncio.gather(exchange, exited, return_exceptions=True)
+
+
 def _format_invocation_error(agent: str, cmd: str, exc: Exception) -> str:
     """Return a user-facing ACP invocation error with actionable remediation."""
+    if isinstance(exc, TimeoutError):
+        return f"Error invoking ACP agent '{agent}': SDK transport timed out"
+    if isinstance(exc, _ModelSelectionError):
+        return f"Error invoking ACP agent '{agent}': {exc}. Check `acp_agents.{agent}.model` in config.yaml."
     if not isinstance(exc, FileNotFoundError):
-        return f"Error invoking ACP agent '{agent}': {exc}"
+        return f"Error invoking ACP agent '{agent}' ({type(exc).__name__}). Check the agent's configuration and authentication."
+
+    if os.path.dirname(cmd):
+        return f"Error invoking ACP agent '{agent}': Could not start the file configured in `acp_agents.{agent}.command`. Check that the file exists and the Gateway account has execute permission."
 
     message = f"Error invoking ACP agent '{agent}': Command '{cmd}' was not found on PATH."
     if cmd == "codex-acp" and shutil.which("codex"):
         return f"{message} The installed `codex` CLI does not speak ACP directly. Install a Codex ACP adapter (for example `npx @zed-industries/codex-acp`) or update `acp_agents.codex.command` and `args` in config.yaml."
 
+    if agent == "mcode":
+        return (
+            f"{message} Install it with `npm install --global @minimax-ai/code`, run `mcode login`, and restart DeerFlow so it inherits the updated PATH. "
+            "If the Gateway runs in Docker, ensure `mcode` is installed and authenticated inside the Gateway container/image."
+        )
+    if agent == "pi" or cmd == "pi-acp":
+        if cmd == "npx":
+            return (
+                f"{message} Install Node.js (which includes npm and `npx`) in the Gateway environment, "
+                "then restart DeerFlow so it inherits the updated Gateway PATH. "
+                "If the Gateway runs in Docker, install Node.js inside the Gateway container/image."
+            )
+        return (
+            f"{message} Install the Pi ACP adapter with `npm install --global pi-acp`, "
+            "or configure the agent to use `npx -y pi-acp`. Ensure Node.js and "
+            "`npx` are available on the Gateway PATH (inside the Gateway "
+            "container when running Docker)."
+        )
     return f"{message} Install the agent binary or update `acp_agents.{agent}.command` in config.yaml."
 
 
@@ -164,13 +290,12 @@ def build_invoke_acp_agent_tool(agents: dict) -> BaseTool:
     _agents = dict(agents)
 
     async def _invoke(agent: str, prompt: str, config: Annotated[RunnableConfig, InjectedToolArg] = None) -> str:
-        logger.info("Invoking ACP agent %s (prompt length: %d)", agent, len(prompt))
-        logger.debug("Invoking ACP agent %s with prompt: %.200s%s", agent, prompt, "..." if len(prompt) > 200 else "")
         if agent not in _agents:
             available = ", ".join(_agents.keys())
             return f"Error: Unknown agent '{agent}'. Available: {available}"
 
         agent_config = _agents[agent]
+        logger.info("Invoking ACP agent %s (prompt length: %d)", agent, len(prompt))
         thread_id: str | None = ((config or {}).get("configurable") or {}).get("thread_id")
 
         try:
@@ -193,7 +318,7 @@ def build_invoke_acp_agent_tool(agents: dict) -> BaseTool:
                 try:
                     from acp.schema import TextContentBlock
 
-                    if hasattr(update, "content") and isinstance(update.content, TextContentBlock):
+                    if getattr(update, "session_update", None) == "agent_message_chunk" and isinstance(update.content, TextContentBlock):
                         self._chunks.append(update.content.text)
                 except Exception:
                     pass
@@ -208,62 +333,80 @@ def build_invoke_acp_agent_tool(agents: dict) -> BaseTool:
                 return response
 
         client = _CollectingClient()
-        cmd = agent_config.command
-        args = agent_config.args or []
-        physical_cwd = _get_work_dir(thread_id)
-        try:
-            mcp_servers = _build_acp_mcp_servers()
-        except ValueError as exc:
-            logger.warning(
-                "Invalid MCP server configuration for ACP agent '%s'; continuing without MCP servers: %s",
-                agent,
-                exc,
-            )
-            mcp_servers = []
         agent_env: dict[str, str] | None = None
         if agent_config.env:
-            agent_env = {k: (os.environ.get(v[1:], "") if v.startswith("$") else v) for k, v in agent_config.env.items()}
+            # $VARS in config.yaml are already resolved by AppConfig.resolve_env_variables;
+            # resolving again would rewrite a secret that itself starts with $.
+            agent_env = dict(agent_config.env)
+        # Resolve against the PATH the agent subprocess will see, not the Gateway's:
+        # the SDK merges agent_env over its inherited environment at spawn time.
+        args = agent_config.args or []
+        physical_cwd = await asyncio.to_thread(_get_work_dir, thread_id)
+        try:
+            mcp_servers = await asyncio.to_thread(_build_acp_mcp_servers)
+        except ValueError as exc:
+            logger.warning(
+                "Invalid MCP server configuration for ACP agent '%s'; continuing without MCP servers (%s)",
+                agent,
+                type(exc).__name__,
+            )
+            mcp_servers = []
 
+        async def _converse(conn) -> None:
+            await conn.initialize(
+                protocol_version=PROTOCOL_VERSION,
+                client_capabilities=ClientCapabilities(),
+                client_info=Implementation(name="deerflow", title="DeerFlow", version="0.1.0"),
+            )
+            session_kwargs: dict[str, Any] = {"cwd": physical_cwd, "mcp_servers": mcp_servers}
+            session = await conn.new_session(**session_kwargs)
+            if agent_config.model:
+                await _select_session_model(conn, session, agent_config.model)
+            await conn.prompt(
+                session_id=session.session_id,
+                prompt=[text_block(prompt)],
+            )
+
+        stderr_drain: asyncio.Task[None] | None = None
+        timed_out = False
         try:
             from acp import spawn_agent_process
 
+            cmd = await asyncio.to_thread(_resolve_agent_command, agent_config.command, _agent_path(agent_env))
             async with spawn_agent_process(client, cmd, *args, env=agent_env, cwd=physical_cwd) as (conn, proc):
-                logger.info("Spawning ACP agent '%s' with command '%s' and args %s in cwd %s", agent, cmd, args, physical_cwd)
-                await conn.initialize(
-                    protocol_version=PROTOCOL_VERSION,
-                    client_capabilities=ClientCapabilities(),
-                    client_info=Implementation(name="deerflow", title="DeerFlow", version="0.1.0"),
-                )
-                session_kwargs: dict[str, Any] = {"cwd": physical_cwd, "mcp_servers": mcp_servers}
-                if agent_config.model:
-                    session_kwargs["model"] = agent_config.model
-                session = await conn.new_session(**session_kwargs)
+                if proc.stderr is not None:
+                    stderr_drain = asyncio.create_task(_drain_agent_stderr(proc.stderr))
                 try:
-                    await asyncio.wait_for(
-                        conn.prompt(
-                            session_id=session.session_id,
-                            prompt=[text_block(prompt)],
-                        ),
-                        timeout=agent_config.timeout_seconds,
-                    )
+                    async with asyncio.timeout(agent_config.timeout_seconds) as deadline:
+                        await _await_while_agent_runs(_converse(conn), proc)
                 except TimeoutError:
-                    logger.error(
-                        "ACP agent '%s' timed out after %s seconds without responding to prompt; terminating subprocess",
-                        agent,
-                        agent_config.timeout_seconds,
-                    )
-                    return (
-                        f"Error: ACP agent '{agent}' timed out after {agent_config.timeout_seconds} seconds "
-                        "without responding. The agent subprocess has been terminated. If this agent handles "
-                        f"long-running tasks, increase acp_agents.{agent}.timeout_seconds in config.yaml."
-                    )
+                    if not deadline.expired():
+                        raise
+                    # Leave the SDK context first so the stalled process is reaped.
+                    timed_out = True
+                except _AgentExitedError as exc:
+                    status = f"exited with code {exc.returncode}" if exc.returncode is not None else "closed its ACP connection"
+                    logger.error("ACP agent '%s' %s before completing the ACP invocation", agent, status)
+                    return f"Error: ACP agent '{agent}' {status} before completing the ACP invocation. Check that the agent is installed and authenticated and that acp_agents.{agent} in config.yaml is correct."
+            if timed_out:
+                logger.error("ACP agent '%s' timed out after %s seconds during initialization, session creation, or prompt", agent, agent_config.timeout_seconds)
+                return (
+                    f"Error: ACP agent '{agent}' timed out after {agent_config.timeout_seconds} seconds "
+                    "without completing the ACP invocation. The agent subprocess has been terminated. If this agent handles "
+                    f"long-running tasks, increase acp_agents.{agent}.timeout_seconds in config.yaml."
+                )
             result = client.collected_text
-            logger.info("ACP agent '%s' returned %s", agent, result[:1000])
             logger.info("ACP agent '%s' returned %d characters", agent, len(result))
             return result or "(no response)"
         except Exception as e:
-            logger.error("ACP agent '%s' invocation failed: %s", agent, e)
-            return _format_invocation_error(agent, cmd, e)
+            logger.error("ACP agent '%s' invocation failed (%s)", agent, type(e).__name__)
+            # Report the configured command, not the resolved path: remediation
+            # text has to match what the operator wrote in config.yaml.
+            return await asyncio.to_thread(_format_invocation_error, agent, agent_config.command, e)
+        finally:
+            if stderr_drain is not None:
+                stderr_drain.cancel()
+                await asyncio.gather(stderr_drain, return_exceptions=True)
 
     return StructuredTool.from_function(
         name="invoke_acp_agent",

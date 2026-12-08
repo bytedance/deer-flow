@@ -12,12 +12,14 @@ from langchain_core.messages import (
     convert_to_messages,
     message_chunk_to_message,
 )
-from langgraph.channels import DeltaChannel
+from langgraph.channels import DeltaChannel, LastValue
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
 import deerflow.checkpoint_patches as _checkpoint_patches  # noqa: F401 - import-time saver fixes
-from deerflow.agents.goal_state import GoalState
+from deerflow.agents.goal_state import GoalOutcomeState, GoalState
+from deerflow.agents.task_continuity.state import TaskNotesChannel, merge_task_notes
 from deerflow.config.database_config import DEFAULT_CHECKPOINT_SNAPSHOT_FREQUENCY, CheckpointChannelMode
+from deerflow.config.paths import current_thread_file_path
 from deerflow.subagents.status_contract import SUBAGENT_STATUS_VALUES
 
 
@@ -42,18 +44,58 @@ class ThreadDataState(TypedDict):
     outputs_path: NotRequired[str | None]
 
 
+class _ThreadDataChannel(LastValue):
+    """Rebind user-scoped paths saved before the directory upgrade, including on tool resume."""
+
+    def get(self):
+        data = super().get()
+        if not isinstance(data, dict):
+            return data
+        for area in ("workspace", "uploads", "outputs"):
+            key = f"{area}_path"
+            value = data.get(key)
+            if not isinstance(value, str):
+                continue
+            current = current_thread_file_path(value, area)
+            if current != value:
+                data = {**data, key: current}
+        return data
+
+
+ThreadDataStateField = Annotated[NotRequired[ThreadDataState | None], _ThreadDataChannel]
+
+
+class BackgroundTaskState(TypedDict):
+    task_id: str
+    task_name: str
+    status: str
+    updated_at: str
+
+
+class BlobRefData(TypedDict):
+    """JSON-safe checkpoint representation of ``deerflow.storage.BlobRef``."""
+
+    sha256: str
+    size: int
+    kind: str
+    content_type: NotRequired[str | None]
+
+
 class ViewedImageData(TypedDict):
     """Metadata for a viewed image file.
 
-    Only lightweight metadata is persisted in checkpoint state; the actual
-    image bytes are read on-demand from disk when the model needs them.
-    This avoids duplicating large base64 payloads across every checkpoint
-    (see #4138).
+    Only lightweight metadata is persisted in checkpoint state. Image bytes are
+    read on-demand from the active sandbox or from a synchronized host copy whose
+    size and SHA-256 match the previously viewed bytes. This avoids duplicating
+    large base64 payloads across every checkpoint (see #4138).
     """
 
     mime_type: str
     size: int
     actual_path: str
+    sha256: str
+    source_sandbox_id: NotRequired[str]
+    blob_ref: NotRequired[BlobRefData]
 
 
 def merge_sandbox(existing: SandboxState | None, new: SandboxState | None) -> SandboxState | None:
@@ -81,13 +123,20 @@ SandboxStateField = Annotated[NotRequired[SandboxState | None], merge_sandbox]
 
 
 def merge_artifacts(existing: list[str] | None, new: list[str] | None) -> list[str]:
-    """Reducer for artifacts list - merges and deduplicates artifacts."""
-    if existing is None:
-        return new or []
-    if new is None:
-        return existing
+    """Reducer for artifacts list - merges and deduplicates artifacts.
+
+    The thread-state route writes reducer channels with ``Overwrite``, so a
+    caller-supplied non-list value can be persisted without ever reaching this
+    reducer, and a checkpoint written before the boundary validation can carry
+    one. Ignore a non-list side and non-string entries instead of raising on
+    ``existing + new`` or on an unhashable entry: one bad write must not fail
+    every later run that produces an artifact. Entries are display paths, so
+    only strings survive.
+    """
+    existing_items = [item for item in existing if isinstance(item, str)] if isinstance(existing, list) else []
+    new_items = [item for item in new if isinstance(item, str)] if isinstance(new, list) else []
     # Use dict.fromkeys to deduplicate while preserving order
-    return list(dict.fromkeys(existing + new))
+    return list(dict.fromkeys(existing_items + new_items))
 
 
 def merge_viewed_images(existing: dict[str, ViewedImageData] | None, new: dict[str, ViewedImageData] | None) -> dict[str, ViewedImageData]:
@@ -95,6 +144,12 @@ def merge_viewed_images(existing: dict[str, ViewedImageData] | None, new: dict[s
 
     Special case: If new is an empty dict {}, it clears the existing images.
     This allows middlewares to clear the viewed_images state after processing.
+
+    Dict order tracks recency: a key updated by ``new`` is re-inserted at the
+    end, so a re-viewed image becomes the newest entry. The image injection
+    middleware admits entries newest-first and tells the model to re-view an
+    omitted image, so the recovery only works if the re-viewed entry actually
+    moves to the newest position (#6825, review on #6829).
     """
     if existing is None:
         return new or {}
@@ -103,8 +158,11 @@ def merge_viewed_images(existing: dict[str, ViewedImageData] | None, new: dict[s
     # Special case: empty dict means clear all viewed images
     if len(new) == 0:
         return {}
-    # Merge dictionaries, new values override existing ones for same keys
-    return {**existing, **new}
+    # Merge dictionaries; new values override existing ones for same keys, and
+    # updated keys move to the end so insertion order reflects recency.
+    merged = {key: value for key, value in existing.items() if key not in new}
+    merged.update(new)
+    return merged
 
 
 def merge_todos(existing: list | None, new: list | None) -> list | None:
@@ -130,27 +188,42 @@ def merge_goal(existing: GoalState | None, new: GoalState | None) -> GoalState |
 class PromotedTools(TypedDict):
     catalog_hash: str
     names: list[str]
+    turn_id: NotRequired[str]
 
 
 def merge_promoted(existing: PromotedTools | None, new: PromotedTools | None) -> PromotedTools | None:
-    """Reducer for deferred-tool promotions, scoped by catalog hash.
+    """Reducer for deferred-tool promotions, scoped by catalog and user turn.
 
     - new None/empty -> preserve existing (node didn't touch promotions).
-    - catalog_hash changed -> replace wholesale, dropping stale names (prevents a
-      persisted bare name from exposing a different tool after catalog drift).
-    - same catalog_hash -> union names, dedupe, preserve order.
+    - catalog_hash or explicit turn_id changed -> replace wholesale, dropping
+      stale names.
+    - same scope -> union names, dedupe, preserve order.
+    - a missing new turn_id inherits the existing scope. ``tool_search`` writes
+      this shape after the filter establishes the current turn before the model.
+    - a non-object value from either side is unusable and carries nothing to
+      merge: an Overwrite-poisoned checkpoint stores one, and without this the
+      thread's later genuine promotion writes would keep failing on it.
     """
+    if not isinstance(existing, Mapping):
+        existing = None
     if not new:
         return existing
-    if existing is None or existing.get("catalog_hash") != new["catalog_hash"]:
-        return {
-            "catalog_hash": new["catalog_hash"],
-            "names": list(dict.fromkeys(new["names"])),
-        }
-    return {
-        "catalog_hash": existing["catalog_hash"],
-        "names": list(dict.fromkeys(existing["names"] + new["names"])),
+    if not isinstance(new, Mapping):
+        return existing
+    new_turn_id = new.get("turn_id")
+    replace = existing is None or existing.get("catalog_hash") != new["catalog_hash"] or (new_turn_id is not None and existing.get("turn_id") != new_turn_id)
+    existing_names = existing.get("names") if existing is not None else None
+    if not isinstance(existing_names, list) or not all(isinstance(name, str) for name in existing_names):
+        existing_names = []
+    names = new["names"] if replace else existing_names + new["names"]
+    merged: PromotedTools = {
+        "catalog_hash": new["catalog_hash"],
+        "names": list(dict.fromkeys(names)),
     }
+    turn_id = new_turn_id if new_turn_id is not None else (existing or {}).get("turn_id")
+    if turn_id is not None:
+        merged["turn_id"] = turn_id
+    return merged
 
 
 TERMINAL_STATUSES: frozenset[str] = frozenset(SUBAGENT_STATUS_VALUES)
@@ -170,35 +243,111 @@ class DelegationEntry(TypedDict):
     # turn_capped / loop_capped. The status stays completed/failed; this field
     # is the additive signal that distinguishes a capped run from a clean one.
     stop_reason: NotRequired[str]
+    # RFC #4651 PR2: parent-side citation-check verdict (advisory execution
+    # evidence), stamped at task write-back; absent on legacy history.
+    receipt_verdict: NotRequired[dict]
+    # RFC #4651 PR4: deterministic acceptance-checklist verdict, same
+    # provenance as receipt_verdict.
+    acceptance_verdict: NotRequired[dict]
     created_at: str
+    # The AIMessage that issued the call. Tool-call ids are unique per response,
+    # so a provider can reuse one in a later response of the same run; this keeps
+    # each dispatch its own entry. Absent on entries written before it existed.
+    dispatch_message_id: NotRequired[str]
+
+
+type DelegationKey = tuple[str | None, str, str | None]
+
+
+def delegation_key(entry: Mapping[str, Any]) -> DelegationKey:
+    """Identify one delegation: ``(run_id, tool-call id, dispatch message id)``.
+
+    DurableContext uses this key too. The cap's ``_delegation_id`` reads the
+    same fields from entries; keep the two in step.
+    """
+    return entry.get("run_id") or None, entry["id"], entry.get("dispatch_message_id") or None
+
+
+def find_delegation_key(keys: Sequence[DelegationKey], key: DelegationKey) -> DelegationKey | None:
+    """Return the key in ``keys`` that an entry identified by ``key`` updates, or None.
+
+    An exact match wins. Otherwise an entry without a run id updates the most
+    recent entry with its call id, as updates did before run-scoped
+    identities; an entry without a dispatch id updates the most recent entry
+    of its run with that call id; and a dispatch-scoped entry adopts the most
+    recent entry of its run and call id that predates dispatch ids. Two
+    different dispatches never match each other.
+    """
+    if key in keys:
+        return key
+    run_id, entry_id, dispatch_id = key
+    for prior in reversed(keys):
+        if prior[1] != entry_id:
+            continue
+        if run_id is None:
+            return prior
+        if prior[0] == run_id and (dispatch_id is None or prior[2] is None):
+            return prior
+    return None
+
+
+_DELEGATION_LEDGER_STATUSES = frozenset({"in_progress", *SUBAGENT_STATUS_VALUES})
+
+
+def _usable_delegation_entries(entries: Any) -> list[DelegationEntry]:
+    """Drop channel values the ledger reducer cannot read.
+
+    The gateway validates the full ledger shape at both caller-writable
+    boundaries, but a checkpoint written before that validation, or by an
+    older caller path, can still hold a non-list value, a non-object entry or
+    an entry without the identity key and status the reducer needs. Treating
+    those as absent keeps later genuine ledger writes working instead of
+    failing on the stored value; the reducer itself does not require the
+    renderer-only text fields.
+    """
+    if not isinstance(entries, list):
+        return []
+    return [entry for entry in entries if isinstance(entry, Mapping) and isinstance(entry.get("id"), str) and bool(entry.get("id")) and entry.get("status") in _DELEGATION_LEDGER_STATUSES]
 
 
 def merge_delegations(existing: list[DelegationEntry] | None, new: list[DelegationEntry] | None) -> list[DelegationEntry]:
     """Reducer for the delegation ledger.
 
     - new None/empty -> preserve existing.
-    - append entries, replacing same id with the latest version while preserving
-      first-seen order.
+    - append entries, replacing the same delegation (see ``find_delegation_key``)
+      with the latest version while preserving first-seen order. Provider ids
+      can repeat in later runs of the same thread and in later responses of
+      the same run.
     - terminal status is never overwritten by a non-terminal status.
     """
-    if not new:
-        return existing or []
+    existing_entries = _usable_delegation_entries(existing)
+    new_entries = _usable_delegation_entries(new)
+    if not new_entries:
+        return existing_entries
 
-    by_id: dict[str, DelegationEntry] = {}
-    order: list[str] = []
-    for entry in [*(existing or []), *new]:
-        entry_id = entry["id"]
-        previous = by_id.get(entry_id)
-        if previous is not None and previous["status"] in TERMINAL_STATUSES and entry["status"] not in TERMINAL_STATUSES:
+    by_key: dict[DelegationKey, DelegationEntry] = {}
+    order: list[DelegationKey] = []
+    for entry in [*existing_entries, *new_entries]:
+        target = find_delegation_key(order, delegation_key(entry))
+        previous = by_key.get(target) if target is not None else None
+        if previous is None:
+            key = delegation_key(entry)
+            order.append(key)
+            by_key[key] = entry
             continue
-        if entry_id not in by_id:
-            order.append(entry_id)
-        elif previous.get("created_at"):
-            entry = {**entry, "created_at": previous["created_at"]}
-            if previous.get("run_id") and not entry.get("run_id"):
-                entry["run_id"] = previous["run_id"]
-        by_id[entry_id] = entry
-    merged = [by_id[entry_id] for entry_id in order]
+        if previous["status"] in TERMINAL_STATUSES and entry["status"] not in TERMINAL_STATUSES:
+            continue
+        inherited = {field: previous[field] for field in ("created_at", "run_id", "dispatch_message_id") if previous.get(field) and (field == "created_at" or not entry.get(field))}
+        if inherited:
+            entry = {**entry, **inherited}
+        key = delegation_key(entry)
+        if key != target:
+            # A legacy entry gained its dispatch id: re-key it in place so a
+            # later dispatch reusing the call id starts its own entry.
+            order[order.index(target)] = key
+            del by_key[target]
+        by_key[key] = entry
+    merged = [by_key[key] for key in order]
     if len(merged) > _DELEGATION_LEDGER_MAX_ENTRIES:
         merged = merged[-_DELEGATION_LEDGER_MAX_ENTRIES:]
     return merged
@@ -261,19 +410,105 @@ def merge_skill_context(existing: list[SkillEntry] | None, new: list[SkillEntry]
     return merged
 
 
+# Absolute ceiling applied by the reducer itself. The operator-configured cap
+# (`tool_artifacts.max_entries`) is enforced per-agent by
+# ArtifactCaptureMiddleware when it emits updates, so two agents in one process
+# can carry different caps without sharing state.
+_ARTIFACT_MAX_ENTRIES_CEILING = 1000
+
+
+class ArtifactEntry(TypedDict):
+    """A captured artifact reference from a tool result (issue #4676).
+
+    Stored in ``ThreadState.tool_artifacts`` so it survives context compaction.
+    The model sees only the short ``handle``; the real reference (path, URL,
+    task id) lives here and is resolved at tool-call time.
+    """
+
+    handle: str
+    tool_name: str
+    tool_call_id: str
+    call_index: int
+    artifact_type: str
+    display_name: str
+    real_ref: str
+    mime_type: NotRequired[str]
+    created_at: str
+    consumed_by: NotRequired[list[str]]
+
+
+def merge_tool_artifacts(existing: list[ArtifactEntry] | None, new: list[ArtifactEntry] | None) -> list[ArtifactEntry]:
+    """Reducer for the tool-artifact registry channel.
+
+    - new None/empty -> preserve existing.
+    - append entries, replacing same handle with the latest version while
+      preserving first-seen order (latest wins, e.g. for consumption updates).
+    - a trailing ``{"op": "trim_to", "keep": N}`` directive (emitted by the
+      capture middleware) makes the configured cap a sliding window: the
+      oldest entries beyond N are evicted. Without a directive nothing is
+      evicted, so updates stay purely additive.
+    - absolute ceiling of 1000 applies regardless.
+    """
+    if not new:
+        return existing or []
+
+    by_handle: dict[str, ArtifactEntry] = {}
+    order: list[str] = []
+    for entry in [*(existing or []), *new]:
+        if not isinstance(entry, dict):
+            continue
+        # The state-update route persists reducer values with ``Overwrite``, so
+        # a checkpoint can carry an entry whose handle is missing or unhashable
+        # without this reducer ever seeing it. Skip such an entry instead of
+        # raising on the dict key: one bad write must not fail every later
+        # artifact capture on the thread.
+        handle = entry.get("handle")
+        if not isinstance(handle, str) or not handle:
+            continue
+        if handle not in by_handle:
+            order.append(handle)
+        by_handle[handle] = entry
+
+    merged = [by_handle[handle] for handle in order]
+
+    for item in reversed(new):
+        if isinstance(item, dict) and item.get("op") == "trim_to":
+            keep = min(int(item.get("keep", len(merged))), _ARTIFACT_MAX_ENTRIES_CEILING)
+            if keep < len(merged):
+                merged = merged[-keep:]
+            break
+
+    if len(merged) > _ARTIFACT_MAX_ENTRIES_CEILING:
+        merged = merged[-_ARTIFACT_MAX_ENTRIES_CEILING:]
+    return merged
+
+
 class ThreadState(AgentState):
     sandbox: SandboxStateField
-    thread_data: NotRequired[ThreadDataState | None]
+    thread_data: ThreadDataStateField
     title: NotRequired[str | None]
     artifacts: Annotated[list[str], merge_artifacts]
     todos: Annotated[list | None, merge_todos]
     goal: Annotated[GoalState | None, merge_goal]
+    goal_outcome: NotRequired[GoalOutcomeState | None]
+    applied_run_inputs: NotRequired[dict | None]
     uploaded_files: NotRequired[list[dict] | None]
     viewed_images: Annotated[dict[str, ViewedImageData], merge_viewed_images]  # image_path -> metadata (no base64)
     promoted: Annotated[PromotedTools | None, merge_promoted]
     delegations: Annotated[list[DelegationEntry], merge_delegations]
     skill_context: Annotated[list[SkillEntry], merge_skill_context]
+    tool_artifacts: Annotated[list[ArtifactEntry], merge_tool_artifacts]
+    tool_artifact_processed: Annotated[list[str], merge_artifacts]
+    task_notes: Annotated[dict | None, TaskNotesChannel(dict | None, merge_task_notes)]
+    task_history: NotRequired[dict | None]
     summary_text: NotRequired[str | None]
+    # Frozen durable-context view; replay applies the current PII policy.
+    # A stable policy preserves the prompt prefix (#7320). Later changes ride
+    # as appended hidden messages; see durable_context_middleware.
+    durable_context_snapshot: NotRequired[dict | None]
+    background_tasks: NotRequired[list[BackgroundTaskState]]
+    # Server-owned: see ``deerflow.utils.messages.IMPORTED_HISTORY_CHANNEL``.
+    imported_history: NotRequired[str | None]
 
 
 def _normalize_messages(value: Any) -> list[AnyMessage]:
@@ -389,6 +624,9 @@ THREAD_STATE_REDUCER_FIELDS = frozenset(
         "promoted",
         "delegations",
         "skill_context",
+        "tool_artifacts",
+        "tool_artifact_processed",
+        "task_notes",
     }
 )
 

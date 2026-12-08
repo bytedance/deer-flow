@@ -7,8 +7,6 @@ is reused so that conversation history is preserved across calls.
 
 from __future__ import annotations
 
-import logging
-
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
@@ -16,11 +14,15 @@ from app.gateway.authz import require_permission
 from app.gateway.deps import get_feedback_repo, get_run_event_store, get_run_manager, get_run_store, get_stream_bridge
 from app.gateway.pagination import trim_run_message_page
 from app.gateway.run_models import RunCreateRequest
-from app.gateway.services import build_checkpoint_state_accessor, sse_consumer, start_run, wait_for_run_completion
-from deerflow.runtime import serialize_channel_values_for_api
+from app.gateway.services import (
+    read_wait_run_result,
+    sse_consumer,
+    start_run_reporting_reuse,
+    wait_for_run_completion,
+)
+from app.gateway.sse_headers import sse_response_headers
 from deerflow.utils.thread_id import resolve_thread_id
 
-logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/runs", tags=["runs"])
 
 
@@ -31,6 +33,7 @@ def _resolve_thread_id(body: RunCreateRequest) -> str:
 
 
 @router.post("/stream")
+@require_permission("runs", "create")
 async def stateless_stream(body: RunCreateRequest, request: Request) -> StreamingResponse:
     """Create a run and stream events via SSE.
 
@@ -41,21 +44,18 @@ async def stateless_stream(body: RunCreateRequest, request: Request) -> Streamin
     thread_id = _resolve_thread_id(body)
     bridge = get_stream_bridge(request)
     run_mgr = get_run_manager(request)
-    record = await start_run(body, thread_id, request)
+    started = await start_run_reporting_reuse(body, thread_id, request)
+    record = started.record
 
     return StreamingResponse(
-        sse_consumer(bridge, record, request, run_mgr),
+        sse_consumer(bridge, record, request, run_mgr, apply_on_disconnect=started.created),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-            "Content-Location": f"/api/threads/{thread_id}/runs/{record.run_id}",
-        },
+        headers=sse_response_headers(content_location=f"/api/threads/{thread_id}/runs/{record.run_id}"),
     )
 
 
 @router.post("/wait", response_model=dict)
+@require_permission("runs", "create")
 async def stateless_wait(body: RunCreateRequest, request: Request) -> dict:
     """Create a run and block until completion.
 
@@ -66,25 +66,15 @@ async def stateless_wait(body: RunCreateRequest, request: Request) -> dict:
     thread_id = _resolve_thread_id(body)
     bridge = get_stream_bridge(request)
     run_mgr = get_run_manager(request)
-    record = await start_run(body, thread_id, request)
+    started = await start_run_reporting_reuse(body, thread_id, request)
+    record = started.record
 
     completed = True
     if record.task is not None:
-        completed = await wait_for_run_completion(bridge, record, request, run_mgr)
+        completed = await wait_for_run_completion(bridge, record, request, run_mgr, apply_on_disconnect=started.created)
 
     if completed:
-        try:
-            accessor, config = build_checkpoint_state_accessor(
-                request,
-                thread_id=thread_id,
-                assistant_id=body.assistant_id,
-            )
-            snapshot = await accessor.aget(config)
-            snapshot_config = snapshot.config or {}
-            if snapshot_config.get("configurable", {}).get("checkpoint_id"):
-                return serialize_channel_values_for_api(snapshot.values)
-        except Exception:
-            logger.exception("Failed to fetch final state for run %s", record.run_id)
+        return await read_wait_run_result(request, record)
 
     return {"status": record.status.value, "error": record.error}
 

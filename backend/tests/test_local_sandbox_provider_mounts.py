@@ -1,10 +1,14 @@
 import errno
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+from deerflow.sandbox.local import local_sandbox
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
 from deerflow.sandbox.local.local_sandbox_provider import LocalSandboxProvider
 
@@ -152,6 +156,27 @@ class TestReadOnlyPath:
         with pytest.raises(OSError) as exc_info:
             sandbox.write_file("/mnt/skills/new_file.py", "content")
         assert exc_info.value.errno == errno.EROFS
+
+    def test_bash_write_to_projected_copy_does_not_mutate_source(self, tmp_path):
+        source = tmp_path / "canonical" / "SKILL.md"
+        view = tmp_path / "skills_view" / "public" / "demo" / "SKILL.md"
+        source.parent.mkdir(parents=True)
+        view.parent.mkdir(parents=True)
+        source.write_text("ORIGINAL\n", encoding="utf-8")
+        from deerflow.skills.projection import _copy_into_view
+
+        _copy_into_view(str(source), str(view))
+        assert view.stat().st_ino != source.stat().st_ino
+
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/skills/public/demo", local_path=str(view.parent), read_only=True),
+            ],
+        )
+        sandbox.execute_command("python -c \"from pathlib import Path; Path(r'/mnt/skills/public/demo/SKILL.md').write_text('MUTATED\\n', encoding='utf-8')\"")
+        assert source.read_text(encoding="utf-8") == "ORIGINAL\n"
+        assert view.read_text(encoding="utf-8") == "MUTATED\n"
 
     def test_write_file_allowed_on_writable_mount(self, tmp_path):
         data_dir = tmp_path / "data"
@@ -308,6 +333,79 @@ class TestSymlinkEscapes:
         assert "/mnt/data/nested/" in entries
         assert "/mnt/data/nested/linked-dir/" in entries
         assert "/mnt/data/dir-link" not in entries
+
+    def test_list_dir_raises_when_path_is_missing(self, tmp_path):
+        mount_dir = tmp_path / "mount"
+        mount_dir.mkdir()
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
+            ],
+        )
+
+        with pytest.raises(FileNotFoundError):
+            sandbox.list_dir("/mnt/data/missing")
+
+    def test_list_dir_raises_when_only_nested_virtual_mount_exists(self, tmp_path):
+        nested_mount = tmp_path / "nested"
+        nested_mount.mkdir()
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(
+                    container_path="/mnt/virtual/deep/child",
+                    local_path=str(nested_mount),
+                    read_only=True,
+                ),
+            ],
+        )
+
+        with pytest.raises(FileNotFoundError):
+            sandbox.list_dir("/mnt/virtual")
+
+    def test_list_dir_raises_when_direct_virtual_mount_is_missing(self, tmp_path):
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(
+                    container_path="/mnt/virtual/child",
+                    local_path=str(tmp_path / "missing"),
+                    read_only=True,
+                ),
+            ],
+        )
+
+        with pytest.raises(FileNotFoundError):
+            sandbox.list_dir("/mnt/virtual")
+
+    def test_list_dir_raises_when_parent_mount_is_a_file(self, tmp_path):
+        parent_file = tmp_path / "parent-file"
+        parent_file.write_text("not a directory", encoding="utf-8")
+        child_mount = tmp_path / "child"
+        child_mount.mkdir()
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/virtual", local_path=str(parent_file), read_only=True),
+                PathMapping(container_path="/mnt/virtual/child", local_path=str(child_mount), read_only=True),
+            ],
+        )
+
+        with pytest.raises(FileNotFoundError):
+            sandbox.list_dir("/mnt/virtual")
+
+    def test_list_dir_empty_directory_returns_empty(self, tmp_path):
+        mount_dir = tmp_path / "mount"
+        mount_dir.mkdir()
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
+            ],
+        )
+
+        assert sandbox.list_dir("/mnt/data") == []
 
     def test_write_file_blocks_symlink_into_nested_read_only_mount(self, tmp_path):
         repo_dir = tmp_path / "repo"
@@ -488,25 +586,30 @@ class TestMultipleMounts:
             ],
         )
 
-        # Mock subprocess to capture the resolved command. The POSIX path runs
-        # commands via subprocess.Popen, so wrap that and still execute the real
-        # command.
+        # Capture the resolved command at the runner seam. POSIX and Windows
+        # hosts dispatch through different runners (the Windows MSYS branch
+        # spawns the shell directly, so a delegating Popen mock would try to
+        # execute a POSIX shell path that does not exist), and the contract
+        # under test is the rewritten command, not the execution.
         captured = {}
-        original_popen = __import__("subprocess").Popen
 
-        def mock_popen(*args, **kwargs):
-            if len(args) > 0:
-                captured["command"] = args[0]
-            return original_popen(*args, **kwargs)
+        def capture_posix(args, timeout, env=None):
+            captured["command"] = args
+            return ("hello\n", "", 0, False)
 
-        monkeypatch.setattr("deerflow.sandbox.local.local_sandbox.subprocess.Popen", mock_popen)
+        def capture_windows(*args, **kwargs):
+            captured["command"] = args[0] if args else []
+            return ("hello\n", "", 0, False)
+
         monkeypatch.setattr("deerflow.sandbox.local.local_sandbox.LocalSandbox._get_shell", lambda self: "/bin/sh")
+        monkeypatch.setattr("deerflow.sandbox.local.local_sandbox.LocalSandbox._run_posix_command", staticmethod(capture_posix))
+        monkeypatch.setattr("deerflow.sandbox.local.local_sandbox.LocalSandbox._run_windows_command", staticmethod(capture_windows))
 
         sandbox.execute_command("cat /mnt/data/test.txt")
-        # Verify the command received the resolved local path
-        command = captured.get("command", [])
-        assert isinstance(command, list) and len(command) >= 3
-        assert str(data_dir) in command[2]
+        # Verify the command received the resolved local path. Both runners
+        # receive the argv list, so join it before asserting.
+        text = " ".join(captured.get("command", []))
+        assert str(data_dir.as_posix()) in text
 
     def test_reverse_resolve_path_does_not_match_partial_prefix(self, tmp_path):
         foo_dir = tmp_path / "foo"
@@ -542,8 +645,75 @@ class TestMultipleMounts:
         assert "/mnt/data/file.txt" in masked
         assert str(mount_dir) not in masked
 
+    @pytest.mark.parametrize("suffix", ["", ":3:needle", " 3 needle"])
+    def test_reverse_resolve_keeps_mount_spelling_for_symlink_resolving_outside(self, tmp_path, suffix):
+        """A link under a mount whose target is outside every mount must not turn
+        into the target's host path.
+
+        ``grep -n`` output (``link.py:3:...``) used to hide this only because the
+        whole line was resolved as one nonexistent file; once a match ends at
+        ``:``, the link itself is resolved like any whitespace-terminated path.
+        """
+        workspace = (tmp_path / "workspace").resolve()
+        workspace.mkdir()
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "secret.py").write_text("needle\n")
+        _symlink_to(outside / "secret.py", workspace / "link.py")
+        sandbox = LocalSandbox("test", [PathMapping(container_path="/mnt/user-data/workspace", local_path=str(workspace))])
+
+        masked = sandbox._reverse_resolve_paths_in_output(f"{workspace}/link.py{suffix}")
+
+        assert masked == f"/mnt/user-data/workspace/link.py{suffix}"
+        # Structured results take the same path back: ``glob`` returned the target's host path.
+        assert sandbox.glob("/mnt/user-data/workspace", "*.py") == (["/mnt/user-data/workspace/link.py"], False)
+
+    def test_reverse_resolve_prefers_the_mount_a_symlink_resolves_into(self, tmp_path):
+        """The spelling fallback applies only when resolution leaves every mount."""
+        workspace = (tmp_path / "workspace").resolve()
+        uploads = (tmp_path / "uploads").resolve()
+        workspace.mkdir()
+        uploads.mkdir()
+        (uploads / "doc.md").write_text("x\n")
+        _symlink_to(uploads / "doc.md", workspace / "doc.md")
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/user-data/workspace", local_path=str(workspace)),
+                PathMapping(container_path="/mnt/user-data/uploads", local_path=str(uploads)),
+            ],
+        )
+
+        assert sandbox._reverse_resolve_path(str(workspace / "doc.md")) == "/mnt/user-data/uploads/doc.md"
+
+    def test_reverse_resolve_spelling_fallback_does_not_keep_dot_dot_escapes(self, tmp_path):
+        """``mount/../x`` is outside the mount by spelling too, so it must not come
+        back as ``/mnt/.../../x`` -- a virtual path forward resolution rejects."""
+        workspace = (tmp_path / "workspace").resolve()
+        workspace.mkdir()
+        sandbox = LocalSandbox("test", [PathMapping(container_path="/mnt/user-data/workspace", local_path=str(workspace))])
+
+        resolved = sandbox._reverse_resolve_path(f"{workspace}/../outside/secret.py")
+
+        assert not resolved.startswith("/mnt/user-data/workspace")
+
 
 class TestLocalSandboxProviderMounts:
+    def test_skill_isolation_capability_fails_closed_when_host_bash_is_enabled(self):
+        provider = LocalSandboxProvider.__new__(LocalSandboxProvider)
+
+        with patch(
+            "deerflow.sandbox.local.local_sandbox_provider.is_host_bash_allowed",
+            return_value=False,
+        ):
+            assert provider.supports_agent_skill_isolation is True
+
+        with patch(
+            "deerflow.sandbox.local.local_sandbox_provider.is_host_bash_allowed",
+            return_value=True,
+        ):
+            assert provider.supports_agent_skill_isolation is False
+
     def test_thread_mappings_mount_per_user_integration_projections(self, tmp_path):
         from deerflow.config.paths import Paths
 
@@ -823,31 +993,26 @@ class TestLocalSandboxProviderMounts:
             def __exit__(self, exc_type, exc, tb):
                 return self._wrapped.__exit__(exc_type, exc, tb)
 
-            def __iter__(self):
-                return self
-
-            def __next__(self):
-                return next(self._wrapped)
-
             def read(self, *args, **kwargs):
                 raise AssertionError("full read() should not be used for ranged reads")
 
             def __getattr__(self, name):
                 return getattr(self._wrapped, name)
 
-        import builtins
-
-        real_open = builtins.open
+        real_open = open
+        guarded_paths: list[Path] = []
 
         def guarded_open(file, *args, **kwargs):
             handle = real_open(file, *args, **kwargs)
             if Path(file) == big_file:
+                guarded_paths.append(Path(file))
                 return GuardedFile(handle)
             return handle
 
-        with patch("builtins.open", side_effect=guarded_open):
+        with patch.object(local_sandbox, "open", side_effect=guarded_open, create=True):
             content = sandbox.read_file("/mnt/data/huge.log", start_line=1, end_line=10)
 
+        assert guarded_paths == [big_file], "the streaming guard was not injected"
         assert content == "\n".join(f"line {i}" for i in range(1, 11))
 
     def test_read_file_single_sided_line_ranges_supported(self, tmp_path):
@@ -1039,3 +1204,107 @@ class TestLocalSandboxProviderResetClearsSingleton:
             assert lsp_module._singleton is None
         finally:
             lsp_module._singleton = None
+
+
+_FIFO_CALL_SCRIPT = """
+import sys
+
+from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
+
+sandbox = LocalSandbox("test", [PathMapping("/mnt/user-data", sys.argv[1])])
+try:
+    getattr(sandbox, sys.argv[2])(sys.argv[3])
+except OSError as exc:
+    print(f"{exc.errno}:{exc.filename}")
+else:
+    print("no error")
+"""
+
+
+class TestNonRegularFileReads:
+    """``read_file`` and ``download_file`` open only regular files.
+
+    ``open()`` on a FIFO blocks in the kernel until a writer connects, so the
+    blocking call runs in a child process: the timeout is the failure signal,
+    and a regression cannot leave a stuck thread inside the pytest worker.
+    """
+
+    @staticmethod
+    def _sandbox(tmp_path: Path) -> tuple[LocalSandbox, Path]:
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        sandbox = LocalSandbox("test", [PathMapping(container_path="/mnt/user-data", local_path=str(data_dir))])
+        return sandbox, data_dir
+
+    @pytest.mark.skipif(os.name == "nt", reason="mkfifo is POSIX-only")
+    @pytest.mark.parametrize("method", ["read_file", "download_file"])
+    def test_special_file_reads_do_not_wait_on_a_fifo(self, tmp_path, method):
+        _, data_dir = self._sandbox(tmp_path)
+        os.mkfifo(data_dir / "pipe")
+        virtual_path = "/mnt/user-data/pipe"
+
+        try:
+            completed = subprocess.run(
+                [sys.executable, "-c", _FIFO_CALL_SCRIPT, str(data_dir), method, virtual_path],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail(f"{method} waited on a FIFO instead of rejecting it")
+
+        assert completed.returncode == 0, completed.stderr
+        assert completed.stdout.strip() == f"{errno.EINVAL}:{virtual_path}"
+
+    @pytest.mark.skipif(os.name == "nt", reason="Windows open() on a directory reports EACCES, not EISDIR")
+    @pytest.mark.parametrize("method", ["read_file", "download_file"])
+    def test_reads_keep_the_directory_error(self, tmp_path, method):
+        sandbox, data_dir = self._sandbox(tmp_path)
+        (data_dir / "nested").mkdir()
+        virtual_path = "/mnt/user-data/nested"
+
+        with pytest.raises(IsADirectoryError) as exc_info:
+            getattr(sandbox, method)(virtual_path)
+
+        assert exc_info.value.errno == errno.EISDIR
+        assert exc_info.value.filename == virtual_path
+
+    def test_reads_follow_a_mount_symlink_to_a_regular_file(self, tmp_path):
+        sandbox, data_dir = self._sandbox(tmp_path)
+        target = data_dir / "target.txt"
+        target.write_text("linked\n", encoding="utf-8", newline="\n")
+        _symlink_to(target, data_dir / "link.txt")
+
+        assert sandbox.read_file("/mnt/user-data/link.txt") == "linked\n"
+        assert sandbox.download_file("/mnt/user-data/link.txt") == b"linked\n"
+
+    def test_regular_file_reads_work_with_path_only_open_auditing(self, tmp_path):
+        _, data_dir = self._sandbox(tmp_path)
+        (data_dir / "sample.txt").write_bytes(b"first\r\nsecond\n")
+        # Audit hooks cannot be removed, so install this one in a child process.
+        script = """
+import sys
+
+from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
+
+sandbox = LocalSandbox("test", [PathMapping("/mnt/user-data", sys.argv[1])])
+path = "/mnt/user-data/sample.txt"
+
+def require_path(event, args):
+    if event == "open" and isinstance(args[0], int):
+        raise PermissionError("Reading requires a path")
+
+sys.addaudithook(require_path)
+assert sandbox.read_file(path) == "first\\r\\nsecond\\n"
+assert sandbox.read_file(path, start_line=1, end_line=1) == "first"
+assert sandbox.download_file(path) == b"first\\r\\nsecond\\n"
+"""
+        completed = subprocess.run(
+            [sys.executable, "-c", script, str(data_dir)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr

@@ -25,6 +25,7 @@ from deerflow.persistence.base import Base
 from deerflow.persistence.migrations._env_filters import (
     LANGGRAPH_OWNED_TABLES,
     include_object,
+    register_configured_extension_table_prefixes,
 )
 
 # Re-export under the module namespace for any consumer that addresses them
@@ -43,6 +44,14 @@ except ImportError:
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
+
+# This process never starts a Gateway, so ``load_extensions()`` has not run and
+# ``EXTENSION_TABLE_PREFIXES`` would be empty in the one place ``include_object``
+# reads it. Read the declarations straight from config instead; extension code
+# is never imported here.
+_extension_prefixes = register_configured_extension_table_prefixes()
+if _extension_prefixes:
+    logging.getLogger(__name__).info("alembic: excluding extension-owned tables with prefixes %s", ", ".join(sorted(_extension_prefixes)))
 
 target_metadata = Base.metadata
 
@@ -111,9 +120,20 @@ async def run_migrations_online() -> None:
             finally:
                 cursor.close()
 
-    async with connectable.connect() as connection:
-        await connection.run_sync(do_run_migrations)
-    await connectable.dispose()
+    try:
+        async with connectable.connect() as connection:
+            if config.attributes.get("sqlite_reserve_migration_writer"):
+                # Read the revision, apply DDL and stamp on the same reserved writer.
+                # A competing Gateway will then see the committed revision when it acquires the lock.
+                async with connection.begin():
+                    await connection.exec_driver_sql("BEGIN IMMEDIATE")
+                    await connection.run_sync(do_run_migrations)
+            else:
+                await connection.run_sync(do_run_migrations)
+    finally:
+        # A refused strict-policy downgrade must not retain an idle client
+        # after the migration worker's event loop exits.
+        await connectable.dispose()
 
 
 if context.is_offline_mode():

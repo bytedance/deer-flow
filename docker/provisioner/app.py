@@ -12,6 +12,7 @@ Endpoints:
     POST   /api/sandboxes              — Create a sandbox Pod + Service
     DELETE /api/sandboxes/{sandbox_id} — Destroy a sandbox Pod + Service
     GET    /api/sandboxes/{sandbox_id} — Get sandbox status & URL
+    GET    /api/sandboxes/{sandbox_id}/presence — Inspect Pod presence & generation
     GET    /api/sandboxes              — List all sandboxes
     GET    /health                     — Provisioner health check
 
@@ -29,20 +30,29 @@ Architecture (docker-compose-dev):
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import copy
+import ipaddress
 import logging
+import ntpath
 import os
 import posixpath
 import re
 import secrets
 import time
 from contextlib import asynccontextmanager
+from decimal import Decimal, DecimalException, localcontext
+from pathlib import PurePosixPath, PureWindowsPath
+from urllib.parse import urlsplit
 
 import urllib3
 from fastapi import FastAPI, HTTPException, Request, Response
 from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
 from kubernetes.client.rest import ApiException
-from pydantic import BaseModel, Field
+from kubernetes.utils.quantity import parse_quantity
+from pydantic import BaseModel, Field, field_validator
 
 # Suppress only the InsecureRequestWarning from urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -74,6 +84,22 @@ LARK_CLI_RUNTIME_VOLUME_NAME = "lark-cli-runtime"
 # broker off (Pattern A / legacy behavior). Broker supersedes Pattern A when both
 # are set.
 LARK_CLI_BROKER_IMAGE = os.environ.get("LARK_CLI_BROKER_IMAGE", "")
+
+# Sandbox Pod environment the Gateway forwards from ``sandbox.environment``.
+# Entries whose names the provisioner already sets from dedicated request fields
+# are dropped so one Pod never carries two sources for the same setting.
+RESERVED_SANDBOX_ENVIRONMENT_KEYS = frozenset({"AIO_BASH_MAX_SESSIONS", "MAX_SHELL_SESSIONS", "DEERFLOW_LARK_BROKER_URL"})
+MAX_SANDBOX_ENVIRONMENT_ENTRIES = 32
+MAX_SANDBOX_ENVIRONMENT_VALUE_CHARS = 1024
+SANDBOX_ENVIRONMENT_KEY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+# Machine-readable marker attached to lark provisioning-config conflict
+# responses (409/503) telling the Gateway to drop its cached broker
+# capability observation for this endpoint. Keep in sync with
+# deerflow.integrations.lark_cli.PROVISIONER_CAPABILITY_REFRESH_HEADER.
+CAPABILITY_REFRESH_HEADER = "X-DeerFlow-Capability-Refresh"
+# Marker value for lark broker capability changes. Keep in sync with
+# deerflow.integrations.lark_cli.PROVISIONER_CAPABILITY_REFRESH_LARK_BROKER.
+CAPABILITY_REFRESH_LARK_BROKER = "lark-broker"
 # Optional comma-separated lark-cli subcommand denylist forwarded to the broker
 # sidecar (issue #4338 hardening). Empty ⇒ no subcommand is blocked. See the
 # broker README's "subcommand denylist" section.
@@ -93,6 +119,7 @@ THREADS_HOST_PATH = os.environ.get("THREADS_HOST_PATH", "/.deer-flow/threads")
 DEER_FLOW_HOST_BASE_DIR = os.environ.get("DEER_FLOW_HOST_BASE_DIR", "/.deer-flow")
 SKILLS_PVC_NAME = os.environ.get("SKILLS_PVC_NAME", "")
 USERDATA_PVC_NAME = os.environ.get("USERDATA_PVC_NAME", "")
+USERDATA_VOLUME_NAME = "user-data"
 SKILLS_PVC_SUBPATH_TEMPLATE = os.environ.get("SKILLS_PVC_SUBPATH_TEMPLATE", "")
 SANDBOX_CONTAINER_PORT_RAW = os.environ.get("SANDBOX_CONTAINER_PORT", "8080")
 SANDBOX_SERVICE_TYPE = os.environ.get("SANDBOX_SERVICE_TYPE", "NodePort")
@@ -107,16 +134,27 @@ if SANDBOX_SERVICE_TYPE not in {"NodePort", "ClusterIP"}:
 SAFE_THREAD_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 SAFE_USER_ID_PATTERN = r"^[A-Za-z0-9_\-]+$"
 DEFAULT_USER_ID = "default"
+DEFAULT_SKILLS_CONTAINER_PATH = "/mnt/skills"
+DEFAULT_MAX_SHELL_SESSIONS = 10
 MAX_EXTRA_MOUNTS = 10
 ALLOWED_EXTRA_MOUNT_PATHS = {
     "/mnt/acp-workspace",
-    "/mnt/skills/custom",
-    "/mnt/skills/integrations",
     "/mnt/integrations/lark-cli/config",
     "/mnt/integrations/lark-cli/config/locks",
     "/mnt/integrations/lark-cli/data",
     "/mnt/integrations/lark-cli/runtime",
 }
+MANAGED_SKILL_CATEGORY_NAMES = (
+    "public",
+    "custom",
+    "legacy",
+    "integrations",
+)
+RESERVED_SANDBOX_MOUNT_PATHS = (
+    "/mnt/user-data",
+    "/mnt/acp-workspace",
+    "/mnt/integrations/lark-cli",
+)
 
 # Path to the kubeconfig *inside* the provisioner container.
 # Typically the host's ~/.kube/config is mounted here.
@@ -129,35 +167,116 @@ PROVISIONER_API_KEY = os.environ.get("PROVISIONER_API_KEY", "")
 NODE_HOST = os.environ.get("NODE_HOST", "host.docker.internal")
 
 
+# The client's parse_quantity also accepts Decimal spellings (NaN, underscores,
+# exponents combined with SI suffixes) that the Kubernetes API rejects.
+_RESOURCE_QUANTITY = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+|[numkMGTPE]|[KMGTPE]i)?")
+
+
+def _read_resource_quantity(name: str, default: str) -> tuple[str, Decimal]:
+    value = os.environ.get(name, default)
+    if not _RESOURCE_QUANTITY.fullmatch(value):
+        raise RuntimeError(f"Invalid {name}={value!r}: expected a Kubernetes resource quantity")
+    try:
+        with localcontext() as context:
+            # Keep comparisons exact even when multiplying by Ei (2**60).
+            context.prec = max(context.prec, len(value) + 19)
+            amount = parse_quantity(value)
+    except (DecimalException, ValueError) as exc:
+        raise RuntimeError(f"Invalid {name}={value!r}: {exc}") from exc
+    if amount < 0:
+        raise RuntimeError(f"Invalid {name}={value!r}: resource quantities must be nonnegative")
+    return value, amount
+
+
+def _load_sandbox_resources() -> k8s_client.V1ResourceRequirements:
+    requests = {}
+    limits = {}
+    for resource, default_request, default_limit in (
+        ("cpu", "100m", "1000m"),
+        ("memory", "256Mi", "1Gi"),
+        ("ephemeral-storage", "500Mi", "500Mi"),
+    ):
+        prefix = "SANDBOX_" + resource.upper().replace("-", "_")
+        requests[resource], request = _read_resource_quantity(f"{prefix}_REQUEST", default_request)
+        limits[resource], limit = _read_resource_quantity(f"{prefix}_LIMIT", default_limit)
+        if request > limit:
+            raise RuntimeError(f"{prefix}_REQUEST={requests[resource]!r} exceeds {prefix}_LIMIT={limits[resource]!r}")
+    return k8s_client.V1ResourceRequirements(requests=requests, limits=limits)
+
+
+SANDBOX_RESOURCES = _load_sandbox_resources()
+
+
 def join_host_path(base: str, *parts: str) -> str:
-    """Join host filesystem path segments while preserving native style."""
+    """Join host filesystem path segments for a Kubernetes hostPath.
+
+    Windows-styled bases keep Windows separators; every other base joins
+    POSIX-style regardless of the OS running the provisioner — a hostPath in
+    a pod spec is always interpreted by the (Linux) kubelet, and joining with
+    the native separator here would emit invalid backslash paths when the
+    provisioner itself runs on Windows.
+    """
     if not parts:
         return base
 
-    if re.match(r"^[A-Za-z]:[\\/]", base) or base.startswith("\\\\") or "\\" in base:
-        from pathlib import PureWindowsPath
-
+    if _is_windows_host_path(base):
         result = PureWindowsPath(base)
         for part in parts:
             result /= part
         return str(result)
 
-    from pathlib import Path
-
-    result = Path(base)
+    result = PurePosixPath(base)
     for part in parts:
         result /= part
     return str(result)
 
 
+def _is_windows_host_path(path: str) -> bool:
+    """Whether *path* is expressed with Windows host-path syntax."""
+    return bool(re.match(r"^[A-Za-z]:[\\/]", path) or path.startswith("\\\\") or "\\" in path)
+
+
+def _norm_host_path(path: str) -> str:
+    """Normalize a host path, keeping POSIX-style paths POSIX on any host OS.
+
+    Kubernetes hostPath values are interpreted by a Linux kubelet, so a
+    ``/state/...`` root must not pick up the running OS's separators when the
+    provisioner itself happens to run on Windows. Windows-styled paths use
+    ``ntpath`` explicitly so their semantics do not flip with the host OS
+    either.
+    """
+    if _is_windows_host_path(path):
+        return ntpath.normpath(path)
+    return posixpath.normpath(path)
+
+
+def _is_abs_host_path(path: str) -> bool:
+    """Whether *path* is absolute under its own style.
+
+    ``ntpath.isabs`` reports drive-less leading-slash paths like ``/state/x``
+    as relative since Python 3.13, so POSIX-styled paths must be judged by
+    ``posixpath.isabs`` or a valid extra mount would be rejected on a Windows
+    host.
+    """
+    if _is_windows_host_path(path):
+        return ntpath.isabs(path)
+    return posixpath.isabs(path)
+
+
+def _thread_directory_name(thread_id: str) -> str:
+    """Mirror deerflow.config.paths for this standalone image."""
+    return thread_id if thread_id == thread_id.lower() else "~" + thread_id.encode("ascii").hex()
+
+
 def _host_base_dir_for_extra_mounts() -> str:
     """Return the host-visible DeerFlow state root used for controlled mounts."""
     if DEER_FLOW_HOST_BASE_DIR:
-        return os.path.normpath(DEER_FLOW_HOST_BASE_DIR)
+        return _norm_host_path(DEER_FLOW_HOST_BASE_DIR)
 
-    normalized_threads = os.path.normpath(THREADS_HOST_PATH)
-    if os.path.basename(normalized_threads) == "threads":
-        return os.path.dirname(normalized_threads)
+    normalized_threads = _norm_host_path(THREADS_HOST_PATH)
+    segments = ntpath if _is_windows_host_path(normalized_threads) else posixpath
+    if segments.basename(normalized_threads) == "threads":
+        return segments.dirname(normalized_threads)
     return ""
 
 
@@ -165,22 +284,64 @@ def _is_path_under_base(path: str, base: str) -> bool:
     """Return whether *path* is inside *base* after normalization."""
     if not base:
         return False
+    segments = ntpath if _is_windows_host_path(path) or _is_windows_host_path(base) else posixpath
     try:
-        return os.path.commonpath([os.path.normpath(path), os.path.normpath(base)]) == os.path.normpath(base)
+        return segments.commonpath([segments.normpath(path), segments.normpath(base)]) == segments.normpath(base)
     except ValueError:
         return False
 
 
-def _normalize_extra_mount_container_path(container_path: str) -> str:
+def _normalize_skills_container_path(container_path: str) -> str:
+    """Return a canonical skills root that cannot overlap platform mounts."""
+    if not container_path or not container_path.startswith("/") or container_path.startswith("//"):
+        raise HTTPException(status_code=400, detail="The skills container path must be an absolute non-root path")
+
+    normalized = posixpath.normpath(container_path)
+    if normalized == "/" or normalized != container_path:
+        raise HTTPException(
+            status_code=400,
+            detail="The skills container path must not be root or contain redundant separators, '.' or '..'",
+        )
+
+    root = PurePosixPath(normalized)
+    for reserved_path in RESERVED_SANDBOX_MOUNT_PATHS:
+        reserved = PurePosixPath(reserved_path)
+        if root == reserved or root.is_relative_to(reserved) or reserved.is_relative_to(root):
+            raise HTTPException(
+                status_code=400,
+                detail=f"The skills container path {normalized!r} overlaps reserved sandbox path {reserved_path!r}",
+            )
+    return normalized
+
+
+def _managed_skill_category_mount_paths(
+    skills_container_path: str = DEFAULT_SKILLS_CONTAINER_PATH,
+) -> set[str]:
+    root = _normalize_skills_container_path(skills_container_path)
+    return {posixpath.join(root, category) for category in MANAGED_SKILL_CATEGORY_NAMES}
+
+
+def _normalize_extra_mount_container_path(
+    container_path: str,
+    *,
+    skills_container_path: str = DEFAULT_SKILLS_CONTAINER_PATH,
+) -> str:
     normalized = posixpath.normpath(container_path)
     if not normalized.startswith("/"):
         raise HTTPException(status_code=400, detail=f"Extra mount path must be absolute: {container_path}")
-    if normalized not in ALLOWED_EXTRA_MOUNT_PATHS:
+    allowed_paths = ALLOWED_EXTRA_MOUNT_PATHS | _managed_skill_category_mount_paths(
+        skills_container_path
+    )
+    if normalized not in allowed_paths:
         raise HTTPException(status_code=400, detail=f"Unsupported extra mount path: {container_path}")
     return normalized
 
 
-def _validated_extra_mounts(extra_mounts: list["ExtraMount"] | None) -> list["ExtraMount"]:
+def _validated_extra_mounts(
+    extra_mounts: list["ExtraMount"] | None,
+    *,
+    skills_container_path: str = DEFAULT_SKILLS_CONTAINER_PATH,
+) -> list["ExtraMount"]:
     """Validate extra mounts before converting them into K8s hostPath/PVC mounts."""
     if not extra_mounts:
         return []
@@ -191,13 +352,16 @@ def _validated_extra_mounts(extra_mounts: list["ExtraMount"] | None) -> list["Ex
     seen_container_paths: set[str] = set()
     validated: list[ExtraMount] = []
     for mount in extra_mounts:
-        host_path = os.path.normpath(mount.host_path)
-        if not os.path.isabs(host_path):
+        host_path = _norm_host_path(mount.host_path)
+        if not _is_abs_host_path(host_path):
             raise HTTPException(status_code=400, detail=f"Extra mount host path must be absolute: {mount.host_path}")
         if not _is_path_under_base(host_path, host_base_dir):
             raise HTTPException(status_code=400, detail=f"Extra mount host path is outside DeerFlow state: {mount.host_path}")
 
-        container_path = _normalize_extra_mount_container_path(mount.container_path)
+        container_path = _normalize_extra_mount_container_path(
+            mount.container_path,
+            skills_container_path=skills_container_path,
+        )
         if container_path in seen_container_paths:
             raise HTTPException(status_code=400, detail=f"Duplicate extra mount path: {container_path}")
         seen_container_paths.add(container_path)
@@ -224,6 +388,25 @@ def _lark_cli_runtime_enabled(provision_lark_cli_runtime: bool) -> bool:
 def _lark_cli_broker_enabled(provision_lark_cli_broker: bool) -> bool:
     """Whether to provision the lark-cli broker sidecar (Pattern B)."""
     return bool(LARK_CLI_BROKER_IMAGE) and provision_lark_cli_broker
+
+
+def _validate_lark_provisioning_request(runtime: bool, broker: bool) -> None:
+    # Both conflicts mean the Gateway's cached capability observation no longer
+    # matches this deployment's configuration; the marker tells it to re-probe
+    # on the next acquire instead of repeating the failure for the cache TTL.
+    conflict_headers = {CAPABILITY_REFRESH_HEADER: CAPABILITY_REFRESH_LARK_BROKER}
+    if broker and not LARK_CLI_BROKER_IMAGE:
+        raise HTTPException(
+            status_code=503,
+            detail="Requested Lark broker image is not configured",
+            headers=conflict_headers,
+        )
+    if runtime and LARK_CLI_BROKER_IMAGE and not broker:
+        raise HTTPException(
+            status_code=409,
+            detail="Configured Lark broker is required; refresh provisioner capabilities",
+            headers=conflict_headers,
+        )
 
 
 def _runtime_provided_extra_mounts(
@@ -259,14 +442,21 @@ def _runtime_provided_extra_mounts(
     return [mount for mount in extra_mounts if posixpath.normpath(mount.container_path) not in dropped]
 
 
-def _lark_broker_credential_mounts(extra_mounts: list["ExtraMount"] | None) -> dict[str, "ExtraMount"]:
+def _lark_broker_credential_mounts(
+    extra_mounts: list["ExtraMount"] | None,
+    *,
+    skills_container_path: str = DEFAULT_SKILLS_CONTAINER_PATH,
+) -> dict[str, "ExtraMount"]:
     """Extract the config/locks/data mounts the broker sidecar needs.
 
     Keyed by container path so the caller can wire each into the sidecar's fixed
     ``/var/lark/{config,config/locks,data}`` paths.
     """
     result: dict[str, ExtraMount] = {}
-    for mount in _validated_extra_mounts(extra_mounts):
+    for mount in _validated_extra_mounts(
+        extra_mounts,
+        skills_container_path=skills_container_path,
+    ):
         normalized = posixpath.normpath(mount.container_path)
         if normalized in (
             LARK_CLI_CONFIG_CONTAINER_PATH,
@@ -282,7 +472,10 @@ def _extra_mount_pvc_sub_path(host_path: str) -> str:
     if not _is_path_under_base(host_path, host_base_dir):
         raise HTTPException(status_code=400, detail=f"Extra mount host path is outside DeerFlow state: {host_path}")
 
-    rel_path = os.path.relpath(os.path.normpath(host_path), host_base_dir)
+    if _is_windows_host_path(host_path):
+        rel_path = ntpath.relpath(ntpath.normpath(host_path), host_base_dir)
+    else:
+        rel_path = posixpath.relpath(posixpath.normpath(host_path), host_base_dir)
     rel_parts = [part for part in rel_path.replace(os.sep, "/").split("/") if part and part != "."]
     if not rel_parts or any(part == ".." for part in rel_parts):
         raise HTTPException(status_code=400, detail=f"Invalid extra mount host path: {host_path}")
@@ -294,17 +487,224 @@ def _extra_mount_pvc_sub_path(host_path: str) -> str:
 core_v1: k8s_client.CoreV1Api | None = None
 
 
+_INSECURE_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in _INSECURE_ENV_VALUES
+
+
+def _url_hostname(url: str | None) -> str | None:
+    """Return the hostname of ``url``, or None when it is missing or malformed."""
+    try:
+        return urlsplit(url or "").hostname
+    except ValueError:
+        return None
+
+
+def _is_unspecified_address(hostname: str) -> bool:
+    try:
+        return ipaddress.ip_address(hostname).is_unspecified
+    except ValueError:
+        return False
+
+
+def _certificate_name(hostname: str, source: str) -> str:
+    """Normalize ``hostname`` the way the client does before matching a certificate.
+
+    urllib3 IDNA-encodes and lowercases the host when it builds the pool, then
+    strips trailing dots before the handshake.  ``assert_hostname`` bypasses both
+    steps, so a kubeconfig with a trailing-dot or internationalized name would
+    otherwise be matched raw and a valid certificate rejected.  A name the client
+    cannot parse fails here, with the setting that supplied it.
+    """
+    try:
+        normalized = urllib3.util.url._normalize_host(hostname, scheme="https") or hostname
+    except ValueError as exc:
+        raise RuntimeError(f"{source} is not a usable certificate name: {hostname!r} ({exc})") from exc
+    return normalized.rstrip(".")
+
+
+def _configure_k8s_api_tls(configuration: k8s_client.Configuration, api_server: str) -> None:
+    """Point the client at ``api_server`` without also trusting every certificate.
+
+    The kubeconfig usually carries a CA and verifies the server certificate, but
+    its address (often ``127.0.0.1`` or ``localhost``) is unreachable from inside
+    the container.  Rewriting the host also changes the name the certificate must
+    match, so we reuse the kubeconfig's own TLS material and keep verification on.
+    Only an explicit opt-in disables verification.
+    """
+    try:
+        parsed = urlsplit(api_server)
+    except ValueError as exc:
+        raise RuntimeError(f"K8S_API_SERVER is not a valid URL: {exc}") from exc
+    insecure = _env_flag("K8S_API_SERVER_INSECURE")
+
+    if parsed.scheme != "https":
+        raise RuntimeError(
+            "K8S_API_SERVER must use the https:// scheme; the Kubernetes API credential "
+            "would otherwise be sent in cleartext. K8S_API_SERVER_INSECURE only disables "
+            "certificate verification, which a self-signed local cluster still serves over "
+            "TLS, so it does not allow a cleartext address."
+        )
+    if not parsed.hostname:
+        raise RuntimeError("K8S_API_SERVER must include a host, for example https://host.docker.internal:26443")
+
+    # The kubeconfig address is the name the client verified before the rewrite,
+    # so it is the name to keep verifying against unless told otherwise.
+    original_hostname = _url_hostname(configuration.host)
+    configuration.host = api_server
+
+    if insecure:
+        if os.environ.get("K8S_API_SERVER_CA_FILE"):
+            logger.warning("K8S_API_SERVER_INSECURE is set; K8S_API_SERVER_CA_FILE is not used for verification")
+        if os.environ.get("K8S_API_SERVER_TLS_SERVER_NAME"):
+            logger.warning("K8S_API_SERVER_INSECURE is set; ignoring K8S_API_SERVER_TLS_SERVER_NAME")
+        configuration.verify_ssl = False
+        logger.warning(
+            "K8S_API_SERVER_INSECURE is set: TLS verification for the Kubernetes API is "
+            "disabled. Use this only for a trusted local cluster."
+        )
+        return
+
+    if not configuration.verify_ssl:
+        logger.warning(
+            "The kubeconfig disables TLS verification, but K8S_API_SERVER rewrites the "
+            "address to a different network path, so verification is re-enabled. Set "
+            "K8S_API_SERVER_INSECURE=1 to keep it disabled."
+        )
+    configuration.verify_ssl = True
+
+    ca_file = (os.environ.get("K8S_API_SERVER_CA_FILE") or "").strip()
+    if ca_file:
+        # Keep one absolute path whether the client opens it now or the pool
+        # opens it on the first request; relative paths are relative to the
+        # provisioner working directory in both cases.
+        ca_file = os.path.abspath(ca_file)
+        if not os.path.isfile(ca_file):
+            raise RuntimeError(f"K8S_API_SERVER_CA_FILE does not exist inside the container: {ca_file}")
+        configuration.ssl_ca_cert = ca_file
+
+    tls_server_name = (os.environ.get("K8S_API_SERVER_TLS_SERVER_NAME") or "").strip()
+    name_source = "K8S_API_SERVER_TLS_SERVER_NAME"
+    if not tls_server_name:
+        # Respect a tls-server-name already configured in the kubeconfig.
+        tls_server_name = getattr(configuration, "tls_server_name", None)
+        name_source = "The kubeconfig tls-server-name"
+    if not tls_server_name and original_hostname and original_hostname != parsed.hostname:
+        # A privately issued certificate can carry any address as an IP SAN,
+        # including a wildcard bind address, so keep the name the client used.
+        tls_server_name = original_hostname
+        name_source = "The kubeconfig address"
+        if _is_unspecified_address(original_hostname):
+            # A wildcard address is only usable when the certificate lists it.
+            # Say so, because a DNS-only certificate fails the match here.
+            logger.warning(
+                "Verifying the Kubernetes API certificate against the kubeconfig address %s. "
+                "If the certificate does not list that address, set "
+                "K8S_API_SERVER_TLS_SERVER_NAME to a name it does list.",
+                original_hostname,
+            )
+
+    if tls_server_name:
+        # For DNS names ``tls_server_name`` also sets SNI; ``assert_hostname`` is
+        # what urllib3 matches the certificate against, including for IP addresses.
+        # Both go through the client's own normalization, which assert_hostname
+        # would otherwise skip.
+        tls_server_name = _certificate_name(tls_server_name, name_source)
+        if hasattr(configuration, "tls_server_name"):
+            configuration.tls_server_name = tls_server_name
+        configuration.assert_hostname = tls_server_name
+
+
+def _refresh_credentials_only(configuration: k8s_client.Configuration, refresh_api_key) -> None:
+    """Refresh credentials without letting the kubeconfig undo the address override.
+
+    Token, exec and auth-provider kubeconfigs refresh through a hook that copies
+    host and TLS settings from the kubeconfig onto whatever configuration it is
+    given, and reinstalls itself on it.  Running it on the live configuration
+    therefore reverts ``K8S_API_SERVER`` and races with concurrent requests.  Run
+    it on a private copy instead and carry back only the credentials.
+
+    The loader also rebinds host and TLS settings on the copy; those rebinds are
+    deliberately discarded, and ``api_key`` and ``api_key_prefix`` are the only
+    credential fields worth carrying back.  Re-check that when upgrading the
+    client.  The copy carries no hook, so a loader that reads a key through the
+    configuration cannot re-enter this refresh.
+    """
+    scratch = copy.copy(configuration)
+    scratch.api_key = dict(configuration.api_key)
+    scratch.api_key_prefix = dict(configuration.api_key_prefix)
+    scratch.refresh_api_key_hook = None
+    refresh_api_key(scratch)
+    configuration.api_key = scratch.api_key
+    configuration.api_key_prefix = scratch.api_key_prefix
+
+
+def _load_kubeconfig(path: str, ca_file: str | None) -> None:
+    """Load ``path``, optionally substituting the cluster CA before it is read.
+
+    The loader resolves ``certificate-authority`` while loading, so a host-only
+    path aborts startup before any later override could run.  Embedding the
+    mounted bundle in the merged config lets it take effect and puts it in the
+    cluster info the exec credential plugin receives.  The merge is a private
+    copy: the kubeconfig on disk is never rewritten, and no config persister is
+    installed, so a credential refresh cannot write the substitution back.
+    """
+    if not ca_file:
+        k8s_config.load_kube_config(config_file=path)
+        return
+
+    merger = k8s_config.kube_config.KubeConfigMerger(path)
+    config = merger.config
+    current_context = config.value.get("current-context")
+    if not current_context:
+        raise RuntimeError("the kubeconfig has no current-context, so no cluster can be selected")
+    context = config["contexts"].get_with_name(current_context)["context"]
+    cluster = config["clusters"].get_with_name(context.value["cluster"])["cluster"]
+    # The exec credential plugin receives this cluster dict in
+    # KUBERNETES_EXEC_INFO and reads the cluster CA from
+    # ``certificate-authority-data``; embed the mounted bundle so the plugin
+    # gets it too, instead of a path it may not be able to open.  Embedded data
+    # also wins over ``certificate-authority`` in the loader.
+    with open(ca_file, "rb") as ca_stream:
+        ca_data = base64.b64encode(ca_stream.read()).decode("ascii")
+    cluster.value.pop("certificate-authority", None)
+    cluster.value["certificate-authority-data"] = ca_data
+    loader = k8s_config.kube_config.KubeConfigLoader(config_dict=config, config_base_path=None)
+    configuration = k8s_client.Configuration()
+    loader.load_and_set(configuration)
+    k8s_client.Configuration.set_default(configuration)
+
+
 def _init_k8s_client() -> k8s_client.CoreV1Api:
     """Load kubeconfig from the mounted host config and return a CoreV1Api.
 
     Tries the mounted kubeconfig first, then falls back to in-cluster
     config (useful if the provisioner itself runs inside K8s).
     """
+    k8s_api_server = os.environ.get("K8S_API_SERVER")
+    # The variable only means anything with an address override, so an unused one
+    # must not fail startup.
+    ca_file = ((os.environ.get("K8S_API_SERVER_CA_FILE") or "").strip() if k8s_api_server else "")
+    if ca_file:
+        # The loader resolves a relative certificate-authority against the
+        # kubeconfig's directory, while the check below uses the working
+        # directory; pass one absolute path so both open the same file.
+        ca_file = os.path.abspath(ca_file)
+    if ca_file and not os.path.isfile(ca_file):
+        if _env_flag("K8S_API_SERVER_INSECURE"):
+            # Verification is off, so a missing bundle cannot break the connection;
+            # leave it for the warning in _configure_k8s_api_tls.
+            ca_file = ""
+        else:
+            raise RuntimeError(f"K8S_API_SERVER_CA_FILE does not exist inside the container: {ca_file}")
+
     if os.path.exists(KUBECONFIG_PATH):
         if os.path.isdir(KUBECONFIG_PATH):
             raise RuntimeError(f"KUBECONFIG_PATH points to a directory, expected a file: {KUBECONFIG_PATH}")
         try:
-            k8s_config.load_kube_config(config_file=KUBECONFIG_PATH)
+            _load_kubeconfig(KUBECONFIG_PATH, ca_file if k8s_api_server else None)
             logger.info(f"Loaded kubeconfig from {KUBECONFIG_PATH}")
         except Exception as exc:
             raise RuntimeError(f"Failed to load kubeconfig from {KUBECONFIG_PATH}: {exc}") from exc
@@ -318,12 +718,23 @@ def _init_k8s_client() -> k8s_client.CoreV1Api:
     # When connecting from inside Docker to the host's K8s API, the
     # kubeconfig may reference ``localhost`` or ``127.0.0.1``.  We
     # optionally rewrite the server address so it reaches the host.
-    k8s_api_server = os.environ.get("K8S_API_SERVER")
     if k8s_api_server:
         configuration = k8s_client.Configuration.get_default_copy()
-        configuration.host = k8s_api_server
-        # Self-signed certs are common for local clusters
-        configuration.verify_ssl = False
+        _configure_k8s_api_tls(configuration, k8s_api_server)
+
+        # Keep the kubeconfig's credential refresh, but run it off the live
+        # configuration.  No lock: each credential dict is published whole, and
+        # the kubeconfig loader only ever writes api_key, so a request thread
+        # never reads a half-updated credential.  An exec plugin runs an
+        # unbounded subprocess that must not serialize every request thread.
+        refresh_api_key = configuration.refresh_api_key_hook
+        if refresh_api_key is not None:
+
+            def _refresh_credentials(cfg, _refresh=refresh_api_key):
+                _refresh_credentials_only(cfg, _refresh)
+
+            configuration.refresh_api_key_hook = _refresh_credentials
+
         api_client = k8s_client.ApiClient(configuration)
         return k8s_client.CoreV1Api(api_client)
 
@@ -362,7 +773,15 @@ def _ensure_namespace() -> None:
                     },
                 )
             )
-            core_v1.create_namespace(ns)
+            try:
+                core_v1.create_namespace(ns)
+            except ApiException as create_exc:
+                # 409 = AlreadyExists: a replica starting alongside this one
+                # created it between our read and our create.
+                if create_exc.status != 409:
+                    raise
+                logger.info(f"Namespace '{K8S_NAMESPACE}' was created concurrently; using it")
+                return
             logger.info(f"Created namespace '{K8S_NAMESPACE}'")
         else:
             raise
@@ -377,6 +796,12 @@ async def lifespan(_app: FastAPI):
     _wait_for_kubeconfig()
     core_v1 = _init_k8s_client()
     _ensure_namespace()
+    # Reap leftovers from earlier failed creates even if no create ever runs
+    # again. The sweep is best effort and must not stop the provisioner.
+    try:
+        await asyncio.to_thread(_sweep_orphaned_pods, exclude_sandbox_id="")
+    except Exception:  # noqa: BLE001 - a failed sweep must not fail startup
+        logger.warning("Orphan sweep at startup failed", exc_info=True)
     logger.info("Provisioner is ready (using host Kubernetes)")
     yield
 
@@ -387,8 +812,13 @@ app = FastAPI(title="DeerFlow Sandbox Provisioner", lifespan=lifespan)
 @app.middleware("http")
 async def verify_api_key(request: Request, call_next):
     if request.url.path.startswith("/api/"):
-        key = request.headers.get("X-API-Key", "")
-        if not PROVISIONER_API_KEY or not secrets.compare_digest(key, PROVISIONER_API_KEY):
+        # Compare bytes: compare_digest raises TypeError for non-ASCII str,
+        # and header values are client-controlled (decoded as latin-1).
+        key = request.headers.get("X-API-Key", "").encode("utf-8", "surrogatepass")
+        # A Secret mounted through envFrom keeps its trailing newline; strip
+        # it so the shared secret compares equal to the Gateway's stripped key.
+        configured = PROVISIONER_API_KEY.strip()
+        if not configured or not secrets.compare_digest(key, configured.encode("utf-8", "surrogatepass")):
             logger.warning("provisioner auth rejected: %s %s", request.method, request.url.path)
             return Response(status_code=401, content="Unauthorized")
     return await call_next(request)
@@ -408,7 +838,10 @@ class CreateSandboxRequest(BaseModel):
     thread_id: str | None = Field(default=None, pattern=SAFE_THREAD_ID_PATTERN)
     user_id: str = Field(default=DEFAULT_USER_ID, pattern=SAFE_USER_ID_PATTERN)
     extra_mounts: list[ExtraMount] = Field(default_factory=list)
+    # Accepted and logged for older Gateway requests; no longer gates mounts.
     include_legacy_skills: bool = False
+    # Sent explicitly by new Gateways; the default keeps old Gateways compatible.
+    skills_container_path: str = DEFAULT_SKILLS_CONTAINER_PATH
     # When true (and LARK_CLI_INIT_IMAGE is configured), provision the sandbox
     # lark-cli runtime via an init container + emptyDir instead of a runtime
     # hostPath/PVC extra mount.
@@ -419,12 +852,45 @@ class CreateSandboxRequest(BaseModel):
     # mounted into the sidecar only, never the sandbox. Supersedes the runtime
     # binary + credential mounts when enabled.
     provision_lark_cli_broker: bool = False
+    # New Gateways size this from their process-wide subagent capacity. None
+    # keeps requests from older Gateways and custom provisioner callers working.
+    max_shell_sessions: int | None = Field(default=None, gt=0)
+    max_bash_sessions: int | None = Field(default=None, gt=0)
+    # Operator ``sandbox.environment`` forwarded by the Gateway. The AIO image
+    # reads these to disable optional services (DISABLE_JUPYTER, ...), which is
+    # how a deployment lowers idle per-sandbox memory (#3213). Keys the
+    # provisioner owns are dropped in ``_build_pod``.
+    environment: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("environment")
+    @classmethod
+    def _validate_environment(cls, value: dict[str, str]) -> dict[str, str]:
+        if len(value) > MAX_SANDBOX_ENVIRONMENT_ENTRIES:
+            raise ValueError(f"environment accepts at most {MAX_SANDBOX_ENVIRONMENT_ENTRIES} entries")
+        for name, entry in value.items():
+            if not SANDBOX_ENVIRONMENT_KEY_PATTERN.fullmatch(name):
+                raise ValueError(f"environment key {name!r} must match [A-Za-z_][A-Za-z0-9_]* and be at most 64 characters")
+            if "\x00" in entry:
+                raise ValueError(f"environment value for {name!r} contains a NUL byte")
+            if len(entry) > MAX_SANDBOX_ENVIRONMENT_VALUE_CHARS:
+                raise ValueError(f"environment value for {name!r} exceeds {MAX_SANDBOX_ENVIRONMENT_VALUE_CHARS} characters")
+        return value
 
 
 class SandboxResponse(BaseModel):
     sandbox_id: str
     sandbox_url: str
     status: str
+    max_shell_sessions: int | None = None
+    max_bash_sessions: int | None = None
+    container_id: str | None = None
+    lark_cli_broker: bool | None = None
+
+
+class SandboxPresenceResponse(BaseModel):
+    sandbox_id: str
+    exists: bool
+    container_id: str | None = None
 
 
 # ── K8s resource helpers ─────────────────────────────────────────────────
@@ -447,18 +913,22 @@ def _sandbox_url(sandbox_id: str, node_port: int | None = None) -> str:
     return f"http://{NODE_HOST}:{node_port}"
 
 
-def _build_extra_volumes(extra_mounts: list[ExtraMount] | None = None) -> list[k8s_client.V1Volume]:
+def _build_extra_volumes(
+    extra_mounts: list[ExtraMount] | None = None,
+    *,
+    skills_container_path: str = DEFAULT_SKILLS_CONTAINER_PATH,
+) -> list[k8s_client.V1Volume]:
+    """Build hostPath extras; _build_volumes alone declares the user-data PVC."""
     volumes: list[k8s_client.V1Volume] = []
-    for index, mount in enumerate(_validated_extra_mounts(extra_mounts)):
+    for index, mount in enumerate(
+        _validated_extra_mounts(
+            extra_mounts,
+            skills_container_path=skills_container_path,
+        )
+    ):
         if USERDATA_PVC_NAME:
-            volumes.append(
-                k8s_client.V1Volume(
-                    name=_extra_mount_volume_name(index),
-                    persistent_volume_claim=k8s_client.V1PersistentVolumeClaimVolumeSource(
-                        claim_name=USERDATA_PVC_NAME,
-                    ),
-                )
-            )
+            # _build_volumes already declares this claim as user-data. Reuse
+            # that volume with per-mount subPaths instead of republishing it.
             continue
 
         volumes.append(
@@ -473,11 +943,21 @@ def _build_extra_volumes(extra_mounts: list[ExtraMount] | None = None) -> list[k
     return volumes
 
 
-def _build_extra_volume_mounts(extra_mounts: list[ExtraMount] | None = None) -> list[k8s_client.V1VolumeMount]:
+def _build_extra_volume_mounts(
+    extra_mounts: list[ExtraMount] | None = None,
+    *,
+    skills_container_path: str = DEFAULT_SKILLS_CONTAINER_PATH,
+) -> list[k8s_client.V1VolumeMount]:
+    """Reference the shared PVC declared by _build_volumes, or hostPath extras."""
     mounts: list[k8s_client.V1VolumeMount] = []
-    for index, mount in enumerate(_validated_extra_mounts(extra_mounts)):
+    for index, mount in enumerate(
+        _validated_extra_mounts(
+            extra_mounts,
+            skills_container_path=skills_container_path,
+        )
+    ):
         volume_mount = k8s_client.V1VolumeMount(
-            name=_extra_mount_volume_name(index),
+            name=USERDATA_VOLUME_NAME if USERDATA_PVC_NAME else _extra_mount_volume_name(index),
             mount_path=mount.container_path,
             read_only=mount.read_only,
         )
@@ -491,27 +971,42 @@ def _build_volumes(
     thread_id: str,
     user_id: str = DEFAULT_USER_ID,
     *,
-    include_legacy_skills: bool = False,
     extra_mounts: list[ExtraMount] | None = None,
+    skills_container_path: str = DEFAULT_SKILLS_CONTAINER_PATH,
     provision_lark_cli_runtime: bool = False,
     provision_lark_cli_broker: bool = False,
 ) -> list[k8s_client.V1Volume]:
     """Build volume list: PVC when configured, otherwise hostPath.
 
     Skills are split into public, per-user custom, and legacy (global-custom)
-    volumes so that ``/mnt/skills/{public,custom,legacy}/`` paths resolve
+    volumes so that ``<skills-root>/{public,custom,legacy}/`` paths resolve
     correctly inside the sandbox — matching the hostPath layout produced by
     ``LocalSandboxProvider`` and ``AioSandboxProvider``.
     """
     volumes: list[k8s_client.V1Volume] = []
-    del include_legacy_skills  # retained for request compatibility
+    skills_root = _normalize_skills_container_path(skills_container_path)
+    managed_skill_paths = _managed_skill_category_mount_paths(skills_root)
+    validated_extra_mounts = _validated_extra_mounts(
+        extra_mounts,
+        skills_container_path=skills_root,
+    )
+    skill_overrides = {
+        posixpath.normpath(mount.container_path)
+        for mount in validated_extra_mounts
+        if posixpath.normpath(mount.container_path)
+        in managed_skill_paths
+    }
+    all_skill_categories_overridden = managed_skill_paths <= skill_overrides
 
     # ── Skills volumes ────────────────────────────────────────────────
 
-    if SKILLS_PVC_NAME:
-        # PVC mode: three-way subPath not yet supported; fall back to
-        # single-volume mount for backward compatibility.
-        logger.warning("SKILLS_PVC_NAME is set — three-way skills layout is not supported in PVC mode yet; falling back to single /mnt/skills mount")
+    if SKILLS_PVC_NAME and not all_skill_categories_overridden:
+        # An unrestricted thread keeps the operator-provided skills PVC root.
+        logger.warning(
+            "SKILLS_PVC_NAME is set — three-way skills layout is not supported in PVC mode yet; "
+            "falling back to single %s mount",
+            skills_root,
+        )
         volumes.append(
             k8s_client.V1Volume(
                 name="skills",
@@ -521,18 +1016,19 @@ def _build_volumes(
                 ),
             )
         )
-    else:
+    elif not SKILLS_PVC_NAME:
         # hostPath mode: three-way layout
         public_path = join_host_path(DEER_FLOW_HOST_BASE_DIR, "skills_view", "public")
-        volumes.append(
-            k8s_client.V1Volume(
-                name="skills-public",
-                host_path=k8s_client.V1HostPathVolumeSource(
-                    path=public_path,
-                    type="Directory",
-                ),
+        if posixpath.join(skills_root, "public") not in skill_overrides:
+            volumes.append(
+                k8s_client.V1Volume(
+                    name="skills-public",
+                    host_path=k8s_client.V1HostPathVolumeSource(
+                        path=public_path,
+                        type="Directory",
+                    ),
+                )
             )
-        )
 
         user_custom_path = join_host_path(
             DEER_FLOW_HOST_BASE_DIR,
@@ -541,43 +1037,45 @@ def _build_volumes(
             "skills_view",
             "custom",
         )
-        volumes.append(
-            k8s_client.V1Volume(
-                name="skills-custom",
-                host_path=k8s_client.V1HostPathVolumeSource(
-                    path=user_custom_path,
-                    type="Directory",
-                ),
+        if posixpath.join(skills_root, "custom") not in skill_overrides:
+            volumes.append(
+                k8s_client.V1Volume(
+                    name="skills-custom",
+                    host_path=k8s_client.V1HostPathVolumeSource(
+                        path=user_custom_path,
+                        type="Directory",
+                    ),
+                )
             )
-        )
 
         legacy_path = join_host_path(
             DEER_FLOW_HOST_BASE_DIR, "users", user_id, "skills_view", "legacy"
         )
-        volumes.append(
-            k8s_client.V1Volume(
-                name="skills-legacy",
-                host_path=k8s_client.V1HostPathVolumeSource(
-                    path=legacy_path,
-                    type="Directory",
-                ),
+        if posixpath.join(skills_root, "legacy") not in skill_overrides:
+            volumes.append(
+                k8s_client.V1Volume(
+                    name="skills-legacy",
+                    host_path=k8s_client.V1HostPathVolumeSource(
+                        path=legacy_path,
+                        type="Directory",
+                    ),
+                )
             )
-        )
 
     # ── User-data volume ──────────────────────────────────────────────
 
     if USERDATA_PVC_NAME:
         userdata_vol = k8s_client.V1Volume(
-            name="user-data",
+            name=USERDATA_VOLUME_NAME,
             persistent_volume_claim=k8s_client.V1PersistentVolumeClaimVolumeSource(
                 claim_name=USERDATA_PVC_NAME,
             ),
         )
     else:
         userdata_vol = k8s_client.V1Volume(
-            name="user-data",
+            name=USERDATA_VOLUME_NAME,
             host_path=k8s_client.V1HostPathVolumeSource(
-                path=join_host_path(THREADS_HOST_PATH, thread_id, "user-data"),
+                path=join_host_path(THREADS_HOST_PATH, _thread_directory_name(thread_id), "user-data"),
                 type="DirectoryOrCreate",
             ),
         )
@@ -586,10 +1084,11 @@ def _build_volumes(
     volumes.extend(
         _build_extra_volumes(
             _runtime_provided_extra_mounts(
-                extra_mounts,
+                validated_extra_mounts,
                 provision_lark_cli_runtime=provision_lark_cli_runtime,
                 provision_lark_cli_broker=provision_lark_cli_broker,
-            )
+            ),
+            skills_container_path=skills_root,
         )
     )
     # The runtime emptyDir is shared by the init container (writer) and the
@@ -603,7 +1102,10 @@ def _build_volumes(
         )
     # Pattern B: config/locks/data volumes go to the broker sidecar only.
     if _lark_cli_broker_enabled(provision_lark_cli_broker):
-        credential_mounts = _lark_broker_credential_mounts(extra_mounts)
+        credential_mounts = _lark_broker_credential_mounts(
+            validated_extra_mounts,
+            skills_container_path=skills_root,
+        )
         for container_path, volume_name in (
             (LARK_CLI_CONFIG_CONTAINER_PATH, LARK_BROKER_CONFIG_VOLUME_NAME),
             (LARK_CLI_LOCKS_CONTAINER_PATH, LARK_BROKER_LOCKS_VOLUME_NAME),
@@ -613,24 +1115,18 @@ def _build_volumes(
             if mount is None:
                 continue
             if USERDATA_PVC_NAME:
-                volumes.append(
-                    k8s_client.V1Volume(
-                        name=volume_name,
-                        persistent_volume_claim=k8s_client.V1PersistentVolumeClaimVolumeSource(
-                            claim_name=USERDATA_PVC_NAME,
-                        ),
-                    )
+                # Broker credentials use their own subPaths on user-data;
+                # only the broker container receives these mounts.
+                continue
+            volumes.append(
+                k8s_client.V1Volume(
+                    name=volume_name,
+                    host_path=k8s_client.V1HostPathVolumeSource(
+                        path=mount.host_path,
+                        type="Directory" if mount.read_only else "DirectoryOrCreate",
+                    ),
                 )
-            else:
-                volumes.append(
-                    k8s_client.V1Volume(
-                        name=volume_name,
-                        host_path=k8s_client.V1HostPathVolumeSource(
-                            path=mount.host_path,
-                            type="Directory" if mount.read_only else "DirectoryOrCreate",
-                        ),
-                    )
-                )
+            )
     return volumes
 
 
@@ -638,25 +1134,37 @@ def _build_volume_mounts(
     thread_id: str,
     user_id: str = DEFAULT_USER_ID,
     *,
-    include_legacy_skills: bool = False,
     extra_mounts: list[ExtraMount] | None = None,
+    skills_container_path: str = DEFAULT_SKILLS_CONTAINER_PATH,
     provision_lark_cli_runtime: bool = False,
     provision_lark_cli_broker: bool = False,
 ) -> list[k8s_client.V1VolumeMount]:
     """Build volume mount list, mirroring three-way skills layout.
 
-    Skills are mounted to ``/mnt/skills/{public,custom,legacy}/`` so that
+    Skills are mounted to ``<skills-root>/{public,custom,legacy}/`` so that
     category-aware ``Skill.get_container_path()`` paths resolve correctly.
-    PVC mode falls back to a single ``/mnt/skills`` mount and can optionally
+    PVC mode falls back to a single ``<skills-root>`` mount and can optionally
     scope that mount with ``SKILLS_PVC_SUBPATH_TEMPLATE``.
     """
     mounts: list[k8s_client.V1VolumeMount] = []
-    del include_legacy_skills  # retained for request compatibility
+    skills_root = _normalize_skills_container_path(skills_container_path)
+    managed_skill_paths = _managed_skill_category_mount_paths(skills_root)
+    validated_extra_mounts = _validated_extra_mounts(
+        extra_mounts,
+        skills_container_path=skills_root,
+    )
+    skill_overrides = {
+        posixpath.normpath(mount.container_path)
+        for mount in validated_extra_mounts
+        if posixpath.normpath(mount.container_path)
+        in managed_skill_paths
+    }
+    all_skill_categories_overridden = managed_skill_paths <= skill_overrides
 
-    if SKILLS_PVC_NAME:
+    if SKILLS_PVC_NAME and not all_skill_categories_overridden:
         skills_mount = k8s_client.V1VolumeMount(
             name="skills",
-            mount_path="/mnt/skills",
+            mount_path=skills_root,
             read_only=True,
         )
         if SKILLS_PVC_SUBPATH_TEMPLATE:
@@ -665,42 +1173,42 @@ def _build_volume_mounts(
                 thread_id=thread_id,
             )
         mounts.append(skills_mount)
-    else:
-        mounts.extend(
-            [
-                k8s_client.V1VolumeMount(
-                    name="skills-public",
-                    mount_path="/mnt/skills/public",
-                    read_only=True,
-                ),
-                k8s_client.V1VolumeMount(
-                    name="skills-custom",
-                    mount_path="/mnt/skills/custom",
-                    read_only=True,
-                ),
-                k8s_client.V1VolumeMount(
-                    name="skills-legacy",
-                    mount_path="/mnt/skills/legacy",
-                    read_only=True,
-                ),
-            ]
-        )
+    elif not SKILLS_PVC_NAME:
+        default_skill_mounts = [
+            k8s_client.V1VolumeMount(
+                name="skills-public",
+                mount_path=posixpath.join(skills_root, "public"),
+                read_only=True,
+            ),
+            k8s_client.V1VolumeMount(
+                name="skills-custom",
+                mount_path=posixpath.join(skills_root, "custom"),
+                read_only=True,
+            ),
+            k8s_client.V1VolumeMount(
+                name="skills-legacy",
+                mount_path=posixpath.join(skills_root, "legacy"),
+                read_only=True,
+            ),
+        ]
+        mounts.extend(mount for mount in default_skill_mounts if mount.mount_path not in skill_overrides)
 
     userdata_mount = k8s_client.V1VolumeMount(
-        name="user-data",
+        name=USERDATA_VOLUME_NAME,
         mount_path="/mnt/user-data",
         read_only=False,
     )
     if USERDATA_PVC_NAME:
-        userdata_mount.sub_path = f"deer-flow/users/{user_id}/threads/{thread_id}/user-data"
+        userdata_mount.sub_path = f"deer-flow/users/{user_id}/threads/{_thread_directory_name(thread_id)}/user-data"
     mounts.append(userdata_mount)
     mounts.extend(
         _build_extra_volume_mounts(
             _runtime_provided_extra_mounts(
-                extra_mounts,
+                validated_extra_mounts,
                 provision_lark_cli_runtime=provision_lark_cli_runtime,
                 provision_lark_cli_broker=provision_lark_cli_broker,
-            )
+            ),
+            skills_container_path=skills_root,
         )
     )
     # Sandbox reads the runtime dir (real binary in Pattern A, shim in Pattern B).
@@ -766,6 +1274,8 @@ def _build_lark_cli_init_containers(
 def _build_lark_cli_broker_sidecars(
     provision_lark_cli_broker: bool,
     extra_mounts: list[ExtraMount] | None,
+    *,
+    skills_container_path: str = DEFAULT_SKILLS_CONTAINER_PATH,
 ) -> list[k8s_client.V1Container]:
     """Broker sidecar that holds lark-cli + the per-user credentials (Pattern B).
 
@@ -773,10 +1283,14 @@ def _build_lark_cli_broker_sidecars(
     container), so the plaintext app secret / OAuth tokens stay out of the
     sandbox filesystem. The config root is read-only and its nested locks mount
     is writable. The broker serves the command surface on loopback.
+    PVC mounts reuse the user-data volume declared solely by _build_volumes.
     """
     if not _lark_cli_broker_enabled(provision_lark_cli_broker):
         return []
-    credential_mounts = _lark_broker_credential_mounts(extra_mounts)
+    credential_mounts = _lark_broker_credential_mounts(
+        extra_mounts,
+        skills_container_path=skills_container_path,
+    )
     volume_mounts: list[k8s_client.V1VolumeMount] = []
     for container_path, volume_name, sidecar_path in (
         (LARK_CLI_CONFIG_CONTAINER_PATH, LARK_BROKER_CONFIG_VOLUME_NAME, LARK_BROKER_SIDECAR_CONFIG_PATH),
@@ -787,7 +1301,7 @@ def _build_lark_cli_broker_sidecars(
         if mount is None:
             continue
         sidecar_mount = k8s_client.V1VolumeMount(
-            name=volume_name,
+            name=USERDATA_VOLUME_NAME if USERDATA_PVC_NAME else volume_name,
             mount_path=sidecar_path,
             read_only=mount.read_only,
         )
@@ -823,20 +1337,56 @@ def _build_lark_cli_broker_sidecars(
     ]
 
 
+def _pod_environment_value(value: str) -> str:
+    """Escape a container value so Kubernetes stores it literally.
+
+    Kubelet treats ``$(NAME)`` in a plain ``env.value`` as a reference to an
+    earlier variable and collapses ``$$`` to ``$``. Doubling every dollar sign
+    cancels both rewrites, so the container reads the value the operator wrote
+    instead of one the API server derived from it.
+    """
+    return value.replace("$", "$$")
+
+
 def _build_pod(
     sandbox_id: str,
     thread_id: str,
     user_id: str = DEFAULT_USER_ID,
     *,
-    include_legacy_skills: bool = False,
     extra_mounts: list[ExtraMount] | None = None,
+    skills_container_path: str = DEFAULT_SKILLS_CONTAINER_PATH,
     provision_lark_cli_runtime: bool = False,
     provision_lark_cli_broker: bool = False,
+    max_shell_sessions: int | None = None,
+    max_bash_sessions: int | None = None,
+    environment: dict[str, str] | None = None,
 ) -> k8s_client.V1Pod:
     """Construct a Pod manifest for a single sandbox."""
+    _validate_lark_provisioning_request(provision_lark_cli_runtime, provision_lark_cli_broker)
     init_containers = (
         _build_lark_cli_init_containers(provision_lark_cli_runtime, provision_lark_cli_broker) or None
     )
+    sandbox_env: list[k8s_client.V1EnvVar] = []
+    if max_bash_sessions is not None:
+        sandbox_env.append(k8s_client.V1EnvVar(name="AIO_BASH_MAX_SESSIONS", value=_pod_environment_value(str(max_bash_sessions))))
+    if max_shell_sessions is not None:
+        sandbox_env.append(
+            k8s_client.V1EnvVar(
+                name="MAX_SHELL_SESSIONS",
+                value=_pod_environment_value(str(max_shell_sessions)),
+            )
+        )
+    if _lark_cli_broker_enabled(provision_lark_cli_broker):
+        sandbox_env.append(
+            k8s_client.V1EnvVar(
+                name="DEERFLOW_LARK_BROKER_URL",
+                value=_pod_environment_value(LARK_BROKER_URL),
+            )
+        )
+    for name, value in sorted((environment or {}).items()):
+        if name in RESERVED_SANDBOX_ENVIRONMENT_KEYS:
+            continue
+        sandbox_env.append(k8s_client.V1EnvVar(name=name, value=_pod_environment_value(value)))
     return k8s_client.V1Pod(
         metadata=k8s_client.V1ObjectMeta(
             name=_pod_name(sandbox_id),
@@ -854,11 +1404,7 @@ def _build_pod(
                     name="sandbox",
                     image=SANDBOX_IMAGE,
                     image_pull_policy="IfNotPresent",
-                    env=(
-                        [k8s_client.V1EnvVar(name="DEERFLOW_LARK_BROKER_URL", value=LARK_BROKER_URL)]
-                        if _lark_cli_broker_enabled(provision_lark_cli_broker)
-                        else None
-                    ),
+                    env=sandbox_env or None,
                     ports=[
                         k8s_client.V1ContainerPort(
                             name="http",
@@ -886,23 +1432,12 @@ def _build_pod(
                         timeout_seconds=3,
                         failure_threshold=3,
                     ),
-                    resources=k8s_client.V1ResourceRequirements(
-                        requests={
-                            "cpu": "100m",
-                            "memory": "256Mi",
-                            "ephemeral-storage": "500Mi",
-                        },
-                        limits={
-                            "cpu": "1000m",
-                            "memory": "1Gi",
-                            "ephemeral-storage": "500Mi",
-                        },
-                    ),
+                    resources=SANDBOX_RESOURCES,
                     volume_mounts=_build_volume_mounts(
                         thread_id,
                         user_id=user_id,
-                        include_legacy_skills=include_legacy_skills,
                         extra_mounts=extra_mounts,
+                        skills_container_path=skills_container_path,
                         provision_lark_cli_runtime=provision_lark_cli_runtime,
                         provision_lark_cli_broker=provision_lark_cli_broker,
                     ),
@@ -911,14 +1446,18 @@ def _build_pod(
                         allow_privilege_escalation=True,
                     ),
                 ),
-                *_build_lark_cli_broker_sidecars(provision_lark_cli_broker, extra_mounts),
+                *_build_lark_cli_broker_sidecars(
+                    provision_lark_cli_broker,
+                    extra_mounts,
+                    skills_container_path=skills_container_path,
+                ),
             ],
             init_containers=init_containers,
             volumes=_build_volumes(
                 thread_id,
                 user_id=user_id,
-                include_legacy_skills=include_legacy_skills,
                 extra_mounts=extra_mounts,
+                skills_container_path=skills_container_path,
                 provision_lark_cli_runtime=provision_lark_cli_runtime,
                 provision_lark_cli_broker=provision_lark_cli_broker,
             ),
@@ -988,13 +1527,287 @@ def _sandbox_access_url(sandbox_id: str, *, tolerate_read_errors: bool = False) 
     return _url_from_service(svc, sandbox_id)
 
 
-def _get_pod_phase(sandbox_id: str) -> str:
-    """Return the Pod phase (Pending / Running / Succeeded / Failed / Unknown)."""
+def _service_confirmed_absent(sandbox_id: str) -> bool:
+    """Whether the sandbox Service is confirmed missing.
+
+    A Service write that reports an error may still have committed: a peer
+    that discovers the Service can already serve the sandbox Pod through it.
+    Only a 404 confirms absence; any other outcome keeps the Pod.
+    """
     try:
-        pod = core_v1.read_namespaced_pod(_pod_name(sandbox_id), K8S_NAMESPACE)
-        return pod.status.phase or "Unknown"
-    except ApiException:
-        return "NotFound"
+        core_v1.read_namespaced_service(_svc_name(sandbox_id), K8S_NAMESPACE)
+    except ApiException as exc:
+        if exc.status != 404:
+            logger.warning("Service %s absence check failed: %s", _svc_name(sandbox_id), exc.reason)
+        return exc.status == 404
+    except urllib3.exceptions.HTTPError as exc:
+        # A transport failure leaves the Service state unknown; keep the Pod
+        # and let this request report the original creation error instead.
+        logger.warning("Transient error confirming Service %s absence: %s", _svc_name(sandbox_id), exc)
+        return False
+    return False
+
+
+def _mark_pod_adopted(sandbox_id: str, *, expected_uid: str) -> k8s_client.V1Pod:
+    """Mark the Pod this create is about to serve so a rollback cannot remove it.
+
+    Every create that serves a Pod it did not create records this mark before
+    returning Running: a create that lost the Pod race, a create whose own Pod
+    was replaced, and an existing sandbox served by the fast path. The
+    strategic merge patch carries the UID the caller attested (before the
+    access-URL wait, the UID it just read) in ``metadata.uid``; that field is
+    immutable, so the API server rejects the patch when the name now addresses
+    a same-name replacement and the mark never lands on it. With a matching
+    UID the patch merges only the adoption key, leaving any other annotations
+    intact. A
+    successful patch bumps the Pod's resourceVersion, so a rollback that
+    already read the Pod fails its conditional delete, and a rollback that
+    reads it afterwards sees the mark and keeps the Pod. Returns the patched
+    Pod so the caller can reject a Pod that started terminating after the
+    response was attested.
+    """
+    target = _pod_name(sandbox_id)
+    if not expected_uid:
+        raise HTTPException(status_code=500, detail=f"Could not adopt Pod {target}: no attested UID")
+    try:
+        return core_v1.patch_namespaced_pod(
+            target,
+            K8S_NAMESPACE,
+            {"metadata": {"uid": expected_uid, "annotations": {"deer-flow/adopted": expected_uid}}},
+        )
+    except ApiException as exc:
+        if exc.status in {409, 422}:
+            raise HTTPException(status_code=409, detail="Existing sandbox was replaced while this request attested it") from exc
+        raise HTTPException(status_code=500, detail=f"Could not adopt Pod {target}: {exc}") from exc
+    except urllib3.exceptions.HTTPError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not adopt Pod {target}: {exc}") from exc
+
+
+def _adopt_attested_pod(sandbox_id: str, response) -> None:
+    """Mark the attested Pod and verify it is still the one the response names.
+
+    A metadata patch can succeed on a Pod that started terminating after the
+    response was built, and the name can address a replacement by the time the
+    mark lands. A create must not report either as ready.
+    """
+    adopted_pod = _mark_pod_adopted(sandbox_id, expected_uid=response.container_id)
+    metadata = getattr(adopted_pod, "metadata", None)
+    if metadata is None:
+        raise HTTPException(status_code=500, detail=f"Could not verify Pod {_pod_name(sandbox_id)} after adopting it")
+    if getattr(metadata, "deletion_timestamp", None):
+        raise HTTPException(status_code=409, detail="Existing sandbox is still terminating")
+    adopted_uid = getattr(metadata, "uid", None)
+    if adopted_uid is not None and response.container_id is not None and adopted_uid != response.container_id:
+        raise HTTPException(status_code=409, detail="Existing sandbox was replaced while this request attested it")
+
+
+def _pre_adopt_racing_pod(sandbox_id: str) -> None:
+    """Best-effort adoption mark before the access-URL wait.
+
+    A create that lost the Pod race creates the Service and then waits for an
+    access URL. During that wait a concurrent creator's rollback can still
+    delete the Pod: the rollback knows only the UID it created and has already
+    seen the Service absent. Marking before the wait bumps the Pod's
+    resourceVersion and records the adoption, so that rollback keeps it. The
+    mark must carry the Pod UID, which the 409 response does not return, so
+    read it once. The final response read still attests the Pod and marks it
+    again; a failure here only leaves that shorter window.
+    """
+    target = _pod_name(sandbox_id)
+    try:
+        pod = core_v1.read_namespaced_pod(target, K8S_NAMESPACE)
+    except (ApiException, urllib3.exceptions.HTTPError) as exc:
+        logger.info("Could not pre-adopt Pod %s: %s", target, exc)
+        return
+    metadata = getattr(pod, "metadata", None)
+    uid = getattr(metadata, "uid", None) if metadata is not None else None
+    if not uid or getattr(metadata, "deletion_timestamp", None):
+        return
+    try:
+        _mark_pod_adopted(sandbox_id, expected_uid=uid)
+    except HTTPException as exc:
+        logger.warning("Could not pre-adopt Pod %s: %s", target, exc.detail)
+
+
+def _delete_pod_unless_adopted(sandbox_id: str, *, expected_uid: str | None = None, pod_name: str | None = None) -> bool:
+    """Delete a Pod unless a create adopted it or it is not the expected Pod.
+
+    The read and the delete share one snapshot. An adoption mark
+    (``deer-flow/adopted``) carrying this Pod's UID, or the legacy ``true``
+    value written by a create that could not attest the UID, means a peer
+    already serves the Pod. A mark carrying another UID belongs to a Pod that
+    has since been replaced and is ignored. The conditional delete is fenced
+    on the UID and resourceVersion just read, so an adoption that lands in
+    between aborts it either way: a sandbox that a concurrent creator has just
+    started serving is never torn down. ``expected_uid`` rejects a same-name
+    replacement, and ``pod_name`` pins the object a sweep listed. An
+    unreadable state keeps the Pod too. Returns whether the delete ran.
+    """
+    target = pod_name or _pod_name(sandbox_id)
+    try:
+        pod = core_v1.read_namespaced_pod(target, K8S_NAMESPACE)
+    except ApiException as exc:
+        if exc.status != 404:
+            logger.warning("Could not read Pod %s before deletion: %s", target, exc.reason)
+        return False
+    except urllib3.exceptions.HTTPError as exc:
+        logger.warning("Could not read Pod %s before deletion: %s", target, exc)
+        return False
+    adopted = (pod.metadata.annotations or {}).get("deer-flow/adopted")
+    if adopted == "true" or (adopted is not None and adopted == pod.metadata.uid):
+        logger.info("Kept Pod %s: a concurrent create adopted it", target)
+        return False
+    if adopted is not None:
+        logger.info("Ignoring stale adoption mark %s on Pod %s", adopted, target)
+    if expected_uid is not None and pod.metadata.uid != expected_uid:
+        logger.info("Kept Pod %s: it was replaced after it was selected", target)
+        return False
+    try:
+        core_v1.delete_namespaced_pod(
+            target,
+            K8S_NAMESPACE,
+            body=k8s_client.V1DeleteOptions(
+                preconditions=k8s_client.V1Preconditions(
+                    uid=pod.metadata.uid,
+                    resource_version=pod.metadata.resource_version,
+                )
+            ),
+        )
+    except (ApiException, urllib3.exceptions.HTTPError) as exc:
+        logger.info("Kept Pod %s: conditional delete did not run (%s)", target, exc)
+        return False
+    return True
+
+
+_ORPHAN_POD_GRACE_SECONDS = 600
+
+
+def _sweep_orphaned_pods(*, exclude_sandbox_id: str) -> None:
+    """Delete sandbox Pods that no Service adopted and that outlived the grace period.
+
+    A create whose Pod write committed while its Service write failed and whose
+    absence check could not run leaves a Pod nothing addresses: list_sandboxes
+    enumerates Services, so neither the Gateway nor a retry would find it again.
+    Sweeping on create and at startup reaps those leftovers; the grace period
+    keeps a freshly created Pod from being considered. Each candidate is
+    re-read and deleted only while its listed UID still matches, so a same-name
+    replacement and a Pod with a live adoption mark are left alone. The Service
+    is read again immediately before the delete: the list can predate a Service
+    created or restored after it was taken.
+    """
+    try:
+        services = core_v1.list_namespaced_service(K8S_NAMESPACE, label_selector="app=deer-flow-sandbox").items or []
+        pods = core_v1.list_namespaced_pod(K8S_NAMESPACE, label_selector="app=deer-flow-sandbox").items or []
+    except (ApiException, urllib3.exceptions.HTTPError) as exc:
+        logger.warning("Could not list sandbox objects for orphan sweep: %s", exc)
+        return
+    serviced = {((service.metadata.labels or {}).get("sandbox-id")) for service in services}
+    now = time.time()
+    for pod in pods:
+        sandbox_id = (pod.metadata.labels or {}).get("sandbox-id")
+        if not sandbox_id or sandbox_id == exclude_sandbox_id or sandbox_id in serviced:
+            continue
+        created_at = getattr(pod.metadata, "creation_timestamp", None)
+        if created_at is None or now - created_at.timestamp() < _ORPHAN_POD_GRACE_SECONDS:
+            continue
+        expected_uid = getattr(pod.metadata, "uid", None)
+        if not expected_uid:
+            logger.warning("Skipped orphan sweep for Pod %s: no UID in the list response", pod.metadata.name)
+            continue
+        if not _service_confirmed_absent(sandbox_id):
+            logger.info("Kept orphaned Pod %s: a Service is present or its state is unknown", pod.metadata.name)
+            continue
+        if _delete_pod_unless_adopted(sandbox_id, expected_uid=expected_uid, pod_name=pod.metadata.name):
+            logger.info("Swept orphaned Pod %s: no Service after %s s", pod.metadata.name, _ORPHAN_POD_GRACE_SECONDS)
+
+
+def _pod_shell_capacity(pod) -> int:
+    containers = getattr(getattr(pod, "spec", None), "containers", None) or []
+    sandbox_container = next((container for container in containers if getattr(container, "name", None) == "sandbox"), None)
+    for env_var in getattr(sandbox_container, "env", None) or []:
+        if getattr(env_var, "name", None) != "MAX_SHELL_SESSIONS":
+            continue
+        try:
+            value = int(env_var.value)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("Persisted sandbox has an invalid MAX_SHELL_SESSIONS value") from exc
+        if value <= 0:
+            raise RuntimeError("Persisted sandbox has an invalid MAX_SHELL_SESSIONS value")
+        return value
+    return DEFAULT_MAX_SHELL_SESSIONS
+
+
+def _pod_bash_capacity(pod) -> int:
+    containers = getattr(getattr(pod, "spec", None), "containers", None) or []
+    sandbox_container = next((container for container in containers if getattr(container, "name", None) == "sandbox"), None)
+    for env_var in getattr(sandbox_container, "env", None) or []:
+        if getattr(env_var, "name", None) != "AIO_BASH_MAX_SESSIONS":
+            continue
+        try:
+            value = int(env_var.value)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("Persisted sandbox has an invalid AIO_BASH_MAX_SESSIONS value") from exc
+        if value <= 0:
+            raise RuntimeError("Persisted sandbox has an invalid AIO_BASH_MAX_SESSIONS value")
+        return value
+    return 50
+
+
+def _sandbox_response(
+    sandbox_id: str,
+    sandbox_url: str,
+    *,
+    required_capacity: int | None = None,
+    required_bash_capacity: int | None = None,
+    required_broker: bool | None = None,
+) -> SandboxResponse:
+    # Attest mode, generation and capacity from the same Pod observation,
+    # including idempotent create and the AlreadyExists race.
+    pod = core_v1.read_namespaced_pod(_pod_name(sandbox_id), K8S_NAMESPACE)
+    capacity = _pod_shell_capacity(pod)
+    bash_capacity = _pod_bash_capacity(pod)
+    if required_bash_capacity is not None and bash_capacity < required_bash_capacity:
+        raise HTTPException(status_code=409, detail="Existing sandbox Bash capacity is below the requested value; replacement must be coordinated by the Gateway")
+    containers = getattr(getattr(pod, "spec", None), "containers", None) or []
+    init_containers = getattr(getattr(pod, "spec", None), "init_containers", None) or []
+    sidecar = any(container.name == "lark-cli-broker" for container in containers)
+    shim = any(container.name == "lark-cli-shim-init" for container in init_containers)
+    sandbox = next((container for container in containers if container.name == "sandbox"), None)
+    credentials_mounted = any(mount.mount_path.startswith((LARK_CLI_CONFIG_CONTAINER_PATH, LARK_CLI_DATA_CONTAINER_PATH)) for mount in getattr(sandbox, "volume_mounts", None) or [])
+    broker = sidecar if sidecar == shim and not (sidecar and credentials_mounted) else None
+    if required_capacity is not None and capacity < required_capacity:
+        raise HTTPException(
+            status_code=409,
+            detail="Existing sandbox shell capacity is below the requested value; replacement must be coordinated by the Gateway",
+        )
+    if required_broker is not None and broker is not required_broker:
+        # Post-build conflicts (idempotent re-create, attestation drift,
+        # post-create verification) reach the Gateway through the same 409
+        # handling as the pre-build validation, so they must carry the
+        # capability-refresh marker too — otherwise a broker-mode deploy
+        # change lives out the Gateway's cache TTL instead of re-probing.
+        raise HTTPException(
+            status_code=409,
+            detail="Existing sandbox has an incompatible Lark broker mode; replacement must be coordinated by the Gateway",
+            headers={CAPABILITY_REFRESH_HEADER: CAPABILITY_REFRESH_LARK_BROKER},
+        )
+    metadata = getattr(pod, "metadata", None)
+    status = "Terminating" if getattr(metadata, "deletion_timestamp", None) else pod.status.phase or "Unknown"
+    # Only coordination requests (create with requirements) reject a
+    # Terminating Pod; status/get/list callers pass no requirements and read
+    # the phase as data — raising here would fail the whole fleet listing for
+    # one terminating Pod (HTTPException escapes their narrower catch clause).
+    if (required_capacity is not None or required_bash_capacity is not None or required_broker is not None) and status == "Terminating":
+        raise HTTPException(status_code=409, detail="Existing sandbox is still terminating")
+    return SandboxResponse(
+        sandbox_id=sandbox_id,
+        sandbox_url=sandbox_url,
+        status=status,
+        max_shell_sessions=capacity,
+        max_bash_sessions=bash_capacity,
+        container_id=getattr(metadata, "uid", None),
+        lark_cli_broker=broker,
+    )
 
 
 # ── API endpoints ────────────────────────────────────────────────────────
@@ -1032,42 +1845,78 @@ def create_sandbox(req: CreateSandboxRequest):
     thread_id = req.thread_id or sandbox_id
     user_id = req.user_id
     include_legacy_skills = req.include_legacy_skills
+    skills_container_path = _normalize_skills_container_path(req.skills_container_path)
     provision_lark_cli_runtime = req.provision_lark_cli_runtime
     provision_lark_cli_broker = req.provision_lark_cli_broker
+    max_shell_sessions = req.max_shell_sessions
+    max_bash_sessions = req.max_bash_sessions
+    _validate_lark_provisioning_request(provision_lark_cli_runtime, provision_lark_cli_broker)
+    required_broker = provision_lark_cli_broker if provision_lark_cli_runtime or provision_lark_cli_broker else None
 
     logger.info(
-        "Received request to create sandbox '%s' for thread '%s' user '%s' include_legacy_skills=%s provision_lark_cli_runtime=%s provision_lark_cli_broker=%s",
+        "Received request to create sandbox '%s' for thread '%s' user '%s' include_legacy_skills=%s skills_container_path=%s provision_lark_cli_runtime=%s provision_lark_cli_broker=%s max_shell_sessions=%s",
         sandbox_id,
         thread_id,
         user_id,
         include_legacy_skills,
+        skills_container_path,
         _lark_cli_runtime_enabled(provision_lark_cli_runtime),
         _lark_cli_broker_enabled(provision_lark_cli_broker),
+        max_shell_sessions,
     )
 
     # ── Fast path: sandbox already exists ────────────────────────────
     existing_url = _sandbox_access_url(sandbox_id, tolerate_read_errors=True)
     if existing_url:
-        return SandboxResponse(
-            sandbox_id=sandbox_id,
-            sandbox_url=existing_url,
-            status=_get_pod_phase(sandbox_id),
-        )
+        try:
+            response = _sandbox_response(
+                sandbox_id,
+                existing_url,
+                required_capacity=max_shell_sessions,
+                required_bash_capacity=max_bash_sessions,
+                required_broker=required_broker,
+            )
+        except (ApiException, RuntimeError) as exc:
+            # A Service can outlive its old Pod during asynchronous replacement.
+            # Only a confirmed missing Pod may fall through to creation.
+            if not isinstance(exc, ApiException) or exc.status != 404:
+                raise HTTPException(status_code=500, detail=f"Could not verify existing sandbox shell capacity: {exc}") from exc
+        else:
+            # Report Running only after the mark lands: a concurrent creator's
+            # rollback checks the mark, or fails its resourceVersion
+            # precondition, instead of deleting a Pod this caller was told is
+            # ready. The capacity check inside _sandbox_response only rejects a
+            # terminating Pod when requirements are sent; a create must never
+            # report Running for one, with or without requirements.
+            if response.status == "Terminating":
+                raise HTTPException(status_code=409, detail="Existing sandbox is still terminating")
+            _adopt_attested_pod(sandbox_id, response)
+            return response
+
+    # ── Sweep leftovers from earlier failed creates ─────────────────
+    _sweep_orphaned_pods(exclude_sandbox_id=sandbox_id)
 
     # ── Create Pod ───────────────────────────────────────────────────
+    pod_created = False
+    created_pod_uid: str | None = None
     try:
-        core_v1.create_namespaced_pod(
+        created_pod = core_v1.create_namespaced_pod(
             K8S_NAMESPACE,
             _build_pod(
                 sandbox_id,
                 thread_id,
                 user_id=user_id,
-                include_legacy_skills=include_legacy_skills,
                 extra_mounts=req.extra_mounts,
+                skills_container_path=skills_container_path,
                 provision_lark_cli_runtime=provision_lark_cli_runtime,
                 provision_lark_cli_broker=provision_lark_cli_broker,
+                max_shell_sessions=max_shell_sessions,
+                max_bash_sessions=max_bash_sessions,
+                environment=req.environment,
             ),
         )
+        pod_created = True
+        created_pod_uid = getattr(getattr(created_pod, "metadata", None), "uid", None)
         logger.info(f"Created Pod {_pod_name(sandbox_id)}")
     except ApiException as exc:
         if exc.status != 409:  # 409 = AlreadyExists
@@ -1079,12 +1928,20 @@ def create_sandbox(req: CreateSandboxRequest):
         logger.info(f"Created Service {_svc_name(sandbox_id)}")
     except ApiException as exc:
         if exc.status != 409:
-            # Roll back the Pod on failure
-            try:
-                core_v1.delete_namespaced_pod(_pod_name(sandbox_id), K8S_NAMESPACE)
-            except ApiException:
-                pass
+            # Roll back only the Pod this request created, and only once the
+            # Service is confirmed absent. On a 409 Pod race the Pod belongs
+            # to the concurrent creator, and a Service write that errored may
+            # still have committed; deleting either would tear down a sandbox
+            # another Gateway is waiting on or already using.
+            if pod_created and _service_confirmed_absent(sandbox_id):
+                _delete_pod_unless_adopted(sandbox_id, expected_uid=created_pod_uid)
             raise HTTPException(status_code=500, detail=f"Service creation failed: {exc.reason}")
+
+    if not pod_created:
+        # Pre-adopt before the URL wait so a concurrent creator's rollback
+        # cannot delete the Pod during it; the final response read still
+        # attests and marks the Pod.
+        _pre_adopt_racing_pod(sandbox_id)
 
     # ── Wait until the Service has a usable access URL ───────────────
     sandbox_url: str | None = None
@@ -1097,11 +1954,26 @@ def create_sandbox(req: CreateSandboxRequest):
     if not sandbox_url:
         raise HTTPException(status_code=500, detail="Service access URL was not available in time")
 
-    return SandboxResponse(
-        sandbox_id=sandbox_id,
-        sandbox_url=sandbox_url,
-        status=_get_pod_phase(sandbox_id),
-    )
+    # A concurrent creator can win the 409 race with a lower-capacity Pod.
+    # Never claim that the requested value was applied without reading it back.
+    try:
+        response = _sandbox_response(
+            sandbox_id,
+            sandbox_url,
+            required_capacity=max_shell_sessions,
+            required_bash_capacity=max_bash_sessions,
+            required_broker=required_broker,
+        )
+    except (ApiException, RuntimeError) as exc:
+        raise HTTPException(status_code=500, detail=f"Could not verify created sandbox shell capacity: {exc}") from exc
+
+    if response.status == "Terminating":
+        raise HTTPException(status_code=409, detail="Existing sandbox is still terminating")
+    if not pod_created or response.container_id != created_pod_uid:
+        # A Pod this request did not create (it lost the 409 race, or its own
+        # Pod was replaced) is marked before reporting Running.
+        _adopt_attested_pod(sandbox_id, response)
+    return response
 
 
 @app.delete("/api/sandboxes/{sandbox_id}")
@@ -1131,6 +2003,22 @@ def destroy_sandbox(sandbox_id: str):
     return {"ok": True, "sandbox_id": sandbox_id}
 
 
+@app.get("/api/sandboxes/{sandbox_id}/presence", response_model=SandboxPresenceResponse)
+def sandbox_presence(sandbox_id: str):
+    """Attest Pod presence even while its Service is missing or unready."""
+    try:
+        pod = core_v1.read_namespaced_pod(_pod_name(sandbox_id), K8S_NAMESPACE)
+    except ApiException as exc:
+        if exc.status != 404:
+            raise HTTPException(status_code=500, detail=f"Failed to check Pod presence: {exc.reason}") from exc
+        return SandboxPresenceResponse(sandbox_id=sandbox_id, exists=False)
+    return SandboxPresenceResponse(
+        sandbox_id=sandbox_id,
+        exists=True,
+        container_id=getattr(getattr(pod, "metadata", None), "uid", None),
+    )
+
+
 @app.get("/api/sandboxes/{sandbox_id}", response_model=SandboxResponse)
 def get_sandbox(sandbox_id: str):
     """Return current status and URL for a sandbox."""
@@ -1138,11 +2026,7 @@ def get_sandbox(sandbox_id: str):
     if not sandbox_url:
         raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' not found")
 
-    return SandboxResponse(
-        sandbox_id=sandbox_id,
-        sandbox_url=sandbox_url,
-        status=_get_pod_phase(sandbox_id),
-    )
+    return _sandbox_response(sandbox_id, sandbox_url)
 
 
 @app.get("/api/sandboxes")
@@ -1164,12 +2048,14 @@ def list_sandboxes():
         sandbox_url = _url_from_service(svc, sid)
         if not sandbox_url:
             continue
-        sandboxes.append(
-            SandboxResponse(
-                sandbox_id=sid,
-                sandbox_url=sandbox_url,
-                status=_get_pod_phase(sid),
-            )
-        )
+        try:
+            response = _sandbox_response(sid, sandbox_url)
+        except (ApiException, RuntimeError) as exc:
+            if isinstance(exc, ApiException) and exc.status == 404:
+                continue
+            reason = getattr(exc, "reason", str(exc))
+            logger.warning("Skipping sandbox %s while inspecting shell capacity: %s", sid, reason)
+            continue
+        sandboxes.append(response)
 
     return {"sandboxes": sandboxes, "count": len(sandboxes)}

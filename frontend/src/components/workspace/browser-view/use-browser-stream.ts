@@ -32,7 +32,11 @@ export type BrowserInputEvent =
   | { type: "activate_tab"; index: number };
 
 export type BrowserStreamStatus = "idle" | "connecting" | "open" | "closed";
+export type BrowserStreamClosedReason =
+  | "handshake_timeout"
+  | "connection_failed";
 
+const HANDSHAKE_TIMEOUT_MS = 10_000;
 const RECONNECT_BASE_DELAY_MS = 800;
 const RECONNECT_MAX_DELAY_MS = 10_000;
 const RECONNECT_MAX_ATTEMPTS = 6;
@@ -63,6 +67,8 @@ export function useBrowserStream(
   ) => void,
 ) {
   const [status, setStatus] = useState<BrowserStreamStatus>("idle");
+  const [closedReason, setClosedReason] =
+    useState<BrowserStreamClosedReason | null>(null);
   const [frameBuffer] = useState(() => new LatestBrowserFrameBuffer());
   const frameUrl = useSyncExternalStore(
     frameBuffer.subscribe,
@@ -71,7 +77,11 @@ export function useBrowserStream(
   );
   const [liveUrl, setLiveUrl] = useState<string | null>(null);
   const [tabs, setTabs] = useState<BrowserTab[]>([]);
-  const [connectionAttempt, setConnectionAttempt] = useState(0);
+  // This state is only a lifecycle-generation signal. The actual consecutive
+  // reconnect count lives in a ref so resetting it after a successful open
+  // does not recreate the WebSocket effect.
+  const [reconnectGeneration, setReconnectGeneration] = useState(0);
+  const reconnectAttemptRef = useRef(0);
   const socketRef = useRef<WebSocket | null>(null);
   const pendingNavigateRef = useRef<Extract<
     BrowserInputEvent,
@@ -102,13 +112,15 @@ export function useBrowserStream(
 
   useEffect(() => {
     pendingNavigateRef.current = null;
+    setClosedReason(null);
   }, [threadId]);
 
   useEffect(() => {
     if (enabled) {
       return;
     }
-    setConnectionAttempt(0);
+    reconnectAttemptRef.current = 0;
+    setReconnectGeneration(0);
     frameBuffer.dispose();
     setLiveUrl(null);
     setTabs([]);
@@ -118,11 +130,14 @@ export function useBrowserStream(
   useEffect(() => {
     if (!enabled) {
       setStatus("idle");
+      setClosedReason(null);
       liveUrlRef.current = null;
       return;
     }
 
     let closedByEffect = false;
+    let attemptClosed = false;
+    let handshakeTimer: number | null = null;
     let reconnectTimer: number | null = null;
     setStatus("connecting");
     // browserStreamURL treats empty/undefined seed identically (no seed param),
@@ -134,6 +149,22 @@ export function useBrowserStream(
     socket.binaryType = "blob";
     socketRef.current = socket;
 
+    const clearHandshakeTimer = () => {
+      if (handshakeTimer !== null) {
+        window.clearTimeout(handshakeTimer);
+        handshakeTimer = null;
+      }
+    };
+
+    const closeSocket = () => {
+      if (
+        socket.readyState === WebSocket.CONNECTING ||
+        socket.readyState === WebSocket.OPEN
+      ) {
+        socket.close();
+      }
+    };
+
     const scheduleReconnect = () => {
       if (closedByEffect || !enabled) {
         return;
@@ -143,19 +174,35 @@ export function useBrowserStream(
       }
       // Exponential backoff with a ceiling + attempt cap so a server that keeps
       // rejecting the upgrade cannot pin the client in a tight reconnect loop.
-      if (connectionAttempt >= RECONNECT_MAX_ATTEMPTS) {
+      const attempt = reconnectAttemptRef.current;
+      if (attempt >= RECONNECT_MAX_ATTEMPTS) {
         return;
       }
       const delay = Math.min(
-        RECONNECT_BASE_DELAY_MS * 2 ** connectionAttempt,
+        RECONNECT_BASE_DELAY_MS * 2 ** attempt,
         RECONNECT_MAX_DELAY_MS,
       );
       reconnectTimer = window.setTimeout(() => {
-        setConnectionAttempt((attempt) => attempt + 1);
+        reconnectAttemptRef.current += 1;
+        setReconnectGeneration((generation) => generation + 1);
       }, delay);
     };
 
+    const closeAttempt = (reason: BrowserStreamClosedReason) => {
+      if (closedByEffect || attemptClosed) return;
+      // Fence all callbacks before close() can emit another event. A retired
+      // attempt must not accept input or reset the reconnect budget on late open.
+      attemptClosed = true;
+      clearHandshakeTimer();
+      socketRef.current = null;
+      setClosedReason(reason);
+      setStatus("closed");
+      scheduleReconnect();
+    };
+
     socket.onopen = () => {
+      if (closedByEffect || attemptClosed) return;
+      clearHandshakeTimer();
       const pendingNavigate = pendingNavigateRef.current;
       if (pendingNavigate) {
         socket.send(JSON.stringify(pendingNavigate));
@@ -166,12 +213,13 @@ export function useBrowserStream(
       // mounted, so after RECONNECT_MAX_ATTEMPTS total reconnects — even across
       // many healthy connections — scheduleReconnect would bail forever and
       // Live would go permanently dead until the panel is toggled off/on.
-      setConnectionAttempt(0);
+      reconnectAttemptRef.current = 0;
+      setClosedReason(null);
       setStatus("open");
     };
     socket.onmessage = (message) => {
       try {
-        if (closedByEffect) return;
+        if (closedByEffect || attemptClosed) return;
         if (message.data instanceof Blob) {
           frameBuffer.push(
             message.data.type === "image/jpeg"
@@ -207,29 +255,36 @@ export function useBrowserStream(
         console.warn("Ignoring malformed browser stream message", error);
       }
     };
-    socket.onclose = () => {
-      if (!closedByEffect) {
-        setStatus("closed");
-        scheduleReconnect();
+    // WebSocket events do not reliably disclose whether an upgrade was refused
+    // by auth, an origin policy, or the network. Keep this reason generic.
+    socket.onclose = () => closeAttempt("connection_failed");
+    socket.onerror = () => closeAttempt("connection_failed");
+
+    handshakeTimer = window.setTimeout(() => {
+      if (
+        closedByEffect ||
+        attemptClosed ||
+        socket.readyState !== WebSocket.CONNECTING
+      ) {
+        return;
       }
-    };
-    socket.onerror = () => {
-      if (!closedByEffect) {
-        setStatus("closed");
-        scheduleReconnect();
-      }
-    };
+      // A stalled upgrade may never emit error/close, even after close() is
+      // requested. Enter the bounded reconnect path without waiting for either.
+      closeAttempt("handshake_timeout");
+      closeSocket();
+    }, HANDSHAKE_TIMEOUT_MS);
 
     return () => {
       closedByEffect = true;
+      clearHandshakeTimer();
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
       }
       socketRef.current = null;
-      socket.close();
+      closeSocket();
       frameBuffer.dispose();
     };
-  }, [connectionAttempt, enabled, frameBuffer, threadId]);
+  }, [reconnectGeneration, enabled, frameBuffer, threadId]);
 
   // Steer an already-open stream toward a changed seed in-band instead of
   // rebuilding the socket. Only navigates when the live page differs from the
@@ -249,5 +304,5 @@ export function useBrowserStream(
     sendInput({ type: "navigate", url: target });
   }, [enabled, seedUrl, sendInput, status]);
 
-  return { status, frameUrl, liveUrl, tabs, sendInput };
+  return { status, closedReason, frameUrl, liveUrl, tabs, sendInput };
 }

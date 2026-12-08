@@ -8,6 +8,7 @@ Coverage:
 - periodic reconciliation notifies Gateway recovery orchestration
 - Worker reconciliation skips runs with unexpired leases
 - Lease heartbeat renews active run leases
+- Lease heartbeat keeps renewing a staged terminal run until its commit
 - GATEWAY_WORKERS=1 + heartbeat_enabled=false behaviour unchanged
 """
 
@@ -15,14 +16,17 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from deerflow.config.run_ownership_config import RunOwnershipConfig
 from deerflow.runtime import ORPHAN_RECOVERY_STOP_REASON, RunManager, RunStatus, ThreadOperationKind
+from deerflow.runtime.events.store.memory import MemoryRunEventStore
 from deerflow.runtime.runs.manager import CancelOutcome, ConflictError, _generate_worker_id
 from deerflow.runtime.runs.store.memory import MemoryRunStore
+from deerflow.runtime.runs.worker import RunContext, run_agent
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -153,6 +157,95 @@ async def test_reject_blocks_reentrant_same_thread_locally():
 
     with pytest.raises(ConflictError, match="already has an active run"):
         await manager.create_or_reject("thread-1", multitask_strategy="reject")
+
+
+# ---------------------------------------------------------------------------
+# create_or_reject — cross-worker idempotent reuse
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_peer_idempotent_reuse_does_not_block_thread_after_owner_completes():
+    """A peer's reuse handle must not stay behind as a local inflight record.
+
+    The peer never runs the task, so nothing on it would finalize or clean up
+    a registered copy: that copy keeps its admission-time status and rejects
+    every later admission for the thread until the worker restarts.
+    """
+    store = MemoryRunStore()
+    owner = _make_manager(store=store, worker_id="worker-a")
+    peer = _make_manager(store=store, worker_id="worker-b")
+    first = await owner.create_or_reject("thread-1", idempotency_key="scheduled-task:occurrence-1")
+    await owner.set_status(first.run_id, RunStatus.running)
+
+    reused = await peer.create_or_reject("thread-1", idempotency_key="scheduled-task:occurrence-1")
+
+    assert reused.run_id == first.run_id
+    assert reused.store_only is True
+    assert reused.idempotency_reused is True
+
+    await owner.set_status(first.run_id, RunStatus.success)
+    await owner.cleanup(first.run_id, delay=0)
+
+    assert await peer.has_inflight("thread-1") is False
+    hydrated = await peer.get(first.run_id)
+    assert hydrated is not None
+    assert hydrated.status == RunStatus.success
+    retried = await peer.create_or_reject("thread-1", idempotency_key="scheduled-task:occurrence-1")
+    assert retried.run_id == first.run_id
+    assert retried.status == RunStatus.success
+    follow_up = await peer.create_or_reject("thread-1")
+    assert follow_up.run_id != first.run_id
+
+
+@pytest.mark.anyio
+async def test_peer_idempotent_reuse_does_not_shield_crashed_owner_from_reconciliation():
+    """Reconciliation skips locally live records, so a reuse handle must not look like one."""
+    store = MemoryRunStore()
+    owner = _make_manager(store=store, worker_id="worker-a")
+    peer = _make_manager(store=store, worker_id="worker-b")
+    first = await owner.create_or_reject("thread-1", idempotency_key="mcp-task:task-1:1:0")
+    await owner.set_status(first.run_id, RunStatus.running)
+    await peer.create_or_reject("thread-1", idempotency_key="mcp-task:task-1:1:0")
+
+    # The owner crashes: its lease lapses past the grace window without renewal.
+    expired_lease = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
+    store._runs[first.run_id]["lease_expires_at"] = expired_lease
+
+    recovered = await peer.reconcile_orphaned_inflight_runs(error="owner expired")
+
+    assert [record.run_id for record in recovered] == [first.run_id]
+    stored = await store.get(first.run_id)
+    assert stored is not None
+    assert stored["status"] == "error"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("heartbeat_enabled", "expected_outcome", "expected_cancel_action"),
+    [(False, CancelOutcome.not_active_locally, None), (True, CancelOutcome.requested, "interrupt")],
+)
+async def test_peer_cancel_of_reused_run_leaves_live_owner_status_to_the_owner(heartbeat_enabled, expected_outcome, expected_cancel_action):
+    """A reuse handle must not route the peer's cancel through the local-owner path.
+
+    That path would mark the owner's still-running row ``interrupted`` from a
+    worker that has no task to stop, releasing the thread while the owner runs.
+    """
+    store = MemoryRunStore()
+    config = _lease_config(heartbeat_enabled=heartbeat_enabled)
+    owner = _make_manager(store=store, worker_id="worker-a", run_ownership_config=config)
+    peer = _make_manager(store=store, worker_id="worker-b", run_ownership_config=config)
+    first = await owner.create_or_reject("thread-1", idempotency_key="http-run:retry")
+    await owner.set_status(first.run_id, RunStatus.running)
+    await peer.create_or_reject("thread-1", idempotency_key="http-run:retry")
+
+    outcome = await peer.cancel(first.run_id)
+
+    assert outcome == expected_outcome
+    stored = await store.get(first.run_id)
+    assert stored is not None
+    assert stored["status"] == "running"
+    assert stored.get("cancel_action") == expected_cancel_action
 
 
 # ---------------------------------------------------------------------------
@@ -361,8 +454,8 @@ async def test_reconciliation_skips_active_lease_runs():
 
 
 @pytest.mark.anyio
-async def test_reconciliation_skips_candidate_when_owner_renews_lease_after_scan():
-    """A renewed lease between scan and claim must keep the run active."""
+async def test_reconciliation_claims_when_expired_owner_attempts_renewal_after_scan():
+    """An expired owner cannot revive its lease between scan and takeover."""
     store = MemoryRunStore()
     grace = 10
     expired_lease = (datetime.now(UTC) - timedelta(seconds=grace + 5)).isoformat()
@@ -384,7 +477,7 @@ async def test_reconciliation_skips_candidate_when_owner_renews_lease_after_scan
             owner_worker_id="worker-alive",
             lease_expires_at=renewed_lease,
         )
-        assert updated is True
+        assert updated is False
         return rows
 
     store.list_inflight_with_expired_lease = list_then_owner_renews
@@ -397,10 +490,10 @@ async def test_reconciliation_skips_candidate_when_owner_renews_lease_after_scan
         error="Gateway restarted before this run reached a durable final state.",
     )
 
-    assert recovered == []
+    assert [r.run_id for r in recovered] == ["race-run"]
     stored = await store.get("race-run")
-    assert stored["status"] == "running"
-    assert datetime.fromisoformat(stored["lease_expires_at"]) > datetime.now(UTC)
+    assert stored["status"] == "error"
+    assert stored["lease_expires_at"] == expired_lease
 
 
 @pytest.mark.anyio
@@ -879,6 +972,10 @@ async def test_transient_renewal_exception_before_deadline_keeps_run_alive():
         return await original_update_lease(*args, **kwargs)
 
     store.update_lease = fail_once_then_renew
+    # Keep the confirmed deadline inside the 30-second lease window. Renewal
+    # computes a fresh now+lease value; Windows' coarse clock can otherwise make
+    # two immediate samples identical and defeat the strict > below.
+    record.lease_expires_at = (datetime.now(UTC) + timedelta(seconds=10)).isoformat()
     original_expiry = record.lease_expires_at
 
     try:
@@ -975,7 +1072,6 @@ async def test_late_successful_renewal_still_fences_local_run():
     near_expiry = (datetime.now(UTC) + timedelta(milliseconds=50)).isoformat()
     record.lease_expires_at = near_expiry
     store._runs[record.run_id]["lease_expires_at"] = near_expiry
-    original_update_lease = store.update_lease
 
     async def renew_after_timeout_cancellation(*args, **kwargs):
         try:
@@ -984,7 +1080,10 @@ async def test_late_successful_renewal_still_fences_local_run():
             # Simulate a store operation that commits successfully despite the
             # caller's deadline cancellation.
             pass
-        return await original_update_lease(*args, **kwargs)
+        # Deliberately bypass the built-in Store's expiry guard to exercise
+        # the Manager against an unsafe/legacy Store's late positive result.
+        store._runs[args[0]]["lease_expires_at"] = kwargs["lease_expires_at"]
+        return True
 
     store.update_lease = renew_after_timeout_cancellation
 
@@ -1023,6 +1122,139 @@ async def test_heartbeat_skips_runs_not_owned_by_this_worker():
     stored = await store.get("other-worker-run")
     # Lease should be unchanged (other worker's run)
     assert stored["lease_expires_at"] == old_lease
+
+
+@pytest.mark.anyio
+async def test_staged_terminal_run_keeps_lease_through_worker_finalization():
+    """A worker finalizing a staged success must keep its lease renewed.
+
+    With an event store the worker stages the terminal status locally and
+    commits it only after its receipt and duration writes. The durable row
+    stays active meanwhile, so an unrenewed lease would let a peer reclaim
+    the successful run as an orphan ``error``.
+    """
+    config = _lease_config(lease_seconds=30, grace_seconds=0, heartbeat_enabled=True)
+    store = MemoryRunStore()
+    owner = _make_manager(store=store, worker_id="worker-a", run_ownership_config=config)
+    peer = _make_manager(store=store, worker_id="worker-b", run_ownership_config=config)
+    record = await owner.create_or_reject("thread-finalize")
+    bridge = SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock())
+    finalizing = asyncio.Event()
+    release = asyncio.Event()
+
+    class SlowReceiptEventStore(MemoryRunEventStore):
+        async def put_if_absent(self, **event):
+            if event["event_type"] == "run.delivery":
+                finalizing.set()
+                await release.wait()
+            return await super().put_if_absent(**event)
+
+    class FinishingAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, config, stream_mode, subgraphs
+            yield {"messages": []}
+
+    task = asyncio.create_task(
+        run_agent(
+            bridge,
+            owner,
+            record,
+            ctx=RunContext(checkpointer=None, event_store=SlowReceiptEventStore()),
+            agent_factory=lambda **_kwargs: FinishingAgent(),
+            graph_input={},
+            config={},
+        )
+    )
+    record.task = task
+
+    try:
+        await asyncio.wait_for(finalizing.wait(), timeout=1)
+        assert record.status == RunStatus.success
+        assert (await store.get(record.run_id))["status"] == "running"
+
+        # Shrink the confirmed lease so it lapses during the test; only a
+        # heartbeat renewal can keep the peer from claiming the row.
+        near_expiry = (datetime.now(UTC) + timedelta(milliseconds=50)).isoformat()
+        record.lease_expires_at = near_expiry
+        store._runs[record.run_id]["lease_expires_at"] = near_expiry
+        await owner._renew_leases()
+        await asyncio.sleep(0.1)
+
+        assert await peer.reconcile_orphaned_inflight_runs(error="orphaned") == []
+    finally:
+        release.set()
+        await asyncio.wait_for(task, timeout=1)
+
+    assert record.ownership_lost is False
+    assert record.terminal_commit_pending is False
+    assert (await store.get(record.run_id))["status"] == "success"
+
+
+@pytest.mark.anyio
+async def test_renewal_rejected_by_own_terminal_commit_releases_barrier():
+    """A renewal racing this worker's terminal commit must not fence the run."""
+    config = _lease_config(lease_seconds=30, heartbeat_enabled=True)
+    store = MemoryRunStore()
+    manager = _make_manager(store=store, worker_id="worker-a", run_ownership_config=config)
+    record = await manager.create_or_reject("thread-1")
+    record.task = asyncio.create_task(asyncio.sleep(3600))
+    record.terminal_commit_pending = True
+    await manager.set_status(record.run_id, RunStatus.success, persist=False)
+    # Only a Manager-owned operation supplies an attributable acknowledgment.
+    await manager.set_status_if_not_cancelled(record.run_id, RunStatus.success)
+
+    try:
+        await manager._renew_leases()
+
+        assert record.ownership_lost is False
+        assert record.terminal_commit_pending is False
+        assert record.status == RunStatus.success
+    finally:
+        record.task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await record.task
+
+
+@pytest.mark.anyio
+async def test_renewal_rejected_by_peer_fences_staged_terminal_run():
+    """A peer claim during finalization must fence the staged outcome."""
+    config = _lease_config(lease_seconds=30, heartbeat_enabled=True)
+    store = MemoryRunStore()
+    manager = _make_manager(store=store, worker_id="worker-a", run_ownership_config=config)
+    record = await manager.create_or_reject("thread-1")
+    record.task = asyncio.create_task(asyncio.sleep(3600))
+    record.terminal_commit_pending = True
+    await manager.set_status(record.run_id, RunStatus.success, persist=False)
+    store._runs[record.run_id]["owner_worker_id"] = "worker-b"
+
+    await manager._renew_leases()
+    await asyncio.sleep(0)
+
+    assert record.ownership_lost is True
+    assert record.task.cancelled()
+
+
+@pytest.mark.anyio
+async def test_fenced_staged_terminal_run_stops_renewing():
+    """Fencing ends the terminal-commit barrier, so its lease can lapse."""
+    config = _lease_config(lease_seconds=30, heartbeat_enabled=True)
+    store = MemoryRunStore()
+    manager = _make_manager(store=store, worker_id="worker-a", run_ownership_config=config)
+    record = await manager.create_or_reject("thread-1")
+    record.task = asyncio.create_task(asyncio.sleep(3600))
+    record.terminal_commit_pending = True
+    await manager.set_status(record.run_id, RunStatus.success, persist=False)
+    await manager._mark_ownership_lost(record, reason="Test fence", require_active=False)
+    store.update_lease = AsyncMock(wraps=store.update_lease)
+
+    try:
+        await manager._renew_leases()
+
+        store.update_lease.assert_not_awaited()
+        assert record.terminal_commit_pending is False
+    finally:
+        with pytest.raises(asyncio.CancelledError):
+            await record.task
 
 
 @pytest.mark.anyio
@@ -1205,6 +1437,97 @@ async def test_create_thread_operation_atomic_interrupt_claims_and_creates():
     # Old run must be interrupted in-store
     old_row = await store.get("run-old")
     assert old_row["status"] == "interrupted"
+
+
+@pytest.mark.anyio
+async def test_create_thread_operation_atomic_uses_one_change_position():
+    """One atomic thread operation advances the change cursor once.
+
+    ``runtime/AGENTS.md`` documents that an atomic thread operation uses one
+    position for its interrupted rows and its new row, with ``run_id``
+    ordering ties, and ``test_run_evidence_reader`` pins that for the SQL
+    store. The memory store must agree: it is the backend an install runs
+    whenever no durable database is configured. Advancing once per row splits
+    a single interrupt-and-replace into two positions in the
+    ``(change_seq, run_id)`` cursor extensions page with.
+    """
+    store = MemoryRunStore()
+    config = _lease_config()
+    expired_lease = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
+
+    await store.create_thread_operation_atomic(
+        run_id="run-old",
+        thread_id="thread-1",
+        owner_worker_id="w1",
+        lease_expires_at=expired_lease,
+        multitask_strategy="reject",
+        grace_seconds=config.grace_seconds,
+    )
+
+    new_row, claimed = await store.create_thread_operation_atomic(
+        run_id="run-new",
+        thread_id="thread-1",
+        owner_worker_id="w2",
+        lease_expires_at=(datetime.now(UTC) + timedelta(seconds=30)).isoformat(),
+        multitask_strategy="interrupt",
+        grace_seconds=config.grace_seconds,
+    )
+
+    assert [row["run_id"] for row in claimed] == ["run-old"]
+    assert claimed[0]["change_seq"] == new_row["change_seq"]
+
+    # The shared position is what a paging consumer observes: the interrupted
+    # row and its replacement surface under one cursor value, ordered by
+    # ``run_id``, exactly as the SQL store reports them.
+    changed = await store.list_changed(after_change_seq=-1, after_run_id="")
+    positions = {row["run_id"]: row["change_seq"] for row in changed}
+    assert positions["run-old"] == positions["run-new"]
+    assert [row["run_id"] for row in changed if row["change_seq"] == positions["run-new"]] == ["run-new", "run-old"]
+
+
+@pytest.mark.anyio
+async def test_create_thread_operation_atomic_rejection_consumes_no_change_position():
+    """A ``ConflictError``-rejected operation advances no change position.
+
+    ``create_thread_operation_atomic`` allocates its position only after the
+    raise-only candidate scan, so a rejected operation consumes nothing — the
+    memory-store counterpart of the SQL store's rollback leaving the clock
+    untouched. A consumed-but-unused position leaves no trace in the rows
+    themselves, so the assertion is on the position the next accepted
+    operation lands on. Hoisting the allocation above the scan keeps every
+    other test in this file green and shows up here as a gap.
+    """
+    store = MemoryRunStore()
+    config = _lease_config(grace_seconds=10)
+
+    accepted, _ = await store.create_thread_operation_atomic(
+        run_id="valid-lease-run",
+        thread_id="thread-1",
+        owner_worker_id="other-worker",
+        lease_expires_at=(datetime.now(UTC) + timedelta(seconds=30)).isoformat(),
+        multitask_strategy="reject",
+        grace_seconds=config.grace_seconds,
+    )
+
+    with pytest.raises(ConflictError, match="another worker"):
+        await store.create_thread_operation_atomic(
+            run_id="run-new",
+            thread_id="thread-1",
+            owner_worker_id="w2",
+            lease_expires_at=(datetime.now(UTC) + timedelta(seconds=30)).isoformat(),
+            multitask_strategy="interrupt",
+            grace_seconds=config.grace_seconds,
+        )
+
+    next_row, _ = await store.create_thread_operation_atomic(
+        run_id="run-after",
+        thread_id="thread-2",
+        owner_worker_id="w2",
+        lease_expires_at=(datetime.now(UTC) + timedelta(seconds=30)).isoformat(),
+        multitask_strategy="reject",
+        grace_seconds=config.grace_seconds,
+    )
+    assert next_row["change_seq"] == accepted["change_seq"] + 1
 
 
 @pytest.mark.anyio
@@ -1650,6 +1973,29 @@ async def test_cancel_takeover_from_crashed_worker():
 
 
 @pytest.mark.anyio
+async def test_cancel_takeover_marks_orphan_recovery_for_waiting_consumers():
+    """A crash takeover must carry the orphan-recovery stop reason.
+
+    The owner is presumed dead, so a cross-worker SSE/``wait`` consumer's only
+    liveness edge is the durable row: without the marker its heartbeat fallback
+    never fires and it waits forever for an END that no producer can publish.
+    """
+    store = MemoryRunStore()
+    grace = 10
+    expired_lease = (datetime.now(UTC) - timedelta(seconds=grace + 5)).isoformat()
+    await store.put("run-takeover-liveness", thread_id="t1", status="running", created_at=datetime.now(UTC).isoformat(), owner_worker_id="dead-worker", lease_expires_at=expired_lease)
+
+    manager = _make_manager(store=store, run_ownership_config=_lease_config(heartbeat_enabled=True, grace_seconds=grace))
+    outcome = await manager.cancel("run-takeover-liveness")
+    assert outcome == CancelOutcome.taken_over
+
+    row = await store.get("run-takeover-liveness")
+    assert row is not None
+    assert row["status"] == "error"
+    assert row["stop_reason"] == ORPHAN_RECOVERY_STOP_REASON
+
+
+@pytest.mark.anyio
 async def test_cancel_requests_active_lease_from_other_worker():
     """A cancel routed to a peer must durably notify the live owner."""
     store = MemoryRunStore()
@@ -1783,6 +2129,37 @@ async def test_local_owner_cancel_falls_back_when_durable_request_fails():
 
 
 @pytest.mark.anyio
+async def test_local_cancel_does_not_claim_unpersisted_terminal_status():
+    class FailingStatusStore(MemoryRunStore):
+        async def update_status(self, run_id, status, **kwargs):
+            if status == RunStatus.interrupted.value:
+                raise OSError("status store unavailable")
+            return await super().update_status(run_id, status, **kwargs)
+
+    store = FailingStatusStore()
+    manager = _make_manager(
+        store=store,
+        worker_id="worker-a",
+        run_ownership_config=_lease_config(heartbeat_enabled=True, lease_seconds=5),
+    )
+    record = await manager.create_or_reject("thread-1")
+    await manager.set_status(record.run_id, RunStatus.running)
+    record.task = asyncio.create_task(asyncio.sleep(3600))
+
+    try:
+        assert await manager.cancel(record.run_id) == CancelOutcome.cancelled
+        assert record.ownership_lost
+        assert record.status == RunStatus.error
+        assert record.terminal_commit_proof is None
+        assert record.terminal_status_persisted is False
+        assert (await store.get(record.run_id))["status"] == RunStatus.running.value
+    finally:
+        if not record.task.done():
+            record.task.cancel()
+        await asyncio.gather(record.task, return_exceptions=True)
+
+
+@pytest.mark.anyio
 async def test_owner_cancel_retry_on_peer_is_accepted():
     """A peer must treat the owner's interrupted status as an accepted cancel."""
     store = MemoryRunStore()
@@ -1800,6 +2177,71 @@ async def test_owner_cancel_retry_on_peer_is_accepted():
     assert stored is not None
     assert stored["status"] == "interrupted"
     assert stored["cancel_action"] == "rollback"
+
+
+@pytest.mark.anyio
+async def test_peer_rollback_after_owner_interrupt_is_rejected():
+    """A store-only rollback request must not report a durable acceptance that
+    never happened: the run was already cancelled with interrupt."""
+    store = MemoryRunStore()
+    config = _lease_config(heartbeat_enabled=True, lease_seconds=30)
+    owner = _make_manager(store=store, worker_id="worker-a", run_ownership_config=config)
+    peer = _make_manager(store=store, worker_id="worker-b", run_ownership_config=config)
+
+    record = await owner.create_or_reject("thread-1")
+    await owner.set_status(record.run_id, RunStatus.running)
+
+    assert await owner.cancel(record.run_id) == CancelOutcome.cancelled
+    assert await peer.cancel(record.run_id, action="rollback") == CancelOutcome.not_cancellable
+
+    stored = await store.get(record.run_id)
+    assert stored is not None
+    assert stored["status"] == "interrupted"
+    assert stored["cancel_action"] == "interrupt"
+
+
+@pytest.mark.anyio
+async def test_peer_rollback_retry_after_owner_rollback_stays_accepted():
+    """A rollback retry while the owner's rollback is finalizing keeps the
+    idempotent acceptance — the terminal error commit may still be pending."""
+    store = MemoryRunStore()
+    config = _lease_config(heartbeat_enabled=True, lease_seconds=30)
+    owner = _make_manager(store=store, worker_id="worker-a", run_ownership_config=config)
+    peer = _make_manager(store=store, worker_id="worker-b", run_ownership_config=config)
+
+    record = await owner.create_or_reject("thread-1")
+    await owner.set_status(record.run_id, RunStatus.running)
+
+    assert await owner.cancel(record.run_id, action="rollback") == CancelOutcome.cancelled
+    assert await peer.cancel(record.run_id, action="rollback") == CancelOutcome.requested
+
+    stored = await store.get(record.run_id)
+    assert stored is not None
+    assert stored["cancel_action"] == "rollback"
+
+
+@pytest.mark.anyio
+async def test_peer_rollback_on_interrupted_row_without_cancel_action_is_rejected():
+    """Interrupted rows with no recorded cancel action (graceful shutdown,
+    failed durable-write fallback) were not rollback-cancelled; fail closed."""
+    store = MemoryRunStore()
+    valid_lease = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
+    await store.put(
+        "run-shutdown",
+        thread_id="t1",
+        status="interrupted",
+        created_at=datetime.now(UTC).isoformat(),
+        owner_worker_id="alive-worker",
+        lease_expires_at=valid_lease,
+    )
+
+    manager = _make_manager(store=store, run_ownership_config=_lease_config(heartbeat_enabled=True))
+    assert await manager.cancel("run-shutdown", action="rollback") == CancelOutcome.not_cancellable
+    assert await manager.cancel("run-shutdown") == CancelOutcome.requested
+
+    stored = await store.get("run-shutdown")
+    assert stored is not None
+    assert stored["cancel_action"] is None
 
 
 @pytest.mark.anyio
@@ -1855,12 +2297,12 @@ async def test_cancel_takeover_race_owner_renewed_lease():
     # simulate the lease having been renewed.
     original = store.claim_for_takeover
 
-    async def race_lost(run_id, *, grace_seconds, error):
+    async def race_lost(run_id, *, grace_seconds, error, stop_reason=None):
         # Simulate a heartbeat renewal between the read and the write
         run = store._runs.get(run_id)
         if run and run["status"] in ("pending", "running"):
             run["lease_expires_at"] = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
-        return await original(run_id, grace_seconds=grace_seconds, error=error)
+        return await original(run_id, grace_seconds=grace_seconds, error=error, stop_reason=stop_reason)
 
     store.claim_for_takeover = race_lost
     manager = _make_manager(store=store, run_ownership_config=_lease_config(heartbeat_enabled=True, grace_seconds=grace))
@@ -2191,6 +2633,7 @@ async def test_heartbeat_cancels_task_on_lease_loss():
     # doesn't await).
     await asyncio.sleep(0)
     assert record.ownership_lost is True
+    assert record.terminal_status_persisted is False
     assert record.abort_event.is_set() is True
     assert record.task.cancelled()
 
@@ -2212,7 +2655,7 @@ async def test_cancel_returns_taken_over_when_peer_claims_during_local_cancel():
     # the race: in-memory cancel succeeds, but store write is blocked.
     original = store.update_status
 
-    async def race_update(run_id, status, *, error=None, stop_reason=None):
+    async def race_update(run_id, status, *, error=None, stop_reason=None, **kwargs):
         # Simulate peer takeover: flip to error before our write lands
         run = store._runs.get(run_id)
         if run and run["status"] == "running" and status == "interrupted":
@@ -2220,7 +2663,7 @@ async def test_cancel_returns_taken_over_when_peer_claims_during_local_cancel():
             run["error"] = "peer takeover"
             run["updated_at"] = datetime.now(UTC).isoformat()
             return False  # our write was blocked
-        return await original(run_id, status, error=error, stop_reason=stop_reason)
+        return await original(run_id, status, error=error, stop_reason=stop_reason, **kwargs)
 
     store.update_status = race_update
 
@@ -2289,6 +2732,41 @@ async def test_peer_reconciliation_fences_late_success_and_completion():
     assert record.status == RunStatus.error
     assert row["status"] == "error"
     assert row["error"] == "peer takeover"
+
+
+@pytest.mark.anyio
+async def test_peer_error_takeover_is_not_mistaken_for_local_error_commit():
+    store = MemoryRunStore()
+    config = _lease_config(heartbeat_enabled=True, grace_seconds=0)
+    owner = _make_manager(
+        store=store,
+        worker_id="worker-a",
+        run_ownership_config=config,
+    )
+    peer = _make_manager(
+        store=store,
+        worker_id="worker-b",
+        run_ownership_config=config,
+    )
+    record = await owner.create("thread-1")
+    await owner.set_status(record.run_id, RunStatus.running)
+    expired = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    record.lease_expires_at = expired
+    store._runs[record.run_id]["lease_expires_at"] = expired
+
+    recovered = await peer.reconcile_orphaned_inflight_runs(error="peer takeover")
+    assert [item.run_id for item in recovered] == [record.run_id]
+
+    await owner.set_status(
+        record.run_id,
+        RunStatus.error,
+        error="local failure",
+    )
+
+    row = await store.get(record.run_id)
+    assert row["error"] == "peer takeover"
+    assert record.ownership_lost is True
+    assert record.terminal_status_persisted is False
 
 
 @pytest.mark.anyio
@@ -2373,9 +2851,9 @@ async def test_cancel_claim_lost_to_terminal_returns_not_cancellable():
     # conditional UPDATE so it matches 0 rows.
     original = store.claim_for_takeover
 
-    async def race_claim(run_id, *, grace_seconds, error):
+    async def race_claim(run_id, *, grace_seconds, error, stop_reason=None):
         store._runs[run_id]["status"] = "success"
-        return await original(run_id, grace_seconds=grace_seconds, error=error)
+        return await original(run_id, grace_seconds=grace_seconds, error=error, stop_reason=stop_reason)
 
     store.claim_for_takeover = race_claim
 
@@ -2405,10 +2883,10 @@ async def test_cancel_claim_lost_to_takeover_returns_taken_over():
     # UPDATE so it matches 0 rows (peer already took it over).
     original = store.claim_for_takeover
 
-    async def race_takeover(run_id, *, grace_seconds, error):
+    async def race_takeover(run_id, *, grace_seconds, error, stop_reason=None):
         store._runs[run_id]["status"] = "error"
         store._runs[run_id]["error"] = "peer claim"
-        return await original(run_id, grace_seconds=grace_seconds, error=error)
+        return await original(run_id, grace_seconds=grace_seconds, error=error, stop_reason=stop_reason)
 
     store.claim_for_takeover = race_takeover
 
@@ -2441,3 +2919,132 @@ def test_compute_retry_after_normal():
     assert val is not None
     # lease_expires_at is ~45s from now + grace_seconds 10 = ~55, within reason
     assert 40 <= val <= 65
+
+
+@pytest.mark.anyio
+async def test_cancellation_during_terminal_receipt_cannot_commit_staged_success():
+    config = _lease_config(heartbeat_enabled=True)
+    store = MemoryRunStore()
+    manager = _make_manager(store=store, run_ownership_config=config)
+    record = await manager.create_or_reject("late-cancel")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class ReceiptStore(MemoryRunEventStore):
+        async def put_if_absent(self, **event):
+            if event["event_type"] == "run.delivery":
+                entered.set()
+                await release.wait()
+            return await super().put_if_absent(**event)
+
+    class Agent:
+        async def astream(self, *args, **kwargs):
+            yield {"messages": []}
+
+    bridge = SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock())
+    record.task = asyncio.create_task(run_agent(bridge, manager, record, ctx=RunContext(checkpointer=None, event_store=ReceiptStore()), agent_factory=lambda **kwargs: Agent(), graph_input={}, config={}))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert record.status == RunStatus.success
+        assert await store.request_cancel(record.run_id, action="interrupt") == "interrupt"
+        await manager._renew_leases()
+        assert record.abort_event.is_set()
+        release.set()
+        await asyncio.wait_for(record.task, 1)
+        assert not record.ownership_lost
+        assert record.status == RunStatus.interrupted
+        assert (await store.get(record.run_id))["status"] == "interrupted"
+        bridge.publish_end.assert_awaited_once()
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(record.task, return_exceptions=True), 1)
+
+
+# ---------------------------------------------------------------------------
+# Assembly evidence publication under lease ownership
+# ---------------------------------------------------------------------------
+
+
+def _evidence(record) -> dict:
+    return {"run_id": record.run_id, "thread_id": record.thread_id, "version": "v1"}
+
+
+@pytest.mark.anyio
+async def test_assembly_evidence_after_peer_takeover_fences_instead_of_reviving_row():
+    """A heartbeat owner must not rewrite a row a peer already reclaimed."""
+    from deerflow.runtime.assembly_evidence import EVIDENCE_KEY
+
+    store = MemoryRunStore()
+    config = _lease_config(heartbeat_enabled=True, grace_seconds=1)
+    owner = _make_manager(store=store, run_ownership_config=config, worker_id="worker-a")
+    peer = _make_manager(store=store, run_ownership_config=config, worker_id="worker-b")
+    record = await owner.create_or_reject("thread-1")
+    await owner.set_status(record.run_id, RunStatus.running)
+    # The peer sees an expired lease that the owner still believes is live.
+    store._runs[record.run_id]["lease_expires_at"] = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+    assert [r.run_id for r in await peer.reconcile_orphaned_inflight_runs(error="reclaimed", stop_reason=ORPHAN_RECOVERY_STOP_REASON)] == [record.run_id]
+    reclaimed = dict(store._runs[record.run_id])
+
+    with pytest.raises(RuntimeError, match="assembly evidence"):
+        await owner.record_assembly_evidence(record.run_id, _evidence(record))
+
+    assert store._runs[record.run_id] == reclaimed
+    assert record.ownership_lost
+    assert EVIDENCE_KEY not in record.metadata
+
+
+@pytest.mark.anyio
+async def test_assembly_evidence_is_merged_without_rewriting_the_owned_row():
+    from deerflow.runtime.assembly_evidence import EVIDENCE_KEY
+
+    store = MemoryRunStore()
+    manager = _make_manager(store=store, run_ownership_config=_lease_config(heartbeat_enabled=True), worker_id="worker-a")
+    record = await manager.create_or_reject("thread-1", metadata={"kept": True})
+    await manager.set_status(record.run_id, RunStatus.running)
+    original_put = store.put
+    store.put = AsyncMock(wraps=original_put)
+
+    await manager.record_assembly_evidence(record.run_id, _evidence(record))
+
+    store.put.assert_not_awaited()
+
+    row = await store.get(record.run_id)
+    assert row["metadata"] == {"kept": True, EVIDENCE_KEY: _evidence(record)}
+    assert row["status"] == "running"
+    assert not record.ownership_lost
+
+
+@pytest.mark.anyio
+async def test_assembly_evidence_fails_closed_on_store_without_owned_metadata_merge():
+    from deerflow.runtime.assembly_evidence import EVIDENCE_KEY
+    from deerflow.runtime.runs.store.base import RunStore
+
+    class LegacyHeartbeatStore(MemoryRunStore):
+        merge_owned_metadata = RunStore.merge_owned_metadata
+
+    store = LegacyHeartbeatStore()
+    manager = _make_manager(store=store, run_ownership_config=_lease_config(heartbeat_enabled=True), worker_id="worker-a")
+    record = await manager.create_or_reject("thread-1")
+    # A full snapshot cannot carry the owner/lease conditions.
+    store.put = AsyncMock()
+
+    with pytest.raises(RuntimeError, match="assembly evidence"):
+        await manager.record_assembly_evidence(record.run_id, _evidence(record))
+
+    store.put.assert_not_awaited()
+
+    assert EVIDENCE_KEY not in (await store.get(record.run_id))["metadata"]
+    assert EVIDENCE_KEY not in record.metadata
+
+
+@pytest.mark.anyio
+async def test_assembly_evidence_is_refused_after_local_fence():
+    store = MemoryRunStore()
+    manager = _make_manager(store=store, run_ownership_config=_lease_config(heartbeat_enabled=True), worker_id="worker-a")
+    record = await manager.create_or_reject("thread-1")
+    await manager.set_status(record.run_id, RunStatus.running)
+    assert await manager._mark_ownership_lost(record, reason="lease expired")
+    store.merge_owned_metadata = AsyncMock(side_effect=AssertionError("a fenced worker must not write"))
+    store.put = AsyncMock(side_effect=AssertionError("a fenced worker must not write"))
+
+    with pytest.raises(RuntimeError, match="lost lease ownership"):
+        await manager.record_assembly_evidence(record.run_id, _evidence(record))

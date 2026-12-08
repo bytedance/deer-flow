@@ -242,12 +242,17 @@ def test_user_response_system_role_literal():
     assert resp.system_role == "user"
 
 
-def test_user_response_rejects_invalid_role():
-    """UserResponse should reject invalid system_role values."""
+def test_user_response_accepts_configured_custom_role():
+    """Custom roles are representable end-to-end (RFC #4063 gap 2): the DB
+    column is a plain string and the RBAC provider accepts arbitrary
+    configured role names, so the API model must not pin admin/user. Whether
+    a role is assignable is the admin API's contract (validated against the
+    provider's configured roles), not the model's."""
     from app.gateway.auth.models import UserResponse
 
-    with pytest.raises(ValidationError):
-        UserResponse(id="1", email="a@b.com", system_role="superadmin")
+    response = UserResponse(id="1", email="a@b.com", system_role="guest")
+
+    assert response.system_role == "guest"
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -969,6 +974,54 @@ def test_change_password_reissues_access_and_csrf_in_lockstep_when_preference_ch
     assert "secure" in csrf_cookies[0]
     assert "max-age=604800" in access_cookies[0]
     assert "max-age=604800" in csrf_cookies[0]
+
+
+def test_change_password_new_email_registered_after_the_precheck_is_400(monkeypatch):
+    """An address registered between the uniqueness pre-check and the write is a 400, not a 500.
+
+    The route checks the new email, then hashes the password before it writes,
+    so a concurrent /register of the same address can commit first. The
+    unique index then rejects the update, and nothing about the account changes.
+    """
+    from app.gateway.deps import get_local_provider
+
+    _setup_config()
+    client = TestClient(_make_auth_app(), base_url="https://deerflow.example")
+    email = _unique_email("change-password-race")
+    new_email = _unique_email("change-password-race-target")
+    client.post("/api/v1/auth/register", json={"email": email, "password": "Tr0ub4dor3a"})
+    client.post("/api/v1/auth/login/local", data={"username": email, "password": "Tr0ub4dor3a"})
+    csrf_token = client.cookies.get("csrf_token")
+
+    provider = get_local_provider()
+    precheck = provider.get_user_by_email
+    prechecked: list[str] = []
+
+    async def precheck_then_concurrent_register(address: str):
+        found = await precheck(address)
+        prechecked.append(address)
+        await provider.create_user(email=address, password="Rac1ngSignupPwd!", system_role="user")
+        return found
+
+    monkeypatch.setattr(provider, "get_user_by_email", precheck_then_concurrent_register)
+    resp = client.post(
+        "/api/v1/auth/change-password",
+        json={"current_password": "Tr0ub4dor3a", "new_password": "An0therStrongPwd!", "new_email": new_email},
+        headers={"X-CSRF-Token": csrf_token},
+    )
+    monkeypatch.undo()
+
+    assert prechecked == [new_email]
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"]["code"] == AuthErrorCode.EMAIL_ALREADY_EXISTS
+    # Nothing was written: the session still works, the email is unchanged,
+    # and only the old password logs in.
+    me = client.get("/api/v1/auth/me")
+    assert me.status_code == 200
+    assert me.json()["email"] == email
+    fresh = TestClient(_make_auth_app(), base_url="https://deerflow.example")
+    assert fresh.post("/api/v1/auth/login/local", data={"username": email, "password": "Tr0ub4dor3a"}).status_code == 200
+    assert fresh.post("/api/v1/auth/login/local", data={"username": email, "password": "An0therStrongPwd!"}).status_code == 401
 
 
 def test_initialize_remember_me_false_keeps_access_and_csrf_session_only():

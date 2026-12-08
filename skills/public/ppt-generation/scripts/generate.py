@@ -1,8 +1,9 @@
 import json
 import os
+import sys
 from io import BytesIO
 
-from PIL import Image
+from PIL import Image, ImageOps
 from pptx import Presentation
 from pptx.util import Inches
 
@@ -53,15 +54,21 @@ def generate_ppt(
 
     for i, image_path in enumerate(slide_images):
         if not os.path.exists(image_path):
-            return f"Error: Slide image not found: {image_path}"
+            # Raising keeps the caller from mistaking a status string for a
+            # presentation that was written.
+            raise FileNotFoundError(f"Slide image not found: {image_path}")
 
         # Add a blank slide
         slide = prs.slides.add_slide(blank_layout)
 
         # Load and process image
         with Image.open(image_path) as img:
-            # Convert to RGB if necessary (for PNG with transparency)
-            if img.mode in ("RGBA", "P"):
+            img = ImageOps.exif_transpose(img)
+            image_format = "JPEG"
+            if "A" in img.getbands() or "transparency" in img.info:
+                img = img.convert("RGBA")
+                image_format = "PNG"
+            elif img.mode == "P":
                 img = img.convert("RGB")
 
             # Calculate dimensions to fill slide while maintaining aspect ratio
@@ -88,12 +95,16 @@ def generate_ppt(
 
             # Save processed image to bytes
             img_bytes = BytesIO()
-            img.save(img_bytes, format="JPEG", quality=95)
+            img.save(img_bytes, format=image_format, quality=95)
             img_bytes.seek(0)
 
             # Add image to slide
             slide.shapes.add_picture(
-                img_bytes, left, top, Inches(new_width_emu / 914400), Inches(new_height_emu / 914400)
+                img_bytes,
+                left,
+                top,
+                Inches(new_width_emu / 914400),
+                Inches(new_height_emu / 914400),
             )
 
         # Add speaker notes if available in plan
@@ -158,4 +169,5 @@ if __name__ == "__main__":
             )
         )
     except Exception as e:
-        print(f"Error while generating presentation: {e}")
+        print(f"Error while generating presentation: {e}", file=sys.stderr)
+        sys.exit(1)

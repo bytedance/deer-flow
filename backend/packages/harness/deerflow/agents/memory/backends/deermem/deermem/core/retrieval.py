@@ -1,7 +1,7 @@
 """FTS5-based retrieval engine for DeerMem.
 
 Provides BM25 full-text search over stored facts with:
-- jieba Chinese tokenization (optional, falls back to whitespace)
+- jieba Chinese tokenization (optional, falls back to CJK character bigrams)
 - FTS5 MATCH syntax support (AND/OR/NOT/phrase/prefix) with fallback
 - Time-decay + confidence-weighted ranking
 - Category filtering
@@ -14,15 +14,21 @@ without importing storage and creating a circular dependency.
 
 from __future__ import annotations
 
+import heapq
 import json
 import logging
 import math
 import re
 import sqlite3
 import threading
+from collections.abc import Iterator
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from .paths import retrieval_index_directory
+from .relevance import cjk_token
 
 logger = logging.getLogger(__name__)
 
@@ -49,13 +55,33 @@ except ImportError:
     _jieba_available = False
 
 
+# Capturing group so ``re.split`` keeps the CJK runs it separates on.
+_CJK_RUN_RE = re.compile(r"([\u3400-\u4dbf\u4e00-\u9fff]+)")
+
+
 def _tokenize(text: str) -> list[str]:
-    """Tokenize text: jieba for Chinese, whitespace split for English."""
+    """Tokenize text: jieba for Chinese, CJK bigrams otherwise.
+
+    Without jieba, whitespace-delimited words are kept verbatim except for
+    their CJK runs, which are split into character bigrams with the same
+    ``relevance.cjk_token`` strategy the relevance ranker uses.  Indexing and
+    querying share this function, so unsegmented Chinese text stays matchable
+    in the default (dependency-free) install.
+    """
     if not text or not text.strip():
         return []
     if _jieba_available:
         return [t for t in jieba.cut(text) if t.strip()]
-    return [t for t in text.split() if t.strip()]
+    tokens: list[str] = []
+    for word in text.split():
+        for part in _CJK_RUN_RE.split(word):
+            if not part:
+                continue
+            if _CJK_RUN_RE.fullmatch(part):
+                tokens.extend(cjk_token(part))
+            else:
+                tokens.append(part)
+    return tokens
 
 
 # ── FTS5 query preprocessing ──────────────────────────────────────────
@@ -73,15 +99,86 @@ def _is_advanced_query(query: str) -> bool:
     return bool(_FTS5_ADVANCED_RE.search(query))
 
 
+def _quote_fallback_token(token: str) -> str:
+    """Quote one token for the OR query, prefixing single CJK characters.
+
+    The fallback index stores CJK runs as character bigrams, so a one-character
+    query (``重``) has no equal token to match.  ``"重"*`` is an FTS5 prefix
+    phrase: it matches every indexed token that *starts with* that character,
+    which covers the bigram ``重试`` and still matches a standalone ``重`` token
+    when the content held an isolated single character.  It does not reach a
+    character that only occurs later inside a bigram, so ``务`` does not match
+    the ``任务`` token; that residual gap is accepted instead of widening the
+    prefix.  Multi-character tokens keep the plain quoted phrase so their
+    semantics do not change.  Double quotes inside a token are the FTS5 escape
+    sequence for a literal quote.
+    """
+    escaped = token.replace(chr(34), chr(34) * 2)
+    if len(token) == 1 and _CJK_RUN_RE.fullmatch(token):
+        return f'"{escaped}"*'
+    return f'"{escaped}"'
+
+
+# SQLite reports a malformed FTS5 MATCH expression as ``OperationalError``
+# (SQLITE_ERROR), the same exception type it uses for environment failures such
+# as "database is locked" or "disk I/O error". The exception type therefore
+# cannot decide whether a tokenized retry is safe; only the parser messages can.
+_QUERY_SYNTAX_ERROR_MESSAGES = (
+    "fts5: syntax error",
+    "unterminated string",
+    "unknown special query",
+)
+
+# Columns of the derived index. ``no such column`` is ambiguous: an advanced
+# query can reference an unknown column (``typo:alpha``), but the same message
+# also means the index schema drifted away from what this code inserts and
+# selects. Only a missing *schema* column is an index failure; a missing query
+# column still downgrades to the tokenized retry.
+_INDEX_SCHEMA_COLUMNS = frozenset(
+    {
+        "doc_id",
+        "content",
+        "raw_content",
+        "category",
+        "scope_user",
+        "scope_agent",
+        "created_at",
+        "confidence",
+        "source",
+        "fact_json",
+    }
+)
+# The reported name is not limited to ASCII identifiers: SQLite echoes whatever
+# the query wrote, so ``城市:上海`` reports ``no such column: 城市`` and
+# ``123abc:term`` reports a digit-leading name. Capture the whole name after any
+# table qualifier and let the schema set -- not the character set -- decide
+# whether this is drift or a malformed query.
+_NO_SUCH_COLUMN_RE = re.compile(r"no such column: (?:[^.\s]+\.)*(.+?)\s*$")
+
+
+def _missing_column(error: sqlite3.OperationalError) -> str | None:
+    """Return the column named by a ``no such column`` error, if any."""
+    match = _NO_SUCH_COLUMN_RE.search(str(error))
+    return match.group(1).lower() if match else None
+
+
+def _is_fts5_syntax_error(error: sqlite3.OperationalError) -> bool:
+    """Whether the query text, not the index, caused the SQLite error."""
+    message = str(error).lower()
+    if any(marker in message for marker in _QUERY_SYNTAX_ERROR_MESSAGES):
+        return True
+    missing = _missing_column(error)
+    return missing is not None and missing not in _INDEX_SCHEMA_COLUMNS
+
+
 def _build_fallback_query(query: str) -> str:
     """Convert natural-language query to FTS5 OR query (fallback strategy)."""
     tokens = [token for token in _tokenize(query) if any(char.isalnum() for char in token)]
     if not tokens:
         return ""
     # Quote each token so punctuation in natural-language input cannot become
-    # an FTS5 operator or syntax error. Double quotes inside a token are the
-    # FTS5 escape sequence for a literal quote.
-    return " OR ".join(f'"{token.replace(chr(34), chr(34) * 2)}"' for token in tokens)
+    # an FTS5 operator or syntax error.
+    return " OR ".join(_quote_fallback_token(token) for token in tokens)
 
 
 # ── Core retrieval engine ─────────────────────────────────────────────
@@ -95,6 +192,7 @@ class FTS5Retrieval:
       2. Natural language -> jieba tokenize + OR join
       3. Syntax error -> fall back to tokenized OR query
       4. Still fails -> return empty
+      5. Index errors (locked, I/O, unusable) -> propagate, never empty
 
     Ranking:
       BM25 score × time_decay + confidence × 0.2
@@ -146,13 +244,15 @@ class FTS5Retrieval:
     # ── Index operations ───────────────────────────────────────────────
 
     def _preprocess_content(self, content: str) -> str:
-        """Preprocess content for indexing: jieba tokenize for Chinese."""
+        """Preprocess content for indexing: segment CJK so queries can match.
+
+        Must stay aligned with the query side (``_build_fallback_query``); both
+        go through ``_tokenize`` so index and query agree on Chinese without
+        jieba.
+        """
         if not content:
             return ""
-        if _jieba_available:
-            tokens = _tokenize(content)
-            return " ".join(tokens)
-        return content
+        return " ".join(_tokenize(content))
 
     def _row_from_document(self, document: dict[str, Any]) -> tuple[Any, ...]:
         now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
@@ -318,6 +418,15 @@ class FTS5Retrieval:
 
         Returns list of fact dicts (id, content, category, confidence,
         createdAt, source, score, bm25_score) sorted by relevance.
+
+        An empty list means no match, or an empty/invalid request; an index
+        failure raises instead of returning an empty result.
+
+        Raises:
+            sqlite3.DatabaseError: the index is unavailable (locked, corrupt,
+                or schema drift); a locked or drifted index raises the
+                ``sqlite3.OperationalError`` subtype, corruption raises the
+                broader base class.
         """
         import time
 
@@ -347,7 +456,27 @@ class FTS5Retrieval:
         )
 
         # Try search
-        results = self._execute_search(fts5_query, scope_user, scope_agent, category, top_k)
+        try:
+            results = self._execute_search(fts5_query, scope_user, scope_agent, category, top_k)
+        except sqlite3.OperationalError as e:
+            # A missing schema column is ambiguous on an advanced query: SQLite
+            # reports an unknown field filter (``notes.category:alpha``) the same
+            # way as a stale index, and stripping the qualifier leaves a name that
+            # is a real index column. Try the tokenized form first; a genuinely
+            # missing column fails that retry too, and its error is what surfaces.
+            missing = _missing_column(e)
+            fallback = _build_fallback_query(query) if strategy == "advanced" else ""
+            if missing is None or not fallback or fallback == fts5_query:
+                raise
+            logger.debug(
+                "FTS5Retrieval.search: missing column %r may be a query field, retrying with tokenized fts5_query=%r",
+                missing,
+                fallback,
+            )
+            results = self._execute_search(fallback, scope_user, scope_agent, category, top_k)
+            if results is None:
+                return []
+            return results
         if results is not None:
             logger.debug(
                 "FTS5Retrieval.search: strategy=%r returned %d results in %.1fms",
@@ -385,7 +514,15 @@ class FTS5Retrieval:
         category: str | None,
         top_k: int,
     ) -> list[dict[str, Any]] | None:
-        """Execute FTS5 query. Return None on syntax error."""
+        """Execute FTS5 query. Return None on syntax error; other SQLite errors propagate.
+
+        Raises:
+            sqlite3.DatabaseError: the derived index cannot answer -- locked,
+                unreadable, or its schema no longer matches this code. Locked
+                or drifted indexes raise the ``sqlite3.OperationalError``
+                subtype; corruption raises the broader base class. Only the
+                caller decides whether to log and fall back to canonical facts.
+        """
         if not fts5_query:
             return []
 
@@ -404,6 +541,7 @@ class FTS5Retrieval:
 
         where_clause = " AND ".join(conditions)
 
+        # Stable heap selection uses this BM25 order to break composite score ties.
         sql = f"""
             SELECT doc_id, content, raw_content, category, scope_user, scope_agent,
                    created_at, confidence, source, fact_json,
@@ -411,20 +549,40 @@ class FTS5Retrieval:
             FROM memory_fts
             WHERE {where_clause}
             ORDER BY bm25_score
-            LIMIT ?
         """
-        params.append(top_k * 2)
+
+        matched_count = 0
+
+        def score_matches(cursor: sqlite3.Cursor) -> Iterator[tuple[float, sqlite3.Row]]:
+            nonlocal matched_count
+            for row in cursor:
+                matched_count += 1
+                score = self._compute_final_score(bm25_score=-row["bm25_score"], confidence=row["confidence"], created_at=row["created_at"])
+                yield score, row
 
         with self._lock:
             try:
-                conn = self._conn
-                rows = conn.execute(sql, params).fetchall()
+                # Hold the shared connection lock through cursor iteration and
+                # composite scoring of every match. The heap bounds retained
+                # rows, while lock time grows with the match count.
+                with closing(self._conn.execute(sql, params)) as cursor:
+                    cursor.row_factory = sqlite3.Row
+                    rows = heapq.nlargest(top_k, score_matches(cursor), key=lambda item: item[0])
             except sqlite3.OperationalError as e:
-                logger.debug("FTS5 query syntax error: %s (query: %s)", e, fts5_query)
-                return None
+                # Only a malformed MATCH expression may downgrade to the tokenized
+                # retry. A locked, broken, or drifted index must not masquerade as
+                # "no matching memory"; raise it and let the caller log once and
+                # fall back to canonical Markdown facts.
+                if _is_fts5_syntax_error(e):
+                    logger.debug("FTS5 query syntax error: %s (query: %s)", e, fts5_query)
+                    return None
+                missing = _missing_column(e)
+                if missing is not None:
+                    raise sqlite3.OperationalError(f"FTS5 retrieval index schema is stale (missing column {missing!r}); rebuild the index: {e}") from e
+                raise
 
         results: list[dict[str, Any]] = []
-        for row in rows:
+        for score, row in rows:
             (
                 doc_id,
                 indexed_content,
@@ -438,12 +596,6 @@ class FTS5Retrieval:
                 fact_json,
                 bm25_score,
             ) = row
-
-            score = self._compute_final_score(
-                bm25_score=-bm25_score,  # FTS5 returns negative
-                confidence=confidence,
-                created_at=created_at,
-            )
 
             fact: dict[str, Any] = {}
             if fact_json:
@@ -464,17 +616,17 @@ class FTS5Retrieval:
             results.append(fact)
 
         logger.debug(
-            "FTS5 raw SQL: fts5_query=%r scope_user=%r scope_agent=%r category=%r -> %d rows. bm25 raw: %s",
+            "FTS5 composite top-k: fts5_query=%r scope_user=%r scope_agent=%r category=%r matched=%d retained=%d bm25=%s",
             fts5_query,
             scope_user,
             scope_agent,
             category,
+            matched_count,
             len(rows),
             [(r["id"], r["bm25_score"]) for r in results[:10]],
         )
 
-        results.sort(key=lambda r: r["score"], reverse=True)
-        return results[:top_k]
+        return results
 
     def _compute_final_score(
         self,
@@ -578,11 +730,13 @@ class FTS5RetrievalAdapter:
         payload = dict(fact)
         payload["scope"] = {"userId": scope.get("userId"), "agentName": scope.get("agentName")}
         source = payload.get("source")
+        confidence = payload.get("confidence")
         return {
             "fact_id": self._document_id(fact_id, scope),
             "content": content,
             "category": str(payload.get("category") or "context"),
-            "confidence": float(payload.get("confidence") or 0.5),
+            # 0.0 is a persisted confidence storage._normalize_fact accepts; only unset/null defaults.
+            "confidence": 0.5 if confidence is None else float(confidence),
             "created_at": payload.get("createdAt") if isinstance(payload.get("createdAt"), str) else None,
             "scope_user": scope_user,
             "scope_agent": scope_agent,
@@ -615,6 +769,18 @@ class FTS5RetrievalAdapter:
         mode: str,
         filters: dict[str, Any] | None,
     ) -> list[dict[str, Any]]:
+        """Search the derived index for facts visible in ``scopes``.
+
+        Returns ``[]`` only for a genuine miss or an empty/invalid request.
+
+        Raises:
+            sqlite3.DatabaseError: the index cannot answer (locked, corrupt,
+                or schema drift); a locked or drifted index raises the
+                ``sqlite3.OperationalError`` subtype, corruption raises the
+                broader base class. Callers must not present that as
+                "no memory"; DeerMem logs it and falls back to canonical
+                Markdown facts.
+        """
         if not query.strip() or top_k <= 0:
             return []
         if mode not in {"hybrid", "fts5", "lexical"}:
@@ -673,19 +839,23 @@ def create_fts5_retrieval(config: Any) -> FTS5RetrievalAdapter | None:
 
     Standalone ``DeerMem`` instances with no configured storage root use an
     in-memory index. The host factory always injects an absolute storage root,
-    so normal Gateway instances persist the rebuildable index below it.
+    so normal Gateway instances persist the rebuildable index below it, or at
+    ``retrieval_index_path`` when the operator keeps it off a shared volume.
+    Corruption recovery below deletes only that index's own files.
     """
-    storage_path = str(getattr(config, "storage_path", "") or "")
-    if not storage_path:
+    index_dir = retrieval_index_directory(getattr(config, "storage_path", ""), getattr(config, "retrieval_index_path", ""))
+    if index_dir is None:
         db_path: str | Path = ":memory:"
     else:
-        index_dir = Path(storage_path) / ".retrieval"
         index_dir.mkdir(parents=True, exist_ok=True)
         db_path = index_dir / "memory-fts5.sqlite3"
     try:
         return FTS5RetrievalAdapter(db_path)
     except sqlite3.DatabaseError as exc:
-        if db_path == ":memory:":
+        # Busy/locked, permissions, I/O and unavailable FTS5 are not evidence
+        # of corruption. Extended SQLite codes retain the primary low byte.
+        error_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+        if db_path == ":memory:" or error_code not in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
             logger.warning("SQLite FTS5 is unavailable; DeerMem will use substring retrieval: %s", exc)
             return None
 

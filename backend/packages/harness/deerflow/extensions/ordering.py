@@ -76,13 +76,90 @@ def core_ordering_constraints() -> tuple[OrderingConstraint, ...]:
     reported an empty sequence while iteration yielded the real constraints.
     Deferring the call instead of faking the value keeps one answer.
     """
+    from deerflow.agents.middlewares.artifact_resolution_middleware import ArtifactResolutionMiddleware
+    from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
+    from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
+    from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
+    from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+    from deerflow.agents.middlewares.run_input_middleware import RunInputReplanMiddleware
+    from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+    from deerflow.agents.middlewares.sandbox_audit_middleware import SandboxAuditMiddleware
+    from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
+    from deerflow.agents.middlewares.todo_middleware import TodoMiddleware
+    from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
+    from deerflow.agents.middlewares.token_usage_middleware import CompletedSubagentUsageMiddleware, TokenUsageMiddleware
     from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
     from deerflow.agents.middlewares.tool_progress_middleware import ToolProgressMiddleware
+    from deerflow.agents.middlewares.tool_receipt_middleware import ToolReceiptMiddleware
+    from deerflow.guardrails.middleware import GuardrailMiddleware
 
     return (
         OrderingConstraint(
             outer=ToolProgressMiddleware,
             inner=ToolErrorHandlingMiddleware,
             reason=("ToolProgressMiddleware reads deerflow_tool_meta in _update_state_from_result, so its wrap_tool_call chain must enclose the ToolErrorHandlingMiddleware step that stamps it"),
+        ),
+        OrderingConstraint(
+            outer=ToolReceiptMiddleware,
+            inner=ToolErrorHandlingMiddleware,
+            reason=("ToolReceiptMiddleware reads the deerflow_tool_meta status stamped by ToolErrorHandlingMiddleware when building each receipt, so its wrap_tool_call chain must enclose the stamping step"),
+        ),
+        *(
+            OrderingConstraint(
+                outer=ToolReceiptMiddleware,
+                inner=short_circuiter,
+                reason=(f"{short_circuiter.__name__} can return or rebuild a ToolMessage without invoking its handler; ToolReceiptMiddleware must wrap it or those results never get a receipt and the ledger silently gaps"),
+            )
+            for short_circuiter in (
+                ArtifactResolutionMiddleware,
+                GuardrailMiddleware,
+                SandboxAuditMiddleware,
+                ReadBeforeWriteMiddleware,
+                ToolProgressMiddleware,
+            )
+        ),
+        *(
+            OrderingConstraint(
+                outer=ArtifactResolutionMiddleware,
+                inner=policy,
+                reason="Artifact handles must resolve before argument-sensitive authorization, audit, write and progress policies inspect the call",
+            )
+            for policy in (GuardrailMiddleware, SandboxAuditMiddleware, ReadBeforeWriteMiddleware, ToolProgressMiddleware)
+        ),
+        *(
+            OrderingConstraint(
+                outer=downstream_after_model,
+                inner=RunInputReplanMiddleware,
+                reason=(
+                    "after_model runs in reverse order; RunInputReplanMiddleware must discard obsolete tool calls before downstream guards record unexecuted delegations, todo reminders, token attribution, loop history, or subagent limits"
+                ),
+            )
+            for downstream_after_model in (
+                DurableContextMiddleware,
+                TodoMiddleware,
+                TokenUsageMiddleware,
+                LoopDetectionMiddleware,
+                SubagentLimitMiddleware,
+            )
+        ),
+        OrderingConstraint(
+            outer=RunInputReplanMiddleware,
+            inner=TokenBudgetMiddleware,
+            reason=("after_model runs in reverse order; TokenBudgetMiddleware must charge billable tokens and enforce token_capped before RunInputReplanMiddleware jumps back to the model"),
+        ),
+        OrderingConstraint(
+            outer=RunInputReplanMiddleware,
+            inner=CompletedSubagentUsageMiddleware,
+            reason=("after_model runs in reverse order; CompletedSubagentUsageMiddleware must backfill completed child usage before RunInputReplanMiddleware jumps back to the model"),
+        ),
+        OrderingConstraint(
+            outer=RunInputReplanMiddleware,
+            inner=ModelLengthFinishReasonMiddleware,
+            reason=("after_model runs in reverse order; ModelLengthFinishReasonMiddleware must clear tool_calls and stamp model_length_capped before RunInputReplanMiddleware can replan into another model call"),
+        ),
+        OrderingConstraint(
+            outer=RunInputReplanMiddleware,
+            inner=SafetyFinishReasonMiddleware,
+            reason=("after_model runs in reverse order; SafetyFinishReasonMiddleware must clear tool_calls and stamp safety_capped before RunInputReplanMiddleware can replan into another model call"),
         ),
     )

@@ -1,9 +1,134 @@
+import ipaddress
+import logging
+import math
+import re
 from typing import Literal
+from urllib.parse import parse_qs, urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+
+from deerflow.config._boolean_guards import reject_boolean
+
+logger = logging.getLogger(__name__)
 
 SandboxOwnershipType = Literal["memory", "redis"]
 SandboxOverflowPolicy = Literal["wait", "reject", "burst"]
+SandboxNetworkMode = Literal["open", "isolated", "allowlist"]
+SandboxNetworkApproval = Literal["deny", "prompt"]
+
+# Redis converts relative PX values to absolute Unix-millisecond timestamps.
+# Reserving half the signed range for that timestamp keeps accepted TTLs usable
+# without making config validation depend on the current clock.
+_REDIS_MAX_SAFE_TTL_MILLISECONDS = (2**63 - 1) // 2
+
+
+def is_local_sandbox_use(use: str) -> bool:
+    """Identify the built-in local provider by its configured class path."""
+    return use.endswith(":LocalSandboxProvider") and "deerflow.sandbox.local" in use
+
+
+def normalize_container_path(value: str) -> str:
+    """Strip trailing slashes from a container mount/virtual path.
+
+    LocalSandboxProvider normalizes when building path mappings, but the tool
+    path gates compare the configured value as-is; one spelling at config load
+    keeps both layers in agreement. An empty result (the container root or a
+    blank value) cannot be expressed in the gates and is rejected instead.
+    """
+    normalized = value.rstrip("/")
+    if not normalized:
+        raise ValueError("container_path must be a non-empty mount point below the container root")
+    return normalized
+
+
+class SandboxNetworkConfig(BaseModel):
+    """Outbound network policy for locally managed AIO sandboxes."""
+
+    mode: SandboxNetworkMode = Field(
+        default="open",
+        description="open keeps the current Docker networking behavior; isolated denies all egress; allowlist permits configured domains and optional runtime approval.",
+    )
+    allow_domains: list[str] = Field(
+        default_factory=list,
+        description="Exact domains or leading-wildcard domains (for example *.pythonhosted.org) allowed in allowlist mode.",
+    )
+    approval: SandboxNetworkApproval = Field(
+        default="prompt",
+        description="Whether a denied public HTTP(S) destination may ask an interactive user for a temporary or sandbox-lifetime grant.",
+    )
+    temporary_grant_ttl: int = Field(
+        default=300,
+        ge=30,
+        le=3600,
+        description="Lifetime in seconds for the temporary approval choice.",
+    )
+
+    @field_validator("temporary_grant_ttl", mode="before")
+    @classmethod
+    def _reject_boolean_temporary_grant_ttl(cls, value: object, info: ValidationInfo) -> object:
+        return reject_boolean(value, info, kind="an integer")
+
+    proxy_image: str = Field(
+        default="ghcr.io/bytedance/deer-flow-sandbox-network-proxy:latest",
+        min_length=1,
+        description="Managed Python runtime image used for the trusted network-policy sidecar.",
+    )
+
+    @field_validator("allow_domains")
+    @classmethod
+    def _normalize_allow_domains(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw in values:
+            value = raw.strip().lower().rstrip(".")
+            suffix = value[2:] if value.startswith("*.") else value
+            if not value or value == "*" or not suffix or "://" in value or "/" in value or ":" in value or "*" in suffix or suffix.startswith(".") or suffix.endswith("."):
+                raise ValueError(f"invalid sandbox network allowlist domain: {raw!r}")
+            try:
+                suffix.encode("idna")
+            except UnicodeError as exc:
+                raise ValueError(f"invalid sandbox network allowlist domain: {raw!r}") from exc
+            try:
+                ipaddress.ip_address(suffix)
+            except ValueError:
+                pass
+            else:
+                raise ValueError(f"invalid sandbox network allowlist domain: {raw!r}")
+            ascii_suffix = suffix.encode("idna").decode("ascii")
+            labels = ascii_suffix.split(".")
+            if (
+                len(labels) < 2
+                or len(ascii_suffix) > 253
+                or any(not label or len(label) > 63 or label.startswith("-") or label.endswith("-") or any(not (char.isascii() and (char.isalnum() or char == "-")) for char in label) for label in labels)
+            ):
+                raise ValueError(f"invalid sandbox network allowlist domain: {raw!r}")
+            canonical = ("*." if value.startswith("*.") else "") + ascii_suffix
+            if canonical not in seen:
+                seen.add(canonical)
+                normalized.append(canonical)
+        return normalized
+
+
+def parse_cluster_node(address: str) -> tuple[str, int]:
+    match = re.fullmatch(r"(\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9._-]+):([0-9]{1,5})", address)
+    if not match or not 1 <= int(match[2]) <= 65535:
+        raise ValueError("redis_cluster_nodes entries must be host:port or [IPv6]:port")
+    host = match[1]
+    if host.startswith("["):
+        host = str(ipaddress.IPv6Address(host[1:-1]))
+    return host, int(match[2])
+
+
+def validate_cluster_redis_url(url: str) -> None:
+    seed = urlsplit(url)
+    if seed.scheme not in {"redis", "rediss"} or not seed.hostname or seed.port == 0 or seed.fragment:
+        raise ValueError("cluster redis_url requires a redis:// or rediss:// seed host")
+    options = parse_qs(seed.query, keep_blank_values=True)
+    if seed.path not in {"", "/", "/0"} or any(db != "0" for db in options.get("db", [])):
+        raise ValueError("Redis Cluster supports database 0 only")
+    # redis-py gives URL query parameters precedence over client kwargs.
+    if options.keys() & {"decode_responses", "socket_timeout", "socket_connect_timeout", "read_from_replicas", "load_balancing_strategy"}:
+        raise ValueError("cluster redis_url cannot override ownership read routing, decoding or socket timeouts")
 
 
 class SandboxOwnershipConfig(BaseModel):
@@ -24,11 +149,15 @@ class SandboxOwnershipConfig(BaseModel):
     )
     redis_url: str | None = Field(
         default=None,
-        description="Redis URL for the redis ownership type. If omitted, DEER_FLOW_SANDBOX_OWNERSHIP_REDIS_URL, DEER_FLOW_STREAM_BRIDGE_REDIS_URL, REDIS_URL, or redis://localhost:6379/0 is used.",
+        description="Redis endpoint or cluster seed URL. Falls back to DEER_FLOW_SANDBOX_OWNERSHIP_REDIS_URL, DEER_FLOW_STREAM_BRIDGE_REDIS_URL, then REDIS_URL. Standalone also defaults to redis://localhost:6379/0.",
     )
+    redis_mode: Literal["standalone", "cluster"] = Field(default="standalone", description="startup-only: Redis topology for sandbox ownership and E2B capacity.")
+    redis_cluster_nodes: list[str] = Field(default_factory=list, description="startup-only: Additional Redis Cluster discovery seeds (host:port or [IPv6]:port).")
+
     renewal_interval_seconds: float = Field(
         default=30.0,
         gt=0,
+        allow_inf_nan=False,
         description=(
             "How often an owning instance refreshes its leases. The lease TTL is derived from this (interval x ttl_multiplier), so ownership liveness is independent of sandbox.idle_timeout: "
             "renewal keeps running even when idle cleanup is disabled (idle_timeout: 0)."
@@ -37,12 +166,50 @@ class SandboxOwnershipConfig(BaseModel):
     ttl_multiplier: float = Field(
         default=4.0,
         ge=2,
+        allow_inf_nan=False,
         description="Lease TTL as a multiple of renewal_interval_seconds. At least 2, so a single missed renewal (slow host, brief Redis blip) cannot expire a live owner's lease. Default 4 tolerates three consecutive misses.",
     )
+
+    @field_validator("renewal_interval_seconds", "ttl_multiplier", mode="before")
+    @classmethod
+    def _reject_boolean_ownership_settings(cls, value: object, info: ValidationInfo) -> object:
+        return reject_boolean(value, info, kind="a number")
+
     key_prefix: str = Field(
         default="deerflow:sandbox:owner",
         description="Redis key prefix for ownership leases. Only applies to the redis ownership type.",
     )
+
+    @model_validator(mode="after")
+    def validate_redis_topology(self) -> "SandboxOwnershipConfig":
+        if self.redis_mode == "cluster":
+            if self.type != "redis":
+                raise ValueError("redis_mode: cluster requires sandbox.ownership.type: redis")
+            if self.redis_url is not None:
+                validate_cluster_redis_url(self.redis_url)
+            for node in self.redis_cluster_nodes:
+                parse_cluster_node(node)
+        elif self.redis_cluster_nodes:
+            raise ValueError("redis_cluster_nodes requires redis_mode: cluster")
+        return self
+
+    @property
+    def cluster_nodes(self) -> list[str] | None:
+        """An empty list enables cluster discovery from the seed URL alone."""
+        return self.redis_cluster_nodes if self.redis_mode == "cluster" else None
+
+    @model_validator(mode="after")
+    def validate_lease_ttl(self) -> "SandboxOwnershipConfig":
+        lease_ttl_seconds = self.renewal_interval_seconds * self.ttl_multiplier
+        if not math.isfinite(lease_ttl_seconds):
+            raise ValueError("sandbox.ownership lease TTL must be finite")
+        if self.type == "redis":
+            lease_ttl_milliseconds = lease_ttl_seconds * 1000
+            if lease_ttl_milliseconds < 1:
+                raise ValueError("sandbox.ownership Redis lease TTL must be at least 1 millisecond")
+            if lease_ttl_milliseconds > _REDIS_MAX_SAFE_TTL_MILLISECONDS:
+                raise ValueError("sandbox.ownership Redis lease TTL must fit the signed 64-bit millisecond range with absolute-expiry headroom")
+        return self
 
 
 class VolumeMountConfig(BaseModel):
@@ -65,22 +232,30 @@ class VolumeMountConfig(BaseModel):
     container_path: str = Field(..., description="Path inside the container")
     read_only: bool = Field(default=False, description="Whether the mount is read-only")
 
+    @field_validator("container_path")
+    @classmethod
+    def _normalize_container_path(cls, value: str) -> str:
+        # Keep a natural "/mnt/reports/" spelling from producing a mount the
+        # tool gates reject with a confusing PermissionError.
+        return normalize_container_path(value)
+
 
 class SandboxConfig(BaseModel):
     """Config section for a sandbox.
 
     Common options:
         use: Class path of the sandbox provider (required)
-        allow_host_bash: Enable host-side bash execution for LocalSandboxProvider.
-            Dangerous and intended only for fully trusted local workflows.
 
-    AioSandboxProvider, BoxliteProvider, and E2BSandboxProvider shared options:
-        image: Sandbox image to use (Docker/AIO image or BoxLite OCI image)
+    AioSandboxProvider, BoxliteProvider, E2BSandboxProvider, OpenSandboxProvider, and
+    LocalSandboxProvider shared options:
+        image: Sandbox image to use (Docker/AIO, BoxLite OCI, or OpenSandbox image)
         replicas: Positive provider capacity. E2B shares it across Gateway
             workers when ownership uses Redis; other modes/providers keep
             process-local accounting.
         idle_timeout: Idle timeout in seconds before released warm sandboxes/VMs are stopped (default: 600 = 10 minutes). Set to 0 to disable.
-        environment: Environment variables to inject into the sandbox (values starting with $ are resolved from host env)
+        environment: Environment variables to inject into the sandbox (values starting with $ are
+            resolved from host env when config is loaded; providers use them verbatim). Injected
+            entries bypass the env-policy scrubber as operator-authorized values.
 
     BoxliteProvider specific options:
         health_check_skip_seconds: Optional reclaim-time skip window in seconds for recently released warm VMs. Default behavior is 0.0 = always validate before reuse.
@@ -95,6 +270,41 @@ class SandboxConfig(BaseModel):
     AioSandboxProvider and E2BSandboxProvider shared options:
         ownership: Cross-instance sandbox ownership store (memory | redis). Multi-instance
             deployments sharing a sandbox backend need redis; see SandboxOwnershipConfig.
+
+    OpenSandboxProvider specific options:
+        api_key, domain, protocol, request_timeout, use_server_proxy: OpenSandbox
+            management and execd connection settings.
+        secure_access: Ask OpenSandbox to require a per-sandbox access token on
+            sandbox endpoints (default: false). Needs a Kubernetes runtime in
+            ingress gateway mode; other servers reject the create with 400.
+        resource, resource_requests: Sandbox limits and requests as maps of
+            resource names to quantities, e.g. {cpu: "2", memory: 4Gi}. Without
+            resource, the SDK default of 1 CPU / 2Gi applies.
+        thread_workspace: Keep a thread's /mnt/user-data on a PVC named
+            <claim_prefix><sandbox id>: {size: 2Gi, storage_class, claim_prefix}.
+            Unset = off. Thread deletion empties the claim; OpenSandbox never
+            deletes claims. Kubernetes, non-pooled sandboxes only.
+        ready_timeout: Create/readiness deadline in seconds (default: 30).
+        sandbox_timeout: Remote lifetime in seconds (default: 14400); 0 requires
+            explicit provider cleanup.
+
+    BoxdSandboxProvider specific options:
+        boxd_api_key, org, region: boxd credentials and placement
+            (``BOXD_API_KEY`` is the fallback for ``boxd_api_key``).
+        vcpu, memory, from_snapshot, auto_suspend_timeout, ready_timeout,
+            name_prefix, labels: machine shape, readiness deadline and naming.
+
+    VeFaaSSandboxProvider specific options:
+        vefaas: Optional nested mapping (or flat fields on ``sandbox``) holding
+            ``region``, ``endpoint``, ``function_id``, ``sandbox_base_url``,
+            ``access_key`` / ``secret_key`` / ``session_token`` (or ``*_env``),
+            ``sandbox_access_token``, ``cpu_milli``, ``memory_mb``,
+            ``timeout_minutes``, ``ready_timeout``, ``request_timeout``,
+            ``allow_insecure_http``, ``command``, ``tos_mount``, ``metadata``,
+            ``snapshot_id``, ``pause_on_idle``, ``auto_pause``,
+            ``snapshot_on_idle``, ``snapshot_type``, ``snapshot_retention_days``,
+            ``snapshot_timeout``, ``max_snapshots_per_sandbox``,
+            ``precache_images``, and ``precache_on_startup``.
     """
 
     use: str = Field(
@@ -103,14 +313,34 @@ class SandboxConfig(BaseModel):
     )
     allow_host_bash: bool = Field(
         default=False,
-        description="Allow the bash tool to execute directly on the host when using LocalSandboxProvider. Dangerous; intended only for fully trusted local environments.",
+        deprecated=True,
+        description="Legacy setting accepted for compatibility. Bash requires an isolated sandbox provider.",
+    )
+
+    @field_validator("allow_host_bash")
+    @classmethod
+    def _warn_legacy_host_bash(cls, value: bool, info: ValidationInfo) -> bool:
+        if value and is_local_sandbox_use(info.data.get("use", "")):
+            logger.warning("LocalSandboxProvider ignores deprecated sandbox.allow_host_bash. To run Bash commands, select an isolated sandbox provider such as AioSandboxProvider via sandbox.use and remove sandbox.allow_host_bash.")
+        return value
+
+    prewarm: bool = Field(
+        default=False,
+        description=("Start an AioSandboxProvider or VeFaaSSandboxProvider acquire in parallel with the first model call when the user input contains a strong sandbox-use signal. Disabled by default; ignored by other sandbox providers."),
+    )
+    prewarm_max_concurrent: int = Field(
+        default=1,
+        ge=1,
+        description=("Maximum pending or ready-but-unused sandbox prewarms per provider instance in this process. When full, skip speculation without delaying foreground tools. This is not a total container or deployment-wide limit."),
     )
     image: str | None = Field(
         default=None,
-        description="Sandbox image to use (Docker/AIO image or BoxLite OCI image)",
+        description="Sandbox image to use (Docker/AIO, BoxLite OCI, or OpenSandbox image)",
     )
     port: int | None = Field(
         default=None,
+        ge=1,
+        le=65535,
         description="Base port for sandbox containers",
     )
     replicas: int | None = Field(
@@ -120,7 +350,7 @@ class SandboxConfig(BaseModel):
     )
     overflow_policy: SandboxOverflowPolicy = Field(
         default="wait",
-        description="E2B capacity policy. Use wait, reject, or burst.",
+        description="E2B and OpenSandbox capacity policy. OpenSandbox wait keeps its legacy soft cap; reject enforces a process-local hard cap. Burst is E2B-only.",
     )
     acquire_timeout: int = Field(
         default=30,
@@ -138,11 +368,32 @@ class SandboxConfig(BaseModel):
     )
     idle_timeout: int | None = Field(
         default=None,
+        ge=0,
         description="Idle timeout in seconds before released warm sandboxes/VMs are stopped (default: 600 = 10 minutes). Set to 0 to disable.",
     )
+
+    @field_validator(
+        "prewarm_max_concurrent",
+        "port",
+        "replicas",
+        "acquire_timeout",
+        "burst_limit",
+        "idle_timeout",
+        "health_check_skip_seconds",
+        "bash_output_max_chars",
+        "read_file_output_max_chars",
+        "ls_output_max_chars",
+        "bash_command_timeout",
+        mode="before",
+    )
+    @classmethod
+    def _reject_boolean_numeric_settings(cls, value: object, info: ValidationInfo) -> object:
+        return reject_boolean(value, info, kind="a number")
+
     health_check_skip_seconds: float | None = Field(
         default=None,
         ge=0,
+        allow_inf_nan=False,
         description="BoxLite-only reclaim skip window in seconds for boxes recently released by this provider instance. Set to 0 to always validate before warm reuse.",
     )
     ownership: SandboxOwnershipConfig | None = Field(
@@ -162,7 +413,11 @@ class SandboxConfig(BaseModel):
     )
     environment: dict[str, str] = Field(
         default_factory=dict,
-        description="Environment variables to inject into the sandbox container. Values starting with $ will be resolved from host environment variables.",
+        description="Environment variables to inject into sandbox commands (including the local provider). Values starting with $ will be resolved from host environment variables when config is loaded.",
+    )
+    network: SandboxNetworkConfig = Field(
+        default_factory=SandboxNetworkConfig,
+        description="AioSandboxProvider outbound network isolation and approval policy.",
     )
 
     bash_output_max_chars: int = Field(
@@ -180,12 +435,19 @@ class SandboxConfig(BaseModel):
         ge=0,
         description="Maximum characters to keep from ls tool output. Output exceeding this limit is head-truncated. Set to 0 to disable truncation.",
     )
-    bash_command_timeout: int = Field(
+    bash_command_timeout: float = Field(
         default=600,
         gt=0,
+        allow_inf_nan=False,
         description=(
-            "Maximum wall-clock seconds a host bash command may run before it is terminated, process group and all (LocalSandboxProvider). "
-            "Keeps a blocking foreground command (e.g. an un-backgrounded server) from hanging the turn; background `&` processes return immediately."
+            "Provider command deadline. AIO images on the supported semver line "
+            "(1.9.3+, recommended 1.11.0) enforce it server-side through "
+            "`hard_timeout`; the frozen legacy `all-in-one-sandbox:latest` image "
+            "only gets the bounded host-side request. `bash_command_timeout` is "
+            "forwarded to each provider's command API. LocalSandbox, AioSandbox, "
+            "OpenSandbox, E2B, BoxLite, Tenki, and boxd apply it to bash commands; "
+            "providers without per-command timeout support retain their own "
+            "defaults."
         ),
     )
 
@@ -194,8 +456,10 @@ class SandboxConfig(BaseModel):
         description=(
             "API key sent as X-API-Key header to the provisioner service. "
             "Must match PROVISIONER_API_KEY on the provisioner container. "
-            "Both sides must be set to the same value; "
-            "the provisioner rejects all /api/* requests when the key is unset or mismatched."
+            "Both sides must be set to the same value; surrounding whitespace is "
+            "stripped on each side before comparing, so a Secret-mounted key with "
+            "a trailing newline still authenticates. "
+            "The provisioner rejects all /api/* requests when the key is unset or mismatched."
         ),
     )
 

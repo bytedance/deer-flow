@@ -15,7 +15,10 @@ import os
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from deerflow.client import StreamEvent
 
 _UNSET = object()
 
@@ -49,24 +52,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="deerflow",
         description="DeerFlow terminal workbench — a TUI over the embedded DeerFlow harness.",
-        epilog="Extension management: deerflow extensions --help",
+        epilog="List saved threads with 'deerflow threads list'. Manage extensions with 'deerflow extensions --help'.",
         add_help=True,
     )
-    parser.add_argument("message", nargs="*", help="initial prompt for the TUI, or message in --cli mode")
-    parser.add_argument(
+    parser.add_argument("message", nargs="*", help="initial prompt for the TUI, or the message for --print, --json or --cli")
+    # One headless mode runs per invocation; refuse both so neither message is dropped.
+    headless = parser.add_mutually_exclusive_group()
+    headless.add_argument(
         "--print",
         dest="print",
-        nargs="?",
-        const=None,
+        nargs="*",
         default=_UNSET,
         metavar="MESSAGE",
         help="headless one-shot: print the final answer and exit (reads stdin if no MESSAGE)",
     )
-    parser.add_argument(
+    headless.add_argument(
         "--json",
         dest="json",
-        nargs="?",
-        const=None,
+        nargs="*",
         default=_UNSET,
         metavar="MESSAGE",
         help="headless streaming: emit newline-delimited JSON StreamEvents and exit",
@@ -79,7 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--cli", action="store_true", help="force headless/classic mode for one invocation")
     parser.add_argument("--continue", dest="continue_recent", action="store_true", help="resume the most recent thread")
-    parser.add_argument("--resume", dest="resume", metavar="THREAD", default=None, help="resume a thread by id or title")
+    parser.add_argument("--resume", dest="resume", metavar="THREAD", default=None, help="resume a thread by id or title (use --resume=THREAD for ids beginning with '-')")
     parser.add_argument(
         "--recursion-limit",
         type=_positive_int,
@@ -95,6 +98,18 @@ def _strip_chat(argv: Sequence[str]) -> list[str]:
     if argv and argv[0] == "chat":
         return argv[1:]
     return argv
+
+
+def _headless_message(parser: argparse.ArgumentParser, flag: str, values: list[str], positional: str | None) -> str | None:
+    """Return the words after a ``--print``/``--json`` flag, or else the positional words.
+
+    argparse loses the order between the flag's words and positional words, so a
+    message split around the flag is refused instead of reassembled by guess.
+    """
+    message = " ".join(values).strip() or None
+    if message and positional:
+        parser.error(f'{flag}: pass the message in one place, e.g. deerflow {flag} "your question"')
+    return message or positional
 
 
 def _truthy(value: object) -> bool:
@@ -119,7 +134,7 @@ def plan_launch(
         parser.error("--recursion-limit requires --print, --json, or --cli")
 
     if args.print is not _UNSET:
-        message = args.print if isinstance(args.print, str) else None
+        message = _headless_message(parser, "--print", args.print, positional)
         if message is None and stdin_isatty:
             return LaunchPlan(mode="headless-help", reason="--print needs a MESSAGE argument or piped stdin.")
         return LaunchPlan(
@@ -132,7 +147,7 @@ def plan_launch(
         )
 
     if args.json is not _UNSET:
-        message = args.json if isinstance(args.json, str) else None
+        message = _headless_message(parser, "--json", args.json, positional)
         if message is None and stdin_isatty:
             return LaunchPlan(mode="headless-help", reason="--json needs a MESSAGE argument or piped stdin.")
         return LaunchPlan(
@@ -200,13 +215,17 @@ deerflow — DeerFlow terminal workbench
   deerflow --tui                force the terminal UI
   deerflow --tui-transparent    use the terminal's default background
   deerflow --continue           resume the most recent thread in the UI
-  deerflow --resume THREAD      resume a thread by id or title
+  deerflow --resume=THREAD     resume a thread by id or title
+  deerflow threads list         list saved threads for --resume
+  deerflow threads list --json  print the same list as one JSON document
   deerflow --print "question"   one-shot answer to stdout
   deerflow --json "question"    stream newline-delimited JSON events
   deerflow --recursion-limit N --print "question"
                               set the headless agent-loop super-step limit
   deerflow extensions --help  install and manage trusted Python extensions
   echo "question" | deerflow --print
+
+  --print and --json exit 1 when the run fails, including an LLM error.
 """
 
 
@@ -228,6 +247,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         from deerflow.extensions.cli import main as extensions_main
 
         return extensions_main(argv[1:])
+    if argv and argv[0] == "threads":
+        return _threads_main(argv[1:])
     plan = plan_launch(
         argv,
         stdin_isatty=sys.stdin.isatty(),
@@ -259,15 +280,96 @@ def _make_session():
     return open_session(persistence=False)
 
 
+def _error_text(exc: Exception) -> str:
+    """One-line user-facing error, matching the TUI's AssistantError convention."""
+    return str(exc) or type(exc).__name__
+
+
+def _silence_closed_stdout() -> None:
+    """Prevent the interpreter's shutdown flush from raising on a closed pipe.
+
+    A consumer that closes the pipe early (``deerflow --print ... | head``)
+    makes the final stdout write raise BrokenPipeError; Python then re-raises
+    the same error from the interpreter's shutdown flush of sys.stdout unless
+    the descriptor is pointed somewhere harmless first.
+    """
+    try:
+        stdout_fd = sys.stdout.fileno()
+        with open(os.devnull, "wb") as devnull:
+            os.dup2(devnull.fileno(), stdout_fd)
+    except (OSError, ValueError):
+        pass
+
+
+class _RunOutcome:
+    """Track the final AI message of a headless run and whether it failed.
+
+    Provider failures do not raise out of the stream: the LLM error middleware
+    turns them into an AI message flagged ``deerflow_error_fallback``. That text
+    is still the run's output, but a script calling ``deerflow --print`` needs a
+    non-zero exit status to tell it apart from a real answer.
+    """
+
+    def __init__(self) -> None:
+        from deerflow.client import _AIMessageAccumulator
+
+        self._messages = _AIMessageAccumulator()
+        self._errors: dict[str, dict] = {}
+
+    def observe(self, event: StreamEvent) -> None:
+        self._messages.observe(event)
+        if event.type != "messages-tuple" or event.data.get("type") != "ai":
+            return
+        msg_id = event.data.get("id") or ""
+        additional_kwargs = event.data.get("additional_kwargs") or {}
+        if additional_kwargs.get("deerflow_error_fallback"):
+            self._errors[msg_id] = additional_kwargs
+
+    def answer(self) -> str:
+        return self._messages.answer()
+
+    def error_text(self) -> str | None:
+        """One-line description when the final AI message is an error fallback."""
+        # Error fallbacks carry text, or follow up on an id whose text was already sent.
+        error = self._errors.get(self._messages.last_id)
+        if error is None:
+            return None
+        details = ", ".join(f"{key}={error[key]}" for key in ("error_type", "error_reason") if error.get(key))
+        return f"LLM request failed ({details})" if details else "LLM request failed"
+
+
+def _report_json_error(error_text: str) -> int:
+    print(f"Error: {error_text}", file=sys.stderr)
+    try:
+        sys.stdout.write(json.dumps({"type": "error", "data": {"message": error_text}}, ensure_ascii=False, default=str) + "\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        _silence_closed_stdout()
+    return 1
+
+
 def _run_print(plan: LaunchPlan) -> int:
     message = _resolve_message(plan)
     if not message:
         print("No message provided.", file=sys.stderr)
         return 2
-    session = _make_session()
-    thread_id = session.resolve_thread(plan)
-    answer = session.client.chat(message, thread_id=thread_id, **_run_overrides(plan))
-    print(answer)
+    try:
+        session = _make_session()
+        thread_id = session.resolve_thread(plan)
+        outcome = _RunOutcome()
+        for event in session.client.stream(message, thread_id=thread_id, **_run_overrides(plan)):
+            outcome.observe(event)
+    except Exception as exc:  # noqa: BLE001 - headless boundary: report, never traceback
+        print(f"Error: {_error_text(exc)}", file=sys.stderr)
+        return 1
+    try:
+        print(outcome.answer(), flush=True)
+    except BrokenPipeError:
+        _silence_closed_stdout()
+        return 1
+    if (error_text := outcome.error_text()) is not None:
+        print(f"Error: {error_text}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -276,12 +378,72 @@ def _run_json(plan: LaunchPlan) -> int:
     if not message:
         print("No message provided.", file=sys.stderr)
         return 2
-    session = _make_session()
-    thread_id = session.resolve_thread(plan)
-    for event in session.client.stream(message, thread_id=thread_id, **_run_overrides(plan)):
-        payload = {"type": event.type, "data": event.data}
-        sys.stdout.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
-        sys.stdout.flush()
+    try:
+        session = _make_session()
+        thread_id = session.resolve_thread(plan)
+        outcome = _RunOutcome()
+        for event in session.client.stream(message, thread_id=thread_id, **_run_overrides(plan)):
+            outcome.observe(event)
+            payload = {"type": event.type, "data": event.data}
+            sys.stdout.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
+            sys.stdout.flush()
+    except Exception as exc:  # noqa: BLE001 - headless boundary: report, never traceback
+        return _report_json_error(_error_text(exc))
+    if (error_text := outcome.error_text()) is not None:
+        return _report_json_error(error_text)
+    return 0
+
+
+def _format_thread_list(threads: list[dict]) -> str:
+    """Render a client thread listing as an id-first table."""
+    rows: list[tuple[str, str, str]] = []
+    for thread in threads:
+        if not isinstance(thread, dict):
+            continue
+        thread_id = str(thread.get("thread_id") or "")
+        updated = str(thread.get("updated_at") or "")
+        title = str(thread.get("title") or "(untitled)").replace("\n", " ").replace("\r", " ")
+        rows.append((thread_id, updated, title))
+    if not rows:
+        return "No threads found."
+    id_width = max(len("THREAD ID"), *(len(row[0]) for row in rows))
+    updated_width = max(len("UPDATED"), *(len(row[1]) for row in rows))
+    lines = [f"{'THREAD ID':<{id_width}}  {'UPDATED':<{updated_width}}  TITLE"]
+    lines.extend(f"{thread_id:<{id_width}}  {updated:<{updated_width}}  {title}" for thread_id, updated, title in rows)
+    return "\n".join(lines)
+
+
+def _threads_main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="deerflow threads", description="List saved threads for --resume.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    list_parser = subparsers.add_parser("list", help="List saved threads, newest activity first")
+    list_parser.add_argument("--json", action="store_true", help="emit one JSON document with a thread_list array")
+    list_parser.add_argument("--limit", type=_positive_int, default=20, metavar="N", help="maximum number of threads to list (default: 20)")
+    args = parser.parse_args(argv)
+
+    try:
+        session = _make_session()
+        document = session.list_threads(limit=args.limit, sort_by="updated_at")
+    except Exception as exc:  # noqa: BLE001 - headless boundary: report, never traceback
+        print(f"Error: {_error_text(exc)}", file=sys.stderr)
+        return 1
+    threads = document.get("thread_list") if isinstance(document, dict) else None
+    if not isinstance(threads, list):
+        threads = []
+
+    if args.json:
+        payload = json.dumps({"thread_list": threads}, ensure_ascii=False, default=str)
+        try:
+            print(payload, flush=True)
+        except BrokenPipeError:
+            _silence_closed_stdout()
+            return 1
+        return 0
+    try:
+        print(_format_thread_list(threads), flush=True)
+    except BrokenPipeError:
+        _silence_closed_stdout()
+        return 1
     return 0
 
 

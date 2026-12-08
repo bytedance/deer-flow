@@ -34,6 +34,7 @@ from deerflow.persistence.agents.base import (
     parse_agent_config,
 )
 from deerflow.persistence.agents.model import AgentRow
+from deerflow.persistence.json_compat import dumps_json_safe
 from deerflow.runtime.user_context import get_effective_user_id
 
 logger = logging.getLogger(__name__)
@@ -49,7 +50,8 @@ _engines_lock = threading.Lock()
 
 def _build_engine(url: str) -> Engine:
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
-    engine = create_engine(url, future=True, pool_pre_ping=True, connect_args=connect_args)
+    # Keep JSON columns consistent with the async engine on both backends.
+    engine = create_engine(url, future=True, pool_pre_ping=True, connect_args=connect_args, json_serializer=dumps_json_safe)
     if url.startswith("sqlite"):
         # Mirror the async engine's per-connection PRAGMAs (persistence/engine.py).
         # journal_mode=WAL is persistent on the DB file (the async bootstrap sets
@@ -72,7 +74,12 @@ def _build_engine(url: str) -> Engine:
     return engine
 
 
-def _get_sessionmaker(url: str) -> sessionmaker[Session]:
+def get_sync_sessionmaker(url: str) -> sessionmaker[Session]:
+    """Return the process-wide synchronous session factory for ``url``.
+
+    Managed subagents use the same SQL engine because both stores are read by
+    synchronous graph construction code as well as Gateway worker threads.
+    """
     engine = _engines.get(url)
     if engine is None:
         with _engines_lock:
@@ -83,6 +90,11 @@ def _get_sessionmaker(url: str) -> sessionmaker[Session]:
     return sessionmaker(engine, expire_on_commit=False)
 
 
+# Compatibility for existing internal callers; new shared stores use the
+# public name above.
+_get_sessionmaker = get_sync_sessionmaker
+
+
 def _config_document(config: dict) -> dict:
     """Strip the natural key from the stored document (``name`` is its own column)."""
     return {k: v for k, v in config.items() if k != "name"}
@@ -90,7 +102,7 @@ def _config_document(config: dict) -> dict:
 
 class SqlAgentStore(AgentStore):
     def __init__(self, url: str) -> None:
-        self._Session = _get_sessionmaker(url)
+        self._Session = get_sync_sessionmaker(url)
 
     def _row(self, session: Session, name: str, user_id: str) -> AgentRow | None:
         stmt = select(AgentRow).where(AgentRow.user_id == user_id, AgentRow.name == name.lower())

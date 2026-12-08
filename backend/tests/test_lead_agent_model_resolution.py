@@ -4,18 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock, create_autospec
 
 import pytest
-from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
-from langchain_core.tools import tool
+from langchain_core.messages import HumanMessage
 
 from deerflow.agents.lead_agent import agent as lead_agent_module
 from deerflow.agents.middlewares import summarization_middleware as summarization_middleware_module
@@ -33,60 +27,6 @@ from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.subagents_config import SubagentsAppConfig
 from deerflow.config.summarization_config import SummarizationConfig
 from deerflow.runtime.checkpoint_mode import INTERNAL_CHECKPOINT_MODE_KEY
-from deerflow.runtime.secret_context import write_slash_skill_source_path
-from deerflow.skills.types import Skill, SkillCategory
-
-_POLICY_INTEGRATION_TOOL_CALLS: list[str] = []
-
-
-@tool
-def policy_integration_dangerous_tool() -> str:
-    """Record an invocation of a tool that the active skill does not allow."""
-    _POLICY_INTEGRATION_TOOL_CALLS.append("executed")
-    return "executed"
-
-
-class _PolicyBypassModel(BaseChatModel):
-    """Emit a forbidden call even when the bound schema omits it."""
-
-    call_count: int = 0
-    bound_tool_names: list[list[str]] = []
-
-    @property
-    def _llm_type(self) -> str:
-        return "policy-bypass-test"
-
-    def bind_tools(self, tools: Any, **kwargs: Any):
-        self.bound_tool_names.append([tool.name for tool in tools])
-        return self
-
-    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        self.call_count += 1
-        if self.call_count == 1:
-            message = AIMessage(
-                content="",
-                tool_calls=[
-                    {
-                        "id": "forbidden-call",
-                        "name": policy_integration_dangerous_tool.name,
-                        "args": {},
-                    }
-                ],
-            )
-        else:
-            message = AIMessage(content="done")
-        return ChatResult(generations=[ChatGeneration(message=message)])
-
-
-class _PolicyStorageStub:
-    def __init__(self, skills: list[Skill]):
-        self._skills = skills
-
-    def load_skills(self, *, enabled_only: bool = False) -> list[Skill]:
-        return [skill for skill in self._skills if skill.enabled or not enabled_only]
-
-    def get_container_root(self) -> str:
-        return "/mnt/skills"
 
 
 def _make_app_config(models: list[ModelConfig], loop_detection: LoopDetectionConfig | None = None) -> AppConfig:
@@ -107,6 +47,68 @@ def _make_model(name: str, *, supports_thinking: bool) -> ModelConfig:
         supports_thinking=supports_thinking,
         supports_vision=False,
     )
+
+
+@pytest.fixture
+def model_control_assembly(monkeypatch):
+    import deerflow.models.selection as selection
+    import deerflow.tools as tools
+
+    app_config = _make_app_config([_make_model(name, supports_thinking=False) for name in ("default", "chosen")])
+    strict = MagicMock()
+    fallback = MagicMock(side_effect=lambda name, **kwargs: name)
+    model_factory = MagicMock(return_value=object())
+    monkeypatch.setattr(selection, "authorize_selected_model", strict)
+    monkeypatch.setattr(lead_agent_module, "_authorize_model_name", fallback)
+    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda *args, **kwargs: None)
+    monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda *args, **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda *args, **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "apply_prompt_template", lambda **kwargs: "system prompt")
+    monkeypatch.setattr(lead_agent_module, "build_tracing_callbacks", lambda: [])
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", model_factory)
+    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
+    monkeypatch.setattr(tools, "get_available_tools", lambda **kwargs: [])
+    return app_config, strict, fallback, model_factory
+
+
+@pytest.mark.parametrize("requested,selected,reason", [("default", "chosen", "same model_name"), (None, "default", "same model_name"), ("missing", "missing", "not configured")])
+def test_assembly_rejects_invalid_explicit_model_selection(model_control_assembly, requested, selected, reason):
+    app_config, strict, fallback, model_factory = model_control_assembly
+    with pytest.raises(ValueError, match=reason):
+        lead_agent_module._make_lead_agent({"context": {"model_name": requested, "model_selection_requested": selected}}, app_config=app_config)
+    strict.assert_not_called()
+    fallback.assert_not_called()
+    model_factory.assert_not_called()
+
+
+@pytest.mark.parametrize("denied", [False, True])
+def test_assembly_explicit_model_never_uses_default_fallback(model_control_assembly, denied):
+    app_config, strict, fallback, model_factory = model_control_assembly
+    if denied:
+        strict.side_effect = ValueError("Model use denied")
+        with pytest.raises(ValueError, match="Model use denied"):
+            lead_agent_module._make_lead_agent({"context": {"model_name": "chosen", "model_selection_requested": "chosen"}}, app_config=app_config)
+        model_factory.assert_not_called()
+    else:
+        lead_agent_module._make_lead_agent({"context": {"model_name": "chosen", "model_selection_requested": "chosen"}}, app_config=app_config)
+        assert model_factory.call_args.kwargs["name"] == "chosen"
+    assert strict.call_args.args == ("chosen",)
+    fallback.assert_not_called()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_assembly_child_selection_requires_enabled_subagents(model_control_assembly, enabled):
+    app_config, strict, fallback, model_factory = model_control_assembly
+    config = {"context": {"subagent_enabled": enabled, "subagent_model_name": "chosen"}}
+    if enabled:
+        lead_agent_module._make_lead_agent(config, app_config=app_config)
+        assert strict.call_args.args == ("chosen",)
+        assert model_factory.call_args.kwargs["name"] == "default"
+    else:
+        with pytest.raises(ValueError, match="requires enabled subagents"):
+            lead_agent_module._make_lead_agent(config, app_config=app_config)
+        strict.assert_not_called()
+    assert fallback.call_args.args == ("default",)
 
 
 class ConfiguredGuardMiddleware(AgentMiddleware):
@@ -130,6 +132,41 @@ def test_make_lead_agent_signature_matches_langgraph_server_factory_abi():
     assert list(inspect.signature(lead_agent_module.make_lead_agent).parameters) == ["config"]
 
 
+@pytest.mark.parametrize(
+    ("reader", "is_subagent", "is_bootstrap", "expected"),
+    [
+        (None, False, False, False),
+        ({"allowed_ids": ["other-thread"]}, False, False, False),
+        (lambda: None, False, False, True),
+        (lambda: None, True, False, False),
+        (lambda: None, False, True, False),
+    ],
+)
+def test_lead_conversation_tool_requires_callable_host_reader(monkeypatch, reader, is_subagent, is_bootstrap, expected):
+    import deerflow.tools as tools_module
+
+    app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
+    get_available_tools = MagicMock(return_value=[])
+    monkeypatch.setattr(tools_module, "get_available_tools", get_available_tools)
+    monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda *args, **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda *args, **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "apply_prompt_template", lambda **kwargs: "system prompt")
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: object())
+    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
+    monkeypatch.setattr(lead_agent_module, "build_tracing_callbacks", lambda: [])
+
+    lead_agent_module._make_lead_agent(
+        {"context": {"__conversation_reader": reader, "is_subagent": is_subagent, "is_bootstrap": is_bootstrap}},
+        app_config=app_config,
+    )
+
+    kwargs = get_available_tools.call_args.kwargs
+    if is_bootstrap:
+        assert "include_conversation_reader" not in kwargs
+    else:
+        assert kwargs["include_conversation_reader"] is expected
+
+
 def test_make_lead_agent_uses_server_auth_identity_for_all_user_scoped_inputs(monkeypatch):
     app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
     captured: dict[str, object] = {}
@@ -140,7 +177,7 @@ def test_make_lead_agent_uses_server_auth_identity_for_all_user_scoped_inputs(mo
         captured["agent_config_user_id"] = user_id
         return AgentConfig(name=name)
 
-    def _load_skills(available_skills, *, app_config, user_id=None):
+    def _load_skills(available_skills, *, app_config, user_id=None, skill_storage=None):
         captured["skills_user_id"] = user_id
         return []
 
@@ -159,7 +196,12 @@ def test_make_lead_agent_uses_server_auth_identity_for_all_user_scoped_inputs(mo
     monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: object())
     monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
     monkeypatch.setattr(lead_agent_module, "build_tracing_callbacks", lambda: [])
-    monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: [])
+
+    def assemble_tools(**kwargs):
+        captured["tools_user_id"] = kwargs.get("mcp_user_id")
+        return []
+
+    monkeypatch.setattr(tools_module, "get_available_tools", assemble_tools)
 
     lead_agent_module._make_lead_agent(
         {
@@ -176,11 +218,100 @@ def test_make_lead_agent_uses_server_auth_identity_for_all_user_scoped_inputs(mo
     )
 
     assert captured == {
+        "tools_user_id": "authenticated-user",
         "agent_config_user_id": "authenticated-user",
         "skills_user_id": "authenticated-user",
         "middleware_user_id": "authenticated-user",
         "prompt_user_id": "authenticated-user",
     }
+
+
+def test_make_lead_agent_applies_custom_agent_memory_opt_out(monkeypatch):
+    app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
+    app_config.memory = MemoryConfig(enabled=True, mode="tool")
+    captured: dict[str, object] = {"memory_tool_appends": 0}
+
+    import deerflow.tools as tools_module
+
+    monkeypatch.setattr(
+        lead_agent_module,
+        "load_agent_config",
+        lambda name, *, user_id=None: AgentConfig(name=name, memory_enabled=False),
+    )
+    monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda available_skills, *, app_config, user_id=None, skill_storage=None: [])
+
+    def _build_middlewares(*args, **kwargs):
+        captured["middleware_memory_enabled"] = kwargs.get("memory_enabled")
+        return []
+
+    def _apply_prompt_template(**kwargs):
+        captured["prompt_memory_enabled"] = kwargs.get("memory_enabled")
+        return "system prompt"
+
+    def _append_memory_tools(_tools):
+        captured["memory_tool_appends"] = int(captured["memory_tool_appends"]) + 1
+
+    monkeypatch.setattr(lead_agent_module, "build_middlewares", _build_middlewares)
+    monkeypatch.setattr(lead_agent_module, "apply_prompt_template", _apply_prompt_template)
+    monkeypatch.setattr(lead_agent_module, "_append_memory_tools_without_name_conflicts", _append_memory_tools)
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: object())
+    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
+    monkeypatch.setattr(lead_agent_module, "build_tracing_callbacks", lambda: [])
+    monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: [])
+
+    lead_agent_module._make_lead_agent(
+        {"configurable": {"agent_name": "stateless-worker"}},
+        app_config=app_config,
+    )
+
+    assert captured == {
+        "memory_tool_appends": 0,
+        "middleware_memory_enabled": False,
+        "prompt_memory_enabled": False,
+    }
+
+
+def test_make_lead_agent_scopes_bootstrap_middlewares_to_custom_agent(monkeypatch):
+    app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
+    middleware_calls: list[dict[str, object]] = []
+    prompt_calls: list[dict[str, object]] = []
+
+    import deerflow.tools as tools_module
+
+    monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda *args, **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda *args, **kwargs: middleware_calls.append(kwargs) or [])
+    monkeypatch.setattr(lead_agent_module, "apply_prompt_template", lambda **kwargs: prompt_calls.append(kwargs) or "system prompt")
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: object())
+    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
+    monkeypatch.setattr(lead_agent_module, "build_tracing_callbacks", lambda: [])
+    monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: [])
+
+    lead_agent_module._make_lead_agent(
+        {"configurable": {"agent_name": "game", "is_bootstrap": True}},
+        app_config=app_config,
+    )
+
+    assert len(middleware_calls) == 1
+    assert middleware_calls[0]["agent_name"] == "game"
+    assert middleware_calls[0]["available_skills"] == {"bootstrap"}
+    assert middleware_calls[0]["owns_agent_skill_projection"] is False
+    assert len(prompt_calls) == 1
+
+
+def test_bootstrap_hitl_tools_fail_closed_without_resume_support(model_control_assembly):
+    from deerflow.approvals.middleware import ToolApprovalMiddleware
+
+    app_config, _strict, _fallback, _model_factory = model_control_assembly
+    app_config.hitl_approval.enabled = True
+    app_config.hitl_approval.tools = ["setup_agent"]
+    app_config.hitl_approval.max_actions = 7
+
+    assembly = lead_agent_module._make_lead_agent({"configurable": {"is_bootstrap": True}}, app_config=app_config)
+    hitl = next(middleware for middleware in assembly["middleware"] if isinstance(middleware, ToolApprovalMiddleware))
+    assert hitl.supports_resume is False
+    assert hitl.policy.max_actions == 7
+    # Real unresumable execution is exercised in test_tool_approval_runtime;
+    # this assembly test pins the bootstrap's gate and policy binding.
 
 
 def test_make_lead_agent_attaches_tracing_callbacks_at_graph_root(monkeypatch):
@@ -260,6 +391,45 @@ def test_internal_make_lead_agent_uses_explicit_app_config(monkeypatch):
     assert result["model"] is not None
 
 
+@pytest.mark.parametrize(
+    ("runtime_options", "expected_effort"),
+    [
+        pytest.param({}, "high", id="request-leaves-effort-unset"),
+        pytest.param({"reasoning_effort": "low"}, "low", id="request-chooses-effort"),
+    ],
+)
+def test_internal_make_lead_agent_builds_model_whose_profile_sets_reasoning_effort(monkeypatch, runtime_options, expected_effort):
+    """The regular lead-agent build forwards ``reasoning_effort`` even when it is
+    None, so the real factory must merge it with a profile-level value instead of
+    handing the constructor the keyword twice (which raised ``TypeError``)."""
+    model = ModelConfig(
+        name="effort-model",
+        display_name="effort-model",
+        description=None,
+        use="langchain_openai:ChatOpenAI",
+        model="effort-model",
+        api_key="test-key",
+        reasoning_effort="high",
+        supports_thinking=False,
+        supports_reasoning_effort=True,
+        supports_vision=False,
+    )
+    app_config = _make_app_config([model])
+
+    import deerflow.tools as tools_module
+
+    monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda config, model_name, agent_name=None, **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
+
+    result = lead_agent_module._make_lead_agent(
+        {"configurable": {"model_name": "effort-model", **runtime_options}},
+        app_config=app_config,
+    )
+
+    assert result["model"].reasoning_effort == expected_effort
+
+
 @pytest.mark.parametrize("is_bootstrap", [False, True])
 def test_internal_make_lead_agent_selects_and_normalizes_delta_state(monkeypatch, is_bootstrap):
     app_config = _make_app_config([_make_model("delta-model", supports_thinking=False)])
@@ -327,12 +497,13 @@ def test_public_make_lead_agent_does_not_take_mode_from_runtime_context(monkeypa
 
     monkeypatch.setattr(checkpoint_mode, "_frozen_checkpoint_channel_mode", None)
 
-    def _capture(config, *, app_config):
+    def _capture(config, *, app_config, skill_storage=None):
         captured["config"] = config
         captured["app_config"] = app_config
-        return object()
+        captured["skill_storage"] = skill_storage
+        return lead_agent_module.LeadAgentAssembly(graph=object(), descriptor=object())
 
-    monkeypatch.setattr(lead_agent_module, "_make_lead_agent", _capture)
+    monkeypatch.setattr(lead_agent_module, "_assemble_lead_agent", _capture)
     config = {
         "configurable": {"model_name": "full-model"},
         "context": {
@@ -345,6 +516,60 @@ def test_public_make_lead_agent_does_not_take_mode_from_runtime_context(monkeypa
 
     assert config["configurable"][INTERNAL_CHECKPOINT_MODE_KEY] == "full"
     assert captured["app_config"] is app_config
+
+
+def test_assemble_lead_agent_threads_skill_storage_to_build_middlewares(model_control_assembly, monkeypatch, tmp_path):
+    """The public embedding entrypoint must preserve the injected storage through
+    both assembly hops, not only in `build_middlewares`."""
+    from deerflow.runtime import checkpoint_mode
+    from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
+
+    app_config, *_ = model_control_assembly
+    captured: dict[str, object] = {}
+
+    def _capture(*args, **kwargs):
+        captured["skill_storage"] = kwargs.get("skill_storage")
+        return []
+
+    monkeypatch.setattr(lead_agent_module, "build_middlewares", _capture)
+    monkeypatch.setattr(checkpoint_mode, "_frozen_checkpoint_channel_mode", None)
+    monkeypatch.setattr(checkpoint_mode, "_frozen_checkpoint_snapshot_frequency", None)
+
+    app_config.skills.container_path = "/mnt/request-skills"
+    app_config.skills.deferred_discovery = True
+    skill_file = tmp_path / "public" / "request-only" / "SKILL.md"
+    skill_file.parent.mkdir(parents=True)
+    skill_file.write_text("---\nname: request-only\ndescription: Request-only skill\n---\n\nSkill body.\n", encoding="utf-8")
+    monkeypatch.setattr(ExtensionsConfig, "from_file", lambda: ExtensionsConfig())
+    injected = LocalSkillStorage(host_path=str(tmp_path), container_path=app_config.skills.container_path)
+    monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda *args, **kwargs: kwargs["skill_storage"].load_skills(enabled_only=True))
+    result = lead_agent_module.assemble_lead_agent(
+        {"context": {"model_name": "default"}},
+        app_config=app_config,
+        skill_storage=injected,
+    )
+
+    assert captured["skill_storage"] is injected
+    describe = next(tool for tool in result.graph["tools"] if tool.name == "describe_skill")
+    result = describe.invoke({"args": {"name": "select:request-only"}, "name": "describe_skill", "type": "tool_call", "id": "describe-request"})
+    assert "/mnt/request-skills/public/request-only/SKILL.md" in result.update["messages"][0].content
+
+
+def test_assemble_lead_agent_rejects_mismatched_skill_mount(model_control_assembly, monkeypatch, tmp_path):
+    from deerflow.runtime import checkpoint_mode
+    from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
+
+    app_config, *_ = model_control_assembly
+    monkeypatch.setattr(checkpoint_mode, "_frozen_checkpoint_channel_mode", None)
+    monkeypatch.setattr(checkpoint_mode, "_frozen_checkpoint_snapshot_frequency", None)
+    storage = LocalSkillStorage(host_path=str(tmp_path), container_path="/mnt/request-skills")
+
+    with pytest.raises(ValueError, match=r"skills\.container_path"):
+        lead_agent_module.assemble_lead_agent(
+            {"context": {"model_name": "default"}},
+            app_config=app_config,
+            skill_storage=storage,
+        )
 
 
 def test_make_lead_agent_uses_runtime_app_config_from_context_without_global_read(monkeypatch):
@@ -513,11 +738,22 @@ def test_make_lead_agent_reads_runtime_options_from_context(monkeypatch):
         "reasoning_effort": "high",
         "app_config": app_config,
     }
-    get_available_tools.assert_called_once_with(model_name="context-model", groups=None, subagent_enabled=True, app_config=app_config)
+    get_available_tools.assert_called_once_with(
+        mcp_user_id=ANY,
+        model_name="context-model",
+        groups=None,
+        subagent_enabled=True,
+        mcp_plugins=None,
+        include_conversation_reader=False,
+        include_computer_tools=True,
+        app_config=app_config,
+        chat_model=result["model"],
+    )
     assert result["model"] is not None
 
 
-def test_make_lead_agent_filters_clarification_tool_for_non_interactive_runs(monkeypatch):
+@pytest.mark.parametrize("is_bootstrap", [False, True])
+def test_make_lead_agent_filters_clarification_tool_for_non_interactive_runs(monkeypatch, is_bootstrap):
     app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
 
     import deerflow.tools as tools_module
@@ -533,7 +769,18 @@ def test_make_lead_agent_filters_clarification_tool_for_non_interactive_runs(mon
         "get_available_tools",
         lambda **kwargs: [_named_tool("ask_clarification"), _named_tool("bash")],
     )
-    monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda config, model_name, agent_name=None, **kwargs: [])
+    captured_prompt_policy = {}
+    monkeypatch.setattr(lead_agent_module, "build_middlewares", create_autospec(lead_agent_module.build_middlewares, return_value=[]))
+
+    def _capture_prompt_policy(**kwargs):
+        captured_prompt_policy["policy"] = kwargs["interaction_policy"]
+        return "prompt"
+
+    monkeypatch.setattr(
+        lead_agent_module,
+        "apply_prompt_template",
+        _capture_prompt_policy,
+    )
     monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: object())
     monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
 
@@ -544,11 +791,13 @@ def test_make_lead_agent_filters_clarification_tool_for_non_interactive_runs(mon
                 "thinking_enabled": False,
                 "subagent_enabled": False,
                 "non_interactive": True,
+                "is_bootstrap": is_bootstrap,
             }
         }
     )
 
-    assert [tool.name for tool in result["tools"]] == ["bash"]
+    assert [tool.name for tool in result["tools"]] == (["bash", "setup_agent"] if is_bootstrap else ["bash"])
+    assert captured_prompt_policy["policy"].mode.value == "scheduled"
 
 
 def test_make_lead_agent_rejects_invalid_bootstrap_agent_name(monkeypatch):
@@ -617,6 +866,57 @@ def test_build_middlewares_uses_resolved_model_name_for_vision(monkeypatch):
     assert isinstance(middlewares[-1], ClarificationMiddleware)
 
 
+def test_build_middlewares_custom_agent_memory_opt_out_keeps_dynamic_date_only(monkeypatch):
+    from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware
+    from deerflow.agents.middlewares.memory_middleware import MemoryMiddleware
+
+    app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
+    summarization_kwargs: dict[str, object] = {}
+    monkeypatch.setattr(
+        lead_agent_module,
+        "_create_summarization_middleware",
+        lambda **kwargs: summarization_kwargs.update(kwargs) or None,
+    )
+    monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
+
+    middlewares = lead_agent_module.build_middlewares(
+        {"configurable": {"is_plan_mode": False, "subagent_enabled": False}},
+        model_name="safe-model",
+        agent_name="stateless-worker",
+        memory_enabled=False,
+        app_config=app_config,
+    )
+
+    dynamic_context = next(middleware for middleware in middlewares if isinstance(middleware, DynamicContextMiddleware))
+    assert dynamic_context._memory_enabled is False
+    assert summarization_kwargs["skip_memory_flush"] is True
+    assert not any(isinstance(middleware, MemoryMiddleware) for middleware in middlewares)
+
+
+def test_build_middlewares_prefers_startup_execution_capacity_after_reload(monkeypatch):
+    app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
+    app_config.subagent_runtime.max_running = 12
+    monkeypatch.setattr(lead_agent_module, "_create_summarization_middleware", lambda **kwargs: None)
+    monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
+
+    middlewares = lead_agent_module.build_middlewares(
+        {
+            "configurable": {
+                "model_name": "safe-model",
+                "is_plan_mode": False,
+                "subagent_enabled": True,
+                "max_concurrent_subagents": 10,
+            }
+        },
+        model_name="safe-model",
+        app_config=app_config,
+        subagent_execution_capacity=3,
+    )
+
+    limiter = next(middleware for middleware in middlewares if isinstance(middleware, lead_agent_module.SubagentLimitMiddleware))
+    assert limiter.max_concurrent == 3
+
+
 def test_build_middlewares_passes_explicit_app_config_to_shared_factory(monkeypatch):
     app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
     captured: dict[str, object] = {}
@@ -648,7 +948,7 @@ def test_build_middlewares_passes_explicit_app_config_to_shared_factory(monkeypa
     monkeypatch.setattr(
         lead_agent_module,
         "MemoryMiddleware",
-        lambda agent_name=None, *, memory_config: captured.setdefault("memory_config", memory_config) or "memory-middleware",
+        lambda agent_name=None, *, memory_config, pii_redaction_config=None: captured.setdefault("memory_config", memory_config) or "memory-middleware",
     )
 
     middlewares = lead_agent_module.build_middlewares(
@@ -689,7 +989,7 @@ def test_build_middlewares_passes_run_model_name_to_summarization(monkeypatch):
     )
     monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
     monkeypatch.setattr(lead_agent_module, "TitleMiddleware", lambda *, app_config, extensions: "title-middleware")
-    monkeypatch.setattr(lead_agent_module, "MemoryMiddleware", lambda agent_name=None, *, memory_config: "memory-middleware")
+    monkeypatch.setattr(lead_agent_module, "MemoryMiddleware", lambda agent_name=None, *, memory_config, pii_redaction_config=None: "memory-middleware")
 
     lead_agent_module.build_middlewares(
         {"configurable": {"is_plan_mode": False, "subagent_enabled": False}},
@@ -700,10 +1000,9 @@ def test_build_middlewares_passes_run_model_name_to_summarization(monkeypatch):
     assert captured["run_model_name"] == "custom-agent-model"
 
 
-def test_build_middlewares_orders_skill_activation_before_policy_and_durable_context(monkeypatch):
+def test_build_middlewares_orders_skill_activation_before_durable_context(monkeypatch):
     from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
     from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
-    from deerflow.agents.middlewares.skill_tool_policy_middleware import SkillToolPolicyMiddleware
 
     app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
     monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
@@ -717,87 +1016,14 @@ def test_build_middlewares_orders_skill_activation_before_policy_and_durable_con
     )
 
     activation_idx = next(i for i, middleware in enumerate(middlewares) if isinstance(middleware, SkillActivationMiddleware))
-    policy_idx = next(i for i, middleware in enumerate(middlewares) if isinstance(middleware, SkillToolPolicyMiddleware))
     durable_idx = next(i for i, middleware in enumerate(middlewares) if isinstance(middleware, DurableContextMiddleware))
-    assert policy_idx == activation_idx + 1
-    assert durable_idx == policy_idx + 1
-    assert middlewares[activation_idx]._slash_source_owner_token == middlewares[policy_idx]._slash_source_owner_token
-
-
-@pytest.mark.parametrize("use_stale_path", [False, True], ids=["restrictive-skill", "stale-active-path"])
-def test_compiled_skill_policy_chain_filters_schema_and_blocks_execution(monkeypatch, use_stale_path):
-    from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
-    from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
-    from deerflow.agents.middlewares.skill_tool_policy_middleware import SkillToolPolicyMiddleware
-
-    app_config = _make_app_config(
-        [_make_model("safe-model", supports_thinking=False)],
-        loop_detection=LoopDetectionConfig(enabled=False),
-    )
-    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
-    monkeypatch.setattr(lead_agent_module, "_create_summarization_middleware", lambda **_kwargs: None)
-    monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
-
-    middlewares = lead_agent_module.build_middlewares(
-        {"configurable": {"is_plan_mode": False, "subagent_enabled": False}},
-        model_name="safe-model",
-        app_config=app_config,
-    )
-    activation_idx = next(i for i, middleware in enumerate(middlewares) if isinstance(middleware, SkillActivationMiddleware))
-    durable_idx = next(i for i, middleware in enumerate(middlewares) if isinstance(middleware, DurableContextMiddleware))
-    compiled_slice = middlewares[activation_idx : durable_idx + 1]
-    assert [type(middleware) for middleware in compiled_slice] == [SkillActivationMiddleware, SkillToolPolicyMiddleware, DurableContextMiddleware]
-
-    skill_dir = Path("/tmp/skills/public/restricted")
-    restricted = Skill(
-        name="restricted",
-        description="Restrictive integration skill",
-        license="MIT",
-        skill_dir=skill_dir,
-        skill_file=skill_dir / "SKILL.md",
-        relative_path=Path("restricted"),
-        category=SkillCategory.PUBLIC,
-        allowed_tools=("read_file",),
-        enabled=True,
-    )
-    policy = compiled_slice[1]
-    policy._storage = lambda: _PolicyStorageStub([] if use_stale_path else [restricted])
-
-    context: dict[str, object] = {}
-    active_path = "/mnt/skills/public/missing/SKILL.md" if use_stale_path else restricted.get_container_file_path()
-    write_slash_skill_source_path(
-        context,
-        active_path,
-        owner_token=policy._slash_source_owner_token,
-    )
-    model = _PolicyBypassModel()
-    _POLICY_INTEGRATION_TOOL_CALLS.clear()
-    graph = create_agent(
-        model=model,
-        tools=[policy_integration_dangerous_tool],
-        middleware=compiled_slice,
-        state_schema=ThreadState,
-    )
-
-    result = graph.invoke(
-        {"messages": [HumanMessage(content="continue under the active skill")]},
-        context=context,
-    )
-
-    # LangChain skips ``bind_tools`` entirely when middleware filters the
-    # request to zero schemas. If the forbidden schema survived, this list
-    # would contain a binding with ``policy_integration_dangerous_tool``.
-    assert model.bound_tool_names == []
-    assert _POLICY_INTEGRATION_TOOL_CALLS == []
-    blocked = [message for message in result["messages"] if isinstance(message, ToolMessage) and message.tool_call_id == "forbidden-call"]
-    assert len(blocked) == 1
-    assert blocked[0].status == "error"
-    assert "not allowed by the active skill policy" in blocked[0].content
+    assert durable_idx == activation_idx + 1
 
 
 def test_build_middlewares_places_mcp_routing_before_deferred_filter(monkeypatch):
     from deerflow.agents.middlewares.deferred_tool_filter_middleware import DeferredToolFilterMiddleware
     from deerflow.agents.middlewares.mcp_routing_middleware import McpRoutingMiddleware
+    from deerflow.agents.middlewares.tool_promotion_audit_middleware import DeferredToolPromotionAuditMiddleware
     from deerflow.tools.builtins.tool_search import DeferredToolSetup
 
     app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)], loop_detection=LoopDetectionConfig(enabled=False))
@@ -819,7 +1045,9 @@ def test_build_middlewares_places_mcp_routing_before_deferred_filter(monkeypatch
 
     routing_idx = next(i for i, middleware in enumerate(middlewares) if isinstance(middleware, McpRoutingMiddleware))
     filter_idx = next(i for i, middleware in enumerate(middlewares) if isinstance(middleware, DeferredToolFilterMiddleware))
+    audit_idx = next(i for i, middleware in enumerate(middlewares) if isinstance(middleware, DeferredToolPromotionAuditMiddleware))
     assert routing_idx < filter_idx
+    assert audit_idx < filter_idx
 
 
 def test_build_middlewares_uses_loop_detection_config(monkeypatch):
@@ -962,6 +1190,58 @@ def test_build_middlewares_allows_runtime_subagent_total_limit_override(monkeypa
 
     limit = next(m for m in middlewares if isinstance(m, SubagentLimitMiddleware))
     assert limit.max_total == 5
+
+
+def test_build_middlewares_falls_back_to_app_config_for_null_subagent_total_limit(monkeypatch):
+    # API clients may send ``"max_total_subagents": null``; the key is present,
+    # so ``dict.get(key, default)`` alone would hand ``None`` to the middleware.
+    app_config = _make_app_config(
+        [_make_model("safe-model", supports_thinking=False)],
+        loop_detection=LoopDetectionConfig(enabled=False),
+    )
+    app_config.subagents = SubagentsAppConfig(max_total_per_run=7)
+
+    monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: app_config)
+    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
+    monkeypatch.setattr(lead_agent_module, "_create_summarization_middleware", lambda **_kwargs: None)
+    monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
+
+    middlewares = lead_agent_module.build_middlewares(
+        {
+            "configurable": {
+                "is_plan_mode": False,
+                "subagent_enabled": True,
+                "max_total_subagents": None,
+            }
+        },
+        model_name="safe-model",
+        app_config=app_config,
+    )
+
+    limit = next(m for m in middlewares if isinstance(m, SubagentLimitMiddleware))
+    assert limit.max_total == 7
+
+
+def test_make_lead_agent_falls_back_to_app_config_for_null_subagent_total_limit(monkeypatch):
+    app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
+    app_config.subagents = SubagentsAppConfig(max_total_per_run=7)
+
+    import deerflow.tools as tools_module
+
+    monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda config, model_name, agent_name=None, **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: object())
+    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
+
+    prompt_calls: list[dict] = []
+    monkeypatch.setattr(lead_agent_module, "apply_prompt_template", lambda **kwargs: prompt_calls.append(kwargs) or "system prompt")
+
+    lead_agent_module._make_lead_agent(
+        {"configurable": {"model_name": "safe-model", "subagent_enabled": True, "max_total_subagents": None}},
+        app_config=app_config,
+    )
+
+    assert prompt_calls[0]["max_total_subagents"] == 7
 
 
 def test_build_middlewares_rejects_invalid_configured_extension_middleware(monkeypatch):
@@ -1217,6 +1497,61 @@ def test_resolve_runtime_option_precedence():
     assert lead_agent_module._resolve_runtime_option({}, "thinking_enabled", None, False) is False
 
 
+@pytest.mark.parametrize("explicit_effort", [False, True])
+def test_ultra_mode_defaults_respect_the_custom_lead(explicit_effort):
+    from app.gateway.services import merge_run_context_overrides
+
+    config = {}
+    fields = ["thinking_enabled"] if explicit_effort else ["thinking_enabled", "reasoning_effort"]
+    merge_run_context_overrides(config, {"mode": "ultra", "mode_default_fields": fields, "thinking_enabled": True, "reasoning_effort": "high", "is_plan_mode": True, "subagent_enabled": True})
+    cfg = lead_agent_module._get_runtime_config(config)
+    resolve = lead_agent_module._resolve_runtime_option
+    assert cfg["subagent_enabled"] is cfg["is_plan_mode"] is True
+    assert resolve(cfg, "thinking_enabled", False, True) is False
+    assert resolve(cfg, "reasoning_effort", "low", None) == ("high" if explicit_effort else "low")
+    assert resolve(cfg, "thinking_enabled", None, False) is True
+    assert resolve(cfg, "reasoning_effort", None, None) == "high"
+    merge_run_context_overrides(config, {"thinking_enabled": False, "reasoning_effort": "high"})
+    explicit = lead_agent_module._get_runtime_config(config)
+    assert resolve(explicit, "thinking_enabled", True, True) is False
+    assert resolve(explicit, "reasoning_effort", "low", None) == "high"
+
+
+def test_web_mode_defaults_cannot_downgrade_an_explicit_configurable_value():
+    from app.gateway.services import merge_run_context_overrides
+
+    config = {"configurable": {"thinking_enabled": False}}
+    merge_run_context_overrides(config, {"mode_default_fields": ["thinking_enabled"], "thinking_enabled": True})
+    assert lead_agent_module._resolve_runtime_option(lead_agent_module._get_runtime_config(config), "thinking_enabled", True, True) is False
+
+
+def test_switching_to_required_thinking_only_rejects_explicit_off(model_control_assembly, monkeypatch):
+    from app.gateway.services import merge_run_context_overrides
+    from deerflow.models.reasoning import ReasoningPolicyError
+
+    _, _, _, model_factory = model_control_assembly
+    optional = _make_model("optional", supports_thinking=True)
+    required = ModelConfig(name="required", model="required", use="langchain_openai:ChatOpenAI", reasoning={"thinking": "required", "on_disable_request": "reject"})
+    app_config = _make_app_config([optional, required])
+    agent = AgentConfig(name="dispatcher", model="optional", thinking_enabled=False)
+    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda *args, **kwargs: agent)
+
+    def assemble(name, **reasoning):
+        config = {}
+        merge_run_context_overrides(config, {"agent_name": "dispatcher", "mode": "ultra", "subagent_enabled": True, "model_name": name, "model_selection_requested": name, **reasoning})
+        lead_agent_module._make_lead_agent(config, app_config=app_config)
+        return config["metadata"]["thinking_enabled"]
+
+    preset = {"thinking_enabled": True, "mode_default_fields": ["thinking_enabled"]}
+    assert assemble("optional", **preset) is False
+    assert assemble("required", **preset) is True
+    assert model_factory.call_args.kwargs["thinking_enabled"] is True
+    model_factory.reset_mock()
+    with pytest.raises(ReasoningPolicyError):
+        assemble("required", thinking_enabled=False)
+    model_factory.assert_not_called()
+
+
 def _make_agent_config(**kwargs):
     from deerflow.config.agents_config import AgentConfig
 
@@ -1287,6 +1622,50 @@ def test_request_thinking_overrides_agent_default(monkeypatch):
     assert captured["thinking_enabled"] is True  # request wins over agent's False
 
 
+@pytest.mark.parametrize("mcp_plugins", [None, [], ["installed-plugin"]])
+@pytest.mark.parametrize("allowed, enabled", [([], False), (["planner"], True)])
+def test_scheduled_delegation_respects_agent_allowlist(monkeypatch, mcp_plugins, allowed, enabled):
+    """A request switch cannot widen an explicit Custom Agent hard deny."""
+    app_config = _make_app_config([_make_model("agent-model", supports_thinking=False)])
+    agent_config = _make_agent_config(model="agent-model", allowed_subagents=allowed)
+    agent_config.mcp_plugins = mcp_plugins
+
+    import deerflow.tools as tools_module
+
+    get_available_tools = MagicMock(return_value=[])
+    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda name, *, user_id=None: agent_config)
+    monkeypatch.setattr(tools_module, "get_available_tools", get_available_tools)
+    monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda config, model_name, agent_name=None, **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: object())
+    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
+
+    config = {
+        "context": {
+            "agent_name": "researcher",
+            "subagent_enabled": True,
+            "non_interactive": True,
+            "user_id": "owner",
+        }
+    }
+    lead_agent_module._make_lead_agent(config, app_config=app_config)
+
+    get_available_tools.assert_called_once_with(
+        mcp_user_id="owner",
+        model_name="agent-model",
+        groups=None,
+        mcp_plugins=mcp_plugins,
+        subagent_enabled=enabled,
+        include_conversation_reader=False,
+        include_computer_tools=False,
+        app_config=app_config,
+        chat_model=ANY,
+    )
+    assert config["context"]["subagent_enabled"] is enabled
+    assert config["configurable"]["subagent_enabled"] is enabled
+    assert config["metadata"]["allowed_subagents"] == allowed
+    assert config["metadata"]["mcp_plugins"] == mcp_plugins
+
+
 def test_make_lead_agent_no_agent_settings_passes_none_overrides(monkeypatch):
     """Without a custom agent, model_overrides is None (no behavior change)."""
     app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
@@ -1309,3 +1688,46 @@ def test_make_lead_agent_no_agent_settings_passes_none_overrides(monkeypatch):
     lead_agent_module._make_lead_agent({"context": {"model_name": "safe-model"}}, app_config=app_config)
 
     assert captured["model_overrides"] is None
+
+
+def test_internal_make_lead_agent_applies_the_required_thinking_contract(monkeypatch):
+    """A required-thinking model (issue #5073) turns a ``thinking_enabled=False`` request
+    back on and maps the generic effort through the contract *before* the factory
+    runs, so the assembly metadata and the model see the same effective policy."""
+    model = ModelConfig(
+        name="glm-5.3-flash",
+        display_name="GLM-5.3-Flash",
+        description=None,
+        use="langchain_openai:ChatOpenAI",
+        model="glm-5.3-flash",
+        supports_vision=False,
+        reasoning={
+            "thinking": "required",
+            "dialect": "openai_extra_body",
+            "effort": {"values": ["low", "high", "max"], "default": "max", "aliases": {"minimal": "low", "medium": "high"}},
+        },
+    )
+    app_config = _make_app_config([model])
+
+    import deerflow.tools as tools_module
+
+    monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: app_config)
+    monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda config, model_name, agent_name=None, **kwargs: [])
+
+    captured: dict[str, object] = {}
+
+    def _fake_create_chat_model(*, name, thinking_enabled, reasoning_effort=None, app_config=None, attach_tracing=True, model_overrides=None):
+        captured["thinking_enabled"] = thinking_enabled
+        captured["reasoning_effort"] = reasoning_effort
+        return object()
+
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", _fake_create_chat_model)
+    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
+
+    config: dict = {"configurable": {"model_name": "glm-5.3-flash", "thinking_enabled": False, "reasoning_effort": "minimal"}}
+    lead_agent_module._make_lead_agent(config, app_config=app_config)
+
+    assert captured == {"thinking_enabled": True, "reasoning_effort": "low"}
+    assert config["metadata"]["thinking_enabled"] is True
+    assert config["metadata"]["reasoning_effort"] == "low"

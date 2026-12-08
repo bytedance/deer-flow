@@ -4,6 +4,7 @@ import asyncio
 import atexit
 import concurrent.futures
 import copy
+import hashlib
 import html
 import json
 import logging
@@ -16,6 +17,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..config import DeerMemConfig
+from .eviction import (
+    EVICTION_POLICY_CONFIDENCE,
+    EVICTION_POLICY_HYBRID_V1,
+    FactEvictionDecision,
+    select_facts_for_capacity,
+)
 from .message_processing import detect_signals, extract_message_text
 from .prompt import (
     format_conversation_for_update,
@@ -26,10 +33,15 @@ from .storage import (
     MemoryManifestRevisionConflict,
     MemoryStorage,
     create_empty_memory,
+    normalize_memory_data,
     utc_now_iso_z,
 )
 
 logger = logging.getLogger(__name__)
+
+
+class DuplicateFactIdError(ValueError):
+    """A backup contains more than one entry for a fact ID."""
 
 
 # Thread pool for offloading sync memory updates when called from an async
@@ -68,25 +80,9 @@ def _coerce_source_confidence(fact: dict[str, Any]) -> float:
         return 0.5
     try:
         val = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.5
     return max(0.0, min(val, 1.0)) if math.isfinite(val) else 0.5
-
-
-def _trim_facts_to_max(facts: list[dict[str, Any]], max_facts: int) -> list[dict[str, Any]]:
-    """Keep the highest-confidence facts within ``max_facts`` (confidence coerced).
-
-    Confidence is read via :func:`_coerce_source_confidence` so legacy / imported
-    facts with ``null`` or non-numeric confidence never crash the sort -- the
-    pre-#4023 ``key=lambda f: f.get("confidence", 0)`` form compared ``None`` /
-    ``str`` against ``float`` and raised ``TypeError`` once ``len(facts) >
-    max_facts``. Mirrors upstream's ``_trim_facts_to_max`` (introduced in #4023)
-    so the vendored copy no longer lags the coercion fix the
-    monolithic->vendored rename silently dropped.
-    """
-    if len(facts) <= max_facts:
-        return facts
-    return sorted(facts, key=_coerce_source_confidence, reverse=True)[:max_facts]
 
 
 def _extract_text(content: Any) -> str:
@@ -175,6 +171,22 @@ def _removal_scope_gate_reason(removal: dict[str, Any]) -> str | None:
     return None
 
 
+def _log_dropped_confidence(raw: object) -> None:
+    """Make a systematic out-of-range confidence visible without logging content."""
+    logger.warning(
+        "Dropping an extracted fact with out-of-range confidence %s; expected 0.0-1.0. A model emitting a percentage scale would lose every extracted fact.",
+        repr(raw)[:80],
+    )
+
+
+def _log_defaulted_consolidation_confidence(raw: object) -> None:
+    """Make a systematically out-of-range consolidation confidence visible."""
+    logger.warning(
+        "Defaulting a consolidation with out-of-range confidence %s to 0.9; expected 0.0-1.0. A model emitting a percentage scale would lose the confidence signal.",
+        repr(raw)[:80],
+    )
+
+
 def _normalize_memory_update_fact(fact: Any) -> dict[str, Any] | None:
     """Normalize a single fact entry from a model-produced memory update."""
     if not isinstance(fact, dict):
@@ -199,14 +211,29 @@ def _normalize_memory_update_fact(fact: Any) -> dict[str, Any] | None:
             return None
         try:
             raw_confidence = float(raw_confidence)
-        except ValueError:
+        except (OverflowError, ValueError):
             return None
-    elif isinstance(raw_confidence, (int, float)):
+    elif isinstance(raw_confidence, int):
+        # Range-check before float(): an unbounded JSON integer such as 10**400
+        # raises OverflowError in float() and would fail the whole batch.
+        if not 0 <= raw_confidence <= 1:
+            _log_dropped_confidence(raw_confidence)
+            return None
         raw_confidence = float(raw_confidence)
+    elif isinstance(raw_confidence, float):
+        pass
     else:
         return None
 
-    if not math.isfinite(raw_confidence):
+    if not math.isfinite(raw_confidence) or not 0.0 <= raw_confidence <= 1.0:
+        # Out-of-range confidence (for example a model emitting 95 or 1.5) is
+        # malformed like every other shape above: drop this item instead of
+        # letting the storage layer reject the whole update. A rejected batch
+        # never advances the extraction watermark, so the same paid call would
+        # otherwise repeat on every turn. Values are dropped, never rescaled:
+        # silently rewriting the scale would change the confidence-threshold
+        # semantics, and the warning makes a percentage-scale model visible.
+        _log_dropped_confidence(raw_confidence)
         return None
 
     normalized_fact = {
@@ -244,6 +271,23 @@ def _normalize_memory_update_data(update_data: dict[str, Any]) -> dict[str, Any]
     history = update_data.get("history")
     new_facts = update_data.get("newFacts")
     facts_to_remove = update_data.get("factsToRemove")
+    facts_to_reinforce = update_data.get("factsToReinforce")
+    normalized_facts_to_reinforce: list[dict[str, str]] = []
+    if isinstance(facts_to_reinforce, list):
+        for entry in facts_to_reinforce:
+            if not isinstance(entry, dict):
+                continue
+            raw_id = entry.get("id")
+            scope = _normalize_gate_label(entry.get("scope"))
+            reason = entry.get("reason")
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                continue
+            normalized_entry = {"id": raw_id.strip()}
+            if scope is not None:
+                normalized_entry["scope"] = scope
+            if isinstance(reason, str) and reason.strip():
+                normalized_entry["reason"] = reason.strip()
+            normalized_facts_to_reinforce.append(normalized_entry)
     normalized_facts_to_remove: list[dict[str, Any]] = []
     if isinstance(facts_to_remove, list):
         for entry in facts_to_remove:
@@ -264,6 +308,10 @@ def _normalize_memory_update_data(update_data: dict[str, Any]) -> dict[str, Any]
             scope = _normalize_gate_label(entry.get("scope"))
             if scope is not None:
                 normalized_removal["scope"] = scope
+            if scope == "project":
+                for key in ("sourceQuote", "effectiveOn"):
+                    if key in entry:
+                        normalized_removal[key] = entry[key]
             reason = entry.get("reason")
             if isinstance(reason, str) and reason.strip():
                 normalized_removal["reason"] = reason.strip()
@@ -323,7 +371,10 @@ def _normalize_memory_update_data(update_data: dict[str, Any]) -> dict[str, Any]
             # apply path never silently writes a zero-delta extension.
             raw_extend = entry.get("extend_by_days")
             if isinstance(raw_extend, (int, float)) and not isinstance(raw_extend, bool):
-                extend_by = int(raw_extend)
+                # int() raises on a non-finite float (a JSON number such as 1e400 parses
+                # to inf), which would fail the whole batch; drop it like any other
+                # unusable value. An int is kept as-is, including values beyond float range.
+                extend_by = int(raw_extend) if isinstance(raw_extend, int) or math.isfinite(raw_extend) else 0
                 if extend_by > 0:
                     reason = entry.get("reason", "")
                     normalized_stale_extensions.append(
@@ -362,8 +413,16 @@ def _normalize_memory_update_data(update_data: dict[str, Any]) -> dict[str, Any]
             if isinstance(_raw_conf, bool) or not isinstance(_raw_conf, (int, float)):
                 _norm_conf = 0.9
             else:
-                _f = float(_raw_conf)
-                _norm_conf = _f if math.isfinite(_f) else 0.9
+                # float() raises on an unbounded JSON integer such as 10**400, which
+                # would fail the whole batch; fall back like any other invalid value.
+                try:
+                    _f = float(_raw_conf)
+                except OverflowError:
+                    _f = math.inf
+                if not math.isfinite(_f):
+                    _log_defaulted_consolidation_confidence(_raw_conf)
+                    _f = 0.9
+                _norm_conf = _f
             _raw_cat = consolidated.get("category")
             _norm_cat = _raw_cat.strip() if isinstance(_raw_cat, str) and _raw_cat.strip() else "context"
             normalized_consolidation.append(
@@ -382,6 +441,7 @@ def _normalize_memory_update_data(update_data: dict[str, Any]) -> dict[str, Any]
         "user": user if isinstance(user, dict) else {},
         "history": history if isinstance(history, dict) else {},
         "newFacts": normalized_new_facts,
+        "factsToReinforce": normalized_facts_to_reinforce,
         "factsToRemove": normalized_facts_to_remove,
         "staleFactsToRemove": normalized_stale_removals,
         "staleFactsToExtend": normalized_stale_extensions,
@@ -410,40 +470,8 @@ def _parse_memory_update_response(response_content: Any) -> dict[str, Any]:
     raise json.JSONDecodeError("No valid memory update JSON object found", response_text, 0)
 
 
-# Matches sentences that describe a file-upload *event* rather than general
-# file-related work.  Deliberately narrow to avoid removing legitimate facts
-# such as "User works with CSV files" or "prefers PDF export".
-_UPLOAD_SENTENCE_RE = re.compile(
-    r"[^.!?]*\b(?:"
-    r"upload(?:ed|ing)?(?:\s+\w+){0,3}\s+(?:file|files?|document|documents?|attachment|attachments?)"
-    r"|file\s+upload"
-    r"|/mnt/user-data/uploads/"
-    r"|<(?:uploaded_files|current_uploads)>"
-    r")[^.!?]*[.!?]?\s*",
-    re.IGNORECASE,
-)
-
-
 def _strip_upload_mentions_from_memory(memory_data: dict[str, Any]) -> dict[str, Any]:
-    """Remove sentences about file uploads from all memory summaries and facts.
-
-    Uploaded files are session-scoped; persisting upload events in long-term
-    memory causes the agent to search for non-existent files in future sessions.
-    """
-    # Scrub summaries in user/history sections
-    for section in ("user", "history"):
-        section_data = memory_data.get(section, {})
-        for _key, val in section_data.items():
-            if isinstance(val, dict) and "summary" in val:
-                cleaned = _UPLOAD_SENTENCE_RE.sub("", val["summary"]).strip()
-                cleaned = re.sub(r"  +", " ", cleaned)
-                val["summary"] = cleaned
-
-    # Also remove any facts that describe upload events
-    facts = memory_data.get("facts", [])
-    if facts:
-        memory_data["facts"] = [f for f in facts if not _UPLOAD_SENTENCE_RE.search(f.get("content", ""))]
-
+    """Keep legacy API; prose cannot establish whether a fact is session-scoped."""
     return memory_data
 
 
@@ -454,6 +482,72 @@ def _fact_content_key(content: Any) -> str | None:
     if not stripped:
         return None
     return stripped.casefold()
+
+
+_FACT_CJK_RANGE = "\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U0002fa1f"
+_FACT_TOKEN_RE = re.compile(rf"[a-zA-Z0-9_]+|[{_FACT_CJK_RANGE}]+(?:\s+[{_FACT_CJK_RANGE}]+)*")
+_FACT_SIMILARITY_TOKEN_BUDGET = 128
+
+
+def _fact_content_tokens(content: str) -> list[str]:
+    """Deterministic, network-free tokenization for fact similarity.
+
+    Latin words and CJK bigrams coexist in mixed-script text. Whitespace
+    between CJK runs is ignored, retaining adjacent-character order even
+    for spaced Chinese text, without joining across Latin words/punctuation.
+    """
+    lowered = content.strip().lower()
+    if not lowered:
+        return []
+    tokens: list[str] = []
+    for match in _FACT_TOKEN_RE.finditer(lowered):
+        run = match.group()
+        if run[0].isascii():
+            tokens.append(run)
+        else:
+            run = "".join(run.split())
+            tokens.extend([run] if len(run) == 1 else (run[index : index + 2] for index in range(len(run) - 1)))
+    return tokens or lowered.split()
+
+
+def _fact_content_similarity(left: str, right: str) -> float:
+    """Bounded token-Jaccard similarity over case-folded token sets."""
+    left_set = set(_fact_content_tokens(left)[:_FACT_SIMILARITY_TOKEN_BUDGET])
+    right_set = set(_fact_content_tokens(right)[:_FACT_SIMILARITY_TOKEN_BUDGET])
+    if not left_set or not right_set:
+        return 0.0
+    return len(left_set & right_set) / len(left_set | right_set)
+
+
+def _find_dedup_merge_target(
+    content: str,
+    category: str,
+    facts: list[dict[str, Any]],
+    *,
+    threshold: float,
+) -> dict[str, Any] | None:
+    """Return the most similar same-category fact at/above the similarity
+    threshold, or ``None`` (write-side near-duplicate gate, issue #5252).
+
+    Deterministic and offline: bounded token-Jaccard similarity. Only
+    candidate facts whose content is a non-empty string participate;
+    category mismatch never merges.
+    """
+    best_target: dict[str, Any] | None = None
+    best_similarity = 0.0
+    for fact in facts:
+        if not isinstance(fact, dict):
+            continue
+        candidate_content = fact.get("content")
+        if not isinstance(candidate_content, str) or not candidate_content.strip():
+            continue
+        if fact.get("category", "context") != category:
+            continue
+        similarity = _fact_content_similarity(content, candidate_content)
+        if similarity >= threshold and similarity > best_similarity:
+            best_target = fact
+            best_similarity = similarity
+    return best_target
 
 
 def _raise_if_duplicate_fact_content(memory_data: dict[str, Any], content_key: str | None) -> None:
@@ -474,7 +568,7 @@ def _raise_if_duplicate_fact_content(memory_data: dict[str, Any], content_key: s
 
 
 def _parse_fact_datetime(raw: str) -> datetime | None:
-    """Parse an ISO-8601 datetime string from a fact's createdAt field.
+    """Parse an ISO-8601 datetime string from a fact timestamp field.
 
     Returns ``None`` on any parse failure so callers can safely skip malformed facts.
     """
@@ -483,10 +577,11 @@ def _parse_fact_datetime(raw: str) -> datetime | None:
     try:
         result = datetime.fromisoformat(raw)
         # Naive datetimes (no tzinfo) would cause TypeError when compared
-        # with the timezone-aware cutoff.  Assume UTC for safety.
+        # with the timezone-aware cutoff.  Normalize all parsed datetimes to UTC
+        # so downstream isoformat()/Z serialization never emits "+08:00Z".
         if result.tzinfo is None:
-            result = result.replace(tzinfo=UTC)
-        return result
+            return result.replace(tzinfo=UTC)
+        return result.astimezone(UTC)
     except (ValueError, TypeError):
         return None
 
@@ -564,9 +659,11 @@ def _select_stale_candidates(
     Each fact's effective review age is determined by
     ``_effective_fact_staleness_age``: facts with an LLM-assigned
     ``expected_valid_days`` use that value directly; facts without it fall back
-    to the global ``staleness_age_days``.  Protected categories (default:
-    ``correction``) are excluded because they represent explicit user feedback
-    that should not be auto-pruned by age.
+    to the global ``staleness_age_days``. A valid ``lastConfirmedAt`` resets the
+    review clock because it is explicit evidence that the fact is still true;
+    otherwise ``createdAt`` remains the reference. Protected categories
+    (default: ``correction``) are excluded because they represent explicit user
+    feedback that should not be auto-pruned by age.
     """
     now = datetime.now(UTC)
     protected = frozenset(config.staleness_protected_categories)
@@ -577,15 +674,15 @@ def _select_stale_candidates(
         category = fact.get("category", "")
         if isinstance(category, str) and category in protected:
             continue
-        created_at = _parse_fact_datetime(fact.get("createdAt", ""))
-        if created_at is None:
+        review_reference = _parse_fact_datetime(fact.get("lastConfirmedAt", "")) or _parse_fact_datetime(fact.get("createdAt", ""))
+        if review_reference is None:
             continue
         effective_age = _effective_fact_staleness_age(fact, config)
         # now - timedelta(days=effective_age) can overflow datetime.min when
         # effective_age is a huge persisted value; a window that large means the
         # fact cannot yet be stale, so skip it rather than aborting the cycle.
         cutoff = _safe_add_days(now, -effective_age)
-        if cutoff is not None and created_at < cutoff:
+        if cutoff is not None and review_reference < cutoff:
             candidates.append(fact)
     return candidates
 
@@ -611,14 +708,14 @@ def _build_staleness_section(
         fid = fact.get("id", "?")
         cat = html.escape(str(fact.get("category", "context")).strip() or "context", quote=False)
         conf = _coerce_source_confidence(fact)
-        created_raw = fact.get("createdAt", "")
-        created_short = created_raw[:10] if isinstance(created_raw, str) and len(created_raw) >= 10 else created_raw
+        review_reference = _parse_fact_datetime(fact.get("lastConfirmedAt", "")) or _parse_fact_datetime(fact.get("createdAt", ""))
+        reviewed_short = review_reference.date().isoformat() if review_reference is not None else ""
         # quote=False: content is in element-text position (inside <stale_facts>
         # tags, never an attribute value), so only <, >, & can break structure -
         # leave ' and " untouched. Mirrors the convention in prompt.py #4028.
         content = html.escape(str(fact.get("content", "")), quote=False)
         effective_age = _effective_fact_staleness_age(fact, config)
-        lines.append(f'- [{fid} | {cat} | {conf:.2f} | {created_short} | valid:{effective_age}d] "{content}"')
+        lines.append(f'- [{fid} | {cat} | {conf:.2f} | {reviewed_short} | valid:{effective_age}d] "{content}"')
     return load_prompt("staleness_review", prompts_dir=prompts_dir, agent_name=agent_name).format(stale_facts="\n".join(lines))
 
 
@@ -741,10 +838,12 @@ def _message_identity(msg: Any) -> tuple[str, ...] | None:
     valid when summarization removes the conversation front (an index watermark
     would point at the wrong message after a front removal, silently skipping
     un-extracted turns). Prefers the langgraph message ``id`` (unique, robust to
-    duplicate content); falls back to ``(type, content)`` when no id is set
-    (e.g. plain ``HumanMessage(content=...)`` in tests). Returns ``None`` for a
-    message with neither id nor extractable text -- the caller then feeds the
-    full list, which is safe over-extraction and never loss.
+    duplicate content); falls back to ``(type, sha256(content))`` when no id is
+    set (e.g. plain ``HumanMessage(content=...)`` in tests) -- a digest because
+    the identity is also persisted to the watermark sidecar, which must not hold
+    conversation text. Returns ``None`` for a message with neither id nor
+    extractable text -- the caller then feeds the full list, which is safe
+    over-extraction and never loss.
     """
     mid = getattr(msg, "id", None)
     if isinstance(mid, str) and mid:
@@ -753,7 +852,31 @@ def _message_identity(msg: Any) -> tuple[str, ...] | None:
     if not text:
         return None
     msg_type = getattr(msg, "type", "") or ""
-    return ("content", msg_type, text)
+    return ("content", msg_type, hashlib.sha256(text.encode("utf-8")).hexdigest())
+
+
+# DeerMem is portable; the host test pins this map to its UI allowlist.
+_MEMORY_UI_LANGUAGES = {"en-US": "English", "zh-CN": "Simplified Chinese"}
+
+
+def _memory_language_preference(messages: list[Any]) -> str:
+    for message in reversed(messages):
+        locale = (getattr(message, "additional_kwargs", {}) or {}).get("deerflow_ui_locale")
+        if isinstance(locale, str) and locale in _MEMORY_UI_LANGUAGES:
+            return f"Preferred memory language: {_MEMORY_UI_LANGUAGES[locale]} ({locale})"
+    return ""
+
+
+def _imported_history_note(messages: list[Any]) -> str:
+    # Set by the host on queued copies; DeerMem only reads the flag.
+    if any((getattr(message, "additional_kwargs", {}) or {}).get("deerflow_follows_imported_history") for message in messages):
+        return (
+            "Note: this conversation continues a copy of another person's conversation, which is not shown here. "
+            "When the assistant repeats or summarizes details from that copy (a name, employer, role, health details, "
+            "preferences or standing instructions), they belong to the other person. Never record them as facts about "
+            "the user; record only what the user says about themselves."
+        )
+    return ""
 
 
 class MemoryUpdater:
@@ -779,10 +902,12 @@ class MemoryUpdater:
         self._prompts_dir = prompts_dir
         self._callbacks = callbacks
         # Watermark: last-extracted message identity per (thread_id, user_id,
-        # agent_name), held in memory so a restart re-extracts one batch. The
-        # cache is a bounded LRU (config.watermark_max_keys) so a long-lived
-        # gateway handling many threads cannot grow it without limit; a dropped
-        # key re-extracts one batch on that thread's next turn.
+        # agent_name). This process caches it in a bounded LRU
+        # (config.watermark_max_keys) so a long-lived gateway handling many
+        # threads cannot grow it without limit, and writes it through to the
+        # storage's per-agent sidecar so a restart or a peer replica sharing the
+        # storage root continues from it. A key missing from both re-extracts
+        # one batch on that thread's next turn.
         self._watermarks: OrderedDict[tuple[str | None, str | None, str | None], tuple[str, ...] | None] = OrderedDict()
 
     # ── Data access + fact CRUD (formerly module-level functions; use self._storage) ──
@@ -809,23 +934,104 @@ class MemoryUpdater:
         """Reload memory data via the injected storage."""
         return self._storage.reload(agent_name, user_id=user_id)
 
-    def import_memory_data(self, memory_data: dict[str, Any], agent_name: str | None = None, *, user_id: str | None = None) -> dict[str, Any]:
+    def _select_for_capacity(
+        self,
+        facts: list[dict[str, Any]],
+        *,
+        agent_name: str | None,
+        user_id: str | None,
+    ) -> tuple[list[dict[str, Any]], FactEvictionDecision | None, FactEvictionDecision | None]:
+        """Apply the configured policy and optionally compute hybrid shadow."""
+        if len(facts) <= self._config.max_facts:
+            return facts, None, None
+        uses_hybrid_scoring = self._config.fact_eviction_policy == EVICTION_POLICY_HYBRID_V1 or self._config.fact_eviction_shadow_enabled
+        usage = (
+            self._storage.get_fact_usage(
+                agent_name=agent_name,
+                user_id=user_id,
+            )
+            if uses_hybrid_scoring and agent_name is not None
+            else {}
+        )
+        common = {
+            "max_facts": self._config.max_facts,
+            "usage": usage,
+            "confidence_weight": self._config.eviction_confidence_weight,
+            "confirmation_weight": self._config.eviction_confirmation_weight,
+            "access_weight": self._config.eviction_access_weight,
+            "confirmation_half_life_days": self._config.eviction_confirmation_half_life_days,
+            "access_half_life_days": self._config.eviction_access_half_life_days,
+            "correction_reserved_fraction": self._config.eviction_correction_reserved_fraction,
+            "correction_reserved_max": self._config.eviction_correction_reserved_max,
+            "reserved_categories": self._config.eviction_reserved_categories,
+            "decay_exempt_categories": self._config.eviction_decay_exempt_categories,
+        }
+        decision = select_facts_for_capacity(
+            facts,
+            policy=self._config.fact_eviction_policy,
+            **common,
+        )
+        shadow_decision = None
+        if self._config.fact_eviction_shadow_enabled and self._config.fact_eviction_policy == EVICTION_POLICY_CONFIDENCE:
+            shadow_decision = select_facts_for_capacity(
+                facts,
+                policy=EVICTION_POLICY_HYBRID_V1,
+                **common,
+            )
+        return decision.kept, decision, shadow_decision
+
+    def _record_capacity_decision(
+        self,
+        decision: FactEvictionDecision | None,
+        shadow_decision: FactEvictionDecision | None,
+        *,
+        agent_name: str | None,
+        user_id: str | None,
+    ) -> None:
+        """Write best-effort audit only after canonical persistence succeeds."""
+        if decision is None or agent_name is None:
+            return
+        try:
+            self._storage.record_capacity_eviction(
+                decision,
+                max_facts=self._config.max_facts,
+                agent_name=agent_name,
+                user_id=user_id,
+                shadow_decision=shadow_decision,
+            )
+        except Exception:
+            logger.warning("Failed to record capacity-eviction audit", exc_info=True)
+
+    def import_memory_data(
+        self,
+        memory_data: dict[str, Any],
+        agent_name: str | None = None,
+        *,
+        user_id: str | None = None,
+        replace_shared_summaries: bool = True,
+    ) -> dict[str, Any]:
         """Persist imported memory data via the injected storage."""
         if not isinstance(memory_data, dict):
             raise ValueError("memory_data")
-        memory_data = copy.deepcopy(memory_data)
-        empty = create_empty_memory()
-        for section in ("user", "history"):
-            incoming_section = memory_data.get(section, {})
-            if not isinstance(incoming_section, dict):
-                raise ValueError(f"memory_data.{section}")
-            complete_section = copy.deepcopy(empty[section])
-            for key, value in incoming_section.items():
-                if key in complete_section and isinstance(complete_section[key], dict) and isinstance(value, dict):
-                    complete_section[key].update(copy.deepcopy(value))
-                else:
-                    complete_section[key] = copy.deepcopy(value)
-            memory_data[section] = complete_section
+        # Replacement imports must not turn malformed facts into deletions.
+        # Validate before lenient compatibility normalization or any storage read.
+        raw_facts = memory_data.get("facts")
+        if not isinstance(raw_facts, list) or any(not isinstance(fact, dict) or not isinstance(fact.get("content"), str) or not fact["content"].strip() for fact in raw_facts):
+            raise ValueError("memory_data.facts must be a list of facts with non-empty content")
+        for fact in raw_facts:
+            revision = fact.get("revision", 1)
+            if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+                raise ValueError("fact.revision must be an integer >= 1")
+        memory_data = normalize_memory_data(memory_data)
+        # Duplicate detection must cover BOTH storage paths (the apply_changes
+        # override and the base save() path) and run before capacity selection,
+        # which can drop one of two same-id entries and hide the duplicate.
+        seen_import_ids: set[str] = set()
+        for fact in memory_data.get("facts", []):
+            fact_id = str(fact.get("id") or f"fact_{uuid.uuid4().hex}")
+            if fact_id in seen_import_ids:
+                raise DuplicateFactIdError(f"Duplicate fact id {fact_id!r} in memory import")
+            seen_import_ids.add(fact_id)
         if agent_name is not None and getattr(type(self._storage), "apply_changes", None) is not MemoryStorage.apply_changes:
             current = self.get_memory_data(agent_name, user_id=user_id)
             incoming_facts = copy.deepcopy(memory_data.get("facts", []))
@@ -834,25 +1040,71 @@ class MemoryUpdater:
             for fact in incoming_facts:
                 fact["id"] = str(fact.get("id") or f"fact_{uuid.uuid4().hex}")
                 fact["confidence"] = _coerce_source_confidence(fact)
+            incoming_facts, capacity_decision, shadow_decision = self._select_for_capacity(
+                incoming_facts,
+                agent_name=agent_name,
+                user_id=user_id,
+            )
             current_by_id = {str(fact.get("id")): fact for fact in current.get("facts", []) if isinstance(fact, dict)}
-            incoming_ids = {str(fact.get("id")) for fact in incoming_facts}
+            upsert_revisions = {fact["id"]: (int(current_by_id[fact["id"]].get("revision") or 1) if fact["id"] in current_by_id else None) for fact in incoming_facts}
+            # Backup revisions describe the exported snapshot; writes use the
+            # current snapshot's preconditions, including the fact payload.
+            for fact in incoming_facts:
+                current_revision = upsert_revisions[fact["id"]]
+                if current_revision is not None:
+                    fact["revision"] = current_revision
+            incoming_ids = set(upsert_revisions)
+            change_set = {
+                "upserts": incoming_facts,
+                "upsertRevisions": upsert_revisions,
+                "deletes": [fact_id for fact_id in current_by_id if fact_id not in incoming_ids],
+                "deleteRevisions": {fact_id: int(fact.get("revision") or 1) for fact_id, fact in current_by_id.items() if fact_id not in incoming_ids},
+            }
+            if replace_shared_summaries:
+                change_set["summaries"] = {
+                    "user": copy.deepcopy(memory_data.get("user", {})),
+                    "history": copy.deepcopy(memory_data.get("history", {})),
+                }
             self._storage.apply_changes(
-                {
-                    "upserts": incoming_facts,
-                    "upsertRevisions": {str(fact.get("id")): (int(current_by_id[str(fact.get("id"))].get("revision") or 1) if str(fact.get("id")) in current_by_id else None) for fact in incoming_facts},
-                    "deletes": [fact_id for fact_id in current_by_id if fact_id not in incoming_ids],
-                    "deleteRevisions": {fact_id: int(fact.get("revision") or 1) for fact_id, fact in current_by_id.items() if fact_id not in incoming_ids},
-                    "summaries": {"user": copy.deepcopy(memory_data.get("user", {})), "history": copy.deepcopy(memory_data.get("history", {}))},
-                },
+                change_set,
                 agent_name=agent_name,
                 user_id=user_id,
                 expected_manifest_revision=int(current.get("revision") or 0),
             )
+            self._record_capacity_decision(
+                capacity_decision,
+                shadow_decision,
+                agent_name=agent_name,
+                user_id=user_id,
+            )
             return self._storage.load(agent_name, user_id=user_id)
         if agent_name is None:
             memory_data["facts"] = []
+            capacity_decision = None
+            shadow_decision = None
+        else:
+            raw_facts = memory_data.get("facts", [])
+            if not isinstance(raw_facts, list) or any(not isinstance(fact, dict) for fact in raw_facts):
+                raise ValueError("memory_data.facts")
+            normalized_facts = []
+            for raw_fact in raw_facts:
+                fact = copy.deepcopy(raw_fact)
+                fact["id"] = str(fact.get("id") or f"fact_{uuid.uuid4().hex}")
+                fact["confidence"] = _coerce_source_confidence(fact)
+                normalized_facts.append(fact)
+            memory_data["facts"], capacity_decision, shadow_decision = self._select_for_capacity(
+                normalized_facts,
+                agent_name=agent_name,
+                user_id=user_id,
+            )
         if not self._storage.save(memory_data, agent_name, user_id=user_id):
             raise OSError("Failed to save imported memory data")
+        self._record_capacity_decision(
+            capacity_decision,
+            shadow_decision,
+            agent_name=agent_name,
+            user_id=user_id,
+        )
         return self._storage.load(agent_name, user_id=user_id)
 
     def clear_memory_data(self, agent_name: str | None = None, *, user_id: str | None = None) -> dict[str, Any]:
@@ -871,6 +1123,10 @@ class MemoryUpdater:
                         user_id=user_id,
                         expected_manifest_revision=int(current.get("revision") or 0),
                     )
+                    self._storage.clear_fact_metadata(
+                        agent_name=agent_name,
+                        user_id=user_id,
+                    )
                     return self.reload_memory_data(agent_name, user_id=user_id)
                 except MemoryManifestRevisionConflict:
                     if attempt == 2:
@@ -882,6 +1138,11 @@ class MemoryUpdater:
         cleared_memory["facts"] = []
         if not self._save_memory_to_file(cleared_memory, agent_name, user_id=user_id, expected_revision=int(current.get("revision") or 0)):
             raise OSError("Failed to save cleared memory data")
+        if agent_name is not None:
+            self._storage.clear_fact_metadata(
+                agent_name=agent_name,
+                user_id=user_id,
+            )
         return cleared_memory
 
     def clear_all_memory_data(self, *, user_id: str | None = None) -> dict[str, Any]:
@@ -906,9 +1167,8 @@ class MemoryUpdater:
         which would couple them to the backend's content normalization and could
         misreport a storage cap on backends that normalize differently.
 
-        The new fact is then trimmed by :func:`_trim_facts_to_max` (highest-
-        confidence wins, confidence coerced). If the cap evicts the just-added
-        (lower-confidence) fact, ``fact_id`` is ``None`` so callers report
+        The new fact is then evaluated by the configured capacity policy. If
+        the cap evicts the just-added fact, ``fact_id`` is ``None`` so callers report
         "not stored - cap reached" instead of a dangling id with a false
         "added" status. This restores both the max_facts cap and the post-trim
         existence check (upstream's ``create_memory_fact_with_created_fact``),
@@ -949,7 +1209,11 @@ class MemoryUpdater:
                 # winner's fact, and is rejected here).
                 _raise_if_duplicate_fact_content(memory_data, candidate_key)
                 updated_memory = dict(memory_data)
-                updated_memory["facts"] = _trim_facts_to_max([*memory_data.get("facts", []), copy.deepcopy(candidate)], self._config.max_facts)
+                updated_memory["facts"], capacity_decision, shadow_decision = self._select_for_capacity(
+                    [*memory_data.get("facts", []), copy.deepcopy(candidate)],
+                    agent_name=agent_name,
+                    user_id=user_id,
+                )
                 kept_ids = {str(fact.get("id")) for fact in updated_memory["facts"]}
                 deletions = [str(fact.get("id")) for fact in memory_data.get("facts", []) if str(fact.get("id")) not in kept_ids]
                 try:
@@ -963,6 +1227,12 @@ class MemoryUpdater:
                         agent_name=agent_name,
                         user_id=user_id,
                         expected_manifest_revision=int(memory_data.get("revision") or 0),
+                    )
+                    self._record_capacity_decision(
+                        capacity_decision,
+                        shadow_decision,
+                        agent_name=agent_name,
+                        user_id=user_id,
                     )
                     fresh_memory = self.reload_memory_data(agent_name, user_id=user_id)
                     stored = any(fact.get("id") == fact_id for fact in fresh_memory.get("facts", []))
@@ -981,8 +1251,18 @@ class MemoryUpdater:
             memory_data = self.get_memory_data(agent_name, user_id=user_id) if attempt == 0 else self.reload_memory_data(agent_name, user_id=user_id)
             _raise_if_duplicate_fact_content(memory_data, candidate_key)
             updated_memory = dict(memory_data)
-            updated_memory["facts"] = _trim_facts_to_max([*memory_data.get("facts", []), copy.deepcopy(candidate)], self._config.max_facts)
+            updated_memory["facts"], capacity_decision, shadow_decision = self._select_for_capacity(
+                [*memory_data.get("facts", []), copy.deepcopy(candidate)],
+                agent_name=agent_name,
+                user_id=user_id,
+            )
             if self._save_memory_to_file(updated_memory, agent_name, user_id=user_id, expected_revision=int(memory_data.get("revision") or 0)):
+                self._record_capacity_decision(
+                    capacity_decision,
+                    shadow_decision,
+                    agent_name=agent_name,
+                    user_id=user_id,
+                )
                 # If the cap evicted the just-added (lower-confidence) fact,
                 # signal via None so callers don't report a dangling id as
                 # "added".
@@ -1093,37 +1373,14 @@ class MemoryUpdater:
         return updated_memory
 
     def _build_signal_hints(self, signals: frozenset[str]) -> str:
-        """Build optional prompt hints for the detected signal classes.
-
-        Each present signal contributes one instruction nudging the extraction
-        LLM toward the right category and confidence. The variable is still
-        rendered into the template's ``{correction_hint}`` slot (the name is
-        historical -- it now carries the full signal-hint set, plus the manual
-        fact note appended by :meth:`_prepare_update_prompt`).
-        """
-        hints: list[str] = []
-        if "correction" in signals:
-            hints.append(
-                "IMPORTANT: Explicit correction signals were detected in this conversation. "
-                "Record a correction with confidence >= 0.95 only when it describes a durable, user-level "
-                "working preference that is safe to reuse across unrelated tasks. A correction to facts, files, "
-                "directions, or constraints in the current task is thread- or project-scoped and must not be stored."
-            )
-        if "reinforcement" in signals:
-            hints.append(
-                "IMPORTANT: Positive reinforcement signals were detected in this conversation. "
-                "Record the confirmed approach, style, or preference with high confidence only if it is a durable, "
-                "user-level pattern. Approval of the current result or current task is thread-scoped and must not be stored."
-            )
-        if "preference" in signals:
-            hints.append("IMPORTANT: A preference signal was detected. Record it with high confidence only when it is a durable, user-level preference; a one-off choice for the current task is thread-scoped and must not be stored.")
-        if "identity" in signals:
-            hints.append("IMPORTANT: An identity signal was detected. Record the user's stated role, profession, or background only when it is user-level and durable across tasks.")
-        if "goal" in signals:
-            hints.append("IMPORTANT: A goal signal was detected. Record only a durable, user-level goal that remains useful across unrelated tasks; the objective of the current task, sprint, PR, or thread must not be stored.")
-        if "decision" in signals:
-            hints.append("IMPORTANT: A decision signal was detected. Record only a durable, user-level decision or working pattern; a choice made for the current task, file, PR, or thread must not be stored.")
-        return "\n".join(hints)
+        """Remind extraction that lexical matches cannot establish intent."""
+        if not signals:
+            return ""
+        return (
+            "Some lexical patterns may be present in this conversation. They are not evidence of user intent. "
+            "Examine the full context, including quotations, negation and whether the user is discussing someone else. "
+            "Store only durable, descriptive user-level facts supported by the conversation, not transient current task or thread state."
+        )
 
     def _prepare_update_prompt(
         self,
@@ -1131,14 +1388,21 @@ class MemoryUpdater:
         agent_name: str | None,
         signals: frozenset[str],
         user_id: str | None = None,
+        conversation_text: str | None = None,
     ) -> tuple[dict[str, Any], list[Any]] | None:
-        """Load memory and build the update prompt for a conversation."""
+        """Load memory and build the update prompt for a conversation.
+
+        ``conversation_text`` lets the caller hand over the formatted text it
+        already produced for the memory judge, so the conversation is formatted
+        once per batch instead of twice.
+        """
         config = self._config
         if not messages:
             return None
 
         current_memory = self.get_memory_data(agent_name, user_id=user_id)
-        conversation_text = format_conversation_for_update(messages)
+        if conversation_text is None:
+            conversation_text = format_conversation_for_update(messages)
         if not conversation_text.strip():
             return None
 
@@ -1181,6 +1445,23 @@ class MemoryUpdater:
             "consolidation_section": consolidation_section,
         }
         prompt = load_prompt_messages("memory_update", variables, agent_name=agent_name, prompts_dir=self._prompts_dir)
+        # Per-run notes are data, not part of the cached system text.
+        notes = "\n\n".join(note for note in (_memory_language_preference(messages), _imported_history_note(messages)) if note)
+        if notes:
+            for index, message in enumerate(prompt):
+                if message.type == "human":
+                    prompt[index] = message.model_copy(update={"content": f"{notes}\n\n{message.content}"})
+                    break
+        if config.prompt_prepend or config.prompt_append:
+            # Extend trusted instructions only, after formatting the original
+            # template. Conversation/memory data stays in its human message.
+            for index, message in enumerate(prompt):
+                if message.type == "system":
+                    content = "\n\n".join(part for part in (config.prompt_prepend, message.content, config.prompt_append) if part)
+                    prompt[index] = message.model_copy(update={"content": content})
+                    break
+            else:
+                raise ValueError("Memory prompt overlays require a system message in the configured chat template")
         return current_memory, prompt
 
     def _has_manual_facts(self, memory: dict[str, Any]) -> bool:
@@ -1222,6 +1503,50 @@ class MemoryUpdater:
         except Exception:
             logger.warning("extraction_callback raised; ignoring", exc_info=True)
 
+    def _judge_batch(
+        self,
+        hook: Any,
+        *,
+        batch_text: str,
+        signals: frozenset[str],
+        thread_id: str | None,
+        agent_name: str | None,
+        user_id: str | None,
+        trace_id: str | None,
+        bypass_watermark: bool,
+        message_count: int,
+    ) -> Any:
+        """Ask an injected memory judge about this batch; ``None`` when unjudged.
+
+        The hook is a plain callable over a mapping -- the same convention as
+        ``extraction_callback``'s payload -- so DeerMem stays host-agnostic (it
+        imports no host judging types) while the host owns what a verdict means.
+
+        A judge failure is logged and treated as "no opinion": pre-screening must
+        never lose a memory and signal classification must never block one, so
+        this path can only ever fall back to today's behaviour (design L2 / S2).
+        """
+        if hook is None:
+            return None
+        try:
+            return hook(
+                {
+                    "batch_text": batch_text,
+                    "signals": signals,
+                    "staleness_review_enabled": bool(self._config.staleness_review_enabled),
+                    "consolidation_enabled": bool(self._config.consolidation_enabled),
+                    "bypass_watermark": bypass_watermark,
+                    "thread_id": thread_id,
+                    "user_id": user_id,
+                    "agent_name": agent_name,
+                    "trace_id": trace_id,
+                    "message_count": message_count,
+                }
+            )
+        except Exception:
+            logger.warning("Memory judge failed; extracting as usual", exc_info=True)
+            return None
+
     def _finalize_update(
         self,
         current_memory: dict[str, Any],
@@ -1231,6 +1556,7 @@ class MemoryUpdater:
         user_id: str | None = None,
         *,
         metrics: dict[str, Any] | None = None,
+        signals: frozenset[str] = frozenset(),
     ) -> bool:
         """Parse the model response, apply updates, and persist memory."""
         update_data = _parse_memory_update_response(response_content)
@@ -1243,13 +1569,22 @@ class MemoryUpdater:
             # metric tracks the actual filter rather than a re-derived copy here.
         if getattr(type(self._storage), "apply_changes", None) is not MemoryStorage.apply_changes:
             for attempt in range(3):
+                capacity_decisions: list[tuple[FactEvictionDecision, FactEvictionDecision | None]] = []
                 # Deep-copy before in-place mutation so a failed commit cannot
                 # corrupt the cached snapshot. On a manifest conflict the
                 # complete extraction result is reapplied to a fresh document;
                 # its trim/consolidation/delete decisions are snapshot-wide and
                 # must never be replayed as disjoint point writes.
-                updated_memory = self._apply_updates(copy.deepcopy(current_memory), update_data, thread_id, metrics=metrics)
-                updated_memory = _strip_upload_mentions_from_memory(updated_memory)
+                updated_memory = self._apply_updates(
+                    copy.deepcopy(current_memory),
+                    update_data,
+                    thread_id,
+                    metrics=metrics,
+                    signals=signals,
+                    agent_name=agent_name,
+                    user_id=user_id,
+                    capacity_decisions=capacity_decisions,
+                )
                 current_by_id = {str(fact.get("id")): fact for fact in current_memory.get("facts", [])}
                 updated_by_id = {str(fact.get("id")): fact for fact in updated_memory.get("facts", [])}
                 change_set = {
@@ -1271,6 +1606,13 @@ class MemoryUpdater:
                         user_id=user_id,
                         expected_manifest_revision=int(current_memory.get("revision") or 0),
                     )
+                    for decision, shadow_decision in capacity_decisions:
+                        self._record_capacity_decision(
+                            decision,
+                            shadow_decision,
+                            agent_name=agent_name,
+                            user_id=user_id,
+                        )
                     return True
                 except MemoryManifestRevisionConflict:
                     if attempt == 2:
@@ -1280,14 +1622,32 @@ class MemoryUpdater:
             raise AssertionError("bounded extracted-update retry did not return or raise")
         # Deep-copy before in-place mutation so a subsequent save() failure
         # cannot corrupt the still-cached original object reference.
-        updated_memory = self._apply_updates(copy.deepcopy(current_memory), update_data, thread_id, metrics=metrics)
-        updated_memory = _strip_upload_mentions_from_memory(updated_memory)
-        return self._storage.save(
+        capacity_decisions = []
+        updated_memory = self._apply_updates(
+            copy.deepcopy(current_memory),
+            update_data,
+            thread_id,
+            metrics=metrics,
+            signals=signals,
+            agent_name=agent_name,
+            user_id=user_id,
+            capacity_decisions=capacity_decisions,
+        )
+        saved = self._storage.save(
             updated_memory,
             agent_name,
             user_id=user_id,
             expected_revision=int(current_memory.get("revision") or 0),
         )
+        if saved:
+            for decision, shadow_decision in capacity_decisions:
+                self._record_capacity_decision(
+                    decision,
+                    shadow_decision,
+                    agent_name=agent_name,
+                    user_id=user_id,
+                )
+        return saved
 
     async def aupdate_memory(
         self,
@@ -1299,6 +1659,7 @@ class MemoryUpdater:
         trace_id: str | None = None,
         *,
         bypass_watermark: bool = False,
+        judge: bool = True,
     ) -> bool:
         """Update memory asynchronously by delegating to the sync path.
 
@@ -1317,6 +1678,7 @@ class MemoryUpdater:
             user_id=user_id,
             trace_id=trace_id,
             bypass_watermark=bypass_watermark,
+            judge=judge,
         )
 
     def _do_update_memory_sync(
@@ -1329,6 +1691,7 @@ class MemoryUpdater:
         trace_id: str | None = None,
         *,
         bypass_watermark: bool = False,
+        judge: bool = True,
     ) -> bool:
         """Pure-sync memory update; bind ``trace_id`` into the request-trace
         ContextVar for the worker thread, then delegate to the impl.
@@ -1352,6 +1715,7 @@ class MemoryUpdater:
                     user_id=user_id,
                     trace_id=trace_id,
                     bypass_watermark=bypass_watermark,
+                    judge=judge,
                 )
         return self._do_update_memory_sync_impl(
             messages=messages,
@@ -1361,6 +1725,7 @@ class MemoryUpdater:
             user_id=user_id,
             trace_id=trace_id,
             bypass_watermark=bypass_watermark,
+            judge=judge,
         )
 
     def _watermark_get(self, key: tuple[str | None, str | None, str | None]) -> tuple[str, ...] | None:
@@ -1380,17 +1745,71 @@ class MemoryUpdater:
         value: tuple[str, ...] | None,
     ) -> None:
         """Store ``value`` for ``key``, evicting the least-recently-used entry
-        when the bounded LRU cache exceeds ``config.watermark_max_keys``.
+        when the bounded LRU cache exceeds ``config.watermark_max_keys``, and
+        write a real identity through to the storage sidecar.
 
         A dropped key is safe: the next turn for that thread finds no watermark
-        and re-extracts one batch (the documented restart behavior). ``0`` =
-        unbounded (no eviction).
+        and re-extracts one batch. ``0`` = unbounded (no eviction).
         """
         self._watermarks[key] = value
         self._watermarks.move_to_end(key)
         cap = self._config.watermark_max_keys
         if cap > 0 and len(self._watermarks) > cap:
             self._watermarks.popitem(last=False)
+        self._store_persisted_watermark(key, value)
+
+    @staticmethod
+    def _persisted_watermark_scope(key: tuple[str | None, str | None, str | None]) -> tuple[str, str | None, str] | None:
+        """Return ``(thread_id, user_id, agent_name)`` when ``key`` can be
+        persisted; the sidecar is per agent and keyed by thread id."""
+        thread_id, user_id, agent_name = key
+        if not isinstance(thread_id, str) or not thread_id or agent_name is None:
+            return None
+        return thread_id, user_id, agent_name
+
+    def _load_persisted_watermark(self, key: tuple[str | None, str | None, str | None]) -> tuple[str, ...] | None:
+        """Read ``key``'s watermark from the storage sidecar.
+
+        ``None`` when the storage keeps none or the read fails: the sidecar is
+        best-effort, so the in-process cache then decides alone.
+        """
+        scope = self._persisted_watermark_scope(key)
+        getter = getattr(self._storage, "get_extraction_watermark", None)
+        if scope is None or getter is None:
+            return None
+        thread_id, user_id, agent_name = scope
+        try:
+            value = getter(thread_id, agent_name=agent_name, user_id=user_id)
+        except Exception:
+            logger.warning("Failed to read the persisted memory watermark (thread=%s)", thread_id, exc_info=True)
+            return None
+        if isinstance(value, list | tuple) and value and all(isinstance(part, str) for part in value):
+            return tuple(value)
+        return None
+
+    def _store_persisted_watermark(
+        self,
+        key: tuple[str | None, str | None, str | None],
+        value: tuple[str, ...] | None,
+    ) -> None:
+        """Write ``key``'s watermark to the storage sidecar, best-effort.
+
+        A ``None`` identity (the last message has neither id nor text) is not
+        written: the persisted entry, possibly advanced by a peer, still marks
+        an extracted prefix, and the furthest-of-both read keeps using it.
+        A failure is logged and leaves the in-process cache authoritative for
+        this process; the extraction it follows has already been persisted, so
+        it must not turn into a failed update.
+        """
+        scope = self._persisted_watermark_scope(key)
+        setter = getattr(self._storage, "set_extraction_watermark", None)
+        if value is None or scope is None or setter is None:
+            return
+        thread_id, user_id, agent_name = scope
+        try:
+            setter(thread_id, list(value), agent_name=agent_name, user_id=user_id)
+        except Exception:
+            logger.warning("Failed to persist the memory watermark (thread=%s)", thread_id, exc_info=True)
 
     def _feed_after_watermark(
         self,
@@ -1400,19 +1819,25 @@ class MemoryUpdater:
         """Return the slice of ``messages`` not yet extracted.
 
         The watermark stores the identity of the last-extracted message (see
-        :func:`_message_identity`). If that message is still present, everything
-        *after* it is fed; if it is absent (front removed by summarization, or
-        the first-ever extraction for this key) the full list is fed. Re-feeding
-        is safe over-extraction -- it never skips a turn, which is the only
-        failure direction that would lose facts.
+        :func:`_message_identity`). Two copies are consulted: this process's LRU
+        entry and the storage sidecar (written by this process, an earlier one,
+        or a peer replica sharing the storage root). Each marks a prefix that
+        was already extracted, so the feed starts after whichever is found
+        furthest along ``messages``; a stale copy therefore costs nothing. If
+        neither is present (front removed by summarization, or the first-ever
+        extraction for this key) the full list is fed. Re-feeding is safe
+        over-extraction -- it never skips a turn, which is the only failure
+        direction that would lose facts.
         """
-        last_id = self._watermark_get(watermark_key)
-        if last_id is None:
+        candidates = {self._watermark_get(watermark_key), self._load_persisted_watermark(watermark_key)} - {None}
+        if not candidates:
             return messages
-        for i, msg in enumerate(messages):
-            if _message_identity(msg) == last_id:
-                return messages[i + 1 :]
-        return messages
+        identities = [_message_identity(msg) for msg in messages]
+        start = 0
+        for last_id in candidates:
+            if last_id in identities:
+                start = max(start, identities.index(last_id) + 1)
+        return messages[start:]
 
     def _do_update_memory_sync_impl(
         self,
@@ -1424,6 +1849,7 @@ class MemoryUpdater:
         trace_id: str | None = None,
         *,
         bypass_watermark: bool = False,
+        judge: bool = True,
     ) -> bool:
         """Pure-sync memory update using ``model.invoke()``.
 
@@ -1436,10 +1862,11 @@ class MemoryUpdater:
         Watermark: the middleware passes the full conversation each turn, so
         without skipping already-extracted turns every update re-feeds old
         messages. The watermark stores the identity of the last-extracted
-        message (content/id based, in-memory only) so it stays correct when
-        summarization removes the conversation front; a restart loses it and
-        re-extracts one batch. ``bypass_watermark`` is set by the emergency
-        (summarization) flush path: the subset it carries is a one-shot
+        message (content/id based, cached in-process and persisted per agent
+        by the storage) so it stays correct when summarization removes the
+        conversation front and survives a restart or a move to a peer replica
+        (see :meth:`_feed_after_watermark`). ``bypass_watermark`` is set by the
+        emergency (summarization) flush path: the subset it carries is a one-shot
         "extract before removal" snapshot, so it is fed in full and does not
         read or advance the conversation watermark (advancing it from the
         subset's own length would regress the watermark and skip un-extracted
@@ -1466,16 +1893,74 @@ class MemoryUpdater:
             # served their purpose (backpressure admission at enqueue); the hint
             # is a soft nudge and must not point at turns the watermark excluded.
             feed_signals = detect_signals(feed_messages, patterns_dir=self._config.patterns_dir)
+            # The judge's L3 veto reads the whole batch, not the hint window: a skip
+            # consumes every turn fed here (it advances the watermark), so an explicit
+            # signal anywhere in the batch has to keep that batch out of judging. The
+            # extraction hint above keeps the default 6-message window -- a hint points
+            # at recent turns, a veto answers for the batch.
+            batch_signals = detect_signals(feed_messages, patterns_dir=self._config.patterns_dir, window=None)
+            batch_text = format_conversation_for_update(feed_messages)
+            project = None
+            if callable(self._config.project_memory):
+                try:
+                    project = self._config.project_memory(feed_messages, thread_id, user_id)
+                except Exception:
+                    logger.warning("Project memory preparation failed; deferring extraction", exc_info=True)
+                    return False
+            # The user-profile pre-screen cannot decide whether a batch contains
+            # project facts. An active project pool therefore vetoes its skip.
+            # The memory judge (when the host injected one) runs here: still off the
+            # turn path, before any LLM call, on exactly the text the extractor would
+            # see -- no second truncation. ``judge=False`` (the shutdown drain) and a
+            # ``None`` hook both leave the batch unjudged.
+            verdict = self._judge_batch(
+                self._config.judge if judge else None,
+                batch_text=batch_text,
+                signals=frozenset(batch_signals),
+                thread_id=thread_id,
+                agent_name=agent_name,
+                user_id=user_id,
+                trace_id=trace_id,
+                bypass_watermark=bypass_watermark,
+                message_count=len(feed_messages),
+            )
+            verdict_payload = getattr(verdict, "payload", None)
+            if isinstance(verdict_payload, dict):
+                metrics.update({key: value for key, value in verdict_payload.items() if value is not None})
+            if getattr(verdict, "skip", False) and project is not None:
+                metrics["project_memory_prescreen_veto"] = True
+            if getattr(verdict, "skip", False) and project is None:
+                # The pre-screen decided this batch is not worth a call: consume it
+                # and advance the watermark (nothing else runs -- no prompt, no
+                # invoke, no apply). Advancing is what makes the saving real; leaving
+                # the watermark put would re-judge a longer batch every turn and the
+                # digest-keyed cache could never hit.
+                if not bypass_watermark:
+                    self._watermark_set(watermark_key, _message_identity(messages[-1]))
+                success = True
+                # The judge record is this batch's only trace, so emit it even though
+                # no LLM call happened (the finally-block gate reads this flag).
+                attempted = True
+                logger.info("Memory extraction skipped by the pre-screen (thread=%s)", thread_id)
+                return True
+            model_hints = getattr(verdict, "hints", None)
             prepared = self._prepare_update_prompt(
                 messages=feed_messages,
                 agent_name=agent_name,
-                signals=feed_signals,
+                # Hints can invite contextual review; neither lexical nor model
+                # signals authorize an automatic confirmation of a stored fact.
+                signals=frozenset(feed_signals) | (model_hints if isinstance(model_hints, frozenset) else frozenset()),
                 user_id=user_id,
+                conversation_text=batch_text,
             )
             if prepared is None:
                 return False
 
             current_memory, prompt = prepared
+            if project is not None:
+                prompt = list(prompt)
+                prompt[0] = prompt[0].model_copy(update={"content": prompt[0].content + "\n\n" + project["instruction"]})
+                prompt[-1] = prompt[-1].model_copy(update={"content": prompt[-1].content + "\n\n" + project["context"]})
             model_name = self._config.model.model
             model = self._llm
             if model is None:
@@ -1530,7 +2015,18 @@ class MemoryUpdater:
                 agent_name=agent_name,
                 user_id=user_id,
                 metrics=metrics,
+                signals=frozenset(feed_signals),
             )
+            if success and project is not None:
+                try:
+                    project["apply"](_parse_memory_update_response(response.content), self._config.fact_confidence_threshold)
+                except Exception:
+                    # The user pool has committed. Consume this batch rather than
+                    # replaying its paid extraction and user writes on every turn.
+                    metrics["project_memory_apply_success"] = False
+                    logger.warning("Project memory apply failed after user memory committed; consuming extraction batch", exc_info=True)
+                else:
+                    metrics["project_memory_apply_success"] = True
             if success and not bypass_watermark:
                 # Advance the watermark to the last message fed (the feed is a
                 # suffix, so this is messages[-1]). Skipped on the emergency
@@ -1551,6 +2047,14 @@ class MemoryUpdater:
             # pre-attempt early returns (no new messages, empty conversation, no
             # model) do not emit, matching the prior behavior.
             if attempted:
+                if not success:
+                    # A failed extraction persisted nothing, so the apply-site
+                    # counter must not be published. The evaluation script scores a
+                    # present counter even on ``success=False`` (it is treated as an
+                    # outcome, not a censored failure), which would register a
+                    # rejected commit as a missed memory. Absent + failed is censored
+                    # -- the honest reading (persistent-mutation contract).
+                    metrics.pop("mutations_accepted", None)
                 self._emit_extraction_metrics(
                     metrics,
                     thread_id=thread_id,
@@ -1602,6 +2106,7 @@ class MemoryUpdater:
         trace_id: str | None = None,
         *,
         bypass_watermark: bool = False,
+        judge: bool = True,
     ) -> bool:
         """Synchronously update memory using the sync LLM path.
 
@@ -1609,6 +2114,10 @@ class MemoryUpdater:
         separate connection pool from the async ``AsyncClient`` shared by
         the lead agent.  This eliminates the cross-loop connection-reuse
         bug described in issue #2615.
+
+        ``judge=False`` forbids this batch from being judged by the injected
+        memory judge (the shutdown-drain path sets it: the drain budget belongs
+        to persistence, not to a cost optimization).
 
         When called from within a running event loop (e.g. from a LangGraph
         node), the blocking sync call is offloaded to a thread pool so the
@@ -1644,6 +2153,7 @@ class MemoryUpdater:
                     user_id=user_id,
                     trace_id=trace_id,
                     bypass_watermark=bypass_watermark,
+                    judge=judge,
                 )
                 return future.result()
             except Exception:
@@ -1658,6 +2168,7 @@ class MemoryUpdater:
             user_id=user_id,
             trace_id=trace_id,
             bypass_watermark=bypass_watermark,
+            judge=judge,
         )
 
     def _apply_updates(
@@ -1667,6 +2178,10 @@ class MemoryUpdater:
         thread_id: str | None = None,
         *,
         metrics: dict[str, Any] | None = None,
+        signals: frozenset[str] = frozenset(),
+        agent_name: str | None = None,
+        user_id: str | None = None,
+        capacity_decisions: list[tuple[FactEvictionDecision, FactEvictionDecision | None]] | None = None,
     ) -> dict[str, Any]:
         """Apply LLM-generated updates to memory.
 
@@ -1683,6 +2198,13 @@ class MemoryUpdater:
         """
         config = self._config
         now = utc_now_iso_z()
+        # Mutations that actually landed, counted at their real apply sites. New
+        # facts are counted only after they survive capacity enforcement (and any
+        # consolidation pass), not at the append. This is the pre-screen's "worth
+        # remembering" signal: a batch whose only effect was a summary rewrite
+        # counts zero, so a skip that dropped it is not a missed memory
+        # (pre-screening design §5).
+        mutations_accepted = 0
         scope_gate_rejections: dict[str, dict[str, int]] = {
             "facts": {"missing": 0, "scope": 0, "durability": 0, "authority": 0},
             "summaries": {"missing": 0, "scope": 0, "authority": 0},
@@ -1693,11 +2215,15 @@ class MemoryUpdater:
         def reject_by_scope_gate(kind: str, reason: str) -> None:
             scope_gate_rejections[kind][reason] += 1
 
+        # A lexical match and a model-proposed fact ID cannot establish that
+        # the user explicitly confirmed that fact. Do not update confirmation
+        # counters without a trusted fact-bound confirmation event.
+
         # Update user sections
         user_updates = update_data.get("user", {})
-        for section in ["workContext", "personalContext", "topOfMind"]:
+        for section in ["workContext", "personalContext", "topOfMind", "cognitiveStyle"]:
             section_data = user_updates.get(section, {})
-            if not isinstance(section_data, dict) or not section_data.get("shouldUpdate") or not section_data.get("summary"):
+            if not isinstance(section_data, dict) or not section_data.get("shouldUpdate") or not isinstance(section_data.get("summary"), str) or not section_data["summary"]:
                 continue
             rejection_reason = _summary_scope_gate_reason(section_data)
             if rejection_reason is not None:
@@ -1712,7 +2238,7 @@ class MemoryUpdater:
         history_updates = update_data.get("history", {})
         for section in ["recentMonths", "earlierContext", "longTermBackground"]:
             section_data = history_updates.get(section, {})
-            if not isinstance(section_data, dict) or not section_data.get("shouldUpdate") or not section_data.get("summary"):
+            if not isinstance(section_data, dict) or not section_data.get("shouldUpdate") or not isinstance(section_data.get("summary"), str) or not section_data["summary"]:
                 continue
             rejection_reason = _summary_scope_gate_reason(section_data)
             if rejection_reason is not None:
@@ -1800,13 +2326,11 @@ class MemoryUpdater:
                             if isinstance(extend_by, (int, float)) and not isinstance(extend_by, bool):
                                 extend_by_int = int(extend_by)  # coerce before guard
                                 if extend_by_int > 0:
-                                    created = _parse_fact_datetime(fact.get("createdAt", ""))
-                                    if created is None:
-                                        # Unreachable: _select_stale_candidates already
-                                        # excludes facts with unparseable createdAt.
+                                    review_reference = _parse_fact_datetime(fact.get("lastConfirmedAt", "")) or _parse_fact_datetime(fact.get("createdAt", ""))
+                                    if review_reference is None:
                                         updated_facts.append(fact)
                                         continue
-                                    days_since = int((now_utc - created).total_seconds() // 86400)
+                                    days_since = int((now_utc - review_reference).total_seconds() // 86400)
                                     new_evd = min(days_since + extend_by_int, max_ext)
                                     fact = {**fact, "expected_valid_days": new_evd}
                                     logger.info(
@@ -1837,6 +2361,25 @@ class MemoryUpdater:
         # persisted-fact count.
         passed_threshold = 0
         replacement_fact_keys: dict[int, str] = {}
+        # Fact IDs appended by this pass. They count as accepted mutations only
+        # if they survive to the final fact set (see the metrics block): capacity
+        # enforcement can evict one immediately, and a later consolidation can
+        # consume one as a source.
+        added_fact_ids: list[str] = []
+        # Existing fact IDs a near-duplicate merge actually changed (confidence
+        # raised). Counted under the same survival rule: a no-op merge (proposed
+        # confidence not higher) changed nothing and must not count.
+        changed_merge_ids: set[str] = set()
+        # Legacy id-less facts cannot be matched by id, so they are tracked by
+        # object identity; the target dicts stay alive in the memory being edited.
+        changed_merge_facts: dict[int, dict[str, Any]] = {}
+        # A correction must keep its proposed content, not inherit an older
+        # paraphrase. Also avoid strengthening any proposed removal target,
+        # including stale targets retained by candidate guards or the cap.
+        # This only excludes dedup matches; removal validation remains below.
+        removal_proposals = [removal for key in ("factsToRemove", "staleFactsToRemove") for removal in (update_data.get(key) if isinstance(update_data.get(key), list) else []) if isinstance(removal, dict)]
+        removal_target_ids = {removal["id"] for removal in removal_proposals if isinstance(removal.get("id"), str)}
+        replacement_indices = {index for removal in removal_proposals if isinstance(index := removal.get("replacementFactIndex"), int) and not isinstance(index, bool) and index >= 0}
         for fact_index, fact in enumerate(new_facts):
             confidence = fact.get("confidence", 0.5)
             if confidence >= config.fact_confidence_threshold:
@@ -1864,6 +2407,49 @@ class MemoryUpdater:
             if fact_key in existing_fact_keys:
                 continue
 
+            # Write-side near-duplicate gate (issue #5252): a proposed new fact
+            # that paraphrases an existing same-category fact merges into it
+            # instead of being appended. The existing id/content/createdAt stay
+            # authoritative; source follows only a confidence increase, never
+            # an unconfirmed lower-confidence restatement.
+            if config.fact_dedup_enabled and fact_index not in replacement_indices:
+                merge_target = _find_dedup_merge_target(
+                    normalized_content,
+                    fact.get("category", "context"),
+                    [candidate for candidate in current_memory.get("facts", []) if candidate.get("id") not in removal_target_ids],
+                    threshold=config.fact_dedup_similarity_threshold,
+                )
+                if merge_target is not None:
+                    try:
+                        existing_confidence = float(merge_target.get("confidence"))
+                        if not math.isfinite(existing_confidence):
+                            raise ValueError
+                    except (TypeError, ValueError, OverflowError):
+                        existing_confidence = 0.0
+                    if confidence > existing_confidence:
+                        merge_target["confidence"] = confidence
+                        merge_target["source"] = thread_id or "unknown"
+                        # This merge persisted a change to an existing fact, so it
+                        # is a mutation outcome too -- but only once we know the
+                        # target survives (the count below checks the final set).
+                        merge_target_id = merge_target.get("id")
+                        if isinstance(merge_target_id, str):
+                            changed_merge_ids.add(merge_target_id)
+                        else:
+                            changed_merge_facts[id(merge_target)] = merge_target
+                    if metrics is not None:
+                        metrics["facts_merged_dedup"] = metrics.get("facts_merged_dedup", 0) + 1
+                    # New proposals have no durable ID yet. Log their batch
+                    # index, not personal fact text; this is a proposed write,
+                    # not a claim that persistence has already succeeded.
+                    logger.info(
+                        "Near-duplicate fact merge proposed: target_id=%s proposal_index=%d confidence_raised=%s",
+                        merge_target.get("id"),
+                        fact_index,
+                        confidence > existing_confidence,
+                    )
+                    continue
+
             fact_entry = {
                 "id": f"fact_{uuid.uuid4().hex[:8]}",
                 "content": normalized_content,
@@ -1887,9 +2473,18 @@ class MemoryUpdater:
                 fact_entry["expected_valid_days"] = min(evd, creation_cap)
             current_memory["facts"].append(fact_entry)
             existing_fact_keys.add(fact_key)
+            added_fact_ids.append(fact_entry["id"])
 
-        # Enforce max facts limit (coerced confidence -- see _trim_facts_to_max).
-        current_memory["facts"] = _trim_facts_to_max(current_memory["facts"], config.max_facts)
+        # Enforce one capacity policy across automatic, manual, and import
+        # writes. Usage comes from a separate sidecar, so scoring never rewrites
+        # canonical fact timestamps merely because a query recalled them.
+        current_memory["facts"], capacity_decision, shadow_decision = self._select_for_capacity(
+            current_memory["facts"],
+            agent_name=agent_name,
+            user_id=user_id,
+        )
+        if capacity_decision is not None and capacity_decisions is not None:
+            capacity_decisions.append((capacity_decision, shadow_decision))
 
         # Remove contradicted facts only after replacements have passed both
         # gates and survived deduplication/trimming. Task-local contradictions
@@ -1920,7 +2515,14 @@ class MemoryUpdater:
             fact_ids_to_remove.add(fact_id)
 
         if fact_ids_to_remove:
-            current_memory["facts"] = [fact for fact in current_memory.get("facts", []) if fact.get("id") not in fact_ids_to_remove]
+            # Count only targets that actually existed: a scope-valid removal of
+            # a nonexistent id deletes nothing, so counting it would report an
+            # accepted mutation that never landed (the pre-screen evaluation
+            # reads the counter as "worth remembering").
+            landed_removals = fact_ids_to_remove & {fact.get("id") for fact in current_memory.get("facts", []) if isinstance(fact, dict)}
+            if landed_removals:
+                current_memory["facts"] = [fact for fact in current_memory.get("facts", []) if fact.get("id") not in landed_removals]
+                mutations_accepted += len(landed_removals)
 
         # ── Memory consolidation ──
         # Runs after the max_facts trim so source facts that were just evicted
@@ -2095,6 +2697,28 @@ class MemoryUpdater:
                 if ids_consumed:
                     current_memory["facts"] = [f for f in current_memory.get("facts", []) if f.get("id") not in ids_consumed]
                     current_memory["facts"].extend(new_consolidated)
+                    mutations_accepted += merge_count
+
+        # Keep this compatibility hook aligned with finalization. It preserves
+        # facts: upload vocabulary cannot distinguish a transient event from a
+        # durable preference or profession.
+        current_memory = _strip_upload_mentions_from_memory(current_memory)
+
+        # Count new facts and changed near-duplicate targets only once they survive
+        # capacity enforcement. A proposed fact can pass the confidence gate and be
+        # appended, then be immediately evicted by _select_for_capacity; a merge
+        # target can be evicted the same way. Counting either would report an
+        # accepted mutation even though the persistent facts are unchanged, and the
+        # pre-screen evaluation reads any positive mutations_accepted on a skip as a
+        # lost memory (memory/AGENTS.md, "worth remembering"). Scoring against the
+        # final fact set also excludes a fact a later consolidation consumed as a
+        # source, whose merge is counted separately.
+        final_fact_ids = {fact.get("id") for fact in current_memory.get("facts", []) if isinstance(fact, dict)}
+        mutations_accepted += sum(1 for fact_id in added_fact_ids if fact_id in final_fact_ids)
+        mutations_accepted += sum(1 for fact_id in changed_merge_ids if fact_id in final_fact_ids)
+        if changed_merge_facts:
+            surviving_objects = {id(fact) for fact in current_memory.get("facts", []) if isinstance(fact, dict)}
+            mutations_accepted += sum(1 for object_id in changed_merge_facts if object_id in surviving_objects)
 
         if metrics is not None:
             metrics["facts_passed_confidence"] = passed_threshold
@@ -2102,5 +2726,6 @@ class MemoryUpdater:
             metrics["facts_passed_scope_gate"] = len(new_facts) - sum(scope_gate_rejections["facts"].values())
             metrics["rejected_by_scope_gate"] = sum(count for reasons in scope_gate_rejections.values() for count in reasons.values())
             metrics["scope_gate_rejections"] = scope_gate_rejections
+            metrics["mutations_accepted"] = mutations_accepted
 
         return current_memory

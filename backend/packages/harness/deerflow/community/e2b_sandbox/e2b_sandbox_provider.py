@@ -21,6 +21,7 @@ provider fields during startup.
       reconciliation_max_pages: 10
       reconciliation_max_items: 200
       reconciliation_max_seconds: 15
+      mount_upload_deadline_seconds: 120   # mount upload pass deadline; default: 120
       ownership:
         type: redis                    # shares ownership and capacity across Gateways
         redis_url: redis://redis:6379/0
@@ -39,28 +40,35 @@ import atexit
 import hashlib
 import json
 import logging
+import math
 import os
+import posixpath
 import shlex
 import signal
+import stat
 import threading
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from functools import partial
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any, Literal
 
 from e2b import SandboxQuery
 from e2b_code_interpreter import Sandbox as E2BClientSandbox
 
 from deerflow.config import get_app_config
 from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.sandbox import Sandbox
-from deerflow.sandbox.sandbox_provider import SandboxProvider
+from deerflow.sandbox.sandbox_provider import SandboxProvider, host_owns_sandbox_shutdown
 
 from ..aio_sandbox.ownership import (
     OwnershipBackendError,
@@ -77,6 +85,9 @@ from .capacity import (
     make_e2b_capacity_store,
 )
 from .e2b_sandbox import DEFAULT_E2B_HOME_DIR, E2BSandbox, _is_sandbox_gone_error
+
+if TYPE_CHECKING:
+    from deerflow.skills.projection import SkillProjectionPaths
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +110,155 @@ MIN_CAPACITY_RESERVATION_SECONDS = 120.0
 # Hard upper bound for ``set_timeout`` (e2b currently caps at 24h on the
 # free plan; passing an excessive value is rejected by the control-plane).
 MAX_E2B_TIMEOUT = 24 * 60 * 60
+# These limits bound one E2B mount.
+_MAX_MOUNT_FILE_SIZE = 100 * 1024 * 1024
+_MAX_MOUNT_TOTAL_SIZE = 512 * 1024 * 1024
+_MAX_MOUNT_FILES = 2000
+# These limits bound all uploads during one sandbox creation pass.
+_MAX_MOUNT_PASS_TOTAL_BYTES = 512 * 1024 * 1024
+_MAX_MOUNT_PASS_FILES = 2000
+# Deadline checks stop preflight work and new writes. Active SDK writes finish.
+_MOUNT_PASS_DEADLINE_SECONDS = 120
+
+
+class _E2BMaintenanceShutdownTimeout(RuntimeError):
+    """A bounded maintenance-worker join did not prove worker termination."""
+
+
+class _ThreadResourceRestoreError(RuntimeError):
+    """A fresh VM cannot be used until persisted thread files are restored."""
+
+
+class _ThreadResourceRestoreLimitError(_ThreadResourceRestoreError):
+    """Persisted data exceeds a capacity cap; unchanged retries cannot succeed."""
+
+
+class _MountTreeLimitExceeded(ValueError):
+    """A source tree exceeds a per-file or per-tree capacity cap."""
+
+
+# Recursive skill projection replacement must never target an operating-system
+# tree. The configured E2B home is handled separately: an isolated descendant
+# such as /home/user/skills is supported, while the home directory itself and
+# every ancestor remain protected.
+_E2B_PROTECTED_SYSTEM_TREES = frozenset(
+    PurePosixPath(path)
+    for path in (
+        "/bin",
+        "/boot",
+        "/dev",
+        "/etc",
+        "/home",
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/libx32",
+        "/lost+found",
+        "/media",
+        "/opt",
+        "/proc",
+        "/root",
+        "/run",
+        "/sbin",
+        "/snap",
+        "/srv",
+        "/sys",
+        "/tmp",
+        "/usr",
+        "/var",
+    )
+)
+
+
+def _mount_deadline_reason(deadline_seconds: int) -> str:
+    return f"time budget {deadline_seconds}s"
+
+
+def _validate_skills_reset_root(container_path: str, *, home_dir: str) -> str:
+    """Return a canonical E2B root that is safe for recursive managed resets."""
+    candidate = container_path.rstrip("/")
+    if not candidate or not candidate.startswith("/") or candidate.startswith("//"):
+        raise ValueError("The skills container path is not a safe E2B skills reset target: it must be an absolute non-root path")
+
+    normalized = posixpath.normpath(candidate)
+    if normalized != candidate:
+        raise ValueError("The skills container path is not a safe E2B skills reset target: it must not contain redundant separators, '.' or '..'")
+
+    root = PurePosixPath(normalized)
+    protected_roots = {
+        PurePosixPath("/mnt/user-data"),
+        PurePosixPath("/mnt/acp-workspace"),
+    }
+    normalized_home = posixpath.normpath(home_dir.rstrip("/") or DEFAULT_E2B_HOME_DIR)
+    home_root: PurePosixPath | None = None
+    if normalized_home.startswith("/") and not normalized_home.startswith("//"):
+        home_root = PurePosixPath(normalized_home)
+        protected_roots.add(home_root)
+
+    for protected in protected_roots:
+        if protected == root or protected.is_relative_to(root):
+            raise ValueError(f"The skills container path is not a safe E2B skills reset target: {normalized!r} equals or contains protected path {str(protected)!r}")
+
+    is_isolated_home_subtree = home_root is not None and root != home_root and root.is_relative_to(home_root)
+    if not is_isolated_home_subtree:
+        for protected in _E2B_PROTECTED_SYSTEM_TREES:
+            if root == protected or root.is_relative_to(protected):
+                raise ValueError(f"The skills container path is not a safe E2B skills reset target: {normalized!r} is inside protected operating-system tree {str(protected)!r}")
+    return normalized
+
+
+class _MountPassLimitExceeded(Exception):
+    """Stop the current mount upload pass at its aggregate resource limit."""
+
+
+class _MountPassCapacityExceeded(_MountPassLimitExceeded):
+    """A mount upload pass exceeds its file or byte cap, rather than its deadline."""
+
+
+@dataclass(frozen=True)
+class MountUploadResult:
+    """Structured outcome of a mount upload pass.
+
+    ``truncated`` is ``True`` only when the upload pass was stopped early
+    by a resource limit (deadline, file count, or byte budget).  Individual
+    mount failures (missing host path, SDK errors) are logged but do NOT
+    set ``truncated`` — use ``completed_files < attempted_files`` or
+    Gateway logs to diagnose those.
+
+    Carried on :attr:`E2BSandbox.mount_upload_result` so downstream code
+    (logging, system-prompt injection, Gateway status) can discover
+    truncation without re-parsing Gateway logs.
+
+    ``None`` on a reclaimed sandbox means "not available" (the result was
+    recorded at creation time and is only preserved within the same
+    Gateway process lifetime).
+    """
+
+    truncated: bool
+    reason: str | None
+    attempted_files: int
+    attempted_bytes: int
+    completed_files: int
+    completed_bytes: int
+
+
+@dataclass
+class _MountUploadBudget:
+    deadline: float
+    deadline_seconds: int
+    attempted_bytes: int = 0
+    attempted_files: int = 0
+    completed_bytes: int = 0
+    completed_files: int = 0
+
+    @property
+    def expired(self) -> bool:
+        return time.monotonic() >= self.deadline
+
+    def check_deadline(self) -> None:
+        if self.expired:
+            raise _MountPassLimitExceeded(_mount_deadline_reason(self.deadline_seconds))
+
 
 # Metadata keys we attach to every sandbox so we can discover ours via
 # ``Sandbox.list(query={...})`` from any gateway process.
@@ -109,12 +269,14 @@ META_KEY_GATEWAY = "deer_flow_gateway"
 META_KEY_CREATED_AT = "deer_flow_created_at"
 META_KEY_CAPACITY_LEDGER = "deer_flow_capacity_ledger"
 META_KEY_CAPACITY_RESERVATION = "deer_flow_capacity_reservation"
+META_KEY_SKILLS_ROOT = "deer_flow_skills_root"
 META_VAL_PROVIDER = "e2b_sandbox_provider"
 E2B_EXTRA_CONFIG_KEYS = frozenset(
     {
         "api_key",
         "domain",
         "home_dir",
+        "mount_upload_deadline_seconds",
         "reconciliation_grace_seconds",
         "reconciliation_interval_seconds",
         "reconciliation_max_items",
@@ -147,18 +309,27 @@ class E2BSandboxProvider(SandboxProvider):
     # remote backend in AioSandboxProvider sets the same flag).
     uses_thread_data_mounts = False
     needs_upload_permission_adjustment = True
+    supports_agent_skill_isolation = True
 
     # ── Construction & config ────────────────────────────────────────────
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._lifecycle_locks: dict[tuple[str, str], tuple[threading.RLock, int]] = {}
         # Active sandboxes, keyed by DeerFlow-side sandbox id (== e2b id).
         self._sandboxes: dict[str, E2BSandbox] = {}
-        # (user_id, thread_id) -> sandbox id for fast in-process lookup.
-        self._thread_sandboxes: dict[tuple[str, str], str] = {}
-        # Per-(user,thread) lock to serialise acquire() and release() state
+        # (user_id, thread_id, skills_root) -> sandbox id for fast in-process
+        # lookup. The provider snapshots the root at startup, but keeping it in
+        # the key makes the identity boundary explicit and fail-safe.
+        self._thread_sandboxes: dict[tuple[str, str, str], str] = {}
+        # Per-(user,thread,skills_root) serializer for acquire() and release() state
         # transitions without holding the provider-wide lock across remote IO.
-        self._thread_locks: dict[tuple[str, str], threading.Lock] = {}
+        # VM lifecycle IO uses separate locks that remain usable at shutdown.
+        # Lock order: thread, VM, _lock.
+        self._acquire_serializer: AcquireSerializer[tuple[str, str, str]] = AcquireSerializer(thread_name_prefix="e2b-sandbox-lock-wait")
+        # Mount upload results keyed by sandbox id. Survives warm-pool
+        # reclaim so the result is available after reconnect.
+        self._mount_results: dict[str, MountUploadResult] = {}
         # Warm pool: released sandboxes whose remote micro-VM is still alive.
         # ``OrderedDict`` maintains insertion / move_to_end order for LRU.
         self._warm_pool: OrderedDict[str, tuple[str, float]] = OrderedDict()
@@ -180,6 +351,9 @@ class E2BSandboxProvider(SandboxProvider):
         self._transitioning_slots = 0
         self._capacity_cond = threading.Condition(self._lock)
         self._shutdown_called = False
+        # Keep admission fenced if shutdown has to retry after a bounded
+        # maintenance-thread join times out.
+        self._shutdown_cleanup_pending = False
         self._owned_sandbox_ids: set[str] = set()
         self._acquire_inflight: set[str] = set()
         self._orphan_first_seen: dict[str, float] = {}
@@ -202,20 +376,26 @@ class E2BSandboxProvider(SandboxProvider):
             self._ownership_config,
             owner_id=self._owner_id,
         )
-        self._deployment_capacity = make_e2b_capacity_store(
-            self._ownership_config,
-            hard_limit=self._capacity_limit(),
-        )
+        try:
+            self._deployment_capacity = make_e2b_capacity_store(
+                self._ownership_config,
+                hard_limit=self._capacity_limit(),
+            )
+        except Exception:
+            # Cluster discovery can fail after the lease client has already connected.
+            self._ownership.close()
+            raise
         if not self._ownership.supports_cross_process:
             logger.warning("E2B sandbox ownership is process-local. Multi-worker gateways must configure sandbox.ownership.type: redis for safe reconciliation.")
 
-        atexit.register(self.shutdown)
-        self._register_signal_handlers()
+        atexit.register(self._shutdown_at_exit)
+        self._register_or_defer_signal_handlers()
         self._start_maintenance_threads()
 
     def _load_config(self) -> dict[str, Any]:
         """Read e2b options off ``SandboxConfig`` (``extra="allow"``)."""
-        sandbox_config = get_app_config().sandbox
+        app_config = get_app_config()
+        sandbox_config = app_config.sandbox
         unknown_keys = sorted(set(getattr(sandbox_config, "model_extra", None) or {}) - E2B_EXTRA_CONFIG_KEYS)
         if unknown_keys:
             logger.warning(
@@ -255,20 +435,29 @@ class E2BSandboxProvider(SandboxProvider):
             logger.warning("E2BSandboxProvider: overflow_policy is 'burst' but burst_limit is 0; falling back to 'reject'")
             overflow_policy = "reject"
 
+        home_dir = _opt("home_dir") or DEFAULT_E2B_HOME_DIR
+        skills_container_path = _validate_skills_reset_root(
+            app_config.skills.container_path,
+            home_dir=home_dir,
+        )
+
         return {
             "api_key": api_key,
             "template": _opt("template") or _opt("image") or DEFAULT_TEMPLATE,
             "domain": _opt("domain"),
-            "home_dir": _opt("home_dir") or DEFAULT_E2B_HOME_DIR,
+            "home_dir": home_dir,
+            "skills_container_path": skills_container_path,
             "idle_timeout": idle_timeout,
             "replicas": replicas,
             "overflow_policy": overflow_policy,
             "acquire_timeout": acquire_timeout,
             "burst_limit": burst_limit,
             "mounts": _opt("mounts") or [],
-            "environment": self._resolve_env_vars(_opt("environment") or {}),
+            # $VARS in config.yaml are already resolved by AppConfig.resolve_env_variables;
+            # resolving again would rewrite a secret that itself starts with $.
+            "environment": dict(_opt("environment") or {}),
             "ownership": _opt("ownership"),
-            "stream_bridge": getattr(get_app_config(), "stream_bridge", None),
+            "stream_bridge": getattr(app_config, "stream_bridge", None),
             "reconciliation_interval_seconds": max(
                 1.0,
                 float(_opt("reconciliation_interval_seconds", DEFAULT_RECONCILIATION_INTERVAL_SECONDS)),
@@ -293,17 +482,30 @@ class E2BSandboxProvider(SandboxProvider):
                 0.1,
                 float(_opt("reconciliation_max_seconds", DEFAULT_RECONCILIATION_MAX_SECONDS)),
             ),
+            "mount_upload_deadline_seconds": self._resolve_mount_upload_deadline(_opt),
         }
 
     @staticmethod
-    def _resolve_env_vars(env_config: dict[str, str]) -> dict[str, str]:
-        resolved: dict[str, str] = {}
-        for key, value in env_config.items():
-            if isinstance(value, str) and value.startswith("$"):
-                resolved[key] = os.environ.get(value[1:], "")
-            else:
-                resolved[key] = "" if value is None else str(value)
-        return resolved
+    def _resolve_mount_upload_deadline(_opt: Callable[[str, Any], Any]) -> int:
+        raw = _opt("mount_upload_deadline_seconds", _MOUNT_PASS_DEADLINE_SECONDS)
+        if raw is None:
+            return _MOUNT_PASS_DEADLINE_SECONDS
+        try:
+            value = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            logger.warning(
+                "E2BSandboxProvider: non-numeric mount_upload_deadline_seconds=%r; falling back to %ds",
+                raw,
+                _MOUNT_PASS_DEADLINE_SECONDS,
+            )
+            return _MOUNT_PASS_DEADLINE_SECONDS
+        if value < 1:
+            logger.warning(
+                "E2BSandboxProvider: invalid mount_upload_deadline_seconds=%d; clamping to 1",
+                value,
+            )
+            return 1
+        return value
 
     def _get_sandbox_cls(self) -> type[E2BClientSandbox]:
         """Return the e2b SDK Sandbox class."""
@@ -315,13 +517,18 @@ class E2BSandboxProvider(SandboxProvider):
     def _effective_acquire_user_id(user_id: str | None) -> str:
         return user_id or get_effective_user_id()
 
-    @staticmethod
-    def _thread_key(thread_id: str, user_id: str) -> tuple[str, str]:
-        return (user_id, thread_id)
+    def _thread_key(self, thread_id: str, user_id: str) -> tuple[str, str, str]:
+        return (user_id, thread_id, self._config["skills_container_path"])
 
-    @staticmethod
-    def _stable_seed(thread_id: str, user_id: str) -> str:
-        return hashlib.sha256(f"{user_id}:{thread_id}".encode()).hexdigest()[:16]
+    def _stable_seed(self, thread_id: str, user_id: str) -> str:
+        """Warm-pool lookup seed derived from user/thread/root scope.
+
+        For E2B this value is the warm-pool lookup seed, not the
+        provider-issued remote id (RFC #4741 §6).
+        """
+        base_scope = derive_sandbox_scope_token(user_id=user_id, thread_id=thread_id)
+        skills_root = self._config["skills_container_path"]
+        return hashlib.sha256(f"{base_scope}\0{skills_root}".encode()).hexdigest()[:16]
 
     def _metadata_matches_capacity_ledger(
         self,
@@ -343,6 +550,16 @@ class E2BSandboxProvider(SandboxProvider):
 
     # ── Signal / shutdown handling ───────────────────────────────────────
 
+    def _shutdown_at_exit(self) -> None:
+        """Best-effort process-exit cleanup without turning a retryable timeout into an atexit error."""
+        try:
+            self.shutdown()
+        except _E2BMaintenanceShutdownTimeout as exc:
+            logger.warning(
+                "E2B shutdown cleanup is still pending at interpreter exit: %s",
+                exc,
+            )
+
     def _register_signal_handlers(self) -> None:
         try:
             self._original_sigterm = signal.getsignal(signal.SIGTERM)
@@ -352,7 +569,14 @@ class E2BSandboxProvider(SandboxProvider):
             return
 
         def _handler(signum, frame):
-            self.shutdown()
+            try:
+                self.shutdown()
+            except _E2BMaintenanceShutdownTimeout:
+                logger.warning(
+                    "E2B shutdown cleanup is still pending while handling signal %s; forwarding the signal action",
+                    signum,
+                )
+
             if signum == signal.SIGTERM:
                 original = self._original_sigterm
             elif hasattr(signal, "SIGHUP") and signum == signal.SIGHUP:
@@ -365,7 +589,10 @@ class E2BSandboxProvider(SandboxProvider):
                 signal.signal(signum, signal.SIG_DFL)
                 signal.raise_signal(signum)
 
-        for sig_name in ("SIGTERM", "SIGINT", "SIGHUP"):
+        # A host that owns shutdown (the Gateway lifespan) drains runs before
+        # tearing sandboxes down; SIGHUP keeps the fallback uvicorn lacks.
+        sig_names = ("SIGHUP",) if host_owns_sandbox_shutdown() else ("SIGTERM", "SIGINT", "SIGHUP")
+        for sig_name in sig_names:
             sig = getattr(signal, sig_name, None)
             if sig is None:
                 continue
@@ -377,19 +604,25 @@ class E2BSandboxProvider(SandboxProvider):
                     sig_name,
                 )
 
-    def _get_thread_lock(self, thread_id: str, user_id: str) -> threading.Lock:
-        key = self._thread_key(thread_id, user_id)
+    def _raise_if_shutting_down(self) -> None:
         with self._lock:
-            lock = self._thread_locks.get(key)
-            if lock is None:
-                lock = threading.Lock()
-                self._thread_locks[key] = lock
-            return lock
+            if not self._shutdown_called:
+                return
+            raise SandboxCapacityExceededError(
+                "Sandbox provider is shutting down; cannot acquire sandbox",
+                active=len(self._sandboxes),
+                warm=len(self._warm_pool),
+                reserved=self._reserved_slots,
+                replicas=int(self._config["replicas"]),
+                retry_after_seconds=30.0,
+                reason="shutdown",
+            )
 
     def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+        self._raise_if_shutting_down()
         effective_user_id = self._effective_acquire_user_id(user_id)
         if thread_id:
-            with self._get_thread_lock(thread_id, effective_user_id):
+            with self._acquire_serializer.hold(self._thread_key(thread_id, effective_user_id)):
                 return self._acquire_internal(thread_id, user_id=effective_user_id)
         return self._acquire_internal(thread_id, user_id=effective_user_id)
 
@@ -400,6 +633,9 @@ class E2BSandboxProvider(SandboxProvider):
         return await loop.run_in_executor(self._acquire_executor, acquire)
 
     def _acquire_internal(self, thread_id: str | None, *, user_id: str) -> str:
+        # The serializer may have queued this caller before shutdown started.
+        # Recheck admission after the wait and before any cache/reclaim path.
+        self._raise_if_shutting_down()
         if thread_id:
             cached = self._reuse_in_process_sandbox(thread_id, user_id=user_id)
             if cached is not None:
@@ -442,6 +678,10 @@ class E2BSandboxProvider(SandboxProvider):
             with self._lock:
                 self._sandboxes.pop(sid, None)
                 self._thread_sandboxes.pop(key, None)
+            self._forget_mount_result(sid)
+            # The lease renewer would otherwise keep re-claiming this lease
+            # until shutdown: no later path sees the ID again.
+            self._release_ownership(sid)
             try:
                 sandbox.close()
             except Exception:
@@ -453,17 +693,30 @@ class E2BSandboxProvider(SandboxProvider):
             self._refresh_remote_timeout(sandbox.client)
         except Exception as e:  # pragma: no cover - defensive
             logger.debug("Failed to refresh timeout on reuse: %s", e)
+        # Shutdown may have started while the remote ping/timeout refresh was
+        # in flight. Do not publish or expose this cached client after admission
+        # closes.
+        self._raise_if_shutting_down()
         self._publish_ownership(sid)
         with self._lock:
             self._acquire_inflight.discard(sid)
-
-        logger.info(
-            "Reusing in-process e2b sandbox %s for user/thread %s/%s",
-            sid,
-            user_id,
-            thread_id,
-        )
-        return sid
+            if self._shutdown_called:
+                raise SandboxCapacityExceededError(
+                    "Sandbox provider shut down while reusing a cached sandbox",
+                    active=len(self._sandboxes),
+                    warm=len(self._warm_pool),
+                    reserved=self._reserved_slots,
+                    replicas=int(self._config["replicas"]),
+                    retry_after_seconds=30.0,
+                    reason="shutdown",
+                )
+            logger.info(
+                "Reusing in-process e2b sandbox %s for user/thread %s/%s",
+                sid,
+                user_id,
+                thread_id,
+            )
+            return sid
 
     def _reclaim_warm_pool_sandbox(self, thread_id: str, *, user_id: str) -> str | None:
         """Reclaim a warm-pool sandbox, holding a transitioning slot throughout.
@@ -493,6 +746,7 @@ class E2BSandboxProvider(SandboxProvider):
                 target_id,
                 e,
             )
+            self._forget_mount_result(target_id)
             self._complete_transition_remote_op(target_id, remote_destroyed=False)
             return None
 
@@ -501,12 +755,16 @@ class E2BSandboxProvider(SandboxProvider):
                 "Warm-pool e2b sandbox %s is no longer alive (reaped by control plane); dropping and falling back to create",
                 target_id,
             )
+            self._forget_mount_result(target_id)
+            # The warm entry's lease would outlive it; see the in-process reuse path.
+            self._release_ownership(target_id)
             self._complete_transition_remote_op(target_id, remote_destroyed=True)
             return None
 
         try:
             self._publish_ownership(target_id)
         except Exception:
+            self._forget_mount_result(target_id)
             self._complete_transition_remote_op(target_id, remote_destroyed=False)
             self._safe_close_client(client)
             raise
@@ -514,6 +772,7 @@ class E2BSandboxProvider(SandboxProvider):
         self._refresh_remote_timeout(client)
         bootstrap_error, remote_destroyed = self._bootstrap_or_discard(client, target_id)
         if bootstrap_error is not None:
+            self._forget_mount_result(target_id)
             self._complete_transition_remote_op(target_id, remote_destroyed=remote_destroyed)
             return None
 
@@ -531,6 +790,7 @@ class E2BSandboxProvider(SandboxProvider):
                 self._end_transition_locked()
 
         if discard_after_shutdown:
+            self._forget_mount_result(target_id)
             if self._claim_ownership(target_id, for_destroy=True):
                 self._kill_client(client)
                 self._release_ownership(target_id)
@@ -558,13 +818,18 @@ class E2BSandboxProvider(SandboxProvider):
                 META_KEY_PROVIDER: META_VAL_PROVIDER,
                 META_KEY_USER: user_id,
                 META_KEY_THREAD: thread_id,
+                META_KEY_SKILLS_ROOT: self._config["skills_container_path"],
             }
         )
         candidates = sorted(
             (
                 (sandbox_id, metadata)
                 for entry in entries
-                if (sandbox_id := self._entry_id(entry)) and (metadata := self._entry_metadata(entry)).get(META_KEY_USER) == user_id and metadata.get(META_KEY_THREAD) == thread_id and self._metadata_matches_capacity_ledger(metadata)
+                if (sandbox_id := self._entry_id(entry))
+                and (metadata := self._entry_metadata(entry)).get(META_KEY_USER) == user_id
+                and metadata.get(META_KEY_THREAD) == thread_id
+                and metadata.get(META_KEY_SKILLS_ROOT) == self._config["skills_container_path"]
+                and self._metadata_matches_capacity_ledger(metadata)
             ),
             key=lambda item: (item[1].get(META_KEY_CREATED_AT, ""), item[0]),
         )
@@ -747,6 +1012,7 @@ class E2BSandboxProvider(SandboxProvider):
                 active=len(self._sandboxes),
                 warm=len(self._warm_pool),
                 reserved=self._reserved_slots,
+                transitioning=self._transitioning_slots,
                 replicas=int(self._config["replicas"]),
                 reason=reason,
             )
@@ -923,6 +1189,7 @@ class E2BSandboxProvider(SandboxProvider):
                             active=len(self._sandboxes),
                             warm=len(self._warm_pool),
                             reserved=self._reserved_slots,
+                            transitioning=self._transitioning_slots,
                             replicas=int(self._config["replicas"]),
                         )
 
@@ -932,16 +1199,19 @@ class E2BSandboxProvider(SandboxProvider):
                             active=len(self._sandboxes),
                             warm=len(self._warm_pool),
                             reserved=self._reserved_slots,
+                            transitioning=self._transitioning_slots,
                             replicas=int(self._config["replicas"]),
                         )
 
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
+                        counts = f"replicas={self._config['replicas']}, active={len(self._sandboxes)}, warm={len(self._warm_pool)}, reserved={self._reserved_slots}, transitioning={self._transitioning_slots}"
                         raise SandboxCapacityExceededError(
-                            f"Timed out after {timeout}s waiting for a sandbox capacity slot (replicas={self._config['replicas']}, active={len(self._sandboxes)}, warm={len(self._warm_pool)}, reserved={self._reserved_slots})",
+                            f"Timed out after {timeout}s waiting for a sandbox capacity slot ({counts})",
                             active=len(self._sandboxes),
                             warm=len(self._warm_pool),
                             reserved=self._reserved_slots,
+                            transitioning=self._transitioning_slots,
                             replicas=int(self._config["replicas"]),
                         )
                     self._capacity_cond.wait(timeout=min(remaining, 1.0))
@@ -1016,6 +1286,7 @@ class E2BSandboxProvider(SandboxProvider):
             META_KEY_PROVIDER: META_VAL_PROVIDER,
             META_KEY_GATEWAY: self._owner_id,
             META_KEY_CREATED_AT: str(time.time()),
+            META_KEY_SKILLS_ROOT: self._config["skills_container_path"],
         }
         if self._deployment_capacity is not None:
             metadata[META_KEY_CAPACITY_LEDGER] = self._deployment_capacity.key
@@ -1110,12 +1381,18 @@ class E2BSandboxProvider(SandboxProvider):
 
         # One-shot mount uploads.  e2b has no host bind-mount, so we copy
         # files from ``host_path`` into ``container_path`` at sandbox start.
+        mount_result: MountUploadResult | None = None
         try:
-            self._apply_mounts(client, user_id=user_id)
+            mount_result = self._apply_mounts(client, user_id=user_id, thread_id=thread_id)
+        except _ThreadResourceRestoreError:
+            remote_destroyed = self._discard_unusable_sandbox(client, sandbox_id)
+            self._complete_reserved_remote_op(sandbox_id, remote_destroyed=remote_destroyed)
+            raise
         except Exception as e:
             logger.warning("Failed to apply some mounts to e2b sandbox %s: %s", sandbox_id, e)
 
         sandbox = E2BSandbox(id=sandbox_id, client=client, home_dir=self._config["home_dir"])
+        sandbox.mount_upload_result = mount_result
 
         # Commit atomically.  If the provider shut down during bootstrap or
         # mounts, kill the VM rather than parking it under ``_sandboxes``
@@ -1128,6 +1405,8 @@ class E2BSandboxProvider(SandboxProvider):
                 self._remote_ops_in_progress.discard(sandbox_id)
                 self._commit_capacity()
                 self._sandboxes[sandbox_id] = sandbox
+                if mount_result is not None:
+                    self._mount_results[sandbox_id] = mount_result
                 if thread_id:
                     self._thread_sandboxes[self._thread_key(thread_id, user_id)] = sandbox_id
 
@@ -1234,40 +1513,69 @@ class E2BSandboxProvider(SandboxProvider):
             complete = False
         return entries, exhausted, complete
 
+    @contextmanager
+    def _sandbox_lifecycle(self, sandbox_id: str, *, domain: Literal["ownership", "timeout"] = "ownership") -> Iterator[None]:
+        """Serialize one VM's writes within an independent lifecycle domain.
+
+        Timeout IO must not block ownership heartbeats. The two domains never
+        acquire each other's locks; each may briefly acquire the metadata lock.
+        Holders and waiters share a refcounted lock; idle IDs are reclaimed.
+        Reentrancy lets a sweep release ownership inside the same transition.
+        Unlike acquire admission, cleanup must remain usable after shutdown.
+        Lock order is lifecycle -> metadata; never wait while holding _lock.
+        """
+        key = (domain, sandbox_id)
+        with self._lock:
+            lock, users = self._lifecycle_locks.get(key, (threading.RLock(), 0))
+            self._lifecycle_locks[key] = (lock, users + 1)
+        try:
+            with lock:
+                yield
+        finally:
+            with self._lock:
+                _, users = self._lifecycle_locks[key]
+                if users == 1:
+                    del self._lifecycle_locks[key]
+                else:
+                    self._lifecycle_locks[key] = (lock, users - 1)
+
     def _publish_ownership(self, sandbox_id: str) -> None:
         """Publish acquire-side ownership before exposing a sandbox locally."""
-        with self._lock:
-            self._acquire_inflight.add(sandbox_id)
-        try:
-            if not self._ownership.take(sandbox_id):
-                raise RuntimeError(f"E2B sandbox {sandbox_id} is being destroyed")
-        except Exception:
+        with self._sandbox_lifecycle(sandbox_id):
             with self._lock:
-                self._acquire_inflight.discard(sandbox_id)
-            raise
-        with self._lock:
-            self._owned_sandbox_ids.add(sandbox_id)
+                self._acquire_inflight.add(sandbox_id)
+            try:
+                if not self._ownership.take(sandbox_id):
+                    raise RuntimeError(f"E2B sandbox {sandbox_id} is being destroyed")
+            except Exception:
+                with self._lock:
+                    self._acquire_inflight.discard(sandbox_id)
+                raise
+            with self._lock:
+                self._owned_sandbox_ids.add(sandbox_id)
 
     def _claim_ownership(self, sandbox_id: str, *, for_destroy: bool = False) -> bool:
         """Exclusively claim an unowned sandbox, failing closed on store errors."""
-        try:
-            claimed = self._ownership.claim(sandbox_id, for_destroy=for_destroy)
-        except OwnershipBackendError as e:
-            logger.warning("E2B ownership claim failed for %s: %s", sandbox_id, e)
-            return False
-        if claimed:
-            with self._lock:
-                self._owned_sandbox_ids.add(sandbox_id)
-        return claimed
+        with self._sandbox_lifecycle(sandbox_id):
+            try:
+                claimed = self._ownership.claim(sandbox_id, for_destroy=for_destroy)
+            except OwnershipBackendError as e:
+                logger.warning("E2B ownership claim failed for %s: %s", sandbox_id, e)
+                return False
+            if claimed:
+                with self._lock:
+                    self._owned_sandbox_ids.add(sandbox_id)
+            return claimed
 
     def _release_ownership(self, sandbox_id: str) -> None:
-        try:
-            self._ownership.release(sandbox_id)
-        except OwnershipBackendError as e:
-            logger.warning("Failed to release E2B ownership for %s: %s", sandbox_id, e)
-        with self._lock:
-            self._owned_sandbox_ids.discard(sandbox_id)
-            self._acquire_inflight.discard(sandbox_id)
+        with self._sandbox_lifecycle(sandbox_id):
+            try:
+                self._ownership.release(sandbox_id)
+            except OwnershipBackendError as e:
+                logger.warning("Failed to release E2B ownership for %s: %s", sandbox_id, e)
+            with self._lock:
+                self._owned_sandbox_ids.discard(sandbox_id)
+                self._acquire_inflight.discard(sandbox_id)
 
     def _forget_local_sandbox(self, sandbox_id: str) -> None:
         """Forget a lease taken by a peer without touching the remote VM."""
@@ -1280,6 +1588,7 @@ class E2BSandboxProvider(SandboxProvider):
             for key, sid in list(self._thread_sandboxes.items()):
                 if sid == sandbox_id:
                     self._thread_sandboxes.pop(key, None)
+        self._forget_mount_result(sandbox_id)
         if sandbox is not None:
             try:
                 sandbox.close()
@@ -1290,22 +1599,26 @@ class E2BSandboxProvider(SandboxProvider):
         with self._lock:
             sandbox_ids = list(self._owned_sandbox_ids)
         for sandbox_id in sandbox_ids:
-            try:
-                outcome = self._ownership.renew(sandbox_id)
-            except OwnershipBackendError as e:
-                logger.warning("Could not renew E2B ownership for %s; will retry: %s", sandbox_id, e)
-                continue
-            if outcome is RenewOutcome.RENEWED:
-                continue
-            if outcome is RenewOutcome.LAPSED:
-                try:
-                    if self._ownership.claim(sandbox_id):
+            with self._sandbox_lifecycle(sandbox_id):
+                with self._lock:
+                    if sandbox_id not in self._owned_sandbox_ids:
                         continue
+                try:
+                    outcome = self._ownership.renew(sandbox_id)
                 except OwnershipBackendError as e:
-                    logger.warning("Could not re-establish E2B ownership for %s: %s", sandbox_id, e)
+                    logger.warning("Could not renew E2B ownership for %s; will retry: %s", sandbox_id, e)
                     continue
-            logger.info("E2B sandbox %s ownership moved to a peer; forgetting local client", sandbox_id)
-            self._forget_local_sandbox(sandbox_id)
+                if outcome is RenewOutcome.RENEWED:
+                    continue
+                if outcome is RenewOutcome.LAPSED:
+                    try:
+                        if self._ownership.claim(sandbox_id):
+                            continue
+                    except OwnershipBackendError as e:
+                        logger.warning("Could not re-establish E2B ownership for %s: %s", sandbox_id, e)
+                        continue
+                logger.info("E2B sandbox %s ownership moved to a peer; forgetting local client", sandbox_id)
+                self._forget_local_sandbox(sandbox_id)
 
     def _start_maintenance_threads(self) -> None:
         def renew() -> None:
@@ -1351,11 +1664,59 @@ class E2BSandboxProvider(SandboxProvider):
             self._acquire_inflight.add(sandbox_id)
             return True
 
+    def _sweep_expired_warm_entries(self) -> None:
+        """Drop locally expired warm entries without assuming remote death.
+
+        A peer may have taken ownership and extended the VM's timeout since
+        it was parked here. Shared capacity stays reserved until the existing
+        remote inventory reconciliation confirms disappearance, with its
+        revision check and missing-inventory grace period.
+        """
+        idle_timeout = float(self._config["idle_timeout"])
+        if idle_timeout <= 0:
+            return
+        now_monotonic = time.monotonic()
+        with self._lock:
+            expired = [(sandbox_id, entry) for sandbox_id, entry in self._warm_pool.items() if now_monotonic - entry[1] >= idle_timeout]
+        for sandbox_id, entry in expired:
+            with self._sandbox_lifecycle(sandbox_id):
+                with self._lock:
+                    # A reclaim/release or ownership publication may have won
+                    # while this sweep waited. Never clean up its newer lease.
+                    if self._warm_pool.get(sandbox_id) is not entry or sandbox_id in self._acquire_inflight or sandbox_id in self._sandboxes:
+                        continue
+                    self._warm_pool.pop(sandbox_id)
+                logger.info("Dropping expired warm-pool e2b sandbox %s (parked longer than idle_timeout=%ss)", sandbox_id, idle_timeout)
+                self._forget_mount_result(sandbox_id)
+                self._release_ownership(sandbox_id)
+
     def _reconcile_remote_sandboxes(self, *, now: float | None = None) -> ReconciliationStats:
         """Adopt canonical E2B sandboxes and safely reap duplicates/orphans."""
         observed_at = time.monotonic() if now is None else now
         deadline = time.monotonic() + float(self._config["reconciliation_max_seconds"])
         stats = ReconciliationStats()
+        self._sweep_expired_warm_entries()
+        # Keep actively-used VMs alive: their remote TTL is set at acquire /
+        # reuse / release, but a single turn may outlive ``idle_timeout``.
+        # Refresh through the cached client — never ``connect()`` — so
+        # warm-pool entries are untouched and still expire on schedule.
+        with self._lock:
+            active_sandboxes = list(self._sandboxes.items())
+        # Preserve connect()'s previous 300s floor, and leave room for another
+        # reconciliation pass plus its sleep when the configured cadence is
+        # longer. The idle timeout still governs release into the warm pool.
+        active_timeout = max(
+            E2BClientSandbox.default_sandbox_timeout,
+            math.ceil(2 * (float(self._config["reconciliation_interval_seconds"]) + float(self._config["reconciliation_max_seconds"]))),
+        )
+        for sandbox_id, sandbox in active_sandboxes:
+            with self._sandbox_lifecycle(sandbox_id, domain="timeout"):
+                with self._lock:
+                    if self._sandboxes.get(sandbox_id) is not sandbox or self._shutdown_called:
+                        continue
+                # Hold the VM lock until the network write finishes. Release
+                # then owns the final idle-TTL write before publishing warm.
+                self._refresh_remote_timeout(sandbox.client, minimum_timeout=active_timeout)
         capacity_revision = None
         capacity_store = self._deployment_capacity
         if capacity_store is not None:
@@ -1389,7 +1750,7 @@ class E2BSandboxProvider(SandboxProvider):
                 )
 
         groups: dict[tuple[str, str], list[tuple[str, dict[str, Any]]]] = {}
-        orphans: list[tuple[str, dict[str, Any]]] = []
+        stale_entries: list[tuple[str, dict[str, Any], float]] = []
         present_ids: set[str] = set()
 
         for entry in entries:
@@ -1400,20 +1761,43 @@ class E2BSandboxProvider(SandboxProvider):
             metadata = self._entry_metadata(entry)
             user_id = metadata.get(META_KEY_USER)
             thread_id = metadata.get(META_KEY_THREAD)
-            if isinstance(user_id, str) and user_id and isinstance(thread_id, str) and thread_id:
+            skills_root = metadata.get(META_KEY_SKILLS_ROOT)
+            has_thread_identity = isinstance(user_id, str) and user_id and isinstance(thread_id, str) and thread_id
+            if has_thread_identity and skills_root == self._config["skills_container_path"]:
                 groups.setdefault((user_id, thread_id), []).append((sandbox_id, metadata))
+            elif has_thread_identity:
+                # A VM from an older root must never be adopted by this
+                # provider. Reap it after the shorter duplicate grace once no
+                # peer still owns it, so it does not strand deployment capacity.
+                stale_entries.append(
+                    (
+                        sandbox_id,
+                        metadata,
+                        float(self._config["reconciliation_grace_seconds"]),
+                    )
+                )
             else:
-                orphans.append((sandbox_id, metadata))
+                stale_entries.append(
+                    (
+                        sandbox_id,
+                        metadata,
+                        float(self._config["reconciliation_orphan_ttl_seconds"]),
+                    )
+                )
 
         for (user_id, thread_id), candidates in groups.items():
             candidates.sort(key=lambda item: (item[1].get(META_KEY_CREATED_AT, ""), item[0]))
             with self._lock:
-                local_id = self._thread_sandboxes.get((user_id, thread_id))
-            if local_id:
-                candidates.sort(key=lambda item: item[0] != local_id)
+                # Locally tracked VMs — active, warm, or in a remote transition —
+                # are never probed: ``Sandbox.connect`` refreshes the remote
+                # expiry, which would defeat the warm pool's idle timeout and
+                # keep idle VMs alive indefinitely.
+                local_ids = {sandbox_id for sandbox_id, _metadata in candidates if sandbox_id in self._sandboxes or sandbox_id in self._warm_pool or sandbox_id in self._remote_ops_in_progress}
 
             live: list[tuple[str, dict[str, Any], E2BClientSandbox]] = []
             for sandbox_id, metadata in candidates:
+                if sandbox_id in local_ids:
+                    continue
                 if time.monotonic() >= deadline:
                     stats.budget_exhausted = True
                     break
@@ -1427,57 +1811,64 @@ class E2BSandboxProvider(SandboxProvider):
                     continue
                 live.append((sandbox_id, metadata, client))
 
-            if not live:
+            if local_ids:
+                # The locally tracked sandbox is canonical; every live remote
+                # candidate is a duplicate. No probe, no adoption.
+                stats.duplicates += len(live)
+                duplicates = live
+            elif not live:
                 continue
-            stats.duplicates += max(0, len(live) - 1)
-            canonical_id, canonical_metadata, canonical_client = live[0]
-            with self._lock:
-                already_local = canonical_id in self._sandboxes
-            if already_local:
-                self._safe_close_client(canonical_client)
-            elif not self._reserve_reconciliation_capacity(
-                canonical_id,
-                reservation_token=self._capacity_reservation_from_metadata(canonical_metadata),
-            ):
-                self._safe_close_client(canonical_client)
-                stats.deferred += 1
-            elif not self._claim_ownership(canonical_id):
-                self._complete_reserved_remote_op(canonical_id, remote_destroyed=False)
-                with self._lock:
-                    self._acquire_inflight.discard(canonical_id)
-                self._safe_close_client(canonical_client)
-                stats.deferred += 1
             else:
-                bootstrap_error, remote_destroyed = self._bootstrap_or_discard(canonical_client, canonical_id)
-                if bootstrap_error is not None:
-                    self._complete_reserved_remote_op(canonical_id, remote_destroyed=remote_destroyed)
+                stats.duplicates += max(0, len(live) - 1)
+                duplicates = live[1:]
+                canonical_id, canonical_metadata, canonical_client = live[0]
+                with self._lock:
+                    already_local = canonical_id in self._sandboxes or canonical_id in self._warm_pool or canonical_id in self._remote_ops_in_progress
+                if already_local:
+                    self._safe_close_client(canonical_client)
+                elif not self._reserve_reconciliation_capacity(
+                    canonical_id,
+                    reservation_token=self._capacity_reservation_from_metadata(canonical_metadata),
+                ):
+                    self._safe_close_client(canonical_client)
+                    stats.deferred += 1
+                elif not self._claim_ownership(canonical_id):
+                    self._complete_reserved_remote_op(canonical_id, remote_destroyed=False)
                     with self._lock:
                         self._acquire_inflight.discard(canonical_id)
+                    self._safe_close_client(canonical_client)
                     stats.deferred += 1
                 else:
-                    discard_after_shutdown = False
-                    with self._lock:
-                        if self._shutdown_called:
-                            discard_after_shutdown = True
-                        else:
-                            self._owned_sandbox_ids.add(canonical_id)
-                            self._unowned_remote_ops_in_progress.discard(canonical_id)
-                            self._register_connected_sandbox(
-                                canonical_id,
-                                canonical_client,
-                                thread_id=thread_id,
-                                user_id=user_id,
-                            )
-                            self._commit_capacity()
-                    if discard_after_shutdown:
-                        if self._claim_ownership(canonical_id, for_destroy=True):
-                            self._kill_client(canonical_client)
-                            self._release_ownership(canonical_id)
-                        self._safe_close_client(canonical_client)
+                    bootstrap_error, remote_destroyed = self._bootstrap_or_discard(canonical_client, canonical_id)
+                    if bootstrap_error is not None:
+                        self._complete_reserved_remote_op(canonical_id, remote_destroyed=remote_destroyed)
+                        with self._lock:
+                            self._acquire_inflight.discard(canonical_id)
+                        stats.deferred += 1
                     else:
-                        stats.adopted += 1
+                        discard_after_shutdown = False
+                        with self._lock:
+                            if self._shutdown_called:
+                                discard_after_shutdown = True
+                            else:
+                                self._owned_sandbox_ids.add(canonical_id)
+                                self._unowned_remote_ops_in_progress.discard(canonical_id)
+                                self._register_connected_sandbox(
+                                    canonical_id,
+                                    canonical_client,
+                                    thread_id=thread_id,
+                                    user_id=user_id,
+                                )
+                                self._commit_capacity()
+                        if discard_after_shutdown:
+                            if self._claim_ownership(canonical_id, for_destroy=True):
+                                self._kill_client(canonical_client)
+                                self._release_ownership(canonical_id)
+                            self._safe_close_client(canonical_client)
+                        else:
+                            stats.adopted += 1
 
-            for sandbox_id, _metadata, client in live[1:]:
+            for sandbox_id, _metadata, client in duplicates:
                 first_seen = self._orphan_first_seen.setdefault(sandbox_id, observed_at)
                 if observed_at - first_seen < float(self._config["reconciliation_grace_seconds"]):
                     self._safe_close_client(client)
@@ -1498,7 +1889,7 @@ class E2BSandboxProvider(SandboxProvider):
                     self._release_ownership(sandbox_id)
                 self._safe_close_client(client)
 
-        for sandbox_id, metadata in orphans:
+        for sandbox_id, metadata, minimum_age in stale_entries:
             if time.monotonic() >= deadline:
                 stats.budget_exhausted = True
                 break
@@ -1508,7 +1899,7 @@ class E2BSandboxProvider(SandboxProvider):
                 age = time.time() - float(created_at) if created_at is not None else observed_at - first_seen
             except (TypeError, ValueError):
                 age = observed_at - first_seen
-            if age < float(self._config["reconciliation_orphan_ttl_seconds"]):
+            if age < minimum_age:
                 stats.deferred += 1
                 continue
             if not self._claim_ownership(sandbox_id, for_destroy=True):
@@ -1557,13 +1948,18 @@ class E2BSandboxProvider(SandboxProvider):
 
         ``Sandbox.connect`` may succeed even after the E2B control plane has
         reaped the VM. Closing that host-side client before returning ``None``
-        keeps both acquire paths from leaking a connection.
+        keeps both acquire paths from leaking a connection.  ``connect`` may
+        equally *fail* with a trusted "sandbox not found" error once the VM
+        is reaped; that confirmed-gone result also returns ``None`` so every
+        caller takes its already-gone cleanup path instead of retaining local
+        capacity for a kill that can never succeed.
         """
         try:
             client = self._reconnect_client(sandbox_cls, sandbox_id)
         except Exception as error:
             if _is_sandbox_gone_error(error):
                 self._release_deployment_sandbox(sandbox_id)
+                return None
             raise
         if self._client_alive(client):
             return client
@@ -1584,15 +1980,16 @@ class E2BSandboxProvider(SandboxProvider):
         The caller must hold ``self._lock``.
         """
         sandbox = E2BSandbox(id=sandbox_id, client=client, home_dir=self._config["home_dir"])
+        sandbox.mount_upload_result = self._mount_results.get(sandbox_id)
         self._sandboxes[sandbox_id] = sandbox
         self._warm_pool.pop(sandbox_id, None)
         if thread_id:
             self._thread_sandboxes[self._thread_key(thread_id, user_id)] = sandbox_id
         self._acquire_inflight.discard(sandbox_id)
 
-    def _refresh_remote_timeout(self, client: E2BClientSandbox) -> None:
-        """Push the configured idle timeout to the e2b control plane."""
-        idle_timeout = int(self._config["idle_timeout"])
+    def _refresh_remote_timeout(self, client: E2BClientSandbox, *, minimum_timeout: int = 0) -> None:
+        """Refresh remote TTL, optionally flooring it for active keepalive."""
+        idle_timeout = min(MAX_E2B_TIMEOUT, max(int(self._config["idle_timeout"]), minimum_timeout))
         if idle_timeout <= 0:
             return
         set_timeout = getattr(client, "set_timeout", None)
@@ -1657,21 +2054,23 @@ class E2BSandboxProvider(SandboxProvider):
             self._bootstrap_sandbox_paths(client)
         except Exception as e:
             logger.exception("Failed to bootstrap e2b sandbox %s. Discarding the unusable sandbox.", sandbox_id)
-            remote_destroyed = False
-            if self._claim_ownership(sandbox_id, for_destroy=True):
-                kill_error = self._kill_client(client)
-                remote_destroyed = kill_error is None
-                if kill_error:
-                    logger.warning("Failed to kill e2b sandbox %s after bootstrap failure: %s", sandbox_id, kill_error)
-                self._release_ownership(sandbox_id)
-            else:
-                logger.info(
-                    "Not killing E2B sandbox %s after bootstrap failure because a peer owns it",
-                    sandbox_id,
-                )
-            self._safe_close_client(client)
+            remote_destroyed = self._discard_unusable_sandbox(client, sandbox_id)
             return e, remote_destroyed
         return None, True
+
+    def _discard_unusable_sandbox(self, client: E2BClientSandbox, sandbox_id: str) -> bool:
+        """Clean up failed initialization using the existing ownership fence."""
+        remote_destroyed = False
+        if self._claim_ownership(sandbox_id, for_destroy=True):
+            kill_error = self._kill_client(client)
+            remote_destroyed = kill_error is None
+            if kill_error:
+                logger.warning("Failed to kill e2b sandbox %s after initialization failure: %s", sandbox_id, kill_error)
+            self._release_ownership(sandbox_id)
+        else:
+            logger.info("Not killing E2B sandbox %s after initialization failure because a peer owns it", sandbox_id)
+        self._safe_close_client(client)
+        return remote_destroyed
 
     def _bootstrap_sandbox_paths(self, client: E2BClientSandbox) -> None:
         """Materialise DeerFlow's virtual path layout inside the e2b VM.
@@ -1718,9 +2117,10 @@ class E2BSandboxProvider(SandboxProvider):
             f"if [ ! -e /mnt/acp-workspace ] || [ -L /mnt/acp-workspace ]; then "
             f"  sudo ln -sfn {shlex.quote(home_dir)}/acp-workspace /mnt/acp-workspace; "
             f"fi; "
-            # /mnt/skills is left alone here; the optional ``mounts`` config
-            # uploads its content via _apply_mounts and creates the directory
-            # on demand. We only ensure that /mnt itself is traversable.
+            # The configured skills root is left alone here; the optional
+            # ``mounts`` config uploads its content via _apply_mounts and
+            # creates the directory on demand. We only ensure that /mnt itself
+            # is traversable for the default layout.
             f"sudo chmod a+rx /mnt 2>/dev/null || true; "
             f"echo BOOTSTRAP_OK"
         )
@@ -1736,7 +2136,11 @@ class E2BSandboxProvider(SandboxProvider):
         if exit_code not in (0, None) or "BOOTSTRAP_OK" not in stdout:
             raise RuntimeError(f"e2b bootstrap script failed with exit code {exit_code}; stderr={stderr.strip()}")
 
-    def _skill_projection_mounts(self, user_id: str) -> list[tuple[Path, str, bool]]:
+    def _skill_projection_mounts(
+        self,
+        user_id: str,
+        thread_id: str | None = None,
+    ) -> list[tuple[Path, str, bool]]:
         """Best-effort: a projection failure must not drop configured mounts too.
 
         Unlike Local/AIO's ``_ensure_skills_projection``, this used to raise
@@ -1746,14 +2150,28 @@ class E2BSandboxProvider(SandboxProvider):
         no mounts applied at all). Swallowing here keeps the two mount
         sources independent, matching the other two providers.
         """
+        from deerflow.config.paths import get_paths
         from deerflow.skills.projection import ensure_skill_projections
         from deerflow.skills.storage import get_or_new_user_skill_storage
 
         try:
+            # The middleware performs a strict, fail-closed upload after acquire
+            # for a policy-scoped thread. Do not first upload the shared view and
+            # briefly hydrate the VM with skills outside the Agent allowlist.
+            if (
+                thread_id
+                and get_paths()
+                .thread_skills_view_dir(
+                    thread_id,
+                    user_id=user_id,
+                )
+                .exists()
+            ):
+                return []
             config = get_app_config()
             storage = get_or_new_user_skill_storage(user_id, app_config=config)
             projection = ensure_skill_projections(storage)
-            container_root = config.skills.container_path.rstrip("/")
+            container_root = self._config["skills_container_path"]
             return [
                 (projection.public, f"{container_root}/public", True),
                 (projection.custom, f"{container_root}/custom", True),
@@ -1764,11 +2182,94 @@ class E2BSandboxProvider(SandboxProvider):
             logger.warning("Could not ensure skills projection for user %s: %s", user_id, exc, exc_info=True)
             return []
 
-    def _apply_mounts(self, client: E2BClientSandbox, *, user_id: str | None = None) -> None:
+    def _restore_thread_resources(self, client: E2BClientSandbox, *, thread_id: str, user_id: str, budget: _MountUploadBudget) -> None:
+        """Hydrate only fresh VMs from Gateway-visible, owner-scoped paths."""
+        from deerflow.config.paths import get_paths
+
+        paths = get_paths()
+        home_dir = self._config["home_dir"].rstrip("/") or DEFAULT_E2B_HOME_DIR
+        sources = [
+            (paths.sandbox_work_dir(thread_id, user_id=user_id), "workspace", False),
+            (paths.sandbox_uploads_dir(thread_id, user_id=user_id), "uploads", False),
+            (paths.sandbox_outputs_dir(thread_id, user_id=user_id), "outputs", False),
+            (paths.acp_workspace_dir(thread_id, user_id=user_id), "acp-workspace", True),
+        ]
+        for source, subdir, read_only in sources:
+            try:
+                budget.check_deadline()
+                # Reject linked roots/ancestors: a thread resource must never read
+                # another owner's directory or arbitrary Gateway files.
+                for part in (source, *source.parents):
+                    if part == paths.base_dir:
+                        break
+                    if part.is_symlink():
+                        raise ValueError("Thread resource directory must not be a symlink")
+                try:
+                    mode = source.stat().st_mode
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISDIR(mode):
+                    raise ValueError("Thread resource path must be a directory")
+                self._upload_tree(client, source, f"{home_dir}/{subdir}", read_only, budget=budget, thread_resource=True)
+            except (_MountTreeLimitExceeded, _MountPassCapacityExceeded) as exc:
+                raise _ThreadResourceRestoreLimitError(
+                    f"Failed to restore persisted thread resources: tree={subdir}; {exc}. "
+                    "Operator action required: archive or remove unneeded files from the persisted thread directories "
+                    "to fit the stated limit before retrying. Retrying unchanged data will fail again."
+                ) from exc
+            except Exception as exc:
+                # Exception text can contain host paths or SDK details. Keep those
+                # in the operator log, while exposing the tree and cause category.
+                reason = str(exc) if isinstance(exc, _MountPassLimitExceeded) else type(exc).__name__
+                raise _ThreadResourceRestoreError(f"Failed to restore persisted thread resources: tree={subdir}; {reason}. See Gateway logs for the underlying cause.") from exc
+
+    def _apply_mounts(
+        self,
+        client: E2BClientSandbox,
+        *,
+        user_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> MountUploadResult:
+        started_at = time.monotonic()
+        deadline_seconds = self._config.get("mount_upload_deadline_seconds", _MOUNT_PASS_DEADLINE_SECONDS)
+        budget = _MountUploadBudget(
+            deadline=started_at + deadline_seconds,
+            deadline_seconds=deadline_seconds,
+        )
+        truncation_reason: str | None = None
+
+        def warn_pass_stopped(reason: str) -> None:
+            elapsed_ms = int((time.monotonic() - started_at) * 1000)
+            logger.warning(
+                "e2b mount upload pass stopped: reason=%s attempted_files=%d attempted_bytes=%d completed_files=%d completed_bytes=%d elapsed_ms=%d",
+                reason,
+                budget.attempted_files,
+                budget.attempted_bytes,
+                budget.completed_files,
+                budget.completed_bytes,
+                elapsed_ms,
+            )
+
         effective_user_id = user_id or get_effective_user_id()
-        projection_mounts = self._skill_projection_mounts(effective_user_id)
+        # Required files go first and share the creation upload budget with
+        # optional skills/mounts. Never hand out a partially restored VM.
+        if thread_id is not None:
+            try:
+                self._restore_thread_resources(client, thread_id=thread_id, user_id=effective_user_id, budget=budget)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to restore persisted thread resources for user=%s thread=%s: %s",
+                    effective_user_id,
+                    thread_id,
+                    exc,
+                    exc_info=True,
+                )
+                if isinstance(exc, _ThreadResourceRestoreError):
+                    raise
+                raise _ThreadResourceRestoreError(f"Failed to restore persisted thread resources to e2b sandbox: {type(exc).__name__}. See Gateway logs for the underlying cause.") from exc
+        projection_mounts = self._skill_projection_mounts(effective_user_id, thread_id) if thread_id is not None else self._skill_projection_mounts(effective_user_id)
         configured_mounts = self._config.get("mounts") or []
-        skills_root = get_app_config().skills.container_path.rstrip("/")
+        skills_root = self._config["skills_container_path"]
 
         mounts: list[tuple[Path, str, bool]] = list(projection_mounts)
         for mount in configured_mounts:
@@ -1787,6 +2288,10 @@ class E2BSandboxProvider(SandboxProvider):
             mounts.append((host_path, container_path, read_only))
 
         for host_path, container_path, read_only in mounts:
+            if budget.expired:
+                truncation_reason = _mount_deadline_reason(deadline_seconds)
+                warn_pass_stopped(truncation_reason)
+                break
             if not host_path.exists():
                 logger.warning("Skipping e2b mount: host_path %s does not exist", host_path)
                 continue
@@ -1805,9 +2310,111 @@ class E2BSandboxProvider(SandboxProvider):
                 logger.debug("make_dir(%s) failed (continuing): %s", container_path, e)
 
             try:
-                self._upload_tree(client, host_path, container_path, read_only)
+                self._upload_tree(client, host_path, container_path, read_only, budget=budget)
+            except _MountPassLimitExceeded as e:
+                truncation_reason = str(e)
+                warn_pass_stopped(truncation_reason)
+                break
             except Exception as e:
                 logger.warning("Failed to upload mount %s -> %s: %s", host_path, container_path, e)
+
+        return MountUploadResult(
+            truncated=truncation_reason is not None,
+            reason=truncation_reason,
+            attempted_files=budget.attempted_files,
+            attempted_bytes=budget.attempted_bytes,
+            completed_files=budget.completed_files,
+            completed_bytes=budget.completed_bytes,
+        )
+
+    def sync_agent_skills(
+        self,
+        sandbox_id: str,
+        *,
+        thread_id: str,
+        user_id: str,
+        projection: SkillProjectionPaths,
+    ) -> None:
+        """Atomically rebuild E2B's managed skills for one thread scope.
+
+        The remote reset and all four category uploads form one critical
+        section. Reuse the acquire/release lock for the same user/thread so a
+        concurrent policy cannot wipe or repopulate the sandbox mid-upload.
+        """
+        with self._acquire_serializer.hold(self._thread_key(thread_id, user_id)):
+            self._sync_agent_skills_locked(
+                sandbox_id,
+                projection=projection,
+            )
+
+    def _sync_agent_skills_locked(
+        self,
+        sandbox_id: str,
+        *,
+        projection: SkillProjectionPaths,
+    ) -> None:
+        with self._lock:
+            sandbox = self._sandboxes.get(sandbox_id)
+        if sandbox is None:
+            raise RuntimeError(f"E2B sandbox {sandbox_id} is not available for skill synchronization")
+
+        skills_root = _validate_skills_reset_root(
+            self._config["skills_container_path"],
+            home_dir=sandbox.home_dir,
+        )
+
+        # A sandbox-visible marker cannot prove integrity: the sandbox user can
+        # modify the marker and replace category directories between turns.
+        # Rebuild on every policy sync so the no-follow root check and managed
+        # directory replacement always run before the sandbox is handed out.
+        marker_path = f"{skills_root}/.deerflow-projection-signature"
+
+        category_paths = [
+            f"{skills_root}/public",
+            f"{skills_root}/custom",
+            f"{skills_root}/legacy",
+            f"{skills_root}/integrations",
+        ]
+        quoted_root = shlex.quote(skills_root)
+        quoted_categories = " ".join(shlex.quote(path) for path in category_paths)
+        quoted_managed_paths = " ".join(shlex.quote(path) for path in (*category_paths, marker_path))
+        reset_script = (
+            f"set -e; if [ -L {quoted_root} ]; then echo 'Refusing symlinked skills root' >&2; exit 2; fi; "
+            f"sudo rm -rf -- {quoted_managed_paths}; "
+            f"sudo mkdir -p -- {quoted_categories}; "
+            f'sudo chown "$(id -u):$(id -g)" -- {quoted_root} {quoted_categories}; '
+            "echo SKILLS_RESET_OK"
+        )
+        result = sandbox.client.commands.run(reset_script)
+        stdout = getattr(result, "stdout", "") or ""
+        stderr = getattr(result, "stderr", "") or ""
+        exit_code = getattr(result, "exit_code", 0)
+        if exit_code not in (0, None) or "SKILLS_RESET_OK" not in stdout:
+            raise RuntimeError(f"Failed to reset E2B skill projection (exit_code={exit_code}, stderr={stderr.strip()})")
+
+        started_at = time.monotonic()
+        deadline_seconds = self._config.get("mount_upload_deadline_seconds", _MOUNT_PASS_DEADLINE_SECONDS)
+        budget = _MountUploadBudget(
+            deadline=started_at + deadline_seconds,
+            deadline_seconds=deadline_seconds,
+        )
+        for source, destination in zip(
+            (
+                projection.public,
+                projection.custom,
+                projection.legacy,
+                projection.integrations,
+            ),
+            category_paths,
+            strict=True,
+        ):
+            self._upload_tree(
+                sandbox.client,
+                source,
+                destination,
+                True,
+                budget=budget,
+            )
 
     # ── Output mirroring ────────────────────────────────────────────────
     _SYNC_BACK_SUBDIRS = ("outputs", "workspace")
@@ -1960,7 +2567,10 @@ class E2BSandboxProvider(SandboxProvider):
             if time.monotonic() >= deadline:
                 truncated_reason = f"time budget {self._SYNC_DEADLINE_SECONDS}s"
                 break
-            entry = entry.strip()
+            # NUL already delimits records, so do NOT strip: a filename that
+            # legitimately ends in whitespace (e.g. "report ") would have its
+            # trailing space trimmed here, pointing host_path at the wrong
+            # file and recording a manifest key that never matches again.
             if not entry:
                 continue
             try:
@@ -2040,7 +2650,21 @@ class E2BSandboxProvider(SandboxProvider):
                 host_path.parent.mkdir(parents=True, exist_ok=True)
                 tmp_path = host_path.with_name(host_path.name + ".e2bsync.tmp")
                 tmp_path.write_bytes(data)
-                os.utime(tmp_path, ns=(remote_mtime_ns, remote_mtime_ns))
+                # os.utime rejects ns values outside roughly +/-2^63; a remote
+                # mtime far in the future (e.g. `touch -d "99999 years" file`)
+                # raises OverflowError, which is not an OSError and would
+                # escape the outer except below, skipping the manifest write
+                # and forcing a full re-download next release. Drop only the
+                # timestamp restoration in that case — the file is still
+                # written correctly.
+                try:
+                    os.utime(tmp_path, ns=(remote_mtime_ns, remote_mtime_ns))
+                except (OSError, OverflowError):
+                    logger.debug(
+                        "e2b sync: skipped mtime restoration for %s (ns=%d)",
+                        host_path,
+                        remote_mtime_ns,
+                    )
                 tmp_path.replace(host_path)
                 host_stat = host_path.stat()
                 manifest[manifest_key] = {
@@ -2093,39 +2717,115 @@ class E2BSandboxProvider(SandboxProvider):
         src: Path,
         dest_dir: str,
         read_only: bool,
+        *,
+        budget: _MountUploadBudget | None = None,
+        thread_resource: bool = False,
     ) -> None:
         """Recursively upload ``src`` into ``dest_dir`` inside the sandbox."""
-        if src.is_file():
-            target = f"{dest_dir}/{src.name}"
-            with src.open("rb") as fh:
-                client.files.write(target, fh.read())
-            if read_only:
+        started_at = time.monotonic()
+        source_is_file = src.is_file()
+        files: list[tuple[Path, str, int]] = []
+        total_size = 0
+
+        def add_file(path: Path, target: str) -> None:
+            nonlocal total_size
+            if budget is not None:
+                budget.check_deadline()
+            file_size = path.stat().st_size
+            display_path = path.relative_to(src) if thread_resource else path
+            display_source = "thread resource tree" if thread_resource else str(src)
+            if file_size > _MAX_MOUNT_FILE_SIZE:
+                raise _MountTreeLimitExceeded(f"Mount file {display_path} is {file_size} bytes and exceeds the {_MAX_MOUNT_FILE_SIZE}-byte file limit")
+            if len(files) >= _MAX_MOUNT_FILES:
+                raise _MountTreeLimitExceeded(f"Mount {display_source} contains more than {_MAX_MOUNT_FILES} files and exceeds the {_MAX_MOUNT_FILES}-file limit")
+            total_size += file_size
+            if total_size > _MAX_MOUNT_TOTAL_SIZE:
+                raise _MountTreeLimitExceeded(f"Mount {display_source} is at least {total_size} bytes and exceeds the {_MAX_MOUNT_TOTAL_SIZE}-byte total limit")
+            files.append((path, target, file_size))
+
+        if source_is_file:
+            add_file(src, f"{dest_dir}/{src.name}")
+        elif thread_resource:
+            from deerflow.uploads.manager import is_upload_staging_file
+
+            def scan_error(error: OSError) -> None:
+                raise error
+
+            for directory, dirnames, filenames in os.walk(src, followlinks=False, onerror=scan_error):
+                if budget is not None:
+                    budget.check_deadline()
+                parent = Path(directory)
+                dirnames[:] = [name for name in dirnames if not (parent / name).is_symlink()]
+                for name in filenames:
+                    path = parent / name
+                    if is_upload_staging_file(name) or name.endswith(".e2bsync.tmp"):
+                        continue
+                    if not stat.S_ISREG(path.lstat().st_mode):
+                        continue
+                    add_file(path, f"{dest_dir}/{path.relative_to(src).as_posix()}")
+        else:
+            for path in src.rglob("*"):
+                if budget is not None:
+                    budget.check_deadline()
+                if path.is_file():
+                    rel = path.relative_to(src).as_posix()
+                    add_file(path, f"{dest_dir}/{rel}")
+
+        upload_attempted = False
+        try:
+            for path, target, expected_size in files:
+                if budget is not None:
+                    budget.check_deadline()
+                if budget is not None and budget.attempted_files >= _MAX_MOUNT_PASS_FILES:
+                    raise _MountPassCapacityExceeded(f"mount upload pass file count cap {_MAX_MOUNT_PASS_FILES}")
+                if budget is not None and budget.attempted_bytes + expected_size > _MAX_MOUNT_PASS_TOTAL_BYTES:
+                    raise _MountPassCapacityExceeded(f"mount upload pass total byte budget {_MAX_MOUNT_PASS_TOTAL_BYTES}")
                 try:
-                    client.commands.run(f"chmod a-w {shlex.quote(target)}")
+                    make_dir = getattr(client.files, "make_dir", None)
+                    if callable(make_dir):
+                        parent = target.rsplit("/", 1)[0]
+                        if parent and parent != dest_dir:
+                            make_dir(parent)
                 except Exception:
                     pass
-            return
-
-        for path in src.rglob("*"):
-            if not path.is_file():
-                continue
-            rel = path.relative_to(src).as_posix()
-            target = f"{dest_dir}/{rel}"
-            try:
-                make_dir = getattr(client.files, "make_dir", None)
-                if callable(make_dir):
-                    parent = target.rsplit("/", 1)[0]
-                    if parent and parent != dest_dir:
-                        make_dir(parent)
-            except Exception:
-                pass
-            with path.open("rb") as fh:
-                client.files.write(target, fh.read())
-        if read_only:
-            try:
-                client.commands.run(f"chmod -R a-w {shlex.quote(dest_dir)}")
-            except Exception:
-                pass
+                if thread_resource:
+                    if path.is_symlink() or not path.resolve().is_relative_to(src.resolve()):
+                        raise ValueError("Thread resource changed to a symlink during upload")
+                    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+                    stream = os.fdopen(fd, "rb")
+                else:
+                    stream = path.open("rb")
+                with stream as fh:
+                    if thread_resource and not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                        raise ValueError("Thread resource is no longer a regular file")
+                    actual_size = os.fstat(fh.fileno()).st_size
+                    if actual_size != expected_size:
+                        raise ValueError(f"Mount file {path} changed during upload preflight")
+                    upload_attempted = True
+                    if budget is not None:
+                        budget.attempted_files += 1
+                        budget.attempted_bytes += expected_size
+                    client.files.write(target, fh)
+                if budget is not None:
+                    budget.completed_files += 1
+                    budget.completed_bytes += expected_size
+        finally:
+            if read_only and upload_attempted:
+                try:
+                    chmod_target = files[0][1] if source_is_file else dest_dir
+                    chmod_flag = "" if source_is_file else "-R "
+                    client.commands.run(f"chmod {chmod_flag}a-w {shlex.quote(chmod_target)}")
+                except Exception:
+                    pass
+        elapsed_ms = int((time.monotonic() - started_at) * 1000)
+        logger.info(
+            "e2b mount upload: source=%s destination=%s files=%d bytes=%d elapsed_ms=%d",
+            src,
+            dest_dir,
+            len(files),
+            total_size,
+            elapsed_ms,
+        )
 
     def _evict_oldest_warm(self) -> str | None:
         """Evict the oldest warm entry, holding a transitioning slot.
@@ -2168,6 +2868,7 @@ class E2BSandboxProvider(SandboxProvider):
                     self._evictions_in_progress.discard(evict_id)
                     if not self._shutdown_called:
                         self._eviction_tombstones.add(evict_id)
+            self._forget_mount_result(evict_id)
             self._release_ownership(evict_id)
             return None
 
@@ -2177,6 +2878,7 @@ class E2BSandboxProvider(SandboxProvider):
                     self._evictions_in_progress.discard(evict_id)
                     self._eviction_tombstones.discard(evict_id)
                     self._end_transition_locked()
+            self._forget_mount_result(evict_id)
             self._release_ownership(evict_id)
             logger.info("Evicted warm-pool e2b sandbox %s was already gone", evict_id)
             return evict_id
@@ -2189,6 +2891,7 @@ class E2BSandboxProvider(SandboxProvider):
                     self._evictions_in_progress.discard(evict_id)
                     if not self._shutdown_called:
                         self._eviction_tombstones.add(evict_id)
+            self._forget_mount_result(evict_id)
             self._release_ownership(evict_id)
             return None
 
@@ -2198,6 +2901,7 @@ class E2BSandboxProvider(SandboxProvider):
                 self._evictions_in_progress.discard(evict_id)
                 self._eviction_tombstones.discard(evict_id)
                 self._end_transition_locked()
+        self._forget_mount_result(evict_id)
         self._release_ownership(evict_id)
         logger.info("Evicted warm-pool e2b sandbox %s", evict_id)
         return evict_id
@@ -2223,8 +2927,8 @@ class E2BSandboxProvider(SandboxProvider):
             self._release_internal(sandbox_id)
             return
 
-        user_id, thread_id = thread_key
-        with self._get_thread_lock(thread_id, user_id):
+        user_id, thread_id, _skills_root = thread_key
+        with self._acquire_serializer.hold(self._thread_key(thread_id, user_id)):
             self._release_internal(sandbox_id)
 
     def _release_internal(self, sandbox_id: str) -> None:
@@ -2238,21 +2942,27 @@ class E2BSandboxProvider(SandboxProvider):
         """
         sandbox: E2BSandbox | None = None
         seed: str | None = None
-        removed_keys: list[tuple[str, str]] = []
+        removed_keys: list[tuple[str, str, str]] = []
         transition_slot_held = False
 
-        with self._lock:
-            sandbox = self._sandboxes.pop(sandbox_id, None)
-            if sandbox is None:
-                return
-            self._begin_transition_locked()
-            transition_slot_held = True
-            removed_keys = [key for key, sid in self._thread_sandboxes.items() if sid == sandbox_id]
-            for key in removed_keys:
-                self._thread_sandboxes.pop(key, None)
-            if removed_keys:
-                user_id, thread_id = removed_keys[0]
-                seed = self._stable_seed(thread_id, user_id)
+        # Drain any dispatched active renewal before removing the VM from
+        # active state. Later renewal snapshots recheck under this same lock
+        # and skip it, so release owns the final TTL write. No timeout lock
+        # is needed during output sync once the active entry is removed.
+        with self._sandbox_lifecycle(sandbox_id, domain="timeout"):
+            with self._lock:
+                sandbox = self._sandboxes.pop(sandbox_id, None)
+                if sandbox is None:
+                    return
+                self._begin_transition_locked()
+                self._remote_ops_in_progress.add(sandbox_id)
+                transition_slot_held = True
+                removed_keys = [key for key, sid in self._thread_sandboxes.items() if sid == sandbox_id]
+                for key in removed_keys:
+                    self._thread_sandboxes.pop(key, None)
+                if removed_keys:
+                    user_id, thread_id, _skills_root = removed_keys[0]
+                    seed = self._stable_seed(thread_id, user_id)
 
         # E2BSandbox.close() clears its client reference. Keep this reference
         # so a shutdown that races release can still kill the remote VM.
@@ -2269,7 +2979,7 @@ class E2BSandboxProvider(SandboxProvider):
 
             sync_failed_due_to_dead_vm = False
             if seed is not None and removed_keys:
-                user_id_sync, thread_id_sync = removed_keys[0]
+                user_id_sync, thread_id_sync, _skills_root = removed_keys[0]
                 try:
                     self._sync_outputs_to_host(sandbox, thread_id=thread_id_sync, user_id=user_id_sync)
                 except Exception as e:  # pragma: no cover - defensive
@@ -2297,7 +3007,7 @@ class E2BSandboxProvider(SandboxProvider):
             with self._lock:
                 should_kill = self._shutdown_called
                 if not should_kill:
-                    self._warm_pool[sandbox_id] = (seed or "", time.time())
+                    self._warm_pool[sandbox_id] = (seed or "", time.monotonic())
                     self._warm_pool.move_to_end(sandbox_id)
                     self._end_transition_locked()
                     transition_slot_held = False
@@ -2320,8 +3030,14 @@ class E2BSandboxProvider(SandboxProvider):
             except Exception as e:
                 logger.warning("Error closing e2b sandbox %s during release: %s", sandbox_id, e)
         finally:
+            with self._lock:
+                self._remote_ops_in_progress.discard(sandbox_id)
             if transition_slot_held:
                 self._free_transitioning_slot()
+
+    def _forget_mount_result(self, sandbox_id: str) -> None:
+        """Drop the cached mount upload result for a sandbox that will not be reused."""
+        self._mount_results.pop(sandbox_id, None)
 
     def _kill_and_close(self, sandbox: E2BSandbox) -> None:
         if not self._claim_ownership(sandbox.id, for_destroy=True):
@@ -2331,6 +3047,7 @@ class E2BSandboxProvider(SandboxProvider):
             except Exception:
                 pass
             return
+        self._forget_mount_result(sandbox.id)
         if error := self._kill_client(getattr(sandbox, "_client", None)):
             logger.debug(
                 "kill() on e2b sandbox %s raised (probably already gone): %s",
@@ -2368,13 +3085,29 @@ class E2BSandboxProvider(SandboxProvider):
 
     def shutdown(self) -> None:
         with self._lock:
-            if self._shutdown_called:
+            if self._shutdown_called and not self._shutdown_cleanup_pending:
                 return
             self._shutdown_called = True
+            self._shutdown_cleanup_pending = False
+
         self._maintenance_stop.set()
-        for thread in (self._lease_thread, self._reconcile_thread):
-            if thread is not None and thread is not threading.current_thread():
-                thread.join(timeout=max(5.0, float(self._config["reconciliation_max_seconds"]) + 1.0))
+        join_timeout = max(5.0, float(self._config["reconciliation_max_seconds"]) + 1.0)
+        live_threads: list[str] = []
+        for name, thread in (
+            ("lease renewal", self._lease_thread),
+            ("reconciliation", self._reconcile_thread),
+        ):
+            if thread is None or thread is threading.current_thread():
+                continue
+            thread.join(timeout=join_timeout)
+            if thread.is_alive():
+                live_threads.append(name)
+
+        if live_threads:
+            with self._lock:
+                self._shutdown_cleanup_pending = True
+            raise _E2BMaintenanceShutdownTimeout("E2B maintenance thread shutdown timed out: " + ", ".join(live_threads))
+
         with self._lock:
             active = list(self._sandboxes.items())
             warm_ids = list(self._warm_pool.keys() | self._eviction_tombstones | self._remote_ops_in_progress)
@@ -2386,7 +3119,7 @@ class E2BSandboxProvider(SandboxProvider):
             self._remote_ops_in_progress.clear()
             self._unowned_remote_ops_in_progress.clear()
             self._thread_sandboxes.clear()
-            self._thread_locks.clear()
+            self._acquire_serializer.close()
             self._owned_sandbox_ids.clear()
             self._acquire_inflight.clear()
             self._orphan_first_seen.clear()

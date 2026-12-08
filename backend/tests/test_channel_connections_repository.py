@@ -2,33 +2,52 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from _repository_race_helpers import miss_select_factory
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.schema import DropSchema
+from support.postgres import asyncpg_test_url
 
 from deerflow.persistence.channel_connections import (
     ChannelConnectionRepository,
     ChannelConnectionRow,
+    ChannelConversationRow,
     ChannelCredentialCipher,
     ChannelCredentialRow,
     ChannelOAuthStateRow,
 )
+from deerflow.persistence.channel_connections.sql import _UPSERT_MAX_ATTEMPTS
 
 
 @pytest.fixture
-async def repo(tmp_path):
-    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
+async def repo(tmp_path, request):
+    from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine
 
-    url = f"sqlite+aiosqlite:///{tmp_path / 'channels.db'}"
-    await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
+    schema = None
+    if getattr(request, "param", "sqlite") == "postgres":
+        uri = os.environ.get("TEST_POSTGRES_URI")
+        if not uri:
+            pytest.skip("requires TEST_POSTGRES_URI")
+        schema = f"channel_connections_{uuid4().hex}"
+        await init_engine("postgres", url=asyncpg_test_url(uri), postgres_schema=schema)
+    else:
+        await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'channels.db'}", sqlite_dir=str(tmp_path))
     try:
         yield ChannelConnectionRepository(
             get_session_factory(),
             cipher=ChannelCredentialCipher.from_key("test-encryption-key"),
         )
     finally:
+        if schema:
+            async with get_engine().begin() as connection:
+                await connection.execute(DropSchema(schema, cascade=True))
         await close_engine()
 
 
@@ -337,6 +356,63 @@ class TestChannelConnectionRepository:
         assert (await repo.list_connections("alice"))[0]["status"] == "connected"
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+    @pytest.mark.parametrize("revoke", ["connection", "provider", "transfer", "legacy_rebind"])
+    async def test_binding_receipts_end_at_revocation_even_when_the_connection_id_is_reused(self, repo, revoke):
+        expires_at = datetime.now(UTC) + timedelta(minutes=5)
+        identity = {"provider": "slack", "external_account_id": "U1", "workspace_id": "T1"}
+
+        async def bind(code, owner="alice", barrier=None):
+            await repo.create_oauth_state(owner_user_id=owner, provider="slack", state=code, expires_at=expires_at)
+            state = await repo.consume_oauth_state(provider="slack", state=code)
+            if barrier is not None:
+                await barrier.wait()
+            connection = await repo.upsert_connection(owner_user_id=owner, **identity, capabilities={"messages": True}, binding_attempt_id=state["attempt_id"])
+            assert connection["capabilities"] == {"messages": True}
+            return state["attempt_id"], connection["id"]
+
+        old, connection_id = await bind("first")
+        lookup = {"owner_user_id": "alice", "provider": "slack"}
+        assert await repo.get_binding_connection_id(**lookup, attempt_id=old) == connection_id
+        assert await repo.get_binding_connection_id(**lookup, attempt_id=old, now=expires_at + timedelta(seconds=1)) is None
+        if revoke in ("connection", "legacy_rebind"):
+            await repo.disconnect_connection(owner_user_id="alice", connection_id=connection_id)
+        elif revoke == "provider":
+            await repo.disconnect_provider_connections(provider="slack")
+        else:
+            await bind("transferred", owner="bob")
+        assert await repo.get_binding_connection_id(**lookup, attempt_id=old) is None
+        if revoke == "legacy_rebind":
+            # An older worker reuses the row and replaces provider metadata
+            # and capabilities. Its upsert has no knowledge of binding receipts.
+            async with repo.session_factory.begin() as session:
+                row = await session.get(ChannelConnectionRow, connection_id)
+                row.status = "connected"
+                row.metadata_json = {"team_id": "T1"}
+                row.capabilities_json = {}
+            assert await repo.get_binding_connection_id(**lookup, attempt_id=old) is None
+
+        barrier = asyncio.Barrier(2)
+        fresh = await asyncio.gather(bind("again-1", barrier=barrier), bind("again-2", barrier=barrier))
+        assert await repo.get_binding_connection_id(**lookup, attempt_id=old) is None
+        for attempt_id, rebound_id in fresh:
+            assert rebound_id == connection_id
+            assert await repo.get_binding_connection_id(**lookup, attempt_id=attempt_id) == connection_id
+
+    @pytest.mark.anyio
+    async def test_binding_receipt_and_connection_commit_together(self, repo):
+        await repo.create_oauth_state(owner_user_id="alice", provider="slack", state="code", expires_at=datetime.now(UTC) + timedelta(minutes=5))
+        state = await repo.consume_oauth_state(provider="slack", state="code")
+        assert await repo.get_binding_connection_id(owner_user_id="alice", provider="slack", attempt_id=state["attempt_id"]) is None
+        async with repo.session_factory.begin() as session:
+            await session.execute(text("CREATE TRIGGER fail_receipt BEFORE UPDATE ON channel_oauth_states BEGIN SELECT RAISE(ABORT, 'test receipt failure'); END"))
+
+        with pytest.raises(IntegrityError, match="test receipt failure"):
+            await repo.upsert_connection(owner_user_id="alice", provider="slack", external_account_id="U1", binding_attempt_id=state["attempt_id"])
+        assert await repo.list_connections("alice") == []
+        assert await repo.get_binding_connection_id(owner_user_id="alice", provider="slack", attempt_id=state["attempt_id"]) is None
+
+    @pytest.mark.anyio
     async def test_consume_oauth_state_deletes_expired_states(self, repo):
         now = datetime.now(UTC)
         await repo.create_oauth_state(
@@ -456,6 +532,55 @@ class TestChannelConnectionRepository:
         assert consumed[0]["owner_user_id"] == "alice"
 
     @pytest.mark.anyio
+    async def test_set_thread_id_retries_as_update_when_concurrent_insert_wins(self, repo):
+        """A losing conversation-binding INSERT retries as an UPDATE instead of raising IntegrityError."""
+        connection = await repo.upsert_connection(owner_user_id="alice", provider="slack", external_account_id="U1", workspace_id="T1")
+        binding = {
+            "connection_id": connection["id"],
+            "owner_user_id": "alice",
+            "provider": "slack",
+            "external_conversation_id": "C-race",
+            "external_topic_id": "1700000000.000100",
+        }
+        await repo.set_thread_id(**binding, thread_id="thread-from-first-message")
+
+        real_factory = repo.session_factory
+
+        repo.session_factory, _ = miss_select_factory(real_factory)
+        try:
+            await repo.set_thread_id(**binding, thread_id="thread-from-new-command")
+        finally:
+            repo.session_factory = real_factory
+
+        assert await repo.get_thread_id(connection["id"], "C-race", "1700000000.000100") == "thread-from-new-command"
+        async with real_factory() as session:
+            rows = (await session.execute(select(ChannelConversationRow).where(ChannelConversationRow.external_conversation_id == "C-race"))).scalars().all()
+        assert len(rows) == 1
+
+    @pytest.mark.anyio
+    async def test_set_thread_id_raises_the_integrity_error_once_retries_are_exhausted(self, repo):
+        """If every attempt still collides, the original IntegrityError propagates instead of being swallowed."""
+        connection = await repo.upsert_connection(owner_user_id="alice", provider="slack", external_account_id="U1", workspace_id="T1")
+        binding = {
+            "connection_id": connection["id"],
+            "owner_user_id": "alice",
+            "provider": "slack",
+            "external_conversation_id": "C-exhausted",
+        }
+        await repo.set_thread_id(**binding, thread_id="thread-original")
+
+        real_factory = repo.session_factory
+        repo.session_factory, sessions = miss_select_factory(real_factory, misses=None)
+        try:
+            with pytest.raises(IntegrityError, match="channel_conversations.connection_id"):
+                await repo.set_thread_id(**binding, thread_id="thread-never-written")
+        finally:
+            repo.session_factory = real_factory
+
+        assert [session.missed for session in sessions] == [_UPSERT_MAX_ATTEMPTS]
+        assert await repo.get_thread_id(connection["id"], "C-exhausted") == "thread-original"
+
+    @pytest.mark.anyio
     async def test_upsert_connection_retries_as_update_when_concurrent_insert_wins(self, repo):
         """A losing concurrent INSERT retries as an UPDATE instead of raising IntegrityError."""
         first = await repo.upsert_connection(
@@ -468,36 +593,7 @@ class TestChannelConnectionRepository:
 
         real_factory = repo.session_factory
 
-        class _EmptyResult:
-            @staticmethod
-            def scalar_one_or_none():
-                return None
-
-        class MissFirstSelectSession:
-            """Make the initial identity SELECT miss, as if a concurrent writer inserted after it."""
-
-            def __init__(self, session):
-                self._session = session
-                self._missed = False
-
-            def __getattr__(self, name):
-                return getattr(self._session, name)
-
-            async def execute(self, *args, **kwargs):
-                result = await self._session.execute(*args, **kwargs)
-                if not self._missed:
-                    self._missed = True
-                    return _EmptyResult()
-                return result
-
-            async def __aenter__(self):
-                await self._session.__aenter__()
-                return self
-
-            async def __aexit__(self, *args):
-                return await self._session.__aexit__(*args)
-
-        repo.session_factory = lambda: MissFirstSelectSession(real_factory())
+        repo.session_factory, _ = miss_select_factory(real_factory)
         try:
             second = await repo.upsert_connection(
                 owner_user_id="alice",

@@ -17,14 +17,15 @@ class FakeCheckpointer:
     def __init__(self) -> None:
         self.sync_configs: list[dict[str, Any]] = []
         self.async_configs: list[dict[str, Any]] = []
+        self.checkpoint_tuple: Any | None = None
 
     def get_tuple(self, config: dict[str, Any]) -> None:
         self.sync_configs.append(config)
-        return None
+        return self.checkpoint_tuple
 
     async def aget_tuple(self, config: dict[str, Any]) -> None:
         self.async_configs.append(config)
-        return None
+        return self.checkpoint_tuple
 
 
 class FakeGraph:
@@ -95,6 +96,33 @@ def test_mutation_graph_bakes_snapshot_frequency_into_fallback_schema() -> None:
     assert low_cadence.channels["messages"].snapshot_frequency == 250
 
 
+def _langgraph_refused_node_names() -> list[str]:
+    from langgraph._internal._constants import RESERVED
+    from langgraph.constants import END, START
+
+    return sorted({START, END, *RESERVED, "a|b", "a:b", "branch:x"})
+
+
+@pytest.mark.parametrize("as_node", _langgraph_refused_node_names())
+def test_validate_state_mutation_node_rejects_every_name_langgraph_refuses(as_node: str) -> None:
+    """The client check and LangGraph's compile must refuse the same names."""
+    from deerflow.runtime.checkpoint_state import build_state_mutation_graph, validate_state_mutation_node
+
+    with pytest.raises(ValueError):
+        build_state_mutation_graph(as_node, "full")
+    with pytest.raises(ValueError):
+        validate_state_mutation_node(as_node)
+
+
+@pytest.mark.parametrize("as_node", ["manual_state_update", "agent", "messages", "__start", "start", "a b", "é", "x" * 5000])
+def test_validate_state_mutation_node_accepts_names_langgraph_compiles(as_node: str) -> None:
+    """Names LangGraph compiles stay accepted, so the check never rejects a working update."""
+    from deerflow.runtime.checkpoint_state import build_state_mutation_graph, validate_state_mutation_node
+
+    assert as_node in build_state_mutation_graph(as_node, "full").nodes
+    assert validate_state_mutation_node(as_node) == as_node
+
+
 def test_sync_accessor_binds_persistence_guards_operations_and_preserves_input() -> None:
     graph = FakeGraph()
     saver = FakeCheckpointer()
@@ -150,6 +178,42 @@ async def test_async_accessor_binds_persistence_guards_operations_and_preserves_
     for call in graph.calls:
         _assert_delta_config_is_copied(config, call[1])
     assert graph.calls[-1][2:] == ({"messages": ["changed"]}, "agent")
+
+
+@pytest.mark.anyio
+async def test_async_accessor_reads_checkpoint_metadata_without_materializing_state() -> None:
+    graph = FakeGraph()
+    saver = FakeCheckpointer()
+    saver.checkpoint_tuple = SimpleNamespace(metadata={"deerflow_agent_name": "stateless-agent"})
+    accessor = CheckpointStateAccessor.bind(graph, saver, mode="delta")
+    config = {
+        "configurable": {"thread_id": "thread-metadata", "checkpoint_ns": ""},
+        "metadata": {"caller": "test"},
+    }
+    original = deepcopy(config)
+
+    metadata = await accessor.aget_metadata(config)
+
+    assert metadata == {"deerflow_agent_name": "stateless-agent"}
+    assert graph.calls == []
+    assert len(saver.async_configs) == 1
+    _assert_delta_config_is_copied(config, saver.async_configs[0])
+    assert config == original
+
+
+@pytest.mark.anyio
+async def test_full_accessor_metadata_read_rejects_delta_checkpoint() -> None:
+    from deerflow.runtime.checkpoint_mode import CheckpointModeMismatchError
+
+    graph = FakeGraph()
+    saver = FakeCheckpointer()
+    saver.checkpoint_tuple = SimpleNamespace(metadata={CHECKPOINT_MODE_METADATA_KEY: "delta"})
+    accessor = CheckpointStateAccessor.bind(graph, saver, mode="full")
+
+    with pytest.raises(CheckpointModeMismatchError, match="requires delta mode"):
+        await accessor.aget_metadata({"configurable": {"thread_id": "thread-delta"}})
+
+    assert graph.calls == []
 
 
 def test_sync_history_zero_limit_guards_without_consuming_a_snapshot() -> None:

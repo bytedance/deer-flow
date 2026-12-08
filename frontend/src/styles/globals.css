@@ -1,6 +1,28 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 
+/* File-format identity colors; keep semantic tokens for the surrounding UI. */
+.file-type-icon {
+  background: var(--muted);
+  color: var(--muted-foreground);
+}
+.file-type-icon[data-file-kind="sheet"] {
+  background: light-dark(#e7f5ec, #17392c);
+  color: light-dark(#187442, #70d6a1);
+}
+.file-type-icon[data-file-kind="document"] {
+  background: light-dark(#eaf1fd, #1d304d);
+  color: light-dark(#2864c5, #8bb7ff);
+}
+.file-type-icon[data-file-kind="slides"] {
+  background: light-dark(#fff0e8, #472b23);
+  color: light-dark(#bb4b28, #ffa17f);
+}
+.file-type-icon[data-file-kind="data"] {
+  background: light-dark(#f1edfb, #32284a);
+  color: light-dark(#7751b5, #c4a5ee);
+}
+
 @source "../../node_modules/streamdown/dist/index.js";
 @source "../../node_modules/@streamdown/code/dist/*.js";
 @source "../../node_modules/@streamdown/mermaid/dist/*.js";
@@ -277,6 +299,29 @@
   --sidebar-accent-foreground: oklch(0.205 0 0);
   --sidebar-border: oklch(0.922 0.0098 87.47);
   --sidebar-ring: oklch(0.708 0 0);
+
+  /* Landing & shared editorial shell tokens (warm alabaster & Deep Forest Pine) */
+  --df-header-height: 100px;
+  --df-bg: #faf9f6;
+  --df-bg-soft: #f2f0ea;
+  --df-surface: #f6f4ee;
+  --df-panel: #ffffff;
+  --df-muted: #ece9e1;
+  --df-muted-2: #e3dfd5;
+  --df-border: #e2ddd3;
+  --df-border-soft: #ebe7de;
+  --df-border-strong: #c7c0b3;
+  --df-ink: #161614;
+  --df-text-soft: #36342f;
+  --df-muted-fg: #5d5a52;
+  --df-accent: #1c5d4a;
+  --df-accent-soft: #e6f2ee;
+  --df-accent-strong: #134637;
+  --df-cta: #1c5d4a;
+  --df-cta-hover: #144939;
+  --df-cta-fg: #ffffff;
+  --df-dot: rgba(22, 22, 20, 0.11);
+  --df-shadow: rgba(22, 22, 20, 0.07);
 }
 
 html.dark .shiki span {
@@ -316,6 +361,28 @@ html.dark .shiki span {
   --sidebar-border: oklch(1 0 0 / 10%);
   --sidebar-ring: oklch(0.556 0 0);
   font-weight: 300;
+
+  /* Landing & shared editorial shell tokens (warm obsidian & Luminous Sage Pine) */
+  --df-bg: #111110;
+  --df-bg-soft: #171715;
+  --df-surface: #1b1b18;
+  --df-panel: #20201d;
+  --df-muted: #282723;
+  --df-muted-2: #31302b;
+  --df-border: #2e2d28;
+  --df-border-soft: #252420;
+  --df-border-strong: #49473f;
+  --df-ink: #f4f2ec;
+  --df-text-soft: #d5d1c7;
+  --df-muted-fg: #a9a499;
+  --df-accent: #58b89c;
+  --df-accent-soft: rgba(88, 184, 156, 0.14);
+  --df-accent-strong: #7fd0b7;
+  --df-cta: #1f6b55;
+  --df-cta-hover: #268066;
+  --df-cta-fg: #ffffff;
+  --df-dot: rgba(244, 242, 236, 0.1);
+  --df-shadow: rgba(0, 0, 0, 0.36);
 }
 
 @layer base {
@@ -443,6 +510,14 @@ html.dark .shiki span {
     background: color-mix(in oklch, var(--muted-foreground) 35%, transparent);
     border-radius: 999px;
   }
+
+  :is(button, [role="button"]):not(
+    :disabled,
+    [aria-disabled="true"],
+    [data-disabled="true"]
+  ) {
+    cursor: pointer;
+  }
 }
 
 :root {
@@ -450,4 +525,91 @@ html.dark .shiki span {
   --container-width-sm: calc(var(--spacing) * 144);
   --container-width-md: calc(var(--spacing) * 204);
   --container-width-lg: calc(var(--spacing) * 256);
+}
+
+@layer utilities {
+  :is(
+    [data-slot="dropdown-menu-item"],
+    [data-slot="dropdown-menu-checkbox-item"],
+    [data-slot="dropdown-menu-radio-item"],
+    [data-slot="dropdown-menu-sub-trigger"],
+    [data-slot="command-item"]
+  ):not(:disabled, [aria-disabled="true"], [data-disabled="true"]) {
+    /* Override this registry rule with an important utility, e.g. cursor-default!. */
+    cursor: pointer;
+  }
+}
+
+/*
+ * Nextra's search panel and highlights use its --nextra-bg and primary color
+ * variables, which only its <Head> component defines. The app never renders
+ * it, so the panel was see-through, the active row's text was unreadable, and
+ * matches rendered white on transparent.
+ * Use the app's tokens instead.
+ */
+.nextra-search-results.nextra-scrollbar {
+  background-color: var(--popover);
+}
+
+/*
+ * Mobile search results live inside the modal sheet's scroll-lock boundary.
+ * Lift the panel above the sheet and its other controls.
+ */
+.nextra-search-results {
+  z-index: 60;
+  pointer-events: auto;
+}
+
+/* Below `sm` search only lives in the mobile sheet; match its input width. */
+@media (max-width: 639px) {
+  .nextra-search-results {
+    width: var(--input-width);
+  }
+}
+
+.nextra-search-results [role="option"][data-focus] {
+  background-color: var(--accent);
+  color: var(--accent-foreground);
+}
+
+.nextra-search-results [role="option"] mark {
+  background-color: color-mix(in oklch, var(--foreground) 12%, transparent);
+  color: inherit;
+  font-weight: 600;
+  border-radius: 2px;
+}
+
+/* Landing & shared editorial shell utilities */
+.font-landing-sans {
+  font-family: var(--font-landing-sans), var(--font-sans);
+}
+
+.font-landing-serif {
+  font-family:
+    var(--font-landing-serif), ui-serif, Georgia, Cambria, "Times New Roman",
+    serif;
+}
+
+/* 24px architectural dot-matrix canvas */
+.landing-dot-bg {
+  background-image: radial-gradient(var(--df-dot) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+@keyframes df-flow-dash {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+.df-flow-dash {
+  stroke-dasharray: 4 4;
+  animation: df-flow-dash 1.8s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .df-flow-dash {
+    animation: none !important;
+    transform: none !important;
+  }
 }

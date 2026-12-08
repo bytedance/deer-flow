@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -11,6 +12,7 @@ import pytest
 from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
 from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
 from deerflow.agents.memory.backends.deermem.deermem.core.retrieval import (
+    _INDEX_SCHEMA_COLUMNS,
     FTS5Retrieval,
     FTS5RetrievalAdapter,
     _is_advanced_query,
@@ -35,14 +37,53 @@ def test_natural_language_hyphens_are_not_treated_as_fts5_syntax() -> None:
     assert not _is_advanced_query("real-time co-pilot node -js +python")
 
 
-@pytest.mark.skipif(not _jieba_available, reason="install the optional memory-zh extra")
+@pytest.mark.skipif(not _jieba_available, reason="requires the optional memory-zh extra to exercise the jieba branch")
 def test_chinese_subphrase_search_uses_jieba_tokenization(tmp_path: Path) -> None:
+    """With jieba installed, the same sub-phrase recall must still hold.
+
+    The complementary no-jieba case is forced with a monkeypatch below, so the
+    two tests cover the two tokenizer branches instead of skipping each other
+    on the same install.
+    """
     adapter = FTS5RetrievalAdapter(tmp_path / "facts.sqlite3")
     scope = {"userId": "alice", "agentName": "agent-a"}
     try:
         adapter.upsert(_fact("zh", "中文检索支持验证"), scope=scope, path="")
         results = adapter.search("检索", scopes=[scope], top_k=5, mode="fts5", filters=None)
         assert [item["fact"]["id"] for item in results] == ["zh"]
+    finally:
+        adapter.close()
+
+
+def test_chinese_fact_is_recallable_without_memory_zh_extra(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A CJK fact indexed in the default install must stay retrievable.
+
+    ``uv sync --group dev --locked`` and the contributor CI path install no
+    ``memory-zh`` extra, so ``_tokenize`` has to segment CJK on its own. It
+    emits character bigrams (the same ``relevance.cjk_token`` strategy the
+    relevance ranker uses) on both the index and the query side; a whitespace
+    fallback would keep the whole CJK run as one FTS5 token and silently return
+    zero hits for every sub-phrase. ``_jieba_available`` is read at call time,
+    so forcing it here runs this branch even where jieba is installed.
+    """
+    monkeypatch.setattr("deerflow.agents.memory.backends.deermem.deermem.core.retrieval._jieba_available", False)
+    adapter = FTS5RetrievalAdapter(tmp_path / "facts.sqlite3")
+    scope = {"userId": "alice", "agentName": "agent-a"}
+    try:
+        adapter.upsert(_fact("zh-default", "调度器会重试失败的任务"), scope=scope, path="")
+        results = adapter.search("重试", scopes=[scope], top_k=5, mode="fts5", filters=None)
+        assert results, "expected the stored Chinese fact to be recalled by the CJK sub-phrase '重试', got 0 hits: the no-jieba fallback must emit CJK bigrams instead of keeping '调度器会重试失败的任务' as one token"
+        assert [item["fact"]["id"] for item in results] == ["zh-default"]
+
+        # A single CJK character has no equal bigram token to match; the query
+        # side emits the FTS5 prefix phrase "重"* so the bigram index still hits.
+        single = adapter.search("重", scopes=[scope], top_k=5, mode="fts5", filters=None)
+        assert [item["fact"]["id"] for item in single] == ["zh-default"]
+
+        # The prefix stays anchored to that character: an absent one must not
+        # start matching everything in the index.
+        absent = adapter.search("蟹", scopes=[scope], top_k=5, mode="fts5", filters=None)
+        assert absent == []
     finally:
         adapter.close()
 
@@ -287,3 +328,375 @@ def test_deermem_create_and_restart_use_retrieval_adapter(tmp_path: Path) -> Non
 
     restarted = DeerMem(backend_config=config)
     assert any(fact["id"] == fact_id for fact in restarted.search("restart retrieval", user_id="alice"))
+
+
+def test_indexed_zero_confidence_keeps_its_retrieval_weight(tmp_path: Path) -> None:
+    adapter = FTS5RetrievalAdapter(tmp_path / "facts.sqlite3")
+    scope = {"userId": "alice", "agentName": "agent-a"}
+    try:
+        adapter.upsert({**_fact("zero", "confidence weight probe"), "confidence": 0.0}, scope=scope, path="")
+        adapter.upsert({**_fact("half", "confidence weight probe"), "confidence": 0.5}, scope=scope, path="")
+        unset_fact = _fact("unset", "confidence weight probe")
+        del unset_fact["confidence"]
+        adapter.upsert(unset_fact, scope=scope, path="")
+        scores = {item["fact"]["id"]: item["score"] for item in adapter.search("confidence", scopes=[scope], top_k=5, mode="fts5", filters=None)}
+
+        assert scores["zero"] < scores["half"]
+        # A missing confidence still falls back to the default, so only the explicit 0.0 is discounted.
+        assert scores["unset"] == pytest.approx(scores["half"])
+    finally:
+        adapter.close()
+
+
+def test_substring_fallback_keeps_zero_confidence_weight(tmp_path: Path) -> None:
+    storage = FileMemoryStorage(DeerMemConfig(storage_path=str(tmp_path)))
+    scope = {"userId": "alice", "agentName": "agent-a"}
+    try:
+        storage.upsert_fact({**_fact("zero", "substring confidence probe"), "confidence": 0.0}, user_id="alice", agent_name="agent-a")
+        storage.upsert_fact({**_fact("half", "substring confidence probe"), "confidence": 0.5}, user_id="alice", agent_name="agent-a")
+        scores = {item["fact"]["id"]: item["score"] for item in storage.search_facts("substring", scopes=[scope], top_k=5)}
+
+        assert scores == {"zero": 0.0, "half": 0.5}
+    finally:
+        storage.close()
+
+
+def test_substring_fallback_searches_every_fact_of_a_large_scope(tmp_path: Path) -> None:
+    """The fallback must read the whole scope, not the first page of 100 facts.
+
+    With 150 facts (max_facts allows up to 500) and no retrieval adapter, a
+    top_k of 200 returned only the first 100 matches: the fallback iterated
+    list_facts' default page instead of the complete scope, so facts past
+    the page silently vanished from search results.
+    """
+    storage = FileMemoryStorage(DeerMemConfig(storage_path=str(tmp_path), max_facts=200))
+    scope = {"userId": "alice", "agentName": "agent-a"}
+    try:
+        facts = [_fact(f"fact-{index:03d}", f"zeta common memory number {index:03d}") for index in range(1, 151)]
+        storage.apply_changes({"upserts": facts}, user_id="alice", agent_name="agent-a")
+
+        results = storage.search_facts("zeta", scopes=[scope], top_k=200)
+
+        assert len(results) == 150
+        returned_ids = {item["fact"]["id"] for item in results}
+        # fact-001..fact-100 sat inside the old first page too (``matched[0:100]``
+        # in insertion order), so fact-101 and fact-150 are the ids only a
+        # complete-scope read can return.
+        assert {"fact-101", "fact-150"} <= returned_ids
+    finally:
+        storage.close()
+
+
+@pytest.mark.parametrize("top_k", [1, 5])
+@pytest.mark.parametrize("reversal", ["confidence", "time_decay"])
+def test_engine_selects_composite_top_k_before_truncating(top_k: int, reversal: str, caplog: pytest.LogCaptureFixture) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    recent = now.isoformat()
+    older = (now - timedelta(days=3650)).isoformat()
+    engine = FTS5Retrieval()
+    try:
+        for index in range(30):
+            engine.index_fact(
+                f"short-{index:02d}",
+                f"Python Python tool{index:02d} reminder",
+                confidence=0.7 if reversal == "confidence" else 0.8,
+                created_at=recent if reversal == "confidence" else older,
+            )
+        engine.index_fact(
+            "best",
+            "Python deployment preference uses project virtual environments and pinned dependencies",
+            confidence=0.95 if reversal == "confidence" else 0.8,
+            created_at=recent,
+        )
+        complete = engine.search("Python", top_k=31)
+        assert len(complete) == 31
+        assert complete[0]["id"] == "best"
+        # The longer fact has weaker BM25 but the highest composite score.
+        assert complete[0]["bm25_score"] < complete[1]["bm25_score"]
+        assert complete[0]["score"] > complete[1]["score"]
+
+        with caplog.at_level("DEBUG", logger=FTS5Retrieval.__module__):
+            limited = engine.search("Python", top_k=top_k)
+        assert [fact["id"] for fact in limited] == [fact["id"] for fact in complete[:top_k]]
+        assert any(f"matched=31 retained={top_k}" in message for message in caplog.messages)
+    finally:
+        engine.close()
+
+
+class _FailingConnection:
+    """Stand-in for the engine's sqlite3 connection that fails every statement."""
+
+    def __init__(self, error: sqlite3.Error) -> None:
+        self._error = error
+
+    def execute(self, *_args: object, **_kwargs: object) -> None:
+        raise self._error
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("message", ["database is locked", "disk I/O error"])
+def test_search_propagates_index_errors_instead_of_returning_empty(
+    tmp_path: Path,
+    message: str,
+) -> None:
+    engine = FTS5Retrieval(tmp_path / "facts.sqlite3")
+    original_connection = engine._conn
+    engine._conn = _FailingConnection(sqlite3.OperationalError(message))  # type: ignore[assignment]
+    try:
+        with pytest.raises(sqlite3.OperationalError, match=message):
+            engine.search("alpha", scope_user='"alice"', scope_agent='"agent-a"')
+    finally:
+        engine._conn = original_connection
+        engine.close()
+
+
+def test_malformed_advanced_query_falls_back_to_tokenized_search(tmp_path: Path) -> None:
+    engine = FTS5Retrieval(tmp_path / "facts.sqlite3")
+    try:
+        engine.index_fact("alpha", "alpha beta", scope_user='"alice"', scope_agent='"agent-a"')
+
+        results = engine.search("alpha AND", scope_user='"alice"', scope_agent='"agent-a"')
+
+        assert [item["id"] for item in results] == ["alpha"]
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("category", [None, "preference"])
+@pytest.mark.parametrize("top_k", [1, 5])
+def test_adapter_composite_ranking_preserves_category_and_limit(category: str | None, top_k: int) -> None:
+    from datetime import UTC, datetime
+
+    adapter = FTS5RetrievalAdapter()
+    scope = {"userId": "alice", "agentName": "agent-a"}
+    recent = datetime.now(UTC).isoformat()
+    try:
+        for index in range(45):
+            adapter.upsert(
+                {**_fact(f"short-{index:02d}", f"Python Python tool{index:02d} reminder", category="preference"), "confidence": 0.7, "createdAt": recent},
+                scope=scope,
+                path="",
+            )
+        adapter.upsert(
+            {**_fact("best", "Python deployment preference uses project virtual environments and pinned dependencies", category="preference"), "confidence": 0.95, "createdAt": recent},
+            scope=scope,
+            path="",
+        )
+        adapter.upsert({**_fact("other-category", "Python", category="context"), "confidence": 1.0, "createdAt": recent}, scope=scope, path="")
+        adapter.upsert({**_fact("nonmatch", "Coffee brewing preference", category="preference"), "confidence": 1.0, "createdAt": recent}, scope=scope, path="")
+        filters = {"category": category} if category else None
+        complete = adapter.search("Python", scopes=[scope], top_k=100, mode="fts5", filters=filters)
+        assert complete[0]["fact"]["id"] == ("best" if category else "other-category")
+        limited = adapter.search("Python", scopes=[scope], top_k=top_k, mode="fts5", filters=filters)
+        assert [row["fact"]["id"] for row in limited] == [row["fact"]["id"] for row in complete[:top_k]]
+        assert all(row["matchType"] == "fts5" for row in limited)
+        assert all("Python" in row["fact"]["content"] for row in limited)
+        if category:
+            assert all(row["fact"]["category"] == category for row in limited)
+    finally:
+        adapter.close()
+
+
+def test_engine_composite_score_ties_keep_bm25_and_insertion_order() -> None:
+    from datetime import UTC, datetime
+
+    engine = FTS5Retrieval()
+    recent = datetime.now(UTC).isoformat()
+    try:
+        for fact_id in ("z-first", "a-second", "middle"):
+            engine.index_fact(fact_id, "Python same content", confidence=0.8, created_at=recent)
+        for top_k in (1, 2, 3, 10):
+            assert [fact["id"] for fact in engine.search("Python", top_k=top_k)] == ["z-first", "a-second", "middle"][:top_k]
+    finally:
+        engine.close()
+
+
+def test_deermem_default_tool_limit_keeps_best_composite_fact(tmp_path: Path) -> None:
+    manager = DeerMem(backend_config={"storage_path": str(tmp_path), "token_counting": "char"})
+    try:
+        for index in range(90):
+            manager.create_fact(f"Python Python tool{index:02d} reminder", confidence=0.7, user_id="alice")
+        _, best_id = manager.create_fact(
+            "Python deployment preference uses project virtual environments and pinned dependencies",
+            confidence=0.95,
+            category="preference",
+            user_id="alice",
+        )
+        complete = manager.search("Python", top_k=100, user_id="alice")
+        assert len(complete) == 91
+        assert complete[0]["id"] == best_id
+        # memory_search's default limit is 10. Changing only the requested
+        # count must not decide whether the highest-scoring fact is reachable.
+        for top_k in (10, 12):
+            assert [fact["id"] for fact in manager.search("Python", top_k=top_k, user_id="alice")] == [fact["id"] for fact in complete[:top_k]]
+    finally:
+        manager.close()
+
+
+def test_search_surfaces_a_stale_index_schema(tmp_path: Path) -> None:
+    """``no such column`` on an index column is schema drift, not a bad query."""
+    engine = FTS5Retrieval(tmp_path / "facts.sqlite3")
+    original_connection = engine._conn
+    engine._conn = _FailingConnection(sqlite3.OperationalError("no such column: scope_user"))  # type: ignore[assignment]
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="schema is stale"):
+            engine.search("alpha", scope_user='"alice"', scope_agent='"agent-a"')
+    finally:
+        engine._conn = original_connection
+        engine.close()
+
+
+def test_index_columns_match_the_schema_used_to_classify_drift(tmp_path: Path) -> None:
+    """A column added to the table or SELECT must also update ``_INDEX_SCHEMA_COLUMNS``.
+
+    Otherwise drift on that column classifies as a query syntax error, the
+    tokenized retry fails the same way, and the search silently returns ``[]``.
+    """
+    engine = FTS5Retrieval(tmp_path / "facts.sqlite3")
+    try:
+        rows = engine._conn.execute("PRAGMA table_info(memory_fts)").fetchall()
+        assert {row[1] for row in rows} == _INDEX_SCHEMA_COLUMNS
+    finally:
+        engine.close()
+
+
+def test_search_propagates_a_corrupt_index(tmp_path: Path) -> None:
+    """A corrupt index raises the broader ``DatabaseError``, not its subtype.
+
+    ``file is not a database`` (SQLITE_NOTADB) is a ``DatabaseError`` but not
+    an ``OperationalError``, so a consumer catching only the documented
+    subtype would miss corruption and stop before the canonical-memory
+    fallback. The regression damages the real index file and lets the
+    production SELECT surface SQLite's own diagnostic: the engine is closed
+    first so the WAL sidecar is checkpointed away, and the fresh connection
+    is lazy, reading the corrupted header only when the search executes.
+    """
+    db_path = tmp_path / "facts.sqlite3"
+    engine = FTS5Retrieval(db_path)
+    engine.close()
+    try:
+        db_path.write_bytes(b"this file is not a sqlite database\n" * 64)
+        engine._conn = sqlite3.connect(db_path)  # type: ignore[assignment]
+
+        with pytest.raises(sqlite3.DatabaseError, match="file is not a database") as excinfo:
+            engine.search("alpha", scope_user='"alice"', scope_agent='"agent-a"')
+
+        assert not isinstance(excinfo.value, sqlite3.OperationalError)
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("column", ["城市", "123abc"])
+def test_unknown_non_ascii_or_digit_column_still_downgrades_to_the_tokenized_retry(tmp_path: Path, column: str) -> None:
+    """A query column that no index schema can contain is a query error, not drift.
+
+    The reported name is not restricted to ASCII identifiers, so a query such as
+    ``城市:上海 OR 天气`` must still fall back to the tokenized OR query and find
+    the stored fact. Classifying it as schema drift raises instead, the advanced
+    retry is skipped, and the caller's substring fallback searches the entire
+    expression as a literal.
+    """
+    engine = FTS5Retrieval(tmp_path / "facts.sqlite3")
+    try:
+        engine.index_fact("zh-weather", "上海天气不错", scope_user='"alice"', scope_agent='"agent-a"')
+
+        results = engine.search(f"{column}:上海 OR 天气", scope_user='"alice"', scope_agent='"agent-a"')
+
+        assert [item["id"] for item in results] == ["zh-weather"]
+    finally:
+        engine.close()
+
+
+def test_dotted_query_field_falls_back_to_tokenized_search(tmp_path: Path) -> None:
+    """``"notes.category":x`` is a query field, not proof that the index drifted.
+
+    SQLite reports the unknown quoted field with the schema column name after
+    the dot, so classifying it as drift skips the tokenized retry and loses the
+    match.
+    """
+    engine = FTS5Retrieval(tmp_path / "facts.sqlite3")
+    try:
+        engine.index_fact("zh-weather", "上海天气不错", scope_user='"alice"', scope_agent='"agent-a"')
+
+        results = engine.search('"notes.category":上海 OR 天气', scope_user='"alice"', scope_agent='"agent-a"')
+
+        assert [item["id"] for item in results] == ["zh-weather"]
+    finally:
+        engine.close()
+
+
+class _RecordingConnection:
+    """Delegates to a real connection and records the MATCH expressions."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._connection = connection
+        self.queries: list[str] = []
+
+    def execute(self, sql: str, params: tuple[object, ...] = ()) -> sqlite3.Cursor:
+        if params:
+            self.queries.append(str(params[0]))
+        return self._connection.execute(sql, params)
+
+    def close(self) -> None:
+        pass
+
+
+def test_schema_drift_still_raises_after_the_tokenized_retry(tmp_path: Path) -> None:
+    """A column the index genuinely lacks fails the retry too, so drift surfaces.
+
+    Uses a real older FTS5 schema (no ``scope_user``), so the message the caller
+    sees carries SQLite's own diagnostic; the delegating connection records the
+    attempted MATCH expressions to show both forms ran.
+    """
+    engine = FTS5Retrieval(tmp_path / "facts.sqlite3")
+    original_connection = engine._conn
+    try:
+        engine._conn.execute("DROP TABLE memory_fts")
+        engine._conn.execute(
+            """
+            CREATE VIRTUAL TABLE memory_fts USING fts5(
+                doc_id UNINDEXED,
+                content,
+                raw_content UNINDEXED,
+                category UNINDEXED,
+                scope_agent UNINDEXED,
+                created_at UNINDEXED,
+                confidence UNINDEXED,
+                source UNINDEXED,
+                fact_json UNINDEXED,
+                tokenize='unicode61'
+            )
+            """
+        )
+        recording = _RecordingConnection(engine._conn)
+        engine._conn = recording  # type: ignore[assignment]
+
+        with pytest.raises(sqlite3.OperationalError, match="no such column: scope_user") as excinfo:
+            engine.search('"alpha" OR beta', scope_user='"alice"', scope_agent='"agent-a"')
+
+        assert "schema is stale" in str(excinfo.value)
+        assert recording.queries[0] == '"alpha" OR beta'
+        assert len(recording.queries) == 2
+        assert recording.queries[1] != recording.queries[0]
+        assert '"beta"' in recording.queries[1]
+    finally:
+        engine._conn = original_connection
+        engine.close()
+
+
+def test_fts5_search_falls_back_to_substring_when_the_index_raises(tmp_path: Path) -> None:
+    """An index error must degrade to canonical Markdown facts, not to ``[]``."""
+    manager = DeerMem(backend_config={"storage_path": str(tmp_path), "token_counting": "char"})
+    try:
+        _, fact_id = manager.create_fact("recoverable substring memory", user_id="alice")
+        manager._storage.search_facts = MagicMock(side_effect=sqlite3.OperationalError("database is locked"))  # type: ignore[method-assign]
+
+        results = manager.search("recoverable", user_id="alice")
+
+        assert [fact["id"] for fact in results] == [fact_id]
+    finally:
+        manager.close()

@@ -3,27 +3,36 @@
 import asyncio
 import logging
 import re
+from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
 
+from app.gateway.authz import require_permission
+from app.gateway.deps import get_config
+from app.gateway.persistent_writes import run_drained_write
+from deerflow.agents.memory.manager import get_memory_manager
 from deerflow.config.agents_api_config import get_agents_api_config
 from deerflow.config.agents_config import (
     AgentConfig,
+    AgentDisplayName,
     AgentModelSettings,
     list_custom_agents,
     load_agent_config,
     load_agent_soul,
     preserve_non_managed_fields,
 )
-from deerflow.config.app_config import get_app_config
+from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.paths import get_paths
-from deerflow.persistence.agents import AgentExistsError, get_agent_store
+from deerflow.knowledge_scope import KnowledgeScope, canonicalize_knowledge_scope
+from deerflow.persistence.agents import AgentDeleteOutcome, AgentExistsError, get_agent_store
+from deerflow.persistence.agents.file import FileAgentStore
 from deerflow.runtime.user_context import get_effective_user_id
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["agents"])
+
 
 AGENT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9-]+$")
 
@@ -39,10 +48,14 @@ class AgentResponse(BaseModel):
     """Response model for a custom agent."""
 
     name: str = Field(..., description="Agent name (hyphen-case)")
+    display_name: AgentDisplayName | None = Field(default=None, description="Optional Unicode display name; name remains the stable identifier")
     description: str = Field(default="", description="Agent description")
     model: str | None = Field(default=None, description="Optional model override")
     tool_groups: list[str] | None = Field(default=None, description="Optional tool group whitelist")
+    mcp_plugins: list[str] | None = Field(default=None, description="MCP installation selection (None=all, []=none)")
+    knowledge_scope: KnowledgeScope | None = Field(default=None, description="Default RAGFlow scope for new turns; null inherits operator scope")
     skills: list[str] | None = Field(default=None, description="Optional skill whitelist (None=all, []=none)")
+    allowed_subagents: list[str] | None = Field(default=None, description="Subagent allowlist (None=all enabled, []=none)")
     model_settings: AgentModelSettings | None = Field(default=None, description="Per-agent sampling overrides (temperature / max_tokens)")
     thinking_enabled: bool | None = Field(default=None, description="Per-agent thinking-mode default (None = runtime default)")
     reasoning_effort: ReasoningEffort | None = Field(default=None, description="Per-agent reasoning-effort default (None = runtime default)")
@@ -55,14 +68,24 @@ class AgentsListResponse(BaseModel):
     agents: list[AgentResponse]
 
 
+class ToolGroupsResponse(BaseModel):
+    """Configured tool groups safe to present in Agent settings."""
+
+    tool_groups: list[str]
+
+
 class AgentCreateRequest(BaseModel):
     """Request body for creating a custom agent."""
 
     name: str = Field(..., description="Agent name (must match ^[A-Za-z0-9-]+$, stored as lowercase)")
+    display_name: AgentDisplayName | None = None
     description: str = Field(default="", description="Agent description")
     model: str | None = Field(default=None, description="Optional model override")
     tool_groups: list[str] | None = Field(default=None, description="Optional tool group whitelist")
+    mcp_plugins: list[str] | None = Field(default=None, description="MCP installation selection (None=all, []=none)")
+    knowledge_scope: KnowledgeScope | None = Field(default=None, description="Default RAGFlow scope for new turns; null inherits operator scope")
     skills: list[str] | None = Field(default=None, description="Optional skill whitelist (None=all enabled, []=none)")
+    allowed_subagents: list[str] | None = Field(default=None, description="Subagent allowlist (None=all enabled, []=none)")
     model_settings: AgentModelSettings | None = Field(default=None, description="Per-agent sampling overrides (temperature / max_tokens)")
     thinking_enabled: bool | None = Field(default=None, description="Per-agent thinking-mode default (None = runtime default)")
     reasoning_effort: ReasoningEffort | None = Field(default=None, description="Per-agent reasoning-effort default (None = runtime default)")
@@ -72,14 +95,42 @@ class AgentCreateRequest(BaseModel):
 class AgentUpdateRequest(BaseModel):
     """Request body for updating a custom agent."""
 
-    description: str | None = Field(default=None, description="Updated description")
+    display_name: AgentDisplayName | None = Field(default=None, description="Updated display name; null clears it")
+    description: str | None = Field(default=None, description="Updated description; null resets it to empty")
     model: str | None = Field(default=None, description="Updated model override")
     tool_groups: list[str] | None = Field(default=None, description="Updated tool group whitelist")
+    mcp_plugins: list[str] | None = Field(default=None, description="MCP installation selection (None=all, []=none)")
+    knowledge_scope: KnowledgeScope | None = Field(default=None, description="Default RAGFlow scope for new turns; null inherits operator scope")
     skills: list[str] | None = Field(default=None, description="Updated skill whitelist (None=all, []=none)")
+    allowed_subagents: list[str] | None = Field(default=None, description="Updated subagent allowlist (None=all, []=none)")
     model_settings: AgentModelSettings | None = Field(default=None, description="Updated per-agent sampling overrides")
     thinking_enabled: bool | None = Field(default=None, description="Updated per-agent thinking-mode default")
     reasoning_effort: ReasoningEffort | None = Field(default=None, description="Updated per-agent reasoning-effort default")
     soul: str | None = Field(default=None, description="Updated SOUL.md content")
+
+
+class AgentPackageAgent(AgentCreateRequest):
+    """Portable, user-authored portion of a custom agent definition.
+
+    Deliberately excludes ``github`` because its installation binding belongs
+    to the target deployment. Runtime memory, conversations, credentials, and
+    other user state are not part of ``AgentConfig`` and are never read while
+    building this document.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    memory_enabled: bool = Field(default=True, description="Whether the imported agent may use memory")
+
+
+class AgentPackage(BaseModel):
+    """Versioned interchange document for one custom agent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    format: Literal["deerflow.custom-agent"]
+    version: Literal[1]
+    agent: AgentPackageAgent
 
 
 def _validate_agent_name(name: str) -> None:
@@ -91,7 +142,7 @@ def _validate_agent_name(name: str) -> None:
     Raises:
         HTTPException: 422 if the name is invalid.
     """
-    if not AGENT_NAME_PATTERN.match(name):
+    if not AGENT_NAME_PATTERN.fullmatch(name):
         raise HTTPException(
             status_code=422,
             detail=f"Invalid agent name '{name}'. Must match ^[A-Za-z0-9-]+$ (letters, digits, and hyphens only).",
@@ -123,6 +174,8 @@ def _validate_model_exists(model: str | None) -> None:
     Best-effort: if the app config cannot be loaded (e.g. no ``config.yaml`` on
     disk in a bare/test deployment), skip the check rather than failing the
     write — the runtime still falls back to the default for an unknown model.
+    It reads the live config, so async routes call it through
+    ``asyncio.to_thread``.
     """
     if not model:
         return
@@ -185,15 +238,61 @@ def _agent_config_to_response(agent_cfg: AgentConfig, include_soul: bool = False
 
     return AgentResponse(
         name=agent_cfg.name,
+        display_name=agent_cfg.display_name,
         description=agent_cfg.description,
         model=agent_cfg.model,
         tool_groups=agent_cfg.tool_groups,
         skills=agent_cfg.skills,
+        mcp_plugins=agent_cfg.mcp_plugins,
+        knowledge_scope=agent_cfg.knowledge_scope,
+        allowed_subagents=agent_cfg.allowed_subagents,
         model_settings=agent_cfg.model_settings,
         thinking_enabled=agent_cfg.thinking_enabled,
         reasoning_effort=agent_cfg.reasoning_effort,
         soul=soul,
     )
+
+
+def _build_agent_config(body: AgentCreateRequest, normalized_name: str, *, memory_enabled: bool = True) -> dict:
+    """Build the persisted config shared by ordinary creation and import."""
+    config_data: dict = {"name": normalized_name}
+    if body.display_name:
+        config_data["display_name"] = body.display_name
+    if body.description:
+        config_data["description"] = body.description
+    if body.tool_groups is not None:
+        config_data["tool_groups"] = body.tool_groups
+    if body.knowledge_scope is not None:
+        config_data["knowledge_scope"] = canonicalize_knowledge_scope(body.knowledge_scope)
+    if body.mcp_plugins is not None:
+        config_data["mcp_plugins"] = body.mcp_plugins
+    if body.skills is not None:
+        config_data["skills"] = body.skills
+    if body.allowed_subagents is not None:
+        config_data["allowed_subagents"] = body.allowed_subagents
+    if not memory_enabled:
+        config_data["memory_enabled"] = False
+    _apply_model_behavior(config_data, body)
+    return config_data
+
+
+def _configured_tool_group_names(config: AppConfig) -> list[str]:
+    """Project configured group names without exposing tool definitions."""
+    return list(dict.fromkeys(group.name for group in config.tool_groups))
+
+
+async def _persist_new_agent(body: AgentCreateRequest, normalized_name: str, user_id: str, *, memory_enabled: bool = True) -> AgentResponse:
+    """Atomically create and reload one user-scoped agent."""
+    config_data = _build_agent_config(body, normalized_name, memory_enabled=memory_enabled)
+
+    def _create_agent() -> AgentResponse:
+        store = get_agent_store()
+        store.create(normalized_name, config_data, body.soul, user_id=user_id)
+        logger.info("Created agent '%s'", normalized_name)
+        agent_cfg = load_agent_config(normalized_name, user_id=user_id)
+        return _agent_config_to_response(agent_cfg, include_soul=True, user_id=user_id)
+
+    return await run_drained_write("Create agent", _create_agent, (AgentExistsError,))
 
 
 @router.get(
@@ -202,7 +301,8 @@ def _agent_config_to_response(agent_cfg: AgentConfig, include_soul: bool = False
     summary="List Custom Agents",
     description="List all custom agents available in the agents directory, including their soul content.",
 )
-async def list_agents() -> AgentsListResponse:
+@require_permission("agents", "read")
+async def list_agents(request: Request) -> AgentsListResponse:
     """List all custom agents.
 
     Returns:
@@ -223,7 +323,23 @@ async def list_agents() -> AgentsListResponse:
         return await asyncio.to_thread(_list)
     except Exception as e:
         logger.error(f"Failed to list agents: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to list agents: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to list agents")
+
+
+@router.get(
+    "/agent-tool-groups",
+    response_model=ToolGroupsResponse,
+    summary="List Agent Tool Groups",
+    description="List configured tool-group names available for custom-agent allowlists.",
+)
+@require_permission("agents", "read")
+async def list_agent_tool_groups(
+    request: Request,
+    config: AppConfig = Depends(get_config),
+) -> ToolGroupsResponse:
+    """Return names only; tool implementations and configuration stay private."""
+    _require_agents_api_enabled()
+    return ToolGroupsResponse(tool_groups=_configured_tool_group_names(config))
 
 
 @router.get(
@@ -231,7 +347,8 @@ async def list_agents() -> AgentsListResponse:
     summary="Check Agent Name",
     description="Validate an agent name and check if it is available (case-insensitive).",
 )
-async def check_agent_name(name: str) -> dict:
+@require_permission("agents", "read")
+async def check_agent_name(name: str, request: Request) -> dict:
     """Check whether an agent name is valid and not yet taken.
 
     Args:
@@ -247,11 +364,97 @@ async def check_agent_name(name: str) -> dict:
     _validate_agent_name(name)
     normalized = _normalize_agent_name(name)
     user_id = get_effective_user_id()
+
     # Availability is defined by the active backend and stays consistent with
     # create()'s conflict rule (file: per-user or legacy dir; db: a row). The
     # exists() probe is filesystem IO / a DB round trip, so keep it off the loop.
-    exists = await asyncio.to_thread(get_agent_store().exists, normalized, user_id=user_id)
+    def _exists() -> bool:
+        return get_agent_store().exists(normalized, user_id=user_id)
+
+    exists = await asyncio.to_thread(_exists)
     return {"available": not exists, "name": normalized}
+
+
+@router.post(
+    "/agents/import",
+    response_model=AgentResponse,
+    status_code=201,
+    summary="Import Custom Agent",
+    description="Create a user-scoped custom agent from a versioned DeerFlow agent package without importing runtime state.",
+)
+@require_permission("agents", "write")
+async def import_agent_package(body: AgentPackage, request: Request, name: str | None = None) -> AgentResponse:
+    """Import a portable definition, optionally under a different name."""
+    _require_agents_api_enabled()
+    target_name = name or body.agent.name
+    _validate_agent_name(target_name)
+    await asyncio.to_thread(_validate_model_exists, body.agent.model)
+    normalized_name = _normalize_agent_name(target_name)
+    user_id = get_effective_user_id()
+
+    try:
+        return await _persist_new_agent(
+            body.agent,
+            normalized_name,
+            user_id,
+            memory_enabled=body.agent.memory_enabled,
+        )
+    except AgentExistsError:
+        raise HTTPException(status_code=409, detail=f"Agent '{normalized_name}' already exists")
+    except Exception as e:
+        logger.error("Failed to import agent '%s' (%s)", normalized_name, type(e).__name__, exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to import agent")
+
+
+@router.get(
+    "/agents/{name}/export",
+    response_model=AgentPackage,
+    response_model_exclude_none=True,
+    summary="Export Custom Agent",
+    description="Export a versioned custom-agent definition and SOUL without memory, conversations, credentials, or deployment bindings.",
+)
+@require_permission("agents", "read")
+async def export_agent_package(name: str, request: Request, response: Response) -> AgentPackage:
+    """Export the portable portion of a caller-owned custom agent."""
+    _require_agents_api_enabled()
+    _validate_agent_name(name)
+    normalized_name = _normalize_agent_name(name)
+    user_id = get_effective_user_id()
+
+    def _export() -> AgentPackage:
+        agent_cfg = load_agent_config(normalized_name, user_id=user_id)
+        soul = load_agent_soul(normalized_name, user_id=user_id) or ""
+        return AgentPackage(
+            format="deerflow.custom-agent",
+            version=1,
+            agent=AgentPackageAgent(
+                name=agent_cfg.name,
+                display_name=agent_cfg.display_name,
+                description=agent_cfg.description,
+                model=agent_cfg.model,
+                tool_groups=agent_cfg.tool_groups,
+                mcp_plugins=agent_cfg.mcp_plugins,
+                knowledge_scope=agent_cfg.knowledge_scope,
+                skills=agent_cfg.skills,
+                allowed_subagents=agent_cfg.allowed_subagents,
+                model_settings=agent_cfg.model_settings,
+                thinking_enabled=agent_cfg.thinking_enabled,
+                reasoning_effort=agent_cfg.reasoning_effort,
+                memory_enabled=agent_cfg.memory_enabled,
+                soul=soul,
+            ),
+        )
+
+    try:
+        package = await asyncio.to_thread(_export)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Agent '{normalized_name}' not found")
+    except Exception as e:
+        logger.error("Failed to export agent '%s' (%s)", normalized_name, type(e).__name__, exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to export agent")
+
+    response.headers["Content-Disposition"] = f'attachment; filename="{normalized_name}.deerflow-agent.json"'
+    return package
 
 
 @router.get(
@@ -260,7 +463,8 @@ async def check_agent_name(name: str) -> dict:
     summary="Get Custom Agent",
     description="Retrieve details and SOUL.md content for a specific custom agent.",
 )
-async def get_agent(name: str) -> AgentResponse:
+@require_permission("agents", "read")
+async def get_agent(name: str, request: Request) -> AgentResponse:
     """Get a specific custom agent by name.
 
     Args:
@@ -288,7 +492,7 @@ async def get_agent(name: str) -> AgentResponse:
         raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
     except Exception as e:
         logger.error(f"Failed to get agent '{name}': {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to get agent: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to get agent")
 
 
 @router.post(
@@ -298,11 +502,13 @@ async def get_agent(name: str) -> AgentResponse:
     summary="Create Custom Agent",
     description="Create a new custom agent with its config and SOUL.md.",
 )
-async def create_agent_endpoint(request: AgentCreateRequest) -> AgentResponse:
+@require_permission("agents", "write")
+async def create_agent_endpoint(body: AgentCreateRequest, request: Request) -> AgentResponse:
     """Create a new custom agent.
 
     Args:
-        request: The agent creation request.
+        body: The agent creation request.
+        request: The FastAPI request (used by the permission decorator).
 
     Returns:
         The created agent details.
@@ -311,40 +517,18 @@ async def create_agent_endpoint(request: AgentCreateRequest) -> AgentResponse:
         HTTPException: 409 if agent already exists, 422 if name is invalid.
     """
     _require_agents_api_enabled()
-    _validate_agent_name(request.name)
-    _validate_model_exists(request.model)
-    normalized_name = _normalize_agent_name(request.name)
+    _validate_agent_name(body.name)
+    await asyncio.to_thread(_validate_model_exists, body.model)
+    normalized_name = _normalize_agent_name(body.name)
     user_id = get_effective_user_id()
 
-    # Config document — only the fields the caller set, matching the historical
-    # writer (an omitted field stays absent rather than being materialized).
-    config_data: dict = {"name": normalized_name}
-    if request.description:
-        config_data["description"] = request.description
-    if request.tool_groups is not None:
-        config_data["tool_groups"] = request.tool_groups
-    if request.skills is not None:
-        config_data["skills"] = request.skills
-    # model / model_settings / thinking_enabled / reasoning_effort (issue #4336).
-    _apply_model_behavior(config_data, request)
-
-    store = get_agent_store()
-
-    def _create_agent() -> AgentResponse:
-        # Worker thread: existence checks + persistence (file IO or a DB round
-        # trip) must stay off the event loop.
-        store.create(normalized_name, config_data, request.soul, user_id=user_id)
-        logger.info("Created agent '%s'", normalized_name)
-        agent_cfg = load_agent_config(normalized_name, user_id=user_id)
-        return _agent_config_to_response(agent_cfg, include_soul=True, user_id=user_id)
-
     try:
-        return await asyncio.to_thread(_create_agent)
+        return await _persist_new_agent(body, normalized_name, user_id)
     except AgentExistsError:
         raise HTTPException(status_code=409, detail=f"Agent '{normalized_name}' already exists")
     except Exception as e:
-        logger.error(f"Failed to create agent '{request.name}': {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to create agent: {str(e)}")
+        logger.error(f"Failed to create agent '{body.name}': {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to create agent")
 
 
 @router.put(
@@ -353,12 +537,14 @@ async def create_agent_endpoint(request: AgentCreateRequest) -> AgentResponse:
     summary="Update Custom Agent",
     description="Update an existing custom agent's config and/or SOUL.md.",
 )
-async def update_agent(name: str, request: AgentUpdateRequest) -> AgentResponse:
+@require_permission("agents", "write")
+async def update_agent(name: str, body: AgentUpdateRequest, request: Request) -> AgentResponse:
     """Update an existing custom agent.
 
     Args:
         name: The agent name.
-        request: The update request (all fields optional).
+        body: The update request (all fields optional).
+        request: The FastAPI request (used by the permission decorator).
 
     Returns:
         The updated agent details.
@@ -375,17 +561,23 @@ async def update_agent(name: str, request: AgentUpdateRequest) -> AgentResponse:
         agent_cfg = await asyncio.to_thread(load_agent_config, name, user_id=user_id)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
+    except Exception as e:
+        logger.error(f"Failed to update agent '{name}': {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to update agent")
 
     def _is_legacy_only_layout() -> bool:
+        # The DB importer retains legacy source files for rollback. They say
+        # nothing about the ownership of the active SQL definition.
+        if not isinstance(get_agent_store(), FileAgentStore):
+            return False
         # Require config.yaml, not bare directory existence — a per-user agent
         # directory can exist containing only memory.json (written the first
         # time this user chats with a legacy shared agent, before this route
         # is ever called). Bare .exists() would miss that case and let this
         # fall through to a silent fork of a brand-new config.yaml/SOUL.md
         # into the memory-only directory instead of blocking (mirrors
-        # resolve_agent_dir's guard, see #3390). The db backend has no legacy
-        # shared layout, so this file-only guard is a no-op there. The .exists()
-        # probes are filesystem IO, so they run off the event loop.
+        # resolve_agent_dir's guard, see #3390). Store resolution and the
+        # filesystem probes both run off the event loop.
         paths = get_paths()
         agent_dir = paths.user_agent_dir(user_id, name)
         legacy_dir = paths.agent_dir(name)
@@ -397,39 +589,54 @@ async def update_agent(name: str, request: AgentUpdateRequest) -> AgentResponse:
             detail=(f"Agent '{name}' only exists in the legacy shared layout and is not scoped to a user. Run scripts/migrate_user_isolation.py to move legacy agents into the per-user layout before updating."),
         )
 
-    if "model" in request.model_fields_set:
-        _validate_model_exists(request.model)
+    if "model" in body.model_fields_set:
+        await asyncio.to_thread(_validate_model_exists, body.model)
 
     try:
         # Update config if any config fields changed
         # Use model_fields_set to distinguish "field omitted" from "explicitly set to null".
         # This is critical for skills where None means "inherit all" (not "don't change").
-        fields_set = request.model_fields_set
-        config_changed = bool(fields_set & ({"description", "tool_groups", "skills"} | set(_MODEL_BEHAVIOR_FIELDS)))
+        fields_set = body.model_fields_set
+        config_changed = bool(fields_set & ({"display_name", "description", "tool_groups", "skills", "mcp_plugins", "knowledge_scope", "allowed_subagents"} | set(_MODEL_BEHAVIOR_FIELDS)))
 
         updated: dict | None = None
         if config_changed:
             updated = {
                 "name": agent_cfg.name,
-                "description": request.description if "description" in fields_set else agent_cfg.description,
+                # Explicit null resets to the AgentConfig default; storing None
+                # would make every later load of this agent fail validation.
+                "description": (body.description or "") if "description" in fields_set else agent_cfg.description,
             }
+            if "display_name" in fields_set:
+                updated["display_name"] = body.display_name or None
 
-            new_tool_groups = request.tool_groups if "tool_groups" in fields_set else agent_cfg.tool_groups
+            new_tool_groups = body.tool_groups if "tool_groups" in fields_set else agent_cfg.tool_groups
             if new_tool_groups is not None:
                 updated["tool_groups"] = new_tool_groups
 
+            if "knowledge_scope" in fields_set:
+                updated["knowledge_scope"] = canonicalize_knowledge_scope(body.knowledge_scope) if body.knowledge_scope is not None else None
+
+            if "mcp_plugins" in fields_set:
+                updated["mcp_plugins"] = body.mcp_plugins
+
             # skills: None = inherit all, [] = no skills, ["a","b"] = whitelist
             if "skills" in fields_set:
-                new_skills = request.skills
+                new_skills = body.skills
             else:
                 new_skills = agent_cfg.skills
             if new_skills is not None:
                 updated["skills"] = new_skills
 
+            # allowed_subagents: None = all, [] = hard deny, list = whitelist.
+            new_allowed_subagents = body.allowed_subagents if "allowed_subagents" in fields_set else agent_cfg.allowed_subagents
+            if new_allowed_subagents is not None:
+                updated["allowed_subagents"] = new_allowed_subagents
+
             # model / model_settings / thinking_enabled / reasoning_effort:
             # take explicitly-set request fields, else preserve the existing
             # value (issue #4336).
-            _apply_model_behavior(updated, request, existing=agent_cfg)
+            _apply_model_behavior(updated, body, existing=agent_cfg)
 
             # Carry forward every top-level AgentConfig field this route does
             # not manage (currently ``github:``, plus any future field added
@@ -439,14 +646,17 @@ async def update_agent(name: str, request: AgentUpdateRequest) -> AgentResponse:
             # ``github:`` binding — which would otherwise leave the next
             # webhook delivery unable to find the agent in the registry and
             # silently no-op.
-            for key, value in preserve_non_managed_fields(agent_cfg).items():
+            for key, value in preserve_non_managed_fields(agent_cfg, new_tool_groups=new_tool_groups).items():
                 updated.setdefault(key, value)
 
-        store = get_agent_store()
         # Persist config (when changed) and/or soul (when provided) off the
         # event loop. A no-change PATCH commits nothing and re-reads current state.
-        if updated is not None or request.soul is not None:
-            await asyncio.to_thread(store.update, name, updated, request.soul, user_id=user_id)
+        if updated is not None or body.soul is not None:
+
+            def _update_agent() -> None:
+                get_agent_store().update(name, updated, body.soul, user_id=user_id)
+
+            await run_drained_write("Update agent", _update_agent)
 
         logger.info(f"Updated agent '{name}'")
 
@@ -461,17 +671,17 @@ async def update_agent(name: str, request: AgentUpdateRequest) -> AgentResponse:
         raise
     except Exception as e:
         logger.error(f"Failed to update agent '{name}': {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to update agent: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to update agent")
 
 
 class UserProfileResponse(BaseModel):
-    """Response model for the global user profile (USER.md)."""
+    """Response model for the user-scoped profile (USER.md)."""
 
     content: str | None = Field(default=None, description="USER.md content, or null if not yet created")
 
 
 class UserProfileUpdateRequest(BaseModel):
-    """Request body for setting the global user profile."""
+    """Request body for setting the user-scoped profile."""
 
     content: str = Field(default="", description="USER.md content — describes the user's background and preferences")
 
@@ -480,53 +690,80 @@ class UserProfileUpdateRequest(BaseModel):
     "/user-profile",
     response_model=UserProfileResponse,
     summary="Get User Profile",
-    description="Read the global USER.md file that is injected into all custom agents.",
+    description="Read the caller's per-user USER.md file.",
 )
-async def get_user_profile() -> UserProfileResponse:
-    """Return the current USER.md content.
+@require_permission("agents", "read")
+async def get_user_profile(request: Request) -> UserProfileResponse:
+    """Return the current user's USER.md content.
+
+    The file is scoped to the caller's user bucket
+    (``{base_dir}/users/{user_id}/USER.md``), so one user can never read or
+    write the prompt context of another.
 
     Returns:
         UserProfileResponse with content=None if USER.md does not exist yet.
     """
     _require_agents_api_enabled()
+    user_id = get_effective_user_id()
+
+    # Path resolution (``get_paths()`` lazily builds absolute paths) and the
+    # stat/read are filesystem work; keep them off the event loop like every
+    # other handler in this router.
+    def _read_profile() -> str | None:
+        user_md_path = get_paths().user_md_file(user_id)
+        if not user_md_path.exists():
+            return None
+        return user_md_path.read_text(encoding="utf-8").strip()
 
     try:
-        user_md_path = get_paths().user_md_file
-        if not user_md_path.exists():
-            return UserProfileResponse(content=None)
-        raw = user_md_path.read_text(encoding="utf-8").strip()
+        raw = await asyncio.to_thread(_read_profile)
         return UserProfileResponse(content=raw or None)
     except Exception as e:
         logger.error(f"Failed to read user profile: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to read user profile: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to read user profile")
 
 
 @router.put(
     "/user-profile",
     response_model=UserProfileResponse,
     summary="Update User Profile",
-    description="Write the global USER.md file that is injected into all custom agents.",
+    description="Write the caller's per-user USER.md file.",
 )
-async def update_user_profile(request: UserProfileUpdateRequest) -> UserProfileResponse:
-    """Create or overwrite the global USER.md.
+@require_permission("agents", "write")
+async def update_user_profile(body: UserProfileUpdateRequest, request: Request) -> UserProfileResponse:
+    """Create or overwrite the current user's USER.md.
+
+    The write targets the caller's own user bucket, so one user can never
+    write the profile of another. (Storage and retrieval only — nothing at
+    this head consumes USER.md for prompt injection; this route and the GET
+    above are its only readers/writers.)
 
     Args:
-        request: The update request with the new USER.md content.
+        body: The update request with the new USER.md content.
+        request: The FastAPI request (used by the permission decorator).
 
     Returns:
         UserProfileResponse with the saved content.
     """
     _require_agents_api_enabled()
+    user_id = get_effective_user_id()
+
+    def _write_profile() -> Path:
+        user_md_path = get_paths().user_md_file(user_id)
+        user_md_path.parent.mkdir(parents=True, exist_ok=True)
+        # newline="" stores the submitted text verbatim; a default text write
+        # would turn its LF into CRLF on Windows, so the bytes on disk no longer
+        # matched the content this endpoint accepts and returns.
+        user_md_path.write_text(body.content, encoding="utf-8", newline="")
+        return user_md_path
 
     try:
-        paths = get_paths()
-        paths.base_dir.mkdir(parents=True, exist_ok=True)
-        paths.user_md_file.write_text(request.content, encoding="utf-8")
-        logger.info(f"Updated USER.md at {paths.user_md_file}")
-        return UserProfileResponse(content=request.content or None)
+        user_md_path = await run_drained_write("Update user profile", _write_profile)
+        logger.info(f"Updated USER.md at {user_md_path}")
+        return UserProfileResponse(content=body.content or None)
     except Exception as e:
         logger.error(f"Failed to update user profile: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to update user profile: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to update user profile")
 
 
 @router.delete(
@@ -535,7 +772,8 @@ async def update_user_profile(request: UserProfileUpdateRequest) -> UserProfileR
     summary="Delete Custom Agent",
     description="Delete a custom agent and all its files (config, SOUL.md, memory).",
 )
-async def delete_agent(name: str) -> None:
+@require_permission("agents", "write")
+async def delete_agent(name: str, request: Request) -> None:
     """Delete a custom agent.
 
     Args:
@@ -549,14 +787,14 @@ async def delete_agent(name: str) -> None:
     _validate_agent_name(name)
     name = _normalize_agent_name(name)
     user_id = get_effective_user_id()
-    store = get_agent_store()
 
     try:
-        # Off the event loop: file rmtree or a DB delete plus memory cleanup.
-        outcome = await asyncio.to_thread(store.delete, name, user_id=user_id)
+        # Off the event loop: resolve store + cancel → delete → cancel-on-success
+        # (get_agent_store / memory manager do blocking config and FS I/O).
+        outcome = await run_drained_write("Delete agent", _delete_agent_with_memory_cancel, (), name, user_id)
     except Exception as e:
         logger.error(f"Failed to delete agent '{name}': {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to delete agent: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to delete agent")
 
     if outcome == "legacy":
         raise HTTPException(
@@ -572,3 +810,45 @@ async def delete_agent(name: str) -> None:
         )
 
     logger.info(f"Deleted agent '{name}'")
+
+
+def _delete_agent_with_memory_cancel(name: str, user_id: str | None) -> AgentDeleteOutcome:
+    """Cancel buffered memory, delete the agent, then cancel again on success.
+
+    Runs entirely in a worker thread so blocking store/memory/config I/O stays
+    off the event loop. Pre-delete cancel closes the debounce-timer race during
+    rmtree; post-success cancel covers work enqueued mid-delete. A rejected
+    delete may still drop buffered work; that update is re-fed on the next turn.
+    """
+    store = get_agent_store()
+    _cancel_pending_memory_for_agent(name, user_id)
+    outcome = store.delete(name, user_id=user_id)
+    if outcome == "deleted":
+        _cancel_pending_memory_for_agent(name, user_id)
+    return outcome
+
+
+def _cancel_pending_memory_for_agent(name: str, user_id: str | None) -> None:
+    """Best-effort cancel of buffered memory extraction for one agent scope.
+
+    Always attempts cancellation even if memory is currently disabled: settings
+    are hot-reloadable and disabling does not destroy an already-live queue.
+    Failure must never fail agent deletion: a dropped update is re-fed on the
+    next conversation turn per the queue contract.
+
+    Callers must run this off the event loop (blocking config/manager I/O).
+    """
+    try:
+        cancelled = get_memory_manager().cancel_by_agent(name, user_id=user_id)
+        if cancelled:
+            logger.info(
+                "Cancelled %d pending memory update(s) for agent '%s'",
+                cancelled,
+                name,
+            )
+    except Exception:
+        logger.warning(
+            "Failed to cancel pending memory updates for agent '%s' (non-fatal)",
+            name,
+            exc_info=True,
+        )
