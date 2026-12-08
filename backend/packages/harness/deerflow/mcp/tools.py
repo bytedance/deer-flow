@@ -687,8 +687,9 @@ def _convert_call_tool_result(
     if call_tool_result.structuredContent is not None:
         structured_content = call_tool_result.structuredContent
         artifact = {"structured_content": structured_content}
-        # Generated notices must not suppress the structured-only result.
-        if len(lc_content) == empty_resource_notice_count:
+        # Generated notices and blank text must not suppress the JSON result.
+        empty_text_count = sum(block.get("type") == "text" and not block["text"].strip() for block in lc_content)
+        if len(lc_content) == empty_resource_notice_count + empty_text_count:
             projected = _resolve_structured_paths(structured_content) if thread_id is not None and user_id is not None else structured_content
             lc_content.append(create_text_block(text=json.dumps(projected, ensure_ascii=False)))
     if resource_links:
@@ -712,9 +713,9 @@ async def _structured_only_text_interceptor(request: Any, handler: Callable[[Any
     from mcp.types import CallToolResult, TextContent
 
     result = await handler(request)
-    if isinstance(result, CallToolResult) and not result.isError and not result.content and result.structuredContent is not None:
+    if isinstance(result, CallToolResult) and not result.isError and result.structuredContent is not None and all(isinstance(item, TextContent) and not item.text.strip() for item in result.content):
         text = json.dumps(result.structuredContent, ensure_ascii=False)
-        return result.model_copy(update={"content": [TextContent(type="text", text=text)]})
+        return result.model_copy(update={"content": [*result.content, TextContent(type="text", text=text)]})
     return result
 
 
