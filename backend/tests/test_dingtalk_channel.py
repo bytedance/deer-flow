@@ -3528,6 +3528,11 @@ class TestSendFileDeliveryVerification:
         result, _ = self._run_send({}, status=500)
         assert result is False
 
+    def test_null_failure_lists_return_true(self):
+        """``null`` recipient lists mean nobody was rejected, not a malformed body."""
+        result, _ = self._run_send({"processQueryKey": "key_001", "invalidStaffIdList": None, "flowControlledStaffIdList": None})
+        assert result is True
+
     # -- non-list failure list types (defensive) -----------------------
 
     def test_non_list_invalid_list_returns_false(self):
@@ -3575,3 +3580,104 @@ class TestSendFileDeliveryVerification:
         _, captured = self._run_send({"processQueryKey": "key_001"}, staff_id="ignored", group=True)
         assert "openConversationId" in captured[0]
         assert "userIds" not in captured[0]
+
+
+class TestTextReplyDeliveryVerification:
+    """Markdown replies must not count a rejected send as delivered.
+
+    Same HTTP 200 contract as ``TestSendFileDeliveryVerification``: DingTalk
+    reports an invalid or flow-controlled recipient, or an app-level error,
+    in the body. ``send()`` has to raise so the shared retry policy runs.
+    """
+
+    _STAFF_ID = "user_001"
+
+    def _make_channel(self, payload, captured: list[dict]):
+        channel = DingTalkChannel(MessageBus(), config={})
+        channel._client_id = "robot_001"
+        channel._get_access_token = AsyncMock(return_value="token_001")
+        channel._outbound_retry_delay = lambda attempt, exc: 0
+
+        class FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                pass
+
+            async def post(self, url, **kwargs):
+                captured.append(kwargs.get("json", {}))
+                return httpx.Response(200, json=payload, request=httpx.Request("POST", url))
+
+        return channel, FakeClient()
+
+    def _run_send(self, payload, *, group: bool = False, max_retries: int = 2) -> tuple[Exception | None, list[dict]]:
+        from unittest.mock import patch
+
+        captured: list[dict] = []
+        channel, client = self._make_channel(payload, captured)
+        msg = OutboundMessage(
+            channel_name="dingtalk",
+            chat_id="conv_001" if group else self._STAFF_ID,
+            thread_id="thread_001",
+            text="the final answer",
+            metadata={"conversation_type": _CONVERSATION_TYPE_GROUP if group else _CONVERSATION_TYPE_P2P},
+        )
+        error: Exception | None = None
+        with patch("app.channels.dingtalk.httpx.AsyncClient", return_value=client):
+            try:
+                _run(channel.send(msg, _max_retries=max_retries))
+            except Exception as exc:
+                error = exc
+        return error, captured
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param({"processQueryKey": "key_001", "flowControlledStaffIdList": [_STAFF_ID]}, id="flow-controlled"),
+            pytest.param({"processQueryKey": "key_001", "invalidStaffIdList": [_STAFF_ID]}, id="invalid-recipient"),
+            pytest.param({"processQueryKey": "key_001", "invalidStaffIdList": _STAFF_ID}, id="malformed-list"),
+            pytest.param({"code": "Forbidden.AccessDenied", "message": "denied"}, id="no-process-key"),
+        ],
+    )
+    def test_rejected_p2p_reply_raises_and_is_retried(self, payload):
+        error, captured = self._run_send(payload)
+        assert isinstance(error, RuntimeError)
+        assert len(captured) == 2
+
+    def test_group_reply_without_process_key_raises(self):
+        error, captured = self._run_send({"code": "Forbidden.AccessDenied"}, group=True)
+        assert isinstance(error, RuntimeError)
+        assert len(captured) == 2
+
+    @pytest.mark.parametrize(
+        ("payload", "group"),
+        [
+            pytest.param({"processQueryKey": "key_001"}, False, id="p2p"),
+            pytest.param({"processQueryKey": "key_001", "flowControlledStaffIdList": ["other_user"]}, False, id="p2p-other-user-listed"),
+            pytest.param({"processQueryKey": "key_001", "invalidStaffIdList": None, "flowControlledStaffIdList": None}, False, id="p2p-null-lists"),
+            pytest.param({"processQueryKey": "key_001"}, True, id="group"),
+        ],
+    )
+    def test_accepted_reply_is_sent_once(self, payload, group):
+        error, captured = self._run_send(payload, group=group)
+        assert error is None
+        assert len(captured) == 1
+
+    def test_rejection_keeps_the_response_body_out_of_logs_and_errors(self, caplog):
+        with caplog.at_level(logging.DEBUG, logger="app.channels"):
+            error, _ = self._run_send({"code": "Forbidden.AccessDenied", "message": "secret-detail"})
+        assert error is not None
+        assert "secret-detail" not in str(error)
+        assert any("not delivered" in record.getMessage() for record in caplog.records)
+        assert "secret-detail" not in caplog.text
+
+    def test_card_fallback_raises_on_rejected_reply(self):
+        from unittest.mock import patch
+
+        captured: list[dict] = []
+        channel, client = self._make_channel({"processQueryKey": "key_001", "flowControlledStaffIdList": [self._STAFF_ID]}, captured)
+        with patch("app.channels.dingtalk.httpx.AsyncClient", return_value=client):
+            with pytest.raises(RuntimeError, match="flowControlledStaffIdList"):
+                _run(channel._send_markdown_fallback("robot_001", _CONVERSATION_TYPE_P2P, self._STAFF_ID, "", "the final answer"))
+        assert len(captured) == 1
