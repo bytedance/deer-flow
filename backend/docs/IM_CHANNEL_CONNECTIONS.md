@@ -10,6 +10,13 @@ This document covers both **architecture** (how the bind / dispatch / file pipel
 
 ## Architecture Overview
 
+The built-in channel catalog supplies adapter paths, setup fields, and delivery
+capabilities to the runtime, Settings, and scheduler. Platform SDKs load when
+their transports start. The running service still determines readiness and
+lease ownership. Telegram needs a separate bot username for its browser
+binding link, while GitHub receives repository webhooks without a personal
+connection card.
+
 A user-owned IM channel connection is a **per-DeerFlow-user bind layer** layered on top of the existing provider bot credentials in `channels.*`. The connection layer adds three things the bot credentials alone cannot give you:
 
 1. **Owner identity** — each `(provider, external account, workspace)` maps to exactly one DeerFlow account (`owner_user_id`). Every run created from that connection runs in the owner's bucket (memory, uploads, outputs, custom agent).
@@ -162,7 +169,9 @@ Shutdown first closes admission and cancels follow-up watchers, but keeps provid
 
 ## Sync vs Streaming Channels
 
-The two paths split on `ChannelRunPolicy.supports_streaming` (per-channel registration in `CHANNEL_CAPABILITIES`):
+`ChannelManager` uses the adapter instance's `supports_streaming` property to
+choose the streaming or synchronous path. If no adapter instance is available,
+it uses `ChannelDefinition.supports_streaming` from the built-in channel catalog.
 
 ```mermaid
 graph TB
