@@ -1,9 +1,4 @@
-"""The static channel capability table stays in sync with the channel code.
-
-The scheduler and the Settings page read ``proactive_notifications`` from
-``app.channels.capabilities`` without importing channel SDKs, so these tests
-pin that table to the channel registry and to the channel classes.
-"""
+"""Catalog capabilities match the channel adapters without loading their SDKs."""
 
 from __future__ import annotations
 
@@ -15,11 +10,11 @@ import pytest
 
 from app.channels.base import Channel
 from app.channels.capabilities import (
-    CHANNEL_CAPABILITIES,
     supports_proactive_group_notifications,
     supports_proactive_notifications,
 )
-from app.channels.service import _CHANNEL_REGISTRY
+from app.channels.catalog import CHANNEL_DEFINITIONS
+from deerflow.persistence.user.im_notifications import IM_NOTIFICATION_PROVIDERS
 from deerflow.reflection import resolve_class
 
 _BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -27,26 +22,38 @@ _BACKEND_DIR = Path(__file__).resolve().parents[1]
 _CHANNEL_SDK_MODULES = ("lark_oapi", "slack_sdk", "telegram", "discord", "dingtalk_stream", "aibot", "websockets", "cryptography", "markdown_to_mrkdwn")
 
 
-def test_capabilities_cover_channel_registry():
-    # A provider registered without a capability entry (as qq once was) fails here.
-    assert set(CHANNEL_CAPABILITIES) == set(_CHANNEL_REGISTRY)
-    assert CHANNEL_CAPABILITIES["qq"]["proactive_notifications"] is True
+def test_catalog_covers_all_transports_and_preserves_the_webhook_boundary():
+    assert set(CHANNEL_DEFINITIONS) == {"buzz", "dingtalk", "discord", "feishu", "github", "qq", "slack", "telegram", "wechat", "wecom"}
+    github = CHANNEL_DEFINITIONS["github"]
+    assert github.bind_mode is None
+    assert github.uses_transport_lease is False
+    for provider, definition in CHANNEL_DEFINITIONS.items():
+        assert all(isinstance(value, bool) for value in (definition.supports_streaming, definition.proactive_notifications, definition.proactive_group_notifications)), provider
+        assert not definition.proactive_group_notifications or definition.proactive_notifications
+        assert len({field.name for field in definition.credential_fields}) == len(definition.credential_fields)
 
 
-def test_every_entry_declares_both_flags_as_bools():
-    for provider, entry in CHANNEL_CAPABILITIES.items():
-        assert set(entry) == {"supports_streaming", "proactive_notifications", "proactive_group_notifications"}, provider
-        assert all(isinstance(value, bool) for value in entry.values()), provider
+def test_catalog_separates_transport_credentials_from_setup_fields():
+    telegram = CHANNEL_DEFINITIONS["telegram"]
+    assert telegram.bind_mode == "deep_link"
+    assert [field.name for field in telegram.credential_fields] == ["bot_token", "bot_username"]
+    assert [field.name for field in telegram.credential_fields if field.transport_required] == ["bot_token"]
+    buzz = CHANNEL_DEFINITIONS["buzz"]
+    assert [field.name for field in buzz.credential_fields if field.transport_required] == ["relay_url", "private_key"]
+    assert [field.name for field in buzz.credential_fields if field.counts_as_credential] == ["private_key"]
+    assert CHANNEL_DEFINITIONS["wechat"].setup_mode == "wechat_qr"
 
 
 def test_supported_notification_channels_push_proactively():
-    assert {provider for provider, entry in CHANNEL_CAPABILITIES.items() if entry["proactive_notifications"]} == {"wecom", "feishu", "wechat", "qq"}
+    push_providers = {provider for provider, entry in CHANNEL_DEFINITIONS.items() if entry.proactive_notifications}
+    assert push_providers == {"wecom", "feishu", "wechat", "qq"}
+    assert push_providers == set(IM_NOTIFICATION_PROVIDERS)
     for provider in ("wecom", "feishu", "wechat", "qq"):
         assert supports_proactive_notifications(provider) is True
 
 
 def test_supported_group_notification_channels():
-    assert {provider for provider, entry in CHANNEL_CAPABILITIES.items() if entry["proactive_group_notifications"]} == {"wecom", "feishu", "qq"}
+    assert {provider for provider, entry in CHANNEL_DEFINITIONS.items() if entry.proactive_group_notifications} == {"wecom", "feishu", "qq"}
     for provider in ("wecom", "feishu", "qq"):
         assert supports_proactive_group_notifications(provider) is True
     assert supports_proactive_group_notifications("wechat") is False
@@ -69,11 +76,11 @@ def _missing_optional_module(exc: BaseException) -> str | None:
     return None
 
 
-@pytest.mark.parametrize("provider", sorted(CHANNEL_CAPABILITIES))
+@pytest.mark.parametrize("provider", sorted(CHANNEL_DEFINITIONS))
 def test_proactive_flag_matches_send_notification_override(provider):
     # Resolved exactly as the channel service starts a channel.
     try:
-        cls = resolve_class(_CHANNEL_REGISTRY[provider], base_class=None)
+        cls = resolve_class(CHANNEL_DEFINITIONS[provider].adapter, base_class=None)
     except ImportError as exc:
         missing = _missing_optional_module(exc)
         if missing is None or provider == "wecom":
@@ -81,9 +88,9 @@ def test_proactive_flag_matches_send_notification_override(provider):
             raise
         pytest.skip(f"{provider}: optional SDK {missing} not installed")
     overrides = cls.send_notification is not Channel.send_notification
-    assert CHANNEL_CAPABILITIES[provider]["proactive_notifications"] is overrides
+    assert CHANNEL_DEFINITIONS[provider].proactive_notifications is overrides
     group_overrides = cls.send_group_notification_for_owner is not Channel.send_group_notification_for_owner
-    assert CHANNEL_CAPABILITIES[provider]["proactive_group_notifications"] is group_overrides
+    assert CHANNEL_DEFINITIONS[provider].proactive_group_notifications is group_overrides
 
 
 def test_importing_capabilities_loads_no_channel_sdk():
@@ -91,7 +98,7 @@ def test_importing_capabilities_loads_no_channel_sdk():
         "import sys\n"
         "import app.channels.capabilities\n"
         f"sdk = {_CHANNEL_SDK_MODULES!r}\n"
-        f"providers = {tuple(sorted(_CHANNEL_REGISTRY))!r}\n"
+        f"providers = {tuple(sorted(CHANNEL_DEFINITIONS))!r}\n"
         "loaded = sorted(name for name in sys.modules if name.split('.')[0] in sdk or name in {'app.channels.' + p for p in providers})\n"
         "print(','.join(loaded))\n"
     )

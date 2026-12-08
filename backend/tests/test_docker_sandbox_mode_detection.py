@@ -953,6 +953,7 @@ if [ "$1" = compose ] && [ "$2" = version ]; then
     echo '2.41.0'
     exit 0
 fi
+case " $* " in *" config "*) exit 0 ;; esac
 printf '%s\\n' "$@" > "$CAPTURE_COMPOSE_ARGS"
 """,
         encoding="utf-8",
