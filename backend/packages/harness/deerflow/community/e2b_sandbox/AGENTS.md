@@ -40,6 +40,10 @@ make test-blocking-io
   remote inventory, and a partial or failed inventory proves no absence.
 - **Release owns the final idle-timeout write, and cleanup finishes before a new
   lease is published.** Do not hold the VM lock during output sync.
+- **An unconfirmed destruction keeps its slot but not the turn.** Eviction
+  attempts rotate by last attempt, and a newly warmed entry joins at the back, so
+  one unkillable tombstone cannot starve the warm pool and a steady supply of
+  replacements cannot starve the tombstone's retry.
 
 ## Shutdown
 
