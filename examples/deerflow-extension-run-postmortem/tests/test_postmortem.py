@@ -149,3 +149,13 @@ def test_prose_starting_with_error_is_not_a_tool_failure():
 
     assert prose_only.tool_failures == 0
     assert marker_only.tool_failures == 1
+
+
+def test_partial_message_previews_keep_the_event_role():
+    events = [
+        CompletedRunEvent(seq=1, event_type="llm.ai.response", category="message", content_json='"partial assistant payload"', truncated=True),
+        CompletedRunEvent(seq=2, event_type="llm.tool.result", category="message", content_json='"partial tool payload"', truncated=True),
+    ]
+    report = build_postmortem(snapshot(event_count=2), events)
+    assert [entry.summary for entry in report.timeline] == ["assistant: partial assistant payload", "tool ?: partial tool payload"]
+    assert all(entry.truncated for entry in report.timeline)
