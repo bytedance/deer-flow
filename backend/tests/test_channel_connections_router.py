@@ -18,7 +18,7 @@ from app.channels.runtime_config_store import ChannelRuntimeConfigStore, merge_r
 from app.gateway.auth.models import User
 from app.gateway.routers import channel_connections
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
-from deerflow.config.channel_connections_config import ChannelConnectionsConfig
+from deerflow.config.channel_connections_config import BindingCodeChannelConnectionConfig, ChannelConnectionsConfig
 from deerflow.persistence.engine import close_engine
 
 
@@ -119,7 +119,8 @@ class _CatalogTextChannel(Channel):
         )
 
 
-def test_catalog_entry_uses_shared_setup_and_binding_routes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("binding", [{"enabled": True}, BindingCodeChannelConnectionConfig(enabled=True)], ids=["mapping", "model"])
+def test_catalog_entry_uses_shared_setup_and_binding_routes(tmp_path, monkeypatch, binding):
     import anyio
 
     from app.channels import service as channels
@@ -134,7 +135,7 @@ def test_catalog_entry_uses_shared_setup_and_binding_routes(tmp_path, monkeypatc
         ChannelDefinition("Catalog Text", f"{__name__}:_CatalogTextChannel", credential_fields=(ChannelCredentialField("token", "Token", secret=True),)),
     )
     repo = anyio.run(_make_repo, tmp_path)
-    config = ChannelConnectionsConfig.model_validate({"enabled": True, provider: {"enabled": True}, "unregistered": {"enabled": True}, "github": {"enabled": True}})
+    config = ChannelConnectionsConfig(enabled=True, **{provider: binding, "unregistered": {"enabled": True}, "github": {"enabled": True}})
     runtime = {provider: {"enabled": True, "token": "local-fixture"}}
     app = _make_app(config, repo, runtime, user_factory=_non_admin_user)
     service = channels.ChannelService(runtime, connection_repo=repo, store=JsonChannelStore(tmp_path / "threads.json"))

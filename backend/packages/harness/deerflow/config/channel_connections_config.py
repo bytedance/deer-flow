@@ -61,10 +61,9 @@ class ChannelConnectionsConfig(BaseModel):
     qq: BindingCodeChannelConnectionConfig = Field(default_factory=BindingCodeChannelConnectionConfig)
 
     def provider_config(self, provider: str) -> BindingCodeChannelConnectionConfig:
-        config = self.__dict__.get(provider)
+        config = self.__dict__.get(provider, (self.model_extra or {}).get(provider))
         if isinstance(config, BindingCodeChannelConnectionConfig):
             return config
-        config = (self.model_extra or {}).get(provider)
         if isinstance(config, dict):
             try:
                 return BindingCodeChannelConnectionConfig.model_validate(config)
