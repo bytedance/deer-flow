@@ -158,6 +158,8 @@ def test_thread_projection_handles_long_paths(projection_env, monkeypatch) -> No
 
     real_open = projection.os.open
     real_mkdir = os.mkdir
+    real_stat = os.stat
+    real_scandir = os.scandir
     real_path_open = Path.open
     real_rmtree = projection.shutil.rmtree
     real_mkstemp = projection.tempfile.mkstemp
@@ -181,6 +183,20 @@ def test_thread_projection_handles_long_paths(projection_env, monkeypatch) -> No
         if error is not None:
             raise error
         return real_mkdir(path, *args, **kwargs)
+
+    def strict_stat(path, *args, **kwargs):
+        if not isinstance(path, int):
+            error = legacy_path_error(path)
+            if error is not None:
+                raise error
+        return real_stat(path, *args, **kwargs)
+
+    def strict_scandir(path=".", *args, **kwargs):
+        if not isinstance(path, int):
+            error = legacy_path_error(path)
+            if error is not None:
+                raise error
+        return real_scandir(path, *args, **kwargs)
 
     def strict_path_open(self, *args, **kwargs):
         error = legacy_path_error(self)
@@ -212,6 +228,8 @@ def test_thread_projection_handles_long_paths(projection_env, monkeypatch) -> No
         return real_mkstemp(*args, **kwargs)
 
     monkeypatch.setattr(os, "mkdir", strict_mkdir)
+    monkeypatch.setattr(os, "stat", strict_stat)
+    monkeypatch.setattr(os, "scandir", strict_scandir)
     monkeypatch.setattr(Path, "open", strict_path_open)
     monkeypatch.setattr(projection.os, "open", strict_open)
     monkeypatch.setattr(projection.shutil, "rmtree", strict_rmtree)
@@ -224,6 +242,30 @@ def test_thread_projection_handles_long_paths(projection_env, monkeypatch) -> No
     assert not str(projected.public).startswith("\\\\?\\")
     assert projection.thread_skill_projection_exists(projection_storage, thread_id) is True
     assert extended_length_path(target).read_text(encoding="utf-8") == "projected through a long thread path\n"
+
+    # Pin/publish flows enumerate and parse the projected tree under the same
+    # simulated legacy Windows path limits.
+    assert projection.thread_projection_skill_names(projected, app_config=env.config) == {"lesson"}
+    published_names, published_revision = projection.read_published_thread_skill_view(
+        projected,
+        {"lesson"},
+        app_config=env.config,
+    )
+    assert published_names == {"lesson"}
+    assert published_revision is not None
+    pin = projection.pin_thread_skill_view(
+        projection_storage,
+        thread_id,
+        published_revision,
+        skills=("lesson",),
+        owner="long-path-owner",
+        holder="long-path-holder",
+        ttl_seconds=60.0,
+        preserves=lambda _sig: True,
+        app_config=env.config,
+    )
+    assert pin is not None
+    pin.release()
 
     # Unchanged long-path projection must be recognized as fresh without rebuilding.
     rebuilds = 0
