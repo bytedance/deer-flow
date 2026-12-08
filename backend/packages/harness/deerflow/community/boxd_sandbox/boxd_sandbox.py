@@ -363,9 +363,10 @@ class BoxdSandbox(Sandbox):
             raise
         except Exception as e:
             if isinstance(e, OSError) and e.errno == errno.EFBIG:
-                # Raise instead of returning an error string: str_replace
-                # would replace text inside the string and write it over the
-                # file whenever old_str happens to occur in it.
+                # Raise instead of returning an error string: only a raised
+                # error makes the read-before-write gate block writes to this
+                # file. An "Error: ..." string is treated as uninspectable and
+                # fails open, so a write could replace the file unread.
                 raise OSError(
                     errno.EFBIG,
                     f"File is larger than {_MAX_READ_FILE_SIZE // (1024 * 1024)} MB; read part of it with bash (head, tail or sed -n)",

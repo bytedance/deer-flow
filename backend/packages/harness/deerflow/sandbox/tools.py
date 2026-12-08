@@ -140,6 +140,11 @@ _DEFAULT_GREP_MAX_RESULTS = 100
 _MAX_GREP_MAX_RESULTS = 500
 _DEFAULT_WRITE_FILE_ERROR_MAX_CHARS = 2000
 
+# Several remote providers report a missing or unreadable file as an
+# "Error: ..." string instead of raising. The local provider raises, so
+# genuine local content that starts with this prefix is never mistaken for one.
+_READ_ERROR_PREFIX = "Error:"
+
 # Maximum bytes accepted in a single non-append write_file call (issue #3189).
 # Oversized single-shot writes correlate with LLM streaming chunk-gap timeouts
 # because the tool-call JSON payload (which the model must emit as one
@@ -3971,7 +3976,8 @@ def str_replace_tool(
         _reject_readonly_virtual_write_path(path)
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
-        if is_local_sandbox(runtime):
+        is_local = is_local_sandbox(runtime)
+        if is_local:
             thread_data = get_thread_data(runtime)
             validate_local_tool_path(path, thread_data)
             if not _is_custom_mount_path(path):
@@ -3979,6 +3985,11 @@ def str_replace_tool(
             # Custom mount paths are resolved by LocalSandbox._resolve_path()
         with get_file_operation_lock(sandbox, path):
             content = sandbox.read_file(path)
+            if not is_local and content.startswith(_READ_ERROR_PREFIX):
+                # read_file reported a missing or unreadable file as text.
+                # Writing it back would replace text inside the message and
+                # either create the file or overwrite the file it describes.
+                return content
             if not old_str:
                 # A no-op edit. str.replace("", new_str) would insert new_str at
                 # every character boundary, so this cannot fall through.

@@ -2960,6 +2960,81 @@ def test_str_replace_on_aio_leaves_a_file_without_the_snippet_unchanged(aio_file
     assert "/v1/file/write" not in routes.routes
 
 
+def test_str_replace_on_aio_does_not_create_a_file_from_a_read_error(aio_files):
+    # The missing file is reported as text, and "report" occurs in its path.
+    # Without the guard the message would become the new file's content.
+    _, routes = aio_files
+    path = "/mnt/user-data/workspace/report.py"
+
+    result = _aio_str_replace("report", "summary", path=path)
+
+    assert result == f"Error: file not found or unreadable: {path}"
+    assert path not in routes.files
+    assert "/v1/file/write" not in routes.routes
+
+
+def test_str_replace_on_aio_reports_the_read_error_before_looking_for_the_snippet(aio_files):
+    # A missing file reports the read failure even when old_str does not occur
+    # in the error message; the not-found message would hide the real cause.
+    _, routes = aio_files
+    path = "/mnt/user-data/workspace/missing.py"
+
+    result = _aio_str_replace("absent", "x", path=path)
+
+    assert result == f"Error: file not found or unreadable: {path}"
+    assert "/v1/file/write" not in routes.routes
+
+
+def test_str_replace_on_aio_does_not_overwrite_a_binary_file_with_the_read_error(aio_files):
+    # The unreadable-file message contains the path, so "f.txt" matches it.
+    _, routes = aio_files
+    original = b"PK\x03\x04\x82\x00"
+    routes.files[_AIO_PATH] = original
+
+    result = _aio_str_replace("f.txt", "g.txt")
+
+    assert result == f"Error: file not found or unreadable: {_AIO_PATH}"
+    assert routes.files[_AIO_PATH] == original
+    assert "/v1/file/write" not in routes.routes
+
+
+def test_str_replace_on_aio_reports_a_missing_file_even_with_an_empty_old_str(aio_files):
+    _, routes = aio_files
+    path = "/mnt/user-data/workspace/missing.py"
+
+    result = _aio_str_replace("", "x", path=path)
+
+    assert result == f"Error: file not found or unreadable: {path}"
+    assert "/v1/file/write" not in routes.routes
+
+
+def test_str_replace_on_aio_leaves_a_file_that_starts_with_the_error_prefix_unchanged(aio_files):
+    # A genuine file can start with the text providers use for a failed read.
+    # The guard cannot tell the two apart, so the edit is refused and the whole
+    # file comes back unchanged; write_file replaces it as a whole.
+    _, routes = aio_files
+    source = "Error: connection reset\nretry after 30s\n"
+    routes.files[_AIO_PATH] = source.encode()
+
+    result = _aio_str_replace("30s", "60s")
+
+    assert result == source
+    assert routes.files[_AIO_PATH] == source.encode()
+    assert "/v1/file/write" not in routes.routes
+
+
+def test_str_replace_on_aio_edits_a_file_whose_error_prefix_is_not_at_the_start(aio_files):
+    # Only a leading "Error:" marks a failed read; the same text further down
+    # is ordinary content, so the edit still happens.
+    _, routes = aio_files
+    routes.files[_AIO_PATH] = b"log\nError: disk full\nretry\n"
+
+    result = _aio_str_replace("disk full", "disk ok")
+
+    assert result == "OK"
+    assert routes.files[_AIO_PATH] == b"log\nError: disk ok\nretry\n"
+
+
 class TestOversizedFileGate:
     """A file over the download limit cannot be read, so read_file never marks
     it. The read-before-write gate blocks writes to it instead of failing

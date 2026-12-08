@@ -1476,9 +1476,10 @@ class AioSandbox(Sandbox):
             return unreadable
         except OSError as e:
             if e.errno == errno.EFBIG:
-                # Raise instead of returning an error string: str_replace
-                # would replace text inside the string and write it over the
-                # file whenever old_str happens to occur in it.
+                # Raise instead of returning an error string: only a raised
+                # error makes the read-before-write gate block writes to this
+                # file. An "Error: ..." string is treated as uninspectable and
+                # fails open, so a write could replace the file unread.
                 raise OSError(errno.EFBIG, f"File is larger than {_MAX_DOWNLOAD_SIZE // (1024 * 1024)} MB; read part of it with bash (head, tail or sed -n)", path) from None
             logger.error(f"Failed to read file in sandbox: {e}")
             return f"Error: {e}"

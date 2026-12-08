@@ -11,6 +11,10 @@ not in content`` cannot reject ``""`` because ``"" in content`` is always true,
 so it reached ``str.replace("", new_str)``, which inserts at every character
 boundary and rewrote the file while still returning ``"OK"``. An empty
 ``old_str`` is now a no-op whatever the file holds.
+
+It also pins the local-provider exclusion for the read-error guard: the local
+provider raises on a failed read, so a file that genuinely starts with
+``Error:`` remains editable.
 """
 
 from pathlib import Path
@@ -100,3 +104,19 @@ def test_str_replace_can_remove_a_stored_placeholder(tmp_path, monkeypatch, plac
 
     assert result == "OK"
     assert after == "before\n\nafter\n"
+
+
+def test_a_local_file_starting_with_Error_is_still_editable(tmp_path, monkeypatch) -> None:
+    # The local provider raises on a failed read, so this prefix is real
+    # content rather than a read-error string.
+    source = "Error: disk usage is high\nsecond line\n"
+    result, after = _str_replace(
+        tmp_path,
+        monkeypatch,
+        old_str="disk usage is high",
+        new_str="disk usage is normal",
+        content=source,
+    )
+
+    assert result == "OK"
+    assert after == "Error: disk usage is normal\nsecond line\n"
