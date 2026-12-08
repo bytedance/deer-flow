@@ -15,6 +15,7 @@ from app.channels.base import Channel
 from app.channels.buzz import EDIT_MAX_BYTES, MAX_CACHED_CHANNELS, MAX_CHANNEL_SUBSCRIPTIONS, MAX_RESUBSCRIBE_ATTEMPTS, MEMBERSHIP_LOOKBACK_SECONDS, BuzzChannel, _chunk_text
 from app.channels.catalog import CHANNEL_DEFINITIONS
 from app.channels.message_bus import InboundMessage, InboundMessageType, InboundQueueFullError, MessageBus, OutboundMessage
+from deerflow.persistence.channel_connections.sql import BindingConfirmation
 
 SK3_HEX = "0000000000000000000000000000000000000000000000000000000000000003"
 PK3_HEX = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
@@ -365,35 +366,26 @@ def test_auth_frame_records_challenge_and_meta_defaults_fail_closed():
 
 
 class FakeConnectionRepo:
-    """Minimal test double for ChannelConnectionRepository: consume, upsert, and lookup.
+    """Track confirmed connections and their workspace-scoped identity."""
 
-    The lookup half was added for the review finding that the `/connect` bind was
-    write-only, so it stores what `upsert_connection` wrote under the same
-    (provider, external_account_id, workspace_id) identity the real repository keys
-    on -- a lookup with the wrong workspace therefore misses, exactly as it would
-    against SQL.
-    """
-
-    def __init__(self, *, states=None, raise_on_consume=False):
+    def __init__(self, *, states=None, raise_on_confirm=False):
         self._states = dict(states or {})
-        self._raise_on_consume = raise_on_consume
+        self._raise_on_confirm = raise_on_confirm
         self._connections: dict[tuple, dict] = {}
         self.upserts = []
         self.lookups = []
 
-    async def consume_oauth_state(self, *, provider, state, now=None):
-        if self._raise_on_consume:
+    async def confirm_binding(self, *, state, **kwargs):
+        if self._raise_on_confirm:
             raise RuntimeError("boom")
         owner_user_id = self._states.pop(state, None)
         if owner_user_id is None:
             return None
-        return {"owner_user_id": owner_user_id, "provider": provider, "requested_scopes": [], "metadata": {}, "redirect_after": None}
-
-    async def upsert_connection(self, **kwargs):
-        self.upserts.append(kwargs)
-        connection = {"id": f"conn-{len(self.upserts)}", **kwargs}
+        values = {"owner_user_id": owner_user_id, "status": "connected", **kwargs}
+        self.upserts.append(values)
+        connection = {"id": f"conn-{len(self.upserts)}", **values}
         self._connections[(kwargs["provider"], kwargs["external_account_id"], kwargs.get("workspace_id"))] = connection
-        return connection
+        return BindingConfirmation(owner_user_id, connection["id"])
 
     async def find_connection_by_external_identity(self, *, provider, external_account_id, workspace_id=None):
         self.lookups.append({"provider": provider, "external_account_id": external_account_id, "workspace_id": workspace_id})
@@ -408,12 +400,14 @@ def test_connect_code_binds_and_never_publishes_even_for_unauthorized_author():
     must bind via the connection repo and never reach _publish as a chat message."""
     repo = FakeConnectionRepo(states={"tok-1": "owner-xyz"})
     ch, captured = _started(connection_repo=repo)
-    _dispatch(ch, _event(sk=SK_OUTSIDER, content="/connect tok-1", mentions=()))
+    event = _event(sk=SK_OUTSIDER, content="/connect tok-1", mentions=())
+    _dispatch(ch, event)
     assert captured == []
     assert len(repo.upserts) == 1
     assert repo.upserts[0]["owner_user_id"] == "owner-xyz"
     assert repo.upserts[0]["external_account_id"] == OUTSIDER
     assert repo.upserts[0]["provider"] == "buzz"
+    assert repo.upserts[0]["platform_event_id"] == event["id"]
 
 
 def test_connect_code_invalid_never_publishes_and_does_not_bind():
@@ -428,7 +422,7 @@ def test_connect_code_invalid_never_publishes_and_does_not_bind():
 def test_connect_code_repo_error_never_publishes_and_does_not_crash():
     """A connection-repo failure while binding must be swallowed, not crash the read loop,
     and must still never fall through to publish."""
-    repo = FakeConnectionRepo(raise_on_consume=True)
+    repo = FakeConnectionRepo(raise_on_confirm=True)
     ch, captured = _started(connection_repo=repo)
     _dispatch(ch, _event(sk=SK_OUTSIDER, content="/connect tok-1", mentions=()))
     assert captured == []
@@ -685,7 +679,7 @@ def test_connect_invalid_code_sends_error_reply():
 
 
 def test_connect_repo_error_sends_error_reply_and_does_not_crash():
-    repo = FakeConnectionRepo(raise_on_consume=True)
+    repo = FakeConnectionRepo(raise_on_confirm=True)
     ch, captured = _started(connection_repo=repo)
     transport = FakeTransport()
     ch._transport = transport
@@ -699,7 +693,7 @@ def test_connect_repo_error_sends_error_reply_and_does_not_crash():
     [
         ({"states": {"tok-1": "owner-zh"}}, "Buzz 已连接到 DeerFlow。"),
         ({}, "Buzz 绑定码无效或已过期。"),
-        ({"raise_on_consume": True}, "无法通过这条消息完成 Buzz 绑定。"),
+        ({"raise_on_confirm": True}, "无法通过这条消息完成 Buzz 绑定。"),
     ],
 )
 def test_connect_replies_use_the_configured_language(repo_kwargs, expected):
@@ -718,7 +712,7 @@ def test_connect_success_survives_a_failed_confirmation_send(caplog):
     """CRITICAL (Task 4 review carry-forward pitfall): a failure to SEND the
     confirmation for an otherwise-successful bind must never be reported or
     logged as a bind failure. ch._transport is left unset (None) so the reply
-    attempt raises, but the bind itself (consume_oauth_state + upsert_connection)
+    attempt raises, but the binding confirmation
     must still go through, and only a distinctly-worded send-failure warning may
     be logged -- never "failed to bind"."""
     repo = FakeConnectionRepo(states={"tok-fail-send": "owner-fail-send"})
