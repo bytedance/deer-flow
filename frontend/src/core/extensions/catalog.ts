@@ -63,14 +63,14 @@ export const extensionCatalog = [
     namespace: "community.jev-classify",
   },
   {
-    key: "trajectory",
-    package: "deerflow-extension-trajectory",
-    namespace: "community.trajectory",
-  },
-  {
     key: "runPostmortem",
     package: "deerflow-extension-run-postmortem",
     namespace: "community.run-postmortem",
+  },
+  {
+    key: "trajectory",
+    package: "deerflow-extension-trajectory",
+    namespace: "community.trajectory",
   },
   {
     key: "context",
