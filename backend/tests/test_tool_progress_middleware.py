@@ -1276,6 +1276,7 @@ def test_exempt_tools_none_uses_defaults():
     assert "ask_clarification" in mw._exempt_tools
     assert "write_todos" in mw._exempt_tools
     assert "present_files" in mw._exempt_tools
+    assert "computer_observe" in mw._exempt_tools
 
 
 def test_from_config_default_exempt_tools_round_trip():
@@ -1284,7 +1285,7 @@ def test_from_config_default_exempt_tools_round_trip():
 
     cfg = ToolProgressConfig(enabled=True)
     mw = ToolProgressMiddleware.from_config(cfg)
-    assert mw._exempt_tools == {"ask_clarification", "write_todos", "present_files", "task"}
+    assert mw._exempt_tools == {"ask_clarification", "write_todos", "present_files", "task", "computer_observe"}
 
 
 # ---------------------------------------------------------------------------

@@ -96,7 +96,7 @@ const BLUEPRINT_COPY: Record<ArchitectureLocale, BlueprintCopy> = {
     headerTitle: "HARNESS ARCHITECTURE",
     tablistLabel: "Workflow execution modes",
     tier1Label: "01 · ENTRY & TRIGGERS",
-    tier2Badge: "DEERFLOW HARNESS · THREAD-ISOLATED RUNTIME",
+    tier2Badge: "02 · DEERFLOW HARNESS · THREAD-ISOLATED RUNTIME",
     tier3Label: "03 · PLUG-IN EXECUTION PLANE",
     tracePrefix: "trace ›",
     modulePrefix: "module ›",
@@ -209,7 +209,7 @@ const BLUEPRINT_COPY: Record<ArchitectureLocale, BlueprintCopy> = {
     headerTitle: "引擎架构视图",
     tablistLabel: "工作流运行模式",
     tier1Label: "01 · 入口与触发层",
-    tier2Badge: "DEERFLOW 引擎 · 线程隔离运行时",
+    tier2Badge: "02 · DEERFLOW 引擎 · 线程隔离运行时",
     tier3Label: "03 · 插件化执行平面",
     tracePrefix: "trace ›",
     modulePrefix: "module ›",
@@ -610,7 +610,7 @@ export function ArchitectureDiagram({
                     <span className="mt-2 block w-full truncate text-xs font-semibold text-[var(--df-ink)]">
                       {mod.title}
                     </span>
-                    <span className="mt-0.5 block w-full truncate font-mono text-[10px] text-[var(--df-muted-fg)]">
+                    <span className="mt-0.5 line-clamp-2 block w-full font-mono text-[10px] leading-snug break-words [word-break:keep-all] text-[var(--df-muted-fg)]">
                       {mod.subtitle}
                     </span>
                   </button>
@@ -630,7 +630,7 @@ export function ArchitectureDiagram({
             className="mt-0.5 size-3.5 shrink-0 text-[var(--df-accent)]"
             aria-hidden="true"
           />
-          <p className="min-w-0 flex-1 break-words">
+          <p className="min-w-0 flex-1 break-words [word-break:keep-all]">
             <span className="mr-1.5 font-semibold text-[var(--df-accent)]">
               {inspectedModule ? copy.modulePrefix : copy.tracePrefix}
             </span>

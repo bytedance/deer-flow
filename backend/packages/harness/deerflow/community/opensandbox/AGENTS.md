@@ -48,6 +48,18 @@ Keep eager skill synchronization when the thread's remote is active or its
 acquire is in flight. Read the registry and scope serializer together so the
 remote cannot be published between the two checks.
 
+`skill_view_signature` names the thread view revision the provider last
+installed on a remote; durable batch items pin that revision to share it
+(`can_preserve_skill_view`). Clear it before every install and set it only
+after the final move succeeds, so a failed or partial install never vouches for
+a revision. Sign the view while the upload holds the thread's projection lock,
+and publish that captured signature in `_installing_skill_views` under the
+registry lock until the install ends, or on acquire until the remote is
+registered: a pin taken meanwhile must see what the remote is about to get.
+Until it captures, an install records `_NOT_CAPTURED`; it captures after the
+pin, so it gets the pinned view. Like the rest of the provider, this assumes one
+Gateway process serves a thread: other processes' remotes are not known here.
+
 ## Output synchronization
 
 - **Release mirrors the output files to the host before it parks the client.**

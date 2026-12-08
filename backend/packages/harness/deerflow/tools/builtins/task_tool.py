@@ -912,10 +912,18 @@ async def task_tool(
       syntax up to 50,000 bytes, rejecting NaN/Infinity. Oversize files, incomplete reads,
       or parser resource limits return UNVERIFIED. No schema or business validation;
       .json files are not checked automatically.
+    - JSON objects can opt into `file:<path> json-keys:["summary","expectations"]`
+      to require exact top-level names using the same complete-read limits.
+      Extra keys and any values are allowed.
     - CSV deliverables can opt into `file:<path> csv-columns:["id","name"]`: check the
       first UTF-8 header record (optional BOM), with exact required names and extra columns
       allowed. Empty/duplicate headers fail; incomplete or oversized headers are UNVERIFIED.
       The header budget is 50,000 bytes; data rows are not validated.
+    - Markdown deliverables can opt into `file:<path> markdown-headings:["Summary","Risks"]`
+      to require exact, case-sensitive ATX heading text in a complete
+      UTF-8 file up to 50,000 bytes. The check skips fenced code blocks, HTML blocks,
+      and opening YAML frontmatter.
+      Invalid lists, oversize files, or incomplete reads return UNVERIFIED.
     - `completed` means execution ended, not task acceptance. Read each criterion
       and retain useful work. For `does not hold`, inspect the reason and repair
       or recheck only the unmet condition, reusing unaffected outputs.
@@ -1122,6 +1130,7 @@ async def task_tool(
         "groups": parent_tool_groups,
         "subagent_enabled": False,
         "include_upload_tool": upload_state_available,
+        "mcp_user_id": user_id,
     }
     if metadata.get("mcp_plugins") is not None:
         available_tools_kwargs["mcp_plugins"] = metadata["mcp_plugins"]

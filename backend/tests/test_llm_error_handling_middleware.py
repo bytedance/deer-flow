@@ -187,6 +187,16 @@ def test_async_model_call_returns_user_message_for_quota_errors() -> None:
     assert result.additional_kwargs["error_type"] == "FakeError"
 
 
+def test_user_fallback_preserves_structured_rate_limit_diagnostics() -> None:
+    middleware = _build_middleware()
+    exc = FakeError("Too many requests", status_code=429, code="rate_limit_exceeded")
+
+    result = middleware._build_user_fallback_message(exc, reason="transient")
+
+    assert result.additional_kwargs["error_status_code"] == 429
+    assert result.additional_kwargs["error_code"] == "rate_limit_exceeded"
+
+
 def test_async_model_call_marks_transient_retry_exhaustion_as_error_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -577,10 +577,11 @@ def _parse_fact_datetime(raw: str) -> datetime | None:
     try:
         result = datetime.fromisoformat(raw)
         # Naive datetimes (no tzinfo) would cause TypeError when compared
-        # with the timezone-aware cutoff.  Assume UTC for safety.
+        # with the timezone-aware cutoff.  Normalize all parsed datetimes to UTC
+        # so downstream isoformat()/Z serialization never emits "+08:00Z".
         if result.tzinfo is None:
-            result = result.replace(tzinfo=UTC)
-        return result
+            return result.replace(tzinfo=UTC)
+        return result.astimezone(UTC)
     except (ValueError, TypeError):
         return None
 
@@ -2325,13 +2326,11 @@ class MemoryUpdater:
                             if isinstance(extend_by, (int, float)) and not isinstance(extend_by, bool):
                                 extend_by_int = int(extend_by)  # coerce before guard
                                 if extend_by_int > 0:
-                                    created = _parse_fact_datetime(fact.get("createdAt", ""))
-                                    if created is None:
-                                        # Unreachable: _select_stale_candidates already
-                                        # excludes facts with unparseable createdAt.
+                                    review_reference = _parse_fact_datetime(fact.get("lastConfirmedAt", "")) or _parse_fact_datetime(fact.get("createdAt", ""))
+                                    if review_reference is None:
                                         updated_facts.append(fact)
                                         continue
-                                    days_since = int((now_utc - created).total_seconds() // 86400)
+                                    days_since = int((now_utc - review_reference).total_seconds() // 86400)
                                     new_evd = min(days_since + extend_by_int, max_ext)
                                     fact = {**fact, "expected_valid_days": new_evd}
                                     logger.info(

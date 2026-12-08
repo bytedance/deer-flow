@@ -38,7 +38,7 @@ from langchain_core.messages import HumanMessage
 from langgraph.errors import GraphBubbleUp
 
 from deerflow.agents.middlewares.message_utils import requires_input_sanitization
-from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, message_content_to_text
+from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, FramedUserText, get_original_user_content_text, prompt_block_text, split_upload_preamble
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +92,7 @@ _BLOCKED_TAG_NAMES: frozenset[str] = frozenset(
         "memory_tool_system",
         "todo_list_system",
         "durable_context_data",
+        "durable_context_update",
         "slash_skill_activation",
         "mcp_routing_hints",
         "available-deferred-tools",
@@ -127,6 +128,10 @@ _BLOCKED_TAG_NAMES: frozenset[str] = frozenset(
         "client_context",
         # Run-scoped language preference emitted by DynamicContextMiddleware.
         "response_language_preference",
+        # Computer-use transient observation block (computer/middleware.py):
+        # carries untrusted screen text inside a framework-delimited wrapper.
+        # Forging it in untrusted input mimics a real computer_observe payload.
+        "computer_observation",
         # Common prompt-injection tag patterns
         "system",
         "instruction",
@@ -208,28 +213,6 @@ def neutralize_untrusted_tags(text: str) -> str:
     return _neutralize_boundary_tokens(text)
 
 
-def _is_empty_text_item(block) -> bool:
-    """True for a content-list item that carries no text at all.
-
-    Covers both shapes the sanitizer normalizes away: an empty bare string and
-    an empty ``{"type": "text", "text": ""}`` block. Neither contributes text,
-    and both are rejected inside a content list by strict serializers.
-    """
-    if isinstance(block, str):
-        return not block
-    return isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str) and not block["text"]
-
-
-class _FramedUserText(str):
-    """Request-local encoding provenance; JSON/plain strings cannot carry it.
-
-    Immutable text produced by this module can be reused without encoding it
-    again. Serialization intentionally discards this marker: restored or
-    caller-supplied strings must be treated as user data, even if their bytes
-    exactly match our framing and encoding note. Never persist this as metadata.
-    """
-
-
 def frame_untrusted_text(text: str) -> str:
     """Frame user text with reversible tag encoding and explicit decoding guidance.
 
@@ -239,7 +222,7 @@ def frame_untrusted_text(text: str) -> str:
     separate: its consumers do not opt into this user-payload encoding contract.
     Boundary tokens retain their existing neutralization behavior.
     """
-    if isinstance(text, _FramedUserText) or not text.strip():
+    if isinstance(text, FramedUserText) or not text.strip():
         return text
     if text.startswith(_USER_INPUT_BEGIN) and text.endswith(_USER_INPUT_END):
         # Retain legacy boundary handling, but a copied encoding note is data,
@@ -249,10 +232,9 @@ def frame_untrusted_text(text: str) -> str:
         processed = _encode_user_payload(inner)
         if processed != inner:
             processed = "\n" + processed + "\n"
-        return _FramedUserText(f"{_USER_INPUT_BEGIN}{_neutralize_boundary_tokens(processed)}{_USER_INPUT_END}")
-    text = _encode_user_payload(text)
-    text = _neutralize_boundary_tokens(text)
-    return _FramedUserText(f"{_USER_INPUT_BEGIN}\n{text}\n{_USER_INPUT_END}")
+        return FramedUserText(f"{_USER_INPUT_BEGIN}{_neutralize_boundary_tokens(processed)}{_USER_INPUT_END}", text)
+    processed = _neutralize_boundary_tokens(_encode_user_payload(text))
+    return FramedUserText(f"{_USER_INPUT_BEGIN}\n{processed}\n{_USER_INPUT_END}", text)
 
 
 def _encode_user_payload(text: str) -> str:
@@ -278,202 +260,44 @@ class InputSanitizationMiddleware(AgentMiddleware[AgentState]):
     user message is re-sanitized on each call rather than only the newest.
     """
 
-    @staticmethod
-    def _extract_text_from_content(content: str | list) -> tuple[str, list | None]:
-        """Extract concatenated text from a plain-string or content-block-list.
-
-        Returns ``(text, extracted_blocks)``. *extracted_blocks* is None when
-        *content* is a string, or the list of text-content blocks when a list.
-
-        A list can hold bare ``str`` items next to content-block dicts
-        (``message_content_to_text`` treats both as text, and some IM/SDK
-        clients send exactly that shape), so bare strings are collected too —
-        skipping them would skip sanitization entirely for that message.
-        """
-        if isinstance(content, str):
-            return content, None
-        if not isinstance(content, list):
-            return "", None
-        text_parts: list[str] = []
-        text_blocks: list[dict | str] = []
-        for block in content:
-            if isinstance(block, str):
-                if not block:  # skip empty items — matches message_content_to_text behaviour
-                    continue
-                text_parts.append(block)
-                text_blocks.append(block)
-            elif isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
-                text = block["text"]
-                if not text:  # skip empty blocks — matches message_content_to_text behaviour
-                    continue
-                text_parts.append(text)
-                text_blocks.append(block)
-        # Preserve request-local provenance for a single already-framed block.
-        return (text_parts[0] if len(text_parts) == 1 else "\n".join(text_parts)), text_blocks
-
-    @staticmethod
-    def _rebuild_content(
-        original_content: list,
-        processed_text: str,
-        text_blocks: list,
-    ) -> list:
-        """Replace text blocks with a single merged text block, preserving interleaved non-text blocks.
-
-        For ``[text, image, text]`` the image block between the two text blocks
-        is kept in place — only the text blocks are collapsed into one.
-        """
-        text_block_ids = {id(b) for b in text_blocks}
-        first = last = None
-        for i, block in enumerate(original_content):
-            if id(block) in text_block_ids:
-                if first is None:
-                    first = i
-                last = i
-        if first is None:
-            return original_content
-        result: list = [*original_content[:first], {"type": "text", "text": processed_text}]
-        # Re-insert any non-text blocks that sat between text blocks
-        for i in range(first + 1, last + 1):
-            if id(original_content[i]) not in text_block_ids:
-                result.append(original_content[i])
-        result.extend(original_content[last + 1 :])
-        return result
-
     def _sanitize_message(self, msg: HumanMessage) -> HumanMessage | None:
-        """Return a sanitized copy of *msg*, or None when nothing needs changing.
-
-        Blocked tags and original ampersands are reversibly HTML-escaped with
-        explicit decoding guidance for reproducing user data. The original
-        message is never mutated.
-        """
+        """Frame each user text block in a request-local copy."""
         content = msg.content
-        normalized_message = None
-        if isinstance(content, list):
-            # Empty bare strings and empty typed text blocks both carry no text.
-            # Dropping them here keeps them out of both the extractor and the
-            # rebuilt list; an empty text part is rejected by serializers that
-            # validate content-part text, just like an untyped bare string.
-            filtered = [block for block in content if not _is_empty_text_item(block)]
-            if len(filtered) != len(content):
-                # Normalize before early returns, including image-only and
-                # already-framed messages. Use an empty string rather than
-                # introducing an empty content-parts list for all-empty input.
-                content = filtered or ""
-                normalized_message = msg.model_copy(update={"content": deepcopy(content)})
-                if not filtered:
-                    return normalized_message
-        text_content, text_blocks = self._extract_text_from_content(content)
+        kwargs = dict(msg.additional_kwargs or {})
+        original = kwargs.get(ORIGINAL_USER_CONTENT_KEY)
+        prefix, user_content = split_upload_preamble(content, original)
 
-        # No text at all (e.g. image-only message) — pass through
-        if not text_content and not isinstance(content, str):
-            logger.debug("_sanitize_message: no text content in message — passing through")
-            return normalized_message
-
-        # Sanitize only the user's original input when available (set by
-        # UploadsMiddleware before it prepends the <current_uploads> block),
-        # so server-injected trusted blocks are never scanned for blocked
-        # tags.  Fall back to full-content scanning only when the marker is
-        # absent — UploadsMiddleware sets it on upload turns, so plain text
-        # messages without uploads won't have it.  Full-content scanning is
-        # safe for those: no server-injected <current_uploads> block exists
-        # to accidentally escape.
-        preserved_kwargs = dict(msg.additional_kwargs or {})
-        original_user_content = preserved_kwargs.get(ORIGINAL_USER_CONTENT_KEY)
-        if isinstance(original_user_content, str) and original_user_content:
-            processed_user = _check_user_content(original_user_content)
-            if processed_user != original_user_content:
-                # Replace only the user's text suffix within the full
-                # content — server-prepended blocks stay untouched.
-                idx = text_content.rfind(original_user_content)
-                if idx >= 0:
-                    processed = text_content[:idx] + processed_user
+        framed = False
+        if isinstance(user_content, str):
+            text = frame_untrusted_text(user_content)
+            framed = text != user_content
+            if not framed:
+                return None
+            updated = FramedUserText(prefix + text, content) if prefix else text
+        else:
+            updated = list(prefix)
+            for block in user_content:
+                is_document = isinstance(block, dict) and block.get("type") == "text-plain"
+                text = block.get("text") if is_document else prompt_block_text(block)
+                if not isinstance(text, str):
+                    updated.append(block)
+                    continue
+                if not text and not is_document:
+                    # Strict provider serializers reject empty text parts.
+                    continue
+                processed = frame_untrusted_text(text)
+                framed |= processed != text
+                if isinstance(block, str):
+                    updated.append({"type": "text", "text": processed} if processed != text else block)
                 else:
-                    # _extract_text_from_content and message_content_to_text
-                    # disagreed on text extraction — rfind failed (only
-                    # reachable for multimodal list content; see Decision 18).
-                    if isinstance(content, list) and len(content) >= 2:
-                        # content[0] is the server-injected
-                        # <current_uploads> block (UploadsMiddleware
-                        # prepends it as the first element for list
-                        # content).  Sanitize only user blocks (content[1:])
-                        # and rebuild directly — _rebuild_content only
-                        # handles type:"text" blocks and would miss raw
-                        # strings or non-standard dict blocks that
-                        # message_content_to_text sees.
-                        logger.warning(
-                            "rfind failed on multimodal content; sanitizing user content blocks individually",
-                        )
-                        new_content: list = [content[0]]
-                        for block in content[1:]:
-                            if isinstance(block, str):
-                                new_content.append(frame_untrusted_text(block))
-                            elif isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
-                                sanitized = frame_untrusted_text(block["text"])
-                                if sanitized != block["text"]:
-                                    new_content.append({**block, "text": sanitized})
-                                else:
-                                    new_content.append(block)
-                            else:
-                                new_content.append(block)
-                        return msg.model_copy(
-                            update={
-                                "content": deepcopy(new_content),
-                                "additional_kwargs": preserved_kwargs,
-                            },
-                        )
-                    # Cannot distinguish server block from user blocks
-                    # (non-list content or len(content) < 2).
-                    # Degrade to full-content sanitization — server
-                    # block may be escaped (UX degradation) but user
-                    # forgeries are still neutralized (no security
-                    # regression).
-                    logger.warning(
-                        "rfind failed with original_user_content set; cannot distinguish blocks, falling back to full-content sanitization",
-                    )
-                    processed = _check_user_content(text_content)
-            else:
-                processed = text_content  # no change needed
-        elif isinstance(original_user_content, str):
-            # Key is present but empty string (e.g. file upload with no
-            # text input).  No user text to sanitize; server-injected
-            # blocks must survive untouched.
-            processed = text_content
-        else:
-            processed = _check_user_content(text_content)  # fallback
+                    updated.append({**block, "type": "text-plain" if is_document else "text", "text": processed})
+            if updated == content:
+                return None
+            updated = updated or ""
 
-        if processed == text_content:
-            # Already clean / already wrapped — only normalization may be needed
-            return normalized_message
-
-        if text_blocks:
-            new_content = self._rebuild_content(content, processed, text_blocks)
-        else:
-            new_content = processed
-
-        # Preserve the pre-sanitization user text so downstream consumers that
-        # must see the genuine input (slash skill activation, regenerate) can
-        # recover it after the BEGIN/END wrapping. Keep a valid value set by
-        # UploadsMiddleware or an IM channel, but repair malformed metadata so
-        # persistence never falls back to the wrapped model-facing content.
-        if not isinstance(original_user_content, str):
-            if ORIGINAL_USER_CONTENT_KEY in preserved_kwargs:
-                logger.warning(
-                    "InputSanitizationMiddleware replaced non-string %s metadata: type=%s",
-                    ORIGINAL_USER_CONTENT_KEY,
-                    type(original_user_content).__name__,
-                )
-            preserved_kwargs[ORIGINAL_USER_CONTENT_KEY] = message_content_to_text(content)
-        logger.debug(
-            "InputSanitizationMiddleware: original=%r -> processed=%r",
-            content if isinstance(content, str) else "[content-blocks]",
-            processed,
-        )
-        return msg.model_copy(
-            update={
-                "content": deepcopy(new_content),
-                "additional_kwargs": preserved_kwargs,
-            },
-        )
+        if framed and not isinstance(original, str):
+            kwargs[ORIGINAL_USER_CONTENT_KEY] = get_original_user_content_text(user_content)
+        return msg.model_copy(update={"content": deepcopy(updated), "additional_kwargs": kwargs})
 
     def _process_request(self, request: ModelRequest) -> ModelRequest:
         """Return a request with every genuine user message sanitized.

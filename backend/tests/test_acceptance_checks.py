@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import subprocess
@@ -12,8 +13,10 @@ from unittest.mock import Mock
 import pytest
 
 from deerflow.subagents.acceptance_checks import (
+    _extract_markdown_atx_headings,
     check_acceptance_criteria,
     check_acceptance_criteria_async,
+    parse_file_criterion,
     render_acceptance_section,
     render_acceptance_segment,
     validate_acceptance_verdict,
@@ -353,6 +356,7 @@ class TestFileLeafAuthorization:
             "file_written:../outputs/report.md",
             "file:../outputs/report.json json-valid",
             'file:../outputs/report.csv csv-columns:["id"]',
+            'file:../outputs/report.md markdown-headings:["Risks"]',
         ],
     )
     def test_local_file_families_authorize_before_metadata_probe(self, no_sandbox_authz_config, monkeypatch, sandbox_id, criterion):
@@ -559,6 +563,153 @@ class TestFileLeafAuthorization:
         assert leaf["checked"] is False
         assert "csv-columns requires" in leaf["detail"]
         probe.assert_not_called()
+
+
+@pytest.fixture
+def check_markdown(tmp_path):
+    runtime = SimpleNamespace(state={"sandbox": {"sandbox_id": "local"}})
+
+    def check(content, payload='["Risks"]', *, path="report.md", **kwargs):
+        if content is not None:
+            (tmp_path / "report.md").write_bytes(content)
+        verdict = check_acceptance_criteria(
+            [f"file:{path} markdown-headings:{payload}"],
+            runtime=runtime,
+            thread_data={"workspace_path": str(tmp_path)},
+            **kwargs,
+        )
+        leaf = verdict["leaves"][0]
+        assert leaf["family"] == "file_markdown_headings"
+        return leaf
+
+    return check
+
+
+def test_markdown_headings_match_literal_atx_text(check_markdown):
+    names = ["\u7ed3\u8bba", "Executive Summary", "Risks", "**Literal**", "C#", "#tag", "A  B", r"Escaped \###"]
+    content = ("\ufeff###### \u7ed3\u8bba\r\n   ##\tExecutive Summary\t###\r\n# Extra\r\n# Risks ##\r\n### **Literal**\r#### C#\r##### #tag\r\n## A  B\r\n#\r\n# ###\r\n" + r"# Escaped \###").encode("utf-8")
+    leaf = check_markdown(content, json.dumps(names))
+    assert (leaf["checked"], leaf["holds"]) == (True, True)
+    assert leaf["detail"] == f"Markdown file contains all {len(names)} required headings, {len(content)} bytes"
+
+
+@pytest.mark.parametrize(
+    ("text", "holds"),
+    [
+        ("--- \r\n# Risks\r\n---\t\r\n# Body", False),
+        ("---\n# Risks\n...\n# Body", False),
+        ("---\n# Risks\n---suffix", True),
+        ("\n---\n# Risks\n---", True),
+        ("\x60\x60\x60python\n# Risks\n\x60\x60\x60", False),
+        ("   ~~~bash\n## Risks\n~~~", False),
+        ("\x60\x60\x60\x60\n\x60\x60\x60\n~~~~\n\x60\x60\x60\x60 extra\n    \x60\x60\x60\x60\n# Risks\n\x60\x60\x60\x60", False),
+        ("   ~~~bash\n# Hidden\n  ~~~~\t\n# Risks", True),
+        ("\x60\x60\x60info\x60\n# Risks", True),
+        ("Risks\n=====\n####### Risks\n#Risks\n    # Risks\n\t# Risks\n> # Risks\n# **Risks**", False),
+        pytest.param("- ```text\n  # Risks\n  ```\n", False, id="list-fence-only"),
+        pytest.param("- ```text\n  # Hidden\n  ```\n\n# Risks", True, id="after-list-fence"),
+        pytest.param("- Item\n\n  # Risks", True, id="heading-inside-list"),
+        pytest.param("1. Item\n\n    # Risks", False, id="heading-beyond-indent-limit"),
+        pytest.param("<!--\n# Risks\n-->\n", False, id="html-comment-only"),
+        pytest.param("<!--\n# Hidden\n-->\n\n# Risks", True, id="after-html-comment"),
+        ("Body\u2028# Risks", False),
+        ("# risks", False),
+        ("", False),
+    ],
+)
+def test_markdown_headings_respect_block_boundaries(text, holds):
+    headings = _extract_markdown_atx_headings(text)
+    assert headings is not None
+    assert ("Risks" in headings) is holds
+
+
+def test_markdown_headings_report_incomplete_nested_block_scan():
+    # The parser can consume the trailing heading when a list is nested too far.
+    text = "\n".join("  " * depth + "- Item" for depth in range(40)) + "\n\n# Risks"
+    assert _extract_markdown_atx_headings(text) is None
+
+
+def test_markdown_headings_preserve_literal_unicode_spacing():
+    assert _extract_markdown_atx_headings("# \u00a0Risks\u00a0 ##") == {"\u00a0Risks\u00a0"}
+
+
+def test_markdown_headings_list_missing_names_with_bounded_detail(check_markdown):
+    leaf = check_markdown(b"# risks\n# Summary", '["Risks","Summary","Conclusion"]')
+    assert (leaf["checked"], leaf["holds"]) == (True, False)
+    assert leaf["detail"] == 'Markdown file is missing required headings: ["Conclusion", "Risks"]'
+
+    long_payload = json.dumps([f"required_markdown_heading_{i:02d}" for i in range(10)])
+    detail = check_markdown(b"# Summary", long_payload)["detail"]
+    assert len(detail) == 160
+    assert detail.endswith("...")
+
+
+def test_markdown_headings_missing_detail_stays_on_one_line(check_markdown):
+    payload = json.dumps(["Missing\u2028heading\u2029with\x85extra  spaces"])
+    leaf = check_markdown(b"# Summary", payload)
+    assert (leaf["checked"], leaf["holds"]) == (True, False)
+    assert leaf["detail"].splitlines() == ['Markdown file is missing required headings: ["Missing heading with extra spaces"]']
+
+
+@pytest.mark.parametrize("payload", ["", '""', "[]", '[""]', '["a","a"]', '["a",1]', r'["\ud800"]', "exists"])
+def test_invalid_markdown_headings_are_unverified_without_probing(check_markdown, payload):
+    probe = Mock(side_effect=AssertionError("invalid criteria must not probe"))
+    leaf = check_markdown(None, payload, size_prober=probe)
+    assert (leaf["checked"], leaf["holds"]) == (False, False)
+    assert leaf["detail"].startswith("markdown-headings requires")
+    probe.assert_not_called()
+
+
+def test_markdown_headings_keep_operator_tokens_literal(tmp_path):
+    (tmp_path / "report.md").write_bytes(b"# options json-keys: summary\n# options csv-columns: risks\n")
+    (tmp_path / "report.json").write_bytes(b'{"options markdown-headings: summary": 1}')
+    (tmp_path / "report.csv").write_bytes(b"options markdown-headings: risks\n")
+    payload = json.dumps(["options json-keys: summary", "options csv-columns: risks"], indent=2)
+    criteria = [
+        f"file:report.md markdown-headings:{payload}",
+        'file:report.json json-keys:["options markdown-headings: summary"]',
+        'file:report.csv csv-columns:["options markdown-headings: risks"]',
+    ]
+    expected = [("file_markdown_headings", "report.md"), ("file_json_keys", "report.json"), ("file_csv_columns", "report.csv")]
+    assert [parse_file_criterion(criterion) for criterion in criteria] == expected
+    assert parse_file_criterion('file:report\nname.md markdown-headings:["Risks"]') is None
+    verdict = check_acceptance_criteria(criteria, runtime=SimpleNamespace(state={"sandbox": {"sandbox_id": "local"}}), thread_data={"workspace_path": str(tmp_path)})
+    assert verdict["all_hold"] is True
+
+
+@pytest.mark.parametrize(
+    ("content", "checked", "holds", "detail"),
+    [
+        pytest.param(None, True, False, "file does not exist", id="missing"),
+        pytest.param(b"# Risks\n\xff", True, False, "invalid UTF-8 Markdown file", id="invalid-utf8"),
+        pytest.param(b"# Risks\n" + b"x" * 49_992, True, True, "Markdown file contains all 1 required headings, 50000 bytes", id="at-read-cap"),
+        pytest.param(b"# Risks\n" + b"x" * 49_993, False, False, "Markdown file exceeds 50000-byte read cap; content not read", id="over-read-cap"),
+    ],
+)
+def test_markdown_headings_read_boundaries(check_markdown, content, checked, holds, detail):
+    leaf = check_markdown(content)
+    assert (leaf["checked"], leaf["holds"], leaf["detail"]) == (checked, holds, detail)
+
+
+def test_markdown_headings_require_complete_in_scope_bytes(check_markdown, monkeypatch):
+    reader = Mock(side_effect=OSError("failed read"))
+    monkeypatch.setattr("deerflow.subagents.acceptance_checks._read_bounded_file_content", reader)
+    outside = check_markdown(None, path="../../report.md")
+    assert (outside["checked"], outside["holds"]) == (False, False)
+    assert "outside the shared thread workspace" in outside["detail"]
+    oversized = check_markdown(b"# Risks\n" + b"x" * 50_000)
+    assert (oversized["checked"], oversized["holds"]) == (False, False)
+    reader.assert_not_called()
+
+    failed = check_markdown(b"# Risks\n")
+    assert (failed["checked"], failed["holds"], failed["detail"]) == (False, False, "bounded Markdown read failed")
+    reader.assert_called_once()
+
+    reader.side_effect = None
+    reader.return_value = b"# Risks"
+    truncated = check_markdown(b"# Risks\n")
+    assert (truncated["checked"], truncated["holds"]) == (False, False)
+    assert truncated["detail"] == "complete Markdown content unavailable within the read cap"
 
 
 class TestAsyncAdmission:
@@ -3035,6 +3186,20 @@ class TestRendering:
 
     def test_segment_renders_nothing_without_leaves(self):
         assert render_acceptance_segment({"source": "s", "requirement": "r", "leaves": [], "unchecked": [], "all_hold": True}) == ""
+
+    @pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85"], ids=["line-separator", "paragraph-separator", "next-line"])
+    def test_missing_markdown_heading_renders_on_one_line(self, tmp_path, separator):
+        (tmp_path / "report.md").write_bytes(b"# Summary\n")
+        required = json.dumps([f"Before{separator}After"])
+        verdict = check_acceptance_criteria(
+            [f"file:report.md markdown-headings:{required}"],
+            runtime=SimpleNamespace(state={"sandbox": {"sandbox_id": "local"}}),
+            thread_data={"workspace_path": str(tmp_path)},
+        )
+
+        lines = render_acceptance_section(verdict).splitlines()
+        assert len(lines) == 2
+        assert lines[1].endswith('Markdown file is missing required headings: ["Before After"]')
 
     def test_multiline_criterion_cannot_inject_a_forged_leaf_line(self):
         """Self-audit: criteria are tag-neutralized but newlines are not

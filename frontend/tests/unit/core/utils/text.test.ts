@@ -31,4 +31,17 @@ describe("truncateToCodePoints", () => {
     expect(truncateToCodePoints("abcd", 2, "...")).toBe("ab");
     expect(truncateToCodePoints("abcd", 3, "...")).toBe("abc");
   });
+
+  it("spends a non-BMP ellipsis inside the code-point budget", () => {
+    // "🧪" is one code point but two UTF-16 units, so charging `ellipsis.length`
+    // for the marker cut the body one code point short of the promised budget.
+    const truncated = truncateToCodePoints(`${"a".repeat(7)}😀bc`, 8, "🧪");
+    expect(truncated).toBe(`${"a".repeat(7)}🧪`);
+    expect(Array.from(truncated).length).toBe(8);
+    expect(truncated).not.toMatch(loneSurrogate);
+  });
+
+  it("keeps a non-BMP ellipsis the unit budget appears to reject", () => {
+    expect(truncateToCodePoints("abcdef", 2, "🧪")).toBe("a🧪");
+  });
 });
