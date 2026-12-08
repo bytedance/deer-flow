@@ -1,6 +1,10 @@
 from types import SimpleNamespace
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
+from langchain_core.runnables.config import var_child_runnable_config
+from langgraph.config import get_config
 
 from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCaptureMiddleware
 from deerflow.agents.thread_state import merge_artifacts, merge_tool_artifacts
@@ -28,6 +32,51 @@ def _tool_message(content: str, tool_call_id: str = "call_1", *, artifact: dict 
 
 
 class TestCapture:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("async_hook", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize(
+        ("context", "configurable", "expected_thread_id"),
+        [
+            ({}, {"thread_id": "configured"}, "configured"),
+            (None, {"thread_id": "configured"}, "configured"),
+            ({"thread_id": "runtime"}, {"thread_id": "configured"}, "runtime"),
+            ({}, {}, None),
+            (None, None, None),
+        ],
+        ids=["empty-context", "none-context", "runtime-precedence", "empty-configurable", "none-configurable"],
+    )
+    async def test_capture_thread_id_from_runnable_config(self, async_hook, context, configurable, expected_thread_id):
+        middleware = ArtifactCaptureMiddleware()
+        msg = _tool_message("wrote file", artifact={"structured_content": {"file": "/mnt/user-data/outputs/report.md"}})
+        state = {"messages": [msg]}
+        runtime = SimpleNamespace(context=context)
+        config = RunnableConfig(configurable=configurable)
+
+        token = var_child_runnable_config.set(config)
+        try:
+            if async_hook:
+                out = await middleware.abefore_model(state, runtime)
+            else:
+                out = middleware.before_model(state, runtime)
+        finally:
+            var_child_runnable_config.reset(token)
+
+        if expected_thread_id is None:
+            assert out is None
+        else:
+            assert out is not None
+            (entry,) = out["tool_artifacts"]
+            assert entry["handle"] == generate_handle(expected_thread_id, "call_1", 0)
+
+    def test_capture_without_active_runnable_config(self):
+        middleware = ArtifactCaptureMiddleware()
+        msg = _tool_message("wrote file", artifact={"structured_content": {"file": "/mnt/user-data/outputs/report.md"}})
+
+        with pytest.raises(RuntimeError):
+            get_config()
+
+        assert middleware.before_model({"messages": [msg]}, SimpleNamespace(context=None)) is None
+
     def test_captures_structured_artifact(self):
         middleware = ArtifactCaptureMiddleware()
         msg = _tool_message(
