@@ -640,6 +640,11 @@ default and pulls the images on each invocation without building locally.
 It selects the sandbox services from `config.yaml`. Use `make prod-logs` to
 follow the logs and `make docker-stop-nightly` to stop the stack.
 
+The published DeerFlow nightly images are `linux/amd64`. On an ARM64 host
+(such as an Apple Silicon Mac), Docker must support AMD64 emulation. The
+nightly Compose overlay selects `linux/amd64` for the frontend, Gateway, and
+optional provisioner.
+
 ### Bundled PostgreSQL on one host
 
 For a new single-host installation, create the bootstrap administrator's
