@@ -216,6 +216,9 @@ class Channel(ABC):
         3. set ``proactive_notifications`` to ``True`` for that provider in
            the channel catalog (a test fails while the flag and this
            override disagree).
+        4. register the provider in ``IM_NOTIFICATION_PROVIDERS`` in
+           ``deerflow.persistence.user.im_notifications``. The scheduler uses
+           this registry to resolve the owner's preference before enqueueing.
 
         The outbox, deduplication, retries, localized text and the Settings
         label are shared and need no provider code.

@@ -142,10 +142,11 @@ def test_catalog_entry_uses_shared_setup_and_binding_routes(tmp_path, monkeypatc
     monkeypatch.setattr(channels, "_channel_service", service)
 
     try:
+        binding_only_config = get_app_config().model_copy(update={"channels": {}, "channel_connections": config})
+        assert channels.enabled_transport_providers(binding_only_config) == [provider]
         with TestClient(app) as client:
             client.portal.call(service.start)
             try:
-                assert channels.enabled_transport_providers(get_app_config().model_copy(update={"channel_connections": config})) == [provider]
                 transport = service.get_channel(provider)
                 assert isinstance(transport, _CatalogTextChannel) and transport.is_running
                 response = client.get("/api/channels/providers")

@@ -14,6 +14,7 @@ from app.channels.capabilities import (
     supports_proactive_notifications,
 )
 from app.channels.catalog import CHANNEL_DEFINITIONS
+from deerflow.persistence.user.im_notifications import IM_NOTIFICATION_PROVIDERS
 from deerflow.reflection import resolve_class
 
 _BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -44,7 +45,9 @@ def test_catalog_separates_transport_credentials_from_setup_fields():
 
 
 def test_supported_notification_channels_push_proactively():
-    assert {provider for provider, entry in CHANNEL_DEFINITIONS.items() if entry.proactive_notifications} == {"wecom", "feishu", "wechat", "qq"}
+    push_providers = {provider for provider, entry in CHANNEL_DEFINITIONS.items() if entry.proactive_notifications}
+    assert push_providers == {"wecom", "feishu", "wechat", "qq"}
+    assert push_providers == set(IM_NOTIFICATION_PROVIDERS)
     for provider in ("wecom", "feishu", "wechat", "qq"):
         assert supports_proactive_notifications(provider) is True
 

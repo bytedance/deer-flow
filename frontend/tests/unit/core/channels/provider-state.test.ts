@@ -32,8 +32,13 @@ function makeProvider(overrides: Partial<ChannelProvider>): ChannelProvider {
   };
 }
 
-it("uses setup metadata while preserving QR setup on older Gateways", () => {
+it("scopes QR setup to WeChat and supports older Gateways", () => {
   expect(providerUsesWechatQr(makeProvider({ provider: "wechat" }))).toBe(true);
+  expect(
+    providerUsesWechatQr(
+      makeProvider({ provider: "wechat", setup_mode: "wechat_qr" }),
+    ),
+  ).toBe(true);
   expect(
     providerUsesWechatQr(
       makeProvider({ provider: "wechat", setup_mode: "credentials" }),
@@ -43,7 +48,7 @@ it("uses setup metadata while preserving QR setup on older Gateways", () => {
     providerUsesWechatQr(
       makeProvider({ provider: "text-test", setup_mode: "wechat_qr" }),
     ),
-  ).toBe(true);
+  ).toBe(false);
   expect(providerUsesWechatQr(makeProvider({ provider: "text-test" }))).toBe(
     false,
   );

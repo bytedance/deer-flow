@@ -17,11 +17,12 @@ export function channelProviderName(
     : provider.display_name;
 }
 
-/** Gateways from before the catalog recognize WeChat QR by provider ID. */
+/** WeChat owns the QR endpoints. Older Gateways omit setup metadata. */
 export function providerUsesWechatQr(provider: ChannelProvider): boolean {
-  return provider.setup_mode === undefined
-    ? provider.provider === "wechat"
-    : provider.setup_mode === "wechat_qr";
+  return (
+    provider.provider === "wechat" &&
+    (provider.setup_mode === undefined || provider.setup_mode === "wechat_qr")
+  );
 }
 
 export function channelConnectionLabel(connection: ChannelConnection): string {
