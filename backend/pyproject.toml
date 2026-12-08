@@ -51,6 +51,11 @@ monocle = ["deerflow-harness[monocle]"]
 ollama = ["deerflow-harness[ollama]"]
 browser = ["deerflow-harness[browser]"]
 memory-zh = ["deerflow-harness[memory-zh]"]
+# Remote sandbox provider SDKs, so a Docker build can select them with UV_EXTRAS
+# and still resolve them from uv.lock.
+opensandbox = ["deerflow-harness[opensandbox]"]
+boxd = ["deerflow-harness[boxd]"]
+tenki = ["deerflow-harness[tenki]"]
 
 [dependency-groups]
 # Managed extension packages are added here by `deerflow extensions install`.

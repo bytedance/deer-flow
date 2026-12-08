@@ -2180,6 +2180,71 @@ async def test_owner_cancel_retry_on_peer_is_accepted():
 
 
 @pytest.mark.anyio
+async def test_peer_rollback_after_owner_interrupt_is_rejected():
+    """A store-only rollback request must not report a durable acceptance that
+    never happened: the run was already cancelled with interrupt."""
+    store = MemoryRunStore()
+    config = _lease_config(heartbeat_enabled=True, lease_seconds=30)
+    owner = _make_manager(store=store, worker_id="worker-a", run_ownership_config=config)
+    peer = _make_manager(store=store, worker_id="worker-b", run_ownership_config=config)
+
+    record = await owner.create_or_reject("thread-1")
+    await owner.set_status(record.run_id, RunStatus.running)
+
+    assert await owner.cancel(record.run_id) == CancelOutcome.cancelled
+    assert await peer.cancel(record.run_id, action="rollback") == CancelOutcome.not_cancellable
+
+    stored = await store.get(record.run_id)
+    assert stored is not None
+    assert stored["status"] == "interrupted"
+    assert stored["cancel_action"] == "interrupt"
+
+
+@pytest.mark.anyio
+async def test_peer_rollback_retry_after_owner_rollback_stays_accepted():
+    """A rollback retry while the owner's rollback is finalizing keeps the
+    idempotent acceptance — the terminal error commit may still be pending."""
+    store = MemoryRunStore()
+    config = _lease_config(heartbeat_enabled=True, lease_seconds=30)
+    owner = _make_manager(store=store, worker_id="worker-a", run_ownership_config=config)
+    peer = _make_manager(store=store, worker_id="worker-b", run_ownership_config=config)
+
+    record = await owner.create_or_reject("thread-1")
+    await owner.set_status(record.run_id, RunStatus.running)
+
+    assert await owner.cancel(record.run_id, action="rollback") == CancelOutcome.cancelled
+    assert await peer.cancel(record.run_id, action="rollback") == CancelOutcome.requested
+
+    stored = await store.get(record.run_id)
+    assert stored is not None
+    assert stored["cancel_action"] == "rollback"
+
+
+@pytest.mark.anyio
+async def test_peer_rollback_on_interrupted_row_without_cancel_action_is_rejected():
+    """Interrupted rows with no recorded cancel action (graceful shutdown,
+    failed durable-write fallback) were not rollback-cancelled; fail closed."""
+    store = MemoryRunStore()
+    valid_lease = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
+    await store.put(
+        "run-shutdown",
+        thread_id="t1",
+        status="interrupted",
+        created_at=datetime.now(UTC).isoformat(),
+        owner_worker_id="alive-worker",
+        lease_expires_at=valid_lease,
+    )
+
+    manager = _make_manager(store=store, run_ownership_config=_lease_config(heartbeat_enabled=True))
+    assert await manager.cancel("run-shutdown", action="rollback") == CancelOutcome.not_cancellable
+    assert await manager.cancel("run-shutdown") == CancelOutcome.requested
+
+    stored = await store.get("run-shutdown")
+    assert stored is not None
+    assert stored["cancel_action"] is None
+
+
+@pytest.mark.anyio
 async def test_owner_cancel_uses_store_while_terminal_status_is_staged_locally():
     """A staged local terminal status must not bypass the durable cancel CAS."""
     store = MemoryRunStore()

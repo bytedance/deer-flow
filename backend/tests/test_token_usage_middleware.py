@@ -9,6 +9,7 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.graph.message import add_messages
 
+from deerflow.agents.middlewares.durable_context_middleware import is_durable_context_data
 from deerflow.agents.middlewares.todo_middleware import TodoMiddleware
 from deerflow.agents.middlewares.token_usage_middleware import (
     TOKEN_USAGE_ATTRIBUTION_KEY,
@@ -322,6 +323,45 @@ class TestTokenUsageMiddleware:
             "output_tokens": 12,
             "total_tokens": 42,
         }
+
+    @pytest.mark.parametrize(
+        ("between", "attributed"),
+        [
+            # DurableContextMiddleware persists this right before the reply.
+            (HumanMessage(content="<durable_context_data/>", additional_kwargs={"hide_from_ui": True, "durable_context_data": True}), True),
+            # A steer receipt: attribute_deferred_subagent_usage owns this usage.
+            (HumanMessage(content="Also check the tests."), False),
+        ],
+        ids=["durable-context-update", "user-message"],
+    )
+    def test_subagent_usage_reaches_its_dispatch_only_across_a_durable_context_update(self, between, attributed):
+        assert is_durable_context_data(between) is attributed
+        middleware = TokenUsageMiddleware()
+        dispatch = AIMessage(
+            id="dispatch",
+            content="",
+            tool_calls=[{"id": "task:1", "name": "task", "args": {}}],
+            usage_metadata={"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+        )
+        messages = [
+            dispatch,
+            ToolMessage(
+                content="task result",
+                tool_call_id="task:1",
+                additional_kwargs={SUBAGENT_TOKEN_USAGE_KEY: {"input_tokens": 9000, "output_tokens": 1000, "total_tokens": 10000}},
+            ),
+            between,
+            AIMessage(id="reply", content="done"),
+        ]
+
+        result = middleware.after_model({"messages": messages}, _make_runtime())
+
+        assert result is not None
+        updated = {message.id: message for message in result["messages"]}
+        if attributed:
+            assert updated["dispatch"].usage_metadata == {"input_tokens": 9100, "output_tokens": 1020, "total_tokens": 10120}
+        else:
+            assert "dispatch" not in updated
 
     def test_reused_tool_call_id_keeps_usage_scoped_to_each_run_history(self):
         middleware = TokenUsageMiddleware()

@@ -429,6 +429,59 @@ async def test_remote_cancel_wins_when_graph_finishes_before_owner_heartbeat():
     assert record.status == RunStatus.error
 
 
+@pytest.mark.anyio
+async def test_running_task_executes_the_durable_winner_not_the_replacement_strategy():
+    """A peer's accepted rollback wins over a later interrupt-strategy
+    replacement: the running worker must restore the checkpoint (the durable
+    winner) rather than execute the replacement's strategy, and a peer retry
+    must see the same acceptance the worker executed."""
+    store = MemoryRunStore()
+    ownership = RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=30, grace_seconds=10)
+    owner = RunManager(store=store, worker_id="worker-a", run_ownership_config=ownership)
+    peer = RunManager(store=store, worker_id="worker-b", run_ownership_config=ownership)
+    record = await owner.create_or_reject("thread-winner")
+    bridge = SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock())
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _BlockingAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, config, stream_mode, subgraphs
+            started.set()
+            await release.wait()
+            yield {"messages": []}
+
+    task = asyncio.create_task(
+        run_agent(
+            bridge,
+            owner,
+            record,
+            ctx=RunContext(checkpointer=None, event_store=MemoryRunEventStore()),
+            agent_factory=lambda **_kwargs: _BlockingAgent(),
+            graph_input={},
+            config={},
+        )
+    )
+    record.task = task
+    await asyncio.wait_for(started.wait(), timeout=5)
+
+    assert await peer.cancel(record.run_id, action="rollback") == CancelOutcome.requested
+    await owner.create_or_reject("thread-winner", multitask_strategy="interrupt")
+    assert record.abort_action == "rollback"
+    assert await peer.cancel(record.run_id, action="rollback") == CancelOutcome.requested
+
+    release.set()
+    await asyncio.wait_for(task, timeout=5)
+
+    # The worker executed the durable winner: rollback finalizes as error.
+    stored = await store.get(record.run_id)
+    assert stored is not None
+    assert stored["cancel_action"] == "rollback"
+    assert stored["status"] == "error"
+    assert stored["error"] == "Rolled back by user"
+    assert record.status == RunStatus.error
+
+
 def _make_rollback_point(*, checkpoint_id="ckpt-1", messages=("before",), pending_writes=()):
     materialized_messages = tuple(messages)
     return RollbackPoint(
