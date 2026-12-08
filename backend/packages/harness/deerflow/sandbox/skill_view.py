@@ -26,6 +26,41 @@ SHARED_THREAD_SKILL_VIEW_KEY = "__shared_thread_skill_view"
 # The published projection revision behind SHARED_THREAD_SKILL_VIEW_KEY, so
 # durable batch items can verify and pin exactly that view later.
 SHARED_THREAD_SKILL_VIEW_REVISION_KEY = "__shared_thread_skill_view_revision"
+# Private agent-state channel mirroring SHARED_THREAD_SKILL_VIEW_KEY. The live
+# context dies with the process; a run continued from a checkpoint (input=None)
+# resumes at the pending tool node without running ``before_agent``, so the
+# checkpointed copy is the only view the resumed ``task`` call can read.
+SHARED_THREAD_SKILL_VIEW_STATE_KEY = "shared_thread_skill_view"
+
+
+def normalize_shared_thread_skill_view(value: object) -> tuple[str, ...] | None:
+    """Return ``value`` as a skill-view tuple, or ``None`` when it is not one.
+
+    Checkpointers round-trip the tuple as a list, so both shapes are accepted;
+    a mixed or malformed sequence is treated as no view at all.
+    """
+    if isinstance(value, tuple):
+        return value if all(isinstance(name, str) for name in value) else None
+    if isinstance(value, list):
+        return tuple(value) if all(isinstance(name, str) for name in value) else None
+    return None
+
+
+def resolve_shared_thread_skill_view(context: object, state: object) -> tuple[str, ...] | None:
+    """Read the lead's shared skill view, from the live run context or the checkpoint.
+
+    ``SandboxMiddleware.before_agent`` publishes the view on both channels. A
+    run continued from a checkpoint skips that hook, so the private state
+    channel is the fallback that keeps a matching subagent on the thread
+    sandbox. The live context wins when both carry a value.
+    """
+    if isinstance(context, dict):
+        view = normalize_shared_thread_skill_view(context.get(SHARED_THREAD_SKILL_VIEW_KEY))
+        if view is not None:
+            return view
+    if isinstance(state, dict):
+        return normalize_shared_thread_skill_view(state.get(SHARED_THREAD_SKILL_VIEW_STATE_KEY))
+    return None
 
 
 class DeferredSkillView:

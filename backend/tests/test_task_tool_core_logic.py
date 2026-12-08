@@ -17,6 +17,7 @@ from langgraph.types import Command
 
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
 from deerflow.subagents.capacity import SubagentExecutionCapacity
 from deerflow.subagents.config import SubagentConfig
 from deerflow.subagents.status_contract import (
@@ -34,6 +35,8 @@ from deerflow.subagents.status_contract import (
 # NOTE: conftest.py replaces deerflow.subagents.executor with a MagicMock, so the
 # executor-bound names inside task_tool are mocks; tests patch them explicitly.
 task_tool_module = importlib.import_module("deerflow.tools.builtins.task_tool")
+
+_MISSING = object()
 
 
 def test_parent_loop_middleware_recorder_requires_the_journal_owner_loop():
@@ -454,6 +457,62 @@ def test_task_tool_forwards_the_run_extension_snapshot_to_executor(monkeypatch):
     assert captured["executor_kwargs"]["extensions"] is loaded
 
     assert assemble_tools.call_args.kwargs["extensions"] is loaded
+
+
+@pytest.mark.parametrize(
+    ("context_view", "state_view", "expected"),
+    [
+        (_MISSING, ["specialist-skill"], ("specialist-skill",)),
+        (_MISSING, ("specialist-skill",), ("specialist-skill",)),
+        (_MISSING, "not-a-skill-view", _MISSING),
+        (_MISSING, None, _MISSING),
+        ((), ["stale-skill"], ()),
+        (("live-skill",), ["stale-skill"], ("live-skill",)),
+    ],
+    ids=[
+        "checkpointed-list",
+        "checkpointed-tuple",
+        "invalid-checkpoint-value",
+        "no-recorded-view",
+        "live-empty-view",
+        "live-view-wins",
+    ],
+)
+def test_task_tool_resolves_the_parent_skill_view_from_context_or_checkpoint(monkeypatch, context_view, state_view, expected):
+    """A resumed run has no in-process view, so the checkpointed one is the
+    only evidence that the lead's skill list matches the subagent's."""
+    runtime = _make_runtime()
+    if context_view is not _MISSING:
+        runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] = context_view
+    if state_view is not None:
+        runtime.state[SHARED_THREAD_SKILL_VIEW_STATE_KEY] = state_view
+    captured = {}
+
+    class DummyExecutor:
+        def __init__(self, **kwargs):
+            captured["executor_kwargs"] = kwargs
+
+        def execute_async(self, prompt, task_id=None):
+            return task_id or "generated-task-id"
+
+    monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
+    monkeypatch.setattr(task_tool_module, "SubagentExecutor", DummyExecutor)
+    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _name, **_kwargs: _make_subagent_config())
+    monkeypatch.setattr(
+        task_tool_module,
+        "get_background_task_result",
+        lambda _: _make_result(FakeSubagentStatus.COMPLETED, result="done"),
+    )
+    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _event: None)
+    monkeypatch.setattr(task_tool_module.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
+
+    _run_task_tool(runtime=runtime, description="test", prompt="p", subagent_type="general-purpose", tool_call_id="tc-view")
+
+    if expected is _MISSING:
+        assert "parent_sandbox_skills" not in captured["executor_kwargs"]
+    else:
+        assert captured["executor_kwargs"]["parent_sandbox_skills"] == expected
 
 
 def test_task_tool_installs_and_closes_narrow_middleware_recorder(monkeypatch):

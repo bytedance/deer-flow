@@ -128,6 +128,21 @@ def test_serialize_channel_values_keeps_durable_snapshot_out_of_public_values():
     assert raw["durable_context_snapshot"]["content"] == "middleware-internal"
 
 
+def test_serialize_channel_values_keeps_the_shared_thread_skill_view_out_of_public_values():
+    from deerflow.runtime.serialization import serialize, serialize_channel_values
+    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_STATE_KEY
+
+    raw = {
+        "messages": [],
+        SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["allowed"],
+        "title": "Test",
+    }
+    result = serialize_channel_values(raw)
+    assert result == {"messages": [], "title": "Test"}
+    assert serialize(raw, mode="values") == result
+    assert raw[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == ["allowed"]
+
+
 @pytest.mark.parametrize(
     ("mode", "frame"),
     [
