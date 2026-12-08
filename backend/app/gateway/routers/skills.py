@@ -23,7 +23,6 @@ from app.gateway.deps import get_config, get_optional_user_from_request, require
 from app.gateway.path_utils import resolve_thread_virtual_path
 from app.gateway.skill_export import ExportClientDisconnected, SkillExportManifestResponse, SkillExportResponse, export_http_error, run_export_work
 from deerflow.agents.lead_agent.prompt import (
-    SKILLS_CACHE_RESET_MARKER,
     SkillCacheResetPublishError,
     clear_skills_system_prompt_cache,
     invalidate_user_skill_cache,
@@ -1028,7 +1027,8 @@ def _write_extensions_skill_state(
 
     from deerflow.skills.mutations.guard import managed_global_state_write
 
-    with managed_global_state_write(storage, skill_name), projection_update:
+    def write_locked() -> tuple[Path, Exception | None]:
+        post_write_error = None
         with extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
             # The projection lock is cross-process, but the singleton cache is
             # not. Existing files are therefore re-read under the lock, raw, so
@@ -1072,20 +1072,39 @@ def _write_extensions_skill_state(
                 if signature is None:
                     raise HTTPException(409, "Extensions config changed during the update. Retry against the current file.")
                 invalidate_local_cache()
-            except Exception:
+            except Exception as exc:
+                post_write_error = exc
                 # The locked destination may have changed. Notify peers still
                 # using it, even if our configured link moved elsewhere.
                 try:
                     invalidate_local_cache()
                 except Exception:
                     logger.warning("Failed to clear local skills cache after update conflict", exc_info=True)
-                try:
-                    SKILLS_CACHE_RESET_MARKER.publish_locked(target, user_id=user_id)
-                except Exception:
+            try:
+                publish_skills_cache_reset(user_id=user_id, locked_config_path=target)
+            except SkillCacheResetPublishError as exc:
+                if post_write_error is None:
+                    post_write_error = exc
+                else:
                     logger.warning("Failed to publish skills cache reset after update conflict", exc_info=True)
-                raise
-            publish_skills_cache_reset(user_id=user_id, locked_config_path=target)
-            logger.info(f"Skills configuration updated and saved to: {config_path}")
+        return target, post_write_error
+
+    saved = None
+    try:
+        with managed_global_state_write(storage, skill_name), projection_update:
+            saved = write_locked()
+    except (OSError, ValueError) as exc:
+        # Projection rebuild reads the active configuration. A confirmed
+        # rotation takes precedence over a read error on the replacement.
+        if saved is not None and os.fspath(config_path.resolve()) != os.fspath(saved[0]):
+            raise HTTPException(409, "Extensions config moved during the update. Retry against the current file.") from exc
+        raise
+    target, post_write_error = saved
+    if post_write_error is not None:
+        # Finish rebuilding the projection from the active configuration
+        # before reporting a filesystem or notification error after the write.
+        raise post_write_error
+    logger.info("Skills configuration updated and saved to: %s", config_path)
     return config_path, target
 
 
@@ -1132,12 +1151,18 @@ async def update_skill(skill_name: str, body: SkillUpdateRequest, request: Reque
 
         saved_paths = await await_drained(_drain_skill_mutation("state update", _persist_state))
 
-        def _load_updated_skill() -> Skill | None:
-            skills = _load_user_skills(config)
+        def verify_destination() -> None:
             if saved_paths is not None:
                 configured, target = saved_paths
                 if os.fspath(configured.resolve()) != os.fspath(target):
                     raise HTTPException(409, "Extensions config moved during the update. Retry against the current file.")
+
+        def _load_updated_skill() -> Skill | None:
+            verify_destination()
+            try:
+                skills = _load_user_skills(config)
+            finally:
+                verify_destination()
             return next((item for item in skills if item.name == skill_name), None)
 
         updated_skill = await asyncio.to_thread(_load_updated_skill)

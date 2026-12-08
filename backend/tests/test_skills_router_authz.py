@@ -198,7 +198,7 @@ def test_enable_toggle_allowed_for_admin(monkeypatch, tmp_path):
     assert written["mcpInterceptors"] == ["pkg.interceptor:build"]
 
 
-@pytest.mark.parametrize("switch_at", ["validation", "reload", "in-place-sync", "local-invalidation", "same-path-reload"])
+@pytest.mark.parametrize("switch_at", ["validation", "reload", "in-place-sync", "local-invalidation", "same-path-reload", "malformed-replacement"])
 def test_skill_toggle_reports_rotation_and_invalidates_committed_destination(monkeypatch, tmp_path, switch_at):
     from deerflow.agents.lead_agent import prompt
     from deerflow.config.app_config import AppConfig
@@ -213,6 +213,8 @@ def test_skill_toggle_reports_rotation_and_invalidates_committed_destination(mon
     original = {"skills": {"demo": {"enabled": True}}}
     for path in (retired, live):
         path.write_text(json.dumps(original), encoding="utf-8")
+    if switch_at == "malformed-replacement":
+        live.write_text("{", encoding="utf-8")
     symlink_or_skip(configured, retired)
     symlink_or_skip(replacement, live)
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(configured))
@@ -262,7 +264,7 @@ def test_skill_toggle_reports_rotation_and_invalidates_committed_destination(mon
         monkeypatch.setattr(skills_router, "validate_raw_extensions_config", validate_then_switch)
     elif switch_at in {"reload", "same-path-reload"}:
         monkeypatch.setattr(skills_router, "reload_extensions_config", reload_then_switch)
-    elif switch_at == "local-invalidation":
+    elif switch_at in {"local-invalidation", "malformed-replacement"}:
         monkeypatch.setattr(skills_router, "clear_skills_system_prompt_cache", clear_then_switch)
     else:
         monkeypatch.setattr(os, "replace", require_in_place_write)
@@ -272,7 +274,10 @@ def test_skill_toggle_reports_rotation_and_invalidates_committed_destination(mon
     assert response.status_code == (500 if switch_at == "in-place-sync" else 409), response.text
     if switch_at == "in-place-sync":
         assert response.json() == {"detail": "Failed to update skill."}
-    assert json.loads(live.read_text(encoding="utf-8")) == original
+    if switch_at == "malformed-replacement":
+        assert live.read_text(encoding="utf-8") == "{"
+    else:
+        assert json.loads(live.read_text(encoding="utf-8")) == original
     assert marker.read(live) == (None, None)
     change = retired_peer.poll()
     if switch_at == "validation":
@@ -283,3 +288,76 @@ def test_skill_toggle_reports_rotation_and_invalidates_committed_destination(mon
         payload, _ = marker.read(retired)
         assert payload is not None
         assert change == SharedResetChange(None, payload.generation)
+
+
+@pytest.mark.parametrize("entry", ["gateway", "embedded"])
+@pytest.mark.parametrize("failure", ["marker-replace", "config-fsync"])
+def test_failed_skill_update_rebuilds_the_committed_public_projection(tmp_path, monkeypatch, entry, failure):
+    from deerflow.agents.lead_agent.prompt import SKILLS_CACHE_RESET_MARKER
+    from deerflow.client import DeerFlowClient
+    from deerflow.config.app_config import AppConfig
+    from deerflow.skills.projection import ensure_skill_projections
+
+    skills_root = tmp_path / "skills"
+    for name in ("demo", "unrelated"):
+        skill = skills_root / "public" / name / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text(f"---\nname: {name}\ndescription: Demo\n---\n", encoding="utf-8", newline="\n")
+    yaml_path = tmp_path / "config.yaml"
+    yaml_path.write_text(
+        f"sandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\nskills:\n  path: {json.dumps(str(skills_root))}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    config_path = tmp_path / "extensions.json"
+    config_path.write_text('{"skills": {}}', encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(yaml_path))
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(config_path))
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    app_config = AppConfig.from_file(yaml_path)
+    storage = skills_router._get_user_skill_storage(app_config)
+    view = ensure_skill_projections(storage).public
+    demo = view / "demo" / "SKILL.md"
+    unrelated = view / "unrelated" / "SKILL.md"
+    assert demo.is_file() and unrelated.is_file()
+    target = config_path.resolve()
+    marker_path = SKILLS_CACHE_RESET_MARKER.path_for(target)
+    original_target = target.stat()
+    real_replace = os.replace
+    real_fsync = os.fsync
+    injected = []
+
+    def replace(source, destination):
+        if failure == "config-fsync" and destination == target:
+            raise OSError(errno.EBUSY, "fixture requires an in-place write")
+        if failure == "marker-replace" and destination == marker_path:
+            injected.append(failure)
+            raise OSError(errno.ENOSPC, "fixture cannot write the reset marker")
+        real_replace(source, destination)
+
+    def fsync(fd):
+        if failure == "config-fsync" and os.path.samestat(os.fstat(fd), original_target):
+            injected.append(failure)
+            raise OSError(errno.EIO, "fixture cannot sync the live configuration")
+        real_fsync(fd)
+
+    with monkeypatch.context() as io_fault:
+        io_fault.setattr(os, "replace", replace)
+        io_fault.setattr(os, "fsync", fsync)
+        if entry == "gateway":
+            app = _make_app(system_role="admin")
+            app.dependency_overrides[get_config] = lambda: app_config
+            with TestClient(app) as client:
+                reply = client.put("/api/skills/demo", json={"enabled": False})
+            assert reply.status_code == 500
+            assert reply.json() == {"detail": "Failed to update skill."}
+        else:
+            client = DeerFlowClient(config_path=str(yaml_path))
+            with pytest.raises(OSError) as error:
+                client.update_skill("demo", enabled=False)
+            assert error.value.errno == (errno.ENOSPC if failure == "marker-replace" else errno.EIO)
+    assert injected == [failure]
+    assert json.loads(config_path.read_text(encoding="utf-8"))["skills"]["demo"]["enabled"] is False
+    assert not demo.exists()
+    assert unrelated.is_file()
