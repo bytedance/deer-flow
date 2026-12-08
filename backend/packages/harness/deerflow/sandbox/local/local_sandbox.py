@@ -4,6 +4,7 @@ import locale
 import logging
 import ntpath
 import os
+import posixpath
 import re
 import shutil
 import signal
@@ -25,7 +26,14 @@ from deerflow.sandbox.env_policy import build_sandbox_env
 from deerflow.sandbox.local.list_dir import list_dir
 from deerflow.sandbox.path_patterns import PATH_START_BOUNDARY, replace_output_path_matches
 from deerflow.sandbox.sandbox import CommandOutput, Sandbox, _validate_extra_env
-from deerflow.sandbox.search import GrepMatch, find_glob_matches, find_grep_matches, is_user_data_path, path_matches
+from deerflow.sandbox.search import (
+    GrepMatch,
+    collapse_sandbox_path_segments,
+    find_glob_matches,
+    find_grep_matches,
+    is_user_data_path,
+    path_matches,
+)
 from deerflow.utils.atomic_write import publish_bytes_atomically
 
 logger = logging.getLogger(__name__)
@@ -527,7 +535,30 @@ class LocalSandbox(Sandbox):
                           ``required-secrets`` value.
         """
         super().__init__(id)
-        self.path_mappings = path_mappings or []
+        coalesced_mappings: list[PathMapping] = []
+        seen_mounts: dict[str, tuple[int, str]] = {}
+        for mapping in path_mappings or []:
+            mount_key = collapse_sandbox_path_segments(mapping.container_path)
+            resolved_local = os.path.normcase(os.path.realpath(mapping.local_path))
+            existing = seen_mounts.get(mount_key)
+            if existing is not None:
+                existing_idx, existing_local = existing
+                if existing_local != resolved_local:
+                    raise ValueError(f"Conflicting path mappings for container_path '{mount_key}': points to different local directories")
+                # Coalesce equivalent aliases pointing to the same directory so
+                # virtual-parent listing and search enumerate each child once.
+                # Keep read_only fail-closed if aliases disagree.
+                prev = coalesced_mappings[existing_idx]
+                if mapping.read_only and not prev.read_only:
+                    coalesced_mappings[existing_idx] = PathMapping(
+                        container_path=prev.container_path,
+                        local_path=prev.local_path,
+                        read_only=True,
+                    )
+                continue
+            seen_mounts[mount_key] = (len(coalesced_mappings), resolved_local)
+            coalesced_mappings.append(mapping)
+        self.path_mappings = coalesced_mappings
         environment = dict(environment) if environment else {}
         # Config-derived keys flow into every subprocess's Popen(env=...); a
         # bad name (``"MY=KEY"``, empty) must fail at construction — a clear
@@ -580,7 +611,7 @@ class LocalSandbox(Sandbox):
     @cached_property
     def _mappings_by_container_specificity(self) -> list[PathMapping]:
         """Mappings ordered most-specific-container-first (for forward resolution)."""
-        return sorted(self.path_mappings, key=lambda m: len(m.container_path.rstrip("/") or "/"), reverse=True)
+        return sorted(self.path_mappings, key=lambda m: len(collapse_sandbox_path_segments(m.container_path)), reverse=True)
 
     @cached_property
     def _mappings_by_local_specificity(self) -> list[PathMapping]:
@@ -632,10 +663,10 @@ class LocalSandbox(Sandbox):
         return False
 
     def _find_path_mapping(self, path: str) -> tuple[PathMapping, str] | None:
-        path_str = str(path)
+        path_str = collapse_sandbox_path_segments(str(path))
 
         for mapping in self._mappings_by_container_specificity:
-            container_path = mapping.container_path.rstrip("/") or "/"
+            container_path = collapse_sandbox_path_segments(mapping.container_path)
             if container_path == "/":
                 if path_str.startswith("/"):
                     return mapping, path_str.lstrip("/")
@@ -646,6 +677,17 @@ class LocalSandbox(Sandbox):
                 return mapping, relative
 
         return None
+
+    def _resolve_mapping_target(self, mapping: PathMapping, relative: str, original_path: str) -> ResolvedPath:
+        local_root = self._resolved_local_paths[mapping]
+        resolved_path = os.path.realpath(os.path.join(local_root, relative)) if relative else local_root
+        try:
+            inside_root = os.path.normcase(os.path.commonpath([local_root, resolved_path])) == os.path.normcase(local_root)
+        except ValueError:
+            inside_root = False
+        if not inside_root:
+            raise PermissionError(errno.EACCES, "Access denied: path escapes mounted directory", original_path)
+        return ResolvedPath(resolved_path, mapping)
 
     def _resolve_path_with_mapping(self, path: str) -> ResolvedPath:
         """
@@ -664,16 +706,22 @@ class LocalSandbox(Sandbox):
             return ResolvedPath(path_str, None)
 
         mapping, relative = mapping_match
-        local_root = self._resolved_local_paths[mapping]
-        resolved_path = os.path.realpath(os.path.join(local_root, relative)) if relative else local_root
-        try:
-            inside_root = os.path.normcase(os.path.commonpath([local_root, resolved_path])) == os.path.normcase(local_root)
-        except ValueError:
-            inside_root = False
-        if not inside_root:
-            raise PermissionError(errno.EACCES, "Access denied: path escapes mounted directory", path_str)
+        resolved = self._resolve_mapping_target(mapping, relative, path_str)
 
-        return ResolvedPath(resolved_path, mapping)
+        # When a relative ``..`` stays within a parent mount's host tree, the
+        # lexically normalized virtual path can still land inside a more
+        # specific nested mount (e.g. ``/data/sub/../protected/file.txt``).
+        # Re-resolve against that nested mount so its root and read_only flag
+        # stay authoritative, while preserving POSIX literal backslashes.
+        if relative and ".." in relative.split("/"):
+            lexical = posixpath.normpath(collapse_sandbox_path_segments(path_str))
+            if lexical.startswith("//"):
+                lexical = "/" + lexical.lstrip("/")
+            normalized_match = self._find_path_mapping(lexical)
+            if normalized_match is not None and normalized_match[0] != mapping:
+                return self._resolve_mapping_target(normalized_match[0], normalized_match[1], path_str)
+
+        return resolved
 
     def _resolve_path(self, path: str) -> str:
         return self._resolve_path_with_mapping(path).path
@@ -747,7 +795,10 @@ class LocalSandbox(Sandbox):
                 # portion (native-separated on Windows) is normalized to
                 # forward slashes before being spliced in.
                 relative = local_path[len(local_path_resolved) :].lstrip(os.sep).replace(os.sep, "/")
-                return f"{mapping.container_path}/{relative}" if relative else mapping.container_path
+                container_path = collapse_sandbox_path_segments(mapping.container_path)
+                if relative:
+                    return f"/{relative}" if container_path == "/" else f"{container_path}/{relative}"
+                return container_path
         return None
 
     def _reverse_resolve_paths_in_output(self, output: str) -> str:
@@ -1281,13 +1332,15 @@ class LocalSandbox(Sandbox):
 
     def list_dir(self, path: str, max_depth=2) -> list[str]:
         resolved_path = self._resolve_path(path)
-        container_path = path.rstrip("/")
+        container_path = collapse_sandbox_path_segments(path)
+        container_prefix = "/" if container_path == "/" else container_path + "/"
         virtual_children: list[PathMapping] = []
         for mapping in self.path_mappings:
-            if not mapping.container_path.startswith(container_path + "/"):
+            mapping_container = collapse_sandbox_path_segments(mapping.container_path)
+            if mapping_container == container_path or not mapping_container.startswith(container_prefix):
                 continue
-            child_rel = mapping.container_path[len(container_path) + 1 :]
-            if "/" in child_rel:
+            child_rel = mapping_container[len(container_prefix) :]
+            if not child_rel or "/" in child_rel:
                 continue
             try:
                 if os.path.isdir(self._resolved_local_paths[mapping]):
@@ -1336,8 +1389,9 @@ class LocalSandbox(Sandbox):
             # never match, so an already-listed mount (the common case: real
             # nested workspace/uploads/outputs subdirectories under
             # /mnt/user-data) would be appended a second time.
-            if mapping.container_path.rstrip("/") not in existing_dirs:
-                result.append(f"{mapping.container_path}/")
+            mapping_container = collapse_sandbox_path_segments(mapping.container_path)
+            if mapping_container not in existing_dirs:
+                result.append(f"{mapping_container}/")
 
         return sorted(result)
 
@@ -1460,12 +1514,14 @@ class LocalSandbox(Sandbox):
         """
         if self._find_path_mapping(path) is not None:
             return None
-        prefix = path.rstrip("/") + "/"
+        normalized_parent = collapse_sandbox_path_segments(path)
+        prefix = "/" if normalized_parent == "/" else normalized_parent + "/"
         mounts = None
         for mapping in self.path_mappings:
-            if not mapping.container_path.startswith(prefix):
+            mapping_container = collapse_sandbox_path_segments(mapping.container_path)
+            if mapping_container == normalized_parent or not mapping_container.startswith(prefix):
                 continue
-            child = mapping.container_path[len(prefix) :]
+            child = mapping_container[len(prefix) :]
             if not child or "/" in child:
                 continue
             if mounts is None:
@@ -1498,9 +1554,11 @@ class LocalSandbox(Sandbox):
         try:
             mounts = self._virtual_search_mounts(path)
             if mounts is not None:
+                normalized_parent = collapse_sandbox_path_segments(path)
+                parent_prefix = "" if normalized_parent == "/" else normalized_parent
                 results = []
                 for child, root in mounts:
-                    virtual_dir = f"{path.rstrip('/')}/{child}"
+                    virtual_dir = f"{parent_prefix}/{child}"
                     if include_dirs and path_matches(pattern, child):
                         results.append(virtual_dir)
                     if len(results) <= max_results:
@@ -1541,7 +1599,12 @@ class LocalSandbox(Sandbox):
         (``cache -> data``) would name a different file (``data:old.txt``).
         """
         for mapping in self._mappings_by_local_specificity:
-            line = replace_output_path_matches(line, self._resolved_local_paths[mapping], mapping.container_path, separator_agnostic=True)
+            line = replace_output_path_matches(
+                line,
+                self._resolved_local_paths[mapping],
+                collapse_sandbox_path_segments(mapping.container_path),
+                separator_agnostic=True,
+            )
         return line
 
     def grep(
@@ -1558,6 +1621,8 @@ class LocalSandbox(Sandbox):
         try:
             mounts = self._virtual_search_mounts(path)
             if mounts is not None:
+                normalized_parent = collapse_sandbox_path_segments(path)
+                parent_prefix = "" if normalized_parent == "/" else normalized_parent
                 results = []
                 for child, root in mounts:
                     matches, _ = find_grep_matches(
@@ -1571,7 +1636,7 @@ class LocalSandbox(Sandbox):
                         user_data=user_data,
                         display_line=self._grep_line_with_virtual_paths,
                     )
-                    results.extend(GrepMatch(path=f"{path.rstrip('/')}/{child}/{Path(match.path).relative_to(root).as_posix()}", line_number=match.line_number, line=match.line) for match in matches)
+                    results.extend(GrepMatch(path=f"{parent_prefix}/{child}/{Path(match.path).relative_to(root).as_posix()}", line_number=match.line_number, line=match.line) for match in matches)
                     if len(results) > max_results:
                         return results[:max_results], True
                 return results, False

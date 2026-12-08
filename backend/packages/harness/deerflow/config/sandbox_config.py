@@ -1,6 +1,7 @@
 import ipaddress
 import logging
 import math
+import os
 import re
 from typing import Literal
 from urllib.parse import parse_qs, urlsplit
@@ -8,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from deerflow.config._boolean_guards import reject_boolean
+from deerflow.config.paths import collapse_sandbox_path_segments
 
 logger = logging.getLogger(__name__)
 
@@ -28,17 +30,20 @@ def is_local_sandbox_use(use: str) -> bool:
 
 
 def normalize_container_path(value: str) -> str:
-    """Strip trailing slashes from a container mount/virtual path.
+    """Normalize a container mount/virtual path with the same rules as sandbox resolution.
 
-    LocalSandboxProvider normalizes when building path mappings, but the tool
-    path gates compare the configured value as-is; one spelling at config load
-    keeps both layers in agreement. An empty result (the container root or a
-    blank value) cannot be expressed in the gates and is rejected instead.
+    Collapses redundant separators and ``.`` segments (treating ``\\`` as a
+    separator only on Windows, matching :func:`collapse_sandbox_path_segments`)
+    so config validation, provider mount setup, tool gates, and ``LocalSandbox``
+    resolution always agree on one spelling. Rejects empty values, the container
+    root, and ``..`` traversal segments.
     """
-    normalized = value.rstrip("/")
-    if not normalized:
+    collapsed = collapse_sandbox_path_segments(value)
+    if not collapsed or collapsed in {"/", "."}:
         raise ValueError("container_path must be a non-empty mount point below the container root")
-    return normalized
+    if ".." in collapsed.split("/"):
+        raise ValueError("container_path must not contain '..' path traversal segments")
+    return collapsed
 
 
 class SandboxNetworkConfig(BaseModel):
@@ -462,5 +467,17 @@ class SandboxConfig(BaseModel):
             "The provisioner rejects all /api/* requests when the key is unset or mismatched."
         ),
     )
+
+    @model_validator(mode="after")
+    def _reject_conflicting_mounts(self) -> "SandboxConfig":
+        seen: dict[str, str] = {}
+        for mount in self.mounts:
+            key = normalize_container_path(mount.container_path)
+            resolved_host = os.path.normcase(os.path.realpath(mount.host_path))
+            existing = seen.get(key)
+            if existing is not None and existing != resolved_host:
+                raise ValueError(f"Conflicting sandbox mounts for container_path '{key}': points to different host directories")
+            seen[key] = resolved_host
+        return self
 
     model_config = ConfigDict(extra="allow")

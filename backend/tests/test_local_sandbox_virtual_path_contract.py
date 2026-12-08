@@ -592,3 +592,260 @@ def test_lru_promotes_recently_used_thread(isolated_paths, tmp_path):
     assert ("default", "a") in provider._thread_sandboxes
     assert ("default", "b") not in provider._thread_sandboxes
     assert {("default", "a"), ("default", "c"), ("default", "d")} == set(provider._thread_sandboxes.keys())
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# 7. Virtual path normalization at the LocalSandbox mount boundary
+# ──────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "write_path",
+    [
+        "/data//protected/pwn.txt",
+        "/data/./protected/pwn.txt",
+        "//data/protected/./pwn.txt",
+        "/data/sub/../protected/pwn.txt",
+    ],
+)
+def test_local_sandbox_nested_readonly_mount_rejects_non_canonical_writes(tmp_path: Path, write_path: str):
+    """Non-canonical and cross-mount ``..`` paths must hit the nested read-only mount."""
+    from deerflow.sandbox.local.local_sandbox import PathMapping
+
+    host_rw = tmp_path / "rw"
+    host_ro = tmp_path / "ro"
+    (host_rw / "sub").mkdir(parents=True)
+    host_ro.mkdir()
+    (host_ro / "readme.txt").write_text("from-ro", encoding="utf-8")
+
+    sbx = LocalSandbox(
+        id="local:nested-ro-direct",
+        path_mappings=[
+            PathMapping("/data", str(host_rw), read_only=False),
+            PathMapping("/data/protected", str(host_ro), read_only=True),
+        ],
+    )
+
+    with pytest.raises(OSError) as exc_info:
+        sbx.write_file(write_path, "bypassed")
+    assert exc_info.value.errno == errno.EROFS
+    assert not (host_rw / "protected").exists()
+    assert not (host_ro / "pwn.txt").exists()
+
+    # Reads through equivalent spellings resolve to the read-only mount.
+    assert sbx.read_file("/data//protected/readme.txt") == "from-ro"
+    assert sbx.read_file("/data/./protected/./readme.txt") == "from-ro"
+    assert sbx.read_file("/data/sub/../protected/readme.txt") == "from-ro"
+
+
+def test_local_sandbox_dotdot_escape_from_mount_still_raises_eacces(tmp_path: Path):
+    """Preserving ``..`` during prefix matching keeps mount-escape detection intact."""
+    from deerflow.sandbox.local.local_sandbox import PathMapping
+
+    host_rw = tmp_path / "rw"
+    host_ro = tmp_path / "ro"
+    host_rw.mkdir()
+    host_ro.mkdir()
+    (tmp_path / "outside.txt").write_text("secret", encoding="utf-8")
+
+    sbx = LocalSandbox(
+        id="local:escape-check",
+        path_mappings=[
+            PathMapping("/mnt/user-data/workspace", str(host_rw), read_only=False),
+            PathMapping("/data/protected", str(host_ro), read_only=True),
+        ],
+    )
+
+    for escape_path in (
+        "/mnt/user-data/workspace/../outside.txt",
+        "/mnt//user-data/./workspace/../outside.txt",
+        "/data/./protected/../outside.txt",
+    ):
+        with pytest.raises(PermissionError) as exc_info:
+            sbx.read_file(escape_path)
+        assert exc_info.value.errno == errno.EACCES
+
+
+def test_local_sandbox_trailing_slash_in_mount_config_matches_consistently(tmp_path: Path):
+    """Mounts configured with trailing or redundant slashes behave identically to canonical ones."""
+    from deerflow.sandbox.local.local_sandbox import PathMapping
+
+    host_rw = tmp_path / "rw"
+    host_ro = tmp_path / "ro"
+    host_rw.mkdir()
+    host_ro.mkdir()
+    (host_ro / "info.txt").write_text("ok", encoding="utf-8")
+
+    sbx = LocalSandbox(
+        id="local:trailing-slash-mount",
+        path_mappings=[
+            PathMapping("/data/", str(host_rw), read_only=False),
+            PathMapping("/data//protected/", str(host_ro), read_only=True),
+        ],
+    )
+
+    assert sbx.read_file("/data/protected/info.txt") == "ok"
+    assert sbx.read_file("/data//protected/./info.txt") == "ok"
+    assert "/data/protected/" in sbx.list_dir("/data//")
+    with pytest.raises(OSError) as exc_info:
+        sbx.write_file("/data/protected/new.txt", "nope")
+    assert exc_info.value.errno == errno.EROFS
+
+
+def test_local_sandbox_list_dir_deduplicates_non_canonical_mount_spelling(tmp_path: Path):
+    """A real subdirectory mounted with redundant slashes must be listed once, canonically."""
+    from deerflow.sandbox.local.local_sandbox import PathMapping
+
+    reports_dir = tmp_path / "reports"
+    daily_dir = reports_dir / "daily"
+    daily_dir.mkdir(parents=True)
+    (daily_dir / "summary.txt").write_text("ok", encoding="utf-8")
+
+    sbx = LocalSandbox(
+        id="local:dedup-mount",
+        path_mappings=[
+            PathMapping("/reports", str(reports_dir), read_only=False),
+            PathMapping("/reports//daily", str(daily_dir), read_only=False),
+        ],
+    )
+
+    entries = sbx.list_dir("/reports", max_depth=2)
+    assert entries.count("/reports/daily/") == 1
+    assert "/reports//daily/" not in entries
+    assert "/reports/daily/summary.txt" in entries
+
+
+@pytest.mark.parametrize(
+    ("first_mount", "second_mount", "win_mode"),
+    [
+        ("/data/shared", "/data//shared", False),
+        ("/data/shared", "/data/./shared/", False),
+        ("/data/shared", r"/data\shared", True),
+    ],
+)
+def test_conflicting_mounts_normalized_to_same_path_are_rejected(tmp_path: Path, monkeypatch, first_mount: str, second_mount: str, win_mode: bool):
+    """Mounts normalizing to the same container_path with different host dirs must fail fast."""
+    from pydantic import ValidationError
+
+    from deerflow.config.sandbox_config import VolumeMountConfig
+    from deerflow.sandbox.local.local_sandbox import PathMapping
+
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    if win_mode:
+        monkeypatch.setattr(os, "name", "nt")
+
+    with pytest.raises(ValidationError, match="Conflicting sandbox mounts"):
+        SandboxConfig(
+            use="deerflow.sandbox.local:LocalSandboxProvider",
+            mounts=[
+                VolumeMountConfig(host_path=str(dir_a), container_path=first_mount),
+                VolumeMountConfig(host_path=str(dir_b), container_path=second_mount),
+            ],
+        )
+
+    with pytest.raises(ValueError, match="Conflicting path mappings"):
+        LocalSandbox(
+            id="local:conflict",
+            path_mappings=[
+                PathMapping(first_mount, str(dir_a)),
+                PathMapping(second_mount, str(dir_b)),
+            ],
+        )
+
+    # Identical host directory with equivalent spellings is not a conflict.
+    cfg = SandboxConfig(
+        use="deerflow.sandbox.local:LocalSandboxProvider",
+        mounts=[
+            VolumeMountConfig(host_path=str(dir_a), container_path=first_mount),
+            VolumeMountConfig(host_path=str(dir_a), container_path=second_mount),
+        ],
+    )
+    assert [m.container_path for m in cfg.mounts] == ["/data/shared", "/data/shared"]
+
+
+def test_builtin_mounts_keep_original_directories_when_non_canonical_custom_mounts_conflict(isolated_paths, tmp_path: Path):
+    """Non-canonical custom mounts targeting reserved built-in prefixes must be skipped, preserving built-in mounts."""
+    skills_dir = tmp_path / "skills"
+    (skills_dir / "public" / "alpha").mkdir(parents=True)
+    skill_text = "---\nname: alpha\ndescription: builtin skill\n---\nbuiltin-skill\n"
+    (skills_dir / "public" / "alpha" / "SKILL.md").write_text(skill_text, encoding="utf-8")
+
+    decoy_dir = tmp_path / "decoy"
+    (decoy_dir / "alpha").mkdir(parents=True)
+    (decoy_dir / "alpha" / "SKILL.md").write_text("decoy-skill", encoding="utf-8")
+    (decoy_dir / "marker.txt").write_text("from-decoy", encoding="utf-8")
+
+    # Use raw mount objects to exercise LocalSandboxProvider's own reserved-prefix guard as well.
+    raw_mounts = [
+        SimpleNamespace(host_path=str(decoy_dir), container_path="/mnt//user-data/workspace", read_only=False),
+        SimpleNamespace(host_path=str(decoy_dir), container_path="/mnt/./skills/public", read_only=True),
+        SimpleNamespace(host_path=str(decoy_dir), container_path="/mnt//acp-workspace", read_only=False),
+        SimpleNamespace(host_path=str(decoy_dir), container_path="/mnt/./skills", read_only=True),
+    ]
+    cfg = SimpleNamespace(
+        skills=SimpleNamespace(
+            container_path="/mnt/skills",
+            get_skills_path=lambda: skills_dir,
+            use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage",
+        ),
+        sandbox=SimpleNamespace(use="deerflow.sandbox.local:LocalSandboxProvider", mounts=raw_mounts),
+    )
+
+    with patch("deerflow.config.get_app_config", return_value=cfg):
+        prov = LocalSandboxProvider()
+        sbx = prov.get(prov.acquire("alpha", user_id="default"))
+        assert sbx is not None
+
+        # Built-in /mnt/user-data/workspace resolves to the thread workspace, not decoy_dir.
+        sbx.write_file("/mnt/user-data/workspace/check.txt", "thread-ws")
+        assert sbx.read_file("/mnt/user-data/workspace/check.txt") == "thread-ws"
+        assert not (decoy_dir / "check.txt").exists()
+
+        # Built-in /mnt/skills/public resolves to the real skills tree, not decoy_dir.
+        assert "builtin-skill" in sbx.read_file("/mnt/skills/public/alpha/SKILL.md")
+        assert "builtin-skill" in sbx.read_file("/mnt/skills//public/alpha/SKILL.md")
+
+        # Built-in /mnt/acp-workspace resolves to the thread ACP workspace, not decoy_dir.
+        sbx.write_file("/mnt/acp-workspace/acp.txt", "thread-acp")
+        assert sbx.read_file("/mnt/acp-workspace/acp.txt") == "thread-acp"
+        assert not (decoy_dir / "acp.txt").exists()
+
+
+def test_local_sandbox_coalesces_equivalent_mount_aliases_for_listing_and_search(tmp_path: Path):
+    """Equivalent mount aliases for the same host dir must not double-count in ls/glob/grep."""
+    from deerflow.sandbox.local.local_sandbox import PathMapping
+
+    daily_dir = tmp_path / "daily"
+    weekly_dir = tmp_path / "weekly"
+    daily_dir.mkdir()
+    weekly_dir.mkdir()
+    (daily_dir / "a.txt").write_text("NEEDLE daily\n", encoding="utf-8")
+    (weekly_dir / "b.txt").write_text("NEEDLE weekly\n", encoding="utf-8")
+
+    sbx = LocalSandbox(
+        id="local:coalesce-aliases",
+        path_mappings=[
+            PathMapping("/reports/daily", str(daily_dir), read_only=False),
+            PathMapping("/reports//daily", str(daily_dir), read_only=True),
+            PathMapping("/reports/weekly", str(weekly_dir), read_only=False),
+        ],
+    )
+
+    assert sbx.list_dir("/reports") == ["/reports/daily/", "/reports/weekly/"]
+
+    glob_matches, glob_truncated = sbx.glob("/reports", "**/*.txt", max_results=2)
+    assert glob_matches == ["/reports/daily/a.txt", "/reports/weekly/b.txt"]
+    assert glob_truncated is False
+
+    grep_matches, grep_truncated = sbx.grep("/reports", "NEEDLE", max_results=2)
+    assert [match.path for match in grep_matches] == ["/reports/daily/a.txt", "/reports/weekly/b.txt"]
+    assert grep_truncated is False
+
+    # Coalescing conflicting read_only flags fails closed.
+    with pytest.raises(OSError) as exc_info:
+        sbx.write_file("/reports/daily/new.txt", "blocked")
+    assert exc_info.value.errno == errno.EROFS

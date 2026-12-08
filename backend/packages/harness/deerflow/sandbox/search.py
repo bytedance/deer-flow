@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
+from deerflow.config.paths import collapse_sandbox_path_segments as collapse_sandbox_path_segments
 
 # Repository noise: version-control metadata, dependency trees, build output
 # and editor scratch. These names are machinery, never user content.
