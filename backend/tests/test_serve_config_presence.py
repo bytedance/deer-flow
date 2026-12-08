@@ -336,6 +336,7 @@ exit 1
         "UV_EXTRAS",
         "UV_PROJECT",
         "UV_PROJECT_ENVIRONMENT",
+        "PYTHON_DOTENV_DISABLED",
         "BASH_ENV",
         "ENV",
     ):
@@ -344,12 +345,15 @@ exit 1
     sync_log = tmp_path / "sync.log"
     event_log = tmp_path / "events.log"
     sync_sentinel = tmp_path / "synced"
+    empty_env = tmp_path / "empty.env"
+    empty_env.write_text("", encoding="utf-8")
     env.update(
         TEST_PYTHON=Path(sys.executable).as_posix(),
         TEST_UV_BIN=uv_bin.as_posix(),
         TEST_SYNC_LOG=sync_log.as_posix(),
         TEST_EVENT_LOG=event_log.as_posix(),
         TEST_SYNC_SENTINEL=sync_sentinel.as_posix(),
+        DEER_FLOW_ENV_FILE=empty_env.as_posix(),
         DEER_FLOW_HOME=(tmp_path / "runtime").as_posix(),
         DEER_FLOW_PROJECT_ROOT=checkout.as_posix(),
     )
