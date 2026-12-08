@@ -14,6 +14,7 @@ Leaf families:
 - ``file:<path> json-valid`` — explicit UTF-8 JSON syntax check, capped at 50,000 bytes.
   Read up to the cap plus one byte and verify completeness; oversize, truncated reads
   and parser resource limits remain UNVERIFIED. Reject NaN/Infinity; no schema or semantic validation.
+- ``file:<path> markdown-headings:[...]`` requires exact ATX heading text in bounded UTF-8 Markdown.
 - ``file:<path> json-keys:[...]`` — require exact top-level keys in a bounded JSON object.
 - ``file:<path> exists`` / ``file:<path> non-empty`` — read through
   ``read_current_file_content`` (the ``ReadBeforeWriteMiddleware``
@@ -79,6 +80,8 @@ import unicodedata
 from collections.abc import Callable, Mapping
 from typing import Any, Literal, TypedDict
 
+from markdown_it import MarkdownIt
+
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, normalize_acceptance_criteria
 
@@ -102,7 +105,7 @@ _PROVIDER_ERROR_PREFIX = "Error:"
 _FILE_LEAF_RE = re.compile(r"^file:(?P<path>.+?)\s+(?P<mode>exists|non-empty)$", re.IGNORECASE)
 _JSON_FILE_LEAF_RE = re.compile(r"^file:(?P<path>.+?)\s+json-valid$", re.IGNORECASE)
 _FILE_NAME_LIST_LEAF_RE = re.compile(
-    r"^file:(?P<path>[^\r\n]+?)\s+(?P<op>json-keys|csv-columns):(?P<payload>[\s\S]*)$",
+    r"^file:(?P<path>[^\r\n]+?)\s+(?P<op>json-keys|csv-columns|markdown-headings):(?P<payload>[\s\S]*)$",
     re.IGNORECASE,
 )
 _FILE_WRITTEN_RE = re.compile(r"^file_written:(?P<path>.+)$", re.IGNORECASE)
@@ -288,7 +291,7 @@ _TEST_FAIL_SHAPE_RE = re.compile(
 
 class AcceptanceLeaf(TypedDict):
     criterion: str  # original criterion text (bounded)
-    family: str  # file_exists | file_non_empty | file_json_valid | file_json_keys | file_csv_columns | file_written | tests_passed | undecidable
+    family: str  # file_exists | file_non_empty | file_json_valid | file_json_keys | file_csv_columns | file_markdown_headings | file_written | tests_passed | undecidable
     checked: bool  # a deterministic check ran
     holds: bool  # checked AND the condition holds; always False when unchecked
     detail: str  # short evidence note (bounded)
@@ -308,6 +311,16 @@ def parse_file_criterion(criterion: str) -> tuple[str, str] | None:
     Keep admission on the same Unicode-aware patterns as the checker so no
     recognized spelling can fall through to an unowned lazy acquisition.
     """
+    # A malformed name-list payload may end with a bare file mode.
+    name_list_match = _FILE_NAME_LIST_LEAF_RE.match(criterion)
+    if name_list_match is not None:
+        op = name_list_match.group("op").lower()
+        if op == "json-keys":
+            return "file_json_keys", name_list_match.group("path")
+        if op == "markdown-headings":
+            return "file_markdown_headings", name_list_match.group("path")
+        if name_list_match.group("payload"):
+            return "file_csv_columns", name_list_match.group("path")
     file_match = _FILE_LEAF_RE.match(criterion)
     if file_match is not None:
         family = "file_exists" if file_match.group("mode").lower() == "exists" else "file_non_empty"
@@ -315,13 +328,6 @@ def parse_file_criterion(criterion: str) -> tuple[str, str] | None:
     json_match = _JSON_FILE_LEAF_RE.match(criterion)
     if json_match is not None:
         return "file_json_valid", json_match.group("path")
-    name_list_match = _FILE_NAME_LIST_LEAF_RE.match(criterion)
-    if name_list_match is not None:
-        op = name_list_match.group("op").lower()
-        if op == "json-keys":
-            return "file_json_keys", name_list_match.group("path")
-        if name_list_match.group("payload"):
-            return "file_csv_columns", name_list_match.group("path")
     written_match = _FILE_WRITTEN_RE.match(criterion)
     if written_match is not None:
         return "file_written", written_match.group("path")
@@ -654,24 +660,41 @@ def _reject_json_constant(value: str) -> None:
     raise _NonStandardJSONConstant(value)
 
 
-def _check_json_file(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_data: Mapping[str, Any] | None, probed_size: int, *, required_keys: list[str] | None = None, admission_denied: bool | None = None) -> AcceptanceLeaf:
-    """Check complete bounded UTF-8 JSON and optionally require object keys."""
+def _read_complete_bounded_file(
+    base: AcceptanceLeaf,
+    runtime: Any,
+    resolved: str,
+    thread_data: Mapping[str, Any] | None,
+    probed_size: int,
+    *,
+    file_type: str,
+    admission_denied: bool | None,
+) -> bytes | None:
+    """Read a complete file within the cap or record why the bytes are unavailable."""
     from deerflow.sandbox.exceptions import SandboxError, SandboxFileNotFoundError
 
     if probed_size > _FILE_CONTENT_READ_CAP_BYTES:
-        base["detail"] = f"JSON file exceeds {_FILE_CONTENT_READ_CAP_BYTES}-byte read cap; content not read"
-        return base
+        base["detail"] = f"{file_type} file exceeds {_FILE_CONTENT_READ_CAP_BYTES}-byte read cap; content not read"
+        return None
     try:
         content = _read_bounded_file_content(runtime, resolved, thread_data, admission_denied=admission_denied)
     except (FileNotFoundError, SandboxFileNotFoundError):
         base["checked"] = True
         base["detail"] = "file does not exist"
-        return base
+        return None
     except (OSError, SandboxError):
-        base["detail"] = "bounded JSON read failed"
-        return base
+        base["detail"] = f"bounded {file_type} read failed"
+        return None
     if content is None or len(content) > _FILE_CONTENT_READ_CAP_BYTES or len(content) != probed_size:
-        base["detail"] = "complete JSON content unavailable within the read cap"
+        base["detail"] = f"complete {file_type} content unavailable within the read cap"
+        return None
+    return content
+
+
+def _check_json_file(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_data: Mapping[str, Any] | None, probed_size: int, *, required_keys: list[str] | None = None, admission_denied: bool | None = None) -> AcceptanceLeaf:
+    """Check complete bounded UTF-8 JSON and optionally require object keys."""
+    content = _read_complete_bounded_file(base, runtime, resolved, thread_data, probed_size, file_type="JSON", admission_denied=admission_denied)
+    if content is None:
         return base
     try:
         # Validate numeric syntax without converting large integers or overflowing floating-point values.
@@ -697,6 +720,61 @@ def _check_json_file(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_d
 
     base["holds"] = True
     base["detail"] = f"valid JSON syntax, {len(content)} bytes; no schema validation"
+    return base
+
+
+def _extract_markdown_atx_headings(text: str) -> set[str] | None:
+    """Return literal ATX headings, or None if the block scan hit its nesting limit."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if lines[0].rstrip(" \t") == "---":
+        for index in range(1, len(lines)):
+            if lines[index].rstrip(" \t") in ("---", "..."):
+                lines = lines[index + 1 :]
+                break
+
+    # Block rules distinguish actual headings from text in lists, code and HTML.
+    # Skip inline parsing and read the source line to preserve literal text.
+    parser = MarkdownIt("commonmark")
+    tokens = parser.block.parse("\n".join(lines), parser, {}, []) or []
+    headings: set[str] = set()
+    for token in tokens:
+        if token.type in ("list_item_open", "blockquote_open") and token.level + 1 >= parser.options.maxNesting:
+            # The tokenizer can skip the rest of the input at the nesting limit.
+            return None
+        if token.type != "heading_open" or not token.markup.startswith("#") or token.map is None:
+            continue
+        line = lines[token.map[0]]
+        unindented = line.lstrip(" ")
+        if len(line) - len(unindented) > 3 or not unindented.startswith("#"):
+            continue
+        heading = unindented.lstrip("#").strip(" \t")
+        before_closer = heading.rstrip("#")
+        if before_closer:
+            headings.add(before_closer.rstrip(" \t") if before_closer.endswith((" ", "\t")) else heading)
+    return headings
+
+
+def _check_markdown_headings(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_data: Mapping[str, Any] | None, probed_size: int, required_headings: list[str], *, admission_denied: bool | None = None) -> AcceptanceLeaf:
+    content = _read_complete_bounded_file(base, runtime, resolved, thread_data, probed_size, file_type="Markdown", admission_denied=admission_denied)
+    if content is None:
+        return base
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        base["checked"] = True
+        base["detail"] = "invalid UTF-8 Markdown file"
+        return base
+    headings = _extract_markdown_atx_headings(text)
+    if headings is None:
+        base["detail"] = "Markdown block nesting limit reached; headings unverified"
+        return base
+    base["checked"] = True
+    missing = sorted(set(required_headings) - headings)
+    if missing:
+        base["detail"] = f"Markdown file is missing required headings: {json.dumps(missing, ensure_ascii=False)}"
+    else:
+        base["holds"] = True
+        base["detail"] = f"Markdown file contains all {len(required_headings)} required headings, {len(content)} bytes"
     return base
 
 
@@ -808,6 +886,7 @@ def _check_file_leaf(
     readable_prober: Callable[[Any, str, Mapping[str, Any] | None], bool | None],
     csv_columns: list[str] | None = None,
     json_keys: list[str] | None = None,
+    markdown_headings: list[str] | None = None,
     admission_denied: bool | None = None,
 ) -> AcceptanceLeaf:
     """Check one file criterion.
@@ -831,6 +910,9 @@ def _check_file_leaf(
         return base
     if family == "file_json_keys" and json_keys is None:
         base["detail"] = "json-keys requires a nonempty JSON array of unique nonempty strings"
+        return base
+    if family == "file_markdown_headings" and markdown_headings is None:
+        base["detail"] = "markdown-headings requires a nonempty JSON array of unique nonempty strings"
         return base
     if admission_denied is True:
         base["detail"] = "sandbox access denied; file unverified"
@@ -870,6 +952,8 @@ def _check_file_leaf(
         return _check_csv_header(base, runtime, resolved, thread_data, probed_size, csv_columns, admission_denied=admission_denied)
     if family in ("file_json_valid", "file_json_keys"):
         return _check_json_file(base, runtime, resolved, thread_data, probed_size, required_keys=json_keys, admission_denied=admission_denied)
+    if family == "file_markdown_headings" and markdown_headings is not None:
+        return _check_markdown_headings(base, runtime, resolved, thread_data, probed_size, markdown_headings, admission_denied=admission_denied)
     if probed_size > _FILE_CONTENT_READ_CAP_BYTES:
         # Large deliverable: the size probe proved the file exists, is
         # regular, and is non-empty (size > cap > 0) — answering the
@@ -2263,6 +2347,7 @@ def check_acceptance_criteria(
                 readable_prober=readable_prober,
                 csv_columns=_parse_required_names(criterion, "csv-columns") if family == "file_csv_columns" else None,
                 json_keys=_parse_required_names(criterion, "json-keys") if family == "file_json_keys" else None,
+                markdown_headings=_parse_required_names(criterion, "markdown-headings") if family == "file_markdown_headings" else None,
                 admission_denied=admission_denied,
             )
         elif tests_match is not None:
