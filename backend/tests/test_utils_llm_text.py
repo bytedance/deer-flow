@@ -18,18 +18,28 @@ from deerflow.utils.llm_text import (
 )
 
 
+@pytest.mark.parametrize("fence", ["```", "~~~"])
 @pytest.mark.parametrize("language", ["json", "JSON", ""])
 @pytest.mark.parametrize("line_ending", ["\n", "\r\n"])
-def test_decode_json_payload_accepts_a_complete_fence_after_citations(language: str, line_ending: str) -> None:
-    text = line_ending.join(("Source [1].", f"  ```{language}\t", "", '{"satisfied": true}', "  ```\t", "See [2]."))
+def test_decode_json_payload_accepts_a_complete_fence_after_citations(fence: str, language: str, line_ending: str) -> None:
+    text = line_ending.join(("Source [1].", f"  {fence}{language}\t", "", '{"satisfied": true}', f"  {fence}\t", "See [2]."))
 
     assert decode_json_payload(text) == {"satisfied": True}
 
 
-def test_decode_json_payload_handles_many_unterminated_fences(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("language", ["json", "JSON", ""])
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"])
+def test_decode_json_payload_accepts_tilde_fence_after_bracketed_prose(language: str, line_ending: str) -> None:
+    text = line_ending.join(("Explanation [not JSON].", "", f"~~~{language}", '{"result": "success"}', "~~~"))
+
+    assert decode_json_payload(text) == {"result": "success"}
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_decode_json_payload_handles_many_unterminated_fences(monkeypatch: pytest.MonkeyPatch, fence: str) -> None:
     fence_body_pattern = Mock(wraps=llm_text._JSON_FENCE_BODY_RE)
     monkeypatch.setattr(llm_text, "_JSON_FENCE_BODY_RE", fence_body_pattern)
-    text = '["Q1"]\n' + "```json\n{\n" * 12_000
+    text = '["Q1"]\n' + f"{fence}json\n{{\n" * 12_000
 
     assert decode_json_payload(text) == ["Q1"]
     assert fence_body_pattern.match.call_count == 1
@@ -79,6 +89,24 @@ def test_decode_json_payload_keeps_shorter_fences_inside_code() -> None:
     assert decode_json_payload(text) == {"satisfied": True}
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        '~~~~text\n~~~\n```\n[not JSON]\n~~~~\n~~~json\n{"satisfied": true}\n~~~',
+        '```text\n~~~\n[not JSON]\n```\n~~~json\n{"satisfied": true}\n~~~',
+    ],
+)
+def test_decode_json_payload_keeps_shorter_and_mismatched_fences_inside_code(text: str) -> None:
+    assert decode_json_payload(text) == {"satisfied": True}
+
+
+def test_decode_json_payload_rejects_mismatched_tilde_and_backtick_fences() -> None:
+    text = 'Explanation [not JSON].\n\n~~~json\n{"result": "success"}\n```'
+
+    with pytest.raises(ValueError):
+        decode_json_payload(text)
+
+
 def test_decode_json_payload_preserves_array_before_parenthetical_prose() -> None:
     assert decode_json_payload('["Q1"](the answer is above)') == ["Q1"]
 
@@ -89,6 +117,7 @@ def test_decode_json_payload_preserves_array_before_parenthetical_prose() -> Non
         '{"satisfied": true}\nSee ["Test output"](report.txt).\n{"satisfied": false}',
         '{"satisfied": true}\n["A second answer"](explanation follows here)',
         '{"satisfied": true} - [ ] File the test report',
+        '{"satisfied": true}\n\n~~~json\n{"satisfied": false}\n~~~',
     ],
 )
 def test_decode_json_payload_rejects_an_extra_payload(text: str) -> None:

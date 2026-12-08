@@ -25,7 +25,7 @@ _JSON_PROSE_TOKEN_RE = re.compile(
 _JSON_CONTAINER_START_RE = re.compile(r'\{[ \t\r\n]*(?=["}])|\[[ \t\r\n]*(?=[\[\]{"0-9tfnNI-])')
 _MAX_EXTRA_JSON_CANDIDATE_CHECKS = 32
 _NUMERIC_CITATION_RE = re.compile(r"\[[0-9]+(?:[ \t]*,[ \t]*[0-9]+)*\]")
-_BACKTICK_FENCE_LINE_RE = re.compile(r"^[ \t]*(?P<delimiter>`{3,})(?P<info>[^`\r\n]*)\r?$", re.MULTILINE)
+_FENCE_LINE_RE = re.compile(r"^[ \t]*(?P<delimiter>`{3,}+(?=[^`\r\n]*\r?$)|~{3,}+)(?P<info>[^\r\n]*)\r?$", re.MULTILINE)
 _JSON_FENCE_BODY_RE = re.compile(r"\s*(?=[\[{])")
 
 
@@ -33,11 +33,11 @@ def _split_json_fence(text: str) -> tuple[str, tuple[str, str]] | None:
     """Split out the first complete JSON fence in one pass over delimiter lines."""
     opening: re.Match[str] | None = None
     body_start: int | None = None
-    for line in _BACKTICK_FENCE_LINE_RE.finditer(text):
+    for line in _FENCE_LINE_RE.finditer(text):
         info = line["info"].strip()
         if opening is not None:
             closing_width = line.end("delimiter") - line.start("delimiter")
-            if info or closing_width < opening.end("delimiter") - opening.start("delimiter"):
+            if info or text[line.start("delimiter")] != text[opening.start("delimiter")] or closing_width < opening.end("delimiter") - opening.start("delimiter"):
                 continue
             if body_start is not None:
                 return text[body_start : line.start()], (text[: opening.start()], text[line.end() :])
