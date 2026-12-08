@@ -779,7 +779,7 @@ def test_public_toggle_marker_publication_failure_is_500(shared_config, monkeypa
         response = client.put("/api/skills/public-skill", json={"enabled": False})
 
     assert response.status_code == 500, response.text
-    assert response.json()["detail"].startswith("Failed to update skill:")
+    assert response.json() == {"detail": "Failed to update skill."}
     assert missing not in response.text
     assert json.loads(shared_config.path.read_text(encoding="utf-8"))["skills"]["public-skill"]["enabled"] is False
 
