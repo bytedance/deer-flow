@@ -137,7 +137,7 @@ Run `make config-upgrade` to merge new fields into your config.
 ```
 
 - **Missing `config_version`** in your config is treated as version 0.
-- Run `make config-upgrade` to auto-merge missing fields (your existing values are preserved, a `.bak` backup is created). It upgrades the file the Gateway loads, resolved as in [Configuration Priority](#configuration-priority).
+- Run `make config-upgrade` to auto-merge missing fields (your existing values are preserved, a `.bak` backup is created). It upgrades the file the Gateway loads, resolved as in [Configuration Priority](#configuration-priority). It reuses the synced host backend environment (`uv run --no-sync`), so on a Docker-only checkout without `backend/.venv`, run `cd backend && uv sync --locked` first.
 - When changing the config schema, bump `config_version` in `config.example.yaml`.
 
 ## Configuration Sections

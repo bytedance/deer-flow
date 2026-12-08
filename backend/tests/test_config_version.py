@@ -933,4 +933,6 @@ def test_config_upgrade_fails_loudly_when_backend_environment_is_missing(tmp_pat
         UV_PROJECT_ENVIRONMENT=str(tmp_path / "missing-venv"),
     )
     assert result.returncode != 0
+    assert "cd backend && uv sync --locked" in result.stderr
+    assert "Traceback" not in result.stderr
     assert (checkout / "config.yaml").read_text(encoding="utf-8") == checkout_text
