@@ -1,5 +1,6 @@
 """Offline OAuth/MCP endpoints and isolated operator policy for auth tests."""
 
+import atexit
 import importlib.util
 import json
 import sys
@@ -137,11 +138,12 @@ def real_subagents(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
-    for name in ("deerflow.tools.builtins.task_tool", "deerflow.subagents.batch_service"):
-        target = importlib.import_module(name)
-        for attribute in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "force_cleanup_background_task", "get_background_task_result", "request_cancel_background_task", "run_on_isolated_subagent_loop"):
-            monkeypatch.setattr(target, attribute, getattr(module, attribute))
     try:
+        for name in ("deerflow.tools.builtins.task_tool", "deerflow.subagents.batch_service"):
+            target = importlib.import_module(name)
+            for attribute in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "force_cleanup_background_task", "get_background_task_result", "request_cancel_background_task", "run_on_isolated_subagent_loop"):
+                monkeypatch.setattr(target, attribute, getattr(module, attribute))
         yield module
     finally:
+        atexit.unregister(module._shutdown_isolated_subagent_loop)
         module._shutdown_isolated_subagent_loop()

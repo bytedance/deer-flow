@@ -581,6 +581,9 @@ deployment catalog and the editing administrator's personal catalog. A
 deployment entry takes precedence if a submitted ID appears in both catalogs.
 A personal binding applies only to runs owned by the owner of that installation.
 The saved definition records the installation ID and its personal owner.
+If the deployment catalog cannot be loaded, saved personal bindings can still
+resolve for their owner. A readable deployment catalog retains precedence when
+a deployment server name matches a personal runtime server name.
 Removing or disabling an installation withholds its tools. A matching ID in
 another scope or a matching legacy alias cannot replace it.
 Batch retries keep the saved selection and ownership and use the batch owner's
@@ -607,6 +610,8 @@ selections:
 - Personal MCP tools belonging to the run owner, including managed bindings.
 - Deployment-only scope for a managed binding.
 - A literal deployment installation ID beginning with `$`.
+- A selected deployment installation whose tool would otherwise be discarded
+  because another installation publishes a tool with the same name.
 
 An older worker can read and claim these snapshots. It can report an item as
 succeeded even when recovery omitted the intended MCP tools. Before restarting

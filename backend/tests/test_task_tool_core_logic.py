@@ -1322,7 +1322,7 @@ def test_task_tool_assembles_independent_mcp_tools(monkeypatch, mcp_plugins, chi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selection", ["select-deployment", "personal", "mixed", "other-owner", "disabled", "deny-tool-name", "explicit-empty"])
+@pytest.mark.parametrize("selection", ["select-deployment", "personal", "mixed", "personal-with-invalid-deployment", "other-owner", "disabled", "deny-tool-name", "explicit-empty"])
 async def test_ordinary_managed_subagent_uses_selected_catalog(tmp_path, monkeypatch, real_subagents, selection):
     import json
     import sys
@@ -1356,11 +1356,11 @@ async def test_ordinary_managed_subagent_uses_selected_catalog(tmp_path, monkeyp
         encoding="utf-8",
         newline="\n",
     )
-    personal_cases = {"personal", "mixed", "other-owner", "disabled"}
+    personal_cases = {"personal", "mixed", "personal-with-invalid-deployment", "other-owner", "disabled"}
     owner = "bob" if selection == "other-owner" else "alice"
     personal_id = installation_id("personal", {})
     deployment_id = personal_id if selection in {"other-owner", "disabled"} else "record-catalog"
-    startup = {name: tmp_path / f"{name}.started" for name in ("deployment", "personal")}
+    startup = {name: tmp_path / f"{name}.started" for name in ("deployment", "personal", "unselected")}
     lookup_names = ["deployment_lookup"]
     for path, name, result in (
         (extensions, "deployment", "deployment-record"),
@@ -1373,7 +1373,17 @@ async def test_ordinary_managed_subagent_uses_selected_catalog(tmp_path, monkeyp
         else:
             connection["enabled"] = selection != "disabled"
             lookup_names.append(personal_server_name(owner, name, connection) + "_lookup")
-        path.write_text(json.dumps({"mcpServers": {name: connection}}), encoding="utf-8", newline="\n")
+        servers = {name: connection}
+        if name == "personal" and selection != "personal-with-invalid-deployment":
+            servers["unselected"] = {
+                **connection,
+                "enabled": True,
+                "capability": {"id": "unselected-catalog"},
+                "args": [str(server), "unselected-record", str(startup["unselected"])],
+            }
+        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+    if selection == "personal-with-invalid-deployment":
+        extensions.write_text("{", encoding="utf-8")
 
     async def allow_owner(owner):
         return owner in {"alice", "bob"}
@@ -1441,9 +1451,15 @@ async def test_ordinary_managed_subagent_uses_selected_catalog(tmp_path, monkeyp
         )
         message = _task_tool_message(result)
         assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "completed"
-        expected = {"select-deployment": "deployment-record", "personal": "personal-record", "mixed": "deployment-record, personal-record"}
+        expected = {
+            "select-deployment": "deployment-record",
+            "personal": "personal-record",
+            "mixed": "deployment-record, personal-record",
+            "personal-with-invalid-deployment": "personal-record",
+        }
         assert message.additional_kwargs[SUBAGENT_RESULT_BRIEF_KEY] == expected.get(selection, "No MCP tool")
-        assert startup["personal"].exists() == (selection in {"personal", "mixed"})
+        assert startup["personal"].exists() == (selection in {"personal", "mixed", "personal-with-invalid-deployment"})
+        assert not startup["unselected"].exists()
         assert startup["deployment"].exists() == (selection in {"select-deployment", "mixed", "deny-tool-name"})
     finally:
         await asyncio.to_thread(reset_mcp_tools_cache)

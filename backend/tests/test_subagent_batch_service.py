@@ -1871,7 +1871,14 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
             path = user_mcp_config_path(owner)
             path.parent.mkdir(parents=True)
             definition = {**connection, "args": [str(server), str(output)], "capability": {"id": personal_id}}
-            path.write_text(json.dumps({"mcpServers": {"fixture": definition}}), encoding="utf-8")
+            servers = {"fixture": definition}
+            if managed_personal and owner == "user-1":
+                servers["disabled-sibling"] = {
+                    **connection,
+                    "enabled": False,
+                    "args": [str(server), str(tmp_path / "disabled-personal-calls.txt")],
+                }
+            path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
             if owner == "user-1":
                 echo_names.append(personal_server_name(owner, "fixture", definition) + "_echo")
 
@@ -2003,6 +2010,7 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
         assert Counter(expected_log.read_text(encoding="utf-8").splitlines()) == Counter(expected_calls)
         if managed_personal:
             assert personal_calls.read_text(encoding="utf-8").splitlines() == [personal_token]
+            assert not (tmp_path / "disabled-personal-calls.started").exists()
         elif managed:
             unused_log = calls if removed else personal_calls
             assert not unused_log.exists()

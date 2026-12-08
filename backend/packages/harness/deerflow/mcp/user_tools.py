@@ -57,10 +57,10 @@ def _guard(tool, owner: str, server_name: str):
     return tool.model_copy(update={"coroutine": invoke, "func": make_sync_tool_wrapper(invoke, tool.name)})
 
 
-async def _load(owner: str, config):
+async def _load(owner: str, config, server_names: set[str] | None = None):
     from deerflow.mcp.tools import get_mcp_tools
 
-    tools = await get_mcp_tools(config, personal_user_id=owner)
+    tools = await get_mcp_tools(config, personal_user_id=owner, server_names=server_names)
     return [_guard(tool, owner, source["server_name"]) for tool in tools if (source := get_mcp_source(tool))]
 
 
@@ -72,11 +72,13 @@ def get_user_mcp_tools(*, owner: str | None = None, mcp_plugins: list[str] | Non
     """
     if owner is None:
         owner = resolve_runtime_user_id(None)
-    config = load_user_mcp_config(owner)
+    snapshot = load_user_mcp_config(owner)
+    config = snapshot
+    selected = None
     if mcp_plugins is not None:
         selected = selected_mcp_server_names(mcp_plugins, config, canonical_only=True)
         config = config.model_copy(update={"mcp_servers": {name: server for name, server in config.mcp_servers.items() if name in selected}})
     if not config.get_enabled_mcp_servers():
         return [], config
-    tools = make_sync_tool_wrapper(_load, "personal MCP discovery")(owner, config)
+    tools = make_sync_tool_wrapper(_load, "personal MCP discovery")(owner, snapshot, selected)
     return tools, config
