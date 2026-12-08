@@ -519,8 +519,21 @@ async def test_p2_7_sse_returns_immediately_on_matching_req_id_without_waiting_f
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("image_data", ["!!!!", ""])
-async def test_capture_frame_rejects_malformed_or_empty_image(image_data: str):
+@pytest.mark.parametrize("viewer", [True, False], ids=["viewer", "agent"])
+@pytest.mark.parametrize("image_kind", ["malformed", "empty", "whitespace", "corrupt", "valid", "wrapped"])
+async def test_remote_image_decoding(viewer: bool, image_kind: str):
+    png_bytes = _make_png_header(320, 240)
+    encoded = base64.b64encode(png_bytes).decode("ascii")
+    image_data = {
+        "malformed": "!!!!",
+        "empty": "",
+        "whitespace": " \r\n\t",
+        "corrupt": encoded + "!!!!",
+        "valid": encoded,
+        "wrapped": f" \t{encoded[:16]}\r\n{encoded[16:]}\n",
+    }[image_kind]
+    image_calls = []
+
     def _handler(req: httpx.Request) -> httpx.Response:
         if req.url.path == "/health":
             return httpx.Response(200)
@@ -533,6 +546,9 @@ async def test_capture_frame_rejects_malformed_or_empty_image(image_data: str):
             return httpx.Response(202)
         if body["method"] == "tools/list":
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": _default_tools_list()}})
+        if body["params"]["name"] == "list_windows":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"structuredContent": {"windows": [{"window_id": 7, "pid": 88}]}}})
+        image_calls.append(body["params"])
         return httpx.Response(
             200,
             json={
@@ -554,9 +570,21 @@ async def test_capture_frame_rejects_malformed_or_empty_image(image_data: str):
     )
     await backend.open()
     try:
-        with pytest.raises(ComputerError) as exc_info:
-            await backend.capture_frame()
-        assert exc_info.value.code is ComputerErrorCode.BACKEND_ERROR
+        operation = backend.capture_frame() if viewer else backend.observe(ObserveRequest(window_id=7, query=None, since_latest=False, include_screenshot=True, max_elements=250, max_image_dimension=1280))
+        if image_kind in {"valid", "wrapped"}:
+            result = await operation
+            frame = result if viewer else result.frame
+            assert frame is not None
+            assert frame.data == png_bytes
+            assert (frame.width, frame.height) == (320, 240)
+        else:
+            with pytest.raises(ComputerError) as exc_info:
+                await operation
+            assert exc_info.value.code is ComputerErrorCode.BACKEND_ERROR
+        assert len(image_calls) == 1
+        assert image_calls[0]["name"] == ("get_desktop_state" if viewer else "get_window_state")
+        if not viewer:
+            assert image_calls[0]["arguments"]["include_screenshot"] is True
     finally:
         await backend.close()
 
