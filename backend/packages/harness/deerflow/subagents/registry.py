@@ -101,6 +101,7 @@ def _build_managed_subagent_config(name: str, *, app_config: Any | None = None) 
             skills=definition.skills,
             mcp_plugins=definition.mcp_plugins,
             mcp_deployment_only=definition.mcp_plugins is not None,
+            mcp_personal_bindings=definition.mcp_personal_bindings,
             model=definition.model,
             thinking_enabled=definition.thinking_enabled,
             reasoning_effort=definition.reasoning_effort,
@@ -152,6 +153,7 @@ def get_subagent_config(name: str, *, app_config: Any | None = None) -> Subagent
         if "mcp_plugins" in agent_override.model_fields_set:
             overrides["mcp_plugins"] = agent_override.mcp_plugins
             overrides["mcp_deployment_only"] = False
+            overrides["mcp_personal_bindings"] = {}
 
     # Timeout: per-agent override > global default (builtins only) > config's own value
     if agent_override is not None and agent_override.timeout_seconds is not None:

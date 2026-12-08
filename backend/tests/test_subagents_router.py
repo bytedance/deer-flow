@@ -11,6 +11,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException, Request
 
+from app.gateway.auth_disabled import AUTH_SOURCE_SESSION
 from app.gateway.routers import subagents as router
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
 from deerflow.config.sandbox_config import SandboxConfig
@@ -24,7 +25,7 @@ pytestmark = pytest.mark.asyncio
 
 
 def _request(role: str):
-    return SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(system_role=role)))
+    return SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(id="test-user", system_role=role), auth_source=AUTH_SOURCE_SESSION))
 
 
 @pytest.fixture(autouse=True)
@@ -233,7 +234,7 @@ async def test_read_redaction_and_write_authorization_share_admin_fallback(monke
     request_without_middleware_user = SimpleNamespace(state=SimpleNamespace())
 
     async def resolve_admin(_request):
-        return SimpleNamespace(system_role="admin")
+        return SimpleNamespace(id="test-admin", system_role="admin")
 
     monkeypatch.setattr("app.gateway.deps.get_current_user_from_request", resolve_admin)
 
@@ -396,7 +397,8 @@ async def test_managed_mcp_binding_http_transitions_and_validation(tmp_path, mon
 
     @app.middleware("http")
     async def provide_test_identity(request: Request, call_next):
-        request.state.user = SimpleNamespace(system_role=request.headers.get("x-test-role", "admin"))
+        request.state.user = SimpleNamespace(id="admin", system_role=request.headers.get("x-test-role", "admin"))
+        request.state.auth_source = AUTH_SOURCE_SESSION
         return await call_next(request)
 
     app.include_router(router.router)
@@ -448,6 +450,58 @@ async def test_managed_mcp_binding_http_transitions_and_validation(tmp_path, mon
             response = await client.put(f"{root}/planner", json=changes)
             assert response.status_code == 200, response.text
             assert response.json()["mcp_plugins"] == expected
+
+
+async def test_managed_binding_saves_personal_installations_for_the_request_owner(tmp_path, monkeypatch):
+    from deerflow.capabilities.runtime import installation_id
+    from deerflow.mcp.user_config import user_mcp_config_path
+
+    deployment = tmp_path / "extensions.json"
+    deployment.write_text(json.dumps({"mcpServers": {"shared": {"command": "fixture"}}}), encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(deployment))
+    for owner in ("alice", "bob"):
+        path = user_mcp_config_path(owner)
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"mcpServers": {"private": {"command": "fixture"}, owner: {"command": "fixture"}}}), encoding="utf-8")
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def provide_test_identity(request: Request, call_next):
+        request.state.user = SimpleNamespace(id=request.headers.get("x-test-owner", "alice"), system_role="admin")
+        request.state.auth_source = AUTH_SOURCE_SESSION
+        return await call_next(request)
+
+    app.include_router(router.router)
+    root = "/api/subagents"
+    body = {"name": "planner", "description": "Planner", "system_prompt": "Plan."}
+    shared_id, private_id = (installation_id(name, {}) for name in ("shared", "private"))
+    selection = [shared_id, private_id, installation_id("alice", {})]
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        invalid = await client.post(root, json={**body, "mcp_plugins": [installation_id("bob", {})]})
+        assert invalid.status_code == 422
+        created = await client.post(root, json={**body, "mcp_plugins": selection})
+        assert created.status_code == 201, created.text
+        assert created.json()["mcp_plugins"] == selection
+
+        updated = await client.put(f"{root}/planner", json={"description": "Updated"}, headers={"x-test-owner": "bob"})
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["mcp_plugins"] == [shared_id]
+        listed = await client.get(root)
+        planner = next(item for item in listed.json()["subagents"] if item["name"] == "planner")
+        assert planner["mcp_plugins"] == selection
+        assert "mcp_personal_bindings" not in planner
+
+        for replacement in ([private_id], [], None):
+            updated = await client.put(f"{root}/planner", json={"mcp_plugins": replacement})
+            assert updated.status_code == 200, updated.text
+            assert updated.json()["mcp_plugins"] == replacement
+
+        user_mcp_config_path("alice").write_text('{"mcpServers":[]}', encoding="utf-8")
+        invalid = await client.put(f"{root}/planner", json={"mcp_plugins": [private_id]})
+        assert invalid.status_code == 400
+        unchanged = await client.put(f"{root}/planner", json={"mcp_plugins": [shared_id]})
+        assert unchanged.status_code == 200, unchanged.text
 
 
 @pytest.mark.parametrize("backend", ["file", "sqlite"])

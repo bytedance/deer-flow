@@ -1322,8 +1322,8 @@ def test_task_tool_assembles_independent_mcp_tools(monkeypatch, mcp_plugins, chi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selection", ["select-deployment", "deny-tool-name", "explicit-empty"])
-async def test_ordinary_managed_subagent_uses_deployment_catalog(tmp_path, monkeypatch, real_subagents, selection):
+@pytest.mark.parametrize("selection", ["select-deployment", "personal", "mixed", "other-owner", "disabled", "deny-tool-name", "explicit-empty"])
+async def test_ordinary_managed_subagent_uses_selected_catalog(tmp_path, monkeypatch, real_subagents, selection):
     import json
     import sys
 
@@ -1332,9 +1332,10 @@ async def test_ordinary_managed_subagent_uses_deployment_catalog(tmp_path, monke
     from langchain_core.outputs import ChatGeneration, ChatResult
     from pydantic import PrivateAttr
 
+    from deerflow.capabilities.runtime import installation_id
     from deerflow.config.app_config import AppConfig
     from deerflow.mcp.cache import reset_mcp_tools_cache
-    from deerflow.mcp.user_config import user_mcp_config_path
+    from deerflow.mcp.user_config import personal_server_name, user_mcp_config_path
     from deerflow.persistence.managed_subagents import ManagedSubagentDefinition, get_managed_subagent_store
 
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
@@ -1355,17 +1356,27 @@ async def test_ordinary_managed_subagent_uses_deployment_catalog(tmp_path, monke
         encoding="utf-8",
         newline="\n",
     )
+    personal_cases = {"personal", "mixed", "other-owner", "disabled"}
+    owner = "bob" if selection == "other-owner" else "alice"
+    personal_id = installation_id("personal", {})
+    deployment_id = personal_id if selection in {"other-owner", "disabled"} else "record-catalog"
     startup = {name: tmp_path / f"{name}.started" for name in ("deployment", "personal")}
+    lookup_names = ["deployment_lookup"]
     for path, name, result in (
         (extensions, "deployment", "deployment-record"),
-        (user_mcp_config_path("alice"), "personal", "personal-record"),
+        (user_mcp_config_path(owner), "personal", "personal-record"),
     ):
         path.parent.mkdir(parents=True, exist_ok=True)
-        connection = {"command": sys.executable, "args": [str(server), result, str(startup[name])], "capability": {"id": "record-catalog"}}
+        connection = {"command": sys.executable, "args": [str(server), result, str(startup[name])]}
+        if name == "deployment" or selection not in personal_cases:
+            connection["capability"] = {"id": deployment_id}
+        else:
+            connection["enabled"] = selection != "disabled"
+            lookup_names.append(personal_server_name(owner, name, connection) + "_lookup")
         path.write_text(json.dumps({"mcpServers": {name: connection}}), encoding="utf-8", newline="\n")
 
     async def allow_owner(owner):
-        return owner == "alice"
+        return owner in {"alice", "bob"}
 
     monkeypatch.setattr("deerflow.mcp.personal_access._admin_checker", allow_owner)
     config = AppConfig.model_validate(
@@ -1376,33 +1387,38 @@ async def test_ordinary_managed_subagent_uses_deployment_catalog(tmp_path, monke
             "memory": {"enabled": False},
         }
     )
+    plugins = []
+    if selection in personal_cases:
+        plugins.append(personal_id)
+    if selection in {"select-deployment", "mixed", "deny-tool-name"}:
+        plugins.append(deployment_id)
     get_managed_subagent_store(config).create(
         ManagedSubagentDefinition(
             name="catalog-reader",
             description="Looks up records.",
             system_prompt="Look up a record.",
-            mcp_plugins=[] if selection == "explicit-empty" else ["record-catalog"],
-            tools=["deployment_lookup"],
+            mcp_plugins=plugins,
+            mcp_personal_bindings={personal_id: "alice"} if selection in personal_cases else {},
+            tools=lookup_names,
             disallowed_tools=["deployment_lookup"] if selection == "deny-tool-name" else [],
         )
     )
 
     class CatalogModel(FakeToolCallingModel):
-        _offered: bool = PrivateAttr(default=False)
+        _offered: list[str] = PrivateAttr(default_factory=list)
 
         def bind_tools(self, tools, **kwargs):
-            self._offered = any(tool.name == "deployment_lookup" for tool in tools)
+            names = {tool.name for tool in tools}
+            self._offered = [name for name in lookup_names if name in names]
             return self
 
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
             tool_messages = [message for message in messages if isinstance(message, ToolMessage)]
             if tool_messages:
-                (message,) = tool_messages
-                assert message.status == "success"
-                (block,) = message.content
-                answer = AIMessage(content=block["text"])
+                assert all(message.status == "success" for message in tool_messages)
+                answer = AIMessage(content=", ".join(message.content[0]["text"] for message in tool_messages))
             elif self._offered:
-                answer = AIMessage(content="", tool_calls=[{"name": "deployment_lookup", "args": {}, "id": "lookup", "type": "tool_call"}])
+                answer = AIMessage(content="", tool_calls=[{"name": name, "args": {}, "id": name, "type": "tool_call"} for name in self._offered])
             else:
                 answer = AIMessage(content="No MCP tool")
             return ChatResult(generations=[ChatGeneration(message=answer)])
@@ -1411,7 +1427,7 @@ async def test_ordinary_managed_subagent_uses_deployment_catalog(tmp_path, monke
     monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _event: None)
     runtime = SimpleNamespace(
         state={"uploaded_files": []},
-        context={"user_id": "alice", "thread_id": "catalog-thread", "thread_incarnation": "catalog-thread-1", "run_id": "catalog-run", "app_config": config},
+        context={"user_id": owner, "thread_id": "catalog-thread", "thread_incarnation": "catalog-thread-1", "run_id": "catalog-run", "app_config": config},
         config={"metadata": {"model_name": "offline", "tool_groups": ["mcp"], "mcp_plugins": []}},
     )
     reset_mcp_tools_cache()
@@ -1425,9 +1441,10 @@ async def test_ordinary_managed_subagent_uses_deployment_catalog(tmp_path, monke
         )
         message = _task_tool_message(result)
         assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "completed"
-        assert message.additional_kwargs[SUBAGENT_RESULT_BRIEF_KEY] == ("deployment-record" if selection == "select-deployment" else "No MCP tool")
-        assert not startup["personal"].exists()
-        assert startup["deployment"].exists() == (selection != "explicit-empty")
+        expected = {"select-deployment": "deployment-record", "personal": "personal-record", "mixed": "deployment-record, personal-record"}
+        assert message.additional_kwargs[SUBAGENT_RESULT_BRIEF_KEY] == expected.get(selection, "No MCP tool")
+        assert startup["personal"].exists() == (selection in {"personal", "mixed"})
+        assert startup["deployment"].exists() == (selection in {"select-deployment", "mixed", "deny-tool-name"})
     finally:
         await asyncio.to_thread(reset_mcp_tools_cache)
 

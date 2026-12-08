@@ -9,6 +9,7 @@ import threading
 
 from langchain_core.tools import ToolException
 
+from deerflow.capabilities.runtime import selected_mcp_server_names
 from deerflow.mcp.personal_access import require_personal_mcp_access
 from deerflow.mcp.user_config import PersonalMcpConfigSnapshot, load_user_mcp_config, load_user_mcp_config_if_changed
 from deerflow.runtime.user_context import resolve_runtime_user_id
@@ -63,7 +64,7 @@ async def _load(owner: str, config):
     return [_guard(tool, owner, source["server_name"]) for tool in tools if (source := get_mcp_source(tool))]
 
 
-def get_user_mcp_tools(*, owner: str | None = None):
+def get_user_mcp_tools(*, owner: str | None = None, mcp_plugins: list[str] | None = None):
     """Discover from one literal snapshot, with an ownership check on every call.
 
     Deliberately keep personal discovery out of the deployment's singleton
@@ -72,6 +73,9 @@ def get_user_mcp_tools(*, owner: str | None = None):
     if owner is None:
         owner = resolve_runtime_user_id(None)
     config = load_user_mcp_config(owner)
+    if mcp_plugins is not None:
+        selected = selected_mcp_server_names(mcp_plugins, config, canonical_only=True)
+        config = config.model_copy(update={"mcp_servers": {name: server for name, server in config.mcp_servers.items() if name in selected}})
     if not config.get_enabled_mcp_servers():
         return [], config
     tools = make_sync_tool_wrapper(_load, "personal MCP discovery")(owner, config)

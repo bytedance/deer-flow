@@ -507,13 +507,17 @@ version of that tool. If tool assembly detects that its deployment catalog
 changed during lookup, that assembly can omit MCP tools until the next run.
 The parent tool groups, tool permissions,
 MCP credential authority, user scope, and approval policies still apply.
-A selection saved on a managed definition uses canonical installation IDs
-from the deployment catalog. Removing such an installation leaves the
-selection without that tool even if another installation has a matching legacy alias.
-It keeps that scope when a worker retries a batch. An inherited or YAML
-selection can include the run owner's personal installations. Batch recovery
-uses the owner's current personal catalog for those selections. A malformed
-scope in the saved snapshot fails recovery before any MCP tools are assembled.
+A selection saved on a managed definition can combine canonical IDs from the
+deployment catalog and the editing administrator's personal catalog. A
+deployment entry takes precedence if a submitted ID appears in both catalogs.
+A personal binding applies only to runs owned by the owner of that installation.
+The saved definition records the installation ID and its personal owner.
+Removing or disabling an installation withholds its tools. A matching ID in
+another scope or a matching legacy alias cannot replace it.
+Batch retries keep the saved selection and ownership and use the batch owner's
+current personal catalog. Inherited and YAML selections can also use the
+run owner's personal installations. A malformed scope in the saved snapshot
+fails recovery before any MCP tools are assembled.
 
 Managed updates apply the supplied fields to the current stored definition.
 Concurrent updates to different fields preserve both changes when every
@@ -531,7 +535,7 @@ store, submit batches only with selections supported by both versions. Drain
 and stop older workers before submitting batches that rely on any of these
 selections:
 
-- Personal MCP tools belonging to the run owner.
+- Personal MCP tools belonging to the run owner, including managed bindings.
 - Deployment-only scope for a managed binding.
 - A literal deployment installation ID beginning with `$`.
 
@@ -541,8 +545,9 @@ older workers for a rollback, wait for affected batches to finish on upgraded
 workers, including any retries.
 
 During a rolling upgrade, leave managed bindings set to inherit until every
-Gateway that reads the shared catalog supports independent bindings. A saved
-empty or nonempty list is an explicit binding and requires the new version.
+Gateway that reads the shared catalog supports independent bindings. Wait
+until every reader supports managed personal bindings before saving one on a
+shared definition. A saved empty or nonempty list is an explicit binding.
 Legacy file-backed gateways skip those definitions. Legacy SQL-backed gateways
 can fail to load the entire catalog.
 

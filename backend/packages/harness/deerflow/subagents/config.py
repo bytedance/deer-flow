@@ -61,6 +61,7 @@ class SubagentConfig:
     prompt_overlay: PromptOverlay = field(default_factory=PromptOverlay)
     mcp_plugins: list[str] | None = None
     mcp_deployment_only: bool = False
+    mcp_personal_bindings: dict[str, str] = field(default_factory=dict)
 
 
 def _default_model_name(app_config: "AppConfig") -> str:

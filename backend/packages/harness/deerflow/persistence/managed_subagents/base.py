@@ -38,6 +38,7 @@ class ManagedSubagentDefinition(BaseModel):
     disallowed_tools: list[str] = Field(default_factory=lambda: sorted(REQUIRED_DISALLOWED_TOOLS))
     skills: list[str] | None = None
     mcp_plugins: list[str] | None = None
+    mcp_personal_bindings: dict[str, str] = Field(default_factory=dict)
     model: str = "inherit"
     thinking_enabled: bool | None = None
     reasoning_effort: str | None = None
@@ -47,7 +48,10 @@ class ManagedSubagentDefinition(BaseModel):
 
     def storage_exclude(self) -> set[str]:
         """Keep inherited bindings readable by gateways predating MCP bindings."""
-        return {"mcp_plugins"} if self.mcp_plugins is None else set()
+        excluded = {"mcp_plugins"} if self.mcp_plugins is None else set()
+        if not self.mcp_personal_bindings:
+            excluded.add("mcp_personal_bindings")
+        return excluded
 
     @field_validator("name")
     @classmethod
@@ -88,6 +92,12 @@ class ManagedSubagentDefinition(BaseModel):
     def _enforce_worker_tool_boundary(self) -> ManagedSubagentDefinition:
         denied = list(dict.fromkeys([*self.disallowed_tools, *sorted(REQUIRED_DISALLOWED_TOOLS)]))
         self.disallowed_tools = denied
+        return self
+
+    @model_validator(mode="after")
+    def _validate_personal_mcp_bindings(self) -> ManagedSubagentDefinition:
+        if self.mcp_personal_bindings.keys() - set(self.mcp_plugins or []) or not all(self.mcp_personal_bindings.values()):
+            raise ValueError("Personal MCP bindings require a selected installation and an owner")
         return self
 
 

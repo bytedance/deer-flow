@@ -267,6 +267,7 @@ async def batch_task(
     # Older workers unpack this mapping directly into SubagentConfig.
     config_snapshot.pop("mcp_plugins")
     config_snapshot.pop("mcp_deployment_only")
+    config_snapshot.pop("mcp_personal_bindings")
     config_snapshot["prompt_overlay"] = config.prompt_overlay.model_dump()
     execution_spec = {
         "subagent_config": config_snapshot,
@@ -283,6 +284,11 @@ async def batch_task(
     }
     if config.mcp_deployment_only:
         execution_spec["mcp_deployment_only"] = True
+    if config.mcp_personal_bindings:
+        execution_spec["mcp_personal_bindings"] = config.mcp_personal_bindings
+        # A worker that only knows deployment bindings must never resolve a
+        # personal ID in the deployment catalog, even after a catalog change.
+        execution_spec["mcp_plugins"] = [identity for identity in config.mcp_plugins or [] if identity not in config.mcp_personal_bindings]
     if THREAD_INCARNATION_CONTEXT_KEY in context:
         execution_spec[THREAD_INCARNATION_CONTEXT_KEY] = context[THREAD_INCARNATION_CONTEXT_KEY]
     if KNOWLEDGE_SCOPE_RUNTIME_KEY in context:

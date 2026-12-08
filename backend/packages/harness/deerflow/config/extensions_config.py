@@ -324,11 +324,17 @@ class McpServerConfig(BaseModel):
     """Configuration for a single MCP server."""
 
     _legacy_installation_id: str | None = PrivateAttr(default=None)
+    _personal_catalog_id: str | None = PrivateAttr(default=None)
 
     @property
     def legacy_installation_id(self) -> str | None:
         """Return the previously expanded ID for a deployment file reference."""
         return self._legacy_installation_id
+
+    @property
+    def personal_catalog_id(self) -> str | None:
+        """Return the published ID for a personal entry without a stored ID."""
+        return self._personal_catalog_id
 
     enabled: bool = Field(default=True, description="Whether this MCP server is enabled")
     type: str = Field(default="stdio", description="Transport type: 'stdio', 'sse', or 'http'")

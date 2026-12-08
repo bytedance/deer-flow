@@ -464,10 +464,18 @@ def test_store_rejects_windows_reserved_device_names(request, store_fixture):
 
 
 @pytest.mark.parametrize("store_fixture", ["file_store", "sql_store"])
-@pytest.mark.parametrize("selection", [None, [], ["deployment-id"]])
-def test_persisted_mcp_selection_preserves_legacy_fields(request, store_fixture, selection):
+@pytest.mark.parametrize(
+    ("selection", "personal_bindings"),
+    [
+        (None, {}),
+        ([], {}),
+        (["deployment-id"], {}),
+        (["deployment-id", "personal-id"], {"personal-id": "owner"}),
+    ],
+)
+def test_persisted_mcp_selection_preserves_legacy_fields(request, store_fixture, selection, personal_bindings):
     store = request.getfixturevalue(store_fixture)
-    definition = _definition(mcp_plugins=selection)
+    definition = _definition(mcp_plugins=selection, mcp_personal_bindings=personal_bindings)
 
     def stored_document():
         if store_fixture == "file_store":
@@ -487,9 +495,30 @@ def test_persisted_mcp_selection_preserves_legacy_fields(request, store_fixture,
             assert "mcp_plugins" not in document
         else:
             assert document["mcp_plugins"] == selection
+        if personal_bindings:
+            assert document["mcp_personal_bindings"] == personal_bindings
+        else:
+            assert "mcp_personal_bindings" not in document
         assert store.list()[0].mcp_plugins == selection
+        assert store.list()[0].mcp_personal_bindings == personal_bindings
         if description == definition.description:
             store.update(store.get(definition.name).model_copy(update={"description": "Updated description"}))
+
+
+@pytest.mark.parametrize("sql_store", ["sqlite", "postgresql"], indirect=True)
+def test_sql_managed_personal_binding_survives_update_and_clear(sql_store):
+    selection = ["deployment-id", "personal-id"]
+    bindings = {"personal-id": "owner"}
+    definition = _definition(mcp_plugins=selection, mcp_personal_bindings=bindings)
+    sql_store.create(definition)
+    sql_store.update_with(definition.name, lambda current: current.model_copy(update={"description": "New description"}))
+    restored = sql_store.get(definition.name)
+    assert (restored.mcp_plugins, restored.mcp_personal_bindings, restored.description) == (selection, bindings, "New description")
+
+    sql_store.update_with(definition.name, lambda current: current.model_copy(update={"mcp_plugins": None, "mcp_personal_bindings": {}}))
+    with sql_store._Session() as session:
+        document = session.execute(select(ManagedSubagentRow.definition)).scalar_one()
+    assert {"mcp_plugins", "mcp_personal_bindings"}.isdisjoint(document)
 
 
 @pytest.mark.parametrize("sql_store", ["sqlite", "postgresql"], indirect=True)

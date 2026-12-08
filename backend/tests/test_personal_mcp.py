@@ -248,6 +248,34 @@ def test_deployment_alias_is_not_discovered_as_a_personal_installation(personal_
     assert load_user_mcp_config("alice").mcp_servers == {}
 
 
+def test_legacy_personal_catalog_id_preserves_existing_runtime_and_deployment_ids(personal_client):
+    from app.gateway.deps import get_config
+    from app.gateway.routers import capabilities
+    from deerflow.capabilities.runtime import installation_id, selected_mcp_server_names
+    from deerflow.config.extensions_config import ExtensionsConfig
+
+    personal_client.app.include_router(capabilities.router)
+    personal_client.app.dependency_overrides[get_config] = lambda: SimpleNamespace()
+    path = user_mcp_config_path("alice")
+    path.parent.mkdir(parents=True)
+    definition = {"type": "http", "url": "https://example.com/personal"}
+    path.write_text(json.dumps({"mcpServers": {"shared": definition}}), encoding="utf-8")
+    catalog = personal_client.get("/api/capabilities/installations/mcp?scope=user", headers={"test-user": "alice"})
+    assert catalog.status_code == 200
+    (item,) = catalog.json()["items"]
+    personal_id = item["id"]
+    runtime_name = personal_server_name("alice", "shared", definition)
+    legacy_id = installation_id(runtime_name, {})
+    personal = load_user_mcp_config("alice")
+    assert selected_mcp_server_names([personal_id], personal, canonical_only=True) == {runtime_name}
+    assert selected_mcp_server_names([legacy_id], personal) == {runtime_name}
+
+    deployment = ExtensionsConfig.model_validate({"mcpServers": {"shared": {"type": "http", "url": "https://example.com/platform"}}})
+    combined = ExtensionsConfig(mcp_servers={**deployment.mcp_servers, **personal.mcp_servers})
+    assert selected_mcp_server_names([personal_id], combined) == {"shared"}
+    assert selected_mcp_server_names([legacy_id], combined) == {runtime_name}
+
+
 def test_tool_assembly_combines_platform_and_only_current_owner(personal_client, monkeypatch, tmp_path):
     from langchain_core.tools import StructuredTool
 

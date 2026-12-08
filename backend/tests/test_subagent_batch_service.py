@@ -1336,7 +1336,7 @@ def test_usage_keeps_each_models_tokens_and_cache_hits() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("catalog", ["deployment", "personal-owner", "managed-collision", "managed-removed"])
+@pytest.mark.parametrize("catalog", ["deployment", "personal-owner", "managed-collision", "managed-removed", "managed-personal"])
 async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monkeypatch, tmp_path, real_subagents, catalog):
     import json
     import sys
@@ -1362,6 +1362,8 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
 
     managed = catalog.startswith("managed-")
     removed = catalog == "managed-removed"
+    managed_personal = catalog == "managed-personal"
+    personal_id = "personal-fixture" if managed_personal else installation_id("fixture", {})
     calls = tmp_path / "calls.txt"
     personal_calls = tmp_path / "personal-calls.txt" if managed else calls
     server = tmp_path / "echo.py"
@@ -1401,7 +1403,7 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
         for owner, output in (("user-1", personal_calls), ("default", tmp_path / "other-owner-calls.txt")):
             path = user_mcp_config_path(owner)
             path.parent.mkdir(parents=True)
-            definition = {**connection, "args": [str(server), str(output)], "capability": {"id": installation_id("fixture", {})}}
+            definition = {**connection, "args": [str(server), str(output)], "capability": {"id": personal_id}}
             path.write_text(json.dumps({"mcpServers": {"fixture": definition}}), encoding="utf-8")
             if owner == "user-1":
                 echo_names.append(personal_server_name(owner, "fixture", definition) + "_echo")
@@ -1450,9 +1452,16 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
         batch_tool, *_ = bind_batch_tools(service, app_config=app_config)
         chosen = installation_id("fixture", {})
         if managed:
+            store = get_managed_subagent_store(app_config)
             await asyncio.to_thread(
-                get_managed_subagent_store(app_config).create,
-                ManagedSubagentDefinition(name="mcp-planner", description="Plan.", system_prompt="Use the available tool.", mcp_plugins=[chosen]),
+                store.create,
+                ManagedSubagentDefinition(
+                    name="mcp-planner",
+                    description="Plan.",
+                    system_prompt="Use the available tool.",
+                    mcp_plugins=[personal_id if managed_personal else chosen],
+                    mcp_personal_bindings={personal_id: "user-1"} if managed_personal else {},
+                ),
             )
         submissions = [
             ("empty", [], [chosen], False),
@@ -1461,6 +1470,8 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
             ("inherit", None, [chosen], catalog != "managed-collision"),
             ("removed", ["removed-id"], [chosen], False),
         ]
+        personal_token = None
+        personal_batch_id = None
         for key, child, parent, should_call in submissions:
             app_config.subagents.agents["general-purpose"] = SubagentOverrideConfig(mcp_plugins=child)
             token = f"{key}-{uuid4().hex}"
@@ -1478,7 +1489,11 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
             (message,) = command.update["messages"]
             assert message.status == "success", message.content
             expected_by_batch[message.additional_kwargs["subagent_batch_id"]] = f"stdio:{token}" if should_call else "No MCP tool"
-            if should_call:
+            if managed_personal and key == "independent":
+                personal_token = token
+                personal_batch_id = message.additional_kwargs["subagent_batch_id"]
+                await asyncio.to_thread(store.delete, "mcp-planner")
+            elif should_call:
                 expected_calls.append(token)
 
         legacy_token = f"legacy-{uuid4().hex}"
@@ -1494,6 +1509,11 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
         claim_time = datetime.now(UTC) - timedelta(seconds=2)
         claimed = await repository.claim_items(now=claim_time, lease_owner="lost-worker", lease_seconds=1, limit=len(expected_by_batch))
         assert {item["batch"]["id"] for item in claimed} == expected_by_batch.keys()
+        if managed_personal:
+            (saved,) = (item["batch"] for item in claimed if item["batch"]["id"] == personal_batch_id)
+            assert saved["user_id"] == "user-1"
+            assert saved["execution_spec"]["mcp_plugins"] == []
+            assert saved["execution_spec"]["mcp_personal_bindings"] == {personal_id: "user-1"}
         assert not calls.exists()
 
         empty_batches = list(expected_by_batch)[:2]
@@ -1514,7 +1534,9 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
             assert batch["status"] == "completed"
         expected_log = personal_calls if removed else calls
         assert Counter(expected_log.read_text(encoding="utf-8").splitlines()) == Counter(expected_calls)
-        if managed:
+        if managed_personal:
+            assert personal_calls.read_text(encoding="utf-8").splitlines() == [personal_token]
+        elif managed:
             unused_log = calls if removed else personal_calls
             assert not unused_log.exists()
         assert not (tmp_path / "other-owner-calls.txt").exists()

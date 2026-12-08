@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from deerflow.capabilities.runtime import installation_id
 from deerflow.config.extensions_config import ExtensionsConfig, read_raw_extensions_config
 from deerflow.config.paths import get_paths
 
@@ -56,11 +57,20 @@ def personal_server_name_variants(user_id: str, name: str, configuration: dict[s
 def load_user_mcp_config(user_id: str) -> ExtensionsConfig:
     """Read literal user values; personal files cannot resolve host $ENV secrets."""
     raw = read_user_mcp_config(user_id)
+    definitions = raw.get("mcpServers", {})
+    if not isinstance(definitions, dict) or any(not isinstance(definition, dict) for definition in definitions.values()):
+        raise ValueError("Personal MCP servers must be JSON objects")
     servers = {}
-    for name, definition in raw.get("mcpServers", {}).items():
+    catalog_ids = {}
+    for name, definition in definitions.items():
         runtime_name = personal_server_name(user_id, name, definition)
+        identity = installation_id(name, definition)
+        if identity != installation_id(runtime_name, definition):
+            catalog_ids[runtime_name] = identity
         servers[runtime_name] = {**definition, "tool_name_prefix": True}
     config = ExtensionsConfig.model_validate({"mcpServers": servers})
+    for runtime_name, identity in catalog_ids.items():
+        config.mcp_servers[runtime_name]._personal_catalog_id = identity
     if any(server.agent_auth or server.uses_browser_oauth for server in config.mcp_servers.values()):
         raise ValueError("agent_auth and user_oauth are available only for deployment MCP servers")
     return config

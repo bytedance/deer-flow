@@ -51,7 +51,19 @@ def unambiguous_mcp_installation_ids(config: ExtensionsConfig, *, canonical_only
     servers = {name: server.model_dump() for name, server in config.mcp_servers.items()}
     legacy_ids = {name: server.legacy_installation_id for name, server in config.mcp_servers.items() if server.legacy_installation_id is not None}
     ambiguous = ambiguous_installation_ids(servers, legacy_ids=legacy_ids)
-    return {name: _installation_ids(name, server, None if canonical_only else legacy_ids.get(name)) - ambiguous for name, server in servers.items()}
+    ids = {name: _installation_ids(name, server, None if canonical_only else legacy_ids.get(name)) - ambiguous for name, server in servers.items()}
+    personal_catalog_ids = {name: server.personal_catalog_id for name, server in config.mcp_servers.items() if server.personal_catalog_id is not None}
+    if personal_catalog_ids:
+        # A derived catalog ID must never displace a previously valid binding.
+        # For example, same-named legacy deployment and personal entries share
+        # the published name-derived ID but have different runtime names.
+        claimed = set().union(ambiguous, legacy_ids.values(), *ids.values())
+        for name, identity in personal_catalog_ids.items():
+            if canonical_only:
+                ids[name].clear()
+            if identity not in claimed:
+                ids[name].add(identity)
+    return ids
 
 
 def selected_mcp_server_names(selected: list[str], config: ExtensionsConfig, *, canonical_only: bool = False) -> set[str]:

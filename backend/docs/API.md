@@ -188,14 +188,18 @@ A denied scope answers `403` with `Permission denied: <scope>`. The user
 profile (`/api/user-profile`), agent import and export stay session-only.
 Managed subagent creates and updates accept `mcp_plugins`. On update, omitting
 the field keeps its saved value. Use `null` to inherit the lead selection,
-`[]` to select no MCP installations, or a list of deployment MCP installation
-IDs from `GET /api/capabilities/installations/mcp`. Disabled installations can
-be saved and contribute tools only while enabled. Unknown, personal, or
-ambiguous installation IDs return HTTP 422 when submitted. Browser OAuth
+`[]` to select no MCP installations, or a list of installation IDs from
+`GET /api/capabilities/installations/mcp?scope=all`. A list can combine the
+deployment catalog with the authenticated administrator's personal catalog.
+If both catalogs contain the ID, the deployment entry takes precedence.
+A personal binding applies only when the run owner owns that installation.
+Disabled installations can be saved and contribute tools only while enabled.
+Unknown or ambiguous installation IDs return HTTP 422 when submitted. Browser OAuth
 installations are lead-only and also return HTTP 422 when selected. Unrelated
 updates retain existing references, including removed installations.
-`GET /api/subagents` reports each definition's selection as `mcp_plugins` and
-any explicit override in `config_overrides.mcp_plugins`, including `null` for lead inheritance.
+`GET /api/subagents` reports the selection visible to the caller in `mcp_plugins`.
+Personal IDs appear only to their owners. Explicit overrides appear in
+`config_overrides.mcp_plugins`, including `null` for lead inheritance.
 
 `subagents:write` is the only scope that carries admin capability, and only on
 the three managed-subagent write routes: an admin's token holding it still
