@@ -229,17 +229,12 @@ export function ThreadSidebarItem({
   } = useSidebarThreadStatus(thread, user?.id);
   // A locally acknowledged result must not fall back to the old unread dot.
   const unread = thread.unread === true && !isActive && !viewed;
-  // Old search responses have no execution status. Keep the schedule's origin
-  // clock only then; it must never compete with a known run's status.
-  const legacyClock = current == null && origin?.kind === "schedule";
-  const status = legacyClock
-    ? "scheduled"
-    : current === "stopped" || viewed
-      ? null
-      : current;
-  const statusLabel = legacyClock
-    ? t.threads.origin.schedule
-    : status && Object.hasOwn(t.chats.runStatus, status)
+  // Without execution state, the schedule clock is origin information,
+  // not a replacement for the existing unread dot.
+  const showOrigin = origin?.kind !== "schedule" || current == null;
+  const status = current === "stopped" || viewed ? null : current;
+  const statusLabel =
+    status && Object.hasOwn(t.chats.runStatus, status)
       ? t.chats.runStatus[status]
       : undefined;
   const rowLabel = unread
@@ -251,9 +246,7 @@ export function ThreadSidebarItem({
       <SidebarMenuButton isActive={isActive} asChild>
         <Link
           aria-label={
-            rowLabel && statusLabel && !legacyClock
-              ? `${rowLabel} · ${statusLabel}`
-              : rowLabel
+            rowLabel && statusLabel ? `${rowLabel} · ${statusLabel}` : rowLabel
           }
           className="text-muted-foreground min-w-0 whitespace-nowrap md:pr-2! md:group-focus-within/side-menu-item:pr-8! md:group-hover/side-menu-item:pr-8! md:group-has-[[data-state=open]]/side-menu-item:pr-8!"
           data-unread={unread ? "true" : undefined}
@@ -285,7 +278,7 @@ export function ThreadSidebarItem({
               {branchEntry.isLastSibling ? "└─" : "├─"}
             </span>
           )}
-          {origin?.kind !== "schedule" && <ThreadOriginIcon origin={origin} />}
+          {showOrigin && <ThreadOriginIcon origin={origin} />}
           {pinned && (
             <Pin
               aria-hidden="true"

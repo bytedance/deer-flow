@@ -1351,6 +1351,7 @@ async def run_agent(
     try:
         normalized_stream_modes = normalize_stream_modes(stream_modes)
         requested_modes: set[str] = set(normalized_stream_modes)
+        streams_state = bool({"values", "updates"} & requested_modes)
         lg_modes = to_langgraph_stream_modes(normalized_stream_modes)
         # Initialize the run-scoped journal before any fallible or cancellable
         # preflight work. Every terminal run with an event store must reach the
@@ -1815,11 +1816,22 @@ async def run_agent(
         # re-enter the stream and would otherwise discard the resolved seqs.
         seq_stamper = _build_seq_stamper(event_store, thread_id, journal) if "values" in requested_modes else None
 
-        def observe_stream_pause(mode: str, chunk: Any, namespace: tuple[str, ...]) -> None:
+        streamed_input_request = False
+
+        def observe_root_state(mode: str, chunk: Any, namespace: tuple[str, ...]) -> None:
+            nonlocal streamed_input_request
             if namespace or mode not in {"values", "updates"} or not isinstance(chunk, Mapping):
                 return
             if mode == "values":
                 streamed_interrupts.clear()
+            if not streamed_input_request:
+                # A root state frame can flag a question without reading the checkpoint.
+                # The final snapshot still decides whether it is unanswered.
+                for update in (chunk,) if mode == "values" else chunk.values():
+                    messages = update.get("messages") if isinstance(update, Mapping) else None
+                    if isinstance(messages, list) and _ends_on_human_input_request(messages):
+                        streamed_input_request = True
+                        break
             interrupts = chunk.get("__interrupt__")
             if not interrupts:
                 return
@@ -1848,7 +1860,7 @@ async def run_agent(
                 pending_pause = True
                 remember_approval(streamed_interrupts)
                 return
-            if not hitl_enabled and {"values", "updates"} & requested_modes:
+            if not hitl_enabled and streams_state:
                 return
             snapshot_capable = accessor is not None and accessor.checkpointer is not None and callable(getattr(getattr(accessor, "graph", None), "aget_state", None))
             if not snapshot_capable:
@@ -1929,7 +1941,7 @@ async def run_agent(
                                 await bridge.publish(run_id, sse_event, single_payload)
                                 if single_mode == "messages" and partial_assistant_response is not None:
                                     partial_assistant_response.observe(chunk)
-                                observe_stream_pause(single_mode, chunk, ())
+                                observe_root_state(single_mode, chunk, ())
                                 if single_mode == "custom":
                                     await subagent_events.add(chunk)
                         finally:
@@ -1980,7 +1992,7 @@ async def run_agent(
                                 scope_ids = _fallback_scope(chunk, mode)
                                 if scope_ids is not None:
                                     llm_error_fallback_message = llm_error_fallback_message or _extract_llm_error_fallback_message(chunk, scope_ids)
-                            observe_stream_pause(mode, chunk, namespace)
+                            observe_root_state(mode, chunk, namespace)
                             await _publish_stream_item(
                                 bridge=bridge,
                                 run_id=run_id,
@@ -2168,7 +2180,10 @@ async def run_agent(
                 delivery_error = _delivery_error(delivery_content)
             if not delivery_error:
                 await _pin_run_checkpoint(record, checkpointer, invocation_id)
-                if not pending_pause and accessor is not None and not record.abort_event.is_set() and not record.ownership_lost:
+                # Streams without root state need a snapshot to detect questions.
+                # For values/updates, only confirm a question if the stream saw one.
+                should_inspect_input = record.human_input_request is not None or streamed_input_request or not streams_state
+                if should_inspect_input and not pending_pause and accessor is not None and not record.abort_event.is_set() and not record.ownership_lost:
                     # Clarification ends the graph in success, unlike a LangGraph
                     # interrupt. Index it before terminal visibility so a sidebar
                     # leaving its running poll never latches a false completion.

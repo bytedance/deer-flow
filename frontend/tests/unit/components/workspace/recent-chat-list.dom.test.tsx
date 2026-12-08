@@ -157,7 +157,7 @@ afterEach(() => {
 });
 
 describe("RecentChatList origin markers and unread state", () => {
-  test("a legacy scheduled run shows a single clock and keeps its unread label", async () => {
+  test("a legacy unread scheduled run shows its origin clock and unread dot", async () => {
     renderList("en-US");
     const link = await screen.findByRole("link", {
       name: "Scheduled run, Release checklist reminder · 10-05 20:21, unread",
@@ -166,7 +166,9 @@ describe("RecentChatList origin markers and unread state", () => {
     expect(
       within(link).getByRole("img", { name: "Scheduled run" }),
     ).not.toBeNull();
-    expect(within(link).queryByTestId("thread-unread-dot")).toBeNull();
+    const dot = within(link).getByTestId("thread-unread-dot");
+    expect(dot.textContent).toBe("Unread");
+    expect(dot.querySelector('[aria-hidden="true"]')).not.toBeNull();
   });
 
   test("an IM thread shows its provider icon, chip and dot; a read thread has no dot", async () => {
@@ -217,7 +219,9 @@ describe("RecentChatList origin markers and unread state", () => {
       name: "定时运行，Release checklist reminder · 10-05 20:21，未读",
     });
     expect(within(run).getByRole("img", { name: "定时运行" })).not.toBeNull();
-    expect(within(run).queryByTestId("thread-unread-dot")).toBeNull();
+    expect(within(run).getByTestId("thread-unread-dot").textContent).toBe(
+      "未读",
+    );
     const feishu = screen.getByRole("link", {
       name: "来自飞书，Weekly numbers，未读",
     });
