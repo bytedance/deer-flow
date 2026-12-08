@@ -530,12 +530,21 @@ veFaaS staging function, then to production.
   `WEBSITE_PRODUCTION_URL` variables. It is restricted to `main`, and
   administrators cannot bypass the review.
 - Any workflow merged into `main` can request this environment, so
-  `.github/CODEOWNERS` assigns `.github/workflows/` and
-  `scripts/deploy_website.py` to the website maintainers, and a change to them
-  needs a code-owner approval before it merges. An approval also has to come
-  after the last push to the pull request.
+  `.github/CODEOWNERS` assigns `.github/workflows/`, `scripts/deploy_website.py`
+  and `.github/CODEOWNERS` itself to the website maintainers. Branch protection
+  on `main` requires a code-owner approval for those paths, dismisses approvals
+  when new commits change the pull request, requires the last push to be
+  approved by someone other than its author, and applies to administrators.
+  Together these rules keep a later commit from riding on an earlier approval.
+  `backend/tests/test_deploy_website.py` checks that the last matching
+  CODEOWNERS rule for each of those paths still names the website maintainers.
 - The workflow uploads code only. Runtime settings such as `GITHUB_OAUTH_TOKEN`
   stay on the veFaaS function.
+- Code owners protect the BytePlus key only. The build still packages
+  `frontend/**` and the other paths in the workflow's push filter, which any
+  writer can approve, and that code runs on staging and on deerflow.tech next to
+  the runtime settings. The environment review is the last check on that code,
+  so keep it unless those runtime settings are scoped to what the demo needs.
 
 To release a build by hand, package it with
 `python scripts/deploy_website.py package` after `make build-static`, then run
