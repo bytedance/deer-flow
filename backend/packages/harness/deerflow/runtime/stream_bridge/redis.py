@@ -208,6 +208,7 @@ class RedisStreamBridge(StreamBridge):
         self.producer_lease_recovery_enabled = producer_lease_recovery_enabled
         self._producer_leases: dict[str, _ProducerLease] = {}
         self._producer_lease_locks = AsyncKeyedLockTable[str]()
+        self._owner_cleanup_tasks: set[asyncio.Task[None]] = set()
         self._closing = False
         self._producer_setups = 0
         self._producer_setups_drained = asyncio.Event()
@@ -312,6 +313,8 @@ class RedisStreamBridge(StreamBridge):
                 name=f"redis-stream-producer-owner-cleanup:{run_id}",
                 context=Context(),
             )
+            self._owner_cleanup_tasks.add(cleanup)
+            cleanup.add_done_callback(self._owner_cleanup_tasks.discard)
             cleanup.add_done_callback(
                 lambda task: self._log_owner_cleanup_result(
                     run_id,
@@ -580,6 +583,7 @@ class RedisStreamBridge(StreamBridge):
                     self._producer_leases.pop(run_id, None)
                 return
             release_deadline = asyncio.get_running_loop().time() + _PRODUCER_LEASE_RELEASE_TIMEOUT_SECONDS
+            release_completed = False
             try:
                 async with asyncio.timeout(
                     max(
@@ -591,6 +595,7 @@ class RedisStreamBridge(StreamBridge):
                         self._producer_active_key(run_id),
                         lease.token,
                     )
+                release_completed = True
             except (RedisError, TimeoutError):
                 # The key still has a short TTL; consumers remain conservative until it expires.
                 logger.warning(
@@ -598,17 +603,23 @@ class RedisStreamBridge(StreamBridge):
                     run_id,
                     exc_info=True,
                 )
+                release_completed = True
             finally:
-                lease.stopped = True
-                if closing:
-                    if lease.discard_tracking_requested:
-                        discarded = await self._rollback_producer_lease(
-                            run_id,
-                            lease.token,
-                        )
-                        if not discarded:
-                            raise RuntimeError(f"Could not discard Redis stream producer tracking for run {run_id}")
-                    self._producer_leases.pop(run_id, None)
+                # Only mark the lease stopped once active-key release actually ran
+                # (or hit a handled Redis/timeout error). If this stop call was
+                # cancelled mid-delete, leave stopped=False so owner_done, cleanup,
+                # or close() still releases the active key in Redis.
+                if release_completed:
+                    lease.stopped = True
+                    if closing:
+                        if lease.discard_tracking_requested:
+                            discarded = await self._rollback_producer_lease(
+                                run_id,
+                                lease.token,
+                            )
+                            if not discarded:
+                                raise RuntimeError(f"Could not discard Redis stream producer tracking for run {run_id}")
+                        self._producer_leases.pop(run_id, None)
 
     async def finish_producer_lease(self, run_id: str) -> None:
         await self._stop_producer_lease(
@@ -1062,6 +1073,9 @@ class RedisStreamBridge(StreamBridge):
                 return_exceptions=True,
             )
             failures = [result for result in results if isinstance(result, BaseException)]
+        while self._owner_cleanup_tasks:
+            pending_cleanups = tuple(self._owner_cleanup_tasks)
+            await asyncio.gather(*pending_cleanups, return_exceptions=True)
         if not self._owns_client:
             if failures:
                 raise failures[0]
