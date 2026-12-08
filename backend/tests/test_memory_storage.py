@@ -460,6 +460,52 @@ class TestMarkdownMemoryStorage:
 
 
 class TestMarkdownMemoryReadFailures:
+    @pytest.mark.parametrize("error_number", [errno.EACCES, errno.EIO])
+    @pytest.mark.parametrize("operation", ["load", "reload", "save", "apply_changes"])
+    @pytest.mark.parametrize("original", [b'{"version": "2.0", "revision": 41, "user": {', b"\xff\xfeinvalid UTF-8"])
+    def test_quarantine_error_preserves_summary_and_retries_after_recovery(self, tmp_path, monkeypatch, error_number, operation, original):
+        memory_file = tmp_path / "memory.json"
+        memory_file.write_bytes(original)
+        storage = MarkdownMemoryStorage(DeerMemConfig(storage_path=str(tmp_path), retrieval_adapter=""))
+        replace = Path.replace
+        attempts = []
+
+        def fail_quarantine(path, target):
+            if path == memory_file and Path(target).name.startswith("memory.json.corrupt-"):
+                attempts.append(target)
+                raise OSError(error_number, "synthetic quarantine failure")
+            return replace(path, target)
+
+        try:
+            replacement = create_empty_memory()
+            replacement["user"]["workContext"]["summary"] = "replacement summary"
+            with monkeypatch.context() as patcher:
+                patcher.setattr(Path, "replace", fail_quarantine)
+                if operation == "save":
+                    assert storage.save(replacement) is False
+                else:
+                    with pytest.raises(MemoryStorageCorruption, match="quarantine") as raised:
+                        if operation == "apply_changes":
+                            storage.apply_changes({"summaries": {"user": replacement["user"]}})
+                        else:
+                            getattr(storage, operation)()
+                    assert isinstance(raised.value.__cause__, OSError)
+                    assert raised.value.__cause__.errno == error_number
+
+            assert attempts, "the quarantine failure must have been exercised"
+            assert memory_file.read_bytes() == original
+            assert not list(tmp_path.glob("memory.json.corrupt-*"))
+            assert not (tmp_path / ".memory.journal.json").exists()
+            assert not (tmp_path / ".recovery").exists()
+
+            assert storage.save(replacement) is True
+            assert storage.reload()["user"]["workContext"]["summary"] == "replacement summary"
+            quarantined = list(tmp_path.glob("memory.json.corrupt-*"))
+            assert len(quarantined) == 1
+            assert quarantined[0].read_bytes() == original
+        finally:
+            storage.close()
+
     @pytest.mark.parametrize("error_number", [errno.EACCES, errno.EIO, getattr(errno, "ESTALE", errno.EIO), errno.EBUSY])
     @pytest.mark.parametrize("operation", ["load", "reload", "save", "apply_changes"])
     @pytest.mark.parametrize("cached", [False, True])
