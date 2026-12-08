@@ -191,6 +191,9 @@ def test_json_export_keeps_finite_numbers_nulls_and_nonfinite_text(analysis, tmp
         ("-0.5", -0.5),
         ("[1.25, 2.5]", [1.25, 2.5]),
         ("{'price': 5.50::DECIMAL(10, 2)}", {"price": 5.5}),
+        ("5.0", 5.0),
+        ("-9223372036854775808::DECIMAL(38, 0)", -9223372036854775808),
+        ("9223372036854775808.00::DECIMAL(38, 2)", 9223372036854775808),
     ],
 )
 def test_json_export_writes_decimals_as_numbers(
@@ -199,7 +202,9 @@ def test_json_export_writes_decimals_as_numbers(
     output = tmp_path / "result.json"
     with duckdb.connect() as con:
         analysis["action_query"](con, f"SELECT {expression} AS value", {}, str(output))
-    assert json.loads(output.read_text(encoding="utf-8")) == [{"value": expected}]
+    exported = json.loads(output.read_text(encoding="utf-8"))
+    # Re-encoding also tells 5 from 5.0 and ints from floats, which == does not.
+    assert json.dumps(exported) == json.dumps([{"value": expected}])
 
 
 @pytest.mark.parametrize(
@@ -207,6 +212,7 @@ def test_json_export_writes_decimals_as_numbers(
     [
         "12345678901234567890.0123456789::DECIMAL(38, 10)",
         "[0.12345678901234567891::DECIMAL(38, 20)]",
+        "9007199254740993::DECIMAL(38, 0)",
     ],
 )
 @pytest.mark.parametrize("existing", [False, True])

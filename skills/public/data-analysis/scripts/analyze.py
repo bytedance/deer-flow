@@ -569,6 +569,9 @@ def _json_default(value: object) -> object:
         # The shortest float text must still compare equal to the original.
         if Decimal(repr(number)) == value:
             return number
+        # Large integers such as -2**63 are exact doubles whose repr is shortened.
+        if value == value.to_integral_value() and Decimal(number) == value:
+            return int(value)
         raise ValueError(
             f"DECIMAL value {value} cannot be exported as an exact JSON number. "
             "CAST it to DOUBLE to accept rounding, or to VARCHAR to keep every digit."
