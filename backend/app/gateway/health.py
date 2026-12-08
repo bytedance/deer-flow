@@ -311,7 +311,7 @@ def resolve_provisioner_url(startup_config: AppConfig) -> str | None:
     return normalized or None
 
 
-def _make_provisioner_client(provisioner_url: str) -> httpx.AsyncClient:
+async def _make_provisioner_client(provisioner_url: str) -> httpx.AsyncClient:
     """Build the short-lived client for one provisioner probe (replaced in tests).
 
     Proxy handling mirrors the provisioner-bound sandbox clients: a loopback,
@@ -321,8 +321,14 @@ def _make_provisioner_client(provisioner_url: str) -> httpx.AsyncClient:
     requests-based sandbox calls, httpx does not honour CIDR entries in
     ``NO_PROXY``, so without this a private provisioner behind a proxy-only
     egress would be reported unreachable on every probe.
+
+    Loading TLS trust off the event loop before creating the client keeps
+    CA-bundle filesystem I/O off the shared Gateway loop without risking an
+    unclosed HTTP client if the probe times out or is cancelled mid-setup.
     """
-    return httpx.AsyncClient(timeout=_PROBE_TIMEOUT_SECONDS, trust_env=control_plane_trust_env(provisioner_url))
+    trust_env = control_plane_trust_env(provisioner_url)
+    verify = await asyncio.to_thread(httpx.create_ssl_context, trust_env=trust_env)
+    return httpx.AsyncClient(timeout=_PROBE_TIMEOUT_SECONDS, trust_env=trust_env, verify=verify)
 
 
 async def _probe_provisioner(provisioner_url: str | None) -> str:
@@ -339,7 +345,7 @@ async def _probe_provisioner(provisioner_url: str | None) -> str:
     async with _probe_gate("provisioner"):
         try:
             async with asyncio.timeout(_PROBE_TIMEOUT_SECONDS):
-                async with _make_provisioner_client(provisioner_url) as client:
+                async with await _make_provisioner_client(provisioner_url) as client:
                     response = await client.get(f"{provisioner_url}/health")
         except Exception:
             logger.warning("Readiness provisioner probe failed", exc_info=True)
