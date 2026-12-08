@@ -40,11 +40,12 @@ def execution(monkeypatch):
     executor = SimpleNamespace(execute_async=Mock(return_value="execution-1"))
     monkeypatch.setattr(service_module, "SubagentExecutor", lambda **_kwargs: executor)
     monkeypatch.setattr(service_module, "get_background_task_result", lambda _execution_id: result)
+    # Exercise the real release path without touching the executor registry.
+    monkeypatch.setattr(service_module, "cleanup_background_task", lambda _execution_id: None)
     monkeypatch.setattr(service_module, "resolve_subagent_model_name", lambda *_args, **_kwargs: "test-model")
     monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
     # The stored policy, not the new worker's configuration, governs old batches.
     service = SubagentBatchService(repository=repository, config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig(), app_config=SimpleNamespace())
-    monkeypatch.setattr(service, "_release_execution", lambda _execution_id: None)
     item = {
         "id": "item-1",
         "item_key": "write",
