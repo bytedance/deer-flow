@@ -283,11 +283,9 @@ async def _ensure_runtime_channel_ready_if_available(
     channels_config: dict[str, Any],
 ) -> bool | None:
     runtime_config = channels_config.get(provider)
-    if not isinstance(runtime_config, dict) or not runtime_config.get("enabled", False):
-        return None
 
     try:
-        from app.channels.service import get_channel_service
+        from app.channels.service import ChannelService, get_channel_service
     except Exception:
         logger.debug("Unable to import channel service for readiness reconciliation", exc_info=True)
         return None
@@ -296,12 +294,15 @@ async def _ensure_runtime_channel_ready_if_available(
     if service is None:
         return None
 
-    ensure_channel_ready = getattr(service, "ensure_channel_ready", None)
-    if ensure_channel_ready is None:
-        return None
-
     try:
-        return await ensure_channel_ready(provider, runtime_config)
+        if not _runtime_channel_configured(provider, channels_config):
+            if isinstance(service, ChannelService):
+                await service.retry_unconfirmed_transport_cleanup(provider)
+            return None
+        ensure_channel_ready = getattr(service, "ensure_channel_ready", None)
+        if ensure_channel_ready is not None:
+            return await ensure_channel_ready(provider, runtime_config)
+        return None
     except Exception:
         logger.exception("Failed to reconcile runtime channel readiness")
         return False
@@ -536,8 +537,7 @@ async def get_channel_providers(request: Request) -> ChannelProvidersResponse:
                 if provider == "telegram":
                     current = await _get_channel_connections_config(request)
                 channels_config = await _load_channels_config(request, current)
-            if _runtime_channel_configured(provider, channels_config):
-                await _ensure_runtime_channel_ready_if_available(provider, channels_config)
+            await _ensure_runtime_channel_ready_if_available(provider, channels_config)
             return _provider_response(current, channels_config, provider, binding_statuses.get(provider, ()))
 
     providers = await asyncio.gather(*(describe_provider(provider) for provider in enabled_providers))
@@ -628,7 +628,7 @@ async def _connect_channel_provider(provider: str, request: Request, response: R
         raise HTTPException(status_code=400, detail="Channel connections are disabled")
 
     provider_config = _provider_config(config, provider)
-    if provider_config.enabled and _runtime_channel_configured(provider, channels_config):
+    if provider_config.enabled:
         await _ensure_runtime_channel_ready_if_available(provider, channels_config)
 
     status, unavailable_reason = _provider_status(config, channels_config, provider)

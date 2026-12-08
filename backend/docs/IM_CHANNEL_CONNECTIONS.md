@@ -840,7 +840,8 @@ Gateway attempts to restore the previous provider settings while it still owns
 the published revision. If startup failed after an instance connected, the
 Gateway must finish stopping that instance before restoring the previous
 transport. If the instance still cannot stop, the update returns `503` and
-the next readiness check can retry cleanup. A competing file update takes
+the next readiness check can retry cleanup, including after the first setup
+rolled back to an unconfigured provider. A competing file update takes
 precedence. If recovery restores the active settings but encounters a
 conflict on a retired file, the
 Gateway reconciles the active transport and reports the retired file conflict

@@ -425,13 +425,10 @@ class ChannelService:
                         "Ignoring stale config snapshot for channel %s after concurrent reconfiguration",
                         name,
                     )
-            channel_config = self._config.get(name)
-            if not channel_config or not isinstance(channel_config, dict):
-                logger.warning("No config for requested channel")
+            if not self._wants_transport(name):
+                await self._retry_unconfirmed_transport_cleanup_locked(name)
                 return False
-            if not channel_config.get("enabled", False):
-                return False
-
+            channel_config = self._config[name]
             channel = self._channels.get(name)
             if self._transport_running(name):
                 return True
@@ -468,6 +465,20 @@ class ChannelService:
                     logger.warning("Readiness retries deferred: %s channel failed to clean up after a failed start and remains tracked", name)
                     return False
             return False
+
+    async def retry_unconfirmed_transport_cleanup(self, name: str) -> None:
+        """Retry stopping a failed startup even when its config was rolled back."""
+        if name not in self._unconfirmed_transports:
+            return
+        async with self._channel_lock(name):
+            if self._running:
+                await self._retry_unconfirmed_transport_cleanup_locked(name)
+
+    async def _retry_unconfirmed_transport_cleanup_locked(self, name: str) -> None:
+        channel = self._channels.get(name)
+        if channel is not None and name in self._unconfirmed_transports:
+            await self._stop_and_discard_channel(name, channel)
+            await self._release_idle_lease(name)
 
     async def stop(self) -> None:
         """Drain accepted messages while channels can still deliver replies."""

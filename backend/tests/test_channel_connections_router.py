@@ -1156,6 +1156,62 @@ class _RuntimeConfigTransport:
         self.is_running = False
 
 
+@pytest.mark.parametrize("readiness", ["providers", "connect", "service"])
+@pytest.mark.parametrize("previous", [None, {"enabled": False}], ids=["missing", "disabled"])
+def test_failed_first_runtime_config_retries_transport_cleanup(tmp_path, monkeypatch, readiness, previous):
+    store = ChannelRuntimeConfigStore(tmp_path / "runtime-config.json")
+    channels_config = {"slack": previous} if previous is not None else {}
+    config = ChannelConnectionsConfig(enabled=True, slack={"enabled": True})
+    app = _make_app(config, None, channels_config, runtime_config_store=store)
+    service = ChannelService(channels_config=channels_config, runtime_config_store=store)
+    monkeypatch.setattr("app.channels.service.get_channel_service", lambda: service)
+    monkeypatch.setitem(CHANNEL_DEFINITIONS, "slack", replace(CHANNEL_DEFINITIONS["slack"], adapter=f"{__name__}:_RuntimeConfigTransport"))
+    starts = []
+    stops = []
+
+    async def fail_start_after_opening(transport):
+        starts.append(transport)
+        transport.is_running = True
+        raise OSError("simulated startup failure after opening the transport")
+
+    async def stop(transport):
+        stops.append(transport)
+        if len(stops) <= 2:
+            raise OSError("simulated temporary transport stop failure")
+        transport.is_running = False
+
+    monkeypatch.setattr(_RuntimeConfigTransport, "start", fail_start_after_opening)
+    monkeypatch.setattr(_RuntimeConfigTransport, "stop", stop)
+    with TestClient(app) as client:
+        client.portal.call(service.start)
+        try:
+            response = client.post("/api/channels/slack/runtime-config", json={"values": {"bot_token": "fixture-token", "app_token": "fixture-app"}})
+            assert response.status_code == 503
+            [retained] = starts
+            assert retained.is_running
+            assert stops == [retained, retained]
+            assert service.get_channel("slack") is None
+            assert store.get_provider_config("slack") is None
+
+            if readiness == "providers":
+                response = client.get("/api/channels/providers")
+                assert response.status_code == 200
+                [provider] = response.json()["providers"]
+                assert not provider["configured"] and not provider["connectable"]
+            elif readiness == "connect":
+                assert client.post("/api/channels/slack/connect").status_code == 400
+            else:
+                assert not client.portal.call(service.ensure_channel_ready, "slack")
+
+            assert service.get_channel("slack") is None
+            assert starts == [retained]
+            assert stops == [retained, retained, retained]
+            assert not retained.is_running
+            assert store.get_provider_config("slack") is None
+        finally:
+            client.portal.call(service.stop)
+
+
 @pytest.mark.parametrize(
     ("failure", "status"),
     [
