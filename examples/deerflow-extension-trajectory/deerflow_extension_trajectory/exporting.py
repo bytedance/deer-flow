@@ -10,7 +10,7 @@ import zipfile
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
 
-from .checkpoints import read_page
+from .checkpoints import read_checkpoint_tuple, read_page
 from .analysis import analyze_rows
 from .subagents import child_selection, discover_children, validate_child
 
@@ -37,8 +37,7 @@ async def collect_export(
     timing_enricher=None,
     execution_id=None,
 ):
-    reader = accessor if hasattr(accessor, "aget_tuple") else accessor.checkpointer
-    head = await reader.aget_tuple(config)
+    head = await read_checkpoint_tuple(accessor, config)
     if head is None:
         raise LookupError("没有可导出的 checkpoint。")
     config = head.config

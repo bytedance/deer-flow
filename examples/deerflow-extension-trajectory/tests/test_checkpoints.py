@@ -1,7 +1,5 @@
 from types import SimpleNamespace
 
-import pytest
-
 from deerflow_extension_trajectory.checkpoints import (
     project,
     transition,
@@ -151,12 +149,14 @@ def test_hidden_context_and_unchanged_messages_do_not_generate_rows():
                     "content": "private",
                     "additional_kwargs": {"hide_from_ui": True},
                 },
+                {"type": "human", "name": "todo_reminder", "content": "internal"},
                 {"type": "ai", "id": "a", "content": "OK"},
             ]
         )
     )
+    assert [message["id"] for message in s["messages"]] == ["a"]
     assert transition(s, s) == []
-    assert len(transition(project(snapshot([])), s)) == 1
+    assert [row["id"] for row in transition(project(snapshot([])), s)] == ["a"]
 
 
 def test_message_updates_are_marked_and_truncation_keeps_full_content_fingerprint():
@@ -191,78 +191,61 @@ def test_usage_metadata_changes_are_not_new_assistant_messages():
     assert transition(project(snapshot([old])), project(snapshot([new]))) == []
 
 
-def test_host_message_id_normalization_is_not_a_duplicate_user_turn():
+def test_user_message_deduplication_requires_proven_identity():
     old = {"type": "human", "id": "temporary", "content": "hello"}
     new = {**old, "id": "temporary__user"}
-    assert transition(project(snapshot([old])), project(snapshot([new]))) == []
+    before = project(snapshot([old]))
+    assert transition(before, project(snapshot([new]))) == []
     # An additional identical question is still a real new message.
-    rows = transition(project(snapshot([old])), project(snapshot([old, new])))
+    rows = transition(before, project(snapshot([old, new])))
     assert len(rows) == 1 and rows[0]["kind"] == "user"
+    unrelated = {**old, "id": "unrelated"}
+    rows = transition(before, project(snapshot([unrelated])))
+    assert any(row.get("id") == "unrelated" for row in rows)
 
 
-def test_equal_content_without_proven_identity_is_retained():
-    old = {"type": "human", "id": "old", "content": "hello"}
-    new = {**old, "id": "new"}
-    rows = transition(project(snapshot([old])), project(snapshot([new])))
-    assert any(row.get("id") == "new" for row in rows)
+MANUAL_MESSAGES = [
+    {"type": "human", "id": "u", "content": "hello"},
+    {"type": "ai", "id": "a", "content": "answer"},
+]
 
 
-def test_named_host_control_messages_are_not_visible():
-    result = project(
-        snapshot([{"type": "human", "name": "todo_reminder", "content": "internal"}])
-    )
-    assert result["messages"] == []
+def project_manual_update(messages, summary, *, source="update", summary_version=None):
+    state = snapshot(messages, summary)
+    state.metadata = {"source": source}
+    state.versions_seen = {"manual_compaction": {}}
+    if summary_version is not None:
+        state.channel_versions = {"summary_text": summary_version}
+    return project(state)
 
 
-def test_manual_compaction_including_repeated_calls_uses_compaction_label():
-    messages = [
-        {"type": "human", "id": "u", "content": "hello"},
-        {"type": "ai", "id": "a", "content": "answer"},
-    ]
-    for prior_marker in ({}, {"manual_compaction": {}}):
-        before = snapshot(messages, "old summary")
-        before.versions_seen = prior_marker
-        after = snapshot(messages[1:], "new summary")
-        after.metadata = {"source": "update"}
-        after.versions_seen = {"manual_compaction": {}}
-        rows = transition(project(before), project(after))
-        assert [row["kind"] for row in rows] == ["compaction"]
-
-
-def test_inherited_manual_marker_alone_does_not_classify_state_edits_as_compaction():
-    messages = [
-        {"type": "human", "id": "u", "content": "hello"},
-        {"type": "ai", "id": "a", "content": "answer"},
-    ]
-    before = snapshot(messages, "old summary")
-    before.versions_seen = {"manual_compaction": {}}
-    for retained, summary, source in [
-        (messages[1:], "old summary", "update"),
-        (messages, "new summary", "update"),
-        (messages[1:], "new summary", "loop"),
-        (messages[1:], "", "update"),
+def test_manual_compaction_keeps_comparisons_for_first_and_repeated_updates():
+    first = project(snapshot(MANUAL_MESSAGES, "old"))
+    repeat = project_manual_update(MANUAL_MESSAGES, "old", summary_version="1")
+    retained = MANUAL_MESSAGES[1:]
+    changed = project_manual_update(retained, "new")
+    unchanged = project_manual_update(retained, "old")
+    rewritten = project_manual_update(retained, "old", summary_version="2")
+    for case, before, after in [
+        ("first compaction", first, changed),
+        ("repeated compaction", repeat, changed),
+        ("fresh marker and same summary", first, unchanged),
+        ("summary write with the same text", repeat, rewritten),
     ]:
-        after = snapshot(retained, summary)
-        after.metadata = {"source": source}
-        after.versions_seen = {"manual_compaction": {}}
-        assert transition(project(before), project(after))[0]["kind"] == "state_change"
+        rows = transition(before, after, include_comparison=True)
+        assert [row["kind"] for row in rows] == ["compaction"], case
+        assert rows[0]["comparison"]["before_summary"] == "old", case
+        assert rows[0]["comparison"]["after_summary"] == after["summary_text"], case
 
 
-@pytest.mark.parametrize("previous_compaction", [False, True])
-def test_manual_compaction_can_keep_an_identical_summary(previous_compaction):
-    messages = [
-        {"type": "human", "id": "u", "content": "hello"},
-        {"type": "ai", "id": "a", "content": "answer"},
-    ]
-    before = snapshot(messages, "existing summary")
-    after = snapshot(messages[1:], "existing summary")
-    after.metadata = {"source": "update"}
-    after.versions_seen = {"manual_compaction": {}}
-    if previous_compaction:
-        before.versions_seen = {"manual_compaction": {}}
-        before.channel_versions = {"summary_text": "1"}
-        after.channel_versions = {"summary_text": "2"}
-    rows = transition(project(before), project(after), include_comparison=True)
-    assert [row["kind"] for row in rows] == ["compaction"]
-    assert rows[0]["comparison"]["before_summary"] == "existing summary"
-    assert rows[0]["comparison"]["after_summary"] == "existing summary"
+def test_inherited_manual_marker_cannot_turn_state_edits_into_compaction():
+    before = project_manual_update(MANUAL_MESSAGES, "old")
+    retained = MANUAL_MESSAGES[1:]
+    for case, after in [
+        ("stale marker", project_manual_update(retained, "old")),
+        ("no messages removed", project_manual_update(MANUAL_MESSAGES, "new")),
+        ("loop source", project_manual_update(retained, "new", source="loop")),
+        ("empty summary", project_manual_update(retained, "")),
+    ]:
+        rows = transition(before, after, include_comparison=True)
+        assert [row["kind"] for row in rows] == ["state_change"], case

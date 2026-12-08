@@ -471,11 +471,11 @@ async def seed_tool_findings_history(app):
 def create_app(
     directory,
     *,
+    histories=("main",),
     seed=True,
     mode="full",
     persist_parent_run_id=False,
     repeat_in_run=False,
-    timing_evidence=False,
     child_failure_evidence=False,
 ):
     directory = Path(directory)
@@ -499,20 +499,23 @@ def create_app(
             ]:
                 await app.state.thread_store.create(thread, user_id=user)
             if seed:
-                await seed_history(app)
-                await seed_subagent_history(
-                    app,
-                    mode,
-                    persist_parent_run_id=persist_parent_run_id,
-                    repeat_in_run=repeat_in_run,
-                    failure_evidence=child_failure_evidence,
-                )
-                if timing_evidence:
+                if "main" in histories:
+                    await seed_history(app)
+                    uploads = paths.sandbox_uploads_dir(THREAD, user_id="alice")
+                    uploads.mkdir(parents=True, exist_ok=True)
+                    (uploads / "image_1.png").write_bytes(PNG)
+                if "subagents" in histories:
+                    await seed_subagent_history(
+                        app,
+                        mode,
+                        persist_parent_run_id=persist_parent_run_id,
+                        repeat_in_run=repeat_in_run,
+                        failure_evidence=child_failure_evidence,
+                    )
+                if "timing" in histories:
                     await seed_timing_history(app, paths)
+                if "findings" in histories:
                     await seed_tool_findings_history(app)
-                uploads = paths.sandbox_uploads_dir(THREAD, user_id="alice")
-                uploads.mkdir(parents=True, exist_ok=True)
-                (uploads / "image_1.png").write_bytes(PNG)
             app.state.reads = []
 
             async def builder(
@@ -537,7 +540,7 @@ def create_app(
                             use="deerflow_extension_trajectory:install",
                             required=True,
                             config={"timing": {"slow_thresholds_ms": TIMING_THRESHOLDS}}
-                            if timing_evidence
+                            if "timing" in histories
                             else {},
                         )
                     ]
@@ -589,7 +592,11 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     with TemporaryDirectory(prefix="deerflow-trajectory-test-") as directory:
         uvicorn.run(
-            create_app(directory, timing_evidence=True, child_failure_evidence=True),
+            create_app(
+                directory,
+                histories=("main", "subagents", "timing", "findings"),
+                child_failure_evidence=True,
+            ),
             host="127.0.0.1",
             port=int(sys.argv[1]),
             log_level="warning",

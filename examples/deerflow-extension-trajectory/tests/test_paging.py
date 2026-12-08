@@ -2,8 +2,10 @@ import asyncio
 import subprocess
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
+from deerflow_extension_trajectory import checkpoints
 from deerflow_extension_trajectory.checkpoints import read_page
 from deerflow_extension_trajectory.gateway import CURSOR_SECRET_ENV, CursorSigner
 from deerflow_extension_trajectory.timing import TimingRepository
@@ -87,7 +89,9 @@ def test_parent_chain_paging_excludes_other_branches_and_repeats(tmp_path):
             reads.append(cid)
             return states.get(cid)
 
-    first = asyncio.run(read_page(Accessor(), config("c"), limit=2))
+    with patch.object(checkpoints, "project", wraps=checkpoints.project) as project:
+        first = asyncio.run(read_page(Accessor(), config("c"), limit=2))
+    assert project.call_count == 3  # The two transitions share snapshot b.
     assert [row["id"] for row in first["rows"]] == ["next-question"]
     repository = TimingRepository(tmp_path / "timing.sqlite")
     repository.append(

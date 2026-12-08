@@ -2,7 +2,7 @@
 
 from contextlib import aclosing
 
-from .checkpoints import project
+from .checkpoints import project, read_checkpoint_tuple
 
 MAX_DISCOVERY_CHECKPOINTS = 2000
 MAX_CHILDREN = 64
@@ -41,7 +41,7 @@ async def discover_children(accessor, config, checkpoint_id, tool_call_id):
             "checkpoint_id": checkpoint_id,
         }
     }
-    parent = await accessor.aget_tuple(selection)
+    parent = await read_checkpoint_tuple(accessor, selection)
     if parent is None:
         raise ValueError("委派所在的父 checkpoint 已缺失，请刷新轨迹。")
     state = await accessor.aget(selection)

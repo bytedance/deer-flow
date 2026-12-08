@@ -13,7 +13,7 @@ from trajectory_plugin_gateway import (
 def test_error_and_retry_evidence_reopens_without_running_tools_again(tmp_path):
     headers = {"x-test-user": "alice"}
     route = f"/api/ext-trajectory/threads/{TOOL_FINDINGS_THREAD}/export"
-    with TestClient(create_app(tmp_path, timing_evidence=True)) as client:
+    with TestClient(create_app(tmp_path, histories=("findings",))) as client:
         response = client.get(route + "?format=json", headers=headers)
         assert response.status_code == 200
         initial = response.json()

@@ -52,7 +52,9 @@ def read_all(client):
     return [row for batch in reversed(batches) for row in batch]
 
 
-def test_sqlite_reopen_restores_pre_compaction_history_and_export(tmp_path):
+def test_sqlite_reopen_restores_history_comparison_and_downloads(tmp_path, monkeypatch):
+    from deerflow_extension_trajectory import gateway
+
     with TestClient(create_app(tmp_path)) as client:
         before = read_all(client)
         response = client.get(BASE + "/export", headers=ALICE)
@@ -73,8 +75,13 @@ def test_sqlite_reopen_restores_pre_compaction_history_and_export(tmp_path):
         ]
         assert export["rows"][2]["text"] == LONG_RESULT
         comparison = export["rows"][4]["comparison"]
+        assert comparison["source"] == "checkpoint_diff"
+        assert [m["id"] for m in comparison["removed_messages"]] == ["u1", "a1", "t1"]
+        assert comparison["removed_messages"][1]["tool_calls"][0]["name"] == "read_file"
         assert comparison["removed_messages"][2]["text"] == LONG_RESULT
+        assert comparison["before_summary"] == ""
         assert comparison["after_summary"] == "COMPACTED: first turn researched"
+        assert [m["id"] for m in comparison["retained_messages"]] == ["a2"]
         assert comparison["removed_messages"][1]["content"] == [
             {"type": "text", "text": VISIBLE_PLAIN_TEXT},
             {"type": "text", "text": VISIBLE_TEXT_BLOCK},
@@ -82,20 +89,22 @@ def test_sqlite_reopen_restores_pre_compaction_history_and_export(tmp_path):
         ]
         assert PRIVATE_THINKING not in response.text
         assert PRIVATE_SIGNATURE not in response.text
-        detail = client.get(
-            BASE + "/compaction",
-            headers=ALICE,
-            params={"cursor": before[4]["comparison_cursor"]},
-        )
-        assert detail.status_code == 200, detail.text
-        assert detail.json() == comparison
         assert before[1]["text"] == VISIBLE_ANSWER
         assert before[2]["truncated"]
         assert export["rows"][1]["tool_calls"][0]["name"] == "read_file"
     # New app, saver and connection. No writes/seeding on reopen, so this must
     # come from persisted SQLite, including messages absent from latest state.
     with TestClient(create_app(tmp_path, seed=False)) as client:
-        assert read_all(client) == before
+        reopened_rows = read_all(client)
+        assert reopened_rows == before
+        detail = client.get(
+            BASE + "/compaction",
+            headers=ALICE,
+            params={"cursor": reopened_rows[4]["comparison_cursor"]},
+        )
+        assert detail.status_code == 200, detail.text
+        assert detail.headers["cache-control"] == "no-store"
+        assert detail.json() == comparison
         reopened = client.get(BASE + "/export", headers=ALICE).json()
         assert reopened["rows"] == export["rows"]
         assert reopened["head_checkpoint_id"] == export["head_checkpoint_id"]
@@ -117,16 +126,10 @@ def test_sqlite_reopen_restores_pre_compaction_history_and_export(tmp_path):
             assert len(images) == 1
             assert images[0] in markdown
             assert bundle.read(images[0]) == PNG
-
-
-def test_unsupported_image_reader_preserves_the_markdown_download(
-    tmp_path, monkeypatch
-):
-    from deerflow_extension_trajectory import gateway
-
-    with TestClient(create_app(tmp_path)) as client:
-        monkeypatch.delattr(gateway.os, "O_NOFOLLOW", raising=False)
-        response = client.get(BASE + "/export?format=markdown", headers=ALICE)
+        # The same saved history remains exportable if uploads cannot be opened safely.
+        with monkeypatch.context() as unsupported:
+            unsupported.delattr(gateway.os, "O_NOFOLLOW", raising=False)
+            response = client.get(BASE + "/export?format=markdown", headers=ALICE)
         assert response.status_code == 200
         assert response.headers["x-trajectory-warnings"] == "1"
         with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
@@ -206,7 +209,7 @@ async def test_cancelled_export_keeps_slot_until_packaging_finishes(
         assert len(stops) == 2
 
 
-def test_compaction_comparison_is_full_lazy_owner_scoped_and_survives_reopen(
+def test_compaction_comparison_requires_valid_owned_evidence_within_limit(
     tmp_path, monkeypatch
 ):
     from deerflow_extension_trajectory import gateway
@@ -233,65 +236,24 @@ def test_compaction_comparison_is_full_lazy_owner_scoped_and_survives_reopen(
             client.get(url, headers=ALICE, params={"cursor": cursor + "x"}).status_code
             == 409
         )
-        response = client.get(url, headers=ALICE, params={"cursor": cursor})
-        assert response.status_code == 200, response.text
-        assert response.headers["cache-control"] == "no-store"
-        comparison = response.json()
-        assert comparison["source"] == "checkpoint_diff"
-        assert [m["id"] for m in comparison["removed_messages"]] == ["u1", "a1", "t1"]
-        assert comparison["removed_messages"][1]["tool_calls"][0]["name"] == "read_file"
-        assert comparison["removed_messages"][2]["text"] == LONG_RESULT
-        assert comparison["after_summary"] == "COMPACTED: first turn researched"
-        assert comparison["before_summary"] == ""
-        assert [m["id"] for m in comparison["retained_messages"]] == ["a2"]
-        monkeypatch.setattr(gateway, "MAX_COMPARISON_BYTES", 10)
-        assert (
-            client.get(url, headers=ALICE, params={"cursor": cursor}).status_code == 413
-        )
-
-    monkeypatch.undo()
-    with TestClient(create_app(tmp_path, seed=False)) as client:
-        compact = next(row for row in read_all(client) if row["kind"] == "compaction")
-        response = client.get(
-            BASE + "/compaction",
-            headers=ALICE,
-            params={"cursor": compact["comparison_cursor"]},
-        )
-        assert response.json() == comparison
-        client.portal.call(
-            partial(client.app.state.thread_store.delete, THREAD, user_id="alice")
-        )
-        assert (
-            client.get(
-                BASE + "/compaction",
-                headers=ALICE,
-                params={"cursor": compact["comparison_cursor"]},
-            ).status_code
-            == 404
-        )
-
-
-def test_comparison_rejects_missing_history_and_non_compaction_checkpoint(tmp_path):
-    from deerflow_extension_trajectory.gateway import CursorSigner
-
-    with TestClient(create_app(tmp_path)) as client:
+        with monkeypatch.context() as limited:
+            limited.setattr(gateway, "MAX_COMPARISON_BYTES", 10)
+            assert (
+                client.get(url, headers=ALICE, params={"cursor": cursor}).status_code
+                == 413
+            )
         first = client.app.state.first_checkpoint["configurable"]["checkpoint_id"]
-        cursor = CursorSigner().encode(
+        non_compaction = gateway.CursorSigner().encode(
             "alice", THREAD, "comparison", checkpoint_id=first
         )
         assert (
             client.get(
-                BASE + "/compaction", headers=ALICE, params={"cursor": cursor}
+                url, headers=ALICE, params={"cursor": non_compaction}
             ).status_code
             == 409
         )
-        compact = next(row for row in read_all(client) if row["kind"] == "compaction")
         client.portal.call(client.app.state.checkpointer.adelete_thread, THREAD)
-        response = client.get(
-            BASE + "/compaction",
-            headers=ALICE,
-            params={"cursor": compact["comparison_cursor"]},
-        )
+        response = client.get(url, headers=ALICE, params={"cursor": cursor})
         assert response.status_code == 409
         assert "快照" in response.json()["detail"]
 
@@ -348,13 +310,27 @@ def test_real_owner_acl_cursor_scope_account_switch_and_deleted_thread(
             client.get(routes[0], headers=ALICE, params={"cursor": cursor}).status_code
             == 409
         )
-        assert client.get(routes[0], headers=ALICE).status_code == 200
+        reloaded = client.get(routes[0], headers=ALICE)
+        assert reloaded.status_code == 200
+        comparison_cursor = next(
+            row["comparison_cursor"]
+            for row in reloaded.json()["rows"]
+            if row["kind"] == "compaction"
+        )
         client.portal.call(
             partial(client.app.state.thread_store.delete, THREAD, user_id="alice")
         )
         read_count = len(client.app.state.reads)
         for url in routes[:3]:
             assert client.get(url, headers=ALICE).status_code == 404
+        assert (
+            client.get(
+                BASE + "/compaction",
+                headers=ALICE,
+                params={"cursor": comparison_cursor},
+            ).status_code
+            == 404
+        )
         # Host artifact reads allow absent metadata; real thread deletion also
         # removes files. Check the missing-file case separately, without
         # pretending the plugin owns the host artifact authorization policy.

@@ -1,16 +1,18 @@
 # DeerFlow checkpoint 轨迹插件
 
-版本 `0.6.2`，适配官方 DeerFlow `2.3.0-dev`（本地验证基线 `2cc30714c`）及 extension-api `0.2.13`。
+版本 `0.6.2`。在 DeerFlow `2.3.0-dev`（验证基线 `3e6ccdc56`）和 extension-api `0.2.13` 上验证。
 
 从对话菜单打开轨迹页时，插件会自动识别当前对话。可以查看已保存的运行步骤、压缩前后对照以及模型和工具耗时，定位慢步骤、工具失败和重试线索，并导出 JSON 或 Markdown＋图片 ZIP。
 
-**安装或升级**时，在 DeerFlow 的 `backend` 目录运行下面的命令。首次安装将 `upgrade` 换为 `install`。
+**首次安装**时，在 DeerFlow 的 `backend` 目录运行以下命令。已安装时将 `install` 换为 `upgrade`。
 
 ```bash
-uv run deerflow extensions upgrade ../examples/deerflow-extension-trajectory --yes
+uv run --frozen --no-group extensions deerflow extensions install ../examples/deerflow-extension-trajectory --yes
 ```
 
 Docker 部署须在实际运行 Gateway 的环境中同步插件。
+
+安装并完成所需配置后，重启 Gateway，再从对话菜单选择“运行轨迹 → 查看本对话轨迹”。
 
 **持久化子执行标识和历史**时，在宿主 `config.yaml` 的对应配置段中使用文件型 SQLite，并开启 `subagent_runtime.checkpoint_enabled`。已有 SQLite 配置时沿用现有数据目录。
 
@@ -23,13 +25,11 @@ subagent_runtime:
 
 宿主为每次普通 `task` 委派自动生成子执行标识。开启持久化后，宿主将这个标识、与父 `task` 调用的关联及子步骤写入 checkpoint。轨迹页据此区分并行子任务，把各自的模型调用、工具调用和结果放在对应的父调用之后。Gateway 重启后也能读取已保存的子轨迹。
 
-安装并启用插件、完成所需配置后重启 Gateway，再从对话菜单选择“运行轨迹 → 查看本对话轨迹”。
-
 ## 数据来源与配置
 
 轨迹沿当前分支已保存的 checkpoint 父链读取，逐对比较父快照和子快照，显示新增或更新的用户消息、助手消息、工具调用参数、工具结果和错误状态。工具名称保留原始名称。
 
-`run_events.backend` 可以保持 `memory`，本插件不读取 run events。要跨重启保留轨迹，宿主的 checkpoint 数据库仍须持久化（例如 `database.backend: sqlite`），Docker 的数据目录也须持久化。切换事件后端不会补回已丢失的 checkpoint，也不会删除以前写入数据库的 run events。
+`run_events.backend` 可以保持 `memory`。要跨重启保留轨迹，请使用持久化的 checkpoint 数据库（例如 `database.backend: sqlite`），Docker 部署也需持久化数据库所在目录。
 
 轨迹的历史范围取决于当前分支仍保留的快照。消息列表时间是快照保存时间，独立计时记录的时间是调用结束时间。耗时来自实际计时。历史被清理时显示缺失提示。普通轨迹卡片中的消息文本和每项工具参数最多显示 4000 字符。
 
@@ -42,6 +42,14 @@ subagent_runtime:
 页面按父链顺序从早到晚展示已加载轮次，每页最多渲染 100 条，轮次标题在记录框外且可折叠；记录默认单行，点击展开内容。日期时间在详情第一行，列表右侧显示已记录的耗时。“轮次”按可见用户提问划分，不代表内部 run 的精确起止，也不保证当前轮已运行结束；未读完历史时使用“最新一轮／倒数第 N 轮”，全部读完后才显示正序编号。若历史起点缺失，仅显示仍保存的片段及缺失提示。它只跟随当前分支父链，不把其他分支混进来。
 
 展开助手记录后，可以逐项查看每次工具调用的“参数”和“结果”。同一轮、同一执行中的工具调用和结果按调用 ID 关联，缺少结果或无法确定对应关系时会给出说明。有对应结果时可点击“定位结果”跳到时间线中的独立工具结果记录。
+
+页面略过没有可展示内容的空记录。有图片或工具调用的记录即使没有正文也会显示，消息原有顺序用于划分轮次。
+
+## 预览上传图片
+
+插件从用户消息的 `current_uploads` 或 `uploaded_files` 中提取上传目录内的 PNG、JPEG、WebP、GIF 引用，每条最多 16 张。上传说明按行解析，超长或不完整的记录保留可读文本。
+
+展开记录时，插件通过带对话权限检查的宿主 artifacts 接口加载缩略图，点击可放大。“上传文件说明”保留原始上传说明。单张预览限 20 MB，文件丢失或无权访问时显示失败提示，可重试。浏览器在离开轨迹页时释放预览缓存。预览范围限于识别出的上传图片。
 
 ## 子 agent 轨迹
 
@@ -79,7 +87,7 @@ JSON 导出的 `tool_calls[].subagents` 保存对应子执行的来源引用及�
 
 打开“耗时定位”可以按耗时降序查看当前已加载步骤，分别筛选超过阈值的步骤和失败/超时步骤，点击“定位”会翻到对应页面、展开并高亮记录。慢和异常是独立属性；正常完成的研究任务可以耗时较长。
 
-“耗时定位”默认显示前五条，“工具失败与重试”默认显示前六条，可在各自的列表内滚动查看其余已加载结果。翻页控件位于轨迹列表底部。
+“耗时定位”默认显示前五条，可在列表内滚动查看其余已加载结果。翻页控件位于轨迹列表底部。
 
 在“耗时定位 → 设置慢阈值”可分别为模型和工具输入秒数（s）。留空沿用框内显示的宿主默认值，宿主未设置该类型的默认阈值时显示“默认无限制”。管理员设置的专属阈值优先。保存后当前浏览器立即用新值判断已加载和后续读取的步骤，导出也应用同样的设置。
 
@@ -114,9 +122,11 @@ plugins:
 
 点击面板条目会切到对应页、展开所属轮次和记录并高亮定位。目标在子 agent 中时，定位会展开对应子卡片并跳到它的记录页。耗时面板使用同样的定位方式。面板默认显示前六条，可在列表内滚动查看其余结果。JSON 和 Markdown 导出保留失败依据、重试线索、调用与结果的关联、同轮同执行内相同调用的次数，以及定位原始记录所需的标识。只有 checkpoint 里可核实的重试才计入次数。
 
-## 兼容性与性能
+## 导出轨迹
 
-右上角“导出轨迹”提供 JSON 和“Markdown＋图片 ZIP”。点击后后端独立读取当前分支的完整可用父链，无须先点击“读取整个对话”；读取起点固定为导出开始时的最新 checkpoint。导出包含完整消息文本、工具参数与结果，不受页面 4000 字符截断影响。JSON 包含结构化记录和图片引用。上传文件仅导出其路径，保存消息中已有的可见图片块按结构化内容保留。ZIP 包含 `trajectory.md`、`images/` 和 `EXPORT_NOTES.txt`，解压后保留目录结构即可在支持 Markdown 图片的阅读器中查看。
+右上角“导出轨迹”提供 JSON 和“Markdown＋图片 ZIP”。后端从请求开始读取时的最新 checkpoint 沿当前分支的父链往前读。导出保留已保存的可见消息全文、工具参数和结果，可以直接从最新一轮发起。
+
+JSON 保存结构化记录和图片引用。ZIP 内有 `trajectory.md` 和 `EXPORT_NOTES.txt`，成功读取的上传图片放在 `images/`。解压后保留目录结构，即可在 Markdown 阅读器中查看配图。
 
 JSON 的 `history_complete` 仅表示当前对象的 checkpoint 父链是否读全。主轨迹与每个子执行各自报告。计时读取失败或截断、子轨迹缺失分别写入 `timing_warnings` 和 `subagent_warnings`，父链问题记录在 `history_warnings`，`warnings` 保留所有提示的汇总。
 
@@ -124,11 +134,11 @@ JSON 的 `history_complete` 仅表示当前对象的 checkpoint 父链是否读�
 
 每个 Gateway 进程最多同时执行一个导出，含排队限时 120 秒；最多扫描 10000 个快照、50000 条记录，投影文本 JSON 累计不超过 32 MB。ZIP 最多 200 个不同图片路径、单图 20 MB、去重后的图片总量 64 MB，超过限制会报错而不下载截断文件。文本整理、数据库读取及图片打包仍有 CPU、内存和 I/O 开销；图片打包放在工作线程，不在每次模型调用中执行。超时会立即提示用户。打包线程停止前仍占用导出名额，此时再次导出会提示稍后重试。
 
-页面隐藏没有可展示文字、图片、工具调用或状态信息的空记录，也不显示“更新”标签；原始消息仍参与轮次划分，图片和纯工具调用不会因没有文字被隐藏。
-
-上传图片预览：从用户消息的 `current_uploads` / `uploaded_files` 记录中提取上传目录内的 PNG、JPEG、WebP、GIF 引用，每条最多 16 张。上传说明按行解析，超长或不完整的记录保留可读的文本。展开记录时通过宿主的带对话权限检查的 artifacts 接口加载，显示缩略图并支持点击放大；原始上传说明保留在“上传文件说明”中。图片只在浏览器页面内缓存，退出时释放，不另存数据库。单张预览限制 20 MB，文件丢失或无权访问时显示失败提示并可重试。尚不覆盖没有上传记录的图片内容块、外部图片地址或工具生成图片；路径引用不保证原文件永久存在。
+## 兼容性与性能
 
 公开 extension-api 目前没有 checkpoint reader；`gateway.py` 集中适配宿主的 `require_permission` 与 `build_thread_checkpoint_state_accessor`。这是对当前宿主内部接口的依赖，升级 DeerFlow 后需要重新验证。读取使用宿主的状态还原接口，兼容其 full/delta 通道处理；不直接把原始 delta 数据当成完整消息。
+
+宿主在 `full` 模式切换到备用读取器时，仍可浏览已保存的主轨迹和子轨迹，并导出轨迹。
 
 每次请求先检查登录、线程访问权限及线程存在性。分页、压缩对照和子轨迹标记均经过签名，绑定用户、线程和用途。删除线程后不能通过旧标记继续读。
 
@@ -138,13 +148,23 @@ JSON 的 `history_complete` 仅表示当前对象的 checkpoint 父链是否读�
 
 ## 本地验证
 
-安装仓库依赖后，从仓库根目录运行以下命令验证插件和浏览器模块。
+安装仓库依赖后，从仓库根目录运行以下命令。插件测试使用临时目录里安装的 wheel，包含入口点和静态资源检查。
 
 ```bash
-PYTHONPATH=backend:examples/deerflow-extension-trajectory backend/.venv/bin/python -m pytest examples/deerflow-extension-trajectory/tests -q
-node --test examples/deerflow-extension-trajectory/tests/test_turns.mjs
+(
+  set -e
+  trajectory_dir=examples/deerflow-extension-trajectory
+  trajectory_test_dir="$(mktemp -d)"
+  trap 'rm -rf -- "$trajectory_test_dir"' EXIT
+  uv build "$trajectory_dir" --wheel --out-dir "$trajectory_test_dir/wheel"
+  uv pip install --python backend/.venv/bin/python --no-deps \
+    --target "$trajectory_test_dir/installed" "$trajectory_test_dir"/wheel/*.whl
+  PYTHONPATH="$trajectory_test_dir/installed:$PWD/backend" TRAJECTORY_REQUIRE_WHEEL=1 \
+    backend/.venv/bin/python -m pytest "$trajectory_dir/tests" -q
+  node --test "$trajectory_dir/tests/test_turns.mjs"
+)
 ```
 
-首次运行端到端测试时，先在 `frontend/` 运行 `pnpm exec playwright install chromium`。随后在同一目录运行 `pnpm exec playwright test tests/e2e/trajectory-plugin.spec.ts --workers=1`。
+首次运行端到端测试时，在 `examples/deerflow-extension-office-preview/` 运行 `npm ci --ignore-scripts`，并在 `frontend/` 运行 `pnpm exec playwright install chromium`。随后在 `frontend/` 执行 `pnpm exec playwright test tests/e2e/trajectory-plugin.spec.ts --workers=1`。
 
 CI 在隔离环境中安装 wheel 并验证插件，也用 Chromium 和临时测试 Gateway 验证轨迹浏览和导出。 [安装包验证](../../.github/workflows/trajectory-plugin-tests.yml) · [浏览器验证](../../.github/workflows/e2e-tests.yml)

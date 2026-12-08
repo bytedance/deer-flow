@@ -390,9 +390,9 @@ def test_routes_and_exports_include_measured_and_unrecorded_steps_after_reopen(
     )
 
     base = f"/api/ext-trajectory/threads/{TIMING_THREAD}"
-    with TestClient(create_app(tmp_path, timing_evidence=True)):
+    with TestClient(create_app(tmp_path, histories=("timing",))):
         pass
-    with TestClient(create_app(tmp_path, seed=False, timing_evidence=True)) as client:
+    with TestClient(create_app(tmp_path, histories=("timing",), seed=False)) as client:
         response = client.get(base + "/export", headers={"x-test-user": "alice"})
         assert response.status_code == 200, response.text
         data = response.json()

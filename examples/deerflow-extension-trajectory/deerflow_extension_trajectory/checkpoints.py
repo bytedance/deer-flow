@@ -398,6 +398,12 @@ def transition(before, after, *, include_comparison=False):
 EMPTY = {"messages": [], "summary": fingerprint(""), "next": ()}
 
 
+async def read_checkpoint_tuple(accessor, selection):
+    """Read a raw checkpoint from either host state reader."""
+    reader = accessor if hasattr(accessor, "aget_tuple") else accessor.checkpointer
+    return await reader.aget_tuple(selection)
+
+
 async def read_page(accessor, config, limit=24, text_limit=TEXT_LIMIT):
     """Follow one branch's parents. Retain only two materialized snapshots at a time."""
     blocks = []
@@ -409,8 +415,7 @@ async def read_page(accessor, config, limit=24, text_limit=TEXT_LIMIT):
     }
 
     async def saved_state(selection):
-        reader = accessor if hasattr(accessor, "aget_tuple") else accessor.checkpointer
-        saved = await reader.aget_tuple(selection)
+        saved = await read_checkpoint_tuple(accessor, selection)
         if saved is None:
             return None
         # Pin the exact tuple selected above, including when reading latest state.
@@ -438,6 +443,8 @@ async def read_page(accessor, config, limit=24, text_limit=TEXT_LIMIT):
     if current is None:
         warnings.append("此位置没有可读取的 checkpoint；可能未持久化或已被清理。")
     row_count = 0
+    current_projection = None
+    full_text = text_limit is None
     while current and (current.config or {}).get("configurable", {}).get(
         "checkpoint_id"
     ):
@@ -448,9 +455,10 @@ async def read_page(accessor, config, limit=24, text_limit=TEXT_LIMIT):
             current = None
             break
         seen.add(checkpoint_id)
-        child = project(
-            current, text_limit=text_limit, include_content=text_limit is None
-        )
+        if current_projection is None:
+            current_projection = project(
+                current, text_limit=text_limit, include_content=full_text
+            )
         parent_config = current.parent_config
         if parent_config:
             parent_values = parent_config.get("configurable", {})
@@ -470,16 +478,18 @@ async def read_page(accessor, config, limit=24, text_limit=TEXT_LIMIT):
                 parent = None
         else:
             parent = None
-        rows = transition(
-            project(parent, text_limit=text_limit, include_content=text_limit is None)
+        parent_projection = (
+            project(parent, text_limit=text_limit, include_content=full_text)
             if parent
-            else EMPTY,
-            child,
-            include_comparison=text_limit is None,
+            else EMPTY
+        )
+        rows = transition(
+            parent_projection, current_projection, include_comparison=full_text
         )
         blocks.append((checkpoint_id, rows))
         row_count += len(rows)
         current = parent
+        current_projection = parent_projection
         if len(blocks) >= limit or row_count >= 120:
             break
     return {

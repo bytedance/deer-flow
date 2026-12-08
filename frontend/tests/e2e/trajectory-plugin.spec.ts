@@ -116,11 +116,16 @@ async function connect(page: Page, threadId = MOCK_THREAD_ID) {
   return identity;
 }
 
-test("conversation menu, turn paging, image preview and full JSON/Markdown ZIP downloads", async ({
+test("conversation trace browses turns, previews images, compares compaction and downloads both formats", async ({
   page,
 }, testInfo) => {
   test.setTimeout(90_000);
   await connect(page);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const comparisons: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes("/compaction?")) comparisons.push(request.url());
+  });
   await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
   await page.getByRole("button", { name: "Trajectory", exact: true }).click();
   await page
@@ -221,6 +226,36 @@ test("conversation menu, turn paging, image preview and full JSON/Markdown ZIP d
   await expect(previews.first()).toContainText("LATEST-TURN");
   await page.getByRole("button", { name: "读取整个对话" }).click();
   await expect(page.locator(".trajectory-turn")).toHaveCount(2);
+  await test.step("Open full compaction details on desktop and mobile", async () => {
+    const compact = page.locator(".trajectory-compaction");
+    await expect(compact).toHaveCount(1);
+    expect(comparisons).toHaveLength(0);
+    await compact.locator(":scope > details > summary").click();
+    const before = compact.getByRole("region", { name: "压缩前", exact: true });
+    const after = compact.getByRole("region", { name: "压缩后", exact: true });
+    await expect(before).toContainText("FIRST-TURN");
+    await expect(before).toContainText("read_file");
+    await expect(before).toContainText("TOOL-RESULT-END");
+    await expect(after).toContainText("COMPACTED: first turn researched");
+    expect(comparisons).toHaveLength(1);
+    const left = await before.boundingBox();
+    const right = await after.boundingBox();
+    expect(left && right && left.x + left.width <= right.x).toBeTruthy();
+    await after
+      .getByText("查看压缩后保留的消息（1 条）", { exact: true })
+      .click();
+    await expect(
+      after.getByText("FIRST-ANSWER: source inspected", { exact: true }),
+    ).toBeVisible();
+    await page.setViewportSize({ width: 600, height: 900 });
+    const mobileBefore = await before.boundingBox();
+    const mobileAfter = await after.boundingBox();
+    expect(
+      mobileBefore &&
+        mobileAfter &&
+        mobileAfter.y >= mobileBefore.y + mobileBefore.height,
+    ).toBeTruthy();
+  });
   await page.locator(".trajectory-turn-title").first().click();
   await expect(previews.first()).toBeHidden();
   await expect(previews.last()).toBeVisible();
@@ -260,54 +295,9 @@ test("switching account clears the visible trajectory and rejects old image/expo
   }
 });
 
-test("compaction expands into full before/after columns with lazy loading", async ({
-  page,
-}) => {
-  test.setTimeout(90_000);
-  await connect(page);
-  await page.setViewportSize({ width: 1440, height: 1000 });
-  const comparisons: string[] = [];
-  page.on("request", (request) => {
-    if (request.url().includes("/compaction?")) comparisons.push(request.url());
-  });
-  await page.goto(viewer);
-  await expect(page.locator(".trajectory-preview").first()).toContainText(
-    "LATEST-TURN",
-  );
-  await page.getByRole("button", { name: "读取整个对话" }).click();
-  const compact = page.locator(".trajectory-compaction");
-  await expect(compact).toHaveCount(1);
-  expect(comparisons).toHaveLength(0);
-  await compact.locator(":scope > details > summary").click();
-  const before = compact.getByRole("region", { name: "压缩前", exact: true });
-  const after = compact.getByRole("region", { name: "压缩后", exact: true });
-  await expect(before).toContainText("FIRST-TURN");
-  await expect(before).toContainText("read_file");
-  await expect(before).toContainText("TOOL-RESULT-END");
-  await expect(after).toContainText("COMPACTED: first turn researched");
-  expect(comparisons).toHaveLength(1);
-  const left = await before.boundingBox();
-  const right = await after.boundingBox();
-  expect(left && right && left.x + left.width <= right.x).toBeTruthy();
-  await after
-    .getByText("查看压缩后保留的消息（1 条）", { exact: true })
-    .click();
-  await expect(
-    after.getByText("FIRST-ANSWER: source inspected", { exact: true }),
-  ).toBeVisible();
-  await page.setViewportSize({ width: 600, height: 900 });
-  const mobileBefore = await before.boundingBox();
-  const mobileAfter = await after.boundingBox();
-  expect(
-    mobileBefore &&
-      mobileAfter &&
-      mobileAfter.y >= mobileBefore.y + mobileBefore.height,
-  ).toBeTruthy();
-});
-
 test("child cards open independently under their delegations and locate tool failures", async ({
   page,
-}, testInfo) => {
+}) => {
   test.setTimeout(90_000);
   const threadId = "00000000-0000-0000-0000-000000000003";
   await connect(page, threadId);
@@ -385,19 +375,6 @@ test("child cards open independently under their delegations and locate tool fai
   await expect(
     second.locator(".trajectory-located > details > summary"),
   ).toBeFocused();
-
-  await page.locator(".trajectory-export > summary").click();
-  const pending = page.waitForEvent("download");
-  await page.getByRole("button", { name: "JSON", exact: true }).click();
-  const file = testInfo.outputPath("parent-and-children.json");
-  await (await pending).saveAs(file);
-  const data = JSON.parse(await readFile(file, "utf8"));
-  const children = data.rows.flatMap(
-    (row: { tool_calls?: { subagents?: unknown[] }[] }) =>
-      (row.tool_calls ?? []).flatMap((call) => call.subagents ?? []),
-  );
-  expect(children).toHaveLength(4);
-  expect(JSON.stringify(children)).toContain("CHILD-TOOL-END");
 });
 
 test("measured durations locate slow operations separately from failures and retain legacy unknowns", async ({

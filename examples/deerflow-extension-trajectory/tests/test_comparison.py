@@ -12,48 +12,8 @@ def state(messages, summary, cid, next_nodes=()):
     )
 
 
-def test_comparison_keeps_previous_summary_full_content_and_message_order():
-    messages = [
-        {"type": "human", "id": "u", "content": "request"},
-        {
-            "type": "ai",
-            "id": "a",
-            "content": "",
-            "tool_calls": [
-                {"id": "call", "name": "read_file", "args": {"path": "file"}}
-            ],
-        },
-        {
-            "type": "tool",
-            "id": "t",
-            "tool_call_id": "call",
-            "content": "result " * 1000,
-        },
-        {"type": "ai", "id": "keep", "content": "answer"},
-    ]
-    before = project(
-        state(messages, "old " * 1500, "before", ("Summarization.before_model",)),
-        text_limit=None,
-        include_content=True,
-    )
-    after = project(
-        state(messages[-1:], "new " * 1500, "after"),
-        text_limit=None,
-        include_content=True,
-    )
-    row = transition(before, after, include_comparison=True)[0]
-    comparison = row["comparison"]
-    assert row["kind"] == "compaction"
-    assert comparison["before_checkpoint_id"] == "before"
-    assert comparison["after_checkpoint_id"] == "after"
-    assert comparison["before_summary"] == "old " * 1500
-    assert comparison["after_summary"] == "new " * 1500
-    assert [m["id"] for m in comparison["removed_messages"]] == ["u", "a", "t"]
-    assert comparison["removed_messages"][-1]["content"] == "result " * 1000
-    assert [m["id"] for m in comparison["retained_messages"]] == ["keep"]
-
-
-def test_comparison_projects_visible_blocks_and_reports_omitted_messages():
+def test_comparison_keeps_full_visible_content_in_saved_order():
+    user = {"type": "human", "id": "u", "content": "request"}
     hidden = {
         "type": "human",
         "id": "h",
@@ -66,6 +26,7 @@ def test_comparison_projects_visible_blocks_and_reports_omitted_messages():
     removed = {
         "type": "ai",
         "id": "a",
+        "tool_calls": [{"id": "call", "name": "read_file", "args": {"path": "file"}}],
         "content": [
             plain["text"],
             {**text, "signature": "hidden metadata on a text block"},
@@ -83,6 +44,12 @@ def test_comparison_projects_visible_blocks_and_reports_omitted_messages():
             },
             {"type": "redacted_thinking", "data": "hidden encrypted payload"},
         ],
+    }
+    tool = {
+        "type": "tool",
+        "id": "t",
+        "tool_call_id": "call",
+        "content": "result " * 1000,
     }
     native_image = {
         "type": "image",
@@ -102,20 +69,34 @@ def test_comparison_projects_visible_blocks_and_reports_omitted_messages():
             },
         ],
     }
+    before_summary, after_summary = "old " * 1500, "new " * 1500
     before = project(
-        state([hidden, removed, keep], "", "b", ("Summarization.before_model",)),
+        state(
+            [hidden, user, removed, tool, keep],
+            before_summary,
+            "before",
+            ("Summarization.before_model",),
+        ),
         text_limit=None,
         include_content=True,
     )
     after = project(
-        state([keep], "summary", "a"),
+        state([keep], after_summary, "after"),
         text_limit=None,
         include_content=True,
     )
-    comparison = transition(before, after, include_comparison=True)[0]["comparison"]
-    assert [m["id"] for m in comparison["removed_messages"]] == ["a"]
-    assert comparison["removed_messages"][0]["content"] == [plain, text, image]
-    assert comparison["removed_messages"][0]["text"] == "First piece\nsee image"
+    row = transition(before, after, include_comparison=True)[0]
+    assert row["kind"] == "compaction"
+    comparison = row["comparison"]
+    assert comparison["before_checkpoint_id"] == "before"
+    assert comparison["after_checkpoint_id"] == "after"
+    assert comparison["before_summary"] == before_summary
+    assert comparison["after_summary"] == after_summary
+    assert [m["id"] for m in comparison["removed_messages"]] == ["u", "a", "t"]
+    assert comparison["removed_messages"][1]["content"] == [plain, text, image]
+    assert comparison["removed_messages"][1]["text"] == "First piece\nsee image"
+    assert comparison["removed_messages"][2]["content"] == tool["content"]
+    assert [m["id"] for m in comparison["retained_messages"]] == ["keep"]
     assert comparison["retained_messages"][0]["content"] == [native_image]
     assert removed["content"][2]["signature"] == "hidden signature"
     assert comparison["omitted_before_count"] == 1

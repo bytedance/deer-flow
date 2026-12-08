@@ -21,33 +21,23 @@ test("image URLs stay on the Gateway and encode the thread and path segments", (
 
 const row = (id, kind = "assistant", extra = {}) => ({row_id:id, id, kind, text:id, created_at:"2026-10-23T00:00:00Z", ...extra});
 
-test("a long turn spans empty pages and stops at its user boundary", () => {
+test("turns survive empty and overlapping pages and drain in order", () => {
   const buffer = new TurnBuffer();
-  buffer.add({rows:[row("answer")], next_cursor:"a"});
+  const update = row("update", "user", {updated:true});
+  buffer.add({rows:[update, row("answer")], next_cursor:"a"});
   assert.equal(buffer.takeTurn(), null);
   buffer.add({rows:[], next_cursor:"b"});
   assert.equal(buffer.takeTurn(), null);
-  buffer.add({rows:[row("older", "user"), row("old-answer"), row("new", "user"), row("tool", "tool")], next_cursor:"c"});
-  assert.deepEqual(buffer.takeTurn().map(r => r.row_id), ["new", "tool", "answer"]);
+  buffer.add({rows:[row("older", "user"), row("old-answer"), row("new", "user"), row("tool", "tool"), update], next_cursor:"c"});
+  assert.deepEqual(buffer.takeTurn().map(r => r.row_id), ["new", "tool", "update", "answer"]);
   assert.deepEqual(buffer.takeTurn().map(r => r.row_id), ["older", "old-answer"]);
   assert.equal(buffer.hasMore, true);
-});
 
-test("multiple turns in one final page remain separately available", () => {
-  const buffer = new TurnBuffer();
   buffer.add({rows:[row("u1", "user"), row("a1"), row("u2", "user"), row("a2")], next_cursor:null});
   assert.deepEqual(buffer.takeTurn().map(r => r.row_id), ["u2", "a2"]);
   assert.equal(buffer.hasMore, true);
   assert.deepEqual(buffer.takeTurn().map(r => r.row_id), ["u1", "a1"]);
   assert.equal(buffer.hasMore, false);
-});
-
-test("updated user messages do not split turns; overlap does not duplicate rows", () => {
-  const buffer = new TurnBuffer();
-  buffer.add({rows:[row("update", "user", {updated:true}), row("a")], next_cursor:"a"});
-  assert.equal(buffer.takeTurn(), null);
-  buffer.add({rows:[row("u", "user"), row("update", "user", {updated:true})], next_cursor:null});
-  assert.deepEqual(buffer.takeTurn().map(r => r.row_id), ["u", "update", "a"]);
 });
 
 test("missing user boundary is retained as partial history only at exhaustion", () => {
