@@ -318,10 +318,17 @@ def _load_skill_archive_member(actual_skill_path: Path, skill_file_path: str, in
     # instead of as a missing member (#8500).
     if not internal_path:
         raise HTTPException(status_code=404, detail=f"No skill archive member requested: {skill_file_path}")
-    content = _extract_file_from_skill_archive(actual_skill_path, internal_path)
+    # Normalize the requested member the same way as the archive's member names,
+    # so "./SKILL.md" or "references//guide.md" from a direct API caller resolves
+    # like the browser-collapsed path. A result of "." or one that climbs above
+    # the archive root names no member.
+    member_path = posixpath.normpath(internal_path.replace("\\", "/"))
+    if member_path in (".", "..") or member_path.startswith("../"):
+        raise HTTPException(status_code=404, detail=f"File '{internal_path}' not found in skill archive")
+    content = _extract_file_from_skill_archive(actual_skill_path, member_path)
     if content is None:
         raise HTTPException(status_code=404, detail=f"File '{internal_path}' not found in skill archive")
-    mime_type, _ = mimetypes.guess_type(internal_path)
+    mime_type, _ = mimetypes.guess_type(member_path)
     return content, mime_type
 
 

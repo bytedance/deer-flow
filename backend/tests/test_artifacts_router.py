@@ -1327,6 +1327,52 @@ def test_get_skill_archive_member_resolves_below_one_top_level_directory(tmp_pat
     assert (dotted.status_code, dotted.content) == (200, b"# Demo\n")
 
 
+def _write_demo_skill_archive(skill_path: Path) -> None:
+    with zipfile.ZipFile(skill_path, "w", compression=zipfile.ZIP_DEFLATED) as zip_ref:
+        zip_ref.writestr("demo/", b"")
+        zip_ref.writestr("demo/SKILL.md", b"# Demo\n")
+        zip_ref.writestr("demo/references/", b"")
+        zip_ref.writestr("demo/references/guide.md", b"# Guide\n")
+
+
+@pytest.mark.parametrize(
+    ("member", "expected"),
+    [
+        ("./SKILL.md", b"# Demo\n"),
+        ("references/../SKILL.md", b"# Demo\n"),
+        ("demo//SKILL.md", b"# Demo\n"),
+        ("references//guide.md", b"# Guide\n"),
+    ],
+)
+def test_get_skill_archive_member_normalizes_requested_path(tmp_path, monkeypatch, member: str, expected: bytes) -> None:
+    # A browser collapses dot segments before the request is sent, but a direct
+    # API caller does not (httpx in TestClient normalizes them too, so call the
+    # handler directly). The requested member is normalized the same way as the
+    # archive's member names, so both sides compare equal.
+    skill_path = tmp_path / "sample.skill"
+    _write_demo_skill_archive(skill_path)
+    monkeypatch.setattr(artifacts_router, "resolve_thread_virtual_path", lambda _thread_id, _path, user_id=None: skill_path)
+
+    response = asyncio.run(call_unwrapped(artifacts_router.get_artifact, "thread-1", f"mnt/user-data/outputs/sample.skill/{member}", _make_request()))
+
+    assert response.status_code == 200
+    assert bytes(response.body) == expected
+
+
+@pytest.mark.parametrize("member", ["./", ".", "references/..", "..", "../SKILL.md", "references/../../SKILL.md"])
+def test_get_skill_archive_member_rejects_paths_normalizing_outside_a_member(tmp_path, monkeypatch, member: str) -> None:
+    # After normalization these name the archive root or climb above it, which
+    # is never a member to serve.
+    skill_path = tmp_path / "sample.skill"
+    _write_demo_skill_archive(skill_path)
+    monkeypatch.setattr(artifacts_router, "resolve_thread_virtual_path", lambda _thread_id, _path, user_id=None: skill_path)
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(call_unwrapped(artifacts_router.get_artifact, "thread-1", f"mnt/user-data/outputs/sample.skill/{member}", _make_request()))
+
+    assert exc_info.value.status_code == 404
+
+
 @pytest.mark.parametrize(("filename", "content"), ACTIVE_ARTIFACT_CASES)
 def test_get_artifact_forces_download_for_active_content(tmp_path, monkeypatch, filename: str, content: str) -> None:
     artifact_path = tmp_path / filename
