@@ -732,3 +732,79 @@ def test_viewer_labels_only_the_declared_delta_method(metadata, delta, heading):
     )
     assert f"<th>{heading}</th>" in html
     assert f">{delta}</td>" in html
+
+
+@pytest.fixture
+def review_script():
+    script = (
+        Path(__file__).resolve().parents[2]
+        / "skills/public/skill-creator/eval-viewer/generate_review.py"
+    )
+    return runpy.run_path(str(script))
+
+
+def _write_viewer_run(
+    workspace: Path, rel_path: str, *, eval_metadata: dict | None = None
+) -> Path:
+    run_dir = workspace / rel_path
+    outputs_dir = run_dir / "outputs"
+    outputs_dir.mkdir(parents=True)
+    (outputs_dir / "result.txt").write_text("ok\n", encoding="utf-8")
+    if eval_metadata is not None:
+        (run_dir / "eval_metadata.json").write_text(
+            json.dumps(eval_metadata), encoding="utf-8"
+        )
+    return run_dir
+
+
+def test_find_runs_sorts_missing_null_and_non_numeric_eval_ids_after_numeric(
+    tmp_path, review_script
+):
+    _write_viewer_run(
+        tmp_path, "eval-two", eval_metadata={"eval_id": 2, "prompt": "second"}
+    )
+    _write_viewer_run(
+        tmp_path, "eval-one", eval_metadata={"eval_id": 1, "prompt": "first"}
+    )
+    _write_viewer_run(
+        tmp_path, "eval-str", eval_metadata={"eval_id": "smoke", "prompt": "string id"}
+    )
+    _write_viewer_run(
+        tmp_path, "eval-null", eval_metadata={"eval_id": None, "prompt": "null id"}
+    )
+    _write_viewer_run(tmp_path, "adhoc-no-meta")
+
+    runs = review_script["find_runs"](tmp_path)
+
+    assert [run["id"] for run in runs] == [
+        "eval-one",
+        "eval-two",
+        "eval-str",
+        "adhoc-no-meta",
+        "eval-null",
+    ]
+
+
+def test_generate_review_static_handles_missing_eval_id_with_numeric_evals(tmp_path):
+    _write_viewer_run(
+        tmp_path, "eval-1", eval_metadata={"eval_id": 1, "prompt": "numbered"}
+    )
+    _write_viewer_run(tmp_path, "adhoc-run")
+    output_html = tmp_path / "review.html"
+    script = (
+        Path(__file__).resolve().parents[2]
+        / "skills/public/skill-creator/eval-viewer/generate_review.py"
+    )
+
+    completed = subprocess.run(
+        [sys.executable, str(script), str(tmp_path), "--static", str(output_html)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    rendered = output_html.read_text(encoding="utf-8")
+    assert '"id": "eval-1"' in rendered
+    assert '"id": "adhoc-run"' in rendered
+    assert rendered.index('"id": "eval-1"') < rendered.index('"id": "adhoc-run"')
