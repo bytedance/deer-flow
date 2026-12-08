@@ -131,6 +131,12 @@ including values inside lists or structs, before opening the output file. Filter
 or replace them in SQL, for example `CASE WHEN isfinite(ratio) THEN ratio ELSE
 NULL END AS ratio`. Finite numbers, nulls, and text such as `'NaN'` remain valid.
 
+DECIMAL results, such as `qty * 1.1` or `CAST(price AS DECIMAL(10,2))`, are
+written as JSON numbers. A DECIMAL value that a double-precision number cannot
+hold exactly (typically more than 15 significant digits) stops the export before
+the output file is opened. CAST it to `DOUBLE` to accept rounding, or to
+`VARCHAR` to keep every digit as text.
+
 ### Parameters
 
 | Parameter | Required | Description |
