@@ -390,8 +390,14 @@ async def test_disconnected_reconciliation_commits_once_and_survives_restart(plu
 
 @pytest.mark.asyncio
 async def test_reconcile_real_gateway_capability_rechecks_revocation_before_commit(plugin, gateway_runtime, host, tmp_path):
-    """Real host admission/graph/assembly evidence and live account guards."""
-    _, actions, service, _ = plugin
+    """Real host admission, HTTP reconciliation, and live account guards."""
+    from deerflow_extension_api.agent_runs import AGENT_RUNS_RESOLVER_KEY
+    from deerflow_extension_api.auth import EXTENSION_PRINCIPAL_RESOLVER_KEY
+    from httpx import ASGITransport, AsyncClient
+
+    from app.gateway.routers.plugins import router
+
+    loaded, actions, service, _ = plugin
     bound, state, request, _, _ = gateway_runtime
     bound = bound.for_plugin("community.workflows")
     _, _, load_user = host
@@ -449,7 +455,19 @@ async def test_reconcile_real_gateway_capability_rechecks_revocation_before_comm
     finally:
         load_user.return_value = request.state.user
         capability.revoke_on_evidence = False
-    assert (await actions["reconcile"](payload, session))["status"] == "recoverable"
+    app = request.app
+    app.include_router(router)
+    state.extensions = loaded
+    setattr(state, AGENT_RUNS_RESOLVER_KEY, state.agent_runs_host.bind)
+    setattr(state, EXTENSION_PRINCIPAL_RESOLVER_KEY, lambda _: session.principal)
+
+    async def authenticated(scope, receive, send):
+        await app({**scope, "state": dict(request.scope["state"])}, receive, send)
+
+    async with AsyncClient(transport=ASGITransport(app=authenticated), base_url="http://gateway") as client:
+        response = await client.post("/api/plugins/community.workflows/actions/reconcile", json=payload)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "recoverable"
     await actions["recover"]({"run_id": run_id}, session)
     await asyncio.wait_for(service.wait_idle(run_id), 15)
     assert (await actions["get"]({"run_id": run_id}, session))["status"] == "completed"

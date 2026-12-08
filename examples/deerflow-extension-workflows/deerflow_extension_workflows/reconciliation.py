@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import re
+from collections.abc import Mapping
 
 from deerflow_extension_api.plugins import ToolContext
 
@@ -14,7 +15,7 @@ def decision_payload(payload):
     from .service import text
 
     required = {"run_id", "step_id", "attempt", "revision", "decision_id", "outcome", "evidence_ref"}
-    if not isinstance(payload, dict) or not required <= payload.keys() or payload.keys() - required - {"child_run_id"}:
+    if not isinstance(payload, Mapping) or not required <= payload.keys() or payload.keys() - required - {"child_run_id"}:
         raise ValueError("Reconciliation requires an exact attempt, revision, decision and evidence reference")
     result = {k: text(payload[k], limit) for k, limit in (("run_id", 64), ("step_id", 80), ("decision_id", 80), ("outcome", 16), ("evidence_ref", 512))}
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", result["decision_id"]):
