@@ -223,7 +223,7 @@ def test_stdio_assembly_uses_explicit_owner_and_keeps_the_deployment_cache_priva
         tag_mcp_tool(tool, server_name="shared", transport="stdio")
         return [tool]
 
-    def discover_personal(*, owner):
+    def discover_personal(*, owner, **_):
         personal_owners.append(owner)
         return [], ExtensionsConfig()
 
@@ -371,7 +371,7 @@ def test_browser_oauth_discovery_requires_lead_owner(monkeypatch):
     )
     monkeypatch.setattr(ExtensionsConfig, "from_file", lambda: config)
     monkeypatch.setattr("deerflow.mcp.cache.refresh_mcp_cache_if_active", lambda: False)
-    monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", lambda: ([], ExtensionsConfig()))
+    monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", lambda **_: ([], ExtensionsConfig()))
     browser_tool = tag_mcp_tool(
         StructuredTool.from_function(lambda: "result", name="browser_tool", description="Fixture tool"),
         server_name="deployment-service",

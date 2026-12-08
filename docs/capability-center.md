@@ -65,6 +65,8 @@ Administrators can add, edit, toggle and delete shared MCP entries under
 **Platform provided**. These changes apply to all users; ordinary users see
 shared entries read-only.
 Edit, toggle and delete personal entries using the existing MCP controls.
+If a competing save replaces the same personal configuration during one of
+these operations, reload the current settings before retrying the conflict.
 An Agent selects these connections through **Plugins and skills**, just like
 other MCP servers. New tool selection applies on the next run.
 

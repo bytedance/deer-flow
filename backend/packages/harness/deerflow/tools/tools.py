@@ -28,7 +28,7 @@ from deerflow.tools.builtins import (
     task_tool,
     view_image_tool,
 )
-from deerflow.tools.mcp_metadata import get_mcp_source, tag_mcp_tool
+from deerflow.tools.mcp_metadata import tag_mcp_tool
 from deerflow.tools.sync import make_sync_tool_wrapper
 
 logger = logging.getLogger(__name__)
@@ -361,10 +361,12 @@ def get_available_tools(
                 from deerflow.mcp.user_tools import get_user_mcp_tools
 
                 try:
-                    if personal_selection:
-                        personal_tools, personal_config = get_user_mcp_tools(owner=owner, mcp_plugins=personal_selection)
-                    else:
-                        personal_tools, personal_config = get_user_mcp_tools() if mcp_user_id is None else get_user_mcp_tools(owner=mcp_user_id)
+                    personal_tools, personal_config = get_user_mcp_tools(
+                        owner=owner if personal_selection else mcp_user_id,
+                        mcp_plugins=personal_selection if personal_selection else mcp_plugins,
+                        deployment_config=extensions_config,
+                        canonical_only=mcp_deployment_only,
+                    )
                 except Exception as exc:
                     # Invalid personal credentials must neither be logged nor
                     # bypass explicit selection of the platform tools.
@@ -392,14 +394,6 @@ def get_available_tools(
                         logger.warning("Could not discover user-scoped stdio MCP tools (%s)", type(exc).__name__)
                         user_stdio_tools = []
                     mcp_tools.extend(user_stdio_tools)
-                colliding_names = extensions_config.mcp_servers.keys() & personal_config.mcp_servers.keys()
-                if colliding_names:
-                    # A deployment name can match a generated personal runtime
-                    # name. Keep only the deployment tool and its routing metadata.
-                    logger.warning("Skipping personal MCP tools with deployment name collisions: %s", sorted(colliding_names))
-                    personal_tools = [tool for tool in personal_tools if (source := get_mcp_source(tool)) and source["server_name"] not in colliding_names]
-                    available_servers = {name: server for name, server in personal_config.mcp_servers.items() if name not in colliding_names}
-                    personal_config = personal_config.model_copy(update={"mcp_servers": available_servers})
                 if mcp_browser_user and any(server.uses_browser_oauth for server in extensions_config.get_enabled_mcp_servers().values()):
                     from deerflow.capabilities.runtime import selected_mcp_server_names
                     from deerflow.mcp.tools import get_browser_mcp_tools

@@ -585,7 +585,8 @@ If the deployment catalog cannot be loaded, saved personal bindings can still
 resolve for their owner. A readable deployment catalog retains precedence when
 a deployment server name matches a personal runtime server name.
 Only selected and enabled personal installations can require the optional
-MCP task service during tool discovery.
+MCP task service during tool discovery. This applies to managed bindings, YAML
+selections, and finite lists inherited from the lead.
 Removing or disabling an installation withholds its tools. A matching ID in
 another scope or a matching legacy alias cannot replace it.
 Batch retries keep the saved selection and ownership and use the batch owner's
@@ -626,6 +627,13 @@ until every reader supports managed personal bindings before saving one on a
 shared definition. A saved empty or nonempty list is an explicit binding.
 Legacy file-backed gateways skip those definitions. Legacy SQL-backed gateways
 can fail to load the entire catalog.
+
+Keep `mcp_plugins` omitted from `subagents.custom_agents` definitions and
+`subagents.agents` overrides until every Gateway submitting a Task or Batch
+from that configuration supports these fields. An older Gateway can ignore
+even an empty YAML list and use the lead's MCP tools. It can also persist that
+inherited selection in a Batch executed by a newer worker. Before rolling back
+to such a Gateway, remove those YAML fields and keep a copy for the next upgrade.
 
 For a rollback that must preserve explicit selections, keep a separate copy of
 the catalog for the old version. Otherwise, while the new Gateway is still

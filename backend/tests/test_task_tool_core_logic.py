@@ -1311,7 +1311,7 @@ def test_task_tool_assembles_independent_mcp_tools(monkeypatch, mcp_plugins, chi
     if effective_plugins == []:
         personal_tools.assert_not_called()
     else:
-        personal_tools.assert_called_once_with(owner="alice")
+        personal_tools.assert_called_once_with(owner="alice", mcp_plugins=effective_plugins, deployment_config=extensions, canonical_only=False)
     selected = {tool.name: tool for tool in captured["tools"] if is_mcp_tool(tool)}
     assert selected.keys() == expected
     for tool in selected.values():
@@ -1322,7 +1322,10 @@ def test_task_tool_assembles_independent_mcp_tools(monkeypatch, mcp_plugins, chi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selection", ["select-deployment", "personal", "mixed", "personal-with-invalid-deployment", "other-owner", "disabled", "deny-tool-name", "explicit-empty"])
+@pytest.mark.parametrize(
+    "selection",
+    ["select-deployment", "personal", "mixed", "yaml-personal", "inherit-personal", "personal-with-invalid-deployment", "other-owner", "disabled", "deny-tool-name", "explicit-empty"],
+)
 async def test_ordinary_managed_subagent_uses_selected_catalog(tmp_path, monkeypatch, real_subagents, selection):
     import json
     import sys
@@ -1334,6 +1337,7 @@ async def test_ordinary_managed_subagent_uses_selected_catalog(tmp_path, monkeyp
 
     from deerflow.capabilities.runtime import installation_id
     from deerflow.config.app_config import AppConfig
+    from deerflow.config.subagents_config import SubagentOverrideConfig
     from deerflow.mcp.cache import reset_mcp_tools_cache
     from deerflow.mcp.user_config import personal_server_name, user_mcp_config_path
     from deerflow.persistence.managed_subagents import ManagedSubagentDefinition, get_managed_subagent_store
@@ -1356,7 +1360,8 @@ async def test_ordinary_managed_subagent_uses_selected_catalog(tmp_path, monkeyp
         encoding="utf-8",
         newline="\n",
     )
-    personal_cases = {"personal", "mixed", "personal-with-invalid-deployment", "other-owner", "disabled"}
+    unscoped_personal = {"yaml-personal", "inherit-personal"}
+    personal_cases = {"personal", "mixed", "personal-with-invalid-deployment", "other-owner", "disabled"} | unscoped_personal
     owner = "bob" if selection == "other-owner" else "alice"
     personal_id = installation_id("personal", {})
     deployment_id = personal_id if selection in {"other-owner", "disabled"} else "record-catalog"
@@ -1370,6 +1375,8 @@ async def test_ordinary_managed_subagent_uses_selected_catalog(tmp_path, monkeyp
         connection = {"command": sys.executable, "args": [str(server), result, str(startup[name])]}
         if name == "deployment" or selection not in personal_cases:
             connection["capability"] = {"id": deployment_id}
+            if selection in unscoped_personal:
+                connection["enabled"] = False
         else:
             connection["enabled"] = selection != "disabled"
             lookup_names.append(personal_server_name(owner, name, connection) + "_lookup")
@@ -1414,6 +1421,8 @@ async def test_ordinary_managed_subagent_uses_selected_catalog(tmp_path, monkeyp
             disallowed_tools=["deployment_lookup"] if selection == "deny-tool-name" else [],
         )
     )
+    if selection in unscoped_personal:
+        config.subagents.agents["catalog-reader"] = SubagentOverrideConfig(mcp_plugins=plugins if selection == "yaml-personal" else None)
 
     class CatalogModel(FakeToolCallingModel):
         _offered: list[str] = PrivateAttr(default_factory=list)
@@ -1439,7 +1448,7 @@ async def test_ordinary_managed_subagent_uses_selected_catalog(tmp_path, monkeyp
     runtime = SimpleNamespace(
         state={"uploaded_files": []},
         context={"user_id": owner, "thread_id": "catalog-thread", "thread_incarnation": "catalog-thread-1", "run_id": "catalog-run", "app_config": config},
-        config={"metadata": {"model_name": "offline", "tool_groups": ["mcp"], "mcp_plugins": []}},
+        config={"metadata": {"model_name": "offline", "tool_groups": ["mcp"], "mcp_plugins": plugins if selection == "inherit-personal" else []}},
     )
     reset_mcp_tools_cache()
     try:
@@ -1456,10 +1465,12 @@ async def test_ordinary_managed_subagent_uses_selected_catalog(tmp_path, monkeyp
             "select-deployment": "deployment-record",
             "personal": "personal-record",
             "mixed": "deployment-record, personal-record",
+            "yaml-personal": "personal-record",
+            "inherit-personal": "personal-record",
             "personal-with-invalid-deployment": "personal-record",
         }
         assert message.additional_kwargs[SUBAGENT_RESULT_BRIEF_KEY] == expected.get(selection, "No MCP tool")
-        assert startup["personal"].exists() == (selection in {"personal", "mixed", "personal-with-invalid-deployment"})
+        assert startup["personal"].exists() == (selection in {"personal", "mixed", "personal-with-invalid-deployment"} | unscoped_personal)
         assert not startup["unselected"].exists()
         assert startup["deployment"].exists() == (selection in {"select-deployment", "mixed", "deny-tool-name"})
     finally:

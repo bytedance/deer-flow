@@ -918,6 +918,26 @@ def test_personal_config_save_survives_an_unavailable_token_store(personal_clien
     store.forget_unconfigured.assert_called_once()
 
 
+def test_competing_personal_save_preserves_the_current_connections_oauth_rows(personal_client, stored_oauth_rows, monkeypatch):
+    seed, keys = stored_oauth_rows
+    assert create(personal_client, "alice").status_code == 200
+    installed = read_user_mcp_config("alice")
+    (runtime_name,) = load_user_mcp_config("alice").mcp_servers
+    seed("alice", runtime_name)
+    publish = personal_mcp.atomic_write_extensions_config
+
+    def publish_then_replace(path, data, **kwargs):
+        publish(path, data, **kwargs)
+        publish(path, installed)
+
+    monkeypatch.setattr(personal_mcp, "atomic_write_extensions_config", publish_then_replace)
+    response = personal_client.delete("/api/mcp/personal/config/servers/github", headers={"test-user": "alice"})
+
+    assert read_user_mcp_config("alice") == installed
+    assert keys("alice") == {runtime_name}
+    assert response.status_code == 409
+
+
 @pytest.mark.parametrize("failure_stage", ["resolve", "read", "write"])
 @pytest.mark.parametrize(
     ("method", "url", "body", "expected_detail"),

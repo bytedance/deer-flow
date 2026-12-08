@@ -15,7 +15,7 @@ from app.gateway.deps import get_current_user_from_request, is_admin_user
 from app.gateway.mcp_oauth_tokens import forget_unconfigured_mcp_oauth_tokens
 from app.gateway.routers import mcp
 from deerflow.capabilities.runtime import ambiguous_installation_ids
-from deerflow.config.extensions_config import ExtensionsConfig, atomic_write_extensions_config, extensions_config_file_lock, extensions_config_write_lock
+from deerflow.config.extensions_config import ExtensionsConfig, atomic_write_extensions_config, extensions_config_file_lock, extensions_config_write_lock, read_written_extensions_config_signature
 from deerflow.mcp.user_config import personal_server_name_variants, read_user_mcp_config, user_mcp_config_path
 from deerflow.utils.file_io import await_drained
 
@@ -120,8 +120,11 @@ def _mutate(user_id: str, operation: Literal["create", "update", "delete", "stat
             if exc.errno == errno.ESTALE:
                 raise HTTPException(409, "Personal MCP config moved during the update. Retry against the current file.") from exc
             raise
+        signature = read_written_extensions_config_signature(target, candidate)
         if os.fspath(path.resolve()) != os.fspath(target):
             raise HTTPException(409, "Personal MCP config moved during the update. Retry against the current file.")
+        if signature is None:
+            raise HTTPException(409, "Personal MCP config changed during the update. Retry against the current file.")
         target.chmod(0o600)
         # A removed or edited connection's runtime name never comes back
         # (toggles do; see personal_server_name_variants), nor does its token row.

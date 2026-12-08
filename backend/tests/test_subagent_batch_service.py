@@ -1803,7 +1803,7 @@ async def test_a_worker_cancelled_while_pinning_releases_the_pin_it_got(monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("catalog", ["deployment", "personal-owner", "managed-collision", "managed-removed", "managed-personal"])
+@pytest.mark.parametrize("catalog", ["deployment", "personal-owner", "personal-owner-task-sibling", "managed-collision", "managed-removed", "managed-personal", "managed-mixed"])
 async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monkeypatch, tmp_path, real_subagents, catalog):
     import json
     import sys
@@ -1829,7 +1829,8 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
 
     managed = catalog.startswith("managed-")
     removed = catalog == "managed-removed"
-    managed_personal = catalog == "managed-personal"
+    mixed = catalog == "managed-mixed"
+    managed_personal = catalog == "managed-personal" or mixed
     personal_id = "personal-fixture" if managed_personal else installation_id("fixture", {})
     calls = tmp_path / "calls.txt"
     personal_calls = tmp_path / "personal-calls.txt" if managed else calls
@@ -1852,7 +1853,7 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
     extensions = tmp_path / "extensions_config.json"
     connection = {"enabled": True, "command": sys.executable, "args": [str(server), str(calls)]}
     extensions.write_text(
-        json.dumps({"mcpServers": {} if catalog == "personal-owner" else {"fixture": connection}}),
+        json.dumps({"mcpServers": {} if catalog.startswith("personal-owner") else {"fixture": connection}}),
         encoding="utf-8",
     )
     working_config = tmp_path / "config.yaml"
@@ -1879,6 +1880,12 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
                     "args": [str(server), str(tmp_path / "disabled-personal-calls.txt")],
                     "task_toolsets": [{"name": "reports", "submit_tool": "submit_report", "status_tool": "status_report", "cancel_tool": "cancel_report"}],
                 }
+            if catalog == "personal-owner-task-sibling" and owner == "user-1":
+                servers["unselected-task-server"] = {
+                    **connection,
+                    "args": [str(server), str(tmp_path / "unselected-personal-calls.txt")],
+                    "task_toolsets": [{"name": "reports", "submit_tool": "submit_report", "status_tool": "status_report", "cancel_tool": "cancel_report"}],
+                }
             path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
             if owner == "user-1":
                 echo_names.append(personal_server_name(owner, "fixture", definition) + "_echo")
@@ -1889,24 +1896,23 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
         monkeypatch.setattr("deerflow.mcp.personal_access._admin_checker", allow_fixture_owner)
 
     class OfflineEchoModel(FakeToolCallingModel):
-        _echo_name: str | None = PrivateAttr(default=None)
+        _echo_names: list[str] = PrivateAttr(default_factory=list)
 
         def bind_tools(self, tools, **kwargs):
             bound = {tool.name for tool in tools}
-            self._echo_name = next((name for name in echo_names if name in bound), None)
+            self._echo_names = [name for name in echo_names if name in bound]
             return self
 
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
             tool_results = [message for message in messages if isinstance(message, ToolMessage)]
             if tool_results:
-                (result,) = tool_results
-                assert result.status == "success"
-                (block,) = result.content
-                answer = AIMessage(content=block["text"])
-            elif self._echo_name is not None:
+                assert all(result.status == "success" for result in tool_results)
+                answer = AIMessage(content=", ".join(result.content[0]["text"] for result in tool_results))
+            elif self._echo_names:
                 prompt = next(message.content for message in messages if isinstance(message, HumanMessage))
                 token = next(line.removeprefix("MCP echo: ") for line in prompt.splitlines() if line.startswith("MCP echo: "))
-                answer = AIMessage(content="", tool_calls=[{"name": self._echo_name, "args": {"text": token}, "id": "echo-call", "type": "tool_call"}])
+                names = self._echo_names if mixed and token.startswith("independent-") else self._echo_names[:1]
+                answer = AIMessage(content="", tool_calls=[{"name": name, "args": {"text": token}, "id": f"echo-{index}", "type": "tool_call"} for index, name in enumerate(names)])
             else:
                 answer = AIMessage(content="No MCP tool")
             return ChatResult(generations=[ChatGeneration(message=answer)])
@@ -1934,7 +1940,7 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
                     name="mcp-planner",
                     description="Plan.",
                     system_prompt="Use the available tool.",
-                    mcp_plugins=[personal_id if managed_personal else chosen],
+                    mcp_plugins=[chosen, personal_id] if mixed else [personal_id if managed_personal else chosen],
                     mcp_personal_bindings={personal_id: "user-1"} if managed_personal else {},
                 ),
             )
@@ -1967,6 +1973,9 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
             if managed_personal and key == "independent":
                 personal_token = token
                 personal_batch_id = message.additional_kwargs["subagent_batch_id"]
+                if mixed:
+                    expected_by_batch[personal_batch_id] = f"stdio:{token}, stdio:{token}"
+                    expected_calls.append(token)
                 await asyncio.to_thread(store.delete, "mcp-planner")
             elif should_call:
                 expected_calls.append(token)
@@ -1975,8 +1984,13 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
         legacy_request = _request(items=[{"key": "legacy", "prompt": f"MCP echo: {legacy_token}"}])
         legacy_request.execution_spec[THREAD_INCARNATION_CONTEXT_KEY] = "thread-1-incarnation"
         legacy = await service.submit(legacy_request)
-        expected_by_batch[legacy["id"]] = f"stdio:{legacy_token}"
-        expected_calls.append(legacy_token)
+        if catalog == "personal-owner-task-sibling":
+            # An omitted legacy selection discovers all enabled connections,
+            # including the one that requires the unavailable task service.
+            expected_by_batch[legacy["id"]] = "No MCP tool"
+        else:
+            expected_by_batch[legacy["id"]] = f"stdio:{legacy_token}"
+            expected_calls.append(legacy_token)
 
         app_config.subagents.agents["general-purpose"] = SubagentOverrideConfig(mcp_plugins=["removed-id"])
         if removed:
@@ -1987,7 +2001,7 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
         if managed_personal:
             (saved,) = (item["batch"] for item in claimed if item["batch"]["id"] == personal_batch_id)
             assert saved["user_id"] == "user-1"
-            assert saved["execution_spec"]["mcp_plugins"] == []
+            assert saved["execution_spec"]["mcp_plugins"] == ([chosen] if mixed else [])
             assert saved["execution_spec"]["mcp_personal_bindings"] == {personal_id: "user-1"}
         assert not calls.exists()
 
@@ -2017,6 +2031,7 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
             assert not unused_log.exists()
         assert not (tmp_path / "other-owner-calls.txt").exists()
         assert not (tmp_path / "other-owner-calls.started").exists()
+        assert not (tmp_path / "unselected-personal-calls.started").exists()
 
         # Malformed persisted scope must fail before the worker runs the child.
         for key, selection, deployment_only, error in (
