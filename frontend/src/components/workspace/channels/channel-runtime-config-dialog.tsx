@@ -26,7 +26,10 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { channelProviderName } from "@/core/channels/provider-state";
+import {
+  channelProviderName,
+  providerUsesWechatQr,
+} from "@/core/channels/provider-state";
 import type {
   ChannelProvider,
   ChannelRuntimeConfigValues,
@@ -108,7 +111,7 @@ export function ChannelRuntimeConfigDialog({
 
   if (!provider) return null;
   const isEditing = provider.configured;
-  const hasWechatQR = provider.provider === "wechat" && !!onConfigured;
+  const hasWechatQR = providerUsesWechatQr(provider) && !!onConfigured;
   const selectedMethod = method ?? (isEditing ? "token" : "qr");
   const completionProvider =
     configuredProvider ??

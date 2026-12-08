@@ -10,6 +10,7 @@ from langchain_core.messages import HumanMessage, ToolMessage
 
 from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
 from deerflow.models.openai_response import GuardedChatOpenAI
+from deerflow.models.patched_deepseek import PatchedChatDeepSeek
 from deerflow.models.response_errors import STREAM_TRUNCATED_METADATA_KEY, EmptyModelResponseError
 from deerflow.subagents.status_contract import make_subagent_additional_kwargs
 
@@ -82,24 +83,31 @@ def _text_stream_no_finish() -> bytes:
     return (_chunk({"role": "assistant", "content": "Hello"}) + _chunk({"content": " there"})).encode()
 
 
-def _model(body: bytes) -> tuple[GuardedChatOpenAI, httpx.Client, httpx.AsyncClient]:
+def _model(body: bytes, model_class: type = GuardedChatOpenAI) -> tuple[GuardedChatOpenAI | PatchedChatDeepSeek, httpx.Client, httpx.AsyncClient]:
     transport = httpx.MockTransport(lambda _request: httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body))
     http_client = httpx.Client(transport=transport, trust_env=False)
     http_async_client = httpx.AsyncClient(transport=transport, trust_env=False)
-    model = GuardedChatOpenAI(
+    # ChatDeepSeek reads its endpoint from ``api_base``; ChatOpenAI from ``base_url``.
+    endpoint_key = "api_base" if model_class is PatchedChatDeepSeek else "base_url"
+    model = model_class(
         model="test-model",
         api_key="sk-test",
-        base_url="https://provider.invalid/v1",
         max_retries=0,
         streaming=True,
         http_client=http_client,
         http_async_client=http_async_client,
+        **{endpoint_key: "https://provider.invalid/v1"},
     )
     return model, http_client, http_async_client
 
 
-def _invoke(body: bytes, *, use_async: bool = False, tools: bool = True):
-    model, http_client, http_async_client = _model(body)
+# PatchedChatDeepSeek is the OpenAI-compatible adapter of the DeepSeek, Doubao,
+# Kimi and GLM presets; it subclasses BaseChatOpenAI, not ChatOpenAI.
+_STREAMING_ADAPTERS = pytest.mark.parametrize("model_class", [GuardedChatOpenAI, PatchedChatDeepSeek], ids=["openai", "deepseek"])
+
+
+def _invoke(body: bytes, *, use_async: bool = False, tools: bool = True, model_class: type = GuardedChatOpenAI):
+    model, http_client, http_async_client = _model(body, model_class)
     runnable = model.bind_tools([_WRITE_FILE]) if tools else model
     try:
         if use_async:
@@ -116,9 +124,10 @@ def _after_model(message):
     return ModelLengthFinishReasonMiddleware()._apply({"messages": [message]}, runtime)
 
 
+@_STREAMING_ADAPTERS
 @pytest.mark.parametrize("use_async", [False, True])
-def test_cut_tool_call_stream_without_finish_reason_is_not_executed(use_async):
-    message = _invoke(_tool_stream("cut_nofinish"), use_async=use_async)
+def test_cut_tool_call_stream_without_finish_reason_is_not_executed(use_async, model_class):
+    message = _invoke(_tool_stream("cut_nofinish"), use_async=use_async, model_class=model_class)
 
     # LangChain completes the partial JSON, so the call looks whole on its own.
     assert message.tool_calls and message.tool_calls[0]["name"] == "write_file"
@@ -133,8 +142,9 @@ def test_cut_tool_call_stream_without_finish_reason_is_not_executed(use_async):
     assert replacement.additional_kwargs["model_length_termination"]["detector"] == "stream_truncated_tool_call"
 
 
-def test_complete_tool_call_stream_still_runs():
-    message = _invoke(_tool_stream("full"))
+@_STREAMING_ADAPTERS
+def test_complete_tool_call_stream_still_runs(model_class):
+    message = _invoke(_tool_stream("full"), model_class=model_class)
 
     assert message.response_metadata.get("finish_reason") == "tool_calls"
     assert STREAM_TRUNCATED_METADATA_KEY not in message.response_metadata
@@ -142,8 +152,9 @@ def test_complete_tool_call_stream_still_runs():
     assert _after_model(message) is None
 
 
-def test_cut_tool_call_stream_with_length_is_handled_as_before():
-    message = _invoke(_tool_stream("cut_length"))
+@_STREAMING_ADAPTERS
+def test_cut_tool_call_stream_with_length_is_handled_as_before(model_class):
+    message = _invoke(_tool_stream("cut_length"), model_class=model_class)
 
     assert STREAM_TRUNCATED_METADATA_KEY not in message.response_metadata
     result = _after_model(message)
@@ -152,8 +163,9 @@ def test_cut_tool_call_stream_with_length_is_handled_as_before():
     assert result["messages"][0].additional_kwargs["model_length_termination"]["detector"] == "openai_compatible_length"
 
 
-def test_text_stream_without_finish_reason_is_not_marked():
-    message = _invoke(_text_stream_no_finish(), tools=False)
+@_STREAMING_ADAPTERS
+def test_text_stream_without_finish_reason_is_not_marked(model_class):
+    message = _invoke(_text_stream_no_finish(), tools=False, model_class=model_class)
 
     assert message.content == "Hello there"
     assert STREAM_TRUNCATED_METADATA_KEY not in message.response_metadata

@@ -485,6 +485,8 @@ A full `read_file` returns line endings as stored, and `str_replace` changes onl
 
 On AIO and boxd, `read_file` and `str_replace` read the stored bytes and fail on a file larger than 100 MB, leaving it unchanged. Because such a file can never be read back, the read-before-write check also blocks `write_file` over it. Read or change it with `bash` (`head`, `tail` or `sed -n`).
 
+Local, E2B, boxd, BoxLite and Tenki `read_file` calls decode strictly as UTF-8. A file that is not valid UTF-8 raises instead of returning replacement characters: `read_file` reports the binary-file hint, and `str_replace` refuses the edit without writing, so the original bytes survive. AIO and OpenSandbox report an unreadable-file error string for the same file.
+
 The local provider enforces the same 100 MB limit on full and ranged reads, including when a file grows during a read. The read-before-write check blocks writes over files that exceed the limit. Use `bash` to read or change such a file.
 
 Concurrent reads and writes to the same file share a gate across synchronous and asynchronous tool calls. Async callers waiting for that gate do not occupy worker threads needed to finish the current read or write. Cancelling a waiting call leaves the current operation running; a call that already started file inspection still waits for that work to finish before releasing its gate.

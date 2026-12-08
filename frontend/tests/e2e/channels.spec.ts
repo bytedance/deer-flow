@@ -21,6 +21,8 @@ type MockChannelProvider = {
   configured: boolean;
   connectable: boolean;
   auth_mode: string;
+  setup_mode?: "credentials" | "wechat_qr";
+  proactive_notifications?: boolean;
   connection_status: string;
   personal_binding_enabled?: boolean;
   unavailable_reason?: string | null;
@@ -97,6 +99,99 @@ function mockChannelsAPI(
 }
 
 test.describe("IM channels", () => {
+  test("a text-only catalog entry uses the shared bind and unlink flow", async ({
+    page,
+  }) => {
+    mockLangGraphAPI(page);
+    const provider: MockChannelProvider = {
+      provider: "catalog-text",
+      display_name: "Catalog Text",
+      enabled: true,
+      configured: true,
+      connectable: true,
+      personal_binding_enabled: true,
+      auth_mode: "binding_code",
+      setup_mode: "credentials",
+      connection_status: "not_connected",
+      proactive_notifications: false,
+    };
+    mockChannelsAPI(page, [provider]);
+    let confirmed = false;
+    await page.route("**/api/channels/catalog-text/connect", (route) =>
+      route.fulfill({
+        json: {
+          provider: provider.provider,
+          mode: "binding_code",
+          code: "catalog-code",
+          attempt_id: "catalog-attempt",
+          instruction:
+            "Send /connect catalog-code to the DeerFlow Catalog Text bot.",
+          expires_in: 600,
+        },
+      }),
+    );
+    await page.route(
+      "**/api/channels/catalog-text/connect/catalog-attempt",
+      (route) =>
+        route.fulfill({
+          json: { connection_id: confirmed ? "catalog-binding" : null },
+        }),
+    );
+    await page.route("**/api/channels/connections", (route) =>
+      route.fulfill({
+        json: {
+          connections: confirmed
+            ? [
+                {
+                  id: "catalog-binding",
+                  provider: provider.provider,
+                  status: "connected",
+                  external_account_name: "Catalog account",
+                },
+              ]
+            : [],
+        },
+      }),
+    );
+    await page.route("**/api/channels/connections/catalog-binding", (route) => {
+      expect(route.request().method()).toBe("DELETE");
+      confirmed = false;
+      return route.fulfill({ status: 204 });
+    });
+
+    await page.goto("/workspace/chats/new?settings=channels");
+    const settings = page.getByRole("dialog", {
+      name: "Settings",
+      exact: true,
+    });
+    await expect(
+      settings.getByText("Catalog Text", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      settings.getByText(
+        "Scheduled task updates: not available for this app yet",
+      ),
+    ).toBeVisible();
+    await settings
+      .getByRole("button", { name: "Connect", exact: true })
+      .click();
+    const binding = page.getByRole("dialog", { name: "Connect Catalog Text" });
+    await expect(
+      binding.getByText("/connect catalog-code", { exact: true }),
+    ).toBeVisible();
+    confirmed = true;
+    await binding.getByRole("button", { name: "Done", exact: true }).click();
+    await expect(
+      settings.getByRole("listitem").filter({ hasText: "Catalog account" }),
+    ).toBeVisible();
+    await settings
+      .getByRole("button", { name: "Unlink my account", exact: true })
+      .click();
+    await expect(
+      settings.getByRole("listitem").filter({ hasText: "Catalog account" }),
+    ).toHaveCount(0);
+  });
+
   test("uses the provider summary until the first connection list is available", async ({
     page,
   }) => {
@@ -736,6 +831,7 @@ test("WeChat QR setup keeps account binding separate and supports manual entry",
     configured: false,
     connectable: false,
     auth_mode: "binding_code",
+    setup_mode: "wechat_qr",
     connection_status: "not_connected",
     credential_fields: [
       {

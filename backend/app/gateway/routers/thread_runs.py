@@ -15,7 +15,9 @@ import asyncio
 import hashlib
 import logging
 import re
+import unicodedata
 import uuid
+from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -67,8 +69,8 @@ from app.gateway.pagination import trim_run_message_page
 from app.gateway.run_inputs import RunInputRequest, change_run_input, list_thread_inputs, submit_http_run_input
 from app.gateway.run_models import RunCreateRequest
 from app.gateway.services import (
-    abuild_checkpoint_state_accessor,
     build_thread_checkpoint_state_accessor,
+    read_wait_run_result,
     serialize_wait_run_status,
     sse_consumer,
     start_run,
@@ -84,14 +86,15 @@ from deerflow.authz.sandbox_authz import safe_app_config_async
 from deerflow.config.paths import get_paths, make_safe_user_id
 from deerflow.constants import DELIVERY_PRESENTATION_TOOL_NAMES
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY
-from deerflow.runtime import CancelOutcome, ConflictError, RunManager, RunRecord, RunStatus, ThreadOperationKind, serialize_channel_values_for_api
+from deerflow.runtime import CancelOutcome, ConflictError, RunManager, RunRecord, RunStatus, ThreadOperationKind
 from deerflow.runtime.goal import is_active_goal
+from deerflow.runtime.runs import RollbackRejection
 from deerflow.runtime.runs.store.base import format_run_cursor_created_at, normalize_run_created_at_iso
 from deerflow.runtime.secret_context import redact_config_secrets, redact_metadata_secrets
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.utils.llm_text import strip_leading_think_blocks
-from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, get_original_user_content_text, message_to_text
+from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, get_original_user_content_text, message_to_text, prompt_block_text, replace_content_blocks_text, resolve_original_user_content
 from deerflow.utils.thread_id import ThreadId
 from deerflow.workspace_changes import get_workspace_changes_response
 
@@ -443,7 +446,13 @@ def require_cancel_permission_when_action(request: Request, action: str | None) 
     require_cancel_permission_if(request, action is not None)
 
 
-def _cancel_conflict_detail(run_id: str, record: RunRecord) -> str:
+def _cancel_conflict_detail(run_id: str, record: RunRecord, action: str, outcome: CancelOutcome | RollbackRejection) -> str:
+    if outcome == RollbackRejection.executor_unavailable:
+        return f"Run {run_id} has an accepted rollback whose executor is no longer alive; rollback is no longer available"
+    if outcome == RollbackRejection.not_accepted:
+        return f"Run {run_id} was already cancelled without an accepted rollback; rollback is no longer possible"
+    if action == "rollback" and outcome == CancelOutcome.unknown:
+        return f"Could not confirm whether rollback was accepted for run {run_id}. Retry the request."
     if record.status in (RunStatus.pending, RunStatus.running):
         return f"Run {run_id} is not active on this worker and cannot be cancelled"
     return f"Run {run_id} is not cancellable (status: {record.status.value})"
@@ -634,9 +643,27 @@ def _checkpoint_response(checkpoint_tuple: Any) -> dict[str, Any]:
     }
 
 
+def _replay_source(message: Any) -> tuple[Any, str]:
+    """Resolve the checkpoint content and original editable text together."""
+    return resolve_original_user_content(_message_content(message), _message_additional_kwargs(message).get(ORIGINAL_USER_CONTENT_KEY))
+
+
+def _replay_content(content: Any, text: str) -> list:
+    if not isinstance(content, list):
+        return [{"type": "text", "text": text}]
+    if get_original_user_content_text(content) != text:
+        content = replace_content_blocks_text(content, text)
+    blocks = deepcopy(content)
+    # Send provider text aliases back through the graph as canonical text.
+    for block in blocks:
+        if isinstance(block, dict) and prompt_block_text(block) is not None:
+            block["type"] = "text"
+    return blocks
+
+
 def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
     additional_kwargs = _message_additional_kwargs(message)
-    content = get_original_user_content_text(_message_content(message), additional_kwargs)
+    content, text = _replay_source(message)
     additional_kwargs.pop(ORIGINAL_USER_CONTENT_KEY, None)
     # Conversation attachments and their display chips belong to each send.
     additional_kwargs.pop("conversation_references", None)
@@ -649,7 +676,7 @@ def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
 
     clean_message: dict[str, Any] = {
         "type": "human",
-        "content": [{"type": "text", "text": content}],
+        "content": _replay_content(content, text),
         "additional_kwargs": additional_kwargs,
     }
     # Replay the id the client originally sent. The dynamic-context reminder
@@ -666,11 +693,87 @@ def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
     return clean_message
 
 
+# The composer's mention picker opens on an "@" at the start of the text or after
+# one of these characters (mentions/query.ts), so an "@" inside an email
+# address or URL is not a mention. A selected mention may later be wrapped in
+# Markdown emphasis, strikethrough or code, so those markers may sit between
+# the boundary and the "@".
+_MENTION_AT = re.compile(r"(?:^|(?<=[\s（(，,。:：]))([*_~`]*)@")
+
+
+def _continues_label(char: str) -> bool:
+    # The composer's right boundary: a letter, mark, number, "_" or "-".
+    return char in "_-" or unicodedata.category(char)[0] in "LMN"
+
+
+def _ends_label(text: str, end: int, opening: str) -> bool:
+    """Whether a label that stops at end is the whole mention.
+
+    The markers that close an opening run, as in "_@name_", also end it, but
+    "_@name_extra" is still a longer name.
+    """
+    if end == len(text) or not _continues_label(text[end]):
+        return True
+    closing = opening[::-1]
+    after = end + len(closing)
+    return bool(closing) and text.startswith(closing, end) and (after == len(text) or not _continues_label(text[after]))
+
+
+def _mentioned_labels(text: str, labels: list[str]) -> Counter[str]:
+    """Count the "@label" spans in text, matching the longest label first.
+
+    Like restoreReferenceLabels in the composer, each span counts once, so
+    "@Alice Chen" is not also a mention of "Alice".
+    """
+    found: Counter[str] = Counter()
+    position = 0
+    for match in _MENTION_AT.finditer(text):
+        if match.start() < position:
+            continue
+        for label in labels:
+            end = match.end() + len(label)
+            if text.startswith(label, match.end()) and _ends_label(text, end, match.group(1)):
+                found[label] += 1
+                position = end
+                break
+    return found
+
+
+def _edited_mention_metadata(source_kwargs: dict[str, Any], source_text: str, replacement_text: str) -> dict[str, Any]:
+    """Keep the @ selections whose "@label" text survived the edit.
+
+    The composer sends each @ selection as metadata and replaces its token
+    with readable "@label" text, which is what the edit box shows. Deleting
+    that text is how a user drops the selection.
+
+    Selections that share a label, such as two members both shown as
+    "Release / Alice", cannot be told apart in plain text. They are kept only
+    while the edited text still has every "@label" the source text had;
+    otherwise all of them are dropped rather than guessing which one stays.
+    """
+    skills = source_kwargs.get("skill_references")
+    mentions = source_kwargs.get("extension_mentions")
+    selections = [("skill_references", name, name) for name in (skills if isinstance(skills, list) else []) if isinstance(name, str) and name]
+    selections += [("extension_mentions", item["label"], item) for item in (mentions if isinstance(mentions, list) else []) if isinstance(item, Mapping) and isinstance(item.get("label"), str) and item["label"]]
+    if not selections:
+        return {}
+    shared = Counter(label for _, label, _ in selections)
+    labels = sorted(shared, key=len, reverse=True)
+    before = _mentioned_labels(source_text, labels)
+    after = _mentioned_labels(replacement_text, labels)
+    kept: dict[str, Any] = {}
+    for key, label, value in selections:
+        if after[label] and (shared[label] == 1 or after[label] >= max(before[label], shared[label])):
+            kept.setdefault(key, []).append(deepcopy(value))
+    return kept
+
+
 def _clean_human_message_for_edit(
     message: Any,
     *,
     replacement_id: str,
-    replacement_text: str,
+    content: list,
+    edited_text: str,
     preserve_unchanged_context: bool,
 ) -> dict[str, Any]:
     source_kwargs = _message_additional_kwargs(message)
@@ -678,11 +781,13 @@ def _clean_human_message_for_edit(
     if preserve_unchanged_context:
         context_keys += ("skill_references", "extension_mentions", KNOWLEDGE_SCOPE_KEY)
     additional_kwargs = {key: deepcopy(source_kwargs[key]) for key in context_keys if key in source_kwargs}
+    if not preserve_unchanged_context:
+        additional_kwargs.update(_edited_mention_metadata(source_kwargs, _message_text(message), edited_text))
 
     clean_message: dict[str, Any] = {
         "type": "human",
         "id": replacement_id,
-        "content": [{"type": "text", "text": replacement_text}],
+        "content": content,
         "additional_kwargs": additional_kwargs,
     }
     name = _message_name(message)
@@ -1161,13 +1266,16 @@ async def _prepare_edit_regenerate_payload(
         "edit_message_id": replacement_human_message_id,
         "edit_version_group_id": edit_version_group_id,
     }
-    is_unchanged_text = get_original_user_content_text(_message_content(source_human), _message_additional_kwargs(source_human)).strip() == normalized_text
+    source_content, original_text = _replay_source(source_human)
+    is_unchanged_text = original_text.strip() == normalized_text
+    replay_text = original_text if is_unchanged_text and isinstance(source_content, list) else normalized_text
     edit_input: dict[str, Any] = {
         "messages": [
             _clean_human_message_for_edit(
                 source_human,
                 replacement_id=replacement_human_message_id,
-                replacement_text=normalized_text,
+                content=_replay_content(source_content, replay_text),
+                edited_text=replay_text,
                 preserve_unchanged_context=is_unchanged_text,
             )
         ]
@@ -1251,12 +1359,15 @@ async def stream_run(
     """
     bridge = get_stream_bridge(request)
     run_mgr = get_run_manager(request)
-    record = await start_run(
+    # created and reused describe this request, not the shared cached record,
+    # whose idempotency_reused flag any overlapping retry sets.
+    started = await start_run_reporting_reuse(
         body,
         thread_id,
         request,
         idempotency_key=_scope_http_run_idempotency_key(request, thread_id, idempotency_key),
     )
+    record = started.record
 
     # Same shape join already rejects: a reused store-only handle on a
     # process-local bridge has no owner stream. Subscribing would create an
@@ -1275,7 +1386,10 @@ async def stream_run(
             record,
             request,
             run_mgr,
-            emit_gap_on_missing_stream=record.idempotency_reused,
+            # Only the creating request may cancel on disconnect; a retry that
+            # closes its stream must not interrupt the run it joined.
+            apply_on_disconnect=started.created,
+            emit_gap_on_missing_stream=started.reused,
         ),
         media_type="text/event-stream",
         # LangGraph Platform includes run metadata in Content-Location.
@@ -1327,26 +1441,8 @@ async def wait_run(
 
     if completed:
         record = await _refresh_store_backed_run(run_mgr, record)
-        if record.status == RunStatus.error:
-            # A failure before the first checkpoint leaves an earlier answer at
-            # the thread head. Return this run's error, never that old state.
-            return serialize_wait_run_status(record)
-
-    # Idempotent reuse is not bound to a run-specific checkpoint id. The latest
-    # thread head may be a later run, so do not claim it as this run's result.
-    if completed and not reused:
-        try:
-            accessor, config = await abuild_checkpoint_state_accessor(
-                request,
-                thread_id=thread_id,
-                assistant_id=body.assistant_id,
-            )
-            snapshot = await accessor.aget(config)
-            snapshot_config = snapshot.config or {}
-            if snapshot_config.get("configurable", {}).get("checkpoint_id"):
-                return serialize_channel_values_for_api(snapshot.values)
-        except Exception:
-            logger.exception("Failed to fetch final state for run %s", record.run_id)
+        if not reused:
+            return await read_wait_run_result(request, record)
 
     return serialize_wait_run_status(record)
 
@@ -1538,7 +1634,7 @@ async def cancel_run(
     if record is None or record.thread_id != thread_id:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
 
-    outcome = await run_mgr.cancel(run_id, action=action)
+    outcome = await run_mgr.cancel_with_reason(run_id, action=action)
 
     # Success paths — the run was cancelled locally, durably requested from
     # a live owner, or taken over from a dead worker.
@@ -1572,7 +1668,7 @@ async def cancel_run(
         await _raise_lease_valid_elsewhere(run_id, run_mgr, record)
 
     # not_cancellable, not_active_locally, unknown
-    raise HTTPException(status_code=409, detail=_cancel_conflict_detail(run_id, record))
+    raise HTTPException(status_code=409, detail=_cancel_conflict_detail(run_id, record, action, outcome))
 
 
 @router.get("/{thread_id}/runs/{run_id}/join")
@@ -1639,7 +1735,7 @@ async def _stream_existing_run(
 
     # Cancel if an action was requested (stop-button / interrupt flow)
     if action is not None:
-        outcome = await run_mgr.cancel(run_id, action=action)
+        outcome = await run_mgr.cancel_with_reason(run_id, action=action)
         if outcome == CancelOutcome.taken_over:
             # The run was on another worker and is now marked ``error`` in the
             # store.  There is no local stream to drain — return immediately so
@@ -1649,7 +1745,7 @@ async def _stream_existing_run(
         if outcome not in (CancelOutcome.cancelled, CancelOutcome.requested):
             if outcome == CancelOutcome.lease_valid_elsewhere:
                 await _raise_lease_valid_elsewhere(run_id, run_mgr, record)
-            raise HTTPException(status_code=409, detail=_cancel_conflict_detail(run_id, record))
+            raise HTTPException(status_code=409, detail=_cancel_conflict_detail(run_id, record, action, outcome))
         if outcome == CancelOutcome.requested and record.store_only and not bridge.supports_cross_process:
             # The request is durable, but this bridge cannot observe the
             # owner's stream. Returning 202 is safer than hanging forever on

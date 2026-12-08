@@ -75,6 +75,8 @@ class _FakeFS:
 
     def __init__(self, owner: _FakeSandbox) -> None:
         self._owner = owner
+        self.read_bytes_calls: list[str] = []
+        self.read_text_calls: list[str] = []
 
     def _guard(self) -> None:
         if self._owner.fs_error is not None:
@@ -86,11 +88,13 @@ class _FakeFS:
 
     def read_bytes(self, path: str) -> bytes:
         self._guard()
+        self.read_bytes_calls.append(path)
         if path not in self._owner.files:
             raise _FakeMissingFileError(f"no such file or directory: {path}")
         return self._owner.files[path]
 
     def read_text(self, path: str, *, encoding: str = "utf-8") -> str:
+        self.read_text_calls.append(path)
         return self.read_bytes(path).decode(encoding, errors="replace")
 
     def read_stream(self, path: str, *, offset: int = 0, length: int = 0, chunk_bytes: int = 0):
@@ -534,6 +538,56 @@ def test_append_to_missing_file_creates_it() -> None:
 def test_read_missing_file_returns_error() -> None:
     box = TenkiSandbox("sb", _FakeSandbox())
     assert box.read_file("/mnt/user-data/workspace/nope.txt").startswith("Error:")
+
+
+def test_read_file_raises_on_non_utf8() -> None:
+    # The SDK's read_text decodes with errors="replace"; the adapter must ask
+    # the native fs for bytes and decode strictly so str_replace cannot write
+    # U+FFFD back.
+    fake = _FakeSandbox()
+    path = "/mnt/user-data/workspace/gbk.csv"
+    resolved = "/home/tenki/workspace/gbk.csv"
+    fake.files[resolved] = "省份,城市\n".encode("gbk")
+    box = TenkiSandbox("sb", fake)
+
+    with pytest.raises(UnicodeDecodeError):
+        box.read_file(path)
+
+    assert fake.fs.read_bytes_calls == [resolved]
+    assert fake.fs.read_text_calls == []
+
+
+def test_read_file_non_utf8_through_real_sdk() -> None:
+    # Optional-SDK contract: keep the real Tenki client and sandbox, and fake
+    # only the RPC transport. This runs when the tenki extra is installed and
+    # skips in the default offline CI.
+    pytest.importorskip("tenki_sandbox")
+    from tenki_sandbox._pb import pb
+    from tenki_sandbox.client import Client
+    from tenki_sandbox.models import SandboxInfo
+    from tenki_sandbox.sandbox import Sandbox
+
+    class FakeRPC:
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def create_session_credential(self, request):
+            return pb.CreateSessionCredentialResponse()
+
+        def read_file(self, request):
+            self.reads.append(request.path)
+            return pb.ReadFileResponse(content="省份,城市\n".encode("gbk"))
+
+        def close(self) -> None:
+            pass
+
+    rpc = FakeRPC()
+    box = TenkiSandbox("sb", Sandbox(Client(rpc=rpc), SandboxInfo(id="sb")))
+
+    with pytest.raises(UnicodeDecodeError):
+        box.read_file("/mnt/user-data/workspace/gbk.csv")
+
+    assert rpc.reads == ["/home/tenki/workspace/gbk.csv"]
 
 
 def test_read_file_supports_bounded_ranges() -> None:
