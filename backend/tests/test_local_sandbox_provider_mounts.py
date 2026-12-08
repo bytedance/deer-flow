@@ -1,11 +1,11 @@
 import errno
-import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+from deerflow.sandbox.local import local_sandbox
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
 from deerflow.sandbox.local.local_sandbox_provider import LocalSandboxProvider
 
@@ -570,7 +570,6 @@ class TestMultipleMounts:
         sandbox.write_file("/mnt/repo/writable/file.txt", "content")
         assert (rw_dir / "file.txt").read_text() == "content"
 
-    @pytest.mark.skipif(os.name == "nt", reason="spawns a real POSIX /bin/sh and cat; no faithful Windows equivalent")
     def test_execute_command_path_replacement(self, tmp_path, monkeypatch):
         data_dir = tmp_path / "data"
         data_dir.mkdir()
@@ -595,19 +594,15 @@ class TestMultipleMounts:
             captured["command"] = args
             return ("hello\n", "", 0, False)
 
-        def capture_windows(*args, **kwargs):
-            captured["command"] = args[0] if args else []
-            return ("hello\n", "", 0, False)
-
-        monkeypatch.setattr("deerflow.sandbox.local.local_sandbox.LocalSandbox._get_shell", lambda self: "/bin/sh")
-        monkeypatch.setattr("deerflow.sandbox.local.local_sandbox.LocalSandbox._run_posix_command", staticmethod(capture_posix))
-        monkeypatch.setattr("deerflow.sandbox.local.local_sandbox.LocalSandbox._run_windows_command", staticmethod(capture_windows))
+        monkeypatch.setattr(local_sandbox.os, "name", "posix")
+        monkeypatch.setattr(LocalSandbox, "_get_shell", lambda self: "/bin/sh")
+        monkeypatch.setattr(LocalSandbox, "_run_posix_command", staticmethod(capture_posix))
 
         sandbox.execute_command("cat /mnt/data/test.txt")
-        # Verify the command received the resolved local path. Both runners
-        # receive the argv list, so join it before asserting.
-        text = " ".join(captured.get("command", []))
-        assert str(data_dir.as_posix()) in text
+        # The POSIX runner receives [shell, "-c", command]; the path must be in it.
+        command = captured.get("command", [])
+        assert isinstance(command, list) and len(command) >= 3
+        assert data_dir.as_posix() in command[2]
 
     def test_reverse_resolve_path_does_not_match_partial_prefix(self, tmp_path):
         foo_dir = tmp_path / "foo"
