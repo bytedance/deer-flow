@@ -151,6 +151,27 @@ def test_deploy_allows_writable_home(deploy_fixture, command, compose_command):
     assert compose_command in capture.read_text(encoding="utf-8").splitlines()
 
 
+@pytest.mark.parametrize("use_provisioner", [False, True])
+def test_deploy_starts_nightly_without_building(deploy_fixture, use_provisioner):
+    worktree, _, _, capture = deploy_fixture
+    if use_provisioner:
+        (worktree / "config.yaml").write_text(
+            "sandbox:\n  use: deerflow.community.aio_sandbox:AioSandboxProvider\n  provisioner_url: http://provisioner:8002\n",
+            encoding="utf-8",
+        )
+
+    result = _run_deploy(deploy_fixture, "start-nightly")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    args = capture.read_text(encoding="utf-8").splitlines()
+    up_index = args.index("up")
+    assert Path(args[up_index - 1]).name == "docker-compose.nightly.yaml"
+    assert "--no-build" in args[up_index:]
+    assert args[args.index("--pull", up_index) + 1] == "always"
+    assert "--build" not in args
+    assert ("provisioner" in args[up_index:]) == use_provisioner
+
+
 def test_deploy_down_allows_unwritable_home(deploy_fixture, unwritable_home):
     _, env, _, capture = deploy_fixture
     env.pop("BETTER_AUTH_SECRET")

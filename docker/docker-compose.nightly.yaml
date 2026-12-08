@@ -1,0 +1,10 @@
+services:
+  frontend:
+    image: ghcr.io/bytedance/deer-flow-frontend:nightly
+    build: !reset null
+  gateway:
+    image: ghcr.io/bytedance/deer-flow-backend:nightly
+    build: !reset null
+  provisioner:
+    image: ghcr.io/bytedance/deer-flow-provisioner:nightly
+    build: !reset null

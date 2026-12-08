@@ -631,6 +631,15 @@ before applying the manifests.
 ./scripts/deploy.sh down
 ```
 
+### Nightly images
+
+To run the upstream nightly images from GitHub Container Registry, configure
+`.env` and `config.yaml` with `make setup`, then run `make docker-start-nightly`.
+The target uses the production Compose stack at `http://localhost:2026` by
+default and pulls the images on each invocation without building locally.
+It selects the sandbox services from `config.yaml`. Use `make prod-logs` to
+follow the logs and `make docker-stop-nightly` to stop the stack.
+
 ### Bundled PostgreSQL on one host
 
 For a new single-host installation, create the bootstrap administrator's

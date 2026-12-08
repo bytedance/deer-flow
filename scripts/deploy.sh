@@ -6,6 +6,7 @@
 #   deploy.sh                    — build + start
 #   deploy.sh build              — build all images (mode-agnostic)
 #   deploy.sh start              — start from pre-built images
+#   deploy.sh start-nightly      — pull and start upstream nightly images
 #   deploy.sh down               — stop and remove containers
 #
 # Sandbox mode (local / aio / provisioner) is auto-detected from config.yaml.
@@ -22,11 +23,11 @@
 set -e
 
 case "${1:-}" in
-    build|start|down)
+    build|start|start-nightly|down)
         CMD="$1"
         if [ -n "${2:-}" ]; then
             echo "Unknown argument: $2"
-            echo "Usage: deploy.sh [build|start|down]"
+            echo "Usage: deploy.sh [build|start|start-nightly|down]"
             exit 1
         fi
         ;;
@@ -35,7 +36,7 @@ case "${1:-}" in
         ;;
     *)
         echo "Unknown argument: $1"
-        echo "Usage: deploy.sh [build|start|down]"
+        echo "Usage: deploy.sh [build|start|start-nightly|down]"
         exit 1
         ;;
 esac
@@ -64,6 +65,9 @@ if [ -f "$ENV_FILE" ]; then
     COMPOSE_ENV_FILE_ARGS=(--env-file "$ENV_FILE")
 fi
 COMPOSE_CMD=(docker compose "${COMPOSE_ENV_FILE_ARGS[@]}" -p deer-flow -f "$DOCKER_DIR/docker-compose.yaml")
+if [ "$CMD" = "start-nightly" ]; then
+    COMPOSE_CMD+=(-f "$DOCKER_DIR/docker-compose.nightly.yaml")
+fi
 
 load_uv_extras_from_dotenv() {
     local line=""
@@ -601,7 +605,14 @@ report_startup_failure() {
     "${COMPOSE_CMD[@]}" logs --no-color --tail 100 "${log_services[@]}" >&2 || true
 }
 
-if [ "$CMD" = "start" ]; then
+if [ "$CMD" = "start-nightly" ]; then
+    echo "Pulling nightly images and starting containers..."
+    echo ""
+    if ! "${COMPOSE_CMD[@]}" up --no-build --pull always -d --remove-orphans --wait --wait-timeout 180 $services; then
+        report_startup_failure
+        exit 1
+    fi
+elif [ "$CMD" = "start" ]; then
     echo "Starting containers (no rebuild)..."
     echo ""
     # shellcheck disable=SC2086
