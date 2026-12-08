@@ -1485,11 +1485,8 @@ tools:
 # ============================================================================
 # Tool Search Configuration (Deferred Tool Loading)
 # ============================================================================
-# When enabled, MCP tools are not loaded into the agent's context directly.
-# Instead, they are listed by name in the system prompt and discoverable
-# via the tool_search tool at runtime.
-# This reduces context usage and improves tool selection accuracy when
-# multiple MCP servers expose a large number of tools.
+# When enabled, the prompt lists MCP tools and opted-in plugin tools by name.
+# The model uses tool_search to retrieve their schemas for the current turn.
 
 tool_search:
   enabled: false

@@ -734,11 +734,11 @@ def build_subagent_runtime_middlewares(
     if mcp_routing_middleware is not None:
         middlewares.append(mcp_routing_middleware)
 
-    # Hide deferred (MCP) tool schemas from the subagent's model binding until
+    # Hide deferred tool schemas from the subagent's model binding until
     # tool_search promotes them. This is the same wiring the lead agent gets. The deferred
     # set + catalog hash come from the build-time setup (assembled from the
     # subagent's authorized tool list); promotion is read from graph state. Empty/None
-    # setup (deferral disabled or no MCP tool survived) is a pure no-op.
+    # setup (deferral disabled or no eligible tool survived) is a pure no-op.
     if deferred_setup is not None and deferred_setup.deferred_names:
         from deerflow.agents.middlewares.deferred_tool_filter_middleware import DeferredToolFilterMiddleware
 

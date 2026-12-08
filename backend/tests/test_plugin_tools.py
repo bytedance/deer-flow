@@ -67,6 +67,190 @@ async def test_real_tool_node_binds_identity_and_deployment_policy(installed):
     assert build_plugin_tools(registry.build()) == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("query", "with_artifact"), [("select", False), ("keywords", False), ("select", True)])
+async def test_deferred_plugin_tool_is_discovered_before_dispatch(installed, query, with_artifact):
+    from deerflow_extension_api import PluginToolResult
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.agents.middlewares.deferred_tool_filter_middleware import DeferredToolFilterMiddleware
+    from deerflow.agents.middlewares.tool_promotion_audit_middleware import DeferredToolPromotionAuditMiddleware
+    from deerflow.agents.thread_state import ThreadState
+    from deerflow.runtime.events.store.memory import MemoryRunEventStore
+    from deerflow.runtime.journal import RunJournal
+    from deerflow.tools.builtins.tool_search import assemble_deferred_tools, get_deferred_tools_prompt_section
+
+    _, plugin, calls = installed
+    declaration = replace(plugin.tools[0], deferred=True)
+    artifact = {"rows": [{"label": "故障", "score": 0.9}]}
+
+    if with_artifact:
+        original_handler = declaration.handler
+
+        async def search_with_artifact(payload, context):
+            await original_handler(payload, context)
+            return PluginToolResult("One record found.", artifact)
+
+        declaration = replace(declaration, handler=search_with_artifact, response_format="content_and_artifact")
+    registry = ExtensionRegistry()
+    with registry.attributed_to("test"):
+        registry.plugin(replace(plugin, tools=(declaration,)))
+    (tool,) = build_plugin_tools(registry.build())
+    tools, setup = assemble_deferred_tools([tool], enabled=True)
+    assert setup.deferred_names == frozenset({tool.name})
+    assert get_deferred_tools_prompt_section(deferred_names=setup.deferred_names) == f"<available-deferred-tools>\n{tool.name}\n</available-deferred-tools>"
+    bound = []
+
+    class RecordingModel(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            bound.append({tool.name for tool in tools})
+            return self
+
+    def request(name, call_id, **args):
+        return AIMessage(content="", tool_calls=[{"id": call_id, "name": name, "args": args}])
+
+    search_query = f"select:{tool.name}" if query == "select" else "keywords:community"
+    graph = create_agent(
+        model=RecordingModel(
+            messages=iter(
+                [
+                    request(tool.name, "blocked", query="before discovery"),
+                    request("tool_search", "discover", query=search_query),
+                    request(tool.name, "allowed", query="after discovery"),
+                    AIMessage(content="done"),
+                    AIMessage(content="next turn"),
+                ]
+            ),
+        ),
+        tools=tools,
+        middleware=[
+            DeferredToolPromotionAuditMiddleware(setup.deferred_names, setup.catalog_hash),
+            DeferredToolFilterMiddleware(setup.deferred_names, setup.catalog_hash),
+        ],
+        state_schema=ThreadState,
+        checkpointer=InMemorySaver(),
+    )
+    thread_id = "deferred-plugin"
+    run_id = "run-deferred-plugin"
+    store = MemoryRunEventStore()
+    journal = RunJournal(run_id, thread_id, store, flush_threshold=100)
+    config = {"configurable": {"thread_id": thread_id}}
+    context = {"user_id": "trusted-user", "thread_id": thread_id, "__run_journal": journal}
+    result = await graph.ainvoke({"messages": [HumanMessage(content="Find and use search", id="user-1")]}, config, context=context)
+    messages = {message.tool_call_id: message for message in result["messages"] if isinstance(message, ToolMessage)}
+    assert messages["blocked"].status == "error"
+    assert messages["blocked"].artifact is None
+    schema = json.loads(messages["discover"].content)[0]
+    assert schema["name"] == tool.name
+    assert schema["parameters"]["properties"] == {"query": {"type": "string"}}
+    allowed = messages["allowed"]
+    assert allowed.status == "success"
+    if with_artifact:
+        assert allowed.content == "One record found."
+        assert allowed.artifact == artifact
+    else:
+        assert json.loads(allowed.content) == {"query": "after discovery", "user": "trusted-user"}
+        assert allowed.artifact is None
+    assert len(calls) == 1
+    assert result["promoted"] == {"catalog_hash": setup.catalog_hash, "names": [tool.name], "turn_id": "user-1"}
+
+    await graph.ainvoke({"messages": [HumanMessage(content="Say hello", id="user-2")]}, config, context=context)
+    assert bound == [{"tool_search"}, {"tool_search"}, {tool.name, "tool_search"}, {tool.name, "tool_search"}, {"tool_search"}]
+
+    await journal.flush()
+    (event,) = await store.list_events(thread_id, run_id)
+    assert event["event_type"] == "middleware:tool_promotion"
+    assert event["content"]["action"] == "promote"
+    assert event["content"]["changes"] == {
+        "source": "tool_search",
+        "tool_names": [tool.name],
+        "count": 1,
+        "is_subagent": False,
+        "agent_id": None,
+    }
+
+
+@pytest.mark.parametrize("deferred", ["yes", 1, None])
+def test_plugin_registration_rejects_non_boolean_deferred(installed, deferred):
+    _, plugin, _ = installed
+    registry = ExtensionRegistry()
+    with registry.attributed_to("test"), pytest.raises(ValueError, match="deferred flag must be a boolean"):
+        registry.plugin(replace(plugin, tools=(replace(plugin.tools[0], deferred=deferred),)))
+    assert not registry.build().plugins
+
+
+def test_only_opted_in_plugin_tools_join_mcp_discovery(installed, monkeypatch):
+    from langchain_core.tools import StructuredTool
+
+    from deerflow.tools.builtins import tool_search as search_module
+    from deerflow.tools.mcp_metadata import tag_mcp_tool
+    from deerflow.tools.tool_provenance import PLUGIN_TOOL_DEFERRED_METADATA_KEY, is_deferred_plugin_tool
+
+    _, plugin, _ = installed
+    eager = plugin.tools[0]
+    assert eager.deferred is False
+    plugin = replace(plugin, tools=(eager, replace(eager, name="lookup", deferred=True)))
+    registry = ExtensionRegistry()
+    with registry.attributed_to("test"):
+        registry.plugin(plugin)
+    eager_tool, deferred_tool = build_plugin_tools(registry.build())
+    assert PLUGIN_TOOL_DEFERRED_METADATA_KEY not in eager_tool.metadata
+    assert deferred_tool.metadata[PLUGIN_TOOL_DEFERRED_METADATA_KEY] is True
+
+    for forged in (
+        eager_tool.model_copy(update={"metadata": {PLUGIN_TOOL_DEFERRED_METADATA_KEY: True}}),
+        deferred_tool.model_copy(update={"name": eager_tool.name}),
+        deferred_tool.model_copy(update={"metadata": {**deferred_tool.metadata, PLUGIN_TOOL_DEFERRED_METADATA_KEY: 1}}),
+    ):
+        assert not is_deferred_plugin_tool(forged)
+        assert search_module.build_deferred_tool_setup([forged], enabled=True).tool_search_tool is None
+
+    mcp_tool = tag_mcp_tool(StructuredTool.from_function(lambda: None, name="mcp_lookup", description="MCP lookup"))
+    candidates = [eager_tool, deferred_tool, mcp_tool]
+    final, setup = search_module.assemble_deferred_tools(candidates, enabled=True)
+    assert setup.deferred_names == {deferred_tool.name, mcp_tool.name}
+    assert final == [*candidates, setup.tool_search_tool]
+    result = setup.tool_search_tool.invoke({"type": "tool_call", "name": "tool_search", "args": {"query": "keywords:lookup"}, "id": "mixed"})
+    assert {schema["name"] for schema in json.loads(result.update["messages"][0].content)} == setup.deferred_names
+
+    final, disabled = search_module.assemble_deferred_tools(candidates, enabled=False)
+    assert final == candidates
+    assert disabled.tool_search_tool is None
+    assert not disabled.deferred_names
+
+    disabled_registry = ExtensionRegistry()
+    with disabled_registry.attributed_to("test"):
+        disabled_registry.plugin(replace(plugin, enabled=False))
+    assert build_plugin_tools(disabled_registry.build()) == []
+
+    monkeypatch.setattr(search_module, "build_deferred_tool_setup", lambda *args, **kwargs: disabled)
+    with pytest.raises(RuntimeError, match="no deferred set was recovered"):
+        search_module.assemble_deferred_tools([deferred_tool], enabled=True)
+
+
+@pytest.mark.parametrize("name_matches", [True, False])
+def test_deferred_plugin_regex_budget_logs_bounded_source(installed, caplog, name_matches):
+    from deerflow.tools.builtins.tool_search import MAX_REGEX_FIELD_CHARS, DeferredToolCatalog, ToolSearchLimitError
+
+    _, plugin, _ = installed
+    oversized = replace(plugin.tools[0], description="a" * (MAX_REGEX_FIELD_CHARS + 1), deferred=True)
+    registry = ExtensionRegistry()
+    with registry.attributed_to("test"):
+        registry.plugin(replace(plugin, tools=(oversized,)))
+    (tool,) = build_plugin_tools(registry.build())
+
+    if not name_matches:
+        tool = tool.model_copy(update={"name": "mismatched_tool"})
+
+    with pytest.raises(ToolSearchLimitError, match="regex search budget"):
+        DeferredToolCatalog((tool,)).search("search")
+    assert (f"plugin:{plugin.namespace}" in caplog.text) is name_matches
+    assert len(caplog.text) < 1024
+
+
 def test_registration_rejects_invalid_schema_without_partial_install(installed):
     _, plugin, _ = installed
     registry = ExtensionRegistry()
@@ -374,6 +558,7 @@ def test_new_contract_keeps_old_positional_signature_and_is_frozen(installed):
     old = plugin.tools[0]
     declaration = ModelTool(old.name, old.description, old.input_schema, old.handler, "custom-group")
     assert declaration.response_format == "content" and declaration.group == "custom-group"
+    assert declaration.deferred is False
     with pytest.raises(TypeError):
         ModelTool(old.name, old.description, old.input_schema, old.handler, "custom-group", "content_and_artifact")
     result = PluginToolResult("visible", None)
