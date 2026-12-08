@@ -271,6 +271,9 @@ class TitleMiddleware(AgentMiddleware[TitleMiddlewareState]):
         title_content = self._normalize_content(content)
         title_content = self._strip_think_tags(title_content)
         title = title_content.strip().strip('"').strip("'")
+        # Same one-line rule as the local fallback: a model can answer with a
+        # line break inside the title, which would break a one-row title display.
+        title = " ".join(title.split())
         return title[: config.max_chars] if len(title) > config.max_chars else title
 
     def _fallback_title(self, user_msg: str) -> str:
