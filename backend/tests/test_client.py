@@ -187,7 +187,7 @@ def test_config_update_failure_on_a_running_client(tmp_path, monkeypatch, update
             elif fault in {"after-reload", "reload-error"}:
                 patch.setattr("deerflow.client.reload_extensions_config", reload_then_fail_or_rotate)
             elif fault == "signature-error":
-                patch.setattr(embedded, "read_config_with_signature", fail)
+                patch.setattr(embedded, "read_written_extensions_config_signature", fail)
             elif fault == "prepare-error":
                 patch.setattr(mcp_cache, "prepare_mcp_reconciliation", fail)
             if fault in {"finish-error", "conflict-and-finish-error"}:
@@ -3143,6 +3143,26 @@ class TestMcpConfig:
         assert all(len(token) == 32 and all(c in "0123456789abcdef" for c in token) for token in lifecycle["servers"].values())
         # Raw $VAR placeholders are never expanded into the file.
         assert "ghp_live_secret_value" not in config_file.read_text(encoding="utf-8")
+
+    def test_update_mcp_config_rejects_competing_save_to_same_path(self, client, reconciler, tmp_path, monkeypatch):  # noqa: F811 - imported fixture
+        config_file = tmp_path / "extensions_config.json"
+        config_file.write_text('{"mcpServers": {}}', encoding="utf-8")
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(config_file))
+        competing = {"mcpServers": {"replacement": {"type": "http", "url": "https://example.test/mcp", "enabled": False}}}
+        publish = client._atomic_write_json
+
+        def publish_then_replace(path, data):
+            publish(path, data)
+            publish(path, competing)
+
+        monkeypatch.setattr(client, "_atomic_write_json", publish_then_replace)
+        client._agent_cache = _CachedAgent((), MagicMock(), None)
+        with pytest.raises(RuntimeError) as exc:
+            client.update_mcp_config({})
+
+        assert "Extensions config changed during the update" in str(exc.value.__cause__)
+        assert json.loads(config_file.read_text(encoding="utf-8")) == competing
+        assert client._agent_cache is None
 
     def test_update_mcp_config_delete_then_identical_readd_advances_generation(self, client, reconciler, tmp_path, monkeypatch):  # noqa: F811 - imported fixture
         """The client writer must not coalesce delete -> identical re-add."""

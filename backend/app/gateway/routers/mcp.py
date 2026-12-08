@@ -20,6 +20,7 @@ from app.gateway.secret_masking import MASKED_VALUE, mask_secret_values, normali
 from deerflow.config.extensions_config import (
     MCP_CODE_INJECTING_ENV_VARS,
     ExtensionsConfig,
+    ExtensionsConfigWriteUncertainError,
     McpRoutingConfig,
     McpTaskToolsetConfig,
     McpToolOverride,
@@ -30,11 +31,11 @@ from deerflow.config.extensions_config import (
     get_extensions_config,
     normalize_mcp_transport_alias,
     read_raw_extensions_config,
+    read_written_extensions_config_signature,
     reload_extensions_config,
     validate_mcp_credential_env_var,
     validate_raw_extensions_config,
 )
-from deerflow.config.file_signature import read_config_with_signature
 from deerflow.constants import DEFAULT_MCP_SESSION_INIT_TIMEOUT
 from deerflow.mcp.cache import (
     McpReconciliationPending,
@@ -1184,10 +1185,10 @@ def _validate_extensions_config_candidate(raw_data: dict, *, check_installation_
 
 
 class _McpCommittedReconciliationError(RuntimeError):
-    """A committed write failed and its detached pool still needs teardown."""
+    """A published or uncertain write has a detached pool that needs teardown."""
 
-    def __init__(self, pending: McpReconciliationPending) -> None:
-        super().__init__("MCP configuration was saved, but local cache reconciliation failed")
+    def __init__(self, pending: McpReconciliationPending, *, write_uncertain: bool = False) -> None:
+        super().__init__("MCP configuration may have changed during the failed write" if write_uncertain else "MCP configuration was saved, but local cache reconciliation failed")
         self.pending = pending
 
 
@@ -1218,22 +1219,29 @@ def _commit_mcp_config_write(
     candidate = validate_raw_extensions_config(raw_data)
     if os.fspath(configured_path.resolve()) != os.fspath(target):
         raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.")
+    uncertain_write = None
     try:
         atomic_write_extensions_config(target, raw_data, follow_symlinks=False)
+    except ExtensionsConfigWriteUncertainError as exc:
+        uncertain_write = exc
     except OSError as exc:
         if exc.errno != errno.ESTALE:
             raise
         raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.") from exc
-    reading_saved_config = False
+    reading_saved_config = uncertain_write is not None
     try:
+        if uncertain_write is not None:
+            raise uncertain_write
         if os.fspath(configured_path.resolve()) != os.fspath(target):
             raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.")
         reading_saved_config = True
-        _, signature = read_config_with_signature(target)
         reload_extensions_config()
-        reading_saved_config = False
+        signature = read_written_extensions_config_signature(target, raw_data)
         if os.fspath(configured_path.resolve()) != os.fspath(target):
             raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.")
+        if signature is None:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config changed during the update. Retry against the current file.")
+        reading_saved_config = False
         # Disabled servers keep their stored OAuth tokens; removed ones cannot use them again.
         forget_unconfigured_mcp_oauth_tokens(None, candidate.mcp_servers.keys())
         return prepare_mcp_reconciliation(candidate, config_path=configured_path, config_signature=signature)
@@ -1245,11 +1253,11 @@ def _commit_mcp_config_write(
             # Confirm the committed snapshot still backs the configured path
             # before pruning, so a rotated target keeps its valid tokens.
             try:
-                if read_raw_extensions_config(target) == raw_data and os.fspath(configured_path.resolve()) == os.fspath(target):
+                if read_written_extensions_config_signature(target, raw_data) is not None and os.fspath(configured_path.resolve()) == os.fspath(target):
                     forget_unconfigured_mcp_oauth_tokens(None, candidate.mcp_servers.keys())
             except Exception as cleanup_error:
                 logger.warning("Failed to clean up MCP OAuth tokens after a config update error (%s)", type(cleanup_error).__name__)
-        raise _McpCommittedReconciliationError(pending) from exc
+        raise _McpCommittedReconciliationError(pending, write_uncertain=uncertain_write is not None) from exc
 
 
 async def _run_drained_mcp_apply[**P, T](action: str, apply: Callable[P, T], /, *args: P.args) -> T:
@@ -1278,7 +1286,7 @@ async def _run_drained_mcp_apply[**P, T](action: str, apply: Callable[P, T], /, 
                 raise exc.__cause__ from None
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=("MCP configuration was saved, but local cache reconciliation failed; retry or restart DeerFlow before relying on the changed server."),
+                detail=f"{exc}; retry or restart DeerFlow before relying on the changed server.",
             ) from exc
 
     return await await_drained(_apply_and_finish())

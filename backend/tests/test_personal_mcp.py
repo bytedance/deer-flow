@@ -783,6 +783,23 @@ async def test_gateway_registers_driver_for_personal_only_task_toolsets(personal
 
 
 @pytest.mark.asyncio
+async def test_selected_personal_task_server_requires_task_runtime(personal_client, monkeypatch):
+    from deerflow.config.extensions_config import atomic_write_extensions_config
+    from deerflow.mcp.tasks.runtime import McpTaskConfigurationError
+    from deerflow.mcp.tools import get_mcp_tools
+
+    monkeypatch.setattr("deerflow.mcp.tasks.runtime._submitter", None)
+    toolset = {"name": "reports", "submit_tool": "submit_report", "status_tool": "status_report", "cancel_tool": "cancel_report"}
+    atomic_write_extensions_config(
+        user_mcp_config_path("alice"),
+        {"mcpServers": {"reports": {"type": "http", "url": "https://example.test/mcp", "task_toolsets": [toolset]}}},
+    )
+    personal = load_user_mcp_config("alice")
+    with pytest.raises(McpTaskConfigurationError, match="durable task runtime"):
+        await get_mcp_tools(personal, personal_user_id="alice", server_names=set(personal.mcp_servers))
+
+
+@pytest.mark.asyncio
 async def test_unreachable_personal_task_server_keeps_other_personal_tools(personal_client):
     from langchain_core.tools import StructuredTool
 

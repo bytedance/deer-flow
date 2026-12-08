@@ -52,11 +52,11 @@ from deerflow.config.extensions_config import (
     extensions_config_write_lock,
     get_extensions_config,
     read_raw_extensions_config,
+    read_written_extensions_config_signature,
     reload_extensions_config,
     set_raw_skill_enabled,
     validate_raw_extensions_config,
 )
-from deerflow.config.file_signature import read_config_with_signature
 from deerflow.config.paths import get_paths
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
@@ -1601,10 +1601,12 @@ class DeerFlowClient:
                     if os.fspath(config_path.resolve()) != os.fspath(target):
                         raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
                     reconciling = True
-                    _, signature = read_config_with_signature(target)
-                    reloaded = reload_extensions_config()
+                    reload_extensions_config()
+                    signature = read_written_extensions_config_signature(target, config_data)
                     if os.fspath(config_path.resolve()) != os.fspath(target):
                         raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
+                    if signature is None:
+                        raise RuntimeError("Extensions config changed during the update. Retry against the current file.")
                     pending = prepare_mcp_reconciliation(candidate, config_path=config_path, config_signature=signature)
                 except Exception as exc:
                     try:
@@ -1634,7 +1636,7 @@ class DeerFlowClient:
                         # skills are enabled, even though we wrote the MCP map.
                         self._invalidate_skill_cache()
                     self.reset_agent()
-        return {"mcp_servers": {name: server.model_dump() for name, server in reloaded.mcp_servers.items()}}
+        return {"mcp_servers": {name: server.model_dump() for name, server in candidate.mcp_servers.items()}}
 
     # ------------------------------------------------------------------
     # Public API — skills management

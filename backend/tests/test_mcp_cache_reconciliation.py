@@ -3031,3 +3031,92 @@ async def test_metadata_change_reuses_b_and_keeps_a_session(reconciler, monkeypa
     assert _entry(pool, "A")[0] is session_a
     assert log["created"]["cmd-A"] == 1  # A's stdio process was not respawned
     assert session_pool_module.get_session_pool() is pool
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_publication", [False, True], ids=["before-publish", "in-place-sync"])
+async def test_gateway_config_write_failure_fences_only_if_publication_started(reconciler, monkeypatch, tmp_path, during_publication):
+    import errno
+    import os
+
+    cfg = tmp_path / "extensions_config.json"
+    pool = MCPSessionPool()
+    session_pool_module._pool = pool
+    log = _session_log()
+    await _initialize(monkeypatch, cfg, {"old": _stdio("cmd-A")}, log)
+    binding = _binding(pool, "old")
+    original = cfg.stat()
+    close_lock_states = []
+    real_fsync = os.fsync
+    real_close = pool.close_all_sync
+
+    def fail_replace(source, destination):
+        assert Path(destination) == cfg
+        error = errno.EBUSY if during_publication else errno.EACCES
+        raise OSError(error, "simulated replacement error")
+
+    def fail_live_fsync(fd):
+        if during_publication and os.path.samestat(os.fstat(fd), original):
+            raise OSError(errno.EIO, "simulated in-place sync error")
+        real_fsync(fd)
+
+    def record_close():
+        close_lock_states.append(extensions_config_write_lock.locked())
+        real_close()
+
+    async def admin(_request, **_kwargs):
+        return None
+
+    monkeypatch.setattr(mcp_router, "require_admin_user", admin)
+    monkeypatch.setattr(pool, "close_all_sync", record_close)
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", fail_replace)
+        fault.setattr(os, "fsync", fail_live_fsync)
+        with pytest.raises(HTTPException) as exc:
+            await mcp_router.update_mcp_server_state(
+                request=None,
+                body=McpServerStateUpdateRequest(server_name="old", enabled=False),
+            )
+
+    assert exc.value.status_code == 500
+    assert json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["old"]["enabled"] is not during_publication
+    assert close_lock_states == ([False] if during_publication else [])
+    assert pool._binding_is_current(binding) is not during_publication
+    if during_publication:
+        await _wait_until(lambda: log["exited"].get("cmd-A") == 1)
+        assert "may have changed" in exc.value.detail
+
+
+@pytest.mark.asyncio
+async def test_gateway_config_write_rejects_competing_save_to_same_path(reconciler, monkeypatch, tmp_path):
+    cfg = tmp_path / "extensions_config.json"
+    pool = MCPSessionPool()
+    session_pool_module._pool = pool
+    log = _session_log()
+    await _initialize(monkeypatch, cfg, {"old": _stdio("cmd-A")}, log)
+    binding = _binding(pool, "old")
+    competing = {"mcpServers": {"replacement": _stdio("cmd-B")}}
+    prune_calls = []
+
+    def publish_then_replace(path, data, **kwargs):
+        atomic_write_extensions_config(path, data, **kwargs)
+        atomic_write_extensions_config(path, competing)
+
+    async def admin(_request, **_kwargs):
+        return None
+
+    monkeypatch.setattr(mcp_router, "require_admin_user", admin)
+    monkeypatch.setattr(mcp_router, "atomic_write_extensions_config", publish_then_replace)
+    monkeypatch.setattr(mcp_router, "forget_unconfigured_mcp_oauth_tokens", lambda *args: prune_calls.append(args))
+
+    with pytest.raises(HTTPException) as exc:
+        await mcp_router.update_mcp_server_state(
+            request=None,
+            body=McpServerStateUpdateRequest(server_name="old", enabled=False),
+        )
+
+    assert exc.value.status_code == 409
+    assert json.loads(cfg.read_text(encoding="utf-8")) == competing
+    assert prune_calls == []
+    assert not pool._binding_is_current(binding)
+    assert [tool.name for tool in await asyncio.to_thread(cache_module.get_cached_mcp_tools)] == ["replacement"]

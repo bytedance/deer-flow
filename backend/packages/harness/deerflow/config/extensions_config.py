@@ -866,6 +866,10 @@ def _fsync_directory_best_effort(directory: Path) -> None:
             logger.debug("Could not close extensions config directory: %s", directory, exc_info=True)
 
 
+class ExtensionsConfigWriteUncertainError(OSError):
+    """An in-place write failed after opening and truncating the live file."""
+
+
 def _overwrite_in_place(target_path: Path, source_path: Path) -> None:
     """Copy *source_path* onto *target_path* without unlinking the destination inode.
 
@@ -875,10 +879,14 @@ def _overwrite_in_place(target_path: Path, source_path: Path) -> None:
     this path when the atomic route is impossible.
     """
     payload = source_path.read_bytes()
-    with open(target_path, "wb") as target_file:
-        target_file.write(payload)
-        target_file.flush()
-        os.fsync(target_file.fileno())
+    target_file = target_path.open("wb")
+    try:
+        with target_file:
+            target_file.write(payload)
+            target_file.flush()
+            os.fsync(target_file.fileno())
+    except OSError as exc:
+        raise ExtensionsConfigWriteUncertainError(exc.errno, "Extensions config may have changed during the in-place write", target_path) from exc
 
 
 def _log_non_atomic_fallback(target_path: Path) -> None:
@@ -980,6 +988,14 @@ def read_raw_extensions_config(path: Path) -> dict[str, Any]:
     if not isinstance(raw_data, dict):
         raise ValueError("Extensions configuration must be a JSON object")
     return raw_data
+
+
+def read_written_extensions_config_signature(path: Path, expected: dict[str, Any]) -> ConfigSignature | None:
+    """Verify the saved document and return the signature of those exact bytes."""
+    data, signature = read_config_with_signature(path)
+    # Ignore whitespace while preserving declaration order, which affects MCP
+    # tool precedence, and the JSON types of raw values.
+    return signature if json.dumps(json.loads(data)) == json.dumps(expected) else None
 
 
 def validate_raw_extensions_config(raw_data: dict[str, Any]) -> ExtensionsConfig:

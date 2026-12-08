@@ -584,6 +584,8 @@ The saved definition records the installation ID and its personal owner.
 If the deployment catalog cannot be loaded, saved personal bindings can still
 resolve for their owner. A readable deployment catalog retains precedence when
 a deployment server name matches a personal runtime server name.
+Only selected and enabled personal installations can require the optional
+MCP task service during tool discovery.
 Removing or disabling an installation withholds its tools. A matching ID in
 another scope or a matching legacy alias cannot replace it.
 Batch retries keep the saved selection and ownership and use the batch owner's

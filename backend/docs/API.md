@@ -997,6 +997,11 @@ only use allowed executable names for `command` (default: `npx`, `uvx`). Set
 `DEER_FLOW_MCP_STDIO_COMMAND_ALLOWLIST` to a comma-separated list when a
 deployment needs additional trusted launchers.
 
+If a competing save changes the configuration during the update, the request
+returns `409 Conflict`. Read the current configuration before retrying. A
+failed write to a single-file bind mount can leave changed bytes. The Gateway
+retires its local MCP cache and sessions and returns `500` with that uncertainty.
+
 **Request Body:**
 ```json
 {

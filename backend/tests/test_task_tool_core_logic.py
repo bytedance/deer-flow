@@ -1379,6 +1379,7 @@ async def test_ordinary_managed_subagent_uses_selected_catalog(tmp_path, monkeyp
                 **connection,
                 "enabled": True,
                 "capability": {"id": "unselected-catalog"},
+                "task_toolsets": [{"name": "reports", "submit_tool": "submit_report", "status_tool": "status_report", "cancel_tool": "cancel_report"}],
                 "args": [str(server), "unselected-record", str(startup["unselected"])],
             }
         path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")

@@ -1877,6 +1877,7 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
                     **connection,
                     "enabled": False,
                     "args": [str(server), str(tmp_path / "disabled-personal-calls.txt")],
+                    "task_toolsets": [{"name": "reports", "submit_tool": "submit_report", "status_tool": "status_report", "cancel_tool": "cancel_report"}],
                 }
             path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
             if owner == "user-1":

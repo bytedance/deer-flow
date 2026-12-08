@@ -1440,16 +1440,12 @@ async def _resolve_discovery_config(
         return extensions_config
 
     from deerflow.mcp.personal_access import authorized_personal_config
-    from deerflow.mcp.tasks.runtime import is_mcp_task_runtime_available
     from deerflow.mcp.user_config import load_user_mcp_config
 
     current = await asyncio.to_thread(load_user_mcp_config, personal_user_id)
     if current != extensions_config:
         raise McpTaskConfigurationError("Personal MCP configuration changed during discovery; retry the run")
-    extensions_config = current = await authorized_personal_config(personal_user_id, current)
-    if any(server.task_toolsets for server in current.mcp_servers.values()) and not is_mcp_task_runtime_available():
-        raise McpTaskConfigurationError("Personal MCP task toolsets require the platform's durable task runtime")
-    return extensions_config
+    return await authorized_personal_config(personal_user_id, current)
 
 
 def _prepare_server_discovery(
@@ -1476,6 +1472,12 @@ def _prepare_server_discovery(
                 sorted(set(server_names)),
             )
         return None
+
+    if personal_user_id is not None and any(all_enabled[name].task_toolsets for name in selected_names):
+        from deerflow.mcp.tasks.runtime import is_mcp_task_runtime_available
+
+        if not is_mcp_task_runtime_available():
+            raise McpTaskConfigurationError("Personal MCP task toolsets require the platform's durable task runtime")
 
     selected_view = extensions_config.model_copy(
         update={"mcp_servers": {name: all_enabled[name] for name in selected_names}},
