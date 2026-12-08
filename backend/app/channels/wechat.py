@@ -384,7 +384,6 @@ class WechatChannel(Channel):
 
     async def stop(self) -> None:
         self._running = False
-        self._client_generation += 1
         self.bus.unsubscribe_outbound(self._on_outbound)
 
         if self._poll_task:
@@ -1072,17 +1071,15 @@ class WechatChannel(Channel):
         return data if isinstance(data, dict) else {}
 
     async def _ensure_client(self) -> httpx.AsyncClient:
-        client = self._client
-        if client is not None and not getattr(client, "is_closed", False):
-            return client
+        if self._client is not None:
+            return self._client
 
         generation = self._client_generation
         async with self._client_lock:
             if self._client_generation != generation:
                 raise ChannelUnavailable("WeChat channel was stopped while initializing HTTP client")
-            client = self._client
-            if client is not None and not getattr(client, "is_closed", False):
-                return client
+            if self._client is not None:
+                return self._client
             # Load TLS trust off the shared event loop before constructing the
             # client so cancellation or a concurrent stop() cannot leak handles.
             verify = await asyncio.to_thread(httpx.create_ssl_context)

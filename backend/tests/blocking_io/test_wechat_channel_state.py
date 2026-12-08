@@ -24,9 +24,9 @@ Gateway asyncio loop:
    shared ``httpx.AsyncClient``. Building it synchronously loads the CA trust
    bundle via ``ssl.create_default_context`` on the event loop; ``_ensure_client``
    must load TLS trust off-loop via ``httpx.create_ssl_context()``, deduplicate
-   concurrent initialization, rebuild closed clients, and leak no client on
-   cancellation or concurrent ``stop()``. TLS anchors record the thread identity
-   of ``ssl.create_default_context`` explicitly because Blockbuster cannot
+   concurrent initialization, and leak no client on cancellation or concurrent
+   ``stop()``. TLS anchors record the thread identity of
+   ``ssl.create_default_context`` explicitly because Blockbuster cannot
    intercept the native OpenSSL loader call.
 
 If any filesystem/MIME work regresses back onto the event loop, the strict
@@ -385,40 +385,6 @@ async def test_wechat_http_client_loads_tls_off_loop(
     assert channel._client is None
     assert len(context_threads) >= 1
     assert loop_thread not in context_threads, f"TLS context loaded on event loop thread in case={case}"
-
-
-async def test_wechat_ensure_client_rebuilds_closed_client_off_loop(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``_ensure_client`` must rebuild a closed ``httpx.AsyncClient`` with off-loop TLS."""
-    loop_thread = threading.get_ident()
-    original_create_context = ssl.create_default_context
-    context_threads: list[int] = []
-
-    def record_context(*args, **kwargs):
-        context_threads.append(threading.get_ident())
-        return original_create_context(*args, **kwargs)
-
-    monkeypatch.setattr(ssl, "create_default_context", record_context)
-
-    channel = WechatChannel(bus=MessageBus(), config={"bot_token": "test-token", "state_dir": str(tmp_path)})
-    rebuilt: httpx.AsyncClient | None = None
-    try:
-        first = await channel._ensure_client()
-        await first.aclose()
-        assert first.is_closed
-
-        rebuilt = await channel._ensure_client()
-        assert rebuilt is not first
-        assert not rebuilt.is_closed
-        assert len(context_threads) >= 2
-        assert loop_thread not in context_threads
-    finally:
-        await channel.stop()
-
-    assert rebuilt is not None and rebuilt.is_closed
-    assert channel._client is None
 
 
 async def test_wechat_concurrent_ensure_client_constructs_single_client_off_loop(
