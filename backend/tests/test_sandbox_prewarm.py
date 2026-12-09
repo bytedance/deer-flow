@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -88,6 +93,60 @@ def start(rt):
 @pytest.mark.parametrize("text", ["https://example.com/path/file.py", "https://example.com", "Python is useful", "git is a version control tool", "Please compare read/write behavior", "API/TUI", "Error: why is this phrasing confusing?"])
 def test_non_execution_text_does_not_speculate(text):
     assert not prewarm.should_prewarm_sandbox({"messages": [HumanMessage(content=text)]})
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # A command or traceback line still counts after blank lines and with
+        # leading whitespace other than spaces, such as full-width spaces.
+        ("\n\n  pytest tests", True),
+        ("Output:\r\n\r\n  $ ls -la", True),
+        ('\n\n  File "app.py", line 3, in <module>', True),
+        ("运行结果\n\u3000\u3000pytest tests", True),
+        # Removing a URL keeps the text before its scheme and after a word boundary.
+        ("$ --http://x", True),
+        ("-https://example.com(/var/log", False),
+        ("éhttps://example.com(/var/log", True),
+    ],
+)
+def test_signal_scan_keeps_its_matches(text, expected):
+    assert prewarm.should_prewarm_sandbox({"messages": [HumanMessage(content=text)]}) is expected
+
+
+def test_signal_scan_stays_linear_on_long_runs():
+    # The scan runs on the event loop before every model call, whether or not
+    # prewarm is enabled. Each input here is at most 200 KB.
+    inputs = {
+        "blank lines": ("Please look\n" + "\n" * 100_000 + "thanks", False),
+        "empty spreadsheet rows": ("\t\t\t\n" * 25_000, False),
+        "CRLF blank lines": ("\r\n" * 50_000 + "x", False),
+        "dotted run": ("a." * 100_000, False),
+        "command after blank lines": ("\n" * 100_000 + "  pytest tests", True),
+        "traceback after blank lines": ("\n" * 100_000 + '  File "x.py", line 3', True),
+    }
+    env = os.environ.copy()
+    harness = Path(__file__).resolve().parents[1] / "packages" / "harness"
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(harness), env.get("PYTHONPATH", ""))))
+    script = """
+import json, sys, time
+from langchain_core.messages import HumanMessage
+from deerflow.sandbox.prewarm import should_prewarm_sandbox
+results = {}
+for name, (text, _) in json.load(sys.stdin).items():
+    started = time.perf_counter()
+    found = should_prewarm_sandbox({"messages": [HumanMessage(content=text)]})
+    results[name] = [found, time.perf_counter() - started]
+print(json.dumps(results))
+"""
+
+    # A subprocess deadline stops a quadratic scan instead of hanging the run.
+    result = subprocess.run([sys.executable, "-c", script], input=json.dumps(inputs), env=env, capture_output=True, text=True, timeout=60, check=False)
+
+    assert result.returncode == 0, result.stderr
+    for name, (found, elapsed) in json.loads(result.stdout).items():
+        assert found is inputs[name][1], name
+        assert elapsed < 1.0, (name, elapsed)
 
 
 @pytest.mark.anyio
