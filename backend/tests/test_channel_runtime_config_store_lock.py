@@ -180,6 +180,31 @@ def test_file_lock_creates_the_sidecar_byte_on_the_windows_fallback(tmp_path, mo
     assert (tmp_path / ".runtime-config.json.lock").read_bytes() == b"\0"
 
 
+def test_file_lock_waits_when_a_peer_seeds_and_locks_the_byte_first(tmp_path, monkeypatch) -> None:
+    fake = _ContendedFakeMsvcrt(fail_times=1, error_number=errno.EACCES)
+    monkeypatch.setattr(runtime_config_store, "fcntl", None)
+    monkeypatch.setattr(runtime_config_store, "msvcrt", fake, raising=False)
+    sleeps = []
+    monkeypatch.setattr(runtime_config_store, "time", SimpleNamespace(sleep=sleeps.append))
+    original_write = os.write
+    seed_attempted = False
+
+    def peer_seeds_first(fd, payload):
+        nonlocal seed_attempted
+        seed_attempted = True
+        assert original_write(fd, payload) == 1
+        raise PermissionError(errno.EACCES, "peer locked the seeded byte")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "write", peer_seeds_first)
+        with _runtime_config_file_lock(tmp_path / "runtime-config.json"):
+            assert fake.attempts == [fake.LK_NBLCK, fake.LK_NBLCK]
+
+    assert fake.unlocked == 1
+    assert sleeps == [0.2]
+    assert seed_attempted
+
+
 def test_file_lock_posix_branch_still_flocks(tmp_path, monkeypatch) -> None:
     """The POSIX branch keeps using ``fcntl.flock`` unchanged."""
 
@@ -247,3 +272,11 @@ def test_save_serializes_with_a_peer_holding_the_real_lock(tmp_path) -> None:
 
     holder.join(timeout=5)
     assert ChannelRuntimeConfigStore(store_path).get_provider_config("telegram") == TELEGRAM
+
+
+@pytest.mark.parametrize("name_length", [240, 255])
+def test_save_accepts_long_runtime_config_name(tmp_path, name_length):
+    path = tmp_path / ("a" * (name_length - len(".json")) + ".json")
+    path.write_text("{}", encoding="utf-8")
+    ChannelRuntimeConfigStore(path).set_provider_config("telegram", TELEGRAM)
+    assert ChannelRuntimeConfigStore(path).load_all() == {"telegram": TELEGRAM}

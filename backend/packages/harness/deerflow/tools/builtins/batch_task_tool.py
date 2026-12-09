@@ -265,11 +265,18 @@ async def batch_task(
     run_id = context.get("run_id")
     identity = json.dumps((str(thread_id), context.get(THREAD_INCARNATION_CONTEXT_KEY), dispatch.id, tool_call_id), separators=(",", ":"))
     submission_key = BATCH_SUBMISSION_KEY_PREFIX + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    config_snapshot = asdict(config)
+    # Older workers unpack this mapping directly into SubagentConfig.
+    config_snapshot.pop("mcp_plugins")
+    config_snapshot.pop("mcp_deployment_only")
+    config_snapshot.pop("mcp_personal_bindings")
+    config_snapshot["prompt_overlay"] = config.prompt_overlay.model_dump()
     execution_spec = {
-        "subagent_config": {**asdict(config), "prompt_overlay": config.prompt_overlay.model_dump()},
+        "subagent_config": config_snapshot,
         "parent_model": metadata.get("model_name"),
         "tool_groups": metadata.get("tool_groups"),
-        "mcp_plugins": metadata.get("mcp_plugins"),
+        # Freeze the effective selection so a retry does not re-read the registry.
+        "mcp_plugins": config.mcp_plugins if config.mcp_plugins is not None else metadata.get("mcp_plugins"),
         "user_role": context.get("user_role"),
         "oauth_provider": context.get("oauth_provider"),
         "oauth_id": context.get("oauth_id"),
@@ -277,6 +284,13 @@ async def batch_task(
         "is_internal": context.get("is_internal") is True,
         "authz_attributes": normalize_authz_attributes(context.get("authz_attributes")),
     }
+    if config.mcp_deployment_only:
+        execution_spec["mcp_deployment_only"] = True
+    if config.mcp_personal_bindings:
+        execution_spec["mcp_personal_bindings"] = config.mcp_personal_bindings
+        # A worker that only knows deployment bindings must never resolve a
+        # personal ID in the deployment catalog, even after a catalog change.
+        execution_spec["mcp_plugins"] = [identity for identity in config.mcp_plugins or [] if identity not in config.mcp_personal_bindings]
     if THREAD_INCARNATION_CONTEXT_KEY in context:
         execution_spec[THREAD_INCARNATION_CONTEXT_KEY] = context[THREAD_INCARNATION_CONTEXT_KEY]
     # The lead's skill view of the thread sandbox and the projection revision

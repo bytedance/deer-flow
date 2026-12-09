@@ -1037,7 +1037,15 @@ async def test_startup_sweep_removes_published_queue_stage_after_delete_failure(
     inputs_url = f"/api/threads/{thread}/runs/{initial.run_id}/inputs"
     remove = run_input_files.shutil.rmtree
     failed_deletions = []
+    followup = asyncio.get_running_loop().create_future()
+    release_followup = asyncio.Event()
 
+    async def pause_followup(prompt, runtime):
+        if prompt == "read screenshot":
+            followup.set_result(runtime.context["run_id"])
+            await release_followup.wait()
+
+    state.present_worker_report = pause_followup
     try:
         await asyncio.wait_for(entered.wait(), 5)
         (await _submit_screenshot(client, inputs_url, "attachment", "read screenshot", screenshot)).raise_for_status()
@@ -1052,24 +1060,29 @@ async def test_startup_sweep_removes_published_queue_stage_after_delete_failure(
         with monkeypatch.context() as publish_patch:
             publish_patch.setattr(run_input_files.shutil, "rmtree", fail_stage_removal)
             state.release_worker.set()
-            source = await state.run_manager.get(initial.run_id, user_id=owner)
-            await asyncio.wait_for(asyncio.shield(source.task), 5)
+            followup_id = await asyncio.wait_for(followup, 5)
+
+        assert len(failed_deletions) == 1
+        (receipt,) = (await client.get(f"/api/threads/{thread}/inputs")).raise_for_status().json()["items"]
+        assert receipt["status"] == "applied"
+        assert receipt["files"] == [{"filename": "screenshot.png", "size": len(screenshot)}]
+        upload = paths.sandbox_uploads_dir(thread, user_id=owner) / "screenshot.png"
+        assert upload.read_bytes() == screenshot
+        upload.unlink()
+        assert (stage / "0").read_bytes() == screenshot
+        old = (datetime.now(UTC) - timedelta(days=7)).timestamp()
+        os.utime(stage, (old, old))
+
+        assert (await runs.get(thread_id=thread, run_id=followup_id)).status == "running"
+        assert await cleanup_abandoned_queued_uploads(state.run_store, paths) == 0
+        assert (stage / "0").read_bytes() == screenshot
+        release_followup.set()
+        assert (await runs.wait(thread_id=thread, run_id=followup_id, timeout=5)).status == "success"
+        assert await cleanup_abandoned_queued_uploads(state.run_store, paths) == 1
+        assert not stage.exists()
     finally:
         state.release_worker.set()
-
-    assert len(failed_deletions) == 1
-    (receipt,) = (await client.get(f"/api/threads/{thread}/inputs")).raise_for_status().json()["items"]
-    assert receipt["status"] == "applied"
-    assert receipt["files"] == [{"filename": "screenshot.png", "size": len(screenshot)}]
-    upload = paths.sandbox_uploads_dir(thread, user_id=owner) / "screenshot.png"
-    assert upload.read_bytes() == screenshot
-    upload.unlink()
-    assert (stage / "0").read_bytes() == screenshot
-    old = (datetime.now(UTC) - timedelta(days=7)).timestamp()
-    os.utime(stage, (old, old))
-
-    assert await cleanup_abandoned_queued_uploads(state.run_store, paths) == 1
-    assert not stage.exists()
+        release_followup.set()
 
 
 @pytest.mark.asyncio

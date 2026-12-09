@@ -186,6 +186,21 @@ the scopes and permissions below.
 
 A denied scope answers `403` with `Permission denied: <scope>`. The user
 profile (`/api/user-profile`), agent import and export stay session-only.
+Managed subagent creates and updates accept `mcp_plugins`. On update, omitting
+the field keeps its saved value. Use `null` to inherit the lead selection,
+`[]` to select no MCP installations, or a list of installation IDs from
+`GET /api/capabilities/installations/mcp?scope=all`. A list can combine the
+deployment catalog with the authenticated administrator's personal catalog.
+If both catalogs contain the ID, the deployment entry takes precedence.
+A personal binding applies only when the run owner owns that installation.
+Disabled installations can be saved and contribute tools only while enabled.
+Unknown or ambiguous installation IDs return HTTP 422 when submitted. Browser OAuth
+installations are lead-only and also return HTTP 422 when selected. Unrelated
+updates retain existing references, including removed installations.
+`GET /api/subagents` reports the selection visible to the caller in `mcp_plugins`.
+Personal IDs appear only to their owners. Explicit overrides appear in
+`config_overrides.mcp_plugins`, including `null` for lead inheritance.
+
 `subagents:write` is the only scope that carries admin capability, and only on
 the three managed-subagent write routes: an admin's token holding it still
 gets `403` on every other admin route.
@@ -982,6 +997,11 @@ only use allowed executable names for `command` (default: `npx`, `uvx`). Set
 `DEER_FLOW_MCP_STDIO_COMMAND_ALLOWLIST` to a comma-separated list when a
 deployment needs additional trusted launchers.
 
+If a competing save changes the configuration during the update, the request
+returns `409 Conflict`. Read the current configuration before retrying. A
+failed write to a single-file bind mount can leave changed bytes. The Gateway
+retires its local MCP cache and sessions and returns `500` with that uncertainty.
+
 **Request Body:**
 ```json
 {
@@ -1104,6 +1124,17 @@ All targeted mutations return the full masked MCP configuration. Before any
 write, the Gateway resolves environment variables in a copy and validates the
 same expanded document the runtime will load while persisting the original raw
 placeholders.
+
+If the configured file moves during a mutation, the Gateway returns HTTP 409.
+The previous target may already contain the update. In that case, the Gateway
+retires its cached MCP tools and pooled sessions before returning the conflict.
+Retry against the current configuration. Removed servers lose their stored
+OAuth tokens when the committed snapshot still backs the configured path.
+
+Personal MCP mutations under `/api/mcp/personal/config` follow the same
+confirmation rule before pruning stored tokens for that owner. If a file I/O
+error happens after publication starts, a request can fail even when the change
+was saved. Read the current personal configuration before retrying.
 
 #### Runtime MCP Agent Grants
 
@@ -1250,6 +1281,11 @@ Requires an authenticated admin session.
   "editable": false
 }
 ```
+
+If a shared skill toggle reports a file I/O error after publication starts,
+the change may already be saved. The Gateway signals peers using the affected
+file to reload their skills caches. If the active configuration changes during
+the update, the Gateway returns `409`. Read the current state before retrying.
 
 #### Install Skill
 

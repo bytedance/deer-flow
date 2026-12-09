@@ -806,9 +806,70 @@ cannot decrypt read as not configured. The first start after the upgrade
 imports an existing `{DEER_FLOW_HOME}/channels/runtime-config.json` (a
 provider already in the table keeps its row) and then deletes the plaintext
 file, so a downgrade to a build without the table must re-enter UI-configured
-bots. With `database.backend: memory` that file (mode `0600`, saves under an
-advisory sidecar lock) remains the store; use it only where the DeerFlow data
-directory is already trusted as secret storage. WeChat QR login auth state
+bots. For a symlinked config, the import removes the plaintext destination
+and preserves the configured symlink. After acquiring the JSON writer lock,
+the importer checks which destination the link selects and retries on the new
+destination if it changed. The import holds that lock through cleanup. If
+the destination changes while SQL waits to write, the importer checks it
+again before committing and retries against the selected file. If another
+program changes the selection after the SQL commit or replaces the
+imported file without using the lock, cleanup keeps the affected file. Review it
+before restarting the Gateway since existing SQL rows take precedence on
+later imports. A readable legacy file that cannot be locked can seed SQL and
+stays on disk for manual cleanup. If the legacy path cannot be resolved or
+read, startup logs a warning, keeps the entry for repair, and uses the providers
+already in SQL. Startup sweeps stale credential staging
+files beside both the symlink and its destination. With `database.backend: memory` that file (mode `0600`, saves under an
+advisory sidecar lock) remains the store. Use it only where the DeerFlow data
+directory is already trusted as secret storage. If this path cannot be resolved
+or read, startup logs a warning and continues using the YAML configuration.
+A missing destination directory is created on the first write. With the JSON
+backend, the Gateway publishes the provider change before starting or stopping
+its transport or revoking its connections. A failed publication returns `503`
+before those operations run. If a later transport or repository step fails, the
+Gateway attempts to restore the previous provider settings while it still owns
+the published revision. If startup failed after an instance connected, the
+Gateway must finish stopping that instance before restoring the previous
+transport. If the instance still cannot stop, the update returns `503` and
+the next readiness check can retry cleanup, including after the first setup
+rolled back to an unconfigured provider. A competing file update takes
+precedence. If recovery restores the active settings but encounters a
+conflict on a retired file, the
+Gateway reconciles the active transport and reports the retired file conflict
+with `503`. A newer active provider block can also drive transport
+reconciliation while the Gateway reports the conflict. If the selected
+snapshot cannot be read after a failed operation, the store keeps its last
+cached settings. After a completed transport and binding change, the store
+retains the applied provider settings when the file cannot be read back.
+In a single Gateway, a readiness check waits for pending changes to its own
+provider. Slow transport readiness does not block settings changes for another
+provider. JSON writers still serialize publication and recovery so each writer
+can verify ownership of its file revision.
+Check the Gateway logs, repair the storage or
+transport, and retry the intended operation. A Gateway crash between the file
+write and the live operations can leave the file ahead of the transport or
+connection records.
+
+For a symlinked runtime config, keep its destination directory writable. An update checks the destination
+after acquiring its sidecar lock and again before acknowledging the operation.
+If the link changed, the update reloads the live file under its own lock and
+applies the provider change there, including resolving masked fields against
+that file. If the destination keeps changing, the Gateway stops retrying,
+attempts to restore its provisional writes, and reports a conflict with
+`503`. If the selection changes while the transport operation runs, the
+Gateway checks the effective configuration and reports a conflict with `503`
+when the active settings differ. A completed connection revocation stays in
+effect. A newly selected file that is unreadable or invalid is preserved and
+the update fails.
+Every provider entry must be a JSON object. A malformed entry prevents saves,
+disconnects and removals until the file is repaired.
+
+Stop older JSON store writers before upgrading or rolling back a symlinked
+runtime config. An older writer replaces the symlink itself on save. Other
+older writers may still be queued on the former destination's lock while
+new writes use the replacement file's lock. To rotate the link without
+changing the retired file, pause writes during the switch.
+WeChat QR login auth state
 follows the local-runtime model and may persist a QR-derived bot token in the
 channel state directory.
 

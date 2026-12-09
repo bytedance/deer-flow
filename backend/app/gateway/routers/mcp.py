@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import errno
 import json
 import logging
 import os
@@ -19,15 +20,18 @@ from app.gateway.secret_masking import MASKED_VALUE, mask_secret_values, normali
 from deerflow.config.extensions_config import (
     MCP_CODE_INJECTING_ENV_VARS,
     ExtensionsConfig,
+    ExtensionsConfigWriteUncertainError,
     McpRoutingConfig,
     McpTaskToolsetConfig,
     McpToolOverride,
+    active_mcp_servers_key,
     atomic_write_extensions_config,
     extensions_config_file_lock,
     extensions_config_write_lock,
     get_extensions_config,
     normalize_mcp_transport_alias,
     read_raw_extensions_config,
+    read_written_extensions_config_signature,
     reload_extensions_config,
     validate_mcp_credential_env_var,
     validate_raw_extensions_config,
@@ -1169,8 +1173,10 @@ def _validate_extensions_config_candidate(raw_data: dict, *, check_installation_
         candidate = validate_raw_extensions_config(raw_data)
     except ValidationError as exc:
         _raise_invalid_mcp_configuration(_validation_error_summary(exc), cause=exc)
-    if check_installation_ids and ambiguous_installation_ids(_raw_mcp_servers(raw_data)):
-        _raise_invalid_mcp_configuration("Duplicate MCP installation IDs; remove conflicting entries or assign unique capability IDs in the deployment configuration")
+    if check_installation_ids:
+        legacy_ids = {name: server.legacy_installation_id for name, server in candidate.mcp_servers.items() if server.legacy_installation_id is not None}
+        if ambiguous_installation_ids(_raw_mcp_servers(raw_data), legacy_ids=legacy_ids):
+            _raise_invalid_mcp_configuration("Duplicate MCP installation IDs; remove conflicting entries or assign unique capability IDs in the deployment configuration")
     try:
         validate_mcp_task_config_snapshot(candidate)
     except McpTaskConfigurationError as exc:
@@ -1179,17 +1185,18 @@ def _validate_extensions_config_candidate(raw_data: dict, *, check_installation_
 
 
 class _McpCommittedReconciliationError(RuntimeError):
-    """A committed config could not install its local binding fence."""
+    """A published or uncertain write has a detached pool that needs teardown."""
 
-    def __init__(self, pending: McpReconciliationPending) -> None:
-        super().__init__("MCP configuration was saved, but local cache reconciliation failed")
+    def __init__(self, pending: McpReconciliationPending, *, write_uncertain: bool = False) -> None:
+        super().__init__("MCP configuration may have changed during the failed write" if write_uncertain else "MCP configuration was saved, but local cache reconciliation failed")
         self.pending = pending
 
 
 def _commit_mcp_config_write(
-    config_path: Path,
+    target: Path,
     raw_data: dict,
     *,
+    configured_path: Path,
     previous_raw: dict,
     check_installation_ids: bool = True,
 ) -> McpReconciliationPending:
@@ -1210,17 +1217,47 @@ def _commit_mcp_config_write(
     raw_data[LIFECYCLE_KEY] = plan_mcp_lifecycle(previous_raw, raw_data, candidate_config=candidate)
     # Re-parse so the committed fence sees the ledger we just wrote.
     candidate = validate_raw_extensions_config(raw_data)
-    atomic_write_extensions_config(config_path, raw_data)
-    # Disabled servers keep their stored OAuth tokens; removed ones cannot use them again.
-    forget_unconfigured_mcp_oauth_tokens(None, candidate.mcp_servers.keys())
+    if os.fspath(configured_path.resolve()) != os.fspath(target):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.")
+    uncertain_write = None
     try:
+        atomic_write_extensions_config(target, raw_data, follow_symlinks=False)
+    except ExtensionsConfigWriteUncertainError as exc:
+        uncertain_write = exc
+    except OSError as exc:
+        if exc.errno != errno.ESTALE:
+            raise
+        raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.") from exc
+    reading_saved_config = uncertain_write is not None
+    try:
+        if uncertain_write is not None:
+            raise uncertain_write
+        if os.fspath(configured_path.resolve()) != os.fspath(target):
+            raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.")
+        reading_saved_config = True
         reload_extensions_config()
-        return prepare_mcp_reconciliation(candidate, config_path=config_path)
+        signature = read_written_extensions_config_signature(target, raw_data)
+        if os.fspath(configured_path.resolve()) != os.fspath(target):
+            raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.")
+        if signature is None:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config changed during the update. Retry against the current file.")
+        reading_saved_config = False
+        # Disabled servers keep their stored OAuth tokens; removed ones cannot use them again.
+        forget_unconfigured_mcp_oauth_tokens(None, candidate.mcp_servers.keys())
+        return prepare_mcp_reconciliation(candidate, config_path=configured_path, config_signature=signature)
     except Exception as exc:
-        # The file is already committed. Detach local state under the cache
-        # condition here; the worker's outer drained wrapper closes the pool
-        # after this critical section has released the config locks.
-        raise _McpCommittedReconciliationError(fail_mcp_reconciliation(exc)) from exc
+        # Detach under the config locks and let the drained wrapper close the pool.
+        pending = fail_mcp_reconciliation(exc)
+        if reading_saved_config:
+            # A failed reread must not preserve a removed connection's tokens.
+            # Confirm the committed snapshot still backs the configured path
+            # before pruning, so a rotated target keeps its valid tokens.
+            try:
+                if read_written_extensions_config_signature(target, raw_data) is not None and os.fspath(configured_path.resolve()) == os.fspath(target):
+                    forget_unconfigured_mcp_oauth_tokens(None, candidate.mcp_servers.keys())
+            except Exception as cleanup_error:
+                logger.warning("Failed to clean up MCP OAuth tokens after a config update error (%s)", type(cleanup_error).__name__)
+        raise _McpCommittedReconciliationError(pending, write_uncertain=uncertain_write is not None) from exc
 
 
 async def _run_drained_mcp_apply[**P, T](action: str, apply: Callable[P, T], /, *args: P.args) -> T:
@@ -1241,10 +1278,15 @@ async def _run_drained_mcp_apply[**P, T](action: str, apply: Callable[P, T], /, 
             # The write landed, but local state was only detached. Finish the
             # conservative teardown outside the config locks, then report the
             # uncertain outcome instead of returning success.
-            await asyncio.to_thread(finish_mcp_reconciliation, exc.pending)
+            try:
+                await asyncio.to_thread(finish_mcp_reconciliation, exc.pending)
+            except Exception as teardown_error:
+                logger.warning("Failed to close retired MCP sessions after a config update error (%s)", type(teardown_error).__name__)
+            if isinstance(exc.__cause__, HTTPException):
+                raise exc.__cause__ from None
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=("MCP configuration was saved, but local cache reconciliation failed; retry or restart DeerFlow before relying on the changed server."),
+                detail=f"{exc}; retry or restart DeerFlow before relying on the changed server.",
             ) from exc
 
     return await await_drained(_apply_and_finish())
@@ -1266,19 +1308,19 @@ def _apply_mcp_config_update(body: McpConfigUpdateRequest) -> dict:
         config_path = ExtensionsConfig.default_config_path()
         logger.info(f"No existing extensions config found. Creating new config at: {config_path}")
 
-    with extensions_config_write_lock, extensions_config_file_lock(config_path):
+    with extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
         # Load raw (un-resolved) JSON from disk to use as the merge source.
         # This preserves $VAR placeholders in env values and top-level keys
         # like mcpInterceptors that would otherwise be lost.
-        raw_data = _load_raw_extensions_config(config_path, create=True)
+        raw_data = _load_raw_extensions_config(target, create=True)
         raw_servers = _raw_mcp_servers(raw_data)
         raw_other_keys: dict = {}
         raw_skills: dict[str, dict] | None = None
         if isinstance(raw_data.get("skills"), dict):
             raw_skills = raw_data["skills"]
-        # Preserve any top-level keys beyond mcpServers/skills
+        active_key = active_mcp_servers_key(raw_data)
         for key, value in raw_data.items():
-            if key not in ("mcpServers", "skills"):
+            if key not in (active_key, "skills"):
                 raw_other_keys[key] = value
 
         # Merge incoming server configs with raw on-disk secrets
@@ -1297,13 +1339,13 @@ def _apply_mcp_config_update(body: McpConfigUpdateRequest) -> dict:
 
         # Build config data preserving all top-level keys from the original file
         config_data = dict(raw_other_keys)
-        config_data["mcpServers"] = {name: server.model_dump() for name, server in merged_servers.items()}
+        config_data[active_key] = {name: server.model_dump() for name, server in merged_servers.items()}
         if raw_skills is None:
             current_config = get_extensions_config()
             raw_skills = {name: {"enabled": skill.enabled} for name, skill in current_config.skills.items()}
         config_data["skills"] = raw_skills
 
-        pending = _commit_mcp_config_write(config_path, config_data, previous_raw=copy.deepcopy(raw_data))
+        pending = _commit_mcp_config_write(target, config_data, configured_path=config_path, previous_raw=copy.deepcopy(raw_data))
 
     try:
         logger.info(f"MCP configuration updated and saved to: {config_path}")
@@ -1325,14 +1367,14 @@ def _apply_mcp_server_state_update(body: McpServerStateUpdateRequest) -> dict:
             detail=f"MCP server '{body.server_name}' not found",
         )
 
-    with extensions_config_write_lock, extensions_config_file_lock(config_path):
-        if not config_path.exists():
+    with extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
+        if not target.exists():
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"MCP server '{body.server_name}' not found",
             )
 
-        raw_data = _load_raw_extensions_config(config_path, create=False)
+        raw_data = _load_raw_extensions_config(target, create=False)
         previous_raw = copy.deepcopy(raw_data)
         raw_servers = _raw_mcp_servers(raw_data)
         if body.server_name not in raw_servers:
@@ -1351,7 +1393,7 @@ def _apply_mcp_server_state_update(body: McpServerStateUpdateRequest) -> dict:
             )
 
         raw_server["enabled"] = body.enabled
-        pending = _commit_mcp_config_write(config_path, raw_data, previous_raw=previous_raw)
+        pending = _commit_mcp_config_write(target, raw_data, configured_path=config_path, previous_raw=previous_raw)
 
     try:
         logger.info("MCP server %s enabled state updated to %s", body.server_name, body.enabled)
@@ -1394,16 +1436,18 @@ def _load_raw_extensions_config(config_path: Path, *, create: bool) -> dict:
     return {}
 
 
-def _raw_mcp_servers(raw_data: dict) -> dict[str, dict]:
-    raw_servers = raw_data.get("mcpServers", {})
+def _raw_mcp_servers(raw_data: dict, *, key: str | None = None) -> dict[str, dict]:
+    if key is None:
+        key = active_mcp_servers_key(raw_data)
+    raw_servers = raw_data.get(key, {})
     if not isinstance(raw_servers, dict):
-        _raise_invalid_mcp_configuration("`mcpServers` must be a JSON object")
+        _raise_invalid_mcp_configuration(f"`{key}` must be a JSON object")
     return raw_servers
 
 
-def _mcp_server_responses_from_raw(raw_data: dict) -> dict[str, McpServerConfigResponse]:
+def _mcp_server_responses_from_raw(raw_data: dict, *, key: str | None = None) -> dict[str, McpServerConfigResponse]:
     """Build editable API models without expanding environment placeholders."""
-    return {name: _mcp_server_response_from_raw(name, server) for name, server in _raw_mcp_servers(raw_data).items()}
+    return {name: _mcp_server_response_from_raw(name, server) for name, server in _raw_mcp_servers(raw_data, key=key).items()}
 
 
 def _mcp_server_responses_from_committed_raw(raw_data: dict) -> dict[str, McpServerConfigResponse]:
@@ -1424,8 +1468,8 @@ def _load_raw_mcp_server_responses() -> dict[str, McpServerConfigResponse]:
     if config_path is None:
         return {}
 
-    with extensions_config_write_lock, extensions_config_file_lock(config_path):
-        raw_data = _load_raw_extensions_config(config_path, create=False)
+    with extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
+        raw_data = _load_raw_extensions_config(target, create=False)
         return _mcp_server_responses_from_raw(raw_data)
 
 
@@ -1439,8 +1483,8 @@ def _ensure_skills_key(raw_data: dict) -> None:
 def _apply_mcp_servers_create(body: McpConfigUpdateRequest) -> dict:
     """Atomically add servers without replacing entries already on disk."""
     config_path = _mcp_config_path(create=True)
-    with extensions_config_write_lock, extensions_config_file_lock(config_path):
-        raw_data = _load_raw_extensions_config(config_path, create=True)
+    with extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
+        raw_data = _load_raw_extensions_config(target, create=True)
         previous_raw = copy.deepcopy(raw_data)
         raw_servers = _raw_mcp_servers(raw_data)
         duplicate = next((name for name in body.mcp_servers if name in raw_servers), None)
@@ -1453,9 +1497,9 @@ def _apply_mcp_servers_create(body: McpConfigUpdateRequest) -> dict:
         for name, incoming in body.mcp_servers.items():
             _ensure_no_masked_secrets(incoming)
             raw_servers[name] = incoming.model_dump()
-        raw_data["mcpServers"] = raw_servers
+        raw_data[active_mcp_servers_key(raw_data)] = raw_servers
         _ensure_skills_key(raw_data)
-        pending = _commit_mcp_config_write(config_path, raw_data, previous_raw=previous_raw)
+        pending = _commit_mcp_config_write(target, raw_data, configured_path=config_path, previous_raw=previous_raw)
 
     try:
         logger.info("Added MCP servers: %s", ", ".join(body.mcp_servers))
@@ -1471,8 +1515,8 @@ def _apply_mcp_servers_create(body: McpConfigUpdateRequest) -> dict:
 def _apply_mcp_server_config_update(body: McpServerConfigUpdateRequest) -> dict:
     """Atomically replace one server while preserving concurrent sibling edits."""
     config_path = _mcp_config_path(create=False)
-    with extensions_config_write_lock, extensions_config_file_lock(config_path):
-        raw_data = _load_raw_extensions_config(config_path, create=False)
+    with extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
+        raw_data = _load_raw_extensions_config(target, create=False)
         previous_raw = copy.deepcopy(raw_data)
         raw_servers = _raw_mcp_servers(raw_data)
         if body.server_name not in raw_servers:
@@ -1489,8 +1533,8 @@ def _apply_mcp_server_config_update(body: McpServerConfigUpdateRequest) -> dict:
         )
         _ensure_no_masked_secrets(merged)
         raw_servers[body.server_name] = merged.model_dump()
-        raw_data["mcpServers"] = raw_servers
-        pending = _commit_mcp_config_write(config_path, raw_data, previous_raw=previous_raw)
+        raw_data[active_mcp_servers_key(raw_data)] = raw_servers
+        pending = _commit_mcp_config_write(target, raw_data, configured_path=config_path, previous_raw=previous_raw)
 
     try:
         logger.info("Updated MCP server: %s", body.server_name)
@@ -1507,8 +1551,8 @@ def _apply_mcp_server_config_update(body: McpServerConfigUpdateRequest) -> dict:
 def _apply_mcp_server_delete(server_name: str) -> dict:
     """Atomically remove one server while preserving every sibling entry."""
     config_path = _mcp_config_path(create=False)
-    with extensions_config_write_lock, extensions_config_file_lock(config_path):
-        raw_data = _load_raw_extensions_config(config_path, create=False)
+    with extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
+        raw_data = _load_raw_extensions_config(target, create=False)
         previous_raw = copy.deepcopy(raw_data)
         raw_servers = _raw_mcp_servers(raw_data)
         if server_name not in raw_servers:
@@ -1518,12 +1562,13 @@ def _apply_mcp_server_delete(server_name: str) -> dict:
             )
 
         del raw_servers[server_name]
-        raw_data["mcpServers"] = raw_servers
+        raw_data[active_mcp_servers_key(raw_data)] = raw_servers
         # Removal cannot introduce an ID collision; permit incremental recovery
         # even when another legacy collision pair remains. Keep schema validation.
         pending = _commit_mcp_config_write(
-            config_path,
+            target,
             raw_data,
+            configured_path=config_path,
             previous_raw=previous_raw,
             check_installation_ids=False,
         )

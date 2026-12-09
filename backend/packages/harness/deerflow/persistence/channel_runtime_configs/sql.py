@@ -21,7 +21,7 @@ Ciphertext is opaque here; encryption lives in the application store
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -90,10 +90,10 @@ class SqlChannelRuntimeConfigRepository:
             session.commit()
         return int(version)
 
-    def insert_missing(self, rows: Sequence[StoredChannelRuntimeConfig], *, now: float) -> int:
-        """Insert the rows whose provider has none yet (at version 1); returns how many were inserted."""
+    def insert_missing(self, rows: Sequence[StoredChannelRuntimeConfig], *, now: float, should_commit: Callable[[], bool] | None = None) -> int | None:
+        """Insert missing rows at version 1, or return None if validation rejects the transaction."""
         if not rows:
-            return 0
+            return None if should_commit is not None and not should_commit() else 0
         inserted = 0
         with self._sf() as session:
             insert = _insert(session)
@@ -107,5 +107,8 @@ class SqlChannelRuntimeConfigRepository:
                 # Counted from RETURNING (a row only when inserted): psycopg
                 # reports rowcount -1 for ON CONFLICT DO NOTHING.
                 inserted += len(session.execute(stmt).all())
+            if should_commit is not None and not should_commit():
+                session.rollback()
+                return None
             session.commit()
         return inserted

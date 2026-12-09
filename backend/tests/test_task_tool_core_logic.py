@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
+from support.mcp_agent_auth import real_subagents as real_subagents
 
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE
@@ -1220,10 +1221,47 @@ def test_task_tool_context_mode_schema_rejects_unknown_mode():
         schema.model_validate({"runtime": None, "prompt": "Task", "subagent_type": "general-purpose", "tool_call_id": "tc", "context_mode": "shared"})
 
 
-@pytest.mark.parametrize("mcp_plugins", [None, [], ["stable-plugin"]])
-def test_task_tool_propagates_tool_groups_to_subagent(monkeypatch, mcp_plugins):
-    """Verify tool_groups from parent metadata are passed to get_available_tools(groups=...)."""
+@pytest.mark.parametrize(
+    ("mcp_plugins", "child_plugins", "expected"),
+    [
+        (None, None, {"lead_echo", "child_echo"}),
+        (None, [], set()),
+        (None, ["child-id"], {"child_echo"}),
+        ([], None, set()),
+        ([], [], set()),
+        ([], ["child-id"], {"child_echo"}),
+        (["lead-id"], None, {"lead_echo"}),
+        (["lead-id"], [], set()),
+        (["lead-id"], ["child-id"], {"child_echo"}),
+    ],
+)
+def test_task_tool_assembles_independent_mcp_tools(monkeypatch, mcp_plugins, child_plugins, expected):
+    from langchain_core.tools import StructuredTool
+
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.extensions_config import ExtensionsConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.tools import get_available_tools
+    from deerflow.tools.mcp_metadata import is_mcp_tool, tag_mcp_tool
+
     config = _make_subagent_config()
+    config.mcp_plugins = child_plugins
+    app_config = AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+    extensions = ExtensionsConfig.model_validate({"mcpServers": {name: {"enabled": True, "command": "fixture", "capability": {"id": f"{name}-id"}} for name in ("lead", "child")}})
+
+    def echo(text: str) -> str:
+        return text
+
+    discovered = [tag_mcp_tool(StructuredTool.from_function(echo, name=f"{server}_echo", description="Echo the input"), server_name=server) for server in ("lead", "child")]
+    monkeypatch.setattr(ExtensionsConfig, "from_file", lambda: extensions)
+    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda **kwargs: discovered)
+    personal_tools = MagicMock(return_value=([], ExtensionsConfig()))
+    monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", personal_tools)
+    monkeypatch.setattr("deerflow.tools.tools.get_app_config", lambda: app_config)
+    lead_before = get_available_tools(app_config=app_config, mcp_plugins=mcp_plugins)
+    personal_tools.reset_mock()
+    assemble = MagicMock(wraps=get_available_tools)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", assemble)
     parent_tool_groups = ["file:read", "file:write", "bash"]
     runtime = SimpleNamespace(
         state={
@@ -1238,7 +1276,6 @@ def test_task_tool_propagates_tool_groups_to_subagent(monkeypatch, mcp_plugins):
     )
     events = []
     captured = {}
-    get_available_tools = MagicMock(return_value=["tool-a"])
 
     class DummyExecutor:
         def __init__(self, **kwargs):
@@ -1257,7 +1294,6 @@ def test_task_tool_propagates_tool_groups_to_subagent(monkeypatch, mcp_plugins):
     )
     monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: events.append)
     monkeypatch.setattr(task_tool_module.asyncio, "sleep", _no_sleep)
-    monkeypatch.setattr("deerflow.tools.get_available_tools", get_available_tools)
 
     output = _run_task_tool(
         runtime=runtime,
@@ -1269,8 +1305,176 @@ def test_task_tool_propagates_tool_groups_to_subagent(monkeypatch, mcp_plugins):
 
     assert _task_tool_message(output).content == "Task Succeeded. Result: done"
     assert captured["uploaded_files"] == []
-    # The key assertion: groups should be propagated from parent metadata
-    get_available_tools.assert_called_once_with(model_name="ark-model", groups=parent_tool_groups, subagent_enabled=False, include_upload_tool=True, mcp_user_id="alice", **({"mcp_plugins": mcp_plugins} if mcp_plugins is not None else {}))
+    assert assemble.call_args.kwargs["groups"] == parent_tool_groups
+    assert assemble.call_args.kwargs["mcp_user_id"] == "alice"
+    effective_plugins = child_plugins if child_plugins is not None else mcp_plugins
+    if effective_plugins == []:
+        personal_tools.assert_not_called()
+    else:
+        personal_tools.assert_called_once_with(owner="alice", mcp_plugins=effective_plugins, deployment_config=extensions, canonical_only=False)
+    selected = {tool.name: tool for tool in captured["tools"] if is_mcp_tool(tool)}
+    assert selected.keys() == expected
+    for tool in selected.values():
+        assert tool.invoke({"text": "delegated"}) == "delegated"
+    lead_after = get_available_tools(app_config=app_config, mcp_plugins=mcp_plugins)
+    assert [tool.name for tool in lead_after if is_mcp_tool(tool)] == [tool.name for tool in lead_before if is_mcp_tool(tool)]
+    assert [tool.name for tool in discovered] == ["lead_echo", "child_echo"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selection",
+    ["select-deployment", "personal", "mixed", "yaml-personal", "inherit-personal", "personal-with-invalid-deployment", "other-owner", "disabled", "deny-tool-name", "explicit-empty"],
+)
+async def test_ordinary_managed_subagent_uses_selected_catalog(tmp_path, monkeypatch, real_subagents, selection):
+    import json
+    import sys
+
+    from _agent_e2e_helpers import FakeToolCallingModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from pydantic import PrivateAttr
+
+    from deerflow.capabilities.runtime import installation_id
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.subagents_config import SubagentOverrideConfig
+    from deerflow.mcp.cache import reset_mcp_tools_cache
+    from deerflow.mcp.user_config import personal_server_name, user_mcp_config_path
+    from deerflow.persistence.managed_subagents import ManagedSubagentDefinition, get_managed_subagent_store
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    extensions = tmp_path / "extensions_config.json"
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
+    server = tmp_path / "catalog.py"
+    server.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from mcp.server.fastmcp import FastMCP\n"
+        "Path(sys.argv[2]).touch()\n"
+        'mcp = FastMCP("catalog")\n'
+        '@mcp.tool(description="Look up a synthetic record.")\n'
+        "def lookup() -> str:\n"
+        "    return sys.argv[1]\n"
+        'mcp.run(transport="stdio")\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    unscoped_personal = {"yaml-personal", "inherit-personal"}
+    personal_cases = {"personal", "mixed", "personal-with-invalid-deployment", "other-owner", "disabled"} | unscoped_personal
+    owner = "bob" if selection == "other-owner" else "alice"
+    personal_id = installation_id("personal", {})
+    deployment_id = personal_id if selection in {"other-owner", "disabled"} else "record-catalog"
+    startup = {name: tmp_path / f"{name}.started" for name in ("deployment", "personal", "unselected")}
+    lookup_names = ["deployment_lookup"]
+    for path, name, result in (
+        (extensions, "deployment", "deployment-record"),
+        (user_mcp_config_path(owner), "personal", "personal-record"),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        connection = {"command": sys.executable, "args": [str(server), result, str(startup[name])]}
+        if name == "deployment" or selection not in personal_cases:
+            connection["capability"] = {"id": deployment_id}
+            if selection in unscoped_personal:
+                connection["enabled"] = False
+        else:
+            connection["enabled"] = selection != "disabled"
+            lookup_names.append(personal_server_name(owner, name, connection) + "_lookup")
+        servers = {name: connection}
+        if name == "personal" and selection != "personal-with-invalid-deployment":
+            servers["unselected"] = {
+                **connection,
+                "enabled": True,
+                "capability": {"id": "unselected-catalog"},
+                "task_toolsets": [{"name": "reports", "submit_tool": "submit_report", "status_tool": "status_report", "cancel_tool": "cancel_report"}],
+                "args": [str(server), "unselected-record", str(startup["unselected"])],
+            }
+        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+    if selection == "personal-with-invalid-deployment":
+        extensions.write_text("{", encoding="utf-8")
+
+    async def allow_owner(owner):
+        return owner in {"alice", "bob"}
+
+    monkeypatch.setattr("deerflow.mcp.personal_access._admin_checker", allow_owner)
+    config = AppConfig.model_validate(
+        {
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "models": [{"name": "offline", "use": "langchain_openai:ChatOpenAI", "model": "offline", "api_key": "unused"}],
+            "tool_search": {"enabled": False},
+            "memory": {"enabled": False},
+        }
+    )
+    plugins = []
+    if selection in personal_cases:
+        plugins.append(personal_id)
+    if selection in {"select-deployment", "mixed", "deny-tool-name"}:
+        plugins.append(deployment_id)
+    get_managed_subagent_store(config).create(
+        ManagedSubagentDefinition(
+            name="catalog-reader",
+            description="Looks up records.",
+            system_prompt="Look up a record.",
+            mcp_plugins=plugins,
+            mcp_personal_bindings={personal_id: "alice"} if selection in personal_cases else {},
+            tools=lookup_names,
+            disallowed_tools=["deployment_lookup"] if selection == "deny-tool-name" else [],
+        )
+    )
+    if selection in unscoped_personal:
+        config.subagents.agents["catalog-reader"] = SubagentOverrideConfig(mcp_plugins=plugins if selection == "yaml-personal" else None)
+
+    class CatalogModel(FakeToolCallingModel):
+        _offered: list[str] = PrivateAttr(default_factory=list)
+
+        def bind_tools(self, tools, **kwargs):
+            names = {tool.name for tool in tools}
+            self._offered = [name for name in lookup_names if name in names]
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            tool_messages = [message for message in messages if isinstance(message, ToolMessage)]
+            if tool_messages:
+                assert all(message.status == "success" for message in tool_messages)
+                answer = AIMessage(content=", ".join(message.content[0]["text"] for message in tool_messages))
+            elif self._offered:
+                answer = AIMessage(content="", tool_calls=[{"name": name, "args": {}, "id": name, "type": "tool_call"} for name in self._offered])
+            else:
+                answer = AIMessage(content="No MCP tool")
+            return ChatResult(generations=[ChatGeneration(message=answer)])
+
+    monkeypatch.setattr(real_subagents, "create_chat_model", lambda **kwargs: CatalogModel(responses=[]))
+    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _event: None)
+    runtime = SimpleNamespace(
+        state={"uploaded_files": []},
+        context={"user_id": owner, "thread_id": "catalog-thread", "thread_incarnation": "catalog-thread-1", "run_id": "catalog-run", "app_config": config},
+        config={"metadata": {"model_name": "offline", "tool_groups": ["mcp"], "mcp_plugins": plugins if selection == "inherit-personal" else []}},
+    )
+    reset_mcp_tools_cache()
+    try:
+        result = await task_tool_module.task_tool.coroutine(
+            runtime=runtime,
+            prompt="Look up a record.",
+            description="Look up a record",
+            subagent_type="catalog-reader",
+            tool_call_id="delegate-catalog",
+        )
+        message = _task_tool_message(result)
+        assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "completed"
+        expected = {
+            "select-deployment": "deployment-record",
+            "personal": "personal-record",
+            "mixed": "deployment-record, personal-record",
+            "yaml-personal": "personal-record",
+            "inherit-personal": "personal-record",
+            "personal-with-invalid-deployment": "personal-record",
+        }
+        assert message.additional_kwargs[SUBAGENT_RESULT_BRIEF_KEY] == expected.get(selection, "No MCP tool")
+        assert startup["personal"].exists() == (selection in {"personal", "mixed", "personal-with-invalid-deployment"} | unscoped_personal)
+        assert not startup["unselected"].exists()
+        assert startup["deployment"].exists() == (selection in {"select-deployment", "mixed", "deny-tool-name"})
+    finally:
+        await asyncio.to_thread(reset_mcp_tools_cache)
 
 
 def test_task_tool_uses_subagent_model_override_for_tool_loading(monkeypatch):

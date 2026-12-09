@@ -1,6 +1,8 @@
 import asyncio
+import errno
 import json
 import logging
+import os
 import tempfile
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import suppress
@@ -23,6 +25,7 @@ from app.gateway.skill_export import ExportClientDisconnected, SkillExportManife
 from deerflow.agents.lead_agent.prompt import (
     SkillCacheResetPublishError,
     clear_skills_system_prompt_cache,
+    invalidate_user_skill_cache,
     publish_skills_cache_reset,
     refresh_skills_system_prompt_cache_async,
     refresh_user_skills_system_prompt_cache_async,
@@ -30,11 +33,13 @@ from deerflow.agents.lead_agent.prompt import (
 from deerflow.config.app_config import AppConfig
 from deerflow.config.extensions_config import (
     ExtensionsConfig,
+    ExtensionsConfigWriteUncertainError,
     atomic_write_extensions_config,
     extensions_config_file_lock,
     extensions_config_write_lock,
     get_extensions_config,
     read_raw_extensions_config,
+    read_written_extensions_config_signature,
     reload_extensions_config,
     set_raw_skill_enabled,
     validate_raw_extensions_config,
@@ -996,7 +1001,7 @@ def _write_extensions_skill_state(
     enabled: bool,
     *,
     rebuild_public_projection: bool,
-) -> None:
+) -> tuple[Path, Path]:
     """Read-modify-write a skill's enabled state in the shared extensions_config.json.
 
     Blocking filesystem IO: always call this via ``asyncio.to_thread``. It takes
@@ -1014,6 +1019,7 @@ def _write_extensions_skill_state(
 
     removal_names = (skill_name,) if not enabled else ()
     projection_update = skill_projection_mutation(storage, "public", remove_names=removal_names) if rebuild_public_projection and isinstance(storage, LocalSkillStorage) else nullcontext()
+    user_id = None if rebuild_public_projection else get_effective_user_id()
     config_path = ExtensionsConfig.resolve_config_path()
     if config_path is None:
         config_path = ExtensionsConfig.default_config_path()
@@ -1021,24 +1027,85 @@ def _write_extensions_skill_state(
 
     from deerflow.skills.mutations.guard import managed_global_state_write
 
-    with managed_global_state_write(storage, skill_name), projection_update:
-        with extensions_config_write_lock, extensions_config_file_lock(config_path):
+    def write_locked() -> tuple[Path, Exception | None]:
+        post_write_error = None
+        with extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
             # The projection lock is cross-process, but the singleton cache is
             # not. Existing files are therefore re-read under the lock, raw, so
             # $VAR placeholders are not persisted as resolved secrets. A new
             # file starts from the cached skill states only: the cached model
             # holds resolved values and must never be serialized.
-            if config_path.exists():
-                raw_config = read_raw_extensions_config(config_path)
+            if target.exists():
+                raw_config = read_raw_extensions_config(target)
             else:
                 raw_config = {"skills": {name: {"enabled": state.enabled} for name, state in get_extensions_config().skills.items()}}
             set_raw_skill_enabled(raw_config, skill_name, enabled)
 
             validate_raw_extensions_config(raw_config)
-            atomic_write_extensions_config(config_path, raw_config)
+            if os.fspath(config_path.resolve()) != os.fspath(target):
+                raise HTTPException(409, "Extensions config moved during the update. Retry against the current file.")
+            write_error = None
+            try:
+                atomic_write_extensions_config(target, raw_config, follow_symlinks=False)
+            except ExtensionsConfigWriteUncertainError as exc:
+                write_error = exc
+            except OSError as exc:
+                if exc.errno == errno.ESTALE:
+                    raise HTTPException(409, "Extensions config moved during the update. Retry against the current file.") from exc
+                raise
 
-            logger.info(f"Skills configuration updated and saved to: {config_path}")
-            reload_extensions_config()
+            def invalidate_local_cache() -> None:
+                if user_id is None:
+                    clear_skills_system_prompt_cache()
+                else:
+                    invalidate_user_skill_cache(user_id)
+
+            try:
+                if write_error is not None:
+                    raise write_error
+                if os.fspath(config_path.resolve()) != os.fspath(target):
+                    raise HTTPException(409, "Extensions config moved during the update. Retry against the current file.")
+                reload_extensions_config()
+                signature = read_written_extensions_config_signature(target, raw_config)
+                if os.fspath(config_path.resolve()) != os.fspath(target):
+                    raise HTTPException(409, "Extensions config moved during the update. Retry against the current file.")
+                if signature is None:
+                    raise HTTPException(409, "Extensions config changed during the update. Retry against the current file.")
+                invalidate_local_cache()
+            except Exception as exc:
+                post_write_error = exc
+                # The locked destination may have changed. Notify peers still
+                # using it, even if our configured link moved elsewhere.
+                try:
+                    invalidate_local_cache()
+                except Exception:
+                    logger.warning("Failed to clear local skills cache after update conflict", exc_info=True)
+            try:
+                publish_skills_cache_reset(user_id=user_id, locked_config_path=target)
+            except SkillCacheResetPublishError as exc:
+                if post_write_error is None:
+                    post_write_error = exc
+                else:
+                    logger.warning("Failed to publish skills cache reset after update conflict", exc_info=True)
+        return target, post_write_error
+
+    saved = None
+    try:
+        with managed_global_state_write(storage, skill_name), projection_update:
+            saved = write_locked()
+    except Exception as exc:
+        # Projection rebuild reads the active configuration. A confirmed
+        # rotation takes precedence over a read error on the replacement.
+        if saved is not None and os.fspath(config_path.resolve()) != os.fspath(saved[0]):
+            raise HTTPException(409, "Extensions config moved during the update. Retry against the current file.") from exc
+        raise
+    target, post_write_error = saved
+    if post_write_error is not None:
+        # Finish rebuilding the projection from the active configuration
+        # before reporting a filesystem or notification error after the write.
+        raise post_write_error
+    logger.info("Skills configuration updated and saved to: %s", config_path)
+    return config_path, target
 
 
 @router.put(
@@ -1069,69 +1136,46 @@ async def update_skill(skill_name: str, body: SkillUpdateRequest, request: Reque
         if skill is None:
             raise HTTPException(status_code=404, detail=f"Skill '{skill_name}' not found")
 
-        async def _persist_state() -> None:
-            # PUBLIC skills → global extensions_config.json (shared state).
-            # CUSTOM / LEGACY skills → per-user _skill_states.json (isolated state)
-            # so that two users with same-named custom skills can toggle independently.
-            if skill.category == SkillCategory.PUBLIC:
-                await asyncio.to_thread(
-                    _write_extensions_skill_state,
-                    storage,
-                    skill_name,
-                    body.enabled,
-                    rebuild_public_projection=True,
-                )
-            else:
-                # CUSTOM / LEGACY: write per-user state
-                from deerflow.skills.storage.user_scoped_skill_storage import UserScopedSkillStorage
+        async def _persist_state() -> tuple[Path, Path] | None:
+            from deerflow.skills.storage.user_scoped_skill_storage import UserScopedSkillStorage
 
-                if isinstance(storage, UserScopedSkillStorage):
-                    await asyncio.to_thread(storage.set_skill_enabled_state, skill_name, body.enabled)
-                else:
-                    # Fallback for non-user-scoped storage (unlikely in practice):
-                    # same shared-file RMW as the PUBLIC branch, without a public
-                    # projection rebuild for this non-public skill.
-                    await asyncio.to_thread(
-                        _write_extensions_skill_state,
-                        storage,
-                        skill_name,
-                        body.enabled,
-                        rebuild_public_projection=False,
-                    )
-
-            # PUBLIC skill enabled state lives in the global extensions_config.json
-            # and affects every user, so the prompt cache for ALL users must be
-            # invalidated. CUSTOM/LEGACY drops only the caller's cache, including the
-            # non-user-scoped fallback above, where other users' entries may stay stale.
-            # The state write, its cache invalidation and the shared reset marker
-            # (same scope: global for PUBLIC, the caller for CUSTOM/LEGACY) settle
-            # as one drained unit: a cancelled caller must not leave this or a
-            # peer process serving the previous enablement.
-            if skill.category == SkillCategory.PUBLIC:
-                # clear_skills_system_prompt_cache is sync; run it in a worker
-                # thread to avoid blocking the event loop. The lock inside it is
-                # cheap, but the async drop also keeps the test mock surface
-                # consistent (tests patch the async variant).
-                await asyncio.to_thread(clear_skills_system_prompt_cache)
-                await _publish_skills_cache_reset(None)
-            else:
+            public = skill.category == SkillCategory.PUBLIC
+            if not public and isinstance(storage, UserScopedSkillStorage):
+                # Keep same-named custom skills isolated by owner.
+                await asyncio.to_thread(storage.set_skill_enabled_state, skill_name, body.enabled)
                 user_id = get_effective_user_id()
                 await refresh_user_skills_system_prompt_cache_async(user_id)
                 await _publish_skills_cache_reset(user_id)
+                return None
+            return await asyncio.to_thread(_write_extensions_skill_state, storage, skill_name, body.enabled, rebuild_public_projection=public)
 
-        await await_drained(_drain_skill_mutation("state update", _persist_state))
+        saved_paths = await await_drained(_drain_skill_mutation("state update", _persist_state))
 
-        skills = await asyncio.to_thread(_load_user_skills, config)
-        updated_skill = next((s for s in skills if s.name == skill_name), None)
+        def verify_destination() -> None:
+            if saved_paths is not None:
+                configured, target = saved_paths
+                if os.fspath(configured.resolve()) != os.fspath(target):
+                    raise HTTPException(409, "Extensions config moved during the update. Retry against the current file.")
 
+        def _load_updated_skill() -> Skill | None:
+            verify_destination()
+            try:
+                skills = _load_user_skills(config)
+            finally:
+                verify_destination()
+            return next((item for item in skills if item.name == skill_name), None)
+
+        updated_skill = await asyncio.to_thread(_load_updated_skill)
         if updated_skill is None:
-            raise HTTPException(status_code=500, detail=f"Failed to reload skill '{skill_name}' after update")
+            raise HTTPException(status_code=500, detail="Failed to reload skill after update.")
+        if saved_paths is not None and updated_skill.enabled != body.enabled:
+            raise HTTPException(409, "Skill state changed during the update. Retry against the current configuration.")
 
         logger.info(f"Skill '{skill_name}' enabled status updated to {body.enabled}")
         return _skill_to_response(updated_skill)
 
     except HTTPException:
         raise
-    except Exception as e:
-        logger.error(f"Failed to update skill {skill_name}: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to update skill: {str(e)}")
+    except Exception:
+        logger.exception("Failed to update skill %r", skill_name)
+        raise HTTPException(status_code=500, detail="Failed to update skill.") from None

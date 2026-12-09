@@ -422,9 +422,11 @@ class MCPSessionPool:
         *,
         domain: MCPPoolDomain,
     ) -> Iterator[None]:
-        """Protect a tool call from capacity eviction, but not explicit close."""
+        """Admit a call on a live pool and protect it from capacity eviction."""
         key = (server_name, scope_key, asyncio.get_running_loop(), domain)
         with self._lock:
+            if self._retired:
+                raise StaleMCPBindingError(server_name)
             entry = self._entries.get(key)
             if entry is None or entry[0] is not session or entry[2].done():
                 raise RuntimeError(f"MCP session for '{server_name}' is no longer pooled; acquire a new session")

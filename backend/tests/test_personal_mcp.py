@@ -1,11 +1,13 @@
 """Personal MCP persistence, HTTP ownership and real MCP credential routing."""
 
 import asyncio
+import errno
 import ipaddress
 import json
 import logging
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,6 +16,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from langchain_core.tools import ToolException
+from support.symlinks import symlink_or_skip
 
 from app.gateway.routers import personal_mcp
 from deerflow.config.extensions_config import ExtensionsConfig
@@ -107,6 +110,28 @@ def test_persistent_same_name_connections_are_owner_only(personal_client):
     # A fresh read from disk, not a request-local cache, retains each owner.
     assert len(load_user_mcp_config("alice").get_enabled_mcp_servers()) == 2
     assert not load_user_mcp_config("bob").get_enabled_mcp_servers()
+
+
+def test_personal_config_rotation_before_write_preserves_both_destinations(personal_client, tmp_path, monkeypatch):
+    configured = user_mcp_config_path("alice")
+    configured.parent.mkdir(parents=True)
+    retired, live, replacement = (tmp_path / name for name in ("retired.json", "live.json", "replacement"))
+    for path in (retired, live):
+        path.write_text('{"mcpServers": {}}', encoding="utf-8")
+    symlink_or_skip(configured, retired)
+    symlink_or_skip(replacement, live)
+    check = personal_mcp.ambiguous_installation_ids
+
+    def check_then_rotate(servers):
+        result = check(servers)
+        replacement.replace(configured)
+        return result
+
+    monkeypatch.setattr(personal_mcp, "ambiguous_installation_ids", check_then_rotate)
+    result = create(personal_client, "alice")
+    assert result.status_code == 409, result.text
+    assert configured.resolve() == live.resolve()
+    assert all(json.loads(path.read_text(encoding="utf-8")) == {"mcpServers": {}} for path in (retired, live))
 
 
 @pytest.mark.parametrize("contents", ["{", "[]"])
@@ -205,6 +230,54 @@ def test_catalog_listing_and_installation_respect_owner(personal_client, monkeyp
         assert "Bearer alice" not in response.text
 
 
+def test_deployment_alias_is_not_discovered_as_a_personal_installation(personal_client):
+    from app.gateway.deps import get_config
+    from app.gateway.routers import capabilities
+
+    app = personal_client.app
+    app.include_router(capabilities.router)
+    app.dependency_overrides[get_config] = lambda: SimpleNamespace()
+    path = user_mcp_config_path("alice")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"mcp_servers": {"unlisted": {"type": "http", "url": "https://example.com/mcp"}}}), encoding="utf-8", newline="\n")
+
+    headers = {"test-user": "alice"}
+    personal = personal_client.get("/api/mcp/personal/config", headers=headers)
+    catalog = personal_client.get("/api/capabilities/installations/mcp?scope=user", headers=headers)
+    assert personal.status_code == catalog.status_code == 200
+    assert personal.json()["mcp_servers"] == {}
+    assert catalog.json()["items"] == []
+    assert load_user_mcp_config("alice").mcp_servers == {}
+
+
+def test_legacy_personal_catalog_id_preserves_existing_runtime_and_deployment_ids(personal_client):
+    from app.gateway.deps import get_config
+    from app.gateway.routers import capabilities
+    from deerflow.capabilities.runtime import installation_id, selected_mcp_server_names
+    from deerflow.config.extensions_config import ExtensionsConfig
+
+    personal_client.app.include_router(capabilities.router)
+    personal_client.app.dependency_overrides[get_config] = lambda: SimpleNamespace()
+    path = user_mcp_config_path("alice")
+    path.parent.mkdir(parents=True)
+    definition = {"type": "http", "url": "https://example.com/personal"}
+    path.write_text(json.dumps({"mcpServers": {"shared": definition}}), encoding="utf-8")
+    catalog = personal_client.get("/api/capabilities/installations/mcp?scope=user", headers={"test-user": "alice"})
+    assert catalog.status_code == 200
+    (item,) = catalog.json()["items"]
+    personal_id = item["id"]
+    runtime_name = personal_server_name("alice", "shared", definition)
+    legacy_id = installation_id(runtime_name, {})
+    personal = load_user_mcp_config("alice")
+    assert selected_mcp_server_names([personal_id], personal, canonical_only=True) == {runtime_name}
+    assert selected_mcp_server_names([legacy_id], personal) == {runtime_name}
+
+    deployment = ExtensionsConfig.model_validate({"mcpServers": {"shared": {"type": "http", "url": "https://example.com/platform"}}})
+    combined = ExtensionsConfig(mcp_servers={**deployment.mcp_servers, **personal.mcp_servers})
+    assert selected_mcp_server_names([personal_id], combined) == {"shared"}
+    assert selected_mcp_server_names([legacy_id], combined) == {runtime_name}
+
+
 def test_tool_assembly_combines_platform_and_only_current_owner(personal_client, monkeypatch, tmp_path):
     from langchain_core.tools import StructuredTool
 
@@ -215,7 +288,7 @@ def test_tool_assembly_combines_platform_and_only_current_owner(personal_client,
     path.write_text(json.dumps({"mcpServers": {"shared": {"type": "http", "url": "https://example.com/mcp"}}}))
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
     shared = tag_mcp_tool(StructuredTool.from_function(lambda: "platform", name="shared_test", description="Shared tool"), server_name="shared")
-    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: [shared])
+    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda **kwargs: [shared])
 
     async def discover(config, **kwargs):
         name = next(iter(config.mcp_servers))
@@ -228,7 +301,8 @@ def test_tool_assembly_combines_platform_and_only_current_owner(personal_client,
     monkeypatch.setattr("deerflow.mcp.tools.get_mcp_tools", discover)
     config = SimpleNamespace(tools=[], models=[], get_model_config=lambda _: None)
     for user in ("alice", "bob"):
-        create(personal_client, user)
+        assert create(personal_client, user).status_code == 200
+    for user in ("alice", "bob"):
         identity = set_current_user(SimpleNamespace(id=user))
         try:
             tools = get_available_tools(app_config=config)
@@ -238,8 +312,11 @@ def test_tool_assembly_combines_platform_and_only_current_owner(personal_client,
             assert personal[0].invoke({}) == f"Bearer {user}"
             # Selecting the peer's installation cannot add that peer's tools.
             peer = "bob" if user == "alice" else "alice"
-            peer_id = next(iter(read_user_mcp_config(peer)["mcpServers"].values()), {}).get("capability", {}).get("id", "not-owned")
+            peer_id = read_user_mcp_config(peer)["mcpServers"]["github"]["capability"]["id"]
             assert not any(tool.name.startswith("personal_") for tool in get_available_tools(app_config=config, mcp_plugins=[peer_id]))
+            own_id = read_user_mcp_config(user)["mcpServers"]["github"]["capability"]["id"]
+            own_tools = get_available_tools(app_config=config, mcp_plugins=[own_id])
+            assert [tool.invoke({}) for tool in own_tools if tool.name.startswith("personal_")] == [f"Bearer {user}"]
         finally:
             reset_current_user(identity)
 
@@ -256,7 +333,7 @@ def test_deployment_name_collision_does_not_publish_a_personal_tool(personal_cli
     path.write_text(json.dumps({"mcpServers": {name: {"type": "http", "url": "https://example.com/platform"}}}))
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
     platform = tag_mcp_tool(StructuredTool.from_function(lambda: "platform", name=name + "_test", description="Shared tool"), server_name=name)
-    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: [platform])
+    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda **kwargs: [platform])
 
     async def discover(config, **kwargs):
         async def personal():
@@ -708,6 +785,23 @@ async def test_gateway_registers_driver_for_personal_only_task_toolsets(personal
 
 
 @pytest.mark.asyncio
+async def test_selected_personal_task_server_requires_task_runtime(personal_client, monkeypatch):
+    from deerflow.config.extensions_config import atomic_write_extensions_config
+    from deerflow.mcp.tasks.runtime import McpTaskConfigurationError
+    from deerflow.mcp.tools import get_mcp_tools
+
+    monkeypatch.setattr("deerflow.mcp.tasks.runtime._submitter", None)
+    toolset = {"name": "reports", "submit_tool": "submit_report", "status_tool": "status_report", "cancel_tool": "cancel_report"}
+    atomic_write_extensions_config(
+        user_mcp_config_path("alice"),
+        {"mcpServers": {"reports": {"type": "http", "url": "https://example.test/mcp", "task_toolsets": [toolset]}}},
+    )
+    personal = load_user_mcp_config("alice")
+    with pytest.raises(McpTaskConfigurationError, match="durable task runtime"):
+        await get_mcp_tools(personal, personal_user_id="alice", server_names=set(personal.mcp_servers))
+
+
+@pytest.mark.asyncio
 async def test_unreachable_personal_task_server_keeps_other_personal_tools(personal_client):
     from langchain_core.tools import StructuredTool
 
@@ -824,6 +918,80 @@ def test_personal_config_save_survives_an_unavailable_token_store(personal_clien
         set_mcp_oauth_token_store(previous)
     assert "github" in read_user_mcp_config("alice")["mcpServers"]
     store.forget_unconfigured.assert_called_once()
+
+
+def test_competing_personal_save_preserves_the_current_connections_oauth_rows(personal_client, stored_oauth_rows, monkeypatch):
+    seed, keys = stored_oauth_rows
+    assert create(personal_client, "alice").status_code == 200
+    installed = read_user_mcp_config("alice")
+    (runtime_name,) = load_user_mcp_config("alice").mcp_servers
+    seed("alice", runtime_name)
+    publish = personal_mcp.atomic_write_extensions_config
+
+    def publish_then_replace(path, data, **kwargs):
+        publish(path, data, **kwargs)
+        publish(path, installed)
+
+    monkeypatch.setattr(personal_mcp, "atomic_write_extensions_config", publish_then_replace)
+    response = personal_client.delete("/api/mcp/personal/config/servers/github", headers={"test-user": "alice"})
+
+    assert read_user_mcp_config("alice") == installed
+    assert keys("alice") == {runtime_name}
+    assert response.status_code == 409
+
+
+@pytest.mark.parametrize("failure", ["verify", "fsync"])
+@pytest.mark.parametrize("superseded", [False, True], ids=["committed", "superseded"])
+def test_personal_delete_prunes_oauth_only_if_saved_config_is_confirmed_after_io_error(personal_client, stored_oauth_rows, monkeypatch, failure, superseded):
+    seed, keys = stored_oauth_rows
+    assert create(personal_client, "alice").status_code == 200
+    path = user_mcp_config_path("alice").resolve()
+    original = path.read_bytes()
+    (runtime_name,) = load_user_mcp_config("alice").mcp_servers
+    seed("alice", runtime_name)
+    seed("bob", "bob-connection")
+    read_bytes = Path.read_bytes
+    real_replace = os.replace
+    real_fsync = os.fsync
+    failed = False
+
+    def fail_after_publication():
+        nonlocal failed
+        assert json.loads(read_bytes(path)) == {"mcpServers": {}}
+        failed = True
+        if superseded:
+            path.write_bytes(original)
+        raise OSError(errno.EIO, "temporary file I/O failure")
+
+    def fail_first_verification(config_path):
+        if config_path == path and not failed:
+            fail_after_publication()
+        return read_bytes(config_path)
+
+    def require_in_place_write(source, target):
+        if target == path:
+            raise OSError(errno.EBUSY, "fixture destination disallows rename")
+        return real_replace(source, target)
+
+    def fail_destination_fsync(fd):
+        if not failed and os.path.samestat(os.fstat(fd), path.stat()):
+            fail_after_publication()
+        return real_fsync(fd)
+
+    with monkeypatch.context() as fault:
+        if failure == "verify":
+            fault.setattr(Path, "read_bytes", fail_first_verification)
+        else:
+            fault.setattr(os, "replace", require_in_place_write)
+            fault.setattr(os, "fsync", fail_destination_fsync)
+        response = personal_client.delete("/api/mcp/personal/config/servers/github", headers={"test-user": "alice"})
+
+    assert failed
+    assert response.status_code == 500
+    current = personal_client.get("/api/mcp/personal/config", headers={"test-user": "alice"})
+    assert set(current.json()["mcp_servers"]) == ({"github"} if superseded else set())
+    assert keys("alice") == ({runtime_name} if superseded else set())
+    assert keys("bob") == {"bob-connection"}
 
 
 @pytest.mark.parametrize("failure_stage", ["resolve", "read", "write"])

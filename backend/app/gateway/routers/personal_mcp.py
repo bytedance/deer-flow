@@ -1,7 +1,10 @@
 """Owner-only MCP configuration. Deployment MCP routes remain admin-only."""
 
 import asyncio
+import errno
 import logging
+import os
+from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
@@ -12,7 +15,7 @@ from app.gateway.deps import get_current_user_from_request, is_admin_user
 from app.gateway.mcp_oauth_tokens import forget_unconfigured_mcp_oauth_tokens
 from app.gateway.routers import mcp
 from deerflow.capabilities.runtime import ambiguous_installation_ids
-from deerflow.config.extensions_config import ExtensionsConfig, atomic_write_extensions_config, extensions_config_file_lock, extensions_config_write_lock
+from deerflow.config.extensions_config import ExtensionsConfig, ExtensionsConfigWriteUncertainError, atomic_write_extensions_config, extensions_config_file_lock, extensions_config_write_lock, read_written_extensions_config_signature
 from deerflow.mcp.user_config import personal_server_name_variants, read_user_mcp_config, user_mcp_config_path
 from deerflow.utils.file_io import await_drained
 
@@ -34,12 +37,12 @@ async def _owner(request: Request) -> str:
 
 
 def _response(raw: dict) -> mcp.McpConfigResponse:
-    return mcp.McpConfigResponse(mcp_servers={name: mcp._mask_server_config(server) for name, server in mcp._mcp_server_responses_from_raw(raw).items()})
+    return mcp.McpConfigResponse(mcp_servers={name: mcp._mask_server_config(server) for name, server in mcp._mcp_server_responses_from_raw(raw, key="mcpServers").items()})
 
 
-def _read_personal_config(user_id: str) -> dict:
+def _read_personal_config(user_id: str, *, locked_path: Path | None = None) -> dict:
     try:
-        return read_user_mcp_config(user_id)
+        return read_user_mcp_config(user_id, locked_path=locked_path)
     except ValueError as exc:
         mcp._raise_invalid_mcp_configuration(str(exc), cause=exc)
 
@@ -72,9 +75,9 @@ def _validate_personal_server(server: mcp.McpServerConfigResponse, *, admin: boo
 def _mutate(user_id: str, operation: Literal["create", "update", "delete", "state"], body, *, admin: bool) -> dict:
     path = user_mcp_config_path(user_id)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with extensions_config_write_lock, extensions_config_file_lock(path):
-        raw = _read_personal_config(user_id)
-        servers = mcp._raw_mcp_servers(raw)
+    with extensions_config_write_lock, extensions_config_file_lock(path) as target:
+        raw = _read_personal_config(user_id, locked_path=target)
+        servers = mcp._raw_mcp_servers(raw, key="mcpServers")
         if operation == "create":
             for name, incoming in body.mcp_servers.items():
                 if name in servers:
@@ -109,11 +112,39 @@ def _mutate(user_id: str, operation: Literal["create", "update", "delete", "stat
             raise HTTPException(400, "Invalid personal MCP configuration") from None
         if ambiguous_installation_ids(servers):
             raise HTTPException(400, "Duplicate MCP installation IDs")
-        atomic_write_extensions_config(path, candidate)
-        path.chmod(0o600)
-        # A removed or edited connection's runtime name never comes back
-        # (toggles do; see personal_server_name_variants), nor does its token row.
-        forget_unconfigured_mcp_oauth_tokens(user_id, {runtime_name for name, definition in servers.items() for runtime_name in personal_server_name_variants(user_id, name, definition)})
+        if os.fspath(path.resolve()) != os.fspath(target):
+            raise HTTPException(409, "Personal MCP config moved during the update. Retry against the current file.")
+        post_write_error = None
+        try:
+            atomic_write_extensions_config(target, candidate, follow_symlinks=False)
+        except ExtensionsConfigWriteUncertainError as exc:
+            post_write_error = exc
+        except OSError as exc:
+            if exc.errno == errno.ESTALE:
+                raise HTTPException(409, "Personal MCP config moved during the update. Retry against the current file.") from exc
+            raise
+        try:
+            signature = read_written_extensions_config_signature(target, candidate)
+        except (OSError, ValueError) as exc:
+            # Recheck before pruning after a failed read, as the deployment API does.
+            if post_write_error is not None:
+                raise post_write_error from exc
+            post_write_error = exc
+            signature = read_written_extensions_config_signature(target, candidate)
+        if os.fspath(path.resolve()) != os.fspath(target):
+            raise HTTPException(409, "Personal MCP config moved during the update. Retry against the current file.")
+        if signature is None:
+            if post_write_error is not None:
+                raise post_write_error
+            raise HTTPException(409, "Personal MCP config changed during the update. Retry against the current file.")
+        try:
+            target.chmod(0o600)
+        finally:
+            # Disabled connections keep their token rows because re-enabling them
+            # can restore the earlier runtime name.
+            forget_unconfigured_mcp_oauth_tokens(user_id, {runtime_name for name, definition in servers.items() for runtime_name in personal_server_name_variants(user_id, name, definition)})
+        if post_write_error is not None:
+            raise post_write_error
         if operation == "create":
             affected_names = [name for name in body.mcp_servers if name in servers]
         elif operation == "update":

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import abc
 import re
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -37,12 +37,21 @@ class ManagedSubagentDefinition(BaseModel):
     tools: list[str] | None = None
     disallowed_tools: list[str] = Field(default_factory=lambda: sorted(REQUIRED_DISALLOWED_TOOLS))
     skills: list[str] | None = None
+    mcp_plugins: list[str] | None = None
+    mcp_personal_bindings: dict[str, str] = Field(default_factory=dict)
     model: str = "inherit"
     thinking_enabled: bool | None = None
     reasoning_effort: str | None = None
     max_turns: int = Field(default=50, ge=1)
     timeout_seconds: int = Field(default=900, ge=1)
     enabled: bool = True
+
+    def storage_exclude(self) -> set[str]:
+        """Keep inherited bindings readable by gateways predating MCP bindings."""
+        excluded = {"mcp_plugins"} if self.mcp_plugins is None else set()
+        if not self.mcp_personal_bindings:
+            excluded.add("mcp_personal_bindings")
+        return excluded
 
     @field_validator("name")
     @classmethod
@@ -85,6 +94,12 @@ class ManagedSubagentDefinition(BaseModel):
         self.disallowed_tools = denied
         return self
 
+    @model_validator(mode="after")
+    def _validate_personal_mcp_bindings(self) -> ManagedSubagentDefinition:
+        if self.mcp_personal_bindings.keys() - set(self.mcp_plugins or []) or not all(self.mcp_personal_bindings.values()):
+            raise ValueError("Personal MCP bindings require a selected installation and an owner")
+        return self
+
 
 class ManagedSubagentExistsError(Exception):
     """Raised when a managed definition already owns a name."""
@@ -114,6 +129,10 @@ class ManagedSubagentStore(abc.ABC):
     @abc.abstractmethod
     def update(self, definition: ManagedSubagentDefinition) -> None:
         """Replace one existing definition or raise ``FileNotFoundError``."""
+
+    @abc.abstractmethod
+    def update_with(self, name: str, transform: Callable[[ManagedSubagentDefinition], ManagedSubagentDefinition]) -> ManagedSubagentDefinition:
+        """Transform the current definition under the writer lock, preserving its name."""
 
     @abc.abstractmethod
     def delete(self, name: str) -> bool:

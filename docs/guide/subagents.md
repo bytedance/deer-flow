@@ -540,3 +540,108 @@ Discovery exemptions apply only to the actual framework-generated helper
 instances; an ordinary tool with the same name still follows the name policy.
 
 Middleware tool declarations follow LangChain's `Sequence` contract, including lists and tuples. Restricted subagents reject non-sequence containers such as sets and generators before consuming them; the default `disallowed_tools=["task"]` also counts as a restriction. Global authorization retains its existing list/tuple declaration requirement. Extensions remain trusted operator code; tool configuration is not an isolation boundary for extension code.
+
+## MCP tool selection
+
+Deployment MCP installations use the active map in `extensions_config.json`.
+Both `mcpServers` and `mcp_servers` are accepted. When both keys are present,
+the Gateway and runtime use `mcpServers`.
+
+In a custom or managed subagent definition, omit `mcp_plugins` or set it to
+`null` to inherit the lead agent's selection. An empty list selects no MCP
+tools. A nonempty list selects those installation IDs independently of the lead
+agent. Use the installation IDs from Capability Center. Browser OAuth tools
+are available only to the lead agent. Omit those installation IDs from YAML
+subagent bindings and overrides. Managed subagent writes reject them.
+
+Under `subagents.agents.<name>` in `config.yaml`, omit `mcp_plugins` to keep the
+built-in, custom, or managed definition's selection. Set it to `null` to inherit
+the lead agent's selection, or supply a list to override it, including `[]` to
+disable MCP tools. If a catalog ID begins with `$`, add a second leading
+`$` in YAML to use the literal ID. For example, write `["$$LEGACY_ID"]` for the
+installation ID `$LEGACY_ID`. A single leading `$` expands an environment
+variable. An escaped ID still refers to the same installation after a catalog
+edit and provides tools only when that ID is available.
+
+Both `task` and `batch_task` use the effective selection. A durable batch saves
+it at submission and uses it again on retry. If the effective selection is
+empty, the subagent starts without discovering deployment or personal MCP
+tools. An existing `tools` allowlist
+still matches exact tool names, including selected MCP tools, and
+`disallowed_tools` takes precedence. If two deployment installations in the
+shared MCP cache expose the same tool name, selecting only one retains its
+version of that tool. If tool assembly detects that its deployment catalog
+changed during lookup, that assembly can omit MCP tools until the next run.
+Reloading the deployment config picks up changed environment-backed aliases
+even when the file bytes stay the same.
+The parent tool groups, tool permissions,
+MCP credential authority, user scope, and approval policies still apply.
+A selection saved on a managed definition can combine canonical IDs from the
+deployment catalog and the editing administrator's personal catalog. A
+deployment entry takes precedence if a submitted ID appears in both catalogs.
+A duplicate ID within the personal catalog is ambiguous even if one entry
+is disabled or derives its ID from its name. Managed writes reject the
+ambiguous personal ID, and existing selections omit the conflicting entries.
+A personal binding applies only to runs owned by the owner of that installation.
+The saved definition records the installation ID and its personal owner.
+If the deployment catalog cannot be loaded, saved personal bindings can still
+resolve for their owner. A readable deployment catalog retains precedence when
+a deployment server name matches a personal runtime server name.
+Only selected and enabled personal installations can require the optional
+MCP task service during tool discovery. This applies to managed bindings, YAML
+selections, and finite lists inherited from the lead.
+Removing or disabling an installation withholds its tools. A matching ID in
+another scope or a matching legacy alias cannot replace it.
+Batch retries keep the saved selection and ownership and use the batch owner's
+current personal catalog. Inherited and YAML selections can also use the
+run owner's personal installations. A malformed scope in the saved snapshot
+fails recovery before any MCP tools are assembled.
+
+Managed updates apply the supplied fields to the current stored definition.
+Concurrent updates to different fields preserve both changes when every
+Gateway writing to the shared catalog runs a version with atomic updates.
+File-backed catalogs keep hidden lock files beside the definitions and reuse
+them after deletion and recreation. Keep those lock files while a Gateway
+can access the catalog. When upgrading from a build that locks the destination
+of a managed definition symlink, stop its writers before allowing updated
+Gateways to write to that catalog.
+
+### Upgrading gateways with shared managed-subagent storage
+
+New workers can recover existing batches. While Gateway versions share a batch
+store, submit batches only with selections supported by both versions. Drain
+and stop older workers before submitting batches that rely on any of these
+selections:
+
+- Personal MCP tools belonging to the run owner, including managed bindings.
+- Deployment-only scope for a managed binding.
+- A literal deployment installation ID beginning with `$`.
+- A selected deployment installation whose tool would otherwise be discarded
+  because another installation publishes a tool with the same name.
+
+An older worker can read and claim these snapshots. It can report an item as
+succeeded even when recovery omitted the intended MCP tools. Before restarting
+older workers for a rollback, wait for affected batches to finish on upgraded
+workers, including any retries.
+
+During a rolling upgrade, leave managed bindings set to inherit until every
+Gateway that reads the shared catalog supports independent bindings. Wait
+until every reader supports managed personal bindings before saving one on a
+shared definition. A saved empty or nonempty list is an explicit binding.
+Legacy file-backed gateways skip those definitions. Legacy SQL-backed gateways
+can fail to load the entire catalog.
+
+Keep `mcp_plugins` omitted from `subagents.custom_agents` definitions and
+`subagents.agents` overrides until every Gateway submitting a Task or Batch
+from that configuration supports these fields. An older Gateway can ignore
+even an empty YAML list and use the lead's MCP tools. It can also persist that
+inherited selection in a Batch executed by a newer worker. Before rolling back
+to such a Gateway, remove those YAML fields and keep a copy for the next upgrade.
+
+For a rollback that must preserve explicit selections, keep a separate copy of
+the catalog for the old version. Otherwise, while the new Gateway is still
+running, export the selections you need to recover and update each affected
+definition with `{"mcp_plugins": null}` to deliberately restore inheritance.
+Verify that the shared catalog has no stored `mcp_plugins` keys before
+starting a legacy Gateway. Apply the same update to any definitions written
+with a stored null by an earlier build of this feature.

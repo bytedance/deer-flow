@@ -1440,16 +1440,12 @@ async def _resolve_discovery_config(
         return extensions_config
 
     from deerflow.mcp.personal_access import authorized_personal_config
-    from deerflow.mcp.tasks.runtime import is_mcp_task_runtime_available
     from deerflow.mcp.user_config import load_user_mcp_config
 
     current = await asyncio.to_thread(load_user_mcp_config, personal_user_id)
     if current != extensions_config:
         raise McpTaskConfigurationError("Personal MCP configuration changed during discovery; retry the run")
-    extensions_config = current = await authorized_personal_config(personal_user_id, current)
-    if any(server.task_toolsets for server in current.mcp_servers.values()) and not is_mcp_task_runtime_available():
-        raise McpTaskConfigurationError("Personal MCP task toolsets require the platform's durable task runtime")
-    return extensions_config
+    return await authorized_personal_config(personal_user_id, current)
 
 
 def _prepare_server_discovery(
@@ -1476,6 +1472,12 @@ def _prepare_server_discovery(
                 sorted(set(server_names)),
             )
         return None
+
+    if personal_user_id is not None and any(all_enabled[name].task_toolsets for name in selected_names):
+        from deerflow.mcp.tasks.runtime import is_mcp_task_runtime_available
+
+        if not is_mcp_task_runtime_available():
+            raise McpTaskConfigurationError("Personal MCP task toolsets require the platform's durable task runtime")
 
     selected_view = extensions_config.model_copy(
         update={"mcp_servers": {name: all_enabled[name] for name in selected_names}},
@@ -1775,11 +1777,12 @@ async def get_user_scoped_stdio_mcp_tools(
 async def get_mcp_tools(
     extensions_config: ExtensionsConfig | None = None,
     *,
+    server_names: Collection[str] | None = None,
     personal_user_id: str | None = None,
     stdio_user_id: str | None = None,
     session_pool: MCPSessionPool | None = None,
 ) -> list[BaseTool]:
-    """Get all tools from enabled MCP servers.
+    """Get tools from enabled MCP servers.
 
     Config resolution, personal authorization, connection construction, and
     binding capture stay outside the broad discovery-phase handler so they keep
@@ -1791,6 +1794,9 @@ async def get_mcp_tools(
             revision from disk, so Gateway API edits are picked up without a
             restart. Callers that must prove which revision produced these tools
             (the cache initializer) pass the exact instance they snapshotted.
+        server_names: Restrict discovery to these server names. ``None`` selects all
+            enabled servers. Selection does not change the configuration snapshot
+            used to authorize personal discovery.
         personal_user_id: When set, that user's authorized personal MCP
             configuration is discovered instead of the deployment one.
         session_pool: Optional session pool pinned by the caller. Cache
@@ -1799,7 +1805,7 @@ async def get_mcp_tools(
             replacement pool; ``None`` resolves the current singleton.
 
     Returns:
-        Wrapped tools from every enabled server, in enabled-server declaration
+        Wrapped tools from the selected enabled servers, in enabled-server declaration
         order. Returns an empty list when the adapter is unavailable or when a
         discovery-phase failure is caught by the handler described above.
     """
@@ -1810,7 +1816,7 @@ async def get_mcp_tools(
     extensions_config = await _resolve_discovery_config(extensions_config, personal_user_id)
     prepared = _prepare_server_discovery(
         extensions_config,
-        server_names=None,
+        server_names=server_names,
         personal_user_id=personal_user_id,
         stdio_user_id=stdio_user_id,
         session_pool=session_pool,

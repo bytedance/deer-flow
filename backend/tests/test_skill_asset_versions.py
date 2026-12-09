@@ -333,11 +333,11 @@ def test_global_toggle_serializes_same_name_creation(assets, monkeypatch, tmp_pa
     errors = []
     write_config = skills_router.atomic_write_extensions_config
 
-    def pause_config_write(path, raw):
+    def pause_config_write(path, raw, **kwargs):
         entered.set()
         if not release.wait(2):
             raise TimeoutError("test did not release config write")
-        write_config(path, raw)
+        write_config(path, raw, **kwargs)
 
     def toggle():
         try:

@@ -2,12 +2,15 @@
 
 import asyncio
 import logging
+import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
+from support.symlinks import symlink_or_skip
 
 from deerflow.config.app_config import AppConfig
 from deerflow.config.managed_models import ManagedModel, ManagedModelStore, merge_managed_models
@@ -36,6 +39,64 @@ def test_persist_encrypt_preserve_secret_and_revision(store):
         store.save(profile(), expected_revision=first.revision)
     with pytest.raises(FileExistsError):
         store.save(profile(), expected_revision=None)
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires POSIX directory permission enforcement")
+def test_save_replaces_catalog_symlink_in_a_writable_directory(store, tmp_path):
+    first = store.save(profile(), expected_revision=None)
+    external = tmp_path / "external-models"
+    external.mkdir()
+    target = external / store.path.name
+    store.path.rename(target)
+    symlink_or_skip(store.path, target)
+    original = target.read_bytes()
+
+    external.chmod(0o555)
+    try:
+        updated = store.save(profile(enabled=False), expected_revision=first.revision)
+        assert store.list() == [updated]
+        assert not store.path.is_symlink()
+        assert list(external.iterdir()) == [target]
+        assert target.read_bytes() == original
+    finally:
+        external.chmod(0o755)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises POSIX legacy sidecar contention")
+def test_save_waits_for_legacy_writer_on_symlink_target(store, tmp_path, monkeypatch):
+    import fcntl
+
+    original = store.save(profile(), expected_revision=None)
+    target = tmp_path / store.path.name
+    store.path.rename(target)
+    symlink_or_skip(store.path, target)
+    legacy_sidecar = target.with_name(f".{target.name}.lock")
+    real_flock = fcntl.flock
+    peer_progress = threading.Event()
+    peer_contended = threading.Event()
+
+    def observe_contention(fd, operation):
+        if operation == fcntl.LOCK_EX:
+            try:
+                return real_flock(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                peer_contended.set()
+                peer_progress.set()
+        return real_flock(fd, operation)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with legacy_sidecar.open("a+b") as legacy:
+            real_flock(legacy.fileno(), fcntl.LOCK_EX)
+            monkeypatch.setattr(fcntl, "flock", observe_contention)
+            pending = pool.submit(store.save, profile(enabled=False), expected_revision=original.revision)
+            pending.add_done_callback(lambda _: peer_progress.set())
+            assert peer_progress.wait(10)
+            assert peer_contended.is_set(), "Save completed before the legacy sidecar was released"
+            assert store.path.is_symlink()
+        saved = pending.result(timeout=10)
+    assert store.list() == [saved]
+    assert saved.enabled is False
+    assert not store.path.is_symlink()
 
 
 def test_snapshot_merge_yaml_precedence_and_disable(store):
@@ -211,6 +272,31 @@ async def test_admin_gate_and_response_redaction(store, monkeypatch):
     with pytest.raises(HTTPException) as exc:
         await router.list_managed_models(member)
     assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_create_model_replaces_catalog_link_when_target_directory_is_missing(store, tmp_path, monkeypatch):
+    from app.gateway.routers import managed_models as router
+
+    config = AppConfig.model_validate({"sandbox": {"use": "test"}})
+    monkeypatch.setattr(router, "get_app_config", lambda: config)
+    admin = SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(system_role="admin")))
+    store.path.parent.mkdir()
+    target = tmp_path / "missing-directory" / store.path.name
+    symlink_or_skip(store.path, target)
+    body = router.SaveModelRequest(config=profile(enabled=False))
+
+    saved = await router.save_model(admin, body)
+
+    assert saved["name"] == body.config.name
+    assert saved["enabled"] is False
+    assert saved["has_api_key"] is True
+    assert "api_key" not in saved
+    assert not store.path.is_symlink()
+    assert not target.parent.exists()
+    assert b"test-secret" not in store.path.read_bytes()
+    (persisted,) = ManagedModelStore().list()
+    assert persisted.public() == saved
 
 
 def test_config_loader_sees_changes_without_yaml_write(store, tmp_path, monkeypatch):

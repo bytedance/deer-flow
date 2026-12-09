@@ -160,6 +160,36 @@ missing, partially written or invalid file keeps the previously loaded configura
 until a complete revision lands, including when it disappears during a reload;
 the Gateway logs one warning per such revision.
 
+Shared file-backed configuration writes use a lock file next to the config.
+Lock names use Unicode normalization, case folding and removal of Unicode
+default-ignorable characters before checking the volume's filename limit.
+Extensions configuration writers also acquire their writable legacy sidecar
+when it is a separate file. During a mixed-version rollout, use the same
+configured filename spelling for all versions, or pause writes until all
+Gateways and embedded clients have upgraded.
+
+MCP and skills cache resets use a separate marker beside the config. On
+volumes that accept the composed Unicode legacy marker name, its decomposed
+length alone does not change the marker. If an upgrade or rollback changes
+the marker name for a custom config, switch all Gateway readers and writers
+together to keep cache resets visible across replicas. Separately named
+hard-linked configs use independent markers because a write can replace
+either directory entry. A poller that sees a different symlink destination
+rebuilds its cache even if neither destination has a marker yet.
+
+`mcpServers.<server>.capability.id` is a literal installation ID. Catalog
+discovery and new managed subagent selections use this ID. At runtime, an
+existing selection can still match the previously expanded ID for a deployment
+reference such as `$INSTALLATION_ID`. A selection that matches multiple
+installations is rejected by the runtime filter. Use stable literal IDs for
+new deployment entries.
+
+Pause runtime writes before repointing a symlinked extensions configuration.
+A writer that has already entered its file lock uses the pinned destination
+for the rest of the transaction. The deployment MCP API returns HTTP 409
+when it detects a destination change during publication or reload. Retry the request
+against the newly selected file.
+
 ### Recursion Limits
 
 Gateway runs use the top-level `recursion_limit` as their LangGraph super-step
@@ -546,11 +576,20 @@ DEER_FLOW_RUN_LIVE_TESTS=1 uv run --no-sync pytest tests/test_managed_presets_li
 These requests may incur provider charges and do not save credentials. Keep the
 existing DeepSeek live suite for the legacy custom endpoint and tool-history path.
 
-**Backup and recovery:** keep the entire `$DEER_FLOW_HOME/managed-models/`
-directory on persistent storage, including the matched `catalog.enc` and `key`.
-Take a consistent backup while writes are paused (or through a filesystem
-snapshot); restore the pair together with restrictive filesystem permissions.
+**Backup and recovery:** keep `$DEER_FLOW_HOME/managed-models/` on persistent
+storage. Back up `catalog.enc` and `key` as a matched pair while writes are
+paused or through a filesystem snapshot. Restore the pair with restrictive
+filesystem permissions. Lock sidecars are runtime files and should be left
+out of the restore.
 Share the same directory across workers/replicas that need the same catalog.
+When a restored catalog starts as a symlink, the first save replaces that
+directory entry. If the symlink points into a missing directory, creating a
+model writes a new local catalog and leaves the target directory absent.
+If old and new Gateways share a catalog restored this way,
+pause catalog writes during the rolling upgrade. Let in-flight writes finish
+and retire the old writers before resuming catalog writes. An old writer
+already waiting on the former target can otherwise overwrite an update made
+after the symlink is replaced.
 The existing thread/process locks, atomic writes and Fernet encryption remain;
 SQL does not replicate these files. Anyone able to read both files can decrypt
 the credentials. A missing/wrong key or corrupt catalog fails closed; restore a

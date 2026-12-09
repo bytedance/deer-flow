@@ -185,3 +185,84 @@ def test_managed_definitions_cache_serializes_concurrent_first_load(monkeypatch)
     assert all("planner" in names for names in results)
     assert store.signature_calls == 1
     assert store.list_calls == 1
+
+
+def test_mcp_selection_follows_definition_and_override_precedence(monkeypatch):
+    from deerflow.config.subagents_config import SubagentOverrideConfig
+
+    managed = _managed("planner").model_copy(update={"mcp_plugins": ["planner-id"]})
+    monkeypatch.setattr(registry, "_managed_definitions", lambda **_: [managed])
+    raw = {
+        "custom_agents": {"custom": {"description": "Custom", "system_prompt": "Work.", "mcp_plugins": ["custom-id"]}},
+        "agents": {"general-purpose": {"mcp_plugins": []}, "custom": {"mcp_plugins": None}, "planner": {"mcp_plugins": ["override-id"]}},
+    }
+    config = SubagentsAppConfig.model_validate(raw)
+    config = SubagentsAppConfig.model_validate_json(config.model_dump_json(exclude_unset=True))
+
+    assert registry.get_subagent_config("general-purpose", app_config=config).mcp_plugins == []
+    assert registry.get_subagent_config("custom", app_config=config).mcp_plugins is None
+    assert registry.get_subagent_config("planner", app_config=config).mcp_plugins == ["override-id"]
+    assert registry.get_subagent_config("planner", app_config=SubagentsAppConfig()).mcp_plugins == ["planner-id"]
+    config.agents["custom"] = SubagentOverrideConfig()
+    assert registry.get_subagent_config("custom", app_config=config).mcp_plugins == ["custom-id"]
+    assert registry.BUILTIN_SUBAGENTS["general-purpose"].mcp_plugins is None
+
+
+def test_managed_mcp_selection_scope_follows_the_effective_binding(monkeypatch):
+    managed = _managed("planner").model_copy(update={"mcp_plugins": ["deployment-id", "personal-id"], "mcp_personal_bindings": {"personal-id": "owner"}})
+    monkeypatch.setattr(registry, "_managed_definitions", lambda **_: [managed])
+    config = SubagentsAppConfig.model_validate({"custom_agents": {"yaml-agent": {"description": "Agent", "system_prompt": "Work.", "mcp_plugins": ["personal-id"]}}})
+    planner = registry.get_subagent_config("planner", app_config=config)
+    assert planner.mcp_plugins == ["deployment-id", "personal-id"]
+    assert planner.mcp_deployment_only is True
+    assert planner.mcp_personal_bindings == {"personal-id": "owner"}
+    assert registry.get_subagent_config("yaml-agent", app_config=config).mcp_deployment_only is False
+
+    for selection in (None, [], ["personal-id"]):
+        config = SubagentsAppConfig.model_validate({"agents": {"planner": {"mcp_plugins": selection}}})
+        planner = registry.get_subagent_config("planner", app_config=config)
+        assert planner.mcp_plugins == selection
+        assert planner.mcp_deployment_only is False
+        assert planner.mcp_personal_bindings == {}
+
+
+def test_yaml_mcp_selection_preserves_literal_catalog_ids(tmp_path, monkeypatch):
+    from deerflow.capabilities.runtime import selected_mcp_server_names
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.extensions_config import ExtensionsConfig
+
+    extensions = tmp_path / "extensions_config.json"
+    extensions.write_text(
+        '{"mcpServers":{"literal":{"command":"fixture","capability":{"id":"$TEST_LITERAL_MCP_ID"}},"configured":{"command":"fixture","capability":{"id":"configured-id"}}}}',
+        encoding="utf-8",
+        newline="\n",
+    )
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
+    monkeypatch.delenv("TEST_LITERAL_MCP_ID", raising=False)
+    monkeypatch.setenv("TEST_MCP_REFERENCE", "configured-id")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "sandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\n"
+        "subagents:\n  custom_agents:\n    reader:\n"
+        "      description: Reader\n      system_prompt: Read.\n"
+        "      mcp_plugins: ['$$TEST_LITERAL_MCP_ID', '$TEST_MCP_REFERENCE']\n"
+        "  agents:\n    general-purpose:\n      mcp_plugins: ['$$TEST_LITERAL_MCP_ID']\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    config = AppConfig.from_file(str(config_path))
+    deployment = ExtensionsConfig.from_file()
+    assert selected_mcp_server_names(registry.get_subagent_config("reader", app_config=config).mcp_plugins, deployment) == {"literal", "configured"}
+    assert selected_mcp_server_names(registry.get_subagent_config("general-purpose", app_config=config).mcp_plugins, deployment) == {"literal"}
+
+    monkeypatch.setenv("TEST_LITERAL_MCP_ID", "configured-id")
+    config = AppConfig.from_file(str(config_path))
+    assert registry.get_subagent_config("general-purpose", app_config=config).mcp_plugins == ["$TEST_LITERAL_MCP_ID"]
+
+    extensions.write_text('{"mcpServers":{"configured":{"command":"fixture","capability":{"id":"configured-id"}}}}', encoding="utf-8", newline="\n")
+    config = AppConfig.from_file(str(config_path))
+    deployment = ExtensionsConfig.from_file()
+    selection = registry.get_subagent_config("general-purpose", app_config=config).mcp_plugins
+    assert selection == ["$TEST_LITERAL_MCP_ID"]
+    assert selected_mcp_server_names(selection, deployment) == set()
+    assert selected_mcp_server_names(registry.get_subagent_config("reader", app_config=config).mcp_plugins, deployment) == {"configured"}

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 
 from deerflow.config._boolean_guards import reject_boolean
 from deerflow.config.file_signature import ConfigSignature, get_config_signature, read_config_with_signature
@@ -25,6 +25,7 @@ from deerflow.constants import (
     MCP_TASK_NAME_MAX_LENGTH,
     MCP_TASK_SERVER_NAME_MAX_LENGTH,
 )
+from deerflow.utils.file_lock import advisory_file_lock
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,13 @@ def validate_mcp_credential_env_var(value: str | None) -> str | None:
 _JSON_KWARGS_ERROR = "middleware kwargs values must be JSON types (object, array, string, number, boolean, or null)"
 _non_atomic_fallback_targets: set[Path] = set()
 _non_atomic_fallback_targets_lock = threading.Lock()
+
+
+def active_mcp_servers_key(config: dict[str, Any]) -> str:
+    """Use the same MCP map as Pydantic, preserving the spelling of stored config."""
+    if "mcp_servers" in config and "mcpServers" not in config:
+        return "mcp_servers"
+    return "mcpServers"
 
 
 def normalize_mcp_transport_alias(data: Any) -> Any:
@@ -314,6 +322,19 @@ class McpUserOAuthConfig(BaseModel):
 
 class McpServerConfig(BaseModel):
     """Configuration for a single MCP server."""
+
+    _legacy_installation_id: str | None = PrivateAttr(default=None)
+    _personal_catalog_id: str | None = PrivateAttr(default=None)
+
+    @property
+    def legacy_installation_id(self) -> str | None:
+        """Return the previously expanded ID for a deployment file reference."""
+        return self._legacy_installation_id
+
+    @property
+    def personal_catalog_id(self) -> str | None:
+        """Return the published ID for a personal entry."""
+        return self._personal_catalog_id
 
     enabled: bool = Field(default=True, description="Whether this MCP server is enabled")
     type: str = Field(default="stdio", description="Transport type: 'stdio', 'sse', or 'http'")
@@ -692,12 +713,35 @@ class ExtensionsConfig(BaseModel):
         try:
             data, signature = read_config_with_signature(resolved_path)
             config_data = json.loads(data.decode("utf-8-sig"))
-            config_data = cls.resolve_env_variables(config_data)
-            return cls.model_validate(config_data), signature
+            return cls._validate_config_with_env(config_data), signature
         except json.JSONDecodeError as e:
             raise ValueError(f"Extensions config file at {resolved_path} is not valid JSON: {e}") from e
         except Exception as e:
             raise RuntimeError(f"Failed to load extensions config from {resolved_path}: {e}") from e
+
+    @classmethod
+    def _validate_config_with_env(cls, config: Any) -> "ExtensionsConfig":
+        resolved = cls.resolve_env_variables(config)
+        legacy_ids: dict[str, str] = {}
+        if isinstance(config, dict):
+            active_key = active_mcp_servers_key(config)
+            for key in ("mcpServers", "mcp_servers"):
+                servers = config.get(key)
+                if not isinstance(servers, dict):
+                    continue
+                for name, server in servers.items():
+                    capability = server.get("capability") if isinstance(server, dict) else None
+                    if isinstance(capability, dict) and "id" in capability:
+                        literal = capability["id"]
+                        if key == active_key and isinstance(literal, str) and literal.startswith("$"):
+                            legacy_ids[name] = resolved[key][name]["capability"]["id"]
+                        resolved[key][name]["capability"]["id"] = literal
+        parsed = cls.model_validate(resolved)
+        for name, value in legacy_ids.items():
+            # Keep compatibility values out of serialized configuration and
+            # the catalog response, which only advertises literal IDs.
+            parsed.mcp_servers[name]._legacy_installation_id = value
+        return parsed
 
     @classmethod
     def resolve_env_variables(cls, config: Any) -> Any:
@@ -822,6 +866,10 @@ def _fsync_directory_best_effort(directory: Path) -> None:
             logger.debug("Could not close extensions config directory: %s", directory, exc_info=True)
 
 
+class ExtensionsConfigWriteUncertainError(OSError):
+    """An in-place write failed after opening and truncating the live file."""
+
+
 def _overwrite_in_place(target_path: Path, source_path: Path) -> None:
     """Copy *source_path* onto *target_path* without unlinking the destination inode.
 
@@ -831,10 +879,14 @@ def _overwrite_in_place(target_path: Path, source_path: Path) -> None:
     this path when the atomic route is impossible.
     """
     payload = source_path.read_bytes()
-    with open(target_path, "wb") as target_file:
-        target_file.write(payload)
-        target_file.flush()
-        os.fsync(target_file.fileno())
+    target_file = target_path.open("wb")
+    try:
+        with target_file:
+            target_file.write(payload)
+            target_file.flush()
+            os.fsync(target_file.fileno())
+    except OSError as exc:
+        raise ExtensionsConfigWriteUncertainError(exc.errno, "Extensions config may have changed during the in-place write", target_path) from exc
 
 
 def _log_non_atomic_fallback(target_path: Path) -> None:
@@ -851,7 +903,7 @@ def _log_non_atomic_fallback(target_path: Path) -> None:
     )
 
 
-def atomic_write_extensions_config(path: Path, data: dict[str, Any]) -> None:
+def atomic_write_extensions_config(path: Path, data: dict[str, Any], *, follow_symlinks: bool = True) -> None:
     """Write extensions config without exposing a truncated or partial file.
 
     Falls back to a non-atomic in-place overwrite when the destination is a
@@ -862,9 +914,15 @@ def atomic_write_extensions_config(path: Path, data: dict[str, Any]) -> None:
     compose stack (MCP enable/disable, ``PUT``/``PATCH /api/mcp/config``,
     skill updates), contradicting the documented promise that the file is
     editable at runtime through the API.
+
+    Callers that hold the lock for a resolved destination pass
+    ``follow_symlinks=False`` to prevent redirecting publication to a peer's file.
     """
-    path = Path(path)
-    target_path = path.resolve(strict=False) if path.is_symlink() else path
+    target_path = Path(path)
+    if target_path.is_symlink():
+        if not follow_symlinks:
+            raise OSError(errno.ESTALE, "Extensions config destination became a symlink", target_path)
+        target_path = target_path.resolve(strict=False)
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
     existing_mode: int | None = None
@@ -879,7 +937,7 @@ def atomic_write_extensions_config(path: Path, data: dict[str, Any]) -> None:
             mode="w",
             encoding="utf-8",
             dir=target_path.parent,
-            prefix=f".{target_path.name}.",
+            prefix=".extensions-config.",
             suffix=".tmp",
             delete=False,
         ) as temporary_file:
@@ -895,6 +953,8 @@ def atomic_write_extensions_config(path: Path, data: dict[str, Any]) -> None:
         except OSError as exc:
             if exc.errno != errno.EBUSY:
                 raise
+            if not follow_symlinks and target_path.is_symlink():
+                raise OSError(errno.ESTALE, "Extensions config destination became a symlink", target_path) from exc
             _log_non_atomic_fallback(target_path)
             _overwrite_in_place(target_path, temporary_path)
         _fsync_directory_best_effort(target_path.parent)
@@ -930,13 +990,21 @@ def read_raw_extensions_config(path: Path) -> dict[str, Any]:
     return raw_data
 
 
+def read_written_extensions_config_signature(path: Path, expected: dict[str, Any]) -> ConfigSignature | None:
+    """Verify the saved document and return the signature of those exact bytes."""
+    data, signature = read_config_with_signature(path)
+    # Ignore whitespace while preserving declaration order, which affects MCP
+    # tool precedence, and the JSON types of raw values.
+    return signature if json.dumps(json.loads(data)) == json.dumps(expected) else None
+
+
 def validate_raw_extensions_config(raw_data: dict[str, Any]) -> ExtensionsConfig:
     """Validate a raw write candidate exactly as the runtime will load it.
 
     Resolution works on a copy, so *raw_data* keeps its placeholders and can be
     written as-is once this returns.
     """
-    return ExtensionsConfig.model_validate(ExtensionsConfig.resolve_env_variables(raw_data))
+    return ExtensionsConfig._validate_config_with_env(raw_data)
 
 
 def set_raw_skill_enabled(raw_data: dict[str, Any], skill_name: str, enabled: bool) -> None:
@@ -1093,44 +1161,15 @@ extensions_config_write_lock = threading.Lock()
 
 
 @contextmanager
-def extensions_config_file_lock(path: Path) -> Iterator[None]:
-    """Exclude read-modify-write cycles in other Gateway processes.
-
-    ``extensions_config_write_lock`` serializes threads in this process. This
-    sidecar advisory lock extends the same critical section across worker
-    processes and separate embedded clients that share the config directory.
-    Callers must hold both locks around the complete read, merge, write, and
-    reload cycle; locking only the final atomic replace still permits lost
-    updates.
-    """
-    target_path = Path(path)
-    target_path = target_path.resolve(strict=False) if target_path.is_symlink() else target_path.absolute()
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = target_path.parent / f".{target_path.name}.lock"
-
-    with open(lock_path, "a+b") as lock_file:
-        if os.name == "nt":
-            import msvcrt
-
-            lock_file.seek(0, os.SEEK_END)
-            if lock_file.tell() == 0:
-                lock_file.write(b"\0")
-                lock_file.flush()
-            lock_file.seek(0)
-            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                lock_file.seek(0)
-                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+def extensions_config_file_lock(path: Path) -> Iterator[Path]:
+    """Yield the resolved destination covered by the cross-process lock."""
+    while True:
+        target = path.resolve()
+        legacy_target = target if path.is_symlink() else path.absolute()
+        with advisory_file_lock(target, legacy_target=legacy_target):
+            if os.fspath(path.resolve()) == os.fspath(target):
+                yield target
+                return
 
 
 def reload_extensions_config(config_path: str | None = None) -> ExtensionsConfig:

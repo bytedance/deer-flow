@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from support.symlinks import symlink_or_skip
 
 from app.gateway.deps import require_admin_user
 from app.gateway.routers import mcp as mcp_router
@@ -750,7 +751,7 @@ def _track_mcp_reconciliation_handoff(monkeypatch):
     finished = []
     pending = object()
 
-    def fake_prepare(config, *, config_path):
+    def fake_prepare(config, *, config_path, config_signature):
         prepared.append((config, config_path))
         return pending
 
@@ -2148,7 +2149,7 @@ async def test_committed_config_write_reports_reconciliation_failure_after_conse
     recovery_pending = object()
     finished = []
 
-    def fail_prepare(config, *, config_path):
+    def fail_prepare(config, *, config_path, config_signature):
         raise RuntimeError("reconcile boom")
 
     monkeypatch.setattr(mcp_router.ExtensionsConfig, "resolve_config_path", lambda _config_path=None: config_path)
@@ -2494,6 +2495,89 @@ async def test_update_mcp_server_state_updates_valid_target_despite_unrelated_di
     assert response.mcp_servers["semantic-scholar"].env == {"S2_API_KEY": "***"}
     assert len(prepared) == 1
     assert finished == [pending]
+
+
+@pytest.mark.asyncio
+async def test_update_mcp_state_does_not_publish_a_retired_snapshot_to_rotated_config(monkeypatch, tmp_path):
+    configured = tmp_path / "extensions_config.json"
+    retired = tmp_path / "old.json"
+    live = tmp_path / "new.json"
+    server = {"sample": {"enabled": True, "type": "http", "url": "https://example.com/mcp"}}
+    old_document = {"mcpServers": server, "skills": {"retired": {"enabled": True}}}
+    new_document = {"mcpServers": server, "skills": {"live": {"enabled": True}}}
+    retired.write_text(json.dumps(old_document), encoding="utf-8")
+    live.write_text(json.dumps(new_document), encoding="utf-8")
+    symlink_or_skip(configured, retired)
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(configured))
+    replacement = tmp_path / "replacement"
+    symlink_or_skip(replacement, live)
+    real_publish = mcp_router.atomic_write_extensions_config
+
+    def rotate_then_publish(path, document, **kwargs):
+        replacement.replace(configured)
+        real_publish(path, document, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mcp_router, "atomic_write_extensions_config", rotate_then_publish)
+        with pytest.raises(HTTPException) as conflict:
+            await update_mcp_server_state(_request_with_role("admin"), McpServerStateUpdateRequest(server_name="sample", enabled=False))
+
+    assert conflict.value.status_code == 409
+    assert configured.resolve() == live
+    assert json.loads(live.read_text(encoding="utf-8")) == new_document
+    assert not json.loads(retired.read_text(encoding="utf-8"))["mcpServers"]["sample"]["enabled"]
+
+    response = await update_mcp_server_state(_request_with_role("admin"), McpServerStateUpdateRequest(server_name="sample", enabled=False))
+    assert not response.mcp_servers["sample"].enabled
+    assert json.loads(live.read_text(encoding="utf-8"))["skills"] == new_document["skills"]
+
+
+@pytest.mark.asyncio
+async def test_update_mcp_state_does_not_follow_a_new_symlink_at_the_locked_entry(monkeypatch, tmp_path):
+    configured = tmp_path / "extensions_config.json"
+    live = tmp_path / "live.json"
+    document = {"mcpServers": {"sample": {"enabled": True, "type": "http", "url": "https://example.com/mcp"}}}
+    configured.write_text(json.dumps(document), encoding="utf-8")
+    live.write_bytes(configured.read_bytes())
+    replacement = tmp_path / "replacement"
+    symlink_or_skip(replacement, live)
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(configured))
+    real_publish = mcp_router.atomic_write_extensions_config
+
+    def rotate_then_publish(target, raw, **kwargs):
+        replacement.replace(target)
+        real_publish(target, raw, **kwargs)
+
+    monkeypatch.setattr(mcp_router, "atomic_write_extensions_config", rotate_then_publish)
+    with pytest.raises(HTTPException) as conflict:
+        await update_mcp_server_state(_request_with_role("admin"), McpServerStateUpdateRequest(server_name="sample", enabled=False))
+    assert conflict.value.status_code == 409
+    assert json.loads(live.read_text(encoding="utf-8")) == document
+
+
+@pytest.mark.asyncio
+async def test_update_mcp_state_rejects_rotation_during_reload(monkeypatch, tmp_path):
+    configured = tmp_path / "extensions_config.json"
+    retired = tmp_path / "retired.json"
+    live = tmp_path / "live.json"
+    server = {"enabled": True, "type": "http", "url": "https://example.com/mcp"}
+    retired.write_text(json.dumps({"mcpServers": {"sample": server}}), encoding="utf-8")
+    live.write_text(json.dumps({"mcpServers": {"next": server}}), encoding="utf-8")
+    symlink_or_skip(configured, retired)
+    replacement = tmp_path / "replacement"
+    symlink_or_skip(replacement, live)
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(configured))
+    real_reload = mcp_router.reload_extensions_config
+
+    def rotate_then_reload():
+        replacement.replace(configured)
+        return real_reload()
+
+    monkeypatch.setattr(mcp_router, "reload_extensions_config", rotate_then_reload)
+    with pytest.raises(HTTPException) as conflict:
+        await update_mcp_server_state(_request_with_role("admin"), McpServerStateUpdateRequest(server_name="sample", enabled=False))
+    assert conflict.value.status_code == 409
+    assert json.loads(live.read_text(encoding="utf-8"))["mcpServers"] == {"next": server}
 
 
 @pytest.mark.asyncio

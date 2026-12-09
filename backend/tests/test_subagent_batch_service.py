@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from support.mcp_agent_auth import real_subagents as real_subagents
 
 from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
@@ -1799,3 +1800,259 @@ async def test_a_worker_cancelled_while_pinning_releases_the_pin_it_got(monkeypa
 
     finish.set()
     await _wait_until(lambda: pin.released == 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("catalog", ["deployment", "personal-owner", "personal-owner-task-sibling", "managed-collision", "managed-removed", "managed-personal", "managed-mixed"])
+async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monkeypatch, tmp_path, real_subagents, catalog):
+    import json
+    import sys
+    from collections import Counter
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from _agent_e2e_helpers import FakeToolCallingModel
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from pydantic import PrivateAttr
+
+    from deerflow.capabilities.runtime import installation_id
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.config.subagents_config import SubagentOverrideConfig
+    from deerflow.mcp.cache import reset_mcp_tools_cache
+    from deerflow.mcp.user_config import personal_server_name, user_mcp_config_path
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+    from deerflow.persistence.managed_subagents import ManagedSubagentDefinition, get_managed_subagent_store
+    from deerflow.persistence.subagent_batches import SubagentBatchRepository
+    from deerflow.tools.builtins.batch_task_tool import BatchTaskItem, bind_batch_tools
+
+    managed = catalog.startswith("managed-")
+    removed = catalog == "managed-removed"
+    mixed = catalog == "managed-mixed"
+    managed_personal = catalog == "managed-personal" or mixed
+    personal_id = "personal-fixture" if managed_personal else installation_id("fixture", {})
+    calls = tmp_path / "calls.txt"
+    personal_calls = tmp_path / "personal-calls.txt" if managed else calls
+    server = tmp_path / "echo.py"
+    server.write_text(
+        "from mcp.server.fastmcp import FastMCP\n"
+        "from pathlib import Path\n"
+        "import sys\n"
+        'Path(sys.argv[1]).with_suffix(".started").touch()\n'
+        'mcp = FastMCP("fixture")\n'
+        "@mcp.tool()\n"
+        "def echo(text: str) -> str:\n"
+        '    with Path(sys.argv[1]).open("a", encoding="utf-8") as log:\n'
+        '        log.write(text + "\\n")\n'
+        '    return "stdio:" + text\n'
+        "mcp.run()\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    extensions = tmp_path / "extensions_config.json"
+    connection = {"enabled": True, "command": sys.executable, "args": [str(server), str(calls)]}
+    extensions.write_text(
+        json.dumps({"mcpServers": {} if catalog.startswith("personal-owner") else {"fixture": connection}}),
+        encoding="utf-8",
+    )
+    working_config = tmp_path / "config.yaml"
+    working_config.write_text(
+        "sandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\nmodels:\n  - name: model-a\n    use: langchain_openai:ChatOpenAI\n    model: offline\n    api_key: unused\ntool_search:\n  enabled: false\nmemory:\n  enabled: false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(working_config))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    app_config = AppConfig.from_file(str(working_config))
+    echo_names = ["fixture_echo"]
+    if catalog != "deployment":
+        for owner, output in (("user-1", personal_calls), ("default", tmp_path / "other-owner-calls.txt")):
+            path = user_mcp_config_path(owner)
+            path.parent.mkdir(parents=True)
+            definition = {**connection, "args": [str(server), str(output)], "capability": {"id": personal_id}}
+            servers = {"fixture": definition}
+            if managed_personal and owner == "user-1":
+                servers["disabled-sibling"] = {
+                    **connection,
+                    "enabled": False,
+                    "args": [str(server), str(tmp_path / "disabled-personal-calls.txt")],
+                    "task_toolsets": [{"name": "reports", "submit_tool": "submit_report", "status_tool": "status_report", "cancel_tool": "cancel_report"}],
+                }
+            if catalog == "personal-owner-task-sibling" and owner == "user-1":
+                servers["unselected-task-server"] = {
+                    **connection,
+                    "args": [str(server), str(tmp_path / "unselected-personal-calls.txt")],
+                    "task_toolsets": [{"name": "reports", "submit_tool": "submit_report", "status_tool": "status_report", "cancel_tool": "cancel_report"}],
+                }
+            path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+            if owner == "user-1":
+                echo_names.append(personal_server_name(owner, "fixture", definition) + "_echo")
+
+        async def allow_fixture_owner(owner):
+            return owner in {"user-1", "default"}
+
+        monkeypatch.setattr("deerflow.mcp.personal_access._admin_checker", allow_fixture_owner)
+
+    class OfflineEchoModel(FakeToolCallingModel):
+        _echo_names: list[str] = PrivateAttr(default_factory=list)
+
+        def bind_tools(self, tools, **kwargs):
+            bound = {tool.name for tool in tools}
+            self._echo_names = [name for name in echo_names if name in bound]
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            tool_results = [message for message in messages if isinstance(message, ToolMessage)]
+            if tool_results:
+                assert all(result.status == "success" for result in tool_results)
+                answer = AIMessage(content=", ".join(result.content[0]["text"] for result in tool_results))
+            elif self._echo_names:
+                prompt = next(message.content for message in messages if isinstance(message, HumanMessage))
+                token = next(line.removeprefix("MCP echo: ") for line in prompt.splitlines() if line.startswith("MCP echo: "))
+                names = self._echo_names if mixed and token.startswith("independent-") else self._echo_names[:1]
+                answer = AIMessage(content="", tool_calls=[{"name": name, "args": {"text": token}, "id": f"echo-{index}", "type": "tool_call"} for index, name in enumerate(names)])
+            else:
+                answer = AIMessage(content="No MCP tool")
+            return ChatResult(generations=[ChatGeneration(message=answer)])
+
+    monkeypatch.setattr(real_subagents, "create_chat_model", lambda **_kwargs: OfflineEchoModel(responses=[]))
+    reset_mcp_tools_cache()
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    repository = SubagentBatchRepository(get_session_factory())
+    service = SubagentBatchService(
+        repository=repository,
+        config=SubagentBatchesConfig(poll_interval_seconds=0.1),
+        runtime_config=SubagentRuntimeConfig(max_running=1),
+        app_config=app_config,
+    )
+    try:
+        expected_by_batch = {}
+        expected_calls = []
+        batch_tool, *_ = bind_batch_tools(service, app_config=app_config)
+        chosen = installation_id("fixture", {})
+        if managed:
+            store = get_managed_subagent_store(app_config)
+            await asyncio.to_thread(
+                store.create,
+                ManagedSubagentDefinition(
+                    name="mcp-planner",
+                    description="Plan.",
+                    system_prompt="Use the available tool.",
+                    mcp_plugins=[chosen, personal_id] if mixed else [personal_id if managed_personal else chosen],
+                    mcp_personal_bindings={personal_id: "user-1"} if managed_personal else {},
+                ),
+            )
+        submissions = [
+            ("empty", [], [chosen], False),
+            ("inherit-empty", None, [], False),
+            ("independent", [chosen, "removed-id", chosen], [], not removed),
+            ("inherit", None, [chosen], catalog != "managed-collision"),
+            ("removed", ["removed-id"], [chosen], False),
+        ]
+        personal_token = None
+        personal_batch_id = None
+        for key, child, parent, should_call in submissions:
+            app_config.subagents.agents["general-purpose"] = SubagentOverrideConfig(mcp_plugins=child)
+            token = f"{key}-{uuid4().hex}"
+            command = await batch_tool.coroutine(
+                runtime=SimpleNamespace(
+                    state={"messages": [AIMessage(content="", id=f"dispatch-{key}", tool_calls=[{"name": "batch_task", "id": f"mcp-call-{key}", "args": {}}])]},
+                    context={"user_id": "user-1", "thread_id": "thread-1", "run_id": "run-1", THREAD_INCARNATION_CONTEXT_KEY: "thread-1-incarnation"},
+                    config={"metadata": {"mcp_plugins": parent, "tool_groups": ["mcp"], "model_name": "model-a"}},
+                ),
+                title="Echo batch",
+                items=[BatchTaskItem(key=key, prompt=f"MCP echo: {token}")],
+                subagent_type="mcp-planner" if managed and key == "independent" else "general-purpose",
+                tool_call_id=f"mcp-call-{key}",
+            )
+            (message,) = command.update["messages"]
+            assert message.status == "success", message.content
+            expected_by_batch[message.additional_kwargs["subagent_batch_id"]] = f"stdio:{token}" if should_call else "No MCP tool"
+            if managed_personal and key == "independent":
+                personal_token = token
+                personal_batch_id = message.additional_kwargs["subagent_batch_id"]
+                if mixed:
+                    expected_by_batch[personal_batch_id] = f"stdio:{token}, stdio:{token}"
+                    expected_calls.append(token)
+                await asyncio.to_thread(store.delete, "mcp-planner")
+            elif should_call:
+                expected_calls.append(token)
+
+        legacy_token = f"legacy-{uuid4().hex}"
+        legacy_request = _request(items=[{"key": "legacy", "prompt": f"MCP echo: {legacy_token}"}])
+        legacy_request.execution_spec[THREAD_INCARNATION_CONTEXT_KEY] = "thread-1-incarnation"
+        legacy = await service.submit(legacy_request)
+        if catalog == "personal-owner-task-sibling":
+            # An omitted legacy selection discovers all enabled connections,
+            # including the one that requires the unavailable task service.
+            expected_by_batch[legacy["id"]] = "No MCP tool"
+        else:
+            expected_by_batch[legacy["id"]] = f"stdio:{legacy_token}"
+            expected_calls.append(legacy_token)
+
+        app_config.subagents.agents["general-purpose"] = SubagentOverrideConfig(mcp_plugins=["removed-id"])
+        if removed:
+            extensions.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+        claim_time = datetime.now(UTC) - timedelta(seconds=2)
+        claimed = await repository.claim_items(now=claim_time, lease_owner="lost-worker", lease_seconds=1, limit=len(expected_by_batch))
+        assert {item["batch"]["id"] for item in claimed} == expected_by_batch.keys()
+        if managed_personal:
+            (saved,) = (item["batch"] for item in claimed if item["batch"]["id"] == personal_batch_id)
+            assert saved["user_id"] == "user-1"
+            assert saved["execution_spec"]["mcp_plugins"] == ([chosen] if mixed else [])
+            assert saved["execution_spec"]["mcp_personal_bindings"] == {personal_id: "user-1"}
+        assert not calls.exists()
+
+        empty_batches = list(expected_by_batch)[:2]
+        assert [item["batch"]["id"] for item in claimed[:2]] == empty_batches
+        for batch_id in expected_by_batch:
+            await service.run_once(now=claim_time + timedelta(seconds=2))
+            await asyncio.wait_for(asyncio.gather(*service._executions.values()), timeout=20)
+            if batch_id in empty_batches:
+                (item,) = await repository.list_items(batch_id, user_id="user-1", include_result=True)
+                assert (item["status"], item["attempt"], item["result"]) == ("succeeded", 2, "No MCP tool")
+                assert not calls.with_suffix(".started").exists()
+                assert not personal_calls.with_suffix(".started").exists()
+
+        for batch_id, expected in expected_by_batch.items():
+            (item,) = await repository.list_items(batch_id, user_id="user-1", include_result=True)
+            batch = await repository.get_batch(batch_id, user_id="user-1")
+            assert (item["status"], item["attempt"], item["result"], item["error"]) == ("succeeded", 2, expected, None)
+            assert batch["status"] == "completed"
+        expected_log = personal_calls if removed else calls
+        assert Counter(expected_log.read_text(encoding="utf-8").splitlines()) == Counter(expected_calls)
+        if managed_personal:
+            assert personal_calls.read_text(encoding="utf-8").splitlines() == [personal_token]
+            assert not (tmp_path / "disabled-personal-calls.started").exists()
+        elif managed:
+            unused_log = calls if removed else personal_calls
+            assert not unused_log.exists()
+        assert not (tmp_path / "other-owner-calls.txt").exists()
+        assert not (tmp_path / "other-owner-calls.started").exists()
+        assert not (tmp_path / "unselected-personal-calls.started").exists()
+
+        # Malformed persisted scope must fail before the worker runs the child.
+        for key, selection, deployment_only, error in (
+            ("flag", [], "invalid", "Invalid MCP deployment scope"),
+            ("string", chosen, False, "Invalid MCP selection"),
+            ("list", [chosen, 123], True, "Invalid MCP selection"),
+        ):
+            invalid = _request(submission_key=f"invalid-mcp-{key}")
+            invalid.execution_spec.update(
+                mcp_plugins=selection,
+                mcp_deployment_only=deployment_only,
+                thread_incarnation="thread-1-incarnation",
+            )
+            stored = await service.submit(invalid)
+            await service.run_once(now=datetime.now(UTC))
+            await asyncio.wait_for(asyncio.gather(*service._executions.values()), timeout=20)
+            (item,) = await repository.list_items(stored["id"], user_id="user-1", include_result=True)
+            assert (item["attempt"], item["status"], item["result"]) == (1, "queued", None)
+            assert error in item["error"]
+            await service.cancel_batch(batch_id=stored["id"], user_id="user-1")
+    finally:
+        await service.stop()
+        await asyncio.to_thread(reset_mcp_tools_cache)
+        await close_engine()
