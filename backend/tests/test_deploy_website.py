@@ -327,11 +327,19 @@ def _code_owners(path: str, rules: str) -> set[str] | None:
         ".github/workflows/website-deploy.yml",
         ".github/workflows/a-new-workflow.yml",
         ".github/CODEOWNERS",
+        "CODEOWNERS",
+        "docs/CODEOWNERS",
         "scripts/deploy_website.py",
     ],
 )
 def test_paths_that_can_reach_the_key_belong_to_the_website_maintainers(path: str) -> None:
     assert _code_owners(path, CODEOWNERS.read_text(encoding="utf-8")) == WEBSITE_MAINTAINERS
+
+
+def test_github_reads_the_codeowners_file_these_tests_check() -> None:
+    # GitHub uses the first of these it finds, which would silently replace .github/CODEOWNERS.
+    assert not (REPO_ROOT / "CODEOWNERS").exists()
+    assert not (REPO_ROOT / "docs" / "CODEOWNERS").exists()
 
 
 @pytest.mark.parametrize(
@@ -340,7 +348,7 @@ def test_paths_that_can_reach_the_key_belong_to_the_website_maintainers(path: st
         ("* @someone", "scripts/deploy_website.py"),
         ("/scripts/ @someone", "scripts/deploy_website.py"),
         ("*.py @someone", "scripts/deploy_website.py"),
-        ("/.github/", ".github/workflows/x.yml"),
+        ("/.github/ @someone", ".github/workflows/x.yml"),
         ("**/workflows/ @someone", ".github/workflows/x.yml"),
     ],
 )

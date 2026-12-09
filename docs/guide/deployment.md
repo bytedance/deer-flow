@@ -531,7 +531,10 @@ veFaaS staging function, then to production.
   administrators cannot bypass the review.
 - Any workflow merged into `main` can request this environment, so
   `.github/CODEOWNERS` assigns `.github/workflows/`, `scripts/deploy_website.py`
-  and `.github/CODEOWNERS` itself to the website maintainers. Branch protection
+  and every CODEOWNERS location to the website maintainers. GitHub reads only
+  the first CODEOWNERS file it finds, so a new root or `docs/` file would
+  replace this one; owning those paths keeps that change behind the same
+  review. Branch protection
   on `main` requires a code-owner approval for those paths, dismisses approvals
   when new commits change the pull request, requires the last push to be
   approved by someone other than its author, and applies to administrators.
