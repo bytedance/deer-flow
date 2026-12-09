@@ -7,6 +7,8 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -19,6 +21,7 @@ from app.channels.commands import KNOWN_CHANNEL_COMMANDS
 from app.channels.dingtalk import (
     _CONVERSATION_TYPE_GROUP,
     _CONVERSATION_TYPE_P2P,
+    DINGTALK_API_BASE,
     DingTalkChannel,
     _adapt_markdown_for_dingtalk,
     _convert_markdown_table,
@@ -3592,30 +3595,40 @@ class TestTextReplyDeliveryVerification:
 
     _STAFF_ID = "user_001"
 
-    def _make_channel(self, payload, captured: list[dict]):
+    def _make_channel(self) -> DingTalkChannel:
         channel = DingTalkChannel(MessageBus(), config={})
         channel._client_id = "robot_001"
         channel._get_access_token = AsyncMock(return_value="token_001")
         channel._outbound_retry_delay = lambda attempt, exc: 0
+        return channel
 
-        class FakeClient:
-            async def __aenter__(self):
-                return self
+    @staticmethod
+    @contextmanager
+    def _mock_transport(payload) -> Iterator[list[httpx.Request]]:
+        """Serve every request with *payload* through the real ``httpx.AsyncClient``.
 
-            async def __aexit__(self, *a):
-                pass
-
-            async def post(self, url, **kwargs):
-                captured.append(kwargs.get("json", {}))
-                return httpx.Response(200, json=payload, request=httpx.Request("POST", url))
-
-        return channel, FakeClient()
-
-    def _run_send(self, payload, *, group: bool = False, max_retries: int = 2) -> tuple[Exception | None, list[dict]]:
+        Only the transport is replaced, so the requests the channel builds go
+        through httpx's own encoding and can be inspected afterwards.
+        """
         from unittest.mock import patch
 
-        captured: list[dict] = []
-        channel, client = self._make_channel(payload, captured)
+        requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json=payload)
+
+        real_async_client = httpx.AsyncClient
+
+        def client_over_mock_transport(**kwargs) -> httpx.AsyncClient:
+            # A proxy from the environment would route around the mock transport.
+            return real_async_client(**{**kwargs, "transport": httpx.MockTransport(respond), "trust_env": False})
+
+        with patch("app.channels.dingtalk.httpx.AsyncClient", side_effect=client_over_mock_transport):
+            yield requests
+
+    def _run_send(self, payload, *, group: bool = False, max_retries: int = 2) -> tuple[Exception | None, list[httpx.Request]]:
+        channel = self._make_channel()
         msg = OutboundMessage(
             channel_name="dingtalk",
             chat_id="conv_001" if group else self._STAFF_ID,
@@ -3624,12 +3637,30 @@ class TestTextReplyDeliveryVerification:
             metadata={"conversation_type": _CONVERSATION_TYPE_GROUP if group else _CONVERSATION_TYPE_P2P},
         )
         error: Exception | None = None
-        with patch("app.channels.dingtalk.httpx.AsyncClient", return_value=client):
+        with self._mock_transport(payload) as requests:
             try:
                 _run(channel.send(msg, _max_retries=max_retries))
             except Exception as exc:
                 error = exc
-        return error, captured
+        return error, requests
+
+    @pytest.mark.parametrize(
+        ("group", "path", "recipient"),
+        [
+            pytest.param(False, "/v1.0/robot/oToMessages/batchSend", {"userIds": [_STAFF_ID]}, id="p2p"),
+            pytest.param(True, "/v1.0/robot/groupMessages/send", {"openConversationId": "conv_001"}, id="group"),
+        ],
+    )
+    def test_reply_request_reaches_the_robot_api(self, group, path, recipient):
+        error, requests = self._run_send({"processQueryKey": "key_001"}, group=group)
+
+        assert error is None
+        [request] = requests
+        assert (request.method, str(request.url)) == ("POST", f"{DINGTALK_API_BASE}{path}")
+        assert request.headers["x-acs-dingtalk-access-token"] == "token_001"
+        body = json.loads(request.content)
+        assert json.loads(body.pop("msgParam")) == {"title": "DeerFlow", "text": "the final answer"}
+        assert body == {"msgKey": "sampleMarkdown", "robotCode": "robot_001", **recipient}
 
     @pytest.mark.parametrize(
         "payload",
@@ -3673,11 +3704,8 @@ class TestTextReplyDeliveryVerification:
         assert "secret-detail" not in caplog.text
 
     def test_card_fallback_raises_on_rejected_reply(self):
-        from unittest.mock import patch
-
-        captured: list[dict] = []
-        channel, client = self._make_channel({"processQueryKey": "key_001", "flowControlledStaffIdList": [self._STAFF_ID]}, captured)
-        with patch("app.channels.dingtalk.httpx.AsyncClient", return_value=client):
+        channel = self._make_channel()
+        with self._mock_transport({"processQueryKey": "key_001", "flowControlledStaffIdList": [self._STAFF_ID]}) as requests:
             with pytest.raises(RuntimeError, match="flowControlledStaffIdList"):
                 _run(channel._send_markdown_fallback("robot_001", _CONVERSATION_TYPE_P2P, self._STAFF_ID, "", "the final answer"))
-        assert len(captured) == 1
+        assert len(requests) == 1
