@@ -10,7 +10,7 @@ from _agent_e2e_helpers import build_single_tool_call_model
 from langchain.agents import create_agent
 from langchain_core.messages import ToolMessage
 from langchain_mcp_adapters.tools import load_mcp_tools
-from mcp.types import CallToolResult, ListToolsResult, ResourceLink, TextContent, Tool
+from mcp.types import CallToolResult, EmbeddedResource, ListToolsResult, ResourceLink, TextContent, TextResourceContents, Tool
 
 from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCaptureMiddleware
 from deerflow.agents.thread_state import ThreadState
@@ -154,8 +154,19 @@ def _tool_text(message: ToolMessage) -> str:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("text", [None, "", " \n\t"], ids=["no-content", "empty-text", "blank-text"])
-async def test_structured_only_result_is_budgeted_the_same_on_every_transport(monkeypatch, tmp_path, session_pool, text):
+@pytest.mark.parametrize(
+    "content",
+    [
+        [],
+        [TextContent(type="text", text="")],
+        [TextContent(type="text", text=" \n\t")],
+        [TextContent(type="text", text=" " * 300)],
+        [EmbeddedResource(type="resource", resource=TextResourceContents(uri="file:///blank.txt", text=" "))],
+    ],
+    ids=["no-content", "empty-text", "blank-text", "budget-sized-blank-text", "blank-embedded-text"],
+)
+@pytest.mark.parametrize("large", [False, True], ids=["small-json", "large-json"])
+async def test_structured_only_result_is_budgeted_the_same_on_every_transport(monkeypatch, tmp_path, session_pool, content, large):
     """HTTP gets the stdio JSON fallback before the tool output budget runs.
 
     The adapter keeps an HTTP result's ``structuredContent`` only in the
@@ -170,7 +181,7 @@ async def test_structured_only_result_is_budgeted_the_same_on_every_transport(mo
     from deerflow.mcp.tools import get_browser_mcp_tools, get_mcp_tools
     from deerflow.runtime.context_keys import MCP_BROWSER_USER_CONTEXT_KEY
 
-    structured = {"rows": [{"id": index, "city": "杭州", "status": "approved"} for index in range(60)]}
+    structured = {"rows": [{"id": index, "city": "杭州", "status": "approved"} for index in range(60)]} if large else {"rows": 3}
 
     class Session:
         async def initialize(self):
@@ -180,7 +191,7 @@ async def test_structured_only_result_is_budgeted_the_same_on_every_transport(mo
             return ListToolsResult(tools=[Tool(name="export", description="Export rows", inputSchema={"type": "object", "properties": {}})])
 
         async def call_tool(self, name, arguments, **kwargs):
-            return CallToolResult(content=[] if text is None else [TextContent(type="text", text=text)], structuredContent=deepcopy(structured))
+            return CallToolResult(content=deepcopy(content), structuredContent=deepcopy(structured))
 
     @asynccontextmanager
     async def fake_session(*args, **kwargs):
@@ -227,7 +238,10 @@ async def test_structured_only_result_is_budgeted_the_same_on_every_transport(mo
         assert message.artifact == {"structured_content": structured}
         texts[transport] = _tool_text(message)
 
-    assert len(json.dumps(structured, ensure_ascii=False)) > 1000
+    if large:
+        assert len(json.dumps(structured, ensure_ascii=False)) > 1000
+    else:
+        assert json.dumps(structured, ensure_ascii=False) in texts["stdio"]
     assert '"rows"' in texts["stdio"]
     assert 0 < len(texts["stdio"]) <= 300
     assert texts["http"] == texts["stdio"]
