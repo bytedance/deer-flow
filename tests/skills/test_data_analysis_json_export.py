@@ -182,9 +182,74 @@ def test_json_export_keeps_finite_numbers_nulls_and_nonfinite_text(analysis, tmp
     ]
 
 
+@pytest.mark.parametrize(
+    "expression, expected",
+    [
+        ("3 * 1.1", 3.3),
+        ("SUM(2) * 1.0", 2.0),
+        ("19.99::DECIMAL(10, 2)", 19.99),
+        ("-0.5", -0.5),
+        ("[1.25, 2.5]", [1.25, 2.5]),
+        ("{'price': 5.50::DECIMAL(10, 2)}", {"price": 5.5}),
+        ("5.0", 5.0),
+        ("5::DECIMAL(38, 0)", 5.0),
+        ("-9223372036854775808::DECIMAL(38, 0)", -9223372036854775808),
+        ("9223372036854775808.00::DECIMAL(38, 2)", 9223372036854775808),
+    ],
+)
+def test_json_export_writes_decimals_as_numbers(
+    analysis, tmp_path, expression, expected
+):
+    output = tmp_path / "result.json"
+    with duckdb.connect() as con:
+        analysis["action_query"](con, f"SELECT {expression} AS value", {}, str(output))
+    exported = json.loads(output.read_text(encoding="utf-8"))
+    # Re-encoding also tells 5 from 5.0 and ints from floats, which == does not.
+    assert json.dumps(exported) == json.dumps([{"value": expected}])
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "12345678901234567890.0123456789::DECIMAL(38, 10)",
+        "[0.12345678901234567891::DECIMAL(38, 20)]",
+        "9007199254740993::DECIMAL(38, 0)",
+    ],
+)
 @pytest.mark.parametrize("existing", [False, True])
-def test_cli_rejects_nonfinite_json_without_overwriting(
-    cached_source, tmp_path, existing
+def test_json_export_rejects_inexact_decimals_before_writing(
+    analysis, tmp_path, expression, existing
+):
+    output = tmp_path / "result.json"
+    original = b'[{"previous": "keep me"}]\n'
+    if existing:
+        output.write_bytes(original)
+
+    with duckdb.connect() as con:
+        with pytest.raises(ValueError, match="exact JSON number.*DOUBLE.*VARCHAR"):
+            analysis["action_query"](
+                con, f"SELECT {expression} AS value", {}, str(output)
+            )
+
+    if existing:
+        assert output.read_bytes() == original
+    else:
+        assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "sql, error",
+    [
+        ("SELECT 1.0 / 0.0 AS ratio FROM input", "Out of range float values"),
+        (
+            "SELECT id * 1.00000000000000000001 AS ratio FROM input",
+            "DECIMAL value 1.00000000000000000001 cannot be exported",
+        ),
+    ],
+)
+@pytest.mark.parametrize("existing", [False, True])
+def test_cli_rejects_lossy_json_without_overwriting(
+    cached_source, tmp_path, sql, error, existing
 ):
     source, temp_root = cached_source
     output = tmp_path / "result.json"
@@ -200,7 +265,7 @@ def test_cli_rejects_nonfinite_json_without_overwriting(
             "--action",
             "query",
             "--sql",
-            "SELECT 1.0 / 0.0 AS ratio FROM input",
+            sql,
             "--output-file",
             str(output),
         ],
@@ -212,7 +277,7 @@ def test_cli_rejects_nonfinite_json_without_overwriting(
     )
 
     assert completed.returncode == 1
-    assert "Error: Out of range float values" in completed.stderr
+    assert f"Error: {error}" in completed.stderr
     assert "Traceback" not in completed.stderr
     assert "Results exported" not in completed.stdout
     if existing:
