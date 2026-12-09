@@ -2804,7 +2804,8 @@ sandbox restrictions and tool-account authorization still run afterward.
 
 Optional, per-thread desktop automation sidecar. Disabled by default and hot-reloadable.
 Requires `hitl_approval.enabled: true`, `computer_session_start` in `hitl_approval.always_ask_tools`
-(plus `computer_install` when `local_driver.allow_agent_install: true`), and a single Gateway process.
+(plus `computer_install` when `local_driver.allow_agent_install: true` and `computer_type_secret` when
+`secrets` is not empty), and a single Gateway process.
 See [Computer Use](../../docs/guide/computer-use.md) for setup, backends, takeover flow, and licences.
 
 | Field | Default | Constraints |
@@ -2827,6 +2828,7 @@ See [Computer Use](../../docs/guide/computer-use.md) for setup, backends, takeov
 | `computer_use.remote.allow_insecure_http` | `false` | Boolean; allow non-loopback plain HTTP only on trusted private networks |
 | `computer_use.local_driver.allow_agent_install` | `false` | Boolean; exposes approval-gated `computer_install` only in single-user local mode |
 | `computer_use.local_driver.apps` | `[]` | List of `{bundle_id}` or `{executable}` (exactly one non-empty; `executable` must be an absolute path) |
+| `computer_use.secrets` | `{}` | Up to 32 entries mapping a reference name (letters, digits, `_`, `.`, `-`; 1–64 characters) to a bare environment variable name, never `$NAME`; exposes approval-gated `computer_type_secret` when not empty |
 
 
 ## Best Practices

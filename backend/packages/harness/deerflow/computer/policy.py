@@ -15,6 +15,7 @@ from deerflow.config.deployment_config import (
 COMPUTER_TOOL_GROUP = "computer"
 CONSENT_TOOL_SESSION_START = "computer_session_start"
 CONSENT_TOOL_INSTALL = "computer_install"
+CONSENT_TOOL_TYPE_SECRET = "computer_type_secret"
 
 _MULTI_PROCESS_MESSAGE = "Computer Use sessions are process-local; run a single Gateway process."
 
@@ -53,6 +54,13 @@ def registration_blockers(config: object) -> tuple[ComputerBlocker, ...]:
                 ComputerBlocker(
                     "INSTALL_NOT_ALWAYS_ASK",
                     "Add computer_install to hitl_approval.always_ask_tools, or set computer_use.local_driver.allow_agent_install to false.",
+                )
+            )
+        if cfg.secrets and CONSENT_TOOL_TYPE_SECRET not in always_ask:
+            blockers.append(
+                ComputerBlocker(
+                    "TYPE_SECRET_NOT_ALWAYS_ASK",
+                    "Add computer_type_secret to hitl_approval.always_ask_tools, or remove computer_use.secrets.",
                 )
             )
 

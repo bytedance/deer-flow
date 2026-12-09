@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Literal
 from urllib.parse import urlsplit
@@ -11,6 +12,10 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationInfo, fi
 from deerflow.config._boolean_guards import reject_boolean
 
 _BASE_URL_ERROR = "computer_use.remote.base_url must be an HTTP(S) base URL without credentials, query or fragment"
+
+MAX_SECRET_REFS = 32
+SECRET_REF_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_ENV_VAR_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 
 
 class ComputerLeaseConfig(BaseModel):
@@ -138,11 +143,34 @@ class ComputerUseConfig(BaseModel):
     stream: ComputerStreamConfig = Field(default_factory=ComputerStreamConfig)
     remote: ComputerRemoteConfig = Field(default_factory=ComputerRemoteConfig)
     local_driver: ComputerLocalDriverConfig = Field(default_factory=ComputerLocalDriverConfig)
+    secrets: dict[str, str] = Field(
+        default_factory=dict,
+        description="Secret references for computer_type_secret: reference name -> environment variable NAME (a bare name, never $NAME or the value). The value is read from the Gateway environment at call time.",
+    )
 
     @field_validator("idle_timeout_seconds", mode="before")
     @classmethod
     def _reject_boolean_idle_timeout(cls, value: object, info: ValidationInfo) -> object:
         return reject_boolean(value, info, kind="an integer")
+
+    @field_validator("secrets", mode="before")
+    @classmethod
+    def _validate_secrets(cls, value: object) -> object:
+        # Error messages never echo a mapped value: an operator who writes
+        # ``$NAME`` gets the plaintext substituted by AppConfig at load time, so
+        # the value seen here may itself be a secret.
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("computer_use.secrets must be a mapping of reference name to environment variable name")
+        if len(value) > MAX_SECRET_REFS:
+            raise ValueError(f"computer_use.secrets supports at most {MAX_SECRET_REFS} references")
+        for ref, env_name in value.items():
+            if not isinstance(ref, str) or not SECRET_REF_PATTERN.fullmatch(ref):
+                raise ValueError("computer_use.secrets reference names must be 1-64 characters of letters, digits, '_', '.' or '-', starting with a letter or digit")
+            if not isinstance(env_name, str) or not _ENV_VAR_NAME_PATTERN.fullmatch(env_name):
+                raise ValueError(f"computer_use.secrets.{ref} must be a bare environment variable name (write NAME, not $NAME or the secret value)")
+        return value
 
 
 def get_computer_use_config(config: object) -> ComputerUseConfig | None:

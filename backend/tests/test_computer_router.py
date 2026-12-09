@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import struct
 import threading
 from collections.abc import Callable
@@ -18,6 +19,7 @@ from _router_auth_helpers import make_authed_test_app
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from langchain.agents import create_agent
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -47,7 +49,11 @@ from deerflow.config.authorization_config import AuthorizationConfig
 from deerflow.config.computer_use_config import ComputerRemoteConfig, ComputerStreamConfig, ComputerUseConfig
 from deerflow.config.hitl_approval_config import HitlApprovalConfig
 from deerflow.config.sandbox_config import SandboxConfig
+from deerflow.guardrails.middleware import GuardrailMiddleware
+from deerflow.guardrails.provider import GuardrailDecision, GuardrailRequest
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+from deerflow.runtime.events.store.memory import MemoryRunEventStore
+from deerflow.runtime.journal import RunJournal
 
 
 @pytest.fixture(autouse=True)
@@ -1485,3 +1491,195 @@ def test_remote_cua_e2e_approval_observe_takeover_and_close_blocks_inputs(monkey
         assert _latest_tool_json(after_close_out["messages"], "computer_click")["code"] == "NO_SESSION"
         assert _latest_tool_json(after_close_out["messages"], "computer_type")["code"] == "NO_SESSION"
         assert len(spacesd.rpc_calls) == rpc_count_after_close
+
+
+class _RecordingGuardrail:
+    """Allow-all guardrail provider that records the exact tool input it is shown."""
+
+    name = "recording"
+
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, str]] = []
+
+    def evaluate(self, request: GuardrailRequest) -> GuardrailDecision:
+        self.requests.append((request.tool_name, json.dumps(request.tool_input, sort_keys=True)))
+        return GuardrailDecision(allow=True)
+
+    async def aevaluate(self, request: GuardrailRequest) -> GuardrailDecision:
+        return self.evaluate(request)
+
+
+class _TraceRecorder(BaseCallbackHandler):
+    """Records every payload a LangChain tracer (LangSmith, Langfuse) would receive."""
+
+    def __init__(self) -> None:
+        self.payloads: list[str] = []
+
+    def _record(self, *values: Any, **kwargs: Any) -> None:
+        self.payloads.append(repr((values, kwargs)))
+
+    def on_chain_start(self, serialized, inputs, **kwargs):
+        self._record(inputs, kwargs.get("metadata"))
+
+    def on_chain_end(self, outputs, **kwargs):
+        self._record(outputs)
+
+    def on_chat_model_start(self, serialized, messages, **kwargs):
+        self._record(messages)
+
+    def on_llm_end(self, response, **kwargs):
+        self._record(response)
+
+    def on_tool_start(self, serialized, input_str, **kwargs):
+        self._record(input_str, kwargs.get("inputs"))
+
+    def on_tool_end(self, output, **kwargs):
+        self._record(output)
+
+    def on_tool_error(self, error, **kwargs):
+        self._record(error)
+
+    def on_chain_error(self, error, **kwargs):
+        self._record(error)
+
+
+@pytest.mark.asyncio
+async def test_remote_cua_type_secret_value_never_leaves_the_tool_boundary(monkeypatch, caplog):
+    """computer_type_secret types through the real remote type path while every persisted or observed surface sees only the reference."""
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.delenv("GATEWAY_WORKERS", raising=False)
+    monkeypatch.delenv("WEB_CONCURRENCY", raising=False)
+    monkeypatch.delenv("DEER_FLOW_MULTI_INSTANCE", raising=False)
+    secret_value = "e2e-" + "remote-secret-value-5d1c"
+    monkeypatch.setenv("CRM_DESKTOP_PASSWORD_E2E", secret_value)
+
+    remote_token = "tok"
+    spacesd = _MockCuaSpacesd(expected_token=remote_token)
+    transport = httpx.MockTransport(spacesd.handle)
+    original_remote_init = CuaRemoteBackend.__init__
+
+    def _init_with_mock_transport(self, *args, **kwargs):
+        if kwargs.get("transport") is None:
+            kwargs["transport"] = transport
+        original_remote_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(CuaRemoteBackend, "__init__", _init_with_mock_transport)
+
+    app_cfg = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        hitl_approval=HitlApprovalConfig(
+            enabled=True,
+            default_mode="ask",
+            always_ask_tools=["computer_session_start", "computer_type_secret"],
+            allow_tools=["computer_observe"],
+        ),
+        computer_use=ComputerUseConfig(
+            enabled=True,
+            backend="remote_cua",
+            remote=ComputerRemoteConfig(base_url="https://cua-spacesd.internal:3211", token=remote_token, timeout_seconds=5.0),
+            secrets={"crm_password": "CRM_DESKTOP_PASSWORD_E2E"},
+        ),
+    )
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: app_cfg)
+    tools = build_computer_tools(app_cfg, accepts_images=True, groups=["computer"])
+    assert "computer_type_secret" in {tool_obj.name for tool_obj in tools}
+
+    thread_id = "thread-secret"
+    script_steps: list[Callable[[list[BaseMessage]], AIMessage]] = []
+    model = _ScriptedVisionModel(step_fn=lambda msgs: script_steps.pop(0)(msgs))
+    guardrail = _RecordingGuardrail()
+    tracer = _TraceRecorder()
+    event_store = MemoryRunEventStore()
+    journal = RunJournal("run-secret", thread_id, event_store)
+    checkpointer = InMemorySaver()
+    agent = create_agent(
+        model=model,
+        tools=tools,
+        middleware=[
+            ToolApprovalMiddleware(app_cfg.hitl_approval, app_config=app_cfg),
+            GuardrailMiddleware(guardrail),
+            ComputerObservationMiddleware(supports_vision=True, max_frames=2),
+            ComputerTakeoverMiddleware(takeover_tool_registered=True),
+        ],
+        checkpointer=checkpointer,
+        context_schema=dict,
+    )
+    context = {"user_id": "owner-secret", "thread_id": thread_id, THREAD_INCARNATION_CONTEXT_KEY: "inc-secret"}
+    run_config = {"configurable": {"thread_id": thread_id}, "callbacks": [tracer, journal]}
+
+    def _latest_tool(messages: list[BaseMessage], tool_name: str) -> ToolMessage:
+        return next(msg for msg in reversed(messages) if isinstance(msg, ToolMessage) and msg.name == tool_name)
+
+    def _approve(action: dict[str, Any]) -> Command:
+        return Command(resume={"responses": [{"tool_call_id": action["tool_call_id"], "request_id": action["request_id"], "option_id": "approve"}]})
+
+    snapshot: dict[str, str] = {}
+    model_requests_after_typing: list[list[BaseMessage]] = []
+
+    def _type_secret(msgs: list[BaseMessage]) -> AIMessage:
+        snapshot["id"] = json.loads(str(_latest_tool(msgs, "computer_observe").content))["snapshot_id"]
+        args = {"snapshot_id": snapshot["id"], "secret_ref": "crm_password", "element_index": 1}
+        return AIMessage(id="ai-type-secret", content="", tool_calls=[{"id": "tc-secret", "name": "computer_type_secret", "args": args}])
+
+    def _observe_after_typing(msgs: list[BaseMessage]) -> AIMessage:
+        # The field now echoes the typed value in its accessibility text.
+        spacesd.window_tree_marker = secret_value
+        return AIMessage(id="ai-obs-2", content="", tool_calls=[{"id": "tc-obs-2", "name": "computer_observe", "args": {"window_id": 101}}])
+
+    def _finish(msgs: list[BaseMessage]) -> AIMessage:
+        model_requests_after_typing.append(msgs)
+        return AIMessage(id="ai-done", content="Signed in.")
+
+    script_steps.extend(
+        [
+            lambda _m: AIMessage(id="ai-start", content="", tool_calls=[{"id": "tc-start", "name": "computer_session_start", "args": {"scope": "full"}}]),
+            lambda _m: AIMessage(id="ai-obs-1", content="", tool_calls=[{"id": "tc-obs-1", "name": "computer_observe", "args": {"window_id": 101}}]),
+            _type_secret,
+        ]
+    )
+    paused = await agent.ainvoke({"messages": [HumanMessage(content="Sign in to the CRM")]}, config=run_config, context=context)
+    start_action = paused["__interrupt__"][0].value["actions"][0]
+    assert start_action["tool_name"] == "computer_session_start"
+
+    paused_secret = await agent.ainvoke(_approve(start_action), config=run_config, context=context)
+    secret_interrupt = paused_secret["__interrupt__"][0].value
+    secret_action = secret_interrupt["actions"][0]
+    assert secret_action["tool_name"] == "computer_type_secret"
+    assert secret_action["args"] == {"snapshot_id": snapshot["id"], "secret_ref": "crm_password", "element_index": 1}
+    assert secret_value not in json.dumps(secret_interrupt, default=str)
+    assert not [call for call in spacesd.rpc_calls if call["tool"] == "type_text"]
+
+    script_steps.extend([_observe_after_typing, _finish])
+    done = await agent.ainvoke(_approve(secret_action), config=run_config, context=context)
+    assert done["messages"][-1].content == "Signed in."
+    await journal.close()
+
+    # The value reached the desktop through the backend's existing type_text path.
+    type_calls = [call for call in spacesd.rpc_calls if call["tool"] == "type_text"]
+    assert len(type_calls) == 1
+    assert type_calls[0]["arguments"]["text"] == secret_value
+    assert type_calls[0]["arguments"]["element_token"] == "upstream-snap-1:1"
+
+    secret_tool_message = _latest_tool(done["messages"], "computer_type_secret")
+    assert json.loads(str(secret_tool_message.content)) == {"status": "ok", "effect": "confirmed", "snapshot_id": snapshot["id"]}
+
+    # The follow-up observation the model saw was redacted before injection.
+    (final_request,) = model_requests_after_typing
+    injected = final_request[-1]
+    assert isinstance(injected, HumanMessage) and injected.additional_kwargs.get(COMPUTER_OBSERVATION_MARKER_KEY) is True
+    assert "[redacted secret]" in json.dumps(injected.content)
+
+    surfaces = {
+        "model requests": repr(model.seen_requests),
+        "guardrail input": repr(guardrail.requests),
+        "state messages": json.dumps([msg.model_dump(mode="json") for msg in (await agent.aget_state(run_config)).values["messages"]]),
+        "checkpoints": repr([item async for item in checkpointer.alist(run_config)]),
+        "run journal": json.dumps(await event_store.list_events(thread_id, "run-secret"), default=str),
+        "traces": "\n".join(tracer.payloads),
+        "logs": caplog.text,
+    }
+    assert ("computer_type_secret", json.dumps(secret_action["args"], sort_keys=True)) in guardrail.requests
+    assert "computer_type_secret" in surfaces["run journal"]
+    assert "crm_password" in surfaces["traces"]
+    for surface, content in surfaces.items():
+        assert secret_value not in content, surface
