@@ -799,6 +799,17 @@ This section accumulates work toward the **2.3.0** milestone
 
 ### Fixed
 
+- **memory:** A string knob in the Honcho, mem0, or OpenViking `backend_config`
+  written without a value (`assistant_peer:`, `api_key_env:`,
+  `default_peer_id:`, ...) now keeps its default instead of becoming the
+  literal string `"None"`. YAML parses a value-less key as `null`, the key is
+  present, so `dict.get(key, default)` returned `None` and `str()` turned it
+  into `"None"`: Honcho then used workspaces prefixed `None` instead of
+  `deerflow-u-` and an assistant peer named `None`, mem0 looked up an
+  environment variable named `None`, and OpenViking stored sessions under a
+  `None/` directory. The noop backend, the template new backends copy, parses
+  its example knob the same way. Numeric knobs already treated `null` as unset
+  ([#5555]). ([#6123])
 - **knowledge:** A retrieval entry can no longer survive a budget cut without the evidence it
   cites. A provider can declare a hit's required evidence with `RetrievalHit.depends_on` (unique
   one-based positions of earlier hits), and the tool-output budget used to trim entries
@@ -19502,6 +19513,7 @@ with **180 merged pull requests** since the first 2.0 milestone tag.
 [#6115]: https://github.com/bytedance/deer-flow/pull/6115
 [#6117]: https://github.com/bytedance/deer-flow/pull/6117
 [#6122]: https://github.com/bytedance/deer-flow/pull/6122
+[#6123]: https://github.com/bytedance/deer-flow/pull/6123
 [#6126]: https://github.com/bytedance/deer-flow/pull/6126
 [#6127]: https://github.com/bytedance/deer-flow/pull/6127
 [#6128]: https://github.com/bytedance/deer-flow/pull/6128

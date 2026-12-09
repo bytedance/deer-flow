@@ -133,23 +133,21 @@ class OpenVikingConfig:
         pool_max_clients = _pool_int(client_pool, "max_clients", _DEFAULT_POOL_MAX_CLIENTS)
         pool_idle_ttl_seconds = _pool_idle_ttl(client_pool)
 
-        base_url = str(cfg.pop("base_url", "http://127.0.0.1:1933")).rstrip("/")
-        storage_path = str(cfg.pop("storage_path", ""))
-        default_peer_id = str(cfg.pop("default_peer_id", "deerflow")).strip()
+        base_url = _text(cfg.pop("base_url", None), "http://127.0.0.1:1933").rstrip("/")
+        storage_path = _text(cfg.pop("storage_path", None), "")
+        default_peer_id = _text(cfg.pop("default_peer_id", None), "deerflow").strip()
         timeout_seconds = _number(cfg, "timeout_seconds", 30.0, float)
         search_top_k = _number(retrieval, "top_k", 8, int)
         score_threshold = _optional_float(retrieval.pop("score_threshold", None), "score_threshold")
         max_injection_chars = _number(retrieval, "max_injection_chars", 12_000, int)
-        content_mode = str(retrieval.pop("content_mode", "overview")).lower()
-        injection_query = str(
-            retrieval.pop(
-                "injection_query",
-                "user profile preferences important entities events ongoing goals constraints and prior decisions",
-            )
+        content_mode = _text(retrieval.pop("content_mode", None), "overview").lower()
+        injection_query = _text(
+            retrieval.pop("injection_query", None),
+            "user profile preferences important entities events ongoing goals constraints and prior decisions",
         ).strip()
-        startup_policy = str(cfg.pop("startup_policy", "fail_fast")).lower()
-        read_failure_policy = str(failure_policy.pop("read", "fail_open")).lower()
-        write_failure_policy = str(failure_policy.pop("write", "log_and_drop")).lower()
+        startup_policy = _text(cfg.pop("startup_policy", None), "fail_fast").lower()
+        read_failure_policy = _text(failure_policy.pop("read", None), "fail_open").lower()
+        write_failure_policy = _text(failure_policy.pop("write", None), "log_and_drop").lower()
         allow_insecure_http = _boolean(cfg.pop("allow_insecure_http", False), "allow_insecure_http")
         max_seen_message_ids = _number(cfg, "max_seen_message_ids", 512, int)
 
@@ -321,6 +319,17 @@ def _mapping(value: Any, name: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"OpenViking {name} must be a mapping")
     return dict(value)
+
+
+def _text(value: Any, default: str) -> str:
+    """Read a string knob, treating a value-less key as unset.
+
+    ``key:`` with nothing after it in YAML arrives as ``None``, and ``str(None)``
+    would carry on as the literal ``"None"`` -- a peer, user or directory named
+    "None" -- instead of the default. A key carrying no value keeps its default,
+    the same line ``_number`` draws for numeric knobs.
+    """
+    return default if value is None else str(value)
 
 
 def _number[T](cfg: dict[str, Any], key: str, default: T, cast: Callable[[Any], T]) -> T:

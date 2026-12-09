@@ -40,6 +40,16 @@ from dataclasses import dataclass
 from typing import Any
 
 
+def _text(value: Any, default: str) -> str:
+    """Read a string knob, treating a value-less key as unset.
+
+    ``key:`` with nothing after it in YAML arrives as ``None``; ``str(None)``
+    would carry on as the literal ``"None"`` instead of the default. Parse
+    every string knob through this, as the real backends do.
+    """
+    return default if value is None else str(value)
+
+
 @dataclass
 class NoopConfig:
     """Parsed config for the noop backend (template -- noop ignores all fields).
@@ -77,6 +87,6 @@ class NoopConfig:
         cfg = dict(backend_config or {})
         return cls(
             storage_path=str(cfg.get("storage_path") or ""),
-            example_option=str(cfg.get("example_option", "default")),
+            example_option=_text(cfg.get("example_option"), "default"),
             should_keep_hidden_message=cfg.get("should_keep_hidden_message"),
         )
