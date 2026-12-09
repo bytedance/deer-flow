@@ -712,7 +712,8 @@ read-only root filesystem (an `emptyDir` for each `writablePaths` entry and a
 memory-backed `/dev/shm`), seccomp `RuntimeDefault`, requests and limits, and
 no ServiceAccount token. The egress policy allows DNS to the `dns` Pods and the
 public internet but blocks RFC 1918, CGNAT, link-local (including
-`169.254.169.254`), loopback, `fc00::/7`, `fe80::/10` and `extraBlockedCIDRs`.
+`169.254.169.254`), loopback, `fc00::/7`, `fe80::/10`, the NAT64 (`64:ff9b::/96`)
+forms of those IPv4 ranges and `extraBlockedCIDRs`.
 The ingress policy admits only this release's Gateway Pods on `port`. The
 policies cannot be turned off, and they need a CNI that enforces NetworkPolicy.
 

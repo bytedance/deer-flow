@@ -244,11 +244,17 @@ same objects from `computerUse.desktop`. Read
 for the security model and the Gateway configuration.
 
 ```bash
-docker run --rm -e K8S_NAMESPACE=deer-flow \
-  -e DESKTOP_IMAGE=registry.example.com/my-desktop:1.0 \
+docker exec -e DESKTOP_IMAGE=registry.example.com/my-desktop:1.0 \
   -e DESKTOP_TOKEN_SECRET=deer-flow-desktop-token \
-  deer-flow-provisioner python desktop.py | kubectl apply -f -
+  deer-flow-provisioner python desktop.py > desktop.yaml
+kubectl apply --dry-run=server -f desktop.yaml && kubectl apply -f desktop.yaml
 ```
+
+Validate on the server first: `kubectl apply` keeps going after one object
+fails, so a rejected NetworkPolicy would leave the desktop running without
+isolation. A Gateway in Docker Compose is outside the cluster, so use
+`DESKTOP_SERVICE_TYPE=NodePort` with `DESKTOP_INGRESS_CIDRS` set to the node
+addresses, and `base_url: http://<NODE_HOST>:<nodePort>`.
 
 The command prints the matching `computer_use.remote.base_url` on stderr, and
 any invalid setting stops it before it prints a manifest. Desktop Pods are
