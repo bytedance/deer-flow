@@ -653,6 +653,28 @@ class TestMarkedErrorContent:
         write_handler.assert_called_once()
         assert result.status != "error"
 
+    def test_a_failed_read_does_not_stamp_a_mark(self):
+        """A recovered follow-up read must not stamp a version the model
+        never saw: the tool reports the marked failure as an error result, so
+        the middleware skips the mark before re-reading the file."""
+        from deerflow.sandbox import tools as sandbox_tools
+        from deerflow.sandbox.read_failure import ReadFailureText
+
+        mw = self._middleware()
+        runtime = self._runtime()
+        runtime.tool_call_id = "r1"
+        read_request = self._request("read_file", {"description": "d", "path": self.PATH}, runtime, tool_call_id="r1")
+
+        with (
+            patch("deerflow.sandbox.tools.get_sandbox_provider", return_value=self._provider(marks_read_failures=True)),
+            patch("deerflow.sandbox.tools.read_current_file_content", return_value=ReadFailureText("Error: No such file")),
+        ):
+            tool_result = sandbox_tools.read_file_tool.func(runtime=runtime, path=self.PATH)
+            read_result = mw.wrap_tool_call(read_request, MagicMock(return_value=tool_result))
+
+        assert tool_result.status == "error"
+        assert "deerflow_read_mark" not in read_result.additional_kwargs
+
     def test_unmarked_provider_error_string_still_fails_open(self):
         mw = self._middleware()
         request = self._request("write_file", {"description": "d", "path": self.PATH, "content": "v2"}, self._runtime())

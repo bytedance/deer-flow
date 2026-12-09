@@ -143,8 +143,9 @@ _DEFAULT_WRITE_FILE_ERROR_MAX_CHARS = 2000
 
 # A provider that does not mark failed reads (an out-of-tree provider or a test
 # double) keeps the older check: a remote ``read_file`` result starting with
-# this text is refused instead of written back. Shipped providers that report
-# failures as text wrap them in ReadFailureText and set ``marks_read_failures``.
+# this text is treated as a failed read, reported as an error result and refused
+# instead of written back. Shipped providers that report failures as text wrap
+# them in ReadFailureText and set ``marks_read_failures``.
 _READ_ERROR_PREFIX = "Error:"
 
 # Maximum bytes accepted in a single non-append write_file call (issue #3189).
@@ -3461,10 +3462,13 @@ def read_result_reports_failure(runtime: Runtime | None, content: str, *, sandbo
     ``ReadFailureText``, so a genuine file whose content starts with ``Error:``
     is content. A provider that does not declare it — an out-of-tree provider
     or a test double — keeps the older conservative prefix check, so its error
-    strings cannot open the write gate.
+    strings are still reported as failures.
     """
     if isinstance(content, ReadFailureText):
         return True
+    if getattr(runtime, "state", None) is None:
+        # No sandbox state to classify: keep the conservative prefix check.
+        return content.startswith(_READ_ERROR_PREFIX)
     if is_local_sandbox(runtime):
         return False
     if not content.startswith(_READ_ERROR_PREFIX):
@@ -3573,6 +3577,11 @@ def read_file_tool(
                     return _read_file_result(runtime, READ_FILE_EMPTY)
                 return _read_file_failure(runtime, READ_FILE_START_LINE_EXCEEDS)
             return _read_file_result(runtime, READ_FILE_EMPTY)
+        if read_result_reports_failure(runtime, content):
+            # The provider reported a failed read as text. Returning it as a
+            # success would let the read-before-write mark be stamped from a
+            # follow-up read the model never saw.
+            return _read_file_failure(runtime, content)
         try:
             from deerflow.config.app_config import get_app_config
 
@@ -3590,7 +3599,6 @@ def read_file_tool(
             and call_id
             and requested_path.startswith((f"{VIRTUAL_PATH_PREFIX}/uploads/", f"{VIRTUAL_PATH_PREFIX}/workspace/"))
             and output == content
-            and not read_result_reports_failure(runtime, content)
             and content.strip() not in READ_FILE_NO_CONTENT_RESULTS
         ):
             # A provider's ranged result joins source lines, including a trailing empty line.
