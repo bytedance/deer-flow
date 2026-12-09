@@ -1,0 +1,9 @@
+{
+  "protocol": "summarization-recall-v1",
+  "repetitions": 1,
+  "evaluator": {
+    "temperature": 0,
+    "seed": null,
+    "max_retries": 2
+  }
+}
