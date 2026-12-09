@@ -10,6 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.channels import goal_status
+from app.channels.catalog import CHANNEL_DEFINITIONS, ChannelDefinition
 from app.channels.reply_locale import CONNECT_REPLY_TEXT, ReplyLocaleResolver, connect_reply_text, resolve_reply_locale
 from app.scheduler.notification_text import NOTIFICATION_LOCALES
 from deerflow.persistence.base import Base
@@ -116,7 +117,6 @@ def test_reply_tables_have_the_same_keys_in_every_language(table):
 
 @pytest.mark.anyio
 async def test_channel_service_gives_its_manager_and_channels_one_resolver(monkeypatch, tmp_path):
-    from app.channels import service as channel_service
     from app.channels.service import ChannelService
     from app.channels.store import JsonChannelStore
     from deerflow import reflection
@@ -138,7 +138,7 @@ async def test_channel_service_gives_its_manager_and_channels_one_resolver(monke
     app_config = SimpleNamespace(channel_connections=SimpleNamespace(notification_locale="zh-CN"))
     service = ChannelService(channels_config={"fake": {"enabled": True}}, connection_repo=repo, app_config=app_config, store=JsonChannelStore(path=tmp_path / "store.json"))
     service._running = True
-    monkeypatch.setitem(channel_service._CHANNEL_REGISTRY, "fake", "tests.fake:FakeChannel")
+    monkeypatch.setitem(CHANNEL_DEFINITIONS, "fake", ChannelDefinition("Fake", "tests.fake:FakeChannel"))
     monkeypatch.setattr(reflection, "resolve_class", lambda *_args, **_kwargs: _RecordingChannel)
 
     assert await service._start_channel("fake", {"enabled": True}) is True

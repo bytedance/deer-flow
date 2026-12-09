@@ -11,6 +11,7 @@ import {
   getBranchableAssistantGroupIds,
   getLatestEditableTurn,
   getMessageCopyData,
+  getMessageEditText,
   getAssistantTurnCopyData,
   getAssistantTurnUsageMessages,
   getMessageGroups,
@@ -32,6 +33,29 @@ import {
   SCHEDULED_GOAL_NOTES_CONTRACT,
   withOrdinaryHumanTurn,
 } from "../../helpers/scheduled-fixtures";
+
+test.each(["current_uploads", "uploaded_files"])(
+  "the edit draft removes confirmed %s context and excludes legacy document text",
+  (tag) => {
+    const message = {
+      type: "human",
+      content: [
+        { type: "text", text: `<${tag}>report.txt</${tag}>\n\n` },
+        { type: "input_text", text: " caption " },
+        { type: "text-plain", text: "document text" },
+        { type: "text", text: "<uploaded_files>example</uploaded_files>\n" },
+      ],
+      additional_kwargs: {
+        original_user_content:
+          " caption \ndocument text\n<uploaded_files>example</uploaded_files>\n",
+      },
+    } as unknown as Message;
+
+    expect(getMessageEditText(message)).toBe(
+      " caption \n<uploaded_files>example</uploaded_files>\n",
+    );
+  },
+);
 
 function aiMessage(content: string): Message {
   return {

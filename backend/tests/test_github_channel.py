@@ -16,19 +16,18 @@ import httpx
 import pytest
 
 import app.channels.github as github_channel_module
+from app.channels.catalog import CHANNEL_DEFINITIONS
 from app.channels.github import GitHubChannel
-from app.channels.manager import CHANNEL_CAPABILITIES
 from app.channels.message_bus import MessageBus, OutboundMessage
-from app.channels.service import _CHANNEL_REGISTRY
 
 
 def test_github_channel_registered() -> None:
-    assert _CHANNEL_REGISTRY["github"] == "app.channels.github:GitHubChannel"
+    assert CHANNEL_DEFINITIONS["github"].adapter == "app.channels.github:GitHubChannel"
 
 
 def test_github_channel_capabilities_non_streaming() -> None:
     # GitHub comments are single-shot; no in-place editing (yet).
-    assert CHANNEL_CAPABILITIES["github"]["supports_streaming"] is False
+    assert CHANNEL_DEFINITIONS["github"].supports_streaming is False
 
 
 def test_github_channel_does_not_import_writeback() -> None:

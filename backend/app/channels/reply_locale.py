@@ -79,6 +79,7 @@ _PROVIDER_NAMES: dict[str, dict[str, str]] = {
 CONNECT_REPLY_TEXT: dict[str, dict[str, str]] = {
     "en-US": {
         "connected": "{provider} connected to DeerFlow.",
+        "already_processed": "{provider} connection request was already processed.",
         "invalid_code": "{provider} connection code is invalid or expired.",
         "invalid_link": "{provider} connection link is invalid or expired.",
         "incomplete": "{provider} connection could not be completed from this message.",
@@ -86,6 +87,7 @@ CONNECT_REPLY_TEXT: dict[str, dict[str, str]] = {
     },
     "zh-CN": {
         "connected": "{provider} 已连接到 DeerFlow。",
+        "already_processed": "这次 {provider} 绑定请求已处理。",
         "invalid_code": "{provider} 绑定码无效或已过期。",
         "invalid_link": "{provider} 绑定链接无效或已过期。",
         "incomplete": "无法通过这条消息完成 {provider} 绑定。",
