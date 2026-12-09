@@ -115,8 +115,8 @@ batch_task(
   subagent_type="general-purpose",
   item_template={
     "key": "chunk-{n}",
-    "prompt": "Enrich /mnt/user-data/workspace/chunks/chunk-{n}.csv as described in /mnt/user-data/workspace/instructions.md and write outputs/result-{n}.csv",
-    "acceptance_criteria": ["file:outputs/result-{n}.csv non-empty"],
+    "prompt": "Enrich /mnt/user-data/workspace/chunks/chunk-{n}.csv as described in /mnt/user-data/workspace/instructions.md and write /mnt/user-data/outputs/result-{n}.csv",
+    "acceptance_criteria": ["file:/mnt/user-data/outputs/result-{n}.csv non-empty"],
     "count": 150,
   },
 )

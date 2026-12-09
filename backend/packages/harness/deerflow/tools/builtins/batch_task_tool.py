@@ -123,6 +123,11 @@ def expand_item_template(template: BatchTaskItemTemplate) -> list[BatchTaskItem]
     return [build(number) for number in range(template.first, last)] + [built_last]
 
 
+def _template_item_payloads(template: BatchTaskItemTemplate) -> list[BatchItemInput]:
+    """Expand a template and serialize its items in one pass; ``batch_task`` runs it on the assembly pool."""
+    return [cast(BatchItemInput, item.model_dump(exclude_none=True)) for item in expand_item_template(template)]
+
+
 _NO_EXPLICIT_BATCH_SUBMITTER = object()
 _explicit_batch_submitter: ContextVar[SubagentBatchSubmitter | None | object] = ContextVar(
     "deerflow_explicit_subagent_batch_submitter",
@@ -346,10 +351,10 @@ async def batch_task(
     identity = json.dumps((str(thread_id), context.get(THREAD_INCARNATION_CONTEXT_KEY), dispatch.id, tool_call_id), separators=(",", ":"))
     submission_key = BATCH_SUBMISSION_KEY_PREFIX + hashlib.sha256(identity.encode("utf-8")).hexdigest()
     if item_template is not None:
-        # Built after the cheap checks and off the event loop. The configured
-        # limit is checked before any item exists and the size bound after the
-        # largest one, so the bounded work fits the assembly pool's precedent
-        # (the batch service digests submissions there too).
+        # Built and serialized after the cheap checks and off the event loop.
+        # The configured limit is checked before any item exists and the size
+        # bound after the largest one, so the bounded work fits the assembly
+        # pool's precedent (the batch service digests submissions there too).
         limit = getattr(submitter, "max_items_per_batch", None)
         if isinstance(limit, int) and item_template.count > limit and not await _submission_exists(submitter, user_id=user_id, thread_id=str(thread_id), submission_key=submission_key):
             # A replay of an accepted call is built anyway (its count is still
@@ -357,9 +362,11 @@ async def batch_task(
             # the original batch once the digest matches, or a conflict.
             return _result(tool_call_id, content=f"item_template.count is {item_template.count}; this deployment allows at most {limit} items per batch.", error=True)
         try:
-            items = await run_assembly(expand_item_template, item_template)
+            payloads = await run_assembly(_template_item_payloads, item_template)
         except ValueError as exc:
             return _result(tool_call_id, content=str(exc), error=True)
+    else:
+        payloads = [cast(BatchItemInput, item.model_dump(exclude_none=True)) for item in items or ()]
     continuation_context = None
     if continuation:
         goal = state.get("goal") if isinstance(state, dict) else None
@@ -409,7 +416,7 @@ async def batch_task(
                 submission_key=submission_key,
                 title=title.strip()[:256] or "Subagent batch",
                 subagent_type=subagent_type,
-                items=[cast(BatchItemInput, item.model_dump(exclude_none=True)) for item in items],
+                items=payloads,
                 max_live_items=max_live_items,
                 max_running_items=max_running_items,
                 execution_spec=execution_spec,
