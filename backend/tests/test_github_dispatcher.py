@@ -125,6 +125,7 @@ async def test_disabling_slack_keeps_other_chat_and_webhook_ingress_live(base_di
         slack._loop = loop
         slack._handle_message_event({"type": "message", "channel": "D1", "channel_type": "im", "ts": "1.0", "user": "member", "text": "hello Slack"}, team_id="team")
         initial = await asyncio.wait_for(service.bus.get_inbound(), timeout=10)
+        service.bus.inbound_task_done()
         assert (initial.channel_name, initial.text) == ("slack", "hello Slack")
         assert await service.remove_channel("slack")
         assert not slack.is_running and service.get_channel("slack") is None
@@ -138,8 +139,11 @@ async def test_disabling_slack_keeps_other_chat_and_webhook_ingress_live(base_di
         await service.get_channel("qq")._handle_inbound({"t": "C2C_MESSAGE_CREATE", "d": {"id": "q1", "author": {"user_openid": "member"}, "content": "hello QQ"}})
 
         await deliver_signed_issue(service, "delivery-1")
+        received = []
         async with asyncio.timeout(10):
-            received = [await service.bus.get_inbound() for _ in range(5)]
+            for _ in range(5):
+                received.append(await service.bus.get_inbound())
+                service.bus.inbound_task_done()
         assert {(m.channel_name, m.text) for m in received if m.channel_name != "github"} == {("feishu", "hello Feishu"), ("telegram", "hello Telegram"), ("qq", "hello QQ")}
         assert len({m.topic_id for m in received if m.channel_name == "github"}) == 2
     finally:
