@@ -1,9 +1,11 @@
 import type { ThreadExecutionStatus } from "@/core/threads/types";
 
-import { isTaskBusy, type ScheduledTask } from "./types";
+import { describeTaskLastError } from "./goal-outcome";
+import { hasActiveRun, isTaskBusy, type ScheduledTask } from "./types";
 
 type ScheduleState =
   | "scheduled"
+  | "paused"
   | "running"
   | "completed"
   | "failed"
@@ -30,6 +32,11 @@ type Marker = {
   createdAt: string | null;
   id: string;
   revision: string;
+  run: {
+    id: string;
+    separateThreadId: string | null;
+    outcome: ScheduledTask["latest_occurrence_status"];
+  } | null;
 };
 
 function takesPriority(marker: Marker, previous: Marker) {
@@ -43,7 +50,14 @@ function takesPriority(marker: Marker, previous: Marker) {
 function scheduleState(task: ScheduledTask): ScheduleState | null {
   if (isTaskBusy(task)) return "running";
   if (task.active_run_status === "queued") return "scheduled";
-  if (task.status === "cancelled" || task.status === "paused") return null;
+  if (task.status === "cancelled") return null;
+  if (
+    task.status === "paused" &&
+    (task.latest_occurrence_status !== "unmet" ||
+      describeTaskLastError(task.last_error)?.kind !== "autoPause")
+  ) {
+    return "paused";
+  }
   // An unmet one-time occurrence also marks its parent task as failed.
   if (task.latest_occurrence_status === "unmet") {
     return task.latest_occurrence_goal_check_failed ? "unchecked" : "unmet";
@@ -73,22 +87,49 @@ function scheduleState(task: ScheduledTask): ScheduleState | null {
 
 export function indexSidebarSchedules(tasks: readonly ScheduledTask[]) {
   const byThread = new Map<string, Marker>();
+  const nextRunThreads = new Set<string>();
   for (const task of tasks) {
+    // A repeat goes to the reuse target, not necessarily the creator's chat.
+    if (
+      task.context_mode === "reuse_thread" &&
+      task.thread_id &&
+      task.schedule_type !== "once" &&
+      task.status === "enabled" &&
+      task.next_run_at &&
+      !hasActiveRun(task)
+    ) {
+      nextRunThreads.add(task.thread_id);
+    }
     const state = scheduleState(task);
     if (!state) continue;
     // Finished results follow the occurrence, not edits to the parent task.
     const timestamp =
-      state === "scheduled" || state === "running"
+      state === "scheduled" || state === "running" || state === "paused"
         ? task.updated_at
         : task.latest_occurrence_created_at;
     const changedAt = Date.parse(timestamp ?? "");
+    const createdAt = task.latest_occurrence_created_at ?? null;
+    // A queue failure can leave last_run_id pointing at an older occurrence.
+    const run =
+      task.last_run_id &&
+      Date.parse(task.last_run_at ?? "") >= Date.parse(createdAt ?? "")
+        ? {
+            id: task.last_run_id,
+            separateThreadId:
+              task.context_mode === "fresh_thread_per_run"
+                ? task.last_thread_id
+                : null,
+            outcome: task.latest_occurrence_status,
+          }
+        : null;
     const marker = {
       state,
       changedAt: Number.isFinite(changedAt)
         ? changedAt
         : Number.NEGATIVE_INFINITY,
-      createdAt: task.latest_occurrence_created_at ?? null,
+      createdAt,
       id: task.id,
+      run,
       // Task edits should not revive a dismissed occurrence result.
       revision: `schedule:${task.id}:${task.last_run_id ?? task.last_run_at ?? task.latest_occurrence_created_at ?? task.updated_at}`,
     };
@@ -104,7 +145,7 @@ export function indexSidebarSchedules(tasks: readonly ScheduledTask[]) {
       }
     }
   }
-  return { byThread };
+  return { byThread, nextRunThreads };
 }
 
 export function resolveSidebarStatus(

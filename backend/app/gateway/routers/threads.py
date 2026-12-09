@@ -490,8 +490,9 @@ class ThreadResponse(_MetadataRedactingResponse):
     metadata: dict[str, Any] = Field(default_factory=dict, description="Thread metadata")
     values: dict[str, Any] = Field(default_factory=dict, description="Current state channel values")
     interrupts: dict[str, Any] = Field(default_factory=dict, description="Pending interrupts")
-    execution_status: ThreadExecutionStatus | None = Field(default=None, description="Thread search only: latest owned agent run; null when unknown or never run")
-    execution_created_at: str | None = Field(default=None, description="Thread search only: UTC admission time of the same run as execution_status")
+    execution_status: ThreadExecutionStatus | None = Field(default=None, description="Latest owned agent run; null when unknown or never run")
+    execution_created_at: str | None = Field(default=None, description="UTC admission time of the same run as execution_status")
+    execution_run_id: str | None = Field(default=None, description="Thread detail only: owned run whose result may be acknowledged")
     unread: bool | None = Field(default=None, description="Thread search only: a server-originated run of the caller changed since the caller last opened the thread; null when unknown")
 
 
@@ -1534,7 +1535,7 @@ async def _latest_run_statuses(request: Request, thread_ids: list[str]) -> dict[
             return {}
         return await store.latest_statuses(thread_ids, user_id=str(get_effective_user_id()))
     except Exception:
-        logger.warning("Could not load execution statuses for thread search", exc_info=True)
+        logger.warning("Could not load thread execution statuses", exc_info=True)
         return {}
 
 
@@ -1654,6 +1655,9 @@ async def get_thread(thread_id: ThreadId, request: Request) -> ThreadResponse:
     except _CHECKPOINT_MODE_ERRORS as exc:
         raise _checkpoint_mode_http_error(exc, thread_id) from exc
 
+    # Read the execution marker before the snapshot so a newly finished run
+    # cannot be acknowledged against a snapshot taken before it finished.
+    run = (await _latest_run_statuses(request, [thread_id])).get(thread_id)
     try:
         snapshot = await accessor.aget(config)
         checkpoint_id = (snapshot.config or {}).get("configurable", {}).get("checkpoint_id")
@@ -1687,6 +1691,9 @@ async def get_thread(thread_id: ThreadId, request: Request) -> ThreadResponse:
         metadata=record.get("metadata", {}),
         values=serialize_channel_values_for_api(snapshot.values),
         interrupts={task_id: [serialize_lc_object(interrupt) for interrupt in interrupts] for task_id, interrupts in (await find_pending_interrupts(request, thread_id, accessor=accessor, read_config=config, snapshot=snapshot)).items()},
+        execution_status=run.execution_status() if run else None,
+        execution_created_at=run.execution_created_at if run else None,
+        execution_run_id=run.run_id if run else None,
     )
 
 

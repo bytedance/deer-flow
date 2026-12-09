@@ -106,10 +106,14 @@ class RunRepository(RunStore):
             .where(RunRow.thread_id.in_(thread_ids), RunRow.user_id == user_id, RunRow.operation_kind == "run")
             .subquery()
         )
-        query = select(RunRow.thread_id, RunRow.status, RunRow.stop_reason, RunRow.metadata_json[PENDING_INPUT_RUN].as_string() == RunRow.run_id, RunRow.created_at).join(ranked, ranked.c.run_id == RunRow.run_id).where(ranked.c.rank == 1)
+        query = (
+            select(RunRow.thread_id, RunRow.status, RunRow.stop_reason, RunRow.metadata_json[PENDING_INPUT_RUN].as_string() == RunRow.run_id, RunRow.created_at, RunRow.run_id)
+            .join(ranked, ranked.c.run_id == RunRow.run_id)
+            .where(ranked.c.rank == 1)
+        )
         async with self._sf() as session:
             rows = await session.execute(query)
-            return {thread_id: LatestRunStatus(status, reason, bool(has_request), execution_created_at(created_at)) for thread_id, status, reason, has_request, created_at in rows}
+            return {thread_id: LatestRunStatus(status, reason, bool(has_request), execution_created_at(created_at), run_id=run_id) for thread_id, status, reason, has_request, created_at, run_id in rows}
 
     async def active_input_run(self, thread_id, *, user_id=None):
         async with self._sf() as session:

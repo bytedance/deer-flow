@@ -1,3 +1,4 @@
+import type { Message } from "@langchain/langgraph-sdk";
 import {
   afterEach,
   beforeEach,
@@ -10,7 +11,6 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   cleanup,
-  fireEvent,
   render,
   screen,
   waitFor,
@@ -32,7 +32,10 @@ rs.mock("next/navigation", () => ({
 
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { RecentChatList } from "@/components/workspace/recent-chat-list";
-import { SidebarScheduleProvider } from "@/components/workspace/sidebar-schedule-status";
+import {
+  SidebarScheduleProvider,
+  useMarkOpenSidebarResult,
+} from "@/components/workspace/sidebar-schedule-status";
 import { ThreadDeleteDialogProvider } from "@/components/workspace/thread-delete-dialog";
 import { AuthProvider } from "@/core/auth/AuthProvider";
 import type { User } from "@/core/auth/types";
@@ -41,6 +44,7 @@ import { I18nProvider } from "@/core/i18n/context";
 import type { ScheduledTask } from "@/core/scheduled-tasks/types";
 import {
   INFINITE_THREADS_QUERY_KEY_PREFIX,
+  useInfiniteThreads,
   type InfiniteThreadsData,
 } from "@/core/threads/hooks";
 import type { AgentThread } from "@/core/threads/types";
@@ -65,7 +69,18 @@ function thread(
     updated_at: "2026-10-05T12:22:04Z",
     metadata,
     status: "idle",
-    values: { title },
+    values: {
+      title,
+      messages: [
+        {
+          id: "answer-" + id,
+          type: "ai",
+          content: "Final answer",
+          run_id: "run-" + id,
+        },
+      ],
+    },
+    execution_run_id: "run-" + id,
     unread,
   } as unknown as AgentThread;
 }
@@ -109,6 +124,26 @@ function cacheThreads(queryClient: QueryClient, threads: AgentThread[]) {
   );
 }
 
+function OpenChatResult({
+  threadId,
+  ready,
+  messages,
+}: {
+  threadId: string | null;
+  ready: boolean;
+  messages?: readonly Message[];
+}) {
+  const { data } = useInfiniteThreads({ archived: false }, { enabled: false });
+  const thread = data?.pages.flat().find((item) => item.thread_id === threadId);
+  useMarkOpenSidebarResult(
+    threadId,
+    thread,
+    ready,
+    messages ?? thread?.values?.messages ?? [],
+  );
+  return null;
+}
+
 function renderList(
   locale: Locale,
   activeThreadId: string | null = null,
@@ -132,22 +167,44 @@ function renderList(
     email: "user@example.test",
     system_role: "user",
   } as User;
-  const view = render(
+  const layout = (
+    sidebarOpen = true,
+    ready = true,
+    messages?: readonly Message[],
+  ) => (
     <I18nProvider initialLocale={locale}>
       <QueryClientProvider client={queryClient}>
         <AuthProvider initialUser={user}>
           <SidebarProvider>
             <ThreadDeleteDialogProvider>
               <SidebarScheduleProvider enabled={sidebarRunStatus}>
-                <RecentChatList />
+                {sidebarOpen && <RecentChatList />}
+                <OpenChatResult
+                  threadId={nav.activeThreadId}
+                  ready={ready}
+                  messages={messages}
+                />
               </SidebarScheduleProvider>
             </ThreadDeleteDialogProvider>
           </SidebarProvider>
         </AuthProvider>
       </QueryClientProvider>
-    </I18nProvider>,
+    </I18nProvider>
   );
-  return { ...view, queryClient };
+  const view = render(layout());
+  return {
+    ...view,
+    queryClient,
+    show(
+      threadId: string | null,
+      sidebarOpen = true,
+      ready = true,
+      messages?: readonly Message[],
+    ) {
+      nav.activeThreadId = threadId;
+      view.rerender(layout(sidebarOpen, ready, messages));
+    },
+  };
 }
 
 function rowLink(threadId: string): HTMLElement {
@@ -160,14 +217,6 @@ function rowLink(threadId: string): HTMLElement {
 
 function ownStatus(label: string) {
   return within(rowLink(OWN_THREAD)).queryByRole("img", { name: label });
-}
-
-function openRow(link: HTMLElement) {
-  // Exercise the real link handler without leaving the test document.
-  document.body.addEventListener("click", (event) => event.preventDefault(), {
-    once: true,
-  });
-  fireEvent.click(link);
 }
 
 beforeEach(() => {
@@ -317,10 +366,12 @@ describe("RecentChatList execution status", () => {
 
       const initial = renderRun();
       expect(ownStatus(label)).not.toBeNull();
-      const row = rowLink(OWN_THREAD);
-      openRow(row);
+      initial.show(OWN_THREAD);
+      initial.show(null);
       expect(ownStatus(label)).toBeNull();
-      expect(within(row).getByTestId("thread-unread-dot")).not.toBeNull();
+      expect(
+        within(rowLink(OWN_THREAD)).getByTestId("thread-unread-dot"),
+      ).not.toBeNull();
       initial.unmount();
 
       const reopened = renderRun({ updated_at: "2026-12-08T10:30:00Z" });
@@ -377,6 +428,41 @@ describe("RecentChatList execution status", () => {
       expect(ownStatus(label)).not.toBeNull();
     },
   );
+
+  test("marks only the displayed result while the sidebar list is unmounted", async () => {
+    const completed = {
+      ...thread(OWN_THREAD, "Daily summary", {}, false),
+      execution_status: "completed" as const,
+      execution_created_at: NEW_RUN,
+    };
+    const other = { ...completed, thread_id: RUN_THREAD };
+    const view = renderList("en-US", null, [completed, other]);
+
+    view.show(OWN_THREAD, false, false);
+    expect(screen.queryAllByRole("link")).toHaveLength(0);
+    view.show(null);
+    expect(ownStatus("Completed")).not.toBeNull();
+
+    // A loaded metadata snapshot is not evidence that history displayed it.
+    view.show(OWN_THREAD, false, true, []);
+    view.show(null);
+    expect(ownStatus("Completed")).not.toBeNull();
+
+    view.show(OWN_THREAD, false);
+    view.show(null);
+    expect(ownStatus("Completed")).toBeNull();
+    expect(
+      within(rowLink(RUN_THREAD)).getByRole("img", { name: "Completed" }),
+    ).not.toBeNull();
+
+    act(() =>
+      cacheThreads(view.queryClient, [
+        { ...completed, execution_created_at: "2026-12-08T11:00:00Z" },
+        other,
+      ]),
+    );
+    await waitFor(() => expect(ownStatus("Completed")).not.toBeNull());
+  });
 
   test("a fresh browser skips historical results but shows the next interactive result even if it is not unread", async () => {
     const result = {
@@ -483,7 +569,11 @@ describe("RecentChatList execution status", () => {
         execution_status,
         execution_created_at: NEW_RUN,
       }));
-      renderList(locale, null, scheduled ? rows : [...rows, ...THREADS]);
+      const view = renderList(
+        locale,
+        null,
+        scheduled ? rows : [...rows, ...THREADS],
+      );
       for (const [index, [status, en, zh]] of statuses.entries()) {
         const label = locale === "en-US" ? en : zh;
         const link = screen.getByRole("link", { name: new RegExp(label) });
@@ -533,8 +623,8 @@ describe("RecentChatList execution status", () => {
       }
       // An old idle thread with no run evidence isn't a successful run.
       if (scheduled) {
+        view.show("status-4");
         const completed = rowLink("status-4");
-        openRow(completed);
         expect(
           within(completed).queryByRole("img", { name: "Completed" }),
         ).toBeNull();
@@ -586,18 +676,148 @@ describe("configured schedule rows", () => {
     },
   );
 
+  test.each([
+    ["paused after 3 unmet scheduled goal runs", "Goal not met", false],
+    ["goal_not_met_yet", null, false],
+    ["goal_not_met_yet", null, true],
+  ] as const)(
+    "renders pause %s with run marker %s (unread: %s)",
+    (lastError, label, unread) => {
+      const chat = {
+        ...thread(
+          OWN_THREAD,
+          "Daily report",
+          { deerflow_origin: { kind: "schedule" } },
+          unread,
+        ),
+        execution_status: "completed" as const,
+        execution_created_at: NEW_RUN,
+      };
+      renderList(
+        "en-US",
+        null,
+        [chat],
+        [
+          {
+            ...scheduled,
+            origin_thread_id: OWN_THREAD,
+            status: "paused",
+            last_error: lastError,
+            updated_at: "2026-12-08T10:30:00Z",
+            latest_occurrence_status: "unmet",
+            latest_occurrence_created_at: "2026-12-08T10:00:00Z",
+          },
+        ],
+      );
+      const row = within(rowLink(OWN_THREAD));
+      expect(ownStatus("Scheduled run")).not.toBeNull();
+      expect(row.getAllByRole("img")).toHaveLength(label ? 2 : 1);
+      if (label) {
+        expect(
+          ownStatus(label)?.querySelector(".bg-run-attention"),
+        ).toBeTruthy();
+      }
+      expect(Boolean(row.queryByTestId("thread-unread-dot"))).toBe(unread);
+      expect(ownStatus("Completed")).toBeNull();
+    },
+  );
+
+  test("does not acknowledge a newly polled occurrence before its result is shown", () => {
+    const chat = {
+      ...thread(OWN_THREAD, "Daily report", {}, false),
+      execution_status: "completed" as const,
+      execution_created_at: NEW_RUN,
+    };
+    const viewed = {
+      ...scheduled,
+      thread_id: OWN_THREAD,
+      context_mode: "reuse_thread" as const,
+      latest_occurrence_status: "success" as const,
+      latest_occurrence_created_at: NEW_RUN,
+      last_run_at: NEW_RUN,
+      last_run_id: chat.execution_run_id ?? null,
+      last_thread_id: OWN_THREAD,
+    };
+    const view = renderList("en-US", OWN_THREAD, [chat], [viewed]);
+    view.show(OWN_THREAD, false);
+    const nextTime = "2026-12-08T11:00:00Z";
+    act(() => {
+      view.queryClient.setQueryData(
+        ["scheduled-tasks"],
+        [
+          {
+            ...viewed,
+            latest_occurrence_created_at: nextTime,
+            last_run_at: nextTime,
+            last_run_id: "next",
+          },
+        ],
+      );
+    });
+    view.show(OWN_THREAD, false);
+    view.show(null);
+    expect(ownStatus("Completed")).not.toBeNull();
+  });
+
+  test("restores the waiting clock in a reused chat only after viewing its result", async () => {
+    const chat = {
+      ...thread(
+        OWN_THREAD,
+        "Daily report",
+        { deerflow_origin: { kind: "schedule" } },
+        true,
+      ),
+      execution_status: "completed" as const,
+      execution_created_at: NEW_RUN,
+    };
+    const task = makeScheduledTask({
+      thread_id: OWN_THREAD,
+      context_mode: "reuse_thread",
+      latest_occurrence_status: "success",
+      latest_occurrence_created_at: NEW_RUN,
+      last_run_at: NEW_RUN,
+      last_run_id: chat.execution_run_id ?? null,
+      last_thread_id: OWN_THREAD,
+    });
+    const view = renderList("en-US", null, [chat], [task]);
+    expect(ownStatus("Completed")).not.toBeNull();
+    expect(ownStatus("Scheduled")).toBeNull();
+
+    view.show(OWN_THREAD, true, false);
+    expect(ownStatus("Completed")).not.toBeNull();
+    view.show(OWN_THREAD);
+    expect(ownStatus("Completed")).toBeNull();
+    expect(ownStatus("Scheduled run")).not.toBeNull();
+    expect(ownStatus("Scheduled")).not.toBeNull();
+
+    view.show(null);
+    expect(ownStatus("Scheduled")).toBeNull();
+    expect(
+      within(rowLink(OWN_THREAD)).getByTestId("thread-unread-dot"),
+    ).not.toBeNull();
+
+    act(() => cacheThreads(view.queryClient, [{ ...chat, unread: false }]));
+    await waitFor(() => expect(ownStatus("Scheduled")).not.toBeNull());
+  });
+
   test("acknowledging a linked schedule survives task edits, not a new occurrence", () => {
-    const chat = thread(OWN_THREAD, "Daily report", {}, false);
+    const chat = {
+      ...thread(OWN_THREAD, "Daily report", {}, false),
+      execution_status: "completed" as const,
+      execution_created_at: NEW_RUN,
+    };
     const task = {
       ...scheduled,
       origin_thread_id: OWN_THREAD,
       latest_occurrence_status: "success" as const,
       latest_occurrence_created_at: NEW_RUN,
-      last_run_id: "first",
+      last_run_id: chat.execution_run_id ?? null,
+      last_run_at: NEW_RUN,
+      last_thread_id: OWN_THREAD,
     };
     const first = renderList("en-US", null, [chat], [task]);
     expect(ownStatus("Completed")).not.toBeNull();
-    openRow(rowLink(OWN_THREAD));
+    first.show(OWN_THREAD);
     expect(ownStatus("Completed")).toBeNull();
     first.unmount();
 
@@ -634,7 +854,7 @@ describe("configured schedule rows", () => {
         execution_status: "completed" as const,
         execution_created_at: "2026-12-01T09:59:50Z",
       };
-      renderList(
+      const view = renderList(
         "en-US",
         null,
         [own],
@@ -643,7 +863,7 @@ describe("configured schedule rows", () => {
       const clock = hasOrigin ? "Scheduled run" : "Scheduled";
       expect(ownStatus(clock)).not.toBeNull();
       expect(within(rowLink(OWN_THREAD)).getAllByRole("img")).toHaveLength(1);
-      openRow(rowLink(OWN_THREAD));
+      view.show(OWN_THREAD);
       expect(ownStatus(clock)).not.toBeNull();
       expect(ownStatus("Completed")).toBeNull();
       expect(screen.getAllByRole("link")).toHaveLength(1);

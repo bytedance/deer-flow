@@ -1,5 +1,7 @@
 "use client";
 
+import type { Message } from "@langchain/langgraph-sdk";
+import { useParams } from "next/navigation";
 import {
   createContext,
   useCallback,
@@ -10,8 +12,12 @@ import {
   type ReactNode,
 } from "react";
 
+import { useSidebar } from "@/components/ui/sidebar";
 import { useAuth } from "@/core/auth/AuthProvider";
 import { hasPermission } from "@/core/auth/permissions";
+import { useThreadActivityFeature } from "@/core/features/hooks";
+import { getMessageRunId } from "@/core/messages/run-duration";
+import type { ScheduledTaskEvent } from "@/core/scheduled-tasks/events";
 import { useScheduledTasks } from "@/core/scheduled-tasks/hooks";
 import {
   indexSidebarSchedules,
@@ -55,12 +61,33 @@ function writeSidebarValue(key: string, value: string) {
   window.dispatchEvent(new Event(VIEWED_RESULT));
 }
 
+export function WorkspaceSidebarScheduleProvider({
+  children,
+}: {
+  children: ReactNode;
+}) {
+  const { sidebarRunStatus } = useThreadActivityFeature();
+  const { isMobile, open, openMobile } = useSidebar();
+  const { thread_id: threadId } = useParams<{ thread_id?: string }>();
+  const sidebarOpen = isMobile ? openMobile : open;
+  return (
+    <SidebarScheduleProvider
+      enabled={sidebarRunStatus}
+      loadSchedules={sidebarOpen || (!!threadId && threadId !== "new")}
+    >
+      {children}
+    </SidebarScheduleProvider>
+  );
+}
+
 export function SidebarScheduleProvider({
   children,
   enabled: featureEnabled,
+  loadSchedules = true,
 }: {
   children: ReactNode;
   enabled: boolean;
+  loadSchedules?: boolean;
 }) {
   const { user } = useAuth();
   const enabled =
@@ -68,8 +95,12 @@ export function SidebarScheduleProvider({
     !!user &&
     hasPermission(user, "threads:read") &&
     !isStaticWebsiteOnly();
-  // A single shared list query for the expanded sidebar, never one per chat.
-  const { data } = useScheduledTasks({ enabled, pollWhenEmpty: false });
+  // One list serves the visible sidebar and the open chat, even if its row
+  // is unmounted. Do not poll an empty list.
+  const { data } = useScheduledTasks({
+    enabled: enabled && loadSchedules,
+    pollWhenEmpty: false,
+  });
   const firstUseKey =
     enabled && user
       ? `deerflow.sidebar-result-since.${JSON.stringify(user.id)}`
@@ -110,16 +141,16 @@ export function SidebarScheduleProvider({
 }
 
 export function useSidebarThreadStatus(
-  thread: AgentThread,
+  thread: AgentThread | undefined,
   userId: string | undefined,
-  isActive: boolean,
 ) {
-  const { enabled, byThread, firstUseAt, observedInFlight } =
+  const { enabled, byThread, nextRunThreads, firstUseAt, observedInFlight } =
     useContext(ScheduleContext);
+  const threadId = thread?.thread_id;
   const selected = resolveSidebarStatus(
-    enabled ? thread.execution_status : undefined,
-    byThread.get(thread.thread_id),
-    thread.execution_created_at,
+    enabled ? thread?.execution_status : undefined,
+    threadId ? byThread.get(threadId) : undefined,
+    thread?.execution_created_at,
   );
   const { state, revision, createdAt } = selected;
   const executionTime = Date.parse(createdAt ?? "");
@@ -132,20 +163,21 @@ export function useSidebarThreadStatus(
     executionTime < firstUseAt &&
     (state === "queued" || state === "running" || state === "waiting");
   useEffect(() => {
-    if (observe && executionKey) {
-      observedInFlight.set(thread.thread_id, executionKey);
+    if (threadId && observe && executionKey) {
+      observedInFlight.set(threadId, executionKey);
     }
-  }, [observe, executionKey, observedInFlight, thread.thread_id]);
+  }, [observe, executionKey, observedInFlight, threadId]);
 
   const announce =
     executionTime >= firstUseAt ||
-    (executionKey !== null &&
-      observedInFlight.get(thread.thread_id) === executionKey);
+    (threadId !== undefined &&
+      executionKey !== null &&
+      observedInFlight.get(threadId) === executionKey);
   const result =
     isSidebarResult(state) && announce ? `${state}:${revision}` : null;
   const key =
-    userId && result
-      ? `deerflow.sidebar-result-viewed.${JSON.stringify([userId, thread.thread_id])}`
+    userId && threadId && result
+      ? `deerflow.sidebar-result-viewed.${JSON.stringify([userId, threadId])}`
       : null;
   const viewed = useSyncExternalStore(
     key ? subscribeToViewedResults : noSubscription,
@@ -158,17 +190,55 @@ export function useSidebarThreadStatus(
     writeSidebarValue(key, result);
   }, [key, result]);
 
-  // Hide the active row's result immediately and remember it when navigating away.
-  const autoViewed = isActive && result !== null;
-  useEffect(() => {
-    if (autoViewed) markViewed();
-  }, [autoViewed, markViewed]);
-
   return {
     state: isSidebarResult(state) && !result ? null : state,
-    viewed: viewed || autoViewed,
+    viewed,
+    hasNextRunHere: threadId !== undefined && nextRunThreads.has(threadId),
     markViewed,
+    selected,
   };
+}
+
+/** Acknowledge the displayed revision in the chat, not in a sidebar row. */
+export function useMarkOpenSidebarResult(
+  threadId: string | null,
+  thread: AgentThread | null | undefined,
+  ready: boolean,
+  messages: readonly Message[],
+  events?: readonly ScheduledTaskEvent[],
+) {
+  const { user } = useAuth();
+  const current = thread?.thread_id === threadId ? thread : undefined;
+  const { markViewed, selected } = useSidebarThreadStatus(current, user?.id);
+  const schedule = "id" in selected ? selected : null;
+  const runId = schedule ? schedule.run?.id : current?.execution_run_id;
+  const lastMessageId = current?.values?.messages?.at(-1)?.id;
+  const separateRun = schedule?.run?.separateThreadId;
+  // Polling can report a result before history has rendered it. Match the
+  // visible snapshot tail, or the lifecycle line for a distinct run chat.
+  const displayedMessage = Boolean(
+    runId &&
+    lastMessageId &&
+    messages.some(
+      (message) =>
+        message.id === lastMessageId && getMessageRunId(message) === runId,
+    ),
+  );
+  const displayedEvent = Boolean(
+    schedule &&
+    separateRun &&
+    separateRun !== threadId &&
+    events?.some(
+      (event) =>
+        event.task_id === schedule.id &&
+        event.run_thread_id === separateRun &&
+        event.run_status === schedule.run?.outcome,
+    ),
+  );
+  const displayed = ready && (displayedMessage || displayedEvent);
+  useEffect(() => {
+    if (displayed) markViewed();
+  }, [displayed, markViewed]);
 }
 
 export function useSidebarSchedules() {

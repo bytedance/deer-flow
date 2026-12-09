@@ -6211,6 +6211,10 @@ def test_search_items_carry_unread_until_the_thread_is_read(tmp_path, monkeypatc
             assert items["chat-thread"]["unread"] is False
             assert items["chat-thread"]["execution_status"] is None
             assert items["chat-thread"]["execution_created_at"] is None
+            opened = client.get("/api/threads/chat-thread")
+            assert opened.status_code == 200, opened.text
+            assert opened.json()["execution_status"] is None
+            assert opened.json()["execution_run_id"] is None
             lookup.assert_not_awaited()
 
             read = client.post("/api/threads/sched-thread/read")
@@ -6267,6 +6271,12 @@ def test_search_projects_latest_owned_execution_status(tmp_path, monkeypatch, st
             assert items["answered"].get("execution_created_at") == "2026-10-06T01:02:03Z"
             assert items["empty"]["execution_created_at"] is None
             assert items["private"]["execution_created_at"] is None
+            for thread_id in ("answered", "private"):
+                opened = client.get(f"/api/threads/{thread_id}")
+                assert opened.status_code == 200, opened.text
+                for field in ("execution_status", "execution_created_at"):
+                    assert opened.json()[field] == items[thread_id][field]
+                assert opened.json()["execution_run_id"] == ("answer" if thread_id == "answered" else None)
     finally:
         asyncio.run(engine.dispose())
 

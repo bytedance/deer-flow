@@ -44,6 +44,7 @@ class LatestRunStatus:
     stop_reason: str | None
     has_input_request: bool
     execution_created_at: str | None
+    run_id: str | None = None
 
     def execution_status(self) -> ThreadExecutionStatus | None:
         match self.status:

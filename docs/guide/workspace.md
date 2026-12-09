@@ -68,7 +68,7 @@ Hover over a marker for its label; screen readers can read the label too.
 | Marker | Meaning |
 | --- | --- |
 | Thin rotating ring | A chat run is queued or a run is in progress. Hover to distinguish the two; with reduced motion enabled the ring stays still. |
-| Small gray clock | A scheduled task is configured and waiting to run. |
+| Small gray clock | A scheduled task is waiting to run. |
 | Amber question bubble | Waiting for your answer or approval. Open the chat to respond. |
 | Solid blue dot | Completed. |
 | Solid red dot | Failed or timed out. |
@@ -76,10 +76,14 @@ Hover over a marker for its label; screen readers can read the label too.
 
 Chat-created schedules appear on their chat's row. Schedules without a chat
 stay on the Scheduled Tasks page. A chat's origin clock stays visible regardless
-of its run status. Opening a chat or staying in it until its result arrives clears
-that result dot in this browser. The original unread dot is controlled separately
-by the server. A browser shows new results from when it first uses the feature, including
-runs it saw in progress, without reviving historical results. Runs stopped
+of its run status. Once the open chat displays a result, its result dot clears in
+this browser even with the sidebar closed. The original unread dot is controlled
+separately by the server. Once a result is viewed, a recurring task with a next
+run in the same chat returns to the waiting clock on the right unless the
+original unread dot is shown. A manual pause has no run marker. An automatic
+pause after three missed goals preserves the last amber outcome. A browser shows
+new results from when it first uses the feature, including runs it saw in progress,
+without reviving historical results. Runs stopped
 from the composer have no status marker.
 
 Only structured requests show the reply marker. Older runs recorded as

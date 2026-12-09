@@ -118,10 +118,26 @@ describe("sidebar schedule markers", () => {
     ]);
     expect([...byThread.keys()].sort()).toEqual(["creator", "target"]);
   });
-  it("omits waiting clocks when a task is paused or cancelled", () => {
-    for (const status of ["paused", "cancelled"] as const) {
-      expect(markerFor([task({ status })])).toBeUndefined();
+  it("indexes the next idle repeat only on the thread it will reuse", () => {
+    const reuse = task({ context_mode: "reuse_thread", thread_id: "target" });
+    expect([...indexSidebarSchedules([reuse]).nextRunThreads]).toEqual([
+      "target",
+    ]);
+    for (const overrides of [
+      { context_mode: "fresh_thread_per_run" },
+      { schedule_type: "once" },
+      { next_run_at: null },
+      { status: "paused" },
+      { active_run_status: "queued" },
+    ] as const) {
+      expect(
+        indexSidebarSchedules([{ ...reuse, ...overrides }]).nextRunThreads.size,
+      ).toBe(0);
     }
+  });
+  it("keeps the paused state but drops a cancelled schedule", () => {
+    expect(markerFor([task({ status: "paused" })])?.state).toBe("paused");
+    expect(markerFor([task({ status: "cancelled" })])).toBeUndefined();
   });
   it("prefers an active occurrence; otherwise the newest occurrence wins, independent of API order", () => {
     const newer = task({

@@ -66,6 +66,7 @@ class MemoryRunStore(RunStore):
                     latest.get("stop_reason"),
                     (latest.get("metadata") or {}).get(PENDING_INPUT_RUN) == latest["run_id"],
                     execution_created_at(latest.get("created_at")),
+                    run_id=latest["run_id"],
                 )
         return result
 

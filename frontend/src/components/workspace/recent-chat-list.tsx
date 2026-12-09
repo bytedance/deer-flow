@@ -230,10 +230,15 @@ export function ThreadSidebarItem({
   const {
     state: current,
     viewed,
-    markViewed,
-  } = useSidebarThreadStatus(thread, user?.id, isActive);
+    hasNextRunHere,
+  } = useSidebarThreadStatus(thread, user?.id);
   const unread = thread.unread === true && !isActive;
-  const status = current === "stopped" || viewed ? null : current;
+  const restoreClock = viewed && hasNextRunHere && !unread;
+  const status = restoreClock
+    ? "scheduled"
+    : current === "stopped" || current === "paused" || viewed
+      ? null
+      : current;
   const statusLabel = sidebarStatusLabel(status, t);
   const baseLabel = unread
     ? unreadLabelOfThread(branchLabel ?? title, t, origin)
@@ -243,7 +248,7 @@ export function ThreadSidebarItem({
   const indicator =
     status &&
     statusLabel &&
-    !(status === "scheduled" && origin?.kind === "schedule") ? (
+    (restoreClock || status !== "scheduled" || origin?.kind !== "schedule") ? (
       <ThreadRunStatusIndicator status={status} label={statusLabel} />
     ) : unread ? (
       <ThreadUnreadDot />
@@ -261,15 +266,6 @@ export function ThreadSidebarItem({
           }
           data-branch-parent-id={branchEntry?.parentThread?.thread_id}
           href={pathOfThread(thread)}
-          onClick={(event) => {
-            if (
-              !event.defaultPrevented &&
-              event.button === 0 &&
-              !event.altKey
-            ) {
-              markViewed();
-            }
-          }}
           title={branchLabel}
         >
           {branchEntry && branchEntry.depth > 0 && (
@@ -460,16 +456,18 @@ const runSpinner = (
   </svg>
 );
 
+const scheduleClock = (
+  <Clock3
+    aria-hidden="true"
+    strokeWidth={1.75}
+    className="text-muted-foreground size-[13px]"
+  />
+);
+
 const runStatusIcons = {
   queued: runSpinner,
   running: runSpinner,
-  scheduled: (
-    <Clock3
-      aria-hidden="true"
-      strokeWidth={1.75}
-      className="text-muted-foreground size-[13px]"
-    />
-  ),
+  scheduled: scheduleClock,
   waiting: (
     <MessageCircleQuestionMark
       aria-hidden="true"
@@ -478,7 +476,7 @@ const runStatusIcons = {
   ),
 };
 
-type VisibleSidebarStatus = Exclude<SidebarStatus, "stopped">;
+type VisibleSidebarStatus = Exclude<SidebarStatus, "stopped" | "paused">;
 
 function sidebarStatusLabel(
   status: VisibleSidebarStatus | null | undefined,
