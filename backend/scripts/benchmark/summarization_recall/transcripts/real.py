@@ -24,25 +24,36 @@ def open_saver(db_path: str | Path) -> SqliteSaver:
     db = Path(db_path).resolve()
     if not db.is_file():
         raise FileNotFoundError(db)
-    conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, check_same_thread=False)
+    # as_uri() percent-encodes '#' and '?', which would otherwise end the path and drop mode=ro.
+    conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, check_same_thread=False)
     return SqliteSaver(conn)
 
 
 def reconstruct_thread(saver: SqliteSaver, thread_id: str, until_checkpoint_id: str | None = None) -> dict:
-    """Merge the messages of every root checkpoint of ``thread_id`` into one transcript.
+    """Merge the messages of the head checkpoint's history into one transcript.
 
-    ``until_checkpoint_id`` stops after that checkpoint, to pin a snapshot.
-    Returns the messages plus provenance (checkpoint ids, compactions seen).
+    The head is ``until_checkpoint_id`` (to pin a snapshot) or the thread's newest
+    root checkpoint. Its history is the chain of ``parent_config`` links back to
+    the first checkpoint, so a branch left behind by a cancelled or rolled-back
+    run is never read. Returns the messages plus provenance (checkpoint ids,
+    compactions seen).
     """
     config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
-    checkpoints = list(saver.list(config))[::-1]  # list() is newest first
-    if not checkpoints:
-        raise ValueError(f"no root checkpoints for thread {thread_id}")
-    if until_checkpoint_id is not None:
-        ids = [c.checkpoint["id"] for c in checkpoints]
-        if until_checkpoint_id not in ids:
+    if until_checkpoint_id is None:
+        head = saver.get_tuple(config)
+        if head is None:
+            raise ValueError(f"no root checkpoints for thread {thread_id}")
+    else:
+        head = saver.get_tuple({"configurable": {**config["configurable"], "checkpoint_id": until_checkpoint_id}})
+        if head is None:
             raise ValueError(f"checkpoint {until_checkpoint_id} not found in thread {thread_id}")
-        checkpoints = checkpoints[: ids.index(until_checkpoint_id) + 1]
+    checkpoints = [head]
+    while checkpoints[-1].parent_config is not None:
+        parent = saver.get_tuple(checkpoints[-1].parent_config)
+        if parent is None:
+            raise ValueError(f"checkpoint {checkpoints[-1].checkpoint['id']}: parent {checkpoints[-1].parent_config['configurable'].get('checkpoint_id')} is missing")
+        checkpoints.append(parent)
+    checkpoints.reverse()  # oldest first
 
     order: list[str] = []
     latest: dict[str, BaseMessage] = {}

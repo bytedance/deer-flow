@@ -1,7 +1,8 @@
-"""Offline tests for scripts/benchmark/summarization_recall: stub models, no network, no developer config."""
+"""Offline tests for scripts/benchmark/summarization_recall: a real ChatOpenAI on a fake transport, no developer config."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import importlib
 import json
@@ -11,17 +12,17 @@ import sqlite3
 import sys
 from pathlib import Path
 
+import httpx
+import openai
 import pytest
-from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
 from deerflow.agents.middlewares.todo_middleware import TODO_REMINDER_MESSAGE_NAME
 from deerflow.agents.thread_state import DeltaThreadState, ThreadState
-from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
+from deerflow.config.app_config import AppConfig, get_app_config, reset_app_config, set_app_config
 from deerflow.config.tracing_config import get_tracing_config, reset_tracing_config
 
 pytestmark = pytest.mark.benchmark
@@ -30,50 +31,68 @@ _BENCH_DIR = Path(__file__).resolve().parents[1] / "scripts" / "benchmark" / "su
 # The benchmark scripts import each other as top-level modules (``from fixtures import ...``).
 _BENCH_MODULES = ("runner", "fixtures", "policies", "report", "transcripts", "transcripts.synthetic", "transcripts.real")
 _CODE = re.compile(r"region (\d+) is (Z\d+)")
+_TEST_CONFIG = {
+    "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+    "models": [{"name": "stub", "use": "langchain_openai:ChatOpenAI", "model": "stub", "base_url": "https://llm.invalid/v1", "api_key": "offline-test-key", "use_responses_api": False}],
+    "summarization": {"enabled": True},
+    "memory": {"enabled": False},
+}
 
 
-class _Summarizer(BaseChatModel):
-    """Summary model stub: keeps every planted deploy code it is shown, unless ``forget``."""
+class _Endpoint:
+    """OpenAI chat-completions endpoint under the real ChatOpenAI client, as an httpx transport handler.
 
-    prompts: list[str] = []
-    forget: bool = False
+    A request with no system message is the summary prompt: it keeps every planted deploy code it is
+    shown, unless ``forget``, with ``filler`` between codes. The question writer, answerer and judge
+    are told apart by their system prompts. ``fail_status`` answers every request with that error.
+    """
 
-    @property
-    def _llm_type(self) -> str:
-        return "bench-summarizer"
+    def __init__(self) -> None:
+        self.prompts: list[str] = []  # summary prompts
+        self.requests: list[dict] = []  # decoded payloads of the question, answer and judge calls
+        self.forget = False
+        self.filler = ""
+        self.fail_status: int | None = None
+        self.attempts = 0
 
-    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        prompt = "\n".join(str(m.content) for m in messages)
-        self.prompts.append(prompt)
-        codes = {} if self.forget else dict(_CODE.findall(prompt))
-        text = "\n".join(f"The deploy code for region {r} is {c}." for r, c in sorted(codes.items(), key=lambda kv: int(kv[0]))) or "No codes."
-        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.attempts += 1
+        if self.fail_status is not None:
+            return httpx.Response(self.fail_status, json={"error": {"message": "injected", "type": "server_error"}})
+        body = json.loads(request.content)
+        messages = body["messages"]
+        system = next((m["content"] for m in messages if m["role"] == "system"), None)
+        if system is None:
+            prompt = "\n".join(m["content"] for m in messages)
+            self.prompts.append(prompt)
+            codes = {} if self.forget else dict(_CODE.findall(prompt))
+            out = f"\n{self.filler}".join(f"The deploy code for region {r} is {c}." for r, c in sorted(codes.items(), key=lambda kv: int(kv[0]))) or "No codes."
+        else:
+            self.requests.append(body)
+            out = self._oneshot(system, messages[-1]["content"])
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-bench",
+                "object": "chat.completion",
+                "created": 0,
+                "model": body["model"],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": out}, "finish_reason": "stop"}],
+            },
+        )
 
-
-class _Oneshot(BaseChatModel):
-    """Question writer, answerer and judge stub, keyed on the runner's prompts."""
-
-    overrides: list[dict] = []  # model_overrides of every create_chat_model call
-
-    @property
-    def _llm_type(self) -> str:
-        return "bench-oneshot"
-
-    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        system = next(str(m.content) for m in messages if isinstance(m, SystemMessage))
-        user = str(messages[-1].content)
+    @staticmethod
+    def _oneshot(system: str, user: str) -> str:
         if system.startswith("You are building a factual recall exam"):
-            out = json.dumps([{"q": f"What is the deploy code for region {r}?", "gold": c, "where": f"region {r} is {c}"} for r, c in _CODE.findall(user)])
-        elif system.startswith("You are an AI agent resuming"):
+            return json.dumps([{"q": f"What is the deploy code for region {r}?", "gold": c, "where": f"region {r} is {c}"} for r, c in _CODE.findall(user)])
+        if system.startswith("You are an AI agent resuming"):
             region = re.search(r"region (\d+)\?", user).group(1)
             found = re.search(rf"region {region} is (Z\d+)", system)
-            out = found.group(1) if found else "NOT IN CONTEXT; unknown"
-        elif system.startswith("Score this answer"):
+            return found.group(1) if found else "NOT IN CONTEXT; unknown"
+        if system.startswith("Score this answer"):
             gold = re.search(r"^GOLD: (\S+)", system, re.M).group(1)
-            out = json.dumps({"score": 2 if gold in user else 0, "why": "stub"})
-        else:
-            raise AssertionError(f"unexpected prompt: {system[:80]!r}")
-        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=out))])
+            return json.dumps({"score": 2 if gold in user else 0, "why": "stub"})
+        raise AssertionError(f"unexpected prompt: {system[:80]!r}")
 
 
 @pytest.fixture
@@ -89,41 +108,32 @@ def bench(monkeypatch):
         sys.modules.update(saved)
 
 
-@pytest.fixture
-def oneshot(monkeypatch):
-    model = _Oneshot(overrides=[])
-
-    def factory(*args, **kwargs):
-        model.overrides.append(kwargs.get("model_overrides"))
-        return model
-
-    monkeypatch.setattr("deerflow.utils.oneshot_llm.create_chat_model", factory)
-    return model
+def _sync_call(request: httpx.Request) -> httpx.Response:
+    raise AssertionError("a model call used the sync client, which Ctrl+C cannot interrupt")
 
 
 @pytest.fixture
-def summarizer(monkeypatch, oneshot):
-    """A test AppConfig in place of config.yaml, with both model factories stubbed."""
-    config = AppConfig.model_validate(
-        {
-            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
-            "models": [{"name": "stub", "use": "pkg:Cls", "model": "stub"}],
-            "summarization": {"enabled": True},
-            "memory": {"enabled": False},
-        }
-    )
-    model = _Summarizer(prompts=[])
-    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", lambda *a, **k: model)
+def llm(monkeypatch):
+    """A test AppConfig in place of config.yaml whose model is a real ChatOpenAI on a fake transport."""
+    endpoint = _Endpoint()
+    # Every call must go through the async client: asyncio.run cancels it on Ctrl+C, while a
+    # blocking sync read cannot be interrupted on Windows.
+    sync_client = httpx.Client(transport=httpx.MockTransport(_sync_call))
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(endpoint))
+    model = {**_TEST_CONFIG["models"][0], "http_client": sync_client, "http_async_client": async_client}
+    config = AppConfig.model_validate({**_TEST_CONFIG, "models": [model]})
     # Tracing switched on as in a developer's .env; main() must switch it off. monkeypatch restores the values.
     for flag in ("LANGSMITH_TRACING", "LANGSMITH_TRACING_V2", "LANGCHAIN_TRACING_V2", "LANGCHAIN_TRACING", "LANGFUSE_TRACING", "MONOCLE_TRACING"):
         monkeypatch.setenv(flag, "true")
     reset_tracing_config()
     set_app_config(config)
     try:
-        yield model
+        yield endpoint
     finally:
         reset_app_config()
         reset_tracing_config()
+        sync_client.close()
+        asyncio.run(async_client.aclose())
 
 
 def _run_main(runner, monkeypatch, transcript: Path, out: Path, *extra: str) -> list[dict]:
@@ -134,7 +144,7 @@ def _run_main(runner, monkeypatch, transcript: Path, out: Path, *extra: str) -> 
     return json.loads(card.read_text(encoding="utf-8"))
 
 
-def test_main_scores_every_policy_on_one_question_set(bench, summarizer, monkeypatch, tmp_path):
+def test_main_scores_every_policy_on_one_question_set(bench, llm, monkeypatch, tmp_path):
     runner, _fixtures, synthetic = bench
     transcript = synthetic.write_synthetic_transcript(tmp_path / "t.json", n_turns=60)
 
@@ -145,7 +155,7 @@ def test_main_scores_every_policy_on_one_question_set(bench, summarizer, monkeyp
     assert by_policy["uncompacted"]["recall_pct"] == 100.0
     assert by_policy["msgs10"]["recall_pct"] == 100.0
     assert by_policy["msgs10"]["after_tokens"] < by_policy["msgs10"]["before_tokens"]
-    assert summarizer.prompts  # the production middleware called the summary model
+    assert llm.prompts  # the production middleware called the summary model
     (questions,) = (tmp_path / "out").glob("questions-*.json")
     assert len(json.loads(questions.read_text(encoding="utf-8"))) == 6
     assert len(list((tmp_path / "out").glob("scorecard-*.md"))) == 1
@@ -155,6 +165,7 @@ def test_main_scores_every_policy_on_one_question_set(bench, summarizer, monkeyp
     assert metadata["transcript_sha256"] == hashlib.sha256(transcript.read_bytes()).hexdigest()
     assert metadata["transcript_source"] == {"synthetic": True, "generator": {"n_turns": 60, "seed": 7}}
     assert metadata["default_model"] == {"name": "stub", "model": "stub"}
+    assert metadata["profile_model"] == {"name": "stub", "use": "langchain_openai:ChatOpenAI", "model": "stub", "context_window": None, "profile": None}
     assert metadata["summarization"]["enabled"] is True
     assert re.fullmatch(r"[0-9a-f]{40}", metadata["git"]["revision"])
     assert metadata["policies"] == {"uncompacted": {}, "msgs10": {"keep": ["messages", 10]}}
@@ -166,26 +177,51 @@ def test_main_scores_every_policy_on_one_question_set(bench, summarizer, monkeyp
     assert all(os.environ[flag] == "false" for flag in runner._TRACING_FLAGS)
 
 
-def test_cached_results_are_reused_only_for_the_same_code(bench, summarizer, monkeypatch, tmp_path):
+def test_existing_out_folder_is_refused_without_resume(bench, llm, monkeypatch, tmp_path):
+    runner, _fixtures, synthetic = bench
+    transcript = synthetic.write_synthetic_transcript(tmp_path / "t.json", n_turns=60)
+    out = tmp_path / "out"
+    out.mkdir()
+
+    with pytest.raises(SystemExit) as stopped:
+        _run_main(runner, monkeypatch, transcript, out)
+
+    assert stopped.value.code != 0
+    assert f"--out folder already exists: {out}" in str(stopped.value.code)
+    assert not llm.prompts and not llm.requests and not any(out.iterdir())  # stopped before any model call or write
+
+
+def test_cached_results_are_reused_only_for_the_same_code(bench, llm, monkeypatch, tmp_path):
     runner, _fixtures, synthetic = bench
     transcript = synthetic.write_synthetic_transcript(tmp_path / "t.json", n_turns=60)
     state = {"revision": "a" * 40, "dirty": False, "worktree_sha256": "0" * 64}
     monkeypatch.setattr(runner, "_git_state", lambda: dict(state))
 
     _run_main(runner, monkeypatch, transcript, tmp_path / "out")
-    calls = len(summarizer.prompts)
-    _run_main(runner, monkeypatch, transcript, tmp_path / "out")
-    assert len(summarizer.prompts) == calls  # same code: msgs10 came from the cache
+    calls = len(llm.prompts)
+    _run_main(runner, monkeypatch, transcript, tmp_path / "out", "--resume")
+    assert len(llm.prompts) == calls  # same code: msgs10 came from the cache
 
     state["worktree_sha256"] = "1" * 64  # an uncommitted edit
     for card in (tmp_path / "out").glob("scorecard-*"):
         card.unlink()  # _run_main expects one scorecard
-    _run_main(runner, monkeypatch, transcript, tmp_path / "out")
-    assert len(summarizer.prompts) > calls  # new code: msgs10 was compacted again
+    _run_main(runner, monkeypatch, transcript, tmp_path / "out", "--resume")
+    assert len(llm.prompts) > calls  # new code: msgs10 was compacted again
     assert len(list((tmp_path / "out").glob("questions-*.json"))) == 1  # the exam is kept
 
+    # A new context window in the gitignored config.yaml, with the same code: fraction
+    # retention resolves against it, so the cached results must not be reused.
+    calls = len(llm.prompts)
+    model = get_app_config().models[0].model_dump()  # keeps the fake-transport clients
+    set_app_config(AppConfig.model_validate({**_TEST_CONFIG, "models": [{**model, "context_window": 128_000}]}))
+    for card in (tmp_path / "out").glob("scorecard-*"):
+        card.unlink()
+    _run_main(runner, monkeypatch, transcript, tmp_path / "out", "--resume")
+    assert len(llm.prompts) > calls
+    assert len(list((tmp_path / "out").glob("questions-*.json"))) == 1
 
-def test_repetitions_and_evaluator_sampling_come_from_the_config(bench, summarizer, oneshot, monkeypatch, tmp_path):
+
+def test_repetitions_and_evaluator_sampling_come_from_the_config(bench, llm, monkeypatch, tmp_path):
     runner, _fixtures, synthetic = bench
     transcript = synthetic.write_synthetic_transcript(tmp_path / "t.json", n_turns=60)
     config = tmp_path / "config.json"
@@ -197,9 +233,9 @@ def test_repetitions_and_evaluator_sampling_come_from_the_config(bench, summariz
         assert row["repetitions"] == 2 and len(row["recall_pct_runs"]) == 2 and len(row["scores"]) == 2
         assert row["recall_pct_min"] == row["recall_pct_max"] == row["recall_pct"] == 100.0
     assert len(list((tmp_path / "out").glob("policy-msgs10-*-r*.json"))) == 2
-    # Question writer (16000), answerer (400) and judge (300) all get the fixed sampling.
-    assert {o["max_tokens"] for o in oneshot.overrides} == {16000, 400, 300}
-    assert all(o["temperature"] == 0 and o["seed"] == 7 and o["max_retries"] == 1 for o in oneshot.overrides)
+    # The requests ChatOpenAI sent: question writer (16000), answerer (400) and judge (300) all carry the fixed sampling.
+    assert {r["max_completion_tokens"] for r in llm.requests} == {16000, 400, 300}
+    assert all(r["temperature"] == 0 and r["seed"] == 7 and r["model"] == "stub" for r in llm.requests)
     (run,) = (tmp_path / "out").glob("run-*.json")
     metadata = json.loads(run.read_text(encoding="utf-8"))
     assert metadata["protocol"] == "test-v1" and metadata["repetitions"] == 2
@@ -208,9 +244,22 @@ def test_repetitions_and_evaluator_sampling_come_from_the_config(bench, summariz
     assert "(100.0-100.0, n=2)" in next((tmp_path / "out").glob("scorecard-*.md")).read_text(encoding="utf-8")
 
 
-def test_lossy_summary_lowers_policy_recall_only(bench, summarizer, monkeypatch, tmp_path):
+def test_evaluator_max_retries_reaches_the_client(bench, llm, monkeypatch, tmp_path):
     runner, _fixtures, synthetic = bench
-    summarizer.forget = True
+    transcript = synthetic.write_synthetic_transcript(tmp_path / "t.json", n_turns=60)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"protocol": "test-v1", "repetitions": 1, "evaluator": {"max_retries": 1}}), encoding="utf-8")
+    llm.fail_status = 500
+
+    with pytest.raises(openai.InternalServerError):
+        _run_main(runner, monkeypatch, transcript, tmp_path / "out", "--config", str(config))
+
+    assert llm.attempts == 2  # the question writer's first try and one retry
+
+
+def test_lossy_summary_lowers_policy_recall_only(bench, llm, monkeypatch, tmp_path):
+    runner, _fixtures, synthetic = bench
+    llm.forget = True
     transcript = synthetic.write_synthetic_transcript(tmp_path / "t.json", n_turns=60)
 
     card = _run_main(runner, monkeypatch, transcript, tmp_path / "out")
@@ -221,7 +270,27 @@ def test_lossy_summary_lowers_policy_recall_only(bench, summarizer, monkeypatch,
     assert by_policy["msgs10"]["recall_pct"] == 0.0
 
 
-def test_unlabelled_transcript_is_recorded_as_not_synthetic_without_its_text(bench, summarizer, monkeypatch, tmp_path):
+def test_answerer_reads_the_summary_as_durable_context_renders_it(bench, llm, monkeypatch, tmp_path):
+    runner, _fixtures, synthetic = bench
+    # One summary step, so the padded summary is never shortened as carry between steps.
+    config = get_app_config()
+    set_app_config(config.model_copy(update={"summarization": config.summarization.model_copy(update={"trim_tokens_to_summarize": None})}))
+    # Six codes 2,500 characters apart: past the 6,000-character render budget, which keeps the
+    # first 4,000 characters (regions 0 and 1) and the last ~2,000 (region 5) and drops the middle.
+    llm.filler = "x" * 2500
+    transcript = synthetic.write_synthetic_transcript(tmp_path / "t.json", n_turns=60)
+
+    card = _run_main(runner, monkeypatch, transcript, tmp_path / "out")
+
+    by_policy = {row["policy"]: row for row in card}
+    assert by_policy["uncompacted"]["recall_pct"] == 100.0
+    assert by_policy["msgs10"]["recall_pct"] == 50.0
+    (policy_run,) = (tmp_path / "out").glob("policy-msgs10-*-r0.json")
+    found = {re.search(r"region (\d+)\?", r["q"]).group(1) for r in json.loads(policy_run.read_text(encoding="utf-8"))["results"] if r["score"] == 2}
+    assert found == {"0", "1", "5"}
+
+
+def test_unlabelled_transcript_is_recorded_as_not_synthetic_without_its_text(bench, llm, monkeypatch, tmp_path):
     runner, _fixtures, synthetic = bench
     # The shape real.py writes: thread provenance plus an old summary, which is dataset text.
     header = {"thread_id": "t-1", "checkpoint_count": 3, "first_checkpoint_id": "c-1", "last_checkpoint_id": "c-3", "latest_summary_text": "secret summary"}
@@ -263,8 +332,11 @@ def test_tool_result_without_call_is_rejected(bench):
 _THREAD = "thread-1"
 
 
-def _write_thread(db: Path, schema: type, turns: list[dict]) -> list[str]:
-    """Run each update through a graph on ``schema`` checkpointed by SqliteSaver; return the checkpoint id after each turn."""
+def _write_thread(db: Path, schema: type, turns: list[dict], resume_from: dict[int, int] | None = None) -> list[str]:
+    """Run each update through a graph on ``schema`` checkpointed by SqliteSaver; return the checkpoint id after each turn.
+
+    ``resume_from`` maps a turn to an earlier turn whose checkpoint it continues, as a rollback does.
+    """
     conn = sqlite3.connect(db, check_same_thread=False)
     try:
         graph = StateGraph(schema)
@@ -274,8 +346,9 @@ def _write_thread(db: Path, schema: type, turns: list[dict]) -> list[str]:
         app = graph.compile(checkpointer=SqliteSaver(conn))
         config = {"configurable": {"thread_id": _THREAD}}
         ids = []
-        for update in turns:
-            app.invoke(update, config)
+        for i, update in enumerate(turns):
+            parent = (resume_from or {}).get(i)
+            app.invoke(update, config if parent is None else {"configurable": {**config["configurable"], "checkpoint_id": ids[parent]}})
             ids.append(app.get_state(config).config["configurable"]["checkpoint_id"])
         return ids
     finally:
@@ -328,6 +401,26 @@ def test_real_transcript_restores_compacted_history(real, bench, monkeypatch, tm
     assert hashlib.sha256(db.read_bytes()).hexdigest() == db_sha  # opened read-only
 
 
+def test_real_transcript_skips_a_rolled_back_branch(real, tmp_path):
+    db = tmp_path / "deerflow.db"
+    cancelled = {"messages": [HumanMessage("Drop the table.", id="hx"), AIMessage("Dropping.", id="ax")], "summary_text": "Dropped the table."}
+    resumed = {"messages": [HumanMessage("Ship it.", id="h3")]}
+    # Turn 3 resumes from turn 1's checkpoint, leaving the cancelled turn 2 on a dead branch.
+    ids = _write_thread(db, ThreadState, [*_compacted_thread()[:2], cancelled, resumed], resume_from={3: 1})
+    saver = real.open_saver(db)
+    try:
+        head = real.reconstruct_thread(saver, _THREAD)
+        dead = real.reconstruct_thread(saver, _THREAD, until_checkpoint_id=ids[2])
+    finally:
+        saver.conn.close()
+
+    assert head["last_checkpoint_id"] == ids[3]
+    assert [m.id for m in head["messages"]] == ["s0", "h1", "a1", "t1", "a2", "h3"]
+    assert head["compactions_seen"] == 0 and head["latest_summary_text"] is None
+    # Pinning the dead branch's checkpoint rebuilds that branch, without the resumed turn.
+    assert [m.id for m in dead["messages"]] == ["s0", "h1", "a1", "t1", "a2", "hx", "ax"]
+
+
 def test_real_transcript_until_pins_the_snapshot(real, tmp_path):
     db = tmp_path / "deerflow.db"
     ids = _write_thread(db, ThreadState, _compacted_thread())
@@ -354,6 +447,26 @@ def test_real_transcript_rejects_delta_checkpoints(real, tmp_path):
             real.reconstruct_thread(saver, _THREAD)
     finally:
         saver.conn.close()
+
+
+def test_real_transcript_opens_a_path_with_uri_characters_read_only(real, tmp_path):
+    # Unescaped, '#' ends the path in a SQLite URI: the read-only flag is lost and another file opens.
+    db = tmp_path / "dir #1" / "deer%20flow#2.db"
+    db.parent.mkdir()
+    ids = _write_thread(db, ThreadState, _compacted_thread())
+
+    def files():  # the database's own WAL sidecars come and go with a read-only reader
+        return sorted(p for p in tmp_path.rglob("*") if not p.name.startswith(f"{db.name}-"))
+
+    before = files()
+    saver = real.open_saver(db)
+    try:
+        assert real.reconstruct_thread(saver, _THREAD)["last_checkpoint_id"] == ids[-1]
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            saver.conn.execute("CREATE TABLE probe (x)")
+    finally:
+        saver.conn.close()
+    assert files() == before  # no stray database file was created
 
 
 def test_real_transcript_needs_an_existing_database_and_thread(real, tmp_path):

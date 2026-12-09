@@ -45,8 +45,10 @@ uv run python scripts/benchmark/summarization_recall/transcripts/synthetic.py \
 ```
 
 Real, from a DeerFlow checkpoint database. `real.py` opens the database
-read-only and merges the messages of every root checkpoint of one thread by
-message id, dropping todo reminder messages. A message edited in a later
+read-only, follows `parent_config` back from the head checkpoint (the newest
+root checkpoint, or `--until`) and merges the messages of that history by
+message id, dropping todo reminder messages. Checkpoints on other branches, such
+as those of a cancelled or rolled-back run, are not read. A message edited in a later
 checkpoint keeps its first position and takes its newest content. It needs
 `database.checkpoint_channel_mode: full` and stops with an error on a delta-mode
 database, whose checkpoints do not store the message list. Run it against a copy
@@ -71,7 +73,8 @@ uv run python scripts/benchmark/summarization_recall/runner.py \
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--transcript` | required | Transcript JSON: `{"messages": [...]}` or a bare list. OpenAI chat dicts and LangChain message dicts are accepted; every tool call needs exactly one result. |
-| `--out` | required | Results folder. Files already there are reused as a cache. |
+| `--out` | required | Results folder. The run stops if it already exists, unless `--resume` is passed. |
+| `--resume` | off | Reuses an existing `--out` folder and reads the files already there as a cache. |
 | `--cap-tokens` | `500000` | Keeps the transcript's first messages up to this approximate token count (never fewer than 11 at this step), then cuts at the first tool call whose result was dropped. |
 | `--questions` | `15` | Number of questions to write. |
 | `--policies` | `current` | Comma-separated policy names from `policies.py`. An unknown name is printed and skipped. |
@@ -95,8 +98,11 @@ a table and rewrites its `.md`.
 Each repetition builds the middleware with `create_summarization_middleware`
 (memory flush and task-history archiving off), then calls
 `compact_state(force=True, raise_on_failure=True)` on a copy of the transcript.
-The summary is inserted as a human message after the leading system messages. A
-failed summary stops the run. When there is nothing to compact under a policy,
+The answerer reads the summary as the resumed lead agent does: redacted under
+the configured PII policy and rendered by `DurableContextMiddleware` into its
+data block, which keeps the first and last parts of a summary longer than the
+render budget and drops the middle. The block is inserted after the leading
+system messages. A failed summary stops the run. When there is nothing to compact under a policy,
 the transcript is answered unchanged.
 
 ### Scoring
@@ -114,19 +120,27 @@ mean of `after_tokens`, `after_msgs` and `compress_seconds`.
 | `questions-<qkey>.json` | Questions with gold answers and quotes (transcript text). |
 | `uncompacted-<rkey>-r<i>.json`, `policy-<name>-<pkey>-r<i>.json` | One repetition: its summary row plus every question, gold, answer and grade (transcript text). |
 | `scorecard-<rkey>.json`, `scorecard-<rkey>.md` | One row per arm. |
-| `run-<rkey>.json` | Provenance, no transcript text: transcript SHA-256, file name and source (`synthetic`, generator settings, or `real.py`'s thread and checkpoint ids), cap and question counts, default and summary model records (name, model id, sampling settings), evaluator settings, summarization config, git revision, dirty flag and worktree hash, protocol, repetitions, policies, prompt hashes and both keys. |
+| `run-<rkey>.json` | Provenance, no transcript text: transcript SHA-256, file name and source (`synthetic`, generator settings, or `real.py`'s thread and checkpoint ids), cap and question counts, default and summary model records (name, model id, sampling settings), the run-profile model record (name, provider class, model id, `context_window`, `profile`), evaluator settings, summarization config, git revision, dirty flag and worktree hash, protocol, repetitions, policies, prompt hashes and both keys. |
 
 ### Cache
 
-A file that already exists in `--out` is read instead of recomputed.
+With `--resume`, a file that already exists in `--out` is read instead of
+recomputed. Without it, an existing `--out` folder stops the run before any
+model call, so a new run never mixes with an old one by accident.
 
 - The questions key covers the transcript bytes, the cap, the question count,
   the question prompt, the default model record and the evaluator settings.
 - The results key adds the summarization config, the summary model record, the
-  answer and judge prompts, and the git state: the revision plus a hash of
+  run-profile model record, the answer and judge prompts, and the git state: the
+  revision plus a hash of
   `git diff HEAD` and every untracked, non-ignored file. A code change, committed
   or not, therefore re-runs compaction, answering and judging, and keeps the same
   questions.
+- The run-profile model sizes compaction: fraction triggers and `keep` resolve
+  against its window. The benchmark passes no run model, so this is the default
+  model, as in production. Its record is in the results key because
+  `config.yaml` is gitignored and a new `context_window` would not change the git
+  state.
 - Each repetition has its own file, so raising `repetitions` reuses the runs
   already done.
 - The git state is read once at the start, so an edit made during a run is not
@@ -149,6 +163,6 @@ uv run pytest tests/test_bench_summarization_recall.py -q
 make test-benchmark
 ```
 
-The tests run `runner.main()` with stub models and a test config, and run
+The tests run `runner.main()` with a real `ChatOpenAI` on a fake HTTP transport and a test config, and run
 `real.py` against a temporary SQLite checkpoint database written by a LangGraph
 graph on `ThreadState`. They need no network, credentials or `config.yaml`.

@@ -14,6 +14,9 @@ Pipeline per transcript:
 Run from backend/ with the project venv (needs a configured provider):
 
     uv run python scripts/benchmark/summarization_recall/runner.py --transcript <path> --out <dir>
+
+An existing ``--out`` folder is refused unless ``--resume`` is passed. Ctrl+C
+stops the run; finished cache files stay in ``--out`` for ``--resume``.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ import os
 import re
 import statistics
 import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -120,6 +124,14 @@ def serialize_for_exam(messages: list[BaseMessage], char_cap: int = 600_000) -> 
     return text
 
 
+def _write_cache(path: Path, data) -> None:
+    """Write ``data`` as JSON through a temporary file, so an interrupted run never leaves a truncated cache file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    tmp.replace(path)
+
+
 def generate_questions(messages, n: int, cache_path: Path) -> list:
     """Write the exam from the whole (capped) transcript, independent of any compaction policy.
 
@@ -132,8 +144,7 @@ def generate_questions(messages, n: int, cache_path: Path) -> list:
     text = serialize_for_exam(messages)
     raw = _call(QUESTION_PROMPT.format(n=n), text, max_tokens=16000)
     questions = _extract_json(raw)[:n]
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(json.dumps(questions, indent=1), encoding="utf-8")
+    _write_cache(cache_path, questions)
     return questions
 
 
@@ -142,9 +153,17 @@ def _summarize_with_policy(spec: dict, messages: list) -> list:
 
     ``spec["keep"]`` (optional, see policies.py) is the retention tuple, e.g. ("tokens", 8000).
     Absent means the ``keep`` from config.yaml.
+
+    The summary reaches the answerer as the resumed lead agent reads it:
+    DurableContextMiddleware redacts ``summary_text``, renders it within its
+    character budget and places the full data block after the system prompt, so
+    text that rendering drops earns no recall credit.
     """
+    from deerflow.agents.middlewares.durable_context_middleware import _render_data_block, _render_durable_sections
     from deerflow.agents.middlewares.message_utils import insert_after_leading_system_messages
+    from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
     from deerflow.agents.middlewares.summarization_middleware import create_summarization_middleware
+    from deerflow.config import get_app_config
 
     middleware = create_summarization_middleware(
         keep=spec.get("keep"),
@@ -157,12 +176,16 @@ def _summarize_with_policy(spec: dict, messages: list) -> list:
     state = {"messages": list(messages), "summary_text": None}
     runtime = SimpleNamespace(context={"thread_id": "summarization-recall-bench", "user_id": "bench"})
 
-    result = middleware.compact_state(state, runtime, force=True, raise_on_failure=True)
+    # The async path is the one production runs, and asyncio.run cancels it on Ctrl+C;
+    # the sync path blocks in a socket read that Ctrl+C cannot interrupt on Windows.
+    result = asyncio.run(middleware.acompact_state(state, runtime, force=True, raise_on_failure=True))
     if result is None:  # nothing to compact under this policy (transcript shorter than keep)
         return list(messages)
+
+    sections = _render_durable_sections(redact_text(result.summary_text, getattr(get_app_config(), "pii_redaction", None)), [], [])
     return insert_after_leading_system_messages(
         list(result.preserved_messages),
-        [HumanMessage(content=result.summary_text)],
+        [HumanMessage(content=_render_data_block(sections, replace=True) if sections else "")],
     )
 
 
@@ -219,8 +242,7 @@ def run_policy(name: str, spec: dict, messages: list, questions, cache_path: Pat
         "scores": scored,
     }
 
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(json.dumps({"summary": summary, "results": results}, indent=1), encoding="utf-8")
+    _write_cache(cache_path, {"summary": summary, "results": results})
     return summary
 
 
@@ -243,8 +265,7 @@ def run_uncompacted(messages: list, questions, cache_path: Path) -> dict:
         "scores": scored,
     }
 
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(json.dumps({"summary": summary, "results": results}, indent=1), encoding="utf-8")
+    _write_cache(cache_path, {"summary": summary, "results": results})
     return summary
 
 
@@ -286,19 +307,19 @@ def _model_record(app_config, name: str | None) -> dict:
     return {"name": name, "model": getattr(cfg, "model", None), **sampling}
 
 
-def cache_keys(transcript_path: str | Path, cap_tokens: int, n_questions: int, evaluator: dict) -> tuple[str, str, dict]:
-    """Return (questions key, results key, the inputs both keys were built from).
+def _profile_record(app_config, name: str | None) -> dict:
+    """The run-profile model's settings that size compaction; never credentials or endpoints.
 
-    The questions key covers everything that changes the exam: the transcript's
-    bytes, the cap, the question count, the question prompt, the default model
-    and the evaluator sampling (they write the questions). It does not depend on
-    the summarization config, because the exam is written from the whole
-    transcript and shared by every policy. The results key adds the summarization
-    config (it decides what is summarized and kept), the summary model, the
-    answer and judge prompts, and the git state (the code being benchmarked). Any
-    change to these makes a new cache file instead of reusing a stale one. The
-    git state is left out of the questions key so a code change keeps the same exam.
+    ``context_window``, or an explicit ``profile``, is the window that fraction
+    triggers and ``keep`` resolve against. Without either, ``use`` and ``model``
+    select the provider's inferred profile.
     """
+    cfg = app_config.get_model_config(name) if name else None
+    return {"name": name, **{k: getattr(cfg, k, None) for k in ("use", "model", "context_window", "profile")}}
+
+
+def cache_keys(transcript_path: str | Path, cap_tokens: int, n_questions: int, evaluator: dict) -> tuple[str, str, dict]:
+    """Return (questions key, results key, the inputs both keys were built from)."""
     from deerflow.config import get_app_config
 
     app_config = get_app_config()
@@ -312,10 +333,11 @@ def cache_keys(transcript_path: str | Path, cap_tokens: int, n_questions: int, e
     }
     summarization = app_config.summarization.model_dump(mode="json")
     summary_model = _model_record(app_config, app_config.summarization.model_name or default_name)
+    profile_model = _profile_record(app_config, default_name)
     git_state = _git_state()
     qkey = _fingerprint(inputs, QUESTION_PROMPT)
-    rkey = _fingerprint(qkey, summarization, summary_model, ANSWER_PROMPT, JUDGE_PROMPT, git_state)
-    return qkey, rkey, {**inputs, "summarization": summarization, "summary_model": summary_model, "git": git_state}
+    rkey = _fingerprint(qkey, summarization, summary_model, profile_model, ANSWER_PROMPT, JUDGE_PROMPT, git_state)
+    return qkey, rkey, {**inputs, "summarization": summarization, "summary_model": summary_model, "profile_model": profile_model, "git": git_state}
 
 
 def _aggregate(runs: list[dict]) -> dict:
@@ -341,7 +363,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--transcript", required=True)
     ap.add_argument("--cap-tokens", type=int, default=500_000)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", required=True, help="results folder; must not exist unless --resume")
+    ap.add_argument("--resume", action="store_true", help="reuse an existing --out folder and the cached results in it")
     ap.add_argument("--questions", type=int, default=15)
     ap.add_argument("--also-uncompacted", action="store_true")
     ap.add_argument(
@@ -350,6 +373,9 @@ def main():
     )
     ap.add_argument("--config", default=str(Path(__file__).with_name("config.json")), help="evaluation config: protocol, repetitions, evaluator sampling")
     args = ap.parse_args()
+    out_dir = Path(args.out)
+    if out_dir.exists() and not args.resume:
+        sys.exit(f"--out folder already exists: {out_dir}\nChoose a new folder, or pass --resume to reuse its cached results.")
 
     # Before any model is built: .env is loaded without override, so these win,
     # and DeerFlow's cached tracing flags are rebuilt from them.
@@ -367,7 +393,6 @@ def main():
 
     # LangChain messages, capped with the middleware's default token counter.
     messages = load_transcript(args.transcript, cap_tokens=args.cap_tokens)
-    out_dir = Path(args.out)
     qkey, rkey, key_inputs = cache_keys(args.transcript, args.cap_tokens, args.questions, config["evaluator"])
     questions = generate_questions(messages, args.questions, out_dir / f"questions-{qkey}.json")
     before_tokens = count_tokens_approximately(messages)
@@ -414,7 +439,6 @@ def main():
         "prompt_sha256": {name: hashlib.sha256(p.encode("utf-8")).hexdigest() for name, p in (("question", QUESTION_PROMPT), ("answer", ANSWER_PROMPT), ("judge", JUDGE_PROMPT))},
     }
     (out_dir / f"run-{rkey}.json").write_text(json.dumps(metadata, indent=1), encoding="utf-8")
-    print(json.dumps(summaries, indent=1))
 
     # Side-by-side comparison of every policy, next to the scorecard JSON.
     if summaries:
@@ -423,4 +447,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nInterrupted. Finished results stay in --out; rerun with --resume to continue.", file=sys.stderr)
+        sys.exit(130)
