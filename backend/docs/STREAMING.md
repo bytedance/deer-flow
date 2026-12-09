@@ -148,6 +148,8 @@ sequenceDiagram
 - `app/gateway/services.py::sse_consumer` — 从 bridge 订阅，格式化为 SSE wire 帧。
 - `runtime/serialization.py::serialize` — mode-aware 序列化；`messages` mode 下 `serialize_messages_tuple` 把 `(chunk, metadata)` 转成 `[chunk.model_dump(), metadata]`。
 
+Redis 生产者开始停止时，当前进程立即拒绝后续事件写入和租约复用。若释放请求被取消，后续清理仍可使用原令牌重试。只要 Redis 中的 active key 仍然有效，订阅端就继续等待生产者。
+
 **`StreamBridge` 的存在价值**：当生产者（`run_agent` 任务）和消费者（HTTP 连接）在不同的 asyncio task 里运行时，需要一个可以跨 task 传递事件的中介。Queue 同时还承担断连重连的 buffer 和多订阅者的 fan-out。
 
 ### 有界历史与 `gap` 恢复

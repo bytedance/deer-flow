@@ -1817,46 +1817,67 @@ async def test_redis_close_honors_abort_intent_declared_while_stopping():
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("retry_via", ["finish", "close"])
-async def test_redis_cancelled_finish_producer_lease_still_releases_active_key(retry_via: str):
-    """Cancelling finish_producer_lease mid-delete must not poison stopped=True and strand the active key."""
+@pytest.mark.parametrize(
+    ("retry_via", "delete_before_cancel"),
+    [
+        pytest.param("finish", False, id="before-delete-finish"),
+        pytest.param("close", False, id="before-delete-close"),
+        pytest.param("finish", True, id="after-delete-finish"),
+    ],
+)
+async def test_redis_cancelled_finish_fences_producer_and_retries_release(retry_via: str, delete_before_cancel: bool):
     fake = _FakeRedis()
     bridge = RedisStreamBridge(redis_url="redis://fake", client=fake)
     run_id = f"redis-run-cancel-finish-{retry_via}"
-    await bridge.start_producer_lease(run_id)
+    assert await bridge.start_producer_lease(run_id)
 
-    first_delete_started = asyncio.Event()
-    block_first_delete = asyncio.Event()
-    original_delete = bridge._delete_if_token
-    intercept_first = True
+    active_key = bridge._producer_active_key(run_id)
+    release_paused = asyncio.Event()
+    allow_release = asyncio.Event()
+    original_eval = fake.eval
+    delete_attempts = 0
 
-    async def block_first_active_delete(name, token):
-        nonlocal intercept_first
-        if intercept_first and name == bridge._producer_active_key(run_id):
-            intercept_first = False
-            first_delete_started.set()
-            await block_first_delete.wait()
-        return await original_delete(name, token)
+    async def pause_first_active_delete(script, numkeys, *args):
+        nonlocal delete_attempts
+        if numkeys == 1 and args[0] == active_key:
+            delete_attempts += 1
+            if delete_attempts == 1:
+                result = await original_eval(script, numkeys, *args) if delete_before_cancel else None
+                release_paused.set()
+                await allow_release.wait()
+                if delete_before_cancel:
+                    return result
+        return await original_eval(script, numkeys, *args)
 
-    bridge._delete_if_token = block_first_active_delete
+    fake.eval = pause_first_active_delete
     finish_task = asyncio.create_task(bridge.finish_producer_lease(run_id))
     try:
-        await asyncio.wait_for(first_delete_started.wait(), timeout=2.0)
+        await asyncio.wait_for(release_paused.wait(), timeout=2.0)
         finish_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await finish_task
 
-        assert bridge._producer_leases[run_id].stopped is False
-        assert await bridge.producer_lease_state(run_id) == StreamProducerLeaseState.active
+        if delete_before_cancel:
+            assert await bridge.producer_lease_state(run_id) == StreamProducerLeaseState.expired
+            with pytest.raises(RuntimeError, match="already has a local stream producer"):
+                await bridge.start_producer_lease(run_id)
+        else:
+            assert await bridge.producer_lease_state(run_id) == StreamProducerLeaseState.active
+        with pytest.raises(RuntimeError, match="lease was already stopped"):
+            await bridge.publish(run_id, "late-event", {})
+        with pytest.raises(RuntimeError, match="lease was already stopped"):
+            await bridge.publish_end(run_id)
+        assert not await bridge.stream_exists(run_id)
 
         if retry_via == "finish":
             await bridge.finish_producer_lease(run_id)
         else:
             await bridge.close()
 
+        assert delete_attempts == 2
         assert await bridge.producer_lease_state(run_id) == StreamProducerLeaseState.expired
     finally:
-        block_first_delete.set()
+        allow_release.set()
         if not finish_task.done():
             finish_task.cancel()
         await asyncio.gather(finish_task, return_exceptions=True)

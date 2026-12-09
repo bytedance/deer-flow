@@ -164,6 +164,7 @@ class _ProducerLease:
     renewal_task: asyncio.Task[None] | None = None
     lost: bool = False
     stopped: bool = False
+    release_completed: bool = False
     discard_tracking_requested: bool = False
 
 
@@ -557,6 +558,9 @@ class RedisStreamBridge(StreamBridge):
                 return
             if lease is None:
                 return
+
+            # Fence local publication and lease reuse before any cancellable work.
+            lease.stopped = True
             discard_tracking = discard_tracking or lease.discard_tracking_requested
 
             renewal_task = lease.renewal_task
@@ -571,55 +575,36 @@ class RedisStreamBridge(StreamBridge):
                     run_id,
                     lease.token,
                 )
-                lease.stopped = True
                 if discarded:
                     self._producer_leases.pop(run_id, None)
                 elif closing:
                     raise RuntimeError(f"Could not discard Redis stream producer tracking for run {run_id}")
                 return
 
-            if lease.stopped:
-                if closing:
-                    self._producer_leases.pop(run_id, None)
-                return
-            release_deadline = asyncio.get_running_loop().time() + _PRODUCER_LEASE_RELEASE_TIMEOUT_SECONDS
-            release_completed = False
-            try:
-                async with asyncio.timeout(
-                    max(
-                        0.0,
-                        release_deadline - asyncio.get_running_loop().time(),
+            if not lease.release_completed:
+                try:
+                    async with asyncio.timeout(_PRODUCER_LEASE_RELEASE_TIMEOUT_SECONDS):
+                        await self._delete_if_token(
+                            self._producer_active_key(run_id),
+                            lease.token,
+                        )
+                except (RedisError, TimeoutError):
+                    # The key still has a short TTL; consumers remain conservative until it expires.
+                    logger.warning(
+                        "Failed to stop Redis stream producer lease for run %s",
+                        run_id,
+                        exc_info=True,
                     )
-                ):
-                    await self._delete_if_token(
-                        self._producer_active_key(run_id),
-                        lease.token,
-                    )
-                release_completed = True
-            except (RedisError, TimeoutError):
-                # The key still has a short TTL; consumers remain conservative until it expires.
-                logger.warning(
-                    "Failed to stop Redis stream producer lease for run %s",
-                    run_id,
-                    exc_info=True,
-                )
-                release_completed = True
-            finally:
-                # Only mark the lease stopped once active-key release actually ran
-                # (or hit a handled Redis/timeout error). If this stop call was
-                # cancelled mid-delete, leave stopped=False so owner_done, cleanup,
-                # or close() still releases the active key in Redis.
-                if release_completed:
-                    lease.stopped = True
-                    if closing:
-                        if lease.discard_tracking_requested:
-                            discarded = await self._rollback_producer_lease(
-                                run_id,
-                                lease.token,
-                            )
-                            if not discarded:
-                                raise RuntimeError(f"Could not discard Redis stream producer tracking for run {run_id}")
-                        self._producer_leases.pop(run_id, None)
+                # Cancellation skips this write so the next cleanup can retry.
+                lease.release_completed = True
+
+            if closing:
+                # Abort can request rollback while the Redis release is in flight.
+                if lease.discard_tracking_requested:
+                    discarded = await self._rollback_producer_lease(run_id, lease.token)
+                    if not discarded:
+                        raise RuntimeError(f"Could not discard Redis stream producer tracking for run {run_id}")
+                self._producer_leases.pop(run_id, None)
 
     async def finish_producer_lease(self, run_id: str) -> None:
         await self._stop_producer_lease(
