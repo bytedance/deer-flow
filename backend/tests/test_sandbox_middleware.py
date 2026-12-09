@@ -250,7 +250,7 @@ async def test_abefore_agent_uses_async_provider_acquire() -> None:
 async def test_before_agent_persists_shared_skill_view_for_resumed_tool_node(monkeypatch, async_hook) -> None:
     middleware = SandboxMiddleware()
     monkeypatch.setattr(middleware, "_bind_skill_scope", lambda _runtime: "thread-1")
-    monkeypatch.setattr(middleware, "_prepare_projection_and_shared_view", lambda *_args, **_kwargs: (None, ("skill-a", "skill-b")))
+    monkeypatch.setattr(middleware, "_prepare_projection_and_shared_view", lambda *_args, **_kwargs: (None, ("skill-a", "skill-b"), None))
     monkeypatch.setattr(middleware, "_can_defer_sandbox_acquisition", lambda *_args, **_kwargs: True)
     runtime = Runtime(context={"thread_id": "thread-1", "user_id": "owner-1"})
 
@@ -262,7 +262,7 @@ async def test_before_agent_persists_shared_skill_view_for_resumed_tool_node(mon
 
 def test_before_agent_clears_checkpointed_view_when_policy_has_no_shared_view(monkeypatch) -> None:
     middleware = SandboxMiddleware()
-    monkeypatch.setattr(middleware, "_prepare_projection_and_shared_view", lambda *_args, **_kwargs: (None, None))
+    monkeypatch.setattr(middleware, "_prepare_projection_and_shared_view", lambda *_args, **_kwargs: (None, None, None))
     monkeypatch.setattr(middleware, "_can_defer_sandbox_acquisition", lambda *_args, **_kwargs: True)
     runtime = Runtime(context={"thread_id": "thread-1", "user_id": "owner-1"})
 

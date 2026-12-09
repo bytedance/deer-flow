@@ -28,6 +28,13 @@ from deerflow.mcp_scope import (
     runtime_thread_incarnation,
 )
 from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.sandbox.skill_view import (
+    SHARED_THREAD_SKILL_VIEW_KEY,
+    SHARED_THREAD_SKILL_VIEW_REVISION_KEY,
+    SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY,
+    SHARED_THREAD_SKILL_VIEW_STATE_KEY,
+)
+from deerflow.skills.projection import ThreadSkillViewRevision
 from deerflow.subagents.batch_runtime import (
     BATCH_SUBMISSION_KEY_PREFIX,
     BatchItemInput,
@@ -277,6 +284,24 @@ async def batch_task(
     }
     if THREAD_INCARNATION_CONTEXT_KEY in context:
         execution_spec[THREAD_INCARNATION_CONTEXT_KEY] = context[THREAD_INCARNATION_CONTEXT_KEY]
+    # The lead's skill view of the thread sandbox and the projection revision
+    # it was published as, so items with the same skills can share it. The
+    # worker verifies and pins that revision; without one, items stay isolated.
+    shared_skill_view = context.get(SHARED_THREAD_SKILL_VIEW_KEY)
+    if not (isinstance(shared_skill_view, tuple) and all(isinstance(name, str) for name in shared_skill_view)):
+        state = getattr(runtime, "state", None)
+        persisted_view = state.get(SHARED_THREAD_SKILL_VIEW_STATE_KEY) if isinstance(state, dict) else None
+        if isinstance(persisted_view, list) and all(isinstance(name, str) for name in persisted_view):
+            shared_skill_view = tuple(persisted_view)
+        else:
+            shared_skill_view = None
+    shared_view_revision = context.get(SHARED_THREAD_SKILL_VIEW_REVISION_KEY)
+    if not isinstance(shared_view_revision, ThreadSkillViewRevision):
+        state = getattr(runtime, "state", None)
+        persisted_revision = state.get(SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY) if isinstance(state, dict) else None
+        shared_view_revision = ThreadSkillViewRevision.from_json(persisted_revision) if persisted_revision is not None else None
+    if isinstance(shared_skill_view, tuple) and isinstance(shared_view_revision, ThreadSkillViewRevision):
+        execution_spec["parent_sandbox_skill_view"] = {"skills": sorted(shared_skill_view), "revision": shared_view_revision.to_json()}
     if KNOWLEDGE_SCOPE_RUNTIME_KEY in context:
         execution_spec["knowledge_scope"] = execution_scope(context[KNOWLEDGE_SCOPE_RUNTIME_KEY])
     from deerflow.mcp.agent_auth import export_agent_authority, runtime_agent_authority
