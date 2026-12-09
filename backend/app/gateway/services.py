@@ -74,7 +74,6 @@ from deerflow.runtime import (
     CheckpointStateAccessor,
     ConflictError,
     DisconnectMode,
-    MemoryStreamBridge,
     RunContext,
     RunIdempotencyKeyMismatch,
     RunIdempotencyUnsupported,
@@ -3759,12 +3758,12 @@ async def sse_consumer(
     ``False``. ``create_or_reject`` sets ``record.idempotency_reused`` on the
     shared cached record and never clears it, so this function must not read
     that flag. Thread-scoped ``/runs/stream`` passes True only for this
-    request's reuse. A valid memory reconnect cursor also requests replay
+    request's reuse. A valid reconnect cursor also requests replay
     explicitly, so it receives a gap if the terminal stream is gone.
     """
     last_event_id = request.headers.get("Last-Event-ID")
     if await _terminal_record_stream_missing(bridge, record):
-        if emit_gap_on_missing_stream or (isinstance(bridge, MemoryStreamBridge) and bridge.is_replay_cursor(last_event_id)):
+        if emit_gap_on_missing_stream or bridge.is_replay_cursor(last_event_id):
             # A bare `end` can hide events the client has not seen.
             # Point the client at durable state instead.
             yield format_sse(
