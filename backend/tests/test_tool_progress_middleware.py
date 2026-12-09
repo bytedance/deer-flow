@@ -22,6 +22,7 @@ from deerflow.agents.middlewares.tool_error_handling_middleware import ToolError
 from deerflow.agents.middlewares.tool_progress_middleware import (
     _MAX_CONTENT_FOR_WORDSET,
     ToolProgressMiddleware,
+    _sample_tool_text,
     is_near_duplicate,
     word_set,
 )
@@ -158,7 +159,33 @@ def _make_mw(**kwargs) -> ToolProgressMiddleware:
 
 
 # ---------------------------------------------------------------------------
-# Unit tests: word_set and is_near_duplicate
+# Unit tests: text sampling and similarity
+
+
+def test_sample_tool_text_collects_text_and_skips_empty_and_non_text_blocks():
+    message = ToolMessage(
+        content=[
+            {"type": "text", "text": "apple"},
+            "",
+            {"type": "text", "text": ""},
+            {"type": "image", "text": "image caption"},
+            "banana",
+            {"type": "text", "text": "cherry"},
+        ],
+        tool_call_id="sample",
+    )
+
+    assert _sample_tool_text(message) == "apple\nbanana\ncherry"
+
+
+def test_sample_tool_text_counts_separators_toward_the_sample_limit():
+    prefix = "a" * (_MAX_CONTENT_FOR_WORDSET - 4)
+    message = ToolMessage(
+        content=[prefix, {"type": "text", "text": "banana"}, "cherry"],
+        tool_call_id="sample",
+    )
+
+    assert _sample_tool_text(message) == f"{prefix}\nban"
 
 
 def test_word_set_extracts_words_ge_3():
@@ -550,7 +577,19 @@ def test_jaccard_near_duplicate_counts_as_problem():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
-async def test_mcp_text_blocks_deliver_duplicate_hint_to_next_model_call(monkeypatch, async_mode):
+@pytest.mark.parametrize(
+    ("first_text", "second_texts", "expected_hints"),
+    [
+        pytest.param("apple banana", ("cherry delta echo",) * 3, 1, id="duplicate-across-blocks"),
+        pytest.param(
+            "apple banana cherry delta echo",
+            ("fig grape hazelnut", "indigo juniper kiwi", "lemon mango nectarine"),
+            0,
+            id="matching-prefix-distinct-tail",
+        ),
+    ],
+)
+async def test_mcp_text_blocks_determine_duplicate_hint(monkeypatch, async_mode, first_text, second_texts, expected_hints):
     calls_seen_by_model = []
     generate = FakeToolCallingModel._generate
 
@@ -559,24 +598,31 @@ async def test_mcp_text_blocks_deliver_duplicate_hint_to_next_model_call(monkeyp
         return generate(model, messages, *args, **kwargs)
 
     monkeypatch.setattr(FakeToolCallingModel, "_generate", capture)
-    content = [
-        TextContent(type="text", text="apple banana cherry delta echo"),
-        ImageContent(type="image", data="aGVsbG8=", mimeType="image/png"),
-        TextContent(type="text", text="foxtrot golf hotel india juliet"),
-    ]
+    queries = ("apples", "orchard", "tree fruit")
+    second_text_by_query = dict(zip(queries, second_texts, strict=True))
     original_results = []
 
     @tool(response_format="content_and_artifact")
     def lookup(query: str) -> tuple[list, dict | None]:
-        """Return the same MCP search result for each query variant."""
+        """Return an MCP search result with two text blocks and an image."""
+        content = [
+            TextContent(type="text", text=first_text),
+            ImageContent(type="image", data="aGVsbG8=", mimeType="image/png"),
+            TextContent(type="text", text=second_text_by_query[query]),
+        ]
         blocks, artifact = _convert_call_tool_result(CallToolResult(content=content))
         original_results.append(deepcopy(blocks))
         return blocks, artifact
 
-    model = FakeToolCallingModel(
-        responses=[AIMessage(content="", tool_calls=[{"name": "lookup", "args": {"query": query}, "id": f"lookup-{index}"}]) for index, query in enumerate(("apples", "orchard", "tree fruit"))]
-        + [AIMessage(content="I will use another source.")],
-    )
+    responses = [
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "lookup", "args": {"query": query}, "id": f"lookup-{index}"}],
+        )
+        for index, query in enumerate(queries)
+    ]
+    responses.append(AIMessage(content="I will use another source."))
+    model = FakeToolCallingModel(responses=responses)
     graph = create_agent(model=model, tools=[lookup], middleware=[_make_mw(stagnation_threshold=2), ToolErrorHandlingMiddleware()])
     state = {"messages": [HumanMessage(content="Research orchards.")]}
     config = {"configurable": {"thread_id": "mcp-progress"}}
@@ -587,8 +633,9 @@ async def test_mcp_text_blocks_deliver_duplicate_hint_to_next_model_call(monkeyp
     assert [message.content for message in results] == original_results
     assert len(calls_seen_by_model) == 4
     hints_per_call = [[message for message in messages if message.name == "progress_hint"] for messages in calls_seen_by_model]
-    assert [len(hints) for hints in hints_per_call] == [0, 0, 0, 1]
-    assert "duplicate" in hints_per_call[-1][0].content.lower()
+    assert [len(hints) for hints in hints_per_call] == [0, 0, 0, expected_hints]
+    if expected_hints:
+        assert "duplicate" in hints_per_call[-1][0].content.lower()
 
 
 @pytest.mark.parametrize("over_budget", [False, True], ids=["image-only", "text-beyond-budget"])
