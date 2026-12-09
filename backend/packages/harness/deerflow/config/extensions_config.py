@@ -88,13 +88,32 @@ _non_atomic_fallback_targets: set[Path] = set()
 _non_atomic_fallback_targets_lock = threading.Lock()
 
 
+# Spellings of the Streamable HTTP transport used by MCP server READMEs and
+# other clients. langchain-mcp-adapters accepts them all, but the runtime only
+# routes the canonical ``http`` value.
+_MCP_STREAMABLE_HTTP_ALIASES = frozenset({"streamable_http", "streamable-http", "streamablehttp"})
+
+
 def normalize_mcp_transport_alias(data: Any) -> Any:
-    """Promote MCP-spec ``transport`` to ``type`` when ``type`` is absent."""
-    if isinstance(data, dict):
-        transport = data.get("transport")
-        if transport and not data.get("type"):
-            return {**data, "type": transport}
-    return data
+    """Promote MCP-spec ``transport`` to ``type`` and canonicalize its value.
+
+    ``type`` takes precedence when both are given. The resulting value is
+    stripped and lowercased, and the Streamable HTTP spellings are mapped to
+    ``http``, so every downstream ``type in ("sse", "http")`` check agrees with
+    what the Gateway and the frontend parser already accept.
+    """
+    if not isinstance(data, dict):
+        return data
+    transport_type = data.get("type")
+    if not transport_type:
+        transport_type = data.get("transport")
+        if not transport_type:
+            return data
+    if isinstance(transport_type, str):
+        transport_type = transport_type.strip().lower()
+        if transport_type in _MCP_STREAMABLE_HTTP_ALIASES:
+            transport_type = "http"
+    return {**data, "type": transport_type}
 
 
 class McpRoutingConfig(BaseModel):

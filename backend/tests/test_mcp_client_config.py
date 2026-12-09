@@ -198,6 +198,48 @@ def test_mcp_server_config_type_takes_precedence_over_transport():
     assert config.type == "http"
 
 
+@pytest.mark.parametrize("field", ["type", "transport"])
+@pytest.mark.parametrize(
+    ("spelling", "canonical"),
+    [
+        ("streamable_http", "http"),
+        ("streamable-http", "http"),
+        ("streamableHttp", "http"),
+        ("HTTP", "http"),
+        (" sse ", "sse"),
+        ("SSE", "sse"),
+    ],
+)
+def test_mcp_server_config_canonicalizes_remote_transport_spellings(field: str, spelling: str, canonical: str):
+    """Spellings the Gateway and the frontend parser accept must reach a runnable transport.
+
+    ``streamable_http`` is the name many MCP server READMEs use, and the
+    frontend parser accepts it. Before canonicalization the runtime rejected it
+    as an unsupported transport, and build_servers_config silently dropped the
+    server.
+    """
+    config = McpServerConfig.model_validate({field: spelling, "url": "https://example.com/mcp", "headers": {"Authorization": "Bearer token"}})
+
+    assert config.type == canonical
+
+    params = build_server_params("remote", config)
+    assert params["transport"] == canonical
+    assert params["url"] == "https://example.com/mcp"
+    assert params["headers"] == {"Authorization": "Bearer token"}
+
+
+def test_build_servers_config_keeps_streamable_http_server():
+    extensions = ExtensionsConfig(
+        mcp_servers={
+            "remote": McpServerConfig.model_validate({"type": "streamable_http", "url": "https://example.com/mcp"}),
+        }
+    )
+
+    result = build_servers_config(extensions)
+
+    assert result["remote"]["transport"] == "http"
+
+
 def test_build_servers_config_returns_empty_when_no_enabled_servers():
     extensions = ExtensionsConfig(
         mcp_servers={
