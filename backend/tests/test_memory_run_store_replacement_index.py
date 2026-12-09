@@ -303,3 +303,78 @@ async def test_empty_string_idempotency_key_is_indexed_distinct_from_none():
 
     await store.delete("r1")
     assert store._runs_by_idempotency_key == {}
+
+
+@pytest.mark.asyncio
+async def test_create_thread_operation_atomic_replacement_moves_indexes():
+    store = MemoryRunStore()
+    lease = _future_lease()
+
+    await store.put("r1", thread_id="t-old", status="success", idempotency_key="k-old")
+    assert set(store._runs_by_thread) == {"t-old"}
+    assert set(store._runs_by_idempotency_key) == {"k-old"}
+
+    # Replacing an existing run_id under a different thread and idempotency key
+    # must move both secondary indexes and drop the emptied old buckets.
+    created, claimed = await store.create_thread_operation_atomic(
+        "r1",
+        thread_id="t-new",
+        owner_worker_id="w1",
+        lease_expires_at=lease,
+        idempotency_key="k-new",
+    )
+    assert created["run_id"] == "r1"
+    assert created["thread_id"] == "t-new"
+    assert claimed == []
+    assert "t-old" not in store._runs_by_thread
+    assert set(store._runs_by_thread["t-new"]) == {"r1"}
+    assert await store.list_by_thread("t-old") == []
+    assert [row["run_id"] for row in await store.list_by_thread("t-new")] == ["r1"]
+    assert "k-old" not in store._runs_by_idempotency_key
+    assert set(store._runs_by_idempotency_key["k-new"]) == {"r1"}
+
+    # The new idempotency key still conflicts against the replaced run.
+    with pytest.raises(RunIdempotencyConflict) as exc_info:
+        await store.create_thread_operation_atomic(
+            "r-dup",
+            thread_id="t-other",
+            owner_worker_id="w1",
+            lease_expires_at=lease,
+            idempotency_key="k-new",
+        )
+    assert exc_info.value.existing["run_id"] == "r1"
+
+    # Both the old thread and the old idempotency key are now reusable.
+    reused, _ = await store.create_thread_operation_atomic(
+        "r-reused",
+        thread_id="t-old",
+        owner_worker_id="w1",
+        lease_expires_at=lease,
+        idempotency_key="k-old",
+    )
+    assert reused["run_id"] == "r-reused"
+    assert set(store._runs_by_thread["t-old"]) == {"r-reused"}
+    assert set(store._runs_by_idempotency_key["k-old"]) == {"r-reused"}
+
+    # Replacing the same run_id on the same thread with idempotency_key=None
+    # clears the old idempotency bucket without losing its thread bucket entry.
+    await store.put("r1", thread_id="t-new", status="success", idempotency_key="k-new")
+    cleared, _ = await store.create_thread_operation_atomic(
+        "r1",
+        thread_id="t-new",
+        owner_worker_id="w1",
+        lease_expires_at=lease,
+        idempotency_key=None,
+    )
+    assert cleared["idempotency_key"] is None
+    assert set(store._runs_by_thread["t-new"]) == {"r1"}
+    assert "k-new" not in store._runs_by_idempotency_key
+
+    reused_new, _ = await store.create_thread_operation_atomic(
+        "r-reused-new",
+        thread_id="t-other",
+        owner_worker_id="w1",
+        lease_expires_at=lease,
+        idempotency_key="k-new",
+    )
+    assert reused_new["run_id"] == "r-reused-new"
