@@ -44,6 +44,15 @@ computer_use:
 
 A tool name cannot appear in both `allow_tools` and `always_ask_tools`. When `computer_use.enabled: true` but a prerequisite is missing, DeerFlow registers only the read-only `computer_setup_status` tool so the agent can report what needs to be configured.
 
+### Capability Center panel
+
+**Workspace › Capabilities › Computer use** shows the status the Gateway reports for this deployment, without probing the host:
+
+- **Status**: whether `computer_use.enabled` is true, which desktop runtime is configured, whether the runtime endpoint is set (`remote_cua`) or the pinned `cua-driver` is installed (`local_cua_driver`), and whether desktop sessions can start. Enabled, installed and ready are separate states. For example, an installed driver without `local_driver.apps` is not ready.
+- **What still needs attention**: every registration and readiness blocker, in order, such as missing tool approvals, a second Gateway process, an unset `remote.base_url` or an empty app allowlist.
+- **macOS permissions**: shown for an installed local driver. The panel reports Accessibility and Screen Recording as *Not checked*, because listing never loads the native driver. Ask the agent to run `computer_setup_status` for a real permission check.
+- **Local driver installation**: an **Install cua-driver** button appears only when the Gateway would accept the install. That requires Computer Use enabled with `backend: local_cua_driver`, single-user local mode (`DEER_FLOW_AUTH_DISABLED=1` outside production), a single Gateway process, a platform with a pinned build, no driver installed yet, and an administrator. In auth-disabled mode the local user is an administrator. The button sends one request. The panel shows progress while the Gateway downloads and verifies the pinned wheel, and on failure it shows the reason: refused by configuration, unsupported platform, or download or verification failure. A failed install is never retried automatically. In every other case the panel states why installation is unavailable: Computer Use is disabled, the runtime is remote, the environment is production, the deployment is multi-user, the Gateway runs several processes, or the platform is unsupported. `computer_use.local_driver.allow_agent_install` governs only the agent's `computer_install` tool and does not affect this button.
+
 Custom agents with an explicit `tool_groups` allowlist must include `computer` to receive Computer Use tools. Subagents, bootstrap runs, embedded `DeerFlowClient` runs, and HITL-disabled resume escape runs never receive Computer Use tools.
 
 ## Backends
@@ -121,11 +130,11 @@ The template runs one desktop, so one conversation can use it at a time and the 
 `local_cua_driver` drives applications on the Gateway host through the pinned MIT `cua-driver` runtime and is strictly fail-closed:
 
 - **Single-user local mode only**: Refused in production (`DEER_FLOW_ENV`/`ENVIRONMENT` set to `prod` or `production`), refused whenever authentication is enabled (`DEER_FLOW_AUTH_DISABLED=1` is required), and refused in multi-worker / multi-instance deployments. Caller identity or admin role never relaxes this gate.
-- **Installation paths**: Install the pinned `cua-driver` wheel either through the capabilities installation API (`POST /api/capabilities/installations` with `plugin_id: "computer-use"`) or by approving `computer_install` when `local_driver.allow_agent_install: true`.
+- **Installation paths**: Install the pinned `cua-driver` wheel from the [Capability Center panel](#capability-center-panel) (which calls `POST /api/capabilities/installations` with `plugin_id: "computer-use"`), through that API directly, or by approving `computer_install` when `local_driver.allow_agent_install: true`.
 - **Offline / air-gapped installation**: Set `DEER_FLOW_CUA_DRIVER_WHEEL_PATH` to an absolute path to the pinned wheel file. Offline installation performs no network requests and still verifies the pinned byte size and SHA-256 digest before extracting.
 - **Bounded application allowlist**: Every local session generates a per-session capability manifest (`version: 3`, `launch: false`, `desktop.display: false`) restricted to the `bundle_id` or absolute `executable` entries in `computer_use.local_driver.apps`, launched with `EmbeddedPermissionMode.BOUNDED` (equivalent to `CUA_DRIVER_PERMISSION_MODE=bounded`).
 - **Telemetry**: The embedded driver child process is started with `CUA_DRIVER_RS_TELEMETRY_ENABLED=false`.
-- **macOS permissions**: On macOS, grant **Accessibility** and **Screen Recording** permissions to the DeerFlow host process. `computer_setup_status` reports both permission states when the driver is installed.
+- **macOS permissions**: On macOS, grant **Accessibility** and **Screen Recording** permissions to the DeerFlow host process. `computer_setup_status` reports both permission states when the driver is installed; the Capability Center panel does not probe them and shows them as not checked.
 - **No remote live stream**: `local_cua_driver` does not expose `/api/threads/{thread_id}/computer/stream`; human takeover uses the host desktop directly.
 
 Do not expose raw `cua-driver mcp` as an MCP server in multi-user deployments: doing so bypasses DeerFlow's consent leases, controller arbitration, and screenshot isolation. Gateway logs a warning when raw `cua-driver` MCP entries are detected outside single-user local mode.
