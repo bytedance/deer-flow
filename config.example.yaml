@@ -2108,6 +2108,21 @@ sandbox:
 #   # environment:                   # injected into every command (and as create-time env)
 #   #   PYTHONUNBUFFERED: "1"
 
+# Option 5b: Floo Sandbox
+# Runs each sandbox as an isolated Floo sandbox: its files live in a workspace
+# that needs no machine, and a micro-VM attaches only while a command runs.
+# Released sandboxes are terminated. Requires the SDK: pip install floo-sandbox.
+# sandbox:
+#   use: deerflow.community.floo_sandbox:FlooSandboxProvider
+#   # api_key: $FLOO_API_KEY         # falls back to FLOO_API_KEY / FLOO_KEY env var
+#   # org_id: org_...                # optional; FLOO_ORG_ID env var when omitted
+#   # app_name: deer-flow            # optional; Floo app the sandboxes are created on
+#   # image: python:3.12-slim        # optional registry image; SDK default when omitted
+#   # sandbox_timeout: 14400         # Floo sandbox lifetime in seconds
+#   # home_dir: /home/floo           # writable dir backing /mnt/user-data
+#   # environment:                   # injected into every command (and as create-time env)
+#   #   PYTHONUNBUFFERED: "1"
+
 # Option 6: OpenSandbox remote Sandbox
 # Runs each sandbox through an OpenSandbox server. Released sandboxes stay in an
 # in-process warm pool and are reclaimed only by the same user/thread. Requires
