@@ -53,6 +53,7 @@ import { cn, externalLinkClass } from "@/lib/utils";
 
 import { useArtifacts } from "../artifacts";
 import { useMaybeBrowserView } from "../browser-view";
+import { useMaybeComputerView } from "../computer/context";
 import { FlipDisplay } from "../flip-display";
 import { Tooltip } from "../tooltip";
 
@@ -756,9 +757,67 @@ export function scheduleToolLabel(
   return t.toolCalls[key];
 }
 
+function computerToolLabel(
+  name: string,
+  args: Record<string, unknown>,
+  t: ReturnType<typeof useI18n>["t"],
+) {
+  const copy = t.computerUse.tools;
+  switch (name) {
+    case "computer_setup_status":
+      return copy.setupStatus;
+    case "computer_session_start":
+      return copy.sessionStart;
+    case "computer_install":
+      return copy.install;
+    case "computer_observe":
+      return copy.observe;
+    case "computer_click":
+      return copy.click;
+    case "computer_type":
+      // The typed text stays in the details view, not in the step label.
+      return copy.type;
+    case "computer_key": {
+      const key = stringArg(args, "key");
+      return key ? copy.key(key) : copy.keyGeneric;
+    }
+    case "computer_scroll":
+      return copy.scroll;
+    case "computer_drag":
+      return copy.drag;
+    case "computer_request_takeover":
+      return copy.requestTakeover;
+    case "computer_session_close":
+      return copy.sessionClose;
+    default:
+      return copy.generic;
+  }
+}
+
+/** Reveals the live desktop panel while the thread has an active session. */
+function ShowLiveDesktopLink() {
+  const { t } = useI18n();
+  const computerView = useMaybeComputerView();
+  if (!computerView?.session?.active) {
+    return null;
+  }
+  return (
+    <Button
+      className="text-muted-foreground h-auto px-0"
+      size="sm"
+      type="button"
+      variant="link"
+      onClick={computerView.showPanel}
+    >
+      {t.computerUse.tools.showLiveDesktop}
+    </Button>
+  );
+}
+
 // Shared routing for result conversion and specialized rendering.
 function getToolCallKind(name: string) {
   if (name.startsWith("browser_")) return "browser";
+  if (name.startsWith("computer_")) return "computer";
   switch (name) {
     case "web_search":
     case "image_search":
@@ -915,6 +974,26 @@ function ToolCall({
               </div>
             )}
           </button>
+        )}
+      </ChainOfThoughtStep>
+    );
+  } else if (kind === "computer") {
+    // Desktop results carry no screen content, so the step links to the live
+    // panel instead of a screenshot preview.
+    return (
+      <ChainOfThoughtStep
+        key={id}
+        label={resolveLabel(computerToolLabel(name, args, t))}
+        icon={MonitorIcon}
+      >
+        {isLast ? <ShowLiveDesktopLink /> : null}
+        {showDetails && (
+          <ToolCallDetails
+            name={name}
+            callId={id}
+            args={args}
+            resultMessage={resultMessage}
+          />
         )}
       </ChainOfThoughtStep>
     );
