@@ -142,7 +142,11 @@ the output file is opened. CAST it to `DOUBLE` to accept rounding, or to
 JSON exports write DATE, TIME and TIMESTAMP values as ISO 8601 text and BLOB
 values as hex text, also inside lists, structs and maps. JSON object keys are
 text, so a MAP key that is a date, timestamp, decimal, or blob is written as its
-text form, for example `{"2024-01-02": 1}`.
+text form, for example `{"2024-01-02": 1}`. Keys are compared as the JSON text
+that is written, so a MAP with two keys that become the same text, such as a DATE
+key and the VARCHAR key `'2024-01-02'`, or INTEGER `1` and `'1'`, stops the
+export before the output file is opened. CAST the keys to one type, such as
+`VARCHAR`, in SQL.
 
 ### Parameters
 

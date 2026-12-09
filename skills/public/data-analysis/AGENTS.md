@@ -54,7 +54,11 @@ preserving nulls. Change the XLS cache key when this materialization changes.
 - **JSON export converts nested values with the same rules as top-level ones.**
   `json.dumps` calls its `default` hook for values but never for object keys,
   so a MAP key such as a date must be converted before serializing, or the
-  export fails with a `TypeError` traceback.
+  export fails with a `TypeError` traceback. Keys are compared as the JSON
+  text that is written, and two keys of one MAP that give the same text fail
+  the export before it opens the output file, because the later entry would
+  silently replace the earlier one. The DuckDB client already merges keys that
+  Python treats as equal, such as `1` and `1.0`, so no check here can see them.
 - **JSON export rejects duplicate column names** before it opens the output
   file, and tells the caller to add SQL aliases. CSV and Markdown keep
   duplicates.

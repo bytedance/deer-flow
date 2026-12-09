@@ -144,6 +144,8 @@ def test_json_export_preserves_unique_and_case_distinct_keys(analysis, tmp_path)
         "'-Infinity'::DOUBLE",
         "[1.0, 'NaN'::DOUBLE]",
         "{'nested': 'Infinity'::DOUBLE}",
+        "MAP {'NaN'::DOUBLE: 1}",
+        "MAP {'-Infinity'::DOUBLE: 1}",
     ],
 )
 @pytest.mark.parametrize("existing", [False, True])
@@ -270,6 +272,102 @@ def test_json_export_rejects_inexact_decimals_before_writing(
         assert output.read_bytes() == original
     else:
         assert not output.exists()
+
+
+def _union_map(first, second, members):
+    """A two-entry MAP whose keys are cast to one UNION type."""
+    union = f"UNION({members})"
+    return f"MAP([{first}::{union}, {second}::{union}], [17, 23])"
+
+
+def _collision(typed, member, text, reverse=False):
+    """A MAP whose two keys, one typed and one VARCHAR, share one JSON name."""
+    keys = [typed, f"'{text}'"]
+    if reverse:
+        keys.reverse()
+    return _union_map(*keys, f"m {member}, s VARCHAR")
+
+
+@pytest.mark.parametrize(
+    "expression, key_text",
+    [
+        (_collision("DATE '2024-01-02'", "DATE", "2024-01-02"), "2024-01-02"),
+        (_collision("DATE '2024-01-02'", "DATE", "2024-01-02", True), "2024-01-02"),
+        (
+            _collision(
+                "TIMESTAMP '2024-01-02 03:04:05'", "TIMESTAMP", "2024-01-02T03:04:05"
+            ),
+            "2024-01-02T03:04:05",
+        ),
+        (_collision("TIME '10:11:12'", "TIME", "10:11:12"), "10:11:12"),
+        (_collision("1.50::DECIMAL(3, 2)", "DECIMAL(3, 2)", "1.50"), "1.50"),
+        (_collision("'\\xDE\\xAD'::BLOB", "BLOB", "dead"), "dead"),
+        (_collision("1", "INTEGER", "1"), "1"),
+        (_collision("1", "INTEGER", "1", True), "1"),
+        (_collision("1.5::DOUBLE", "DOUBLE", "1.5"), "1.5"),
+        (_collision("true", "BOOLEAN", "true"), "true"),
+        (_collision("false", "BOOLEAN", "false"), "false"),
+        (_collision("union_value(m := NULL::INTEGER)", "INTEGER", "null"), "null"),
+        (f"[{_collision('1', 'INTEGER', '1')}]", "1"),
+        (f"{{'inner': {_collision('1', 'INTEGER', '1')}}}", "1"),
+        (f"MAP {{'outer': {_collision('1', 'INTEGER', '1')}}}", "1"),
+    ],
+)
+@pytest.mark.parametrize("existing", [False, True])
+def test_json_export_rejects_map_keys_that_collide_as_json_text(
+    analysis, tmp_path, expression, key_text, existing
+):
+    output = tmp_path / "result.json"
+    original = b'[{"previous": "keep me"}]\n'
+    if existing:
+        output.write_bytes(original)
+
+    with duckdb.connect() as con:
+        sql = f"SELECT {expression} AS m"
+        with pytest.raises(ValueError) as error:
+            analysis["action_query"](con, sql, {}, str(output))
+
+    assert str(error.value).startswith(
+        "JSON export requires MAP keys that stay distinct as JSON text; "
+        f"column 'm' has duplicate key {key_text!r}. "
+    )
+    assert "CAST" in str(error.value) and "VARCHAR" in str(error.value)
+    if existing:
+        assert output.read_bytes() == original
+    else:
+        assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "expression, expected",
+    [
+        (
+            _union_map("DATE '2024-01-02'", "'2024-01-03'", "m DATE, s VARCHAR"),
+            {"2024-01-02": 17, "2024-01-03": 23},
+        ),
+        (
+            _union_map("1", "'01'", "m INTEGER, s VARCHAR"),
+            {"1": 17, "01": 23},
+        ),
+        (
+            _union_map(
+                "DATE '2024-01-02'",
+                "TIMESTAMP '2024-01-02 00:00:00'",
+                "m DATE, s TIMESTAMP",
+            ),
+            {"2024-01-02": 17, "2024-01-02T00:00:00": 23},
+        ),
+        ("[MAP {1: 'a'}, MAP {1: 'b'}]", [{"1": "a"}, {"1": "b"}]),
+    ],
+)
+def test_json_export_keeps_map_keys_that_stay_distinct(
+    analysis, tmp_path, expression, expected
+):
+    output = tmp_path / "result.json"
+    with duckdb.connect() as con:
+        analysis["action_query"](con, f"SELECT {expression} AS m", {}, str(output))
+    exported = json.loads(output.read_text(encoding="utf-8"))
+    assert json.dumps(exported) == json.dumps([{"m": expected}])
 
 
 @pytest.mark.parametrize(

@@ -579,19 +579,32 @@ def _json_default(value: object) -> object:
     return str(value)
 
 
-def _json_key(key: object) -> object:
-    """JSON object keys are text; json.dumps already writes str, int, float and bool."""
-    if key is None or isinstance(key, (str, int, float, bool)):
+def _json_key(key: object, column: str) -> str:
+    """Return the text a JSON object key is written as."""
+    if isinstance(key, str):
         return key
-    return str(_json_value(key))
+    if key is None or isinstance(key, (bool, int, float)):
+        # NaN and Infinity raise ValueError here, as they do for values.
+        return json.dumps(key, allow_nan=False)
+    return str(_json_value(key, column))
 
 
-def _json_value(value: object) -> object:
+def _json_value(value: object, column: str) -> object:
     """Convert a DuckDB value to JSON form at any depth, including MAP keys."""
     if isinstance(value, dict):
-        return {_json_key(key): _json_value(item) for key, item in value.items()}
+        converted: dict[str, object] = {}
+        for key, item in value.items():
+            name = _json_key(key, column)
+            if name in converted:
+                raise ValueError(
+                    "JSON export requires MAP keys that stay distinct as JSON text; "
+                    f"column {column!r} has duplicate key {name!r}. "
+                    "CAST the MAP keys to one type, such as VARCHAR, in SQL."
+                )
+            converted[name] = _json_value(item, column)
+        return converted
     if isinstance(value, (list, tuple)):
-        return [_json_value(item) for item in value]
+        return [_json_value(item, column) for item in value]
     if hasattr(value, "isoformat"):
         return value.isoformat()
     if isinstance(value, (bytes, bytearray)):
@@ -639,7 +652,8 @@ def _export_results(
                 + ". Use SQL aliases (AS) to give each result column a distinct name."
             )
         records = [
-            {col: _json_value(val) for col, val in zip(columns, row)} for row in rows
+            {col: _json_value(val, col) for col, val in zip(columns, row)}
+            for row in rows
         ]
         # Reject non-JSON numbers, including nested values, before touching the
         # destination so a failed export cannot overwrite an existing result.
