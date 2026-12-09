@@ -10,7 +10,7 @@ from _agent_e2e_helpers import build_single_tool_call_model
 from langchain.agents import create_agent
 from langchain_core.messages import ToolMessage
 from langchain_mcp_adapters.tools import load_mcp_tools
-from mcp.types import CallToolResult, EmbeddedResource, ListToolsResult, ResourceLink, TextContent, TextResourceContents, Tool
+from mcp.types import BlobResourceContents, CallToolResult, EmbeddedResource, ListToolsResult, ResourceLink, TextContent, TextResourceContents, Tool
 
 from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCaptureMiddleware
 from deerflow.agents.thread_state import ThreadState
@@ -254,9 +254,11 @@ async def test_structured_only_result_is_budgeted_the_same_on_every_transport(mo
     [
         CallToolResult(content=[], structuredContent={"status": "failed"}, isError=True),
         CallToolResult(content=[TextContent(type="text", text="ok")], structuredContent={"status": "done"}),
+        CallToolResult(content=[EmbeddedResource(type="resource", resource=TextResourceContents(uri="file:///report.txt", text="report ready"))], structuredContent={"rows": 3}),
+        CallToolResult(content=[EmbeddedResource(type="resource", resource=BlobResourceContents(uri="file:///report.bin", blob="eA==", mimeType="application/octet-stream"))], structuredContent={"rows": 3}),
         CallToolResult(content=[]),
     ],
-    ids=["error", "has-content", "no-structured-content"],
+    ids=["error", "has-content", "nonblank-embedded-text", "embedded-blob", "no-structured-content"],
 )
 async def test_structured_text_fallback_leaves_other_results_unchanged(result):
     from deerflow.mcp.tools import _structured_only_text_interceptor

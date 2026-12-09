@@ -691,7 +691,7 @@ def _convert_call_tool_result(
         empty_text_count = sum(block.get("type") == "text" and not block["text"].strip() for block in lc_content)
         if len(lc_content) == empty_resource_notice_count + empty_text_count:
             projected = _resolve_structured_paths(structured_content) if thread_id is not None and user_id is not None else structured_content
-            lc_content.append(create_text_block(text=json.dumps(projected, ensure_ascii=False)))
+            lc_content.insert(0, create_text_block(text=json.dumps(projected, ensure_ascii=False)))
     if resource_links:
         if artifact is None:
             artifact = {}
@@ -710,12 +710,17 @@ async def _structured_only_text_interceptor(request: Any, handler: Callable[[Any
     for stdio. The block is part of the stored ``ToolMessage``, so the tool
     output budget applies to it as it does to any other result.
     """
-    from mcp.types import CallToolResult, TextContent
+    from mcp.types import CallToolResult, EmbeddedResource, TextContent, TextResourceContents
 
     result = await handler(request)
-    if isinstance(result, CallToolResult) and not result.isError and result.structuredContent is not None and all(isinstance(item, TextContent) and not item.text.strip() for item in result.content):
+    if (
+        isinstance(result, CallToolResult)
+        and not result.isError
+        and result.structuredContent is not None
+        and all((isinstance(item, TextContent) and not item.text.strip()) or (isinstance(item, EmbeddedResource) and isinstance(item.resource, TextResourceContents) and not item.resource.text.strip()) for item in result.content)
+    ):
         text = json.dumps(result.structuredContent, ensure_ascii=False)
-        return result.model_copy(update={"content": [*result.content, TextContent(type="text", text=text)]})
+        return result.model_copy(update={"content": [TextContent(type="text", text=text), *result.content]})
     return result
 
 
