@@ -42,7 +42,16 @@ _SPAN_UNTERMINATED = "unterminated"
 
 # Scan complete URLs before checking the path, so extensions in query strings
 # cannot truncate a reference or turn a non-file URL into a file artifact.
-_REMOTE_URL_PATTERN = re.compile(r"https?://[^\s\"'`<>]+")
+# Require an authority for other schemes and protocol-relative URLs so a local
+# file:/// path or consecutive slashes inside a path keep their local meaning.
+_HTTP_URL_PREFIXES = ("http://", "https://")
+_REMOTE_URL_PATTERN = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9+.-])(?i:https?)://"
+    r"|(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://(?=[^/?#])"
+    r"|(?<![\w:/\\])//(?=[^/?#])"
+    r")[^\s\"'`<>]+"
+)
 _REMOTE_FILE_EXTENSION_PATTERN = re.compile(r"\.(?:png|jpg|jpeg|gif|html|pdf|csv|json|txt|log|md|xlsx?|docx?|zip)\Z", re.IGNORECASE)
 
 # Structured-content keys whose string values are treated as concrete
@@ -82,7 +91,7 @@ def _is_referenceable_url(url: str) -> bool:
             return False
     except UnicodeError:
         return False
-    if url.startswith(("http://", "https://")):
+    if url.startswith(_HTTP_URL_PREFIXES):
         try:
             return bool(urlsplit(url).netloc) and not any(char.isspace() for char in url)
         except ValueError:
@@ -210,18 +219,22 @@ def _remote_url_spans(text: str) -> list[tuple[int, int]]:
         if kind == _SPAN_QUOTED:
             assert span_end is not None
             end = min(end, span_end)
-        elif text[start - 2 : start] == "](":
-            # A Markdown destination ends at its unmatched closer; balanced
-            # parentheses inside the URL remain part of the reference.
-            depth = 0
-            for index in range(start, end):
-                if text[index] == "(":
-                    depth += 1
-                elif text[index] == ")":
-                    if depth == 0:
-                        end = index
-                        break
-                    depth -= 1
+        else:
+            destination_start = start
+            while destination_start and text[destination_start - 1] in " \t\r\n":
+                destination_start -= 1
+            if text.endswith("](", 0, destination_start):
+                # A Markdown destination ends at its unmatched closer; balanced
+                # parentheses inside the URL remain part of the reference.
+                depth = 0
+                for index in range(start, end):
+                    if text[index] == "(":
+                        depth += 1
+                    elif text[index] == ")":
+                        if depth == 0:
+                            end = index
+                            break
+                        depth -= 1
         spans.append((start, end))
         cursor = end
     return spans
@@ -239,7 +252,7 @@ def _detect_refs_in_text(text: str) -> list[dict[str, str]]:
         while url_end <= start:
             url_start, url_end = next(remaining_urls, (len(text), len(text)))
         if url_start <= start < url_end:
-            # A path inside any HTTP(S) URL is not a separate sandbox reference,
+            # A path inside a remote URL is not a separate sandbox reference,
             # including URLs that do not qualify as file artifacts themselves.
             cursor = url_end
             continue
@@ -271,7 +284,7 @@ def _detect_refs_in_text(text: str) -> list[dict[str, str]]:
         )
     for start, end in url_spans:
         raw = _strip_ref_trailing_noise(text[start:end])
-        if raw in seen or not _is_referenceable_url(raw):
+        if raw in seen or not raw.startswith(_HTTP_URL_PREFIXES) or not _is_referenceable_url(raw):
             continue
         if not _REMOTE_FILE_EXTENSION_PATTERN.search(urlsplit(raw).path):
             continue
