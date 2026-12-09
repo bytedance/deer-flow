@@ -2386,7 +2386,8 @@ computer_use:
   lease:
     default_ttl_minutes: 15  # Used when the agent does not ask for a TTL.
     max_ttl_minutes: 60  # Hard ceiling, also for values edited on the approval card.
-  # remote_cua: an operator-supplied isolated desktop runtime (cua-spacesd).
+  # remote_cua: an operator-supplied isolated desktop runtime (the image built
+  # from docker/desktop-bridge, or cua-spacesd).
   # One endpoint serves one conversation at a time.
   # remote:
   #   base_url: https://desktop.internal:3211

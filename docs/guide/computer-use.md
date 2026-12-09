@@ -59,17 +59,61 @@ Custom agents with an explicit `tool_groups` allowlist must include `computer` t
 
 ### Remote desktop runtime (`remote_cua`)
 
-`remote_cua` connects over HTTP(S) to an operator-supplied isolated desktop runtime such as `cua-spacesd`.
+`remote_cua` connects over HTTP(S) to an operator-supplied isolated desktop runtime: the [desktop bridge](#desktop-bridge-mit) image you build from this repository, or a third-party runtime such as `cua-spacesd`.
 
 - **Call surface**: DeerFlow calls only `GET /health` and `POST`/`DELETE /mcp` using driver-level tools (`list_windows`, `get_window_state`, `get_desktop_state`, `click`, `type_text`, `press_key`, `scroll`, `drag`).
-- **Runtime scope**: `cua-spacesd` itself also exposes `Process` and `Filesystem` services on the same port and bearer token. The shell-less property comes from DeerFlow's call surface rather than the runtime disabling those services; keep the bearer token (`computer_use.remote.token`) strictly on the Gateway and never expose it to users or sandbox code.
+- **Runtime scope**: `cua-spacesd` itself also exposes `Process` and `Filesystem` services on the same port and bearer token. The shell-less property comes from DeerFlow's call surface rather than the runtime disabling those services; keep the bearer token (`computer_use.remote.token`) strictly on the Gateway and never expose it to users or sandbox code. The desktop bridge forwards only the eight tools above and refuses every other tool and argument.
 - **Single-conversation capacity**: One `remote.base_url` endpoint serves at most one active conversation at a time. A second conversation trying to start a session on the same endpoint receives `CAPACITY_EXHAUSTED`.
-- **Shared-desktop state warning**: In multi-user deployments, any login session or application state left inside a remote desktop remains visible to the next conversation that acquires that endpoint unless the operator resets the desktop between sessions. Operators should decide whether to dedicate or reset remote desktops before enabling `remote_cua` for multiple users.
+- **Shared-desktop state warning**: In multi-user deployments, any login session or application state left inside a remote desktop remains visible to the next conversation that acquires that endpoint unless the operator resets the desktop between sessions. Operators should decide whether to dedicate or reset remote desktops before enabling `remote_cua` for multiple users. The desktop bridge resets its application after each conversation by default.
 - **Transport security**: Non-loopback plain `http://` URLs are blocked unless `computer_use.remote.allow_insecure_http: true` is explicitly set for a trusted private network.
+
+#### Desktop bridge (MIT)
+
+`docker/desktop-bridge/` builds a remote desktop from MIT and Debian packages only: Firefox ESR on a virtual X display, an accessibility bus, MIT `cua-driver`, and a small bridge that serves the call surface above. It exists for operators who cannot run an FSL-1.1-MIT runtime. DeerFlow publishes no image of it; you build it:
+
+```bash
+docker build -t deer-flow/desktop-bridge docker/desktop-bridge
+```
+
+Set `CUA_ENV_TOKEN` (or `DESKTOP_BRIDGE_TOKEN`) to 32 or more random characters; the container refuses to start without it. `docker/desktop-bridge/README.md` lists every variable. To try it next to a Compose deployment, put the token in `.env` and add the overlay:
+
+```bash
+docker compose --env-file .env -f docker/docker-compose.yaml \
+  -f docker/docker-compose.desktop-bridge.yaml up -d --build
+```
+
+```yaml
+computer_use:
+  enabled: true
+  backend: remote_cua
+  remote:
+    base_url: http://desktop-bridge:3211
+    token: $CUA_ENV_TOKEN
+    allow_insecure_http: true
+```
+
+The overlay publishes no port, so only services on the Compose network reach the bridge. The same network lets the desktop's browser reach the other DeerFlow services, so use the overlay for evaluation and the Kubernetes template below, which enforces egress rules, for shared deployments.
+
+What the bridge does between DeerFlow and the driver:
+
+- **Only DeerFlow's tools and arguments.** `cua-driver` serves more than sixty tools, among them `launch_app`, `run_script` and the clipboard. The bridge lists and forwards only the eight tools above, with only the arguments DeerFlow sends, so options such as writing a screenshot to a file stay out of reach. The driver itself listens on loopback behind a token generated at each start.
+- **One driver session per DeerFlow session.** The driver keeps a snapshot's element tokens on one connection. The bridge holds one connection per session label, so a token stays valid while the model thinks or an approval is pending.
+- **Foreground input.** Every action is delivered in the foreground, with real pointer and key events. Background delivery under Xvfb accepts only accessibility clicks.
+- **Typing into an element.** `computer_type` with an `element_index` clicks the element and then types real keys. The accessibility text route reports success in Firefox without changing the field. The text is inserted where the click puts the caret, so select the existing content first when it must be replaced.
+- **Reset after each conversation.** When a conversation's sessions are closed, the bridge restarts the application from an empty home directory, and the next conversation waits for it. Set `DESKTOP_RESET_ON_CLOSE=false` to keep profiles and logins.
+
+Limits:
+
+- Linux and X11 only, one application per desktop (`DESKTOP_APP_COMMAND`, default Firefox ESR), no CJK fonts unless you add them in a derived image. The image is about 1.5 GB and idles at about 500 MB of memory with Firefox.
+- The image has been exercised on arm64 only. The x86_64 `cua-driver` wheel is pinned the same way but has not been run.
+- Actions report `effect: unverifiable`; the agent confirms each one with a new observation.
+- An application needs the accessibility bus to expose its tree. Firefox does; for another application check `computer_observe` before you rely on element indices, otherwise the agent works from screenshots and pixels.
+- Everything in the container runs as one unprivileged user, so the application can read the bridge's token from the process table. The token guards only this desktop: generate one per desktop and reuse it nowhere else. Firefox also runs without its user-namespace sandbox there, so the container boundary and the network policy are the isolation.
+- `cua-driver` calls its HTTP mode a legacy interface. The bridge pins the driver version, and a version bump needs the end-to-end check again.
 
 #### Kubernetes desktop template
 
-DeerFlow ships an unprivileged Kubernetes template for one `remote_cua` desktop. It ships no desktop image: you supply an image that serves the call surface above on one port and runs as a non-root user. DeerFlow never defaults to an FSL-1.1-MIT image such as `cua-spacesd`. If you use one, you obtain and license it yourself.
+DeerFlow ships an unprivileged Kubernetes template for one `remote_cua` desktop. It ships no desktop image: you supply an image that serves the call surface above on one port and runs as a non-root user. DeerFlow never defaults to an FSL-1.1-MIT image such as `cua-spacesd`. If you use one, you obtain and license it yourself. The desktop bridge image is built for the template's defaults: it listens on `3211`, reads `CUA_ENV_TOKEN`, runs as uid `1000` and writes only under `/tmp`. That combination was run with the equivalent Docker restrictions (read-only root, all capabilities dropped, no new privileges), not on a cluster.
 
 The template renders four objects:
 
@@ -275,7 +319,8 @@ Session status and immediate user revocation are also exposed over HTTP:
 
 | Component | Licence | DeerFlow policy |
 | --- | --- | --- |
-| `cua-driver` (Rust binary and Python SDK) | MIT | Optional. Downloaded on demand from PyPI at a pinned version with a pinned SHA-256; never bundled into DeerFlow packages or images. |
+| `cua-driver` (Rust binary and Python SDK) | MIT | Optional. Downloaded on demand from PyPI at a pinned version with a pinned SHA-256; never bundled into DeerFlow packages or images. The desktop bridge image, which only an operator builds, installs the same pin. |
+| Desktop bridge (`docker/desktop-bridge/`) | DeerFlow's own code, MIT | Optional and never published as an image. Its image adds Debian packages that run as separate programs: Xvfb, D-Bus, AT-SPI (LGPL-2.1), Openbox (GPL-2.0), Firefox ESR (MPL-2.0). None is FSL or AGPL. |
 | `cua-spacesd`, `cua-relay`, `cua-spaces*`, `cua-media-*`, the Spaces viewer | FSL-1.1-MIT (source-available, not open source) | Never vendored, installed or redistributed by DeerFlow. An operator may supply it as an external runtime; DeerFlow only speaks HTTP to it. |
 | `cua-perception` model assets (OmniParser, AGPL-3.0-only), `libs/python/som` / `cua-som` (AGPL-3.0-or-later) | AGPL-3.0 | Excluded. DeerFlow never calls `install_extension` or `parse_visual_regions`, and no such package is in the lockfile or images. |
 

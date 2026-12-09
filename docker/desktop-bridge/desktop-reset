@@ -1,0 +1,21 @@
+#!/bin/bash
+# Restart the desktop application from an empty home. The bridge runs this
+# after the last session label of a conversation is closed; the supervisor
+# loop in the entrypoint wipes the home and starts the application again.
+set -u
+STATE="${DESKTOP_STATE_DIR:-/tmp/desktop}"
+old="$(cat "$STATE/app.pid" 2>/dev/null || true)"
+[ -n "$old" ] || exit 0
+kill -TERM -- "-$old" 2>/dev/null || true
+for attempt in $(seq 1 125); do
+  current="$(cat "$STATE/app.pid" 2>/dev/null || true)"
+  if [ -n "$current" ] && [ "$current" != "$old" ] && xdotool search --onlyvisible --name '.+' >/dev/null 2>&1; then
+    exit 0
+  fi
+  if [ "$attempt" -eq 25 ]; then
+    kill -KILL -- "-$old" 2>/dev/null || true
+  fi
+  sleep 0.2
+done
+echo "desktop-reset: the application did not come back." >&2
+exit 1
