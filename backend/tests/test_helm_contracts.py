@@ -1121,6 +1121,8 @@ def test_computer_desktop_renders_nothing_by_default() -> None:
         ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.networkPolicy.extraBlockedCIDRs={0.0.0.0/0}"), "extraBlockedCIDRs"),
         ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.networkPolicy.dns.podSelector=null"), "podSelector"),
         ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.networkPolicy.enabled=false"), "enabled"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.networkPolicy.extraBlockedCIDRs={::ffff:10.0.0.0/104}"), "IPv4-mapped"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.resources=null"), "requests and limits"),
     ],
 )
 def test_computer_desktop_render_gates(settings: tuple[str, ...], fragment: str) -> None:
@@ -1162,10 +1164,21 @@ def test_computer_desktop_ingress_admits_only_this_releases_gateway() -> None:
     assert {document["kind"] for document in _desktop_objects(documents)} == {"NetworkPolicy", "Service", "Deployment"}
 
 
+def test_computer_desktop_root_stays_read_only_unless_explicitly_relaxed() -> None:
+    # Nulling the value drops the default; it must not fall back to a writable root.
+    for setting, expected in (("computerUse.desktop.readOnlyRootFilesystem=null", True), ("computerUse.desktop.readOnlyRootFilesystem=false", False)):
+        documents = _render_chart(*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", setting, release=RELEASE)
+        assert _container(documents, "desktop")["securityContext"]["readOnlyRootFilesystem"] is expected, setting
+
+
 def test_rendered_notes_print_the_desktop_base_url(tmp_path: Path) -> None:
     notes = _render_notes(tmp_path, *DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x")
     assert "base_url: http://deer-flow-deer-flow-desktop.deer-flow.svc.cluster.local:3211" in notes
+    assert "does not load" not in notes
     assert "base_url: http://" not in _render_notes(tmp_path / "off")
+    # A separate token Secret is not in the Gateway's envFrom; the notes say so.
+    separate = _render_notes(tmp_path / "separate", *DESKTOP_ON, "computerUse.desktop.token.secretName=desktop-token")
+    assert "desktop-token" in separate and "does not load" in separate
 
 
 # --- Published backend images (container.yaml / nightly.yaml) ---

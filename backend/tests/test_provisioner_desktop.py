@@ -97,6 +97,7 @@ def test_blank_image_is_not_replaced_by_a_default(desktop) -> None:
         ({"DESKTOP_CPU_LIMIT": "lots"}, "resource quantity"),
         ({"DESKTOP_EGRESS_BLOCKED_CIDRS": "10.0.0.1/8"}, "host bits"),
         ({"DESKTOP_EGRESS_BLOCKED_CIDRS": "0.0.0.0/0"}, "narrower"),
+        ({"DESKTOP_EGRESS_BLOCKED_CIDRS": "::ffff:10.0.0.0/104"}, "IPv4-mapped"),
         ({"DESKTOP_INGRESS_CIDRS": "not-a-cidr"}, "CIDR"),
         ({"DESKTOP_DNS_POD_LABELS": ""}, "DNS Pod labels"),
         ({"DESKTOP_GATEWAY_POD_LABELS": ""}, "Gateway"),
@@ -190,9 +191,10 @@ def test_egress_blocks_every_cluster_internal_range(desktop) -> None:
     blocks = _internet_blocks(policy)
     assert set(blocks) == {"0.0.0.0/0", "::/0"}
     blocked = [ipaddress.ip_network(cidr) for excepts in blocks.values() for cidr in excepts]
-    for address in ("10.1.2.3", "172.20.0.1", "192.168.1.1", "100.64.0.10", "169.254.169.254", "127.0.0.1", "fd00:ec2::254", "fe80::1", "::1"):
+    for address in ("10.1.2.3", "172.20.0.1", "192.168.1.1", "100.64.0.10", "169.254.169.254", "127.0.0.1", "fd00:ec2::254", "fe80::1", "::1", "64:ff9b::a9fe:a9fe", "64:ff9b::a00:1", "64:ff9b::c0a8:101"):
         assert any(ipaddress.ip_address(address) in network for network in blocked), address
-    for address in ("1.1.1.1", "2606:4700:4700::1111"):
+    # NAT64 of a public IPv4 address stays reachable on IPv6-only clusters.
+    for address in ("1.1.1.1", "2606:4700:4700::1111", "64:ff9b::101:101"):
         assert not any(ipaddress.ip_address(address) in network for network in blocked), address
 
 

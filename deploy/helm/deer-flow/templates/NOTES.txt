@@ -160,6 +160,11 @@ Computer Use desktop (operator image {{ .Values.computerUse.desktop.image }}):
           allow_insecure_http: true
 
     and complete the hitl_approval prerequisites in docs/guide/computer-use.md.
+{{- if .Values.computerUse.desktop.token.secretName }}
+  • The desktop reads its token from Secret `{{ .Values.computerUse.desktop.token.secretName }}`,
+    which the gateway does not load. Give the gateway the same value as
+    ${{ .Values.computerUse.desktop.token.secretKey }} (for example in `secrets` or `existingSecret`).
+{{- end }}
 {{- end }}
 
 Pod security:

@@ -82,6 +82,15 @@ BLOCKED_IPV6_CIDRS = (
     "fc00::/7",  # unique local, including AWS IMDS fd00:ec2::254
     "fe80::/10",  # link-local
     "::1/128",  # loopback
+    # The IPv4 ranges above under the NAT64 well-known prefix 64:ff9b::/96
+    # (RFC 6052). On IPv6-only clusters a NAT64 gateway, such as the AWS NAT
+    # gateway, would otherwise translate them back to internal IPv4 addresses.
+    "64:ff9b::a00:0/104",  # 10.0.0.0/8
+    "64:ff9b::ac10:0/108",  # 172.16.0.0/12
+    "64:ff9b::c0a8:0/112",  # 192.168.0.0/16
+    "64:ff9b::6440:0/106",  # 100.64.0.0/10
+    "64:ff9b::a9fe:0/112",  # 169.254.0.0/16
+    "64:ff9b::7f00:0/104",  # 127.0.0.0/8
 )
 
 _RESOURCE_QUANTITY = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+|[numkMGTPE]|[KMGTPE]i)?")
@@ -324,7 +333,13 @@ def _validate_settings(settings: DesktopSettings) -> None:
     for cidr in settings.dns_cidrs:
         _network("DNS CIDRs", cidr)
     for cidr in settings.extra_blocked_cidrs:
-        _network("Egress blocked CIDRs", cidr)
+        network = _network("Egress blocked CIDRs", cidr)
+        # The API server refuses an IPv4-mapped IPv6 range as an exception of
+        # ::/0. `kubectl apply` keeps going after one object fails, so the
+        # Deployment would start without its egress policy. Block the IPv4
+        # range instead; the kernel sends mapped addresses as IPv4 anyway.
+        if isinstance(network, ipaddress.IPv6Network) and network.network_address.ipv4_mapped is not None:
+            raise DesktopConfigError(f"Egress blocked CIDRs entry {cidr!r} is an IPv4-mapped IPv6 range, which Kubernetes rejects; list the IPv4 range instead")
 
 
 # ── Manifest builders ────────────────────────────────────────────────────

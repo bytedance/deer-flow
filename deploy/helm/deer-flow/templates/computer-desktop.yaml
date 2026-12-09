@@ -52,14 +52,25 @@ on the desktop could reach cluster-internal services and cloud metadata.
 {{- $selector := dict "app.kubernetes.io/name" (include "deer-flow.name" $root) "app.kubernetes.io/instance" $root.Release.Name "app.kubernetes.io/component" "computer-desktop" -}}
 {{- $np := $d.networkPolicy -}}
 {{- $blockedV4 := list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "100.64.0.0/10" "169.254.0.0/16" "127.0.0.0/8" -}}
-{{- $blockedV6 := list "fc00::/7" "fe80::/10" "::1/128" -}}
+{{- /* The last six are the IPv4 ranges above under the NAT64 well-known
+     prefix 64:ff9b::/96, which a NAT64 gateway would translate back. */ -}}
+{{- $blockedV6 := list "fc00::/7" "fe80::/10" "::1/128" "64:ff9b::a00:0/104" "64:ff9b::ac10:0/108" "64:ff9b::c0a8:0/112" "64:ff9b::6440:0/106" "64:ff9b::a9fe:0/112" "64:ff9b::7f00:0/104" -}}
 {{- range $cidr := $np.extraBlockedCIDRs -}}
+{{- if regexMatch "(?i)^(0{0,4}:){1,5}ffff:" $cidr -}}
+{{- fail (printf "computerUse.desktop.networkPolicy.extraBlockedCIDRs entry %q is an IPv4-mapped IPv6 range, which Kubernetes rejects; list the IPv4 range instead" $cidr) -}}
+{{- end -}}
 {{- if contains ":" $cidr -}}
 {{- $blockedV6 = append $blockedV6 $cidr | uniq -}}
 {{- else -}}
 {{- $blockedV4 = append $blockedV4 $cidr | uniq -}}
 {{- end -}}
 {{- end -}}
+{{- if not (and $d.resources $d.resources.requests $d.resources.limits) -}}
+{{- fail "computerUse.desktop.resources needs both requests and limits" -}}
+{{- end -}}
+{{- /* An unset value keeps the root filesystem read-only; only an explicit
+     false relaxes it. */ -}}
+{{- $readOnlyRoot := not (and (kindIs "bool" $d.readOnlyRootFilesystem) (not $d.readOnlyRootFilesystem)) -}}
 {{- if not $np.dns.podSelector -}}
 {{- fail "computerUse.desktop.networkPolicy.dns.podSelector must select the cluster DNS Pods; an empty selector would admit every Pod in the DNS namespace" -}}
 {{- end -}}
@@ -227,7 +238,7 @@ spec:
             runAsGroup: {{ int $d.runAsGroup }}
             privileged: false
             allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: {{ $d.readOnlyRootFilesystem }}
+            readOnlyRootFilesystem: {{ $readOnlyRoot }}
             capabilities:
               drop: ["ALL"]
             seccompProfile:
@@ -246,10 +257,8 @@ spec:
             periodSeconds: 20
             timeoutSeconds: 3
             failureThreshold: 3
-          {{- with $d.resources }}
           resources:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- toYaml $d.resources | nindent 12 }}
           volumeMounts:
             {{- range $index, $path := $d.writablePaths }}
             - name: writable-{{ $index }}

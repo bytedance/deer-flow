@@ -328,8 +328,8 @@ computerUse:
       type: ClusterIP
     networkPolicy:
       # -- Extra destinations to block on top of the built-in RFC 1918, CGNAT,
-      #    link-local (incl. 169.254.169.254), loopback, fc00::/7 and fe80::/10
-      #    ranges. Add the cluster Pod and Service CIDRs when
+      #    link-local (incl. 169.254.169.254), loopback, fc00::/7, fe80::/10
+      #    and NAT64 (64:ff9b::/96) forms of the IPv4 ranges. Add the cluster Pod and Service CIDRs when
       #    they are outside those ranges, and any other internal network.
       extraBlockedCIDRs: []
       dns:
