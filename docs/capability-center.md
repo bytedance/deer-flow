@@ -167,7 +167,15 @@ For `computer_use`, `installed` reports only whether the pinned local driver is
 installed (or `remote.base_url` is configured for `remote_cua`), `auth_status`
 is `configured` when all registration and readiness prerequisites pass and
 `required` otherwise, and `health` stays `unknown` without loading the native
-driver library during listing.
+driver library during listing. Its item also carries a `computer_use` object
+(`null` on every other adapter's items): `backend`, `ready`, the ordered
+`blockers` as stable `code` plus operator `message`, `pinned_driver_version`,
+`host_install_available` with `host_install_refusal`, and `permissions`.
+`host_install_available` applies the same guards as the install endpoint, not
+the agent's `computer_install` gate, so `allow_agent_install` does not affect
+it. Listing never probes native permissions, so `permissions` values stay
+`null`, meaning not checked. The panel localizes blockers and refusals by
+code and falls back to the server message for an unknown code.
 
 ## Compatibility and execution
 
