@@ -2180,30 +2180,37 @@ class FeishuChannel(Channel):
         if self._connection_repo is None or not code:
             return False
 
-        state = await self._connection_repo.consume_oauth_state(provider="feishu", state=code)
-        if state is None:
-            await self._reply_card(message_id, await self._connect_reply_text("invalid_code"))
-            return True
-
         if not user_id or not chat_id:
-            await self._reply_card(message_id, await self._connect_reply_text("incomplete", owner_user_id=state["owner_user_id"]))
+            await self._reply_card(message_id, await self._connect_reply_text("incomplete"))
             return True
 
-        await self._connection_repo.upsert_connection(
-            owner_user_id=state["owner_user_id"],
-            binding_attempt_id=state.get("attempt_id"),
+        group = chat_type == "group"
+        workspace_name = None
+        if group:
+            # Keep the optional Feishu lookup outside the write transaction.
+            pending = await self._connection_repo.get_pending_binding_metadata(provider="feishu", state=code)
+            if pending is not None and not notification_group_display_name(pending):
+                workspace_name = await self._get_group_name(chat_id)
+
+        confirmation = await self._connection_repo.confirm_binding(
             provider="feishu",
+            state=code,
             external_account_id=user_id,
             workspace_id=chat_id,
-            workspace_name=(notification_group_display_name(state.get("metadata")) or await self._get_group_name(chat_id)) if chat_type == "group" else None,
+            platform_event_id=message_id or None,
+            workspace_name=workspace_name,
+            workspace_name_from_attempt=notification_group_display_name if group else None,
             metadata={
                 "chat_id": chat_id,
                 "message_id": message_id,
                 "chat_type": chat_type,
             },
-            status="connected",
         )
-        await self._reply_card(message_id, await self._connect_reply_text("connected", owner_user_id=state["owner_user_id"]))
+        if confirmation is None:
+            text = await self._connect_reply_text("invalid_code")
+        else:
+            text = await self._connect_reply_text("already_processed" if confirmation.replayed else "connected", owner_user_id=confirmation.owner_user_id)
+        await self._reply_card(message_id, text)
         return True
 
     def _parse_message_event(self, event) -> _ParsedMessage | None:
@@ -2246,6 +2253,11 @@ class FeishuChannel(Channel):
         elif "content" in content and isinstance(content["content"], list):
             # Handle rich-text messages with a top-level "content" list (e.g., topic groups/posts)
             text_paragraphs: list[str] = []
+            title = content.get("title")
+            if isinstance(title, str):
+                title = title.strip()
+                if title:
+                    text_paragraphs.append(title)
             for paragraph in content["content"]:
                 if isinstance(paragraph, list):
                     paragraph_text_parts: list[str] = []
