@@ -5,10 +5,10 @@ from typing import cast
 import pytest
 from pydantic import ValidationError, ValidationInfo
 
-from deerflow.config._boolean_guards import reject_boolean
+from deerflow.config._boolean_guards import reject_boolean, yaml_off_as_off_mode
 from deerflow.config.acp_config import ACPAgentConfig
 from deerflow.config.app_config import AppConfig, CircuitBreakerConfig, LlmCallConfig
-from deerflow.config.extensions_config import McpOAuthConfig, McpServerConfig
+from deerflow.config.extensions_config import McpOAuthConfig, McpRoutingConfig, McpServerConfig
 from deerflow.config.model_config import ModelConfig
 from deerflow.config.run_events_config import RunEventsConfig
 from deerflow.config.sandbox_config import SandboxConfig, SandboxOwnershipConfig
@@ -340,3 +340,25 @@ class TestSummarizationTokenCountGuards:
     def test_rejects_non_positive_and_boolean(self, field: str, bad: int | bool) -> None:
         with pytest.raises(ValidationError):
             SummarizationConfig(**{field: bad})
+
+
+class TestYamlOffAsOffMode:
+    """YAML 1.1 reads an unquoted ``off`` as ``False``; only that value becomes ``"off"``."""
+
+    def test_false_becomes_off(self) -> None:
+        assert yaml_off_as_off_mode(False) == "off"
+
+    @pytest.mark.parametrize("value", [True, 0, None, "", "off", "strict"])
+    def test_other_values_pass_through(self, value: object) -> None:
+        assert yaml_off_as_off_mode(value) is value
+
+    def test_fields_read_false_as_off(self) -> None:
+        assert RunEventsConfig(producer_fencing=False).producer_fencing == "off"
+        assert McpRoutingConfig(mode=False).mode == "off"
+
+    @pytest.mark.parametrize("value", [True, 0, None])
+    def test_fields_still_reject_values_with_no_mode(self, value: object) -> None:
+        with pytest.raises(ValidationError):
+            RunEventsConfig(producer_fencing=value)
+        with pytest.raises(ValidationError):
+            McpRoutingConfig(mode=value)

@@ -9,6 +9,9 @@ field instead of copying the check into another config file:
     @classmethod
     def _reject_boolean_llm_call_settings(cls, value: object, info: ValidationInfo) -> object:
         return reject_boolean(value, info, kind="an integer")
+
+String modes with an ``"off"`` member have the opposite problem: YAML turns the
+unquoted spelling into ``False``. Read it back with ``yaml_off_as_off_mode``.
 """
 
 from __future__ import annotations
@@ -35,3 +38,17 @@ def reject_boolean(value: object, info: ValidationInfo, *, kind: str) -> object:
     if isinstance(value, bool):
         raise ValueError(f"{info.field_name} must be {kind}, not a boolean")
     return value
+
+
+def yaml_off_as_off_mode(value: object) -> object:
+    """Read the unquoted YAML ``off`` as the ``"off"`` mode it looks like.
+
+    ``yaml.safe_load`` follows YAML 1.1, where an unquoted ``off`` (like ``no`` and
+    ``false``) is a boolean, so ``mode: off`` arrives as ``False`` and the mode's
+    ``Literal`` rejects the setting the operator meant. A rejected reload that was
+    meant to switch a feature off also leaves the previous mode running. Use it as a
+    ``mode="before"`` validator on a ``Literal`` field that has an ``"off"`` member.
+    ``True`` has no mode it could mean, so it is left to the ``Literal``, which
+    rejects it naming the modes.
+    """
+    return "off" if value is False else value
