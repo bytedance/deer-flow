@@ -1,10 +1,85 @@
-import { expect, test, type Page, type Route } from "@playwright/test";
+import {
+  expect,
+  test,
+  type Locator,
+  type Page,
+  type Route,
+} from "@playwright/test";
+
+import { buildComposerDraftKey } from "../../src/core/threads/composer-draft";
 
 import {
   handleRunStream,
   MOCK_THREAD_ID,
   mockLangGraphAPI,
 } from "./utils/mock-api";
+
+const RESEARCH_PROMPT =
+  "Conduct a deep dive research on [topic], and summarize the findings.";
+const UNFINISHED_TEMPLATE_MESSAGE =
+  "Replace the suggestion placeholder before sending.";
+
+const isMac = process.platform === "darwin";
+const editingShortcuts = {
+  start: isMac ? "Meta+ArrowUp" : "Control+Home",
+  end: isMac ? "Meta+ArrowDown" : "Control+End",
+  undo: "ControlOrMeta+z",
+  redo: isMac ? "Meta+Shift+z" : "Control+y",
+};
+
+function pressEditingShortcut(
+  input: Locator,
+  action: keyof typeof editingShortcuts,
+) {
+  return input.press(editingShortcuts[action]);
+}
+
+async function chooseResearchPrompt(page: Page) {
+  const textarea = page.getByPlaceholder(/how can i assist you/i);
+  await page.getByRole("button", { name: "Research", exact: true }).click();
+  await expect(textarea).toHaveValue(RESEARCH_PROMPT);
+  return textarea;
+}
+
+async function chooseResearchPromptWithReference(
+  page: Page,
+  skill = "data-analysis",
+) {
+  const textarea = await chooseResearchPrompt(page);
+  await pressEditingShortcut(textarea, "start");
+  await textarea.pressSequentially(`@${skill.slice(0, 3)}`);
+  await page.getByRole("option").filter({ hasText: skill }).click();
+  await expect(page.getByTestId("inline-skill-reference")).toBeVisible();
+  const editor = page.getByRole("textbox", { name: /how can i assist you/i });
+  await expect(editor).toContainText(`${skill} ${RESEARCH_PROMPT}`);
+  return editor;
+}
+
+function textareaSelection(input: Locator) {
+  return input.evaluate((element: HTMLTextAreaElement) => [
+    element.selectionStart,
+    element.selectionEnd,
+  ]);
+}
+
+function inlineSelection(page: Page) {
+  return page.evaluate(() => window.getSelection()?.toString());
+}
+
+function selectTextareaRange(input: Locator, start: number, end = start) {
+  return input.evaluate(
+    (element: HTMLTextAreaElement, range) => {
+      element.setSelectionRange(range.start, range.end);
+    },
+    { start, end },
+  );
+}
+
+async function sendComposerMessage(page: Page, input: Locator) {
+  const request = page.waitForRequest("**/runs/stream", { timeout: 10_000 });
+  await input.press("Enter");
+  return (await request).postDataJSON().input.messages.at(-1);
+}
 
 test.describe("Project-scoped submit staleness", () => {
   test.beforeEach(async ({ page }) => {
@@ -41,6 +116,46 @@ test.describe("Project-scoped submit staleness", () => {
     });
     return { intercepted, releaseCreate };
   }
+
+  test("keeps a template restored by undo when an identical project message is dispatched", async ({
+    page,
+  }) => {
+    const { intercepted, releaseCreate } = holdThreadCreate(page);
+    const newChat = "/workspace/chats/new?project=proj-1";
+
+    try {
+      await page.goto(newChat);
+      const textarea = await chooseResearchPrompt(page);
+      const start = RESEARCH_PROMPT.indexOf("[topic]");
+      await expect
+        .poll(() => textareaSelection(textarea))
+        .toEqual([start, start + 7]);
+
+      await page.keyboard.insertText("[topic]");
+      await textarea.press("Enter");
+      await intercepted;
+
+      await pressEditingShortcut(textarea, "undo");
+      await expect
+        .poll(() =>
+          page.evaluate(() => Object.values(window.sessionStorage).join("\n")),
+        )
+        .toContain('"suggestionPlaceholder"');
+
+      const submitted = page.waitForRequest("**/runs/stream");
+      releaseCreate();
+      const message = (await submitted).postDataJSON().input.messages.at(-1);
+      expect(textFromMessageContent(message.content)).toBe(RESEARCH_PROMPT);
+      await expect(page.getByText("Hello from DeerFlow!")).toBeVisible();
+
+      await page.goto(newChat);
+      await expect(textarea).toHaveValue(RESEARCH_PROMPT);
+      await textarea.press("Enter");
+      await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
+    } finally {
+      releaseCreate();
+    }
+  });
 
   test("switching conversations during goal preparation drops the stale continuation", async ({
     page,
@@ -560,36 +675,97 @@ test.describe("Chat workspace", () => {
       .toBe("Please summarize the uploaded report clearly.");
   });
 
-  test("undoes polished draft from the polish button", async ({ page }) => {
+  test("blocks an unfinished template both after polishing and after undo", async ({
+    page,
+  }) => {
+    const rewritten = "Research [topic] in depth and summarize your findings.";
     await page.route("**/api/input-polish", (route) =>
       route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          rewritten_text: "Please summarize the uploaded report clearly.",
-          changed: true,
-        }),
+        json: { rewritten_text: rewritten, changed: true },
       }),
     );
 
     await page.goto("/workspace/chats/new");
 
-    const textarea = page.getByPlaceholder(/how can i assist you/i);
-    await expect(textarea).toBeVisible({ timeout: 15_000 });
-
-    await textarea.fill("summarize report");
-    await page.getByTestId("polish-input-button").click();
-
-    await expect(textarea).toHaveValue(
-      "Please summarize the uploaded report clearly.",
-    );
-
+    const textarea = await chooseResearchPrompt(page);
     const polishButton = page.getByTestId("polish-input-button");
+    await polishButton.click();
+    await expect(textarea).toHaveValue(rewritten);
     await expect(polishButton).toHaveAccessibleName("Undo polish");
+    await textarea.press("Enter");
+    await expect.poll(() => textareaSelection(textarea)).toEqual([9, 16]);
     await polishButton.click();
 
-    await expect(textarea).toHaveValue("summarize report");
+    await expect(textarea).toHaveValue(RESEARCH_PROMPT);
     await expect(polishButton).toHaveAccessibleName("Polish input");
+    await textarea.press("Enter");
+    const fieldStart = RESEARCH_PROMPT.indexOf("[topic]");
+    await expect
+      .poll(() => textareaSelection(textarea))
+      .toEqual([fieldStart, fieldStart + 7]);
+  });
+
+  test("keeps the template when a rewrite drops its unfinished field", async ({
+    page,
+  }) => {
+    await page.route("**/api/input-polish", (route) =>
+      route.fulfill({
+        json: {
+          rewritten_text:
+            "Research email etiquette and summarize the findings.",
+          changed: true,
+        },
+      }),
+    );
+    await page.goto("/workspace/chats/new");
+    const textarea = await chooseResearchPrompt(page);
+    const fieldStart = RESEARCH_PROMPT.indexOf("[topic]");
+    const fieldRange = [fieldStart, fieldStart + 7];
+
+    await page.getByTestId("polish-input-button").click();
+    await expect(textarea).toBeEnabled();
+    await expect(textarea).toHaveValue(RESEARCH_PROMPT);
+    await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
+    await expect(textarea).toBeFocused();
+    await expect.poll(() => textareaSelection(textarea)).toEqual(fieldRange);
+    await pressEditingShortcut(textarea, "end");
+    await textarea.press("Enter");
+    await expect.poll(() => textareaSelection(textarea)).toEqual(fieldRange);
+  });
+
+  test("polishes a template with a skill named like its field", async ({
+    page,
+  }) => {
+    await page.route("**/api/skills", (route) =>
+      route.fulfill({
+        json: {
+          skills: [
+            {
+              name: "topic",
+              description: "Review material",
+              category: "public",
+              enabled: true,
+            },
+          ],
+        },
+      }),
+    );
+    const rewritten = "@topic Research [topic] and give clear examples.";
+    await page.route("**/api/input-polish", (route) =>
+      route.fulfill({ json: { rewritten_text: rewritten, changed: true } }),
+    );
+    await page.goto("/workspace/chats/new");
+    const editor = await chooseResearchPromptWithReference(page, "topic");
+    await page.getByTestId("polish-input-button").click();
+    await expect(editor).toContainText(
+      "Research [topic] and give clear examples.",
+    );
+    await expect(page.getByTestId("inline-skill-reference")).toHaveAttribute(
+      "aria-label",
+      "@topic",
+    );
+    await editor.press("Enter");
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
   });
 
   test("cancels an in-flight polish request", async ({ page }) => {
@@ -634,6 +810,43 @@ test.describe("Chat workspace", () => {
     );
 
     releasePolish();
+  });
+
+  test("keeps the new template when a different draft is being polished", async ({
+    page,
+  }) => {
+    let releasePolish!: () => void;
+    const polishHeld = new Promise<void>((resolve) => {
+      releasePolish = resolve;
+    });
+    await page.route("**/api/input-polish", async (route) => {
+      await polishHeld;
+      return route.fulfill({
+        json: { rewritten_text: "Summarize the report.", changed: true },
+      });
+    });
+
+    await page.goto("/workspace/chats/new");
+    const textarea = page.getByPlaceholder(/how can i assist you/i);
+    await textarea.fill("summarize report");
+    try {
+      const polishRequest = page.waitForRequest("**/api/input-polish");
+      await page.getByTestId("polish-input-button").click();
+      await polishRequest;
+      await expect(textarea).toBeDisabled();
+
+      await page.getByRole("button", { name: "Collect", exact: true }).click();
+      await expect(textarea).toBeEnabled();
+      await expect(textarea).toHaveValue(
+        "Collect data from [source] and create a report.",
+      );
+      await textarea.press("Enter");
+      await expect(
+        page.getByText("Replace the suggestion placeholder before sending."),
+      ).toBeVisible();
+    } finally {
+      releasePolish();
+    }
   });
 
   test("suggests only builtin commands after a leading slash", async ({
@@ -940,6 +1153,82 @@ test.describe("Chat workspace", () => {
     await expect(textarea).toHaveValue("/compact ");
   });
 
+  test("keeps a template draft restored while browsing prompt history", async ({
+    page,
+  }) => {
+    const previousPrompt = "A previous research request";
+    mockLangGraphAPI(page, {
+      threads: [
+        {
+          thread_id: MOCK_THREAD_ID,
+          title: "Existing chat",
+          messages: [
+            { id: "first-task", type: "human", content: previousPrompt },
+          ],
+        },
+      ],
+    });
+    const field = "[topic]";
+    const start = RESEARCH_PROMPT.indexOf(field);
+    await page.addInitScript(
+      ({ key, draft }) => sessionStorage.setItem(key, JSON.stringify(draft)),
+      {
+        key: buildComposerDraftKey({
+          userId: "default",
+          threadId: MOCK_THREAD_ID,
+        }),
+        draft: {
+          version: 1,
+          text: RESEARCH_PROMPT,
+          skillName: null,
+          suggestionPlaceholder: {
+            start,
+            end: start + field.length,
+            text: field,
+          },
+        },
+      },
+    );
+
+    let releaseSkills!: () => void;
+    const skillsReady = new Promise<void>((resolve) => {
+      releaseSkills = resolve;
+    });
+    await page.route("**/api/skills", async (route) => {
+      await skillsReady;
+      await route.fallback();
+    });
+    let streamCalls = 0;
+    page.on("request", (request) => {
+      if (request.url().endsWith("/runs/stream")) streamCalls++;
+    });
+
+    try {
+      await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
+      await expect(
+        page.getByText(previousPrompt, { exact: true }),
+      ).toBeVisible();
+      const textarea = page.getByPlaceholder(/how can i assist you/i);
+      await expect(textarea).toHaveValue("");
+      await textarea.press("ArrowUp");
+      await expect(textarea).toHaveValue(previousPrompt);
+
+      releaseSkills();
+      await expect(textarea).toHaveValue(RESEARCH_PROMPT);
+      await textarea.press("ArrowUp");
+      await textarea.press("ArrowDown");
+      await expect(textarea).toHaveValue(RESEARCH_PROMPT);
+      await textarea.press("Enter");
+      await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
+      await expect
+        .poll(() => textareaSelection(textarea))
+        .toEqual([start, start + field.length]);
+      expect(streamCalls).toBe(0);
+    } finally {
+      releaseSkills();
+    }
+  });
+
   test("keeps Shift+Enter as newline while command suggestions are visible", async ({
     page,
   }) => {
@@ -973,9 +1262,12 @@ test.describe("Chat workspace", () => {
   test("sending a message triggers API call and shows response", async ({
     page,
   }) => {
-    let streamCalled = false;
+    let submittedContent: unknown;
     await page.route("**/runs/stream", (route) => {
-      streamCalled = true;
+      submittedContent = route
+        .request()
+        .postDataJSON()
+        .input.messages.at(-1).content;
       return handleRunStream(route);
     });
 
@@ -984,10 +1276,13 @@ test.describe("Chat workspace", () => {
     const textarea = page.getByPlaceholder(/how can i assist you/i);
     await expect(textarea).toBeVisible({ timeout: 15_000 });
 
-    await textarea.fill("Hello");
+    const text = "请写一封邮件模板，保留 [主题] 作为字段。";
+    await textarea.fill(text);
     await textarea.press("Enter");
 
-    await expect.poll(() => streamCalled, { timeout: 10_000 }).toBeTruthy();
+    await expect
+      .poll(() => submittedContent, { timeout: 10_000 })
+      .toContainEqual({ type: "text", text });
 
     // The AI response should appear in the chat
     await expect(page.getByText("Hello from DeerFlow!")).toBeVisible({
@@ -995,75 +1290,542 @@ test.describe("Chat workspace", () => {
     });
   });
 
-  test("blocks suggestion template placeholders until replaced", async ({
+  test("blocks an unfinished suggestion template after reloading until replaced", async ({
     page,
   }) => {
     let streamCalled = false;
-    let submittedText: string | undefined;
-    await page.route("**/runs/stream", (route) => {
-      streamCalled = true;
-      const body = route.request().postDataJSON() as {
-        input?: { messages?: Array<{ content?: unknown }> };
-      };
-      const content = body.input?.messages?.at(-1)?.content;
-      if (typeof content === "string") {
-        submittedText = content;
-      } else if (Array.isArray(content)) {
-        submittedText = content
-          .map((block) =>
-            typeof block === "object" &&
-            block !== null &&
-            "text" in block &&
-            typeof block.text === "string"
-              ? block.text
-              : "",
-          )
-          .join("");
-      }
-      return handleRunStream(route);
+    page.on("request", (request) => {
+      if (request.url().endsWith("/runs/stream")) streamCalled = true;
     });
 
     await page.goto("/workspace/chats/new");
+    const textarea = await chooseResearchPrompt(page);
+    await selectTextareaRange(textarea, RESEARCH_PROMPT.indexOf("[topic]"));
+    await page.keyboard.insertText("[topic] ");
+    await pressEditingShortcut(textarea, "start");
+    await page.keyboard.insertText("Please: ");
 
-    const textarea = page.getByPlaceholder(/how can i assist you/i);
-    await expect(textarea).toBeVisible({ timeout: 15_000 });
+    await page.reload();
+    const incomplete = `Please: ${RESEARCH_PROMPT.replace("[topic]", "[topic] [topic]")}`;
+    await expect(textarea).toHaveValue(incomplete);
 
-    await page.getByRole("button", { name: /research/i }).click();
-    await expect(textarea).toHaveValue(
-      "Conduct a deep dive research on [topic], and summarize the findings.",
-    );
-
+    const fieldStart = incomplete.lastIndexOf("[topic]");
+    const fieldRange = [fieldStart, fieldStart + "[topic]".length];
     await textarea.press("Enter");
-    await page.waitForTimeout(500);
-
+    await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
+    await expect.poll(() => textareaSelection(textarea)).toEqual(fieldRange);
     expect(streamCalled).toBe(false);
-    await expect(textarea).toHaveValue(
-      "Conduct a deep dive research on [topic], and summarize the findings.",
-    );
-    await expect
-      .poll(
-        () =>
-          textarea.evaluate((element) => {
-            const input = element as HTMLTextAreaElement;
-            return input.value.slice(input.selectionStart, input.selectionEnd);
-          }),
-        { timeout: 5_000 },
-      )
-      .toBe("[topic]");
 
-    await textarea.pressSequentially("AI agents");
-    await expect(textarea).toHaveValue(
-      "Conduct a deep dive research on AI agents, and summarize the findings.",
-    );
+    await page.keyboard.insertText("AI agents");
+    await pressEditingShortcut(textarea, "undo");
+    await expect(textarea).toHaveValue(incomplete);
+    await textarea.press("Enter");
+    await expect.poll(() => textareaSelection(textarea)).toEqual(fieldRange);
+    expect(streamCalled).toBe(false);
+
+    await pressEditingShortcut(textarea, "redo");
+    await pressEditingShortcut(textarea, "end");
+    await page.keyboard.insertText(" Use [topic] as the heading.");
+    const filled =
+      "Please: Conduct a deep dive research on [topic] AI agents, and summarize the findings. Use [topic] as the heading.";
+    await expect(textarea).toHaveValue(filled);
+
+    const message = await sendComposerMessage(page, textarea);
+    expect(textFromMessageContent(message.content)).toBe(filled);
+  });
+
+  test("blocks retyping the closing bracket but sends after replacing the full field with identical text", async ({
+    page,
+  }) => {
+    let streamCalls = 0;
+    page.on("request", (request) => {
+      if (request.url().endsWith("/runs/stream")) streamCalls++;
+    });
+
+    await page.goto("/workspace/chats/new");
+    const textarea = await chooseResearchPrompt(page);
+    const field = "[topic]";
+    const start = RESEARCH_PROMPT.indexOf(field);
+    const end = start + field.length;
+    await selectTextareaRange(textarea, end - 1, end);
+    await textarea.press("]");
+    await expect(textarea).toHaveValue(RESEARCH_PROMPT);
 
     await textarea.press("Enter");
+    await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
+    await expect.poll(() => textareaSelection(textarea)).toEqual([start, end]);
+    expect(streamCalls).toBe(0);
 
-    await expect.poll(() => streamCalled, { timeout: 10_000 }).toBeTruthy();
+    await page.keyboard.insertText(field);
+    await expect(textarea).toHaveValue(RESEARCH_PROMPT);
+    const message = await sendComposerMessage(page, textarea);
+    expect(textFromMessageContent(message.content)).toBe(RESEARCH_PROMPT);
+    expect(streamCalls).toBe(1);
+  });
+
+  for (const operation of [
+    "replacing a selection",
+    "pressing Delete twice",
+  ] as const) {
+    test(`keeps the template unfinished after changing adjacent punctuation by ${operation}`, async ({
+      page,
+    }) => {
+      let streamCalls = 0;
+      page.on("request", (request) => {
+        if (request.url().endsWith("/runs/stream")) streamCalls++;
+      });
+
+      await page.goto("/workspace/chats/new");
+      const textarea = await chooseResearchPrompt(page);
+      const field = "[topic]";
+      const start = RESEARCH_PROMPT.indexOf(field);
+      const end = start + field.length;
+      const editedPrompt = RESEARCH_PROMPT.replace(`${field},`, `${field}:`);
+      if (operation === "pressing Delete twice") {
+        await selectTextareaRange(textarea, end - 1);
+        await textarea.press("Delete");
+        await textarea.press("Delete");
+        await expect(textarea).toHaveValue(RESEARCH_PROMPT.replace("],", ""));
+      } else {
+        await selectTextareaRange(textarea, end - 1, end + 1);
+      }
+      await page.keyboard.insertText("]:");
+      await expect(textarea).toHaveValue(editedPrompt);
+
+      await textarea.press("Enter");
+      await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
+      await expect
+        .poll(() => textareaSelection(textarea))
+        .toEqual([start, end]);
+      expect(streamCalls).toBe(0);
+
+      await page.keyboard.insertText(field);
+      const message = await sendComposerMessage(page, textarea);
+      expect(textFromMessageContent(message.content)).toBe(editedPrompt);
+      expect(streamCalls).toBe(1);
+    });
+  }
+
+  for (const edit of ["deletion", "composition"] as const) {
+    test(`keeps the Chinese template unfinished after restoring the bracket during ${edit}`, async ({
+      page,
+      context,
+      baseURL,
+    }) => {
+      await context.addCookies([
+        { name: "locale", value: "zh-CN", url: baseURL! },
+      ]);
+
+      let streamCalls = 0;
+      page.on("request", (request) => {
+        if (request.url().endsWith("/runs/stream")) streamCalls++;
+      });
+
+      await page.goto("/workspace/chats/new");
+      await page.getByRole("button", { name: "研究", exact: true }).click();
+      const textarea = page.getByPlaceholder("今天我能为你做些什么？");
+      const prompt = "深入浅出的研究一下[主题]，并总结发现。";
+      const field = "[主题]";
+      const start = prompt.indexOf(field);
+      const end = start + field.length;
+      await expect(textarea).toHaveValue(prompt);
+      await selectTextareaRange(textarea, end - 1, end + 1);
+
+      if (edit === "deletion") {
+        await textarea.press("Backspace");
+        await expect(textarea).toHaveValue(prompt.replace("]，", ""));
+        await page.keyboard.insertText("],,");
+      } else {
+        const cdp = await context.newCDPSession(page);
+        await cdp.send("Input.imeSetComposition", {
+          text: ",,",
+          selectionStart: 2,
+          selectionEnd: 2,
+        });
+        await cdp.send("Input.insertText", { text: "],," });
+      }
+      const editedPrompt = prompt.replace("]，", "],,");
+      await expect(textarea).toHaveValue(editedPrompt);
+
+      const send = page.getByRole("button", { name: "发送", exact: true });
+      await send.click();
+      await expect(
+        page.getByText("发送前请先填写建议模板中的占位内容。"),
+      ).toBeVisible();
+      await expect
+        .poll(() => textareaSelection(textarea))
+        .toEqual([start, end]);
+      expect(streamCalls).toBe(0);
+
+      await page.keyboard.insertText(field);
+      const submitted = page.waitForRequest("**/runs/stream");
+      await send.click();
+      const message = (await submitted).postDataJSON().input.messages.at(-1);
+      expect(textFromMessageContent(message.content)).toBe(editedPrompt);
+      expect(streamCalls).toBe(1);
+    });
+  }
+
+  test("selects the research field in the suggestion click before the next frame", async ({
+    page,
+  }) => {
+    await page.goto("/workspace/chats/new");
+
+    const research = page.getByRole("button", {
+      name: "Research",
+      exact: true,
+    });
+    const selectedText = await research.evaluate((button) => {
+      (button as HTMLButtonElement).click();
+      const input = button.ownerDocument.activeElement;
+      return input instanceof HTMLTextAreaElement
+        ? input.value.slice(input.selectionStart, input.selectionEnd)
+        : null;
+    });
+
+    expect(selectedText).toBe("[topic]");
+  });
+
+  test("focuses the template field after closing the Create menu", async ({
+    page,
+  }) => {
+    await page.goto("/workspace/chats/new");
+    const textarea = page.getByPlaceholder(/how can i assist you/i);
+    const create = page.getByRole("button", { name: "Create", exact: true });
+    await create.press("Enter");
+    await page
+      .getByRole("menuitem", { name: "Webpage", exact: true })
+      .press("Enter");
+    await expect(textarea).toHaveValue("Create a webpage about [topic]");
+    await expect(textarea).toBeFocused();
+    await page.keyboard.type("solar energy");
+    await expect(textarea).toHaveValue("Create a webpage about solar energy");
+  });
+
+  test("selects the unfinished field after replacing a duplicate in the inline editor", async ({
+    page,
+  }) => {
+    await page.goto("/workspace/chats/new");
+    const editor = await chooseResearchPromptWithReference(page);
+    await editor.press("Enter");
+    await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
+
+    await editor.press("ArrowLeft");
+    await editor.press("Shift+Enter");
+    await page.keyboard.insertText("[topic]");
+    await editor.press("Shift+Enter");
+    const duplicate = "\n[topic]\n";
+    let charactersToSelect = duplicate.length;
+    while (charactersToSelect > 0) {
+      await editor.press("Shift+ArrowLeft");
+      charactersToSelect--;
+    }
+    await expect.poll(() => inlineSelection(page)).toBe(duplicate);
+    await editor.press("Shift+Enter");
+    await editor.press("Enter");
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
+
+    await page.keyboard.insertText("AI agents");
+    const message = await sendComposerMessage(page, editor);
+    expect(textFromMessageContent(message.content)).toBe(
+      "@data-analysis Conduct a deep dive research on \nAI agents, and summarize the findings.",
+    );
+  });
+
+  test("keeps the original field when undo and redo restore an adjacent duplicate", async ({
+    page,
+  }) => {
+    await page.goto("/workspace/chats/new");
+    const textarea = await chooseResearchPrompt(page);
+    const field = "[topic]";
+    const start = RESEARCH_PROMPT.indexOf(field);
+    const withDuplicate = RESEARCH_PROMPT.replace(field, `${field}${field}`);
+    await selectTextareaRange(textarea, start);
+    await page.keyboard.insertText(field);
+    await expect(textarea).toHaveValue(withDuplicate);
+    await textarea.press("ControlOrMeta+A");
+    await pressEditingShortcut(textarea, "undo");
+    await expect(textarea).toHaveValue(RESEARCH_PROMPT);
+    await textarea.press("Enter");
     await expect
-      .poll(() => submittedText, { timeout: 10_000 })
-      .toBe(
-        "Conduct a deep dive research on AI agents, and summarize the findings.",
+      .poll(() => textareaSelection(textarea))
+      .toEqual([start, start + field.length]);
+    await pressEditingShortcut(textarea, "end");
+    await pressEditingShortcut(textarea, "redo");
+    await expect(textarea).toHaveValue(withDuplicate);
+
+    await textarea.press("Enter");
+    const originalRange = [start + field.length, start + 2 * field.length];
+    await expect.poll(() => textareaSelection(textarea)).toEqual(originalRange);
+
+    await selectTextareaRange(textarea, start, start + field.length);
+    await textarea.press("Backspace");
+    await expect(textarea).toHaveValue(RESEARCH_PROMPT);
+    await pressEditingShortcut(textarea, "end");
+    await pressEditingShortcut(textarea, "undo");
+    await expect(textarea).toHaveValue(withDuplicate);
+
+    await textarea.press("Enter");
+    await expect.poll(() => textareaSelection(textarea)).toEqual(originalRange);
+  });
+
+  test("blocks an unfinished template after toggling a reference from the opposite side of its field", async ({
+    page,
+  }) => {
+    await page.goto("/workspace/chats/new");
+    const editor = await chooseResearchPromptWithReference(page);
+    const skill = page.getByRole("option", { name: /data-analysis/i });
+    await pressEditingShortcut(editor, "end");
+    await editor.pressSequentially(" @dat");
+    await expect(skill).toHaveAttribute("aria-selected", "true");
+    await skill.click();
+    await expect(page.getByTestId("inline-skill-reference")).toBeHidden();
+    await expect(editor).toContainText("[topic]");
+
+    await editor.press("Enter");
+    await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
+  });
+
+  test("restores an unfinished field after undoing a multiline paste in the inline editor", async ({
+    page,
+  }) => {
+    await page.goto("/workspace/chats/new");
+    const editor = await chooseResearchPromptWithReference(page);
+    await editor.press("Enter");
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
+
+    const pasted = "AI agents\nincluding <examples> & limitations";
+    await editor.evaluate((element, text) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", text);
+      clipboardData.setData(
+        "text/html",
+        "<strong>Rich clipboard text</strong>",
       );
+      element.dispatchEvent(
+        new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData,
+        }),
+      );
+    }, pasted);
+    await expect(editor).toContainText("including <examples> & limitations");
+    await pressEditingShortcut(editor, "undo");
+    await expect(editor).toContainText("[topic]");
+    await pressEditingShortcut(editor, "end");
+    await editor.press("Enter");
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
+
+    await pressEditingShortcut(editor, "redo");
+    const message = await sendComposerMessage(page, editor);
+    expect(textFromMessageContent(message.content)).toBe(
+      `@data-analysis Conduct a deep dive research on ${pasted}, and summarize the findings.`,
+    );
+  });
+
+  test("restores the unfinished inline field after undoing a line break", async ({
+    page,
+  }) => {
+    await page.goto("/workspace/chats/new");
+    const editor = await chooseResearchPromptWithReference(page);
+    await editor.press("Enter");
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
+
+    await editor.press("Shift+Enter");
+    await expect(editor).not.toContainText("[topic]");
+    await pressEditingShortcut(editor, "undo");
+    await expect(editor).toContainText("[topic]");
+    await editor.press("Enter");
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
+
+    await pressEditingShortcut(editor, "redo");
+    await pressEditingShortcut(editor, "end");
+    await editor.press("Shift+Enter");
+    await page.keyboard.insertText("Add examples.");
+    const message = await sendComposerMessage(page, editor);
+    expect(textFromMessageContent(message.content)).toBe(
+      "@data-analysis Conduct a deep dive research on \n, and summarize the findings.\nAdd examples.",
+    );
+  });
+
+  test("restores the unfinished inline field after undoing consecutive deletions", async ({
+    page,
+  }) => {
+    let streamCalled = false;
+    page.on("request", (request) => {
+      if (request.url().endsWith("/runs/stream")) streamCalled = true;
+    });
+    await page.goto("/workspace/chats/new");
+    const editor = await chooseResearchPromptWithReference(page);
+    await editor.press("Enter");
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
+    await editor.press("ArrowRight");
+    await editor.press("ArrowRight");
+    await editor.press("Backspace");
+    await editor.press("Backspace");
+    await expect(editor).toContainText("[topic and");
+
+    await pressEditingShortcut(editor, "undo");
+    await expect(editor).toContainText("[topic], and");
+    await editor.press("Enter");
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
+    expect(streamCalled).toBe(false);
+  });
+
+  test("restores the original inline field after undoing a replacement grouped with typing", async ({
+    page,
+  }) => {
+    await page.goto("/workspace/chats/new");
+    const editor = await chooseResearchPromptWithReference(page);
+    await editor.press("Enter");
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
+    await page.keyboard.type("[topic] details");
+    await expect(editor).toContainText("[topic] details,");
+
+    await pressEditingShortcut(editor, "undo");
+    await expect(editor).toContainText(RESEARCH_PROMPT);
+    await pressEditingShortcut(editor, "end");
+    await editor.press("Enter");
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
+
+    await pressEditingShortcut(editor, "redo");
+    const message = await sendComposerMessage(page, editor);
+    expect(textFromMessageContent(message.content)).toBe(
+      `@data-analysis ${RESEARCH_PROMPT.replace("[topic]", "[topic] details")}`,
+    );
+  });
+
+  test("keeps an unfinished field when dragging it within the inline editor", async ({
+    page,
+  }) => {
+    let streamCalls = 0;
+    page.on("request", (request) => {
+      if (request.url().endsWith("/runs/stream")) streamCalls++;
+    });
+    await page.goto("/workspace/chats/new");
+    const editor = await chooseResearchPromptWithReference(page);
+    await editor.press("Enter");
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
+    const { source, destination } = await editor.evaluate((element) => {
+      element.addEventListener(
+        "dragstart",
+        () => element.setAttribute("data-test-drag-started", "true"),
+        { once: true },
+      );
+      const selection = window.getSelection()!.getRangeAt(0);
+      const field = selection.getBoundingClientRect();
+      const lastCharacter = selection.cloneRange();
+      lastCharacter.selectNodeContents(element);
+      const text = element.lastChild!;
+      lastCharacter.setStart(text, text.textContent!.length - 1);
+      const end = lastCharacter.getBoundingClientRect();
+      return {
+        source: { x: field.x + field.width / 2, y: field.y + field.height / 2 },
+        destination: { x: end.right + 2, y: end.y + end.height / 2 },
+      };
+    });
+    await page.mouse.move(source.x, source.y);
+    await page.mouse.down();
+    try {
+      // macOS Chromium needs a press before starting a native text drag.
+      if (isMac) await page.waitForTimeout(250);
+      await page.mouse.move(destination.x, destination.y, { steps: 18 });
+      await page.mouse.move(destination.x + 1, destination.y);
+      await expect(editor).toHaveAttribute("data-test-drag-started", "true");
+    } finally {
+      await page.mouse.up();
+    }
+    await expect(editor).toContainText(/findings\.\s*\[topic\]\s*$/);
+    await expect(editor).not.toContainText("research on [topic],");
+
+    await pressEditingShortcut(editor, "end");
+    await editor.press("Enter");
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
+    expect(streamCalls).toBe(0);
+  });
+
+  test("keeps a manual field sendable after undoing an unrelated edit", async ({
+    page,
+  }) => {
+    await page.goto("/workspace/chats/new");
+    const textarea = await chooseResearchPrompt(page);
+    const start = RESEARCH_PROMPT.indexOf("[topic]");
+    await selectTextareaRange(textarea, start, start + "[topic]".length);
+    await page.keyboard.insertText("gardening");
+    await selectTextareaRange(textarea, start, start + "gardening".length);
+    await page.keyboard.insertText("[topic]");
+
+    await pressEditingShortcut(textarea, "end");
+    await page.keyboard.insertText(" Include sources.");
+    await pressEditingShortcut(textarea, "undo");
+    await expect(textarea).toHaveValue(RESEARCH_PROMPT);
+
+    const message = await sendComposerMessage(page, textarea);
+    expect(textFromMessageContent(message.content)).toBe(RESEARCH_PROMPT);
+  });
+
+  for (const replacement of ["[topic] details", "details [topic]"]) {
+    test(`keeps a longer manual replacement sendable after redo (${replacement})`, async ({
+      page,
+    }) => {
+      await page.goto("/workspace/chats/new");
+      const textarea = await chooseResearchPrompt(page);
+      const start = RESEARCH_PROMPT.indexOf("[topic]");
+      const filled = RESEARCH_PROMPT.replace("[topic]", replacement);
+      await selectTextareaRange(textarea, start, start + "[topic]".length);
+      await page.keyboard.insertText(replacement);
+      await expect(textarea).toHaveValue(filled);
+
+      await pressEditingShortcut(textarea, "undo");
+      await expect(textarea).toHaveValue(RESEARCH_PROMPT);
+      await textarea.press("Enter");
+      await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
+
+      await pressEditingShortcut(textarea, "redo");
+      await expect(textarea).toHaveValue(filled);
+      const message = await sendComposerMessage(page, textarea);
+      expect(textFromMessageContent(message.content)).toBe(filled);
+    });
+  }
+
+  test("sends an identical manual field after undoing and redoing multiple edits", async ({
+    page,
+  }) => {
+    await page.goto("/workspace/chats/new");
+    const textarea = await chooseResearchPrompt(page);
+    const field = "[topic]";
+    const start = RESEARCH_PROMPT.indexOf(field);
+    await expect
+      .poll(() => textareaSelection(textarea))
+      .toEqual([start, start + field.length]);
+
+    const prefix = "Please: ";
+    const draft = prefix + RESEARCH_PROMPT;
+    await pressEditingShortcut(textarea, "start");
+    await page.keyboard.insertText(prefix);
+    await expect(textarea).toHaveValue(draft);
+    await selectTextareaRange(
+      textarea,
+      prefix.length + start,
+      prefix.length + start + field.length,
+    );
+    await page.keyboard.insertText(field);
+    await pressEditingShortcut(textarea, "end");
+    await pressEditingShortcut(textarea, "undo");
+    await textarea.press("Enter");
+    await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
+
+    await pressEditingShortcut(textarea, "undo");
+    await expect(textarea).toHaveValue(RESEARCH_PROMPT);
+    await pressEditingShortcut(textarea, "redo");
+    await expect(textarea).toHaveValue(draft);
+    await pressEditingShortcut(textarea, "end");
+    await pressEditingShortcut(textarea, "redo");
+    const message = await sendComposerMessage(page, textarea);
+    expect(textFromMessageContent(message.content)).toBe(draft);
   });
 
   test("slash skill command is submitted as normal chat text", async ({

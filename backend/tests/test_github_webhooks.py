@@ -95,19 +95,29 @@ def _stub_channel_service(monkeypatch: pytest.MonkeyPatch):
 # ---------------------------------------------------------------------------
 
 
-def test_ping_event_returns_200(client: TestClient) -> None:
+@pytest.mark.parametrize("valid_signature", [True, False], ids=["accepted", "rejected"])
+def test_ping_diagnostics_keep_the_delivery_id_without_logging_credentials(client: TestClient, caplog, valid_signature: bool) -> None:
     body = json.dumps({"zen": "Practicality beats purity.", "hook": {"id": 42}}).encode()
+    signature = _signature(body, SECRET if valid_signature else "other-fixture-key")
+    caplog.set_level("INFO", logger=github_webhooks.__name__)
     response = client.post(
         "/api/webhooks/github",
         content=body,
         headers={
             "X-GitHub-Event": "ping",
             "X-GitHub-Delivery": DELIVERY_ID,
-            "X-Hub-Signature-256": _signature(body),
+            "X-Hub-Signature-256": signature,
             "Content-Type": "application/json",
+            "Authorization": "Bearer synthetic-header-value",
+            "Cookie": "session=synthetic-cookie-value",
         },
     )
 
+    assert DELIVERY_ID in caplog.text
+    assert all(secret not in caplog.text for secret in (signature, "synthetic-header-value", "synthetic-cookie-value"))
+    if not valid_signature:
+        assert response.status_code == 401
+        return
     assert response.status_code == 200
     payload = response.json()
     # The dispatch key is populated even when no agents match — its value
@@ -292,23 +302,6 @@ def test_malformed_signature_returns_401(client: TestClient) -> None:
             "X-GitHub-Event": "ping",
             "X-GitHub-Delivery": DELIVERY_ID,
             "X-Hub-Signature-256": "not-a-valid-format",
-        },
-    )
-
-    assert response.status_code == 401
-
-
-def test_signature_mismatch_returns_401(client: TestClient) -> None:
-    body = b'{"zen": "x"}'
-    # Sign with a different secret.
-    bad_sig = _signature(body, secret="wrong-secret")
-    response = client.post(
-        "/api/webhooks/github",
-        content=body,
-        headers={
-            "X-GitHub-Event": "ping",
-            "X-GitHub-Delivery": DELIVERY_ID,
-            "X-Hub-Signature-256": bad_sig,
         },
     )
 
@@ -501,6 +494,22 @@ def test_invalid_json_body_returns_400(client: TestClient) -> None:
         },
     )
 
+    assert response.status_code == 400
+    assert "Invalid JSON" in response.json()["detail"]
+
+
+def test_non_object_json_body_returns_400(client: TestClient) -> None:
+    body = b"[1, 2, 3]"
+    response = client.post(
+        "/api/webhooks/github",
+        content=body,
+        headers={
+            "X-GitHub-Event": "issue_comment",
+            "X-GitHub-Delivery": DELIVERY_ID,
+            "X-Hub-Signature-256": _signature(body),
+            "Content-Type": "application/json",
+        },
+    )
     assert response.status_code == 400
     assert "Invalid JSON" in response.json()["detail"]
 
@@ -909,3 +918,97 @@ def test_summarise_event_unknown_event_falls_back() -> None:
     result = github_webhooks._summarise_event("deployment_status", {"action": "success", "repository": {"full_name": "a/b"}})
     assert "deployment_status" in result
     assert "success" in result
+
+
+def test_webhook_issue_comment_blocks_external_mention_and_allows_owner(
+    client: TestClient,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    _stub_channel_service,
+) -> None:
+    import yaml
+
+    from app.gateway.github.registry import _invalidate_cache
+    from deerflow.config import paths as paths_module
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr(paths_module, "_paths", None)
+    _invalidate_cache()
+
+    agent_dir = tmp_path / "users" / "repo-owner" / "agents" / "reviewer"
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    (agent_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "reviewer",
+                "github": {
+                    "bot_login": "deerflow-bot",
+                    "bindings": [
+                        {
+                            "repo": "acme/public-repo",
+                            "triggers": {"issue_comment": {"require_mention": True}},
+                        }
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    external_body = json.dumps(
+        {
+            "action": "created",
+            "issue": {"number": 9},
+            "comment": {
+                "body": "@deerflow-bot run command",
+                "user": {"login": "stranger"},
+                "author_association": "NONE",
+            },
+            "repository": {"full_name": "acme/public-repo"},
+            "sender": {"login": "stranger"},
+        }
+    ).encode()
+    external_resp = client.post(
+        "/api/webhooks/github",
+        content=external_body,
+        headers={
+            "X-GitHub-Event": "issue_comment",
+            "X-GitHub-Delivery": "del-external-1",
+            "X-Hub-Signature-256": _signature(external_body),
+            "Content-Type": "application/json",
+        },
+    )
+    assert external_resp.status_code == 200
+    external_dispatch = external_resp.json()["dispatch"]
+    assert external_dispatch["matched_agents"] == ["reviewer"]
+    assert external_dispatch["fired_agents"] == []
+    assert "unauthorized_author" in external_dispatch["skipped"][0]["reason"]
+    assert _stub_channel_service.bus.inbound_queue.empty()
+
+    owner_body = json.dumps(
+        {
+            "action": "created",
+            "issue": {"number": 9},
+            "comment": {
+                "body": "@deerflow-bot summarize this issue",
+                "user": {"login": "repo-owner"},
+                "author_association": "OWNER",
+            },
+            "repository": {"full_name": "acme/public-repo"},
+            "sender": {"login": "repo-owner"},
+        }
+    ).encode()
+    owner_resp = client.post(
+        "/api/webhooks/github",
+        content=owner_body,
+        headers={
+            "X-GitHub-Event": "issue_comment",
+            "X-GitHub-Delivery": "del-owner-1",
+            "X-Hub-Signature-256": _signature(owner_body),
+            "Content-Type": "application/json",
+        },
+    )
+    assert owner_resp.status_code == 200
+    owner_dispatch = owner_resp.json()["dispatch"]
+    assert owner_dispatch["fired_agents"] == ["reviewer"]
+    assert not _stub_channel_service.bus.inbound_queue.empty()

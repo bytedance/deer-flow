@@ -152,6 +152,8 @@ sequenceDiagram
 
 ### 有界历史与 `gap` 恢复
 
+内存 bridge 的事件 ID 在同一个 run 内按发布顺序递增。系统时钟回拨时，时间戳分量使用该 run 最近一次发布的时间戳，序号继续递增。
+
 `Last-Event-ID` 只保证在保留窗口内完整重放，不代表无限历史。有效游标仍在窗口内时，bridge 从该 ID 的下一条事件正常恢复；有效游标已经被 `queue_maxsize` 裁剪，或在线消费者慢到落后水位线时，Gateway 会在任何部分重放之前发送：
 
 ```text
@@ -161,6 +163,8 @@ data: {"code":"stream_replay_gap","run_id":"...","requested_event_id":"...","ear
 ```
 
 `gap` 帧没有 SSE `id:`，后面也没有正常 `end`；当前订阅随即关闭。它是恢复边界而不是客户端断开，因此不会触发 `on_disconnect=cancel`。`earliest_available_event_id` 与 `latest_available_event_id` 在缓冲区无保留事件时为 `null`。客户端必须丢弃不再可信的瞬时状态，重新读取 thread checkpoint 和持久化 run-event/message history，再以 `latest_available_event_id` 为游标跟随新事件（若缓冲区为空即 `latest_available_event_id` 为 `null`，则不带游标重新加入流）。DeerFlow Web UI 自动执行此流程并最多连续恢复五次。
+
+内存桥收到格式有效的重连游标时，如果对应的流已经清理，也会返回两端 ID 均为 `null` 的 `gap`，不为这次重连创建空流。对于已结束的运行，Gateway 的 `GET /stream` 和 `GET /join` 也遵循此规则。不带游标的普通观察请求仍收到 `end`。
 
 Redis 对无游标、空 stream 上已经建立的阻塞等待也遵循相同契约：第一次 `XREAD` 唤醒的数据在交付前仍是 provisional baseline，bridge 会用下一次事务快照确认其尾 ID 仍在保留窗口。若生产者已经裁剪了该基线，订阅直接返回 `requested_event_id: null` 的 `gap`，不会先交付 retained tail。这个检查有明确的性能代价：每轮订阅需要一个包含 `XRANGE`、`XREVRANGE`、非阻塞 `XREAD` 的事务快照；空闲时还需要单独的阻塞 `XREAD` 来唤醒。
 

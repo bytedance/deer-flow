@@ -8,7 +8,9 @@ messages, the tool-boundary allowlist, and the pinned detector registry.
 
 import random
 import re
-import time
+from statistics import median
+from time import process_time
+from timeit import Timer
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -160,20 +162,19 @@ class TestDetectors:
         ],
     )
     def test_redaction_stays_linear_on_whitespace_free_text(self, make_payload):
-        # The email scan was quadratic in the longest local-part run: 100 KB
-        # of hex took ~6 s on the event loop, on every model call. Assert the
-        # shape, not an absolute budget (see test_skill_review_core.py): the
-        # quadratic path takes ~4x per doubling, the linear one ~2x.
-        def timed(payload):
-            def once():
-                started = time.perf_counter()
-                redact_text(payload, _PII_CFG)
-                return time.perf_counter() - started
+        # The quadratic email scan took ~6 s for 100 KB of hex. Doubling the
+        # input takes ~4x as much work for that scan and ~2x for a linear scan.
+        def redaction_timer(size):
+            payload = make_payload(size)
+            return Timer(lambda: redact_text(payload, _PII_CFG), timer=process_time)
 
-            return min(once() for _ in range(5))
-
-        small_elapsed = timed(make_payload(32768))
-        large_elapsed = timed(make_payload(65536))
+        small_timer = redaction_timer(32768)
+        large_timer = redaction_timer(65536)
+        # CPU time excludes runner pauses. Calibrate the batch size above the
+        # clock's resolution and sample both sizes together to limit drift.
+        repeats, _ = small_timer.autorange()
+        samples = [(small_timer.timeit(repeats), large_timer.timeit(repeats)) for _ in range(3)]
+        small_elapsed, large_elapsed = (median(times) / repeats for times in zip(*samples))
 
         assert small_elapsed < 1.0, f"redaction took {small_elapsed:.2f}s"
         assert large_elapsed / small_elapsed < 3, f"redaction looks superlinear: 32K took {small_elapsed:.4f}s, 64K took {large_elapsed:.4f}s"
@@ -737,16 +738,18 @@ class TestRedactTextSharedSeam:
 
 
 class _StateRequest:
-    """Duck-typed ModelRequest carrying .state, .messages and .override()."""
+    """Duck-typed ModelRequest carrying .state, .messages, .runtime and .override()."""
 
     def __init__(self, state, messages):
         self.state = state
         self.messages = list(messages)
+        self.runtime = None
 
     def override(self, **kwargs):
         copy = object.__new__(type(self))
         copy.state = kwargs.get("state", self.state)
         copy.messages = kwargs.get("messages", self.messages)
+        copy.runtime = kwargs.get("runtime", self.runtime)
         return copy
 
 
@@ -756,25 +759,28 @@ class TestDurableContextReinjection:
 
         return DurableContextMiddleware(pii_redaction_config=config)
 
+    @staticmethod
+    def _data_block(prepared):
+        return next(message.content for message in prepared.messages if (getattr(message, "additional_kwargs", None) or {}).get("durable_context_data"))
+
     def test_reinjected_summary_redacted(self):
         mw = self._make_dc(PiiRedactionConfig(enabled=True, token_secret=_TOKEN_SECRET))
         request = _StateRequest({"summary_text": "summary of alice@example.com"}, [HumanMessage("hi")])
-        final = mw._inject(request)
-        # insert_after_leading_system_messages puts the injected pair up front:
-        # [authority SystemMessage, durable-context data block, original…].
-        block = final.messages[1].content
+        prepared, _pending = mw._prepare_request(request)[:2]
+        block = self._data_block(prepared)
         assert EMAIL_ALICE in block and "alice@example.com" not in block
 
     def test_reinjected_summary_untouched_without_config(self):
         mw = self._make_dc(None)
         request = _StateRequest({"summary_text": "summary of alice@example.com"}, [HumanMessage("hi")])
-        final = mw._inject(request)
-        assert "alice@example.com" in final.messages[1].content
+        prepared, _pending = mw._prepare_request(request)[:2]
+        assert "alice@example.com" in self._data_block(prepared)
 
     def test_reinjected_goal_redacted(self):
         mw = self._make_dc(PiiRedactionConfig(enabled=True, token_secret=_TOKEN_SECRET))
         request = _StateRequest({"goal": {"status": "active", "objective": "email the report to alice@example.com"}}, [HumanMessage("hi")])
-        block = mw._inject(request).messages[1].content
+        prepared, _pending = mw._prepare_request(request)[:2]
+        block = self._data_block(prepared)
         assert EMAIL_ALICE in block and "alice@example.com" not in block
 
     def test_policy_declares_pii_gate(self):
@@ -910,7 +916,7 @@ def test_raw_legacy_summary_and_retained_messages_share_request_allocation():
     state = {"summary_text": "Alice alice@example.com"}
     request = _StateRequest(state, [HumanMessage(content="Alice alice@example.com; Bob bob@example.com")])
     redacted = PiiRedactionMiddleware(pii)._process_request(request)
-    final = DurableContextMiddleware(pii_redaction_config=pii)._inject(redacted)
+    final, _pending = DurableContextMiddleware(pii_redaction_config=pii)._prepare_request(redacted)[:2]
     text = get_buffer_string(final.messages)
     assert f"Alice {EMAIL_ALICE}" in text and f"Bob {EMAIL_BOB_COM}" in text
     assert "alice@example.com" not in text and "bob@example.com" not in text

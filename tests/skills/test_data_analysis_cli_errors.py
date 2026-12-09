@@ -213,7 +213,7 @@ def test_cli_successful_export_keeps_result(cached_source, tmp_path, suffix):
 
 @pytest.mark.parametrize("args, suffix, diagnostic", FAILURES)
 def test_main_closes_connection_after_rejected_action(
-    analysis, cached_source, tmp_path, monkeypatch, args, suffix, diagnostic
+    analysis, cached_source, tmp_path, monkeypatch, caplog, args, suffix, diagnostic
 ):
     source, _ = cached_source
     connections = []
@@ -239,8 +239,10 @@ def test_main_closes_connection_after_rejected_action(
     )
 
     try:
-        with pytest.raises(SystemExit, match=diagnostic):
+        with pytest.raises(SystemExit) as exc:
             analysis["main"]()
+        assert exc.value.code == 1
+        assert diagnostic in caplog.text
         assert len(connections) == 1
         with pytest.raises(duckdb.ConnectionException, match="closed"):
             connections[0].execute("SELECT 1")

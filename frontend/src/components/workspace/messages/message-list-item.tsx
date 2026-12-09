@@ -45,6 +45,7 @@ import {
   extractContentFromMessage,
   extractReasoningContentFromMessage,
   getMessageCopyData,
+  getMessageEditText,
   parseUploadedFiles,
   stripUploadedFilesTag,
   type FileInMessage,
@@ -183,33 +184,21 @@ export function MessageListItem({
   const { t } = useI18n();
   const editLockedId = useId();
   const isHuman = message.type === "human";
-  // One derivation serves both editing and the toolbar, and only runs when
-  // either consumer can use it: assistant rows never render this toolbar
-  // (the sole call site passes showCopyButton only for non-assistant rows)
-  // and the toolbar stays unrendered while loading — matching the guard the
-  // pre-memo call sat behind instead of deriving for every settled row.
   const copyData = useMemo(
-    () =>
-      isHuman || (!isLoading && showCopyButton)
-        ? (getMessageCopyData(message) ?? "")
-        : "",
-    [isHuman, isLoading, showCopyButton, message],
+    () => (!isLoading && showCopyButton ? getMessageCopyData(message) : ""),
+    [isLoading, showCopyButton, message],
   );
-  const editableText = isHuman ? copyData : "";
   const [isEditing, setIsEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [isSubmittingEdit, setIsSubmittingEdit] = useState(false);
   const trimmedDraft = draft.trim();
   const editSubmitDisabled =
-    isEditPending ||
-    isSubmittingEdit ||
-    trimmedDraft.length === 0 ||
-    trimmedDraft === editableText.trim();
+    isEditPending || isSubmittingEdit || trimmedDraft.length === 0;
 
   const startEditing = useCallback(() => {
-    setDraft(editableText);
+    setDraft(getMessageEditText(message));
     setIsEditing(true);
-  }, [editableText]);
+  }, [message]);
   const cancelEditing = useCallback(() => {
     setIsEditing(false);
     setDraft("");

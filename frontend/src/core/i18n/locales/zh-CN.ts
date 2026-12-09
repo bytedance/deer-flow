@@ -133,7 +133,7 @@ export const zhCN: Translations = {
       "界面和浏览器功能在手动刷新后更新；安装、启停和配置由部署管理员通过配置文件或 CLI 管理。",
     moduleUnavailable: "当前页面加载失败",
     noResults: "没有匹配的扩展。",
-    catalogEntry: "扩展目录",
+    catalogEntry: "可选扩展",
     catalogHint:
       "此条目来自仓库扩展目录；实际安装和启用状态请由部署管理员确认。",
     installationGuide: "查看安装说明",
@@ -153,17 +153,48 @@ export const zhCN: Translations = {
         "此扩展没有独立工作页面。请查看使用说明，了解它在对话或任务中的使用方式。",
       guideHint: "通过使用说明，了解此扩展提供的功能和使用方式。",
       technicalDetails: "技术信息",
+      category: "所属分类",
       package: "安装包",
       namespace: "扩展标识",
       refresh: "刷新扩展",
       refreshHint: "管理员更新扩展后，刷新页面以获取最新状态。",
     },
+    directory: {
+      allCategories: "全部分类",
+      installed: "已安装",
+      installedTitle: "当前环境已安装",
+      installedHint:
+        "由部署管理员安装配置，包含已启用、已停用和异常状态的扩展。",
+      installedEmpty:
+        "当前部署暂未安装任何扩展插件。可浏览下方目录了解可用扩展，或联系管理员按需配置。",
+      installedFilteredEmpty: "当前筛选条件下没有已安装的扩展。",
+      catalogTitle: "可选扩展目录",
+      catalogHint: "按使用场景整理的仓库扩展，可联系部署管理员按需安装启用。",
+      examplesTitle: "开发与演示示例",
+      examplesHint: "面向开发者的接口参考与虚构数据演示，不连接真实业务数据。",
+      openAction: "打开",
+      categories: {
+        orchestration: "协作与编排",
+        knowledge: "知识与检索",
+        workspace: "工作区与内容",
+        governance: "运行与治理",
+        examples: "开发示例",
+        other: "其他扩展",
+      },
+      hints: {
+        orchestration: "多 Agent 协同与可控流程编排",
+        knowledge: "连接外部知识库、管理知识空间与文档入库",
+        workspace: "文件预览、会话搜索、书签与文本写作/分类",
+        governance: "运行复盘、上下文裁剪、内容风控与技能治理",
+        other: "未声明分类的扩展",
+      },
+    },
     catalog: {
       officePreview: bundledCopy("deerflow-extension-office-preview", "zh-CN"),
-      workspaceSearch: {
-        title: "会话全文搜索",
-        description: "检索历史消息正文，并跳转到命中的对话轮次。",
-      },
+      workspaceSearch: bundledCopy(
+        "deerflow-extension-workspace-search",
+        "zh-CN",
+      ),
       agentTeams: bundledCopy("deerflow-extension-agent-teams", "zh-CN"),
       bookmarks: bundledCopy("deerflow-extension-bookmarks", "zh-CN"),
       context: bundledCopy("deerflow-extension-jev-context", "zh-CN"),
@@ -193,6 +224,7 @@ export const zhCN: Translations = {
         "zh-CN",
       ),
       lightrag: bundledCopy("deerflow-extension-lightrag", "zh-CN"),
+      runPostmortem: bundledCopy("deerflow-extension-run-postmortem", "zh-CN"),
       weknora: bundledCopy("deerflow-extension-weknora", "zh-CN"),
       example: bundledCopy("deerflow-extension-example", "zh-CN"),
     },
@@ -207,6 +239,21 @@ export const zhCN: Translations = {
 
   capabilities: {
     toolsAndIntegrations: "工具与集成",
+    mcpConnections: {
+      title: "我的 MCP 连接",
+      action: (action, name) => `${action} ${name}`,
+      disconnect: "断开",
+      reconnect: "重新连接",
+      actionFailed: "无法更改连接，请重试。",
+      loadFailed: "无法加载你的 MCP 连接。",
+      status: {
+        disconnected: "未连接",
+        connected: "已连接",
+        reconnect_required: "重新连接后即可使用此服务器。",
+        removed: "此服务器已停用用户授权。",
+        unavailable: "连接不可用，请联系管理员。",
+      },
+    },
     icon: {
       title: "插件图标",
       upload: "上传插件图标",
@@ -576,16 +623,18 @@ export const zhCN: Translations = {
     inputPolishCancel: "取消优化",
     voiceInputStartLabel: "语音输入",
     voiceInputStopLabel: "停止语音输入",
-    voiceInputStart:
-      "语音输入。DeerFlow 只接收转写文本，音频由浏览器或系统语音服务处理。",
+    voiceInputStart: "录音结束后，将音频发送到已配置的转写服务。",
     voiceInputStop: "停止语音输入",
-    voiceInputListening: "正在聆听... 点击停止语音输入。",
+    voiceInputListening: "正在录音… 结束后可检查文字或润色。",
+    voiceInputStarting: "正在等待麦克风…",
+    voiceInputFinishing: "正在转写音频…",
+    voiceInputCancel: "取消语音输入",
     voiceInputUnsupported:
-      "当前浏览器不支持语音输入。建议使用 Chrome 或 Edge。",
+      "录音需要通过 HTTPS（或 localhost）访问，并使用支持麦克风录音的浏览器。",
     voiceInputPermissionDenied: "麦克风权限被拒绝。请允许麦克风访问后重试。",
     voiceInputMicrophoneUnavailable: "未检测到麦克风。请检查设备输入后重试。",
-    voiceInputUnsupportedLanguage: "当前浏览器不支持该语言的语音输入。",
-    voiceInputNetworkError: "无法连接浏览器语音识别服务。",
+    voiceInputTooLarge: "录音超过大小限制，请缩短录音后重试。",
+    voiceInputUnavailable: "语音输入已停用，草稿已保留。",
     voiceInputNoSpeech: "没有检测到语音，请重试。",
     voiceInputFailed: "语音输入失败，请重试。",
     mode: "模式",
@@ -737,14 +786,15 @@ export const zhCN: Translations = {
       },
     ],
     pleaseWaitStreaming: "请等待当前响应完成。",
+    send: "发送",
     runInputMode: "运行中发送方式",
     queueMode: "排队执行",
     steerMode: "调整当前任务",
     queueModeHelp: "当前任务结束后再执行",
     steerModeHelp: "在下一处可处理的位置调整当前任务",
     runInputSend: "发送补充消息",
-    runInputTextOnly:
-      "运行中请发送纯文字，附件和斜杠命令请等当前任务结束后发送。",
+    runInputTextOnly: "调整当前任务时请发送纯文字。发送附件请选择排队执行。",
+    runInputUnsupported: "请等当前任务结束后再发送引用和斜杠命令。",
     runInputUnavailable:
       "尚未确认消息是否送达，请检查任务状态后重试，输入内容已保留。",
     stopRun: "停止当前任务",
@@ -845,6 +895,13 @@ export const zhCN: Translations = {
     instructionsTooLong: (max) => `指令超过 ${max} 字节上限，请精简后再保存。`,
     instructionsSaved: "已保存",
     instructionsSaveFailed: "保存指令失败",
+    instructionsConflict:
+      "开始编辑后，项目指令已有更新。请查看下方已保存的版本，将需要保留的改动合并进草稿。",
+    instructionsReloadRequired:
+      "开始编辑后，项目指令已有更新。请重新加载已保存的版本后继续。",
+    instructionsReload: "重新加载已保存的指令",
+    instructionsEmpty: "已保存的指令为空。",
+    instructionsReviewed: "我已核对已保存的指令",
     documentsShelf: "文件架",
     documentsShelfHint: "拖放文件到此处即可加入文件架",
     uploadDocuments: "上传",
@@ -889,6 +946,33 @@ export const zhCN: Translations = {
     memorySaveFirst: "请先保存上方的指令修改，再转入记忆。",
     memoryLoadFailed: "无法加载项目记忆。",
     memoryActionFailed: "项目记忆更新失败，请刷新后重试。",
+    ruleTracking: {
+      track: "跟踪为规则",
+      tracked: "已跟踪此规则",
+      history: "已跟踪的规则",
+      pending: "待审核的变更",
+      pendingHint: "确认变更之前，现有规则继续生效。",
+      current: "当前规则",
+      quote: "对话原文",
+      effectiveDate: "生效日期",
+      retirementDate: "撤回日期",
+      replacement: "替换文本",
+      replacementHint:
+        "若要替换规则，请使用上方引用中的原文片段，最多 300 个字符。",
+      replace: "替换规则",
+      withdraw: "仅撤回",
+      ignore: "忽略建议",
+      more: "加载更多规则和变更",
+      unavailable: "源文本已不可用。",
+      active: "生效中",
+      superseded: "已替换",
+      withdrawn: "已撤回",
+      delete: "删除已跟踪的规则",
+      deleteLabel: (content) =>
+        content ? `删除已跟踪的规则：${content}` : "删除源文本不可用的规则",
+      deleteTitle: "要删除这条已跟踪的规则吗？",
+      deleteDescription: "此版本将从项目记忆和历史记录中删除，无法撤销。",
+    },
   },
 
   trash: {
@@ -1600,6 +1684,7 @@ export const zhCN: Translations = {
     branchCreated: "已创建分叉对话",
     branchFailed: "创建分叉对话失败。",
     streamReplayGap: "部分实时更新已过期，已从持久化状态恢复对话。",
+    sandboxBusy: "沙箱暂时不可用，请稍后重试。",
     streamServerError: (status) =>
       `服务暂时不可用（HTTP ${status}），请稍后重试。`,
     outlineLabel: "对话章节",
@@ -1697,7 +1782,19 @@ export const zhCN: Translations = {
     connect: "连接",
     modify: "修改",
     reconnect: "重新连接",
-    disconnect: "断开连接",
+    addConnection: "添加连接",
+    reconnectForNotifications: "重新绑定以接收通知",
+    unlinkMyAccount: "解绑我的账号",
+    accountUnlinked: "账号已解绑",
+    channelAdministration: "渠道管理",
+    disableChannel: "停用整个渠道",
+    disableTitle: (name: string) => `停用“${name}”渠道？`,
+    disableDescription: (name: string) =>
+      `这将停止“${name}”机器人，移除其运行配置，并解绑此服务器上连接到该机器人的所有账号。`,
+    adminSetupRequired: "请联系管理员配置此渠道。",
+    providerListUnavailable: "无法加载渠道列表。",
+    connectionListUnavailable: "无法加载已绑定的账号。",
+    runtimeSaved: "渠道设置已保存",
     connected: "已连接",
     notConnected: "未连接",
     pending: "待完成",
@@ -1780,6 +1877,7 @@ export const zhCN: Translations = {
         /^[A-Za-z0-9]/.test(provider)
           ? `正在等待 ${provider} 中的绑定消息…`
           : `正在等待${provider}中的绑定消息…`,
+      checkConnections: "发送命令后，可在设置中查看已绑定的账号。",
       connected: (provider: string) =>
         /^[A-Za-z0-9]/.test(provider)
           ? `${provider} 已连接`
@@ -1807,7 +1905,6 @@ export const zhCN: Translations = {
       wechat: "通过 DeerFlow Bot 接收微信 iLink 消息。",
       wecom: "通过 DeerFlow AI Bot 接收企业微信消息。",
     },
-    connectedAs: (name: string) => `已连接为 ${name}。`,
     scheduledUpdates: {
       supported: "定时任务通知：已支持，可在通知设置中管理",
       supportedAfterConnect: "定时任务通知：已支持，连接后可管理通知",

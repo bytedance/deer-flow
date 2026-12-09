@@ -8,6 +8,44 @@ Existing-run SSE joins are observation-only on `GET`: supplying
 contract exposes `action` and `wait` only on `POST`; the `GET` operation exposes
 only its path parameters.
 
+## Cancel Actions on a Cancelled Run
+
+Cancel idempotency is scoped to what the request asks for. An
+`action=interrupt` request on any already-cancelled run stays a no-op success
+— including a run whose accepted cancellation was a rollback. A rollback
+retry while that rollback is still finalizing also keeps its acceptance, but
+only while the owning worker can still finish it: once that worker's lease
+has lapsed, a cancelled run is never reclaimed, so the retry returns `409`
+rather than reporting an acceptance nobody can execute. When the serving
+worker can read the durable row and confirm that lease has lapsed, that
+`409` says the accepted rollback's executor is no longer alive; a run
+cancelled without a recorded rollback keeps the distinct "without an
+accepted rollback" detail. A
+`action=rollback` request on a run cancelled without an accepted rollback is
+a different request, not a retry: the pre-run rollback point no longer
+exists, so both `POST /cancel` and the `POST` stream join return `409`
+instead of silently accepting a rollback that would never run.
+
+The success response form depends on whether the serving worker can observe
+the run. On the worker that owns the run, `POST /cancel` returns `202`, or
+`204` with `wait=true` once the worker task has stopped, and the `POST`
+stream join streams the shutdown as SSE. When the request lands on another
+worker and its stream bridge cannot observe the owner's stream, both
+endpoints return an empty `202` instead: the cancellation is accepted, but
+that worker can neither stream the shutdown nor confirm completion, so
+`wait=true` does not block. Read the run record or the thread state to
+observe the outcome in that case.
+
+You can manually restore selected writable fields if you know their pre-run
+values. `POST /api/threads/{thread_id}/state` applies the supplied `values`
+in a new checkpoint. Use `POST /api/threads/{thread_id}/history` for the fields
+it exposes. Older history entries include only limited state, such as the title.
+A manual update to the current head is a partial recovery. Omitted state,
+such as artifact references or extension channels, can still reflect the
+run. The update leaves sandbox files as they are. On delta threads, target
+the current head as described in
+[resume and rollback](../../frontend/src/content/en/harness/checkpoints/resume-and-rollback.mdx).
+
 ## Personal Access Tokens
 
 Non-interactive clients (CI pipelines, scripts, server-to-server integrations)
@@ -24,15 +62,33 @@ Content-Type: application/json
 {}
 ```
 
-Each token runs with its owning user's identity (owner filtering and per-user
-memory keep working), carries a scope set that can only narrow that user's
-permissions, and is admitted only to the thread/run lifecycle routes — every
-other route answers `403` to PAT callers, and a PAT never carries admin
-capability. Tokens can be listed and revoked at any time; revocation is
-immediate. PATs require a database backend (SQLite/PostgreSQL). Full
-reference: [API Reference — Personal Access Tokens](../../backend/docs/API.md#personal-access-tokens).
+Each token uses its owner's identity, and its scopes can narrow the owner's
+permissions. The Gateway admits PATs only to allowlisted routes, including
+thread, run, and project operations. A valid PAT can call
+`GET /api/v1/auth/me` to confirm its identity. PATs require SQLite or
+PostgreSQL. Revocation takes effect on the next request.
+[PAT API reference](../../backend/docs/API.md#personal-access-tokens)
+
+A CI pipeline can deploy agents, schedules, and managed subagents with their
+respective scopes. Set `agents_api.enabled` to `true` in `config.yaml` to use
+the agent management API. The PAT exception for admin operations applies only to
+managed-subagent writes and requires `subagents:write` from an admin token owner.
+[Deployment routes and required scopes](../../backend/docs/API.md#agent-configuration-by-pat)
 
 ## Embedded Python Client
+
+For a named agent, `DeerFlowClient` uses the saved `model` before the global
+default. An explicit constructor or per-call `model_name` takes precedence.
+An empty or removed saved model falls back to the global default, matching the Gateway.
+The agent's `model_settings` sampling overrides apply to the selected model,
+as they do through the Gateway. Call `client.reset_agent()` after editing the
+saved model configuration.
+The saved `reasoning_effort` is also honored. Pass `reasoning_effort="low"`,
+`"medium"`, or `"high"` to `chat()` or `stream()` to override it for one call;
+an explicit `None` uses the model profile's default effort instead. Concurrent
+calls on different threads keep their own effective reasoning effort.
+The [`write_file` budget hint](sandbox.md#sandbox--file-system) reflects the
+effective model's output token limit after agent and thinking-mode overrides.
 
 User messages are framed as untrusted input. Reserved XML-like tags are escaped
 for model context only when present; tag-free URLs and shell commands retain
@@ -52,6 +108,12 @@ delegations: `null` inherits all enabled MCP plugins, `[]` selects none, and
 installation IDs select only those plugins. Call `client.reset_agent()` after
 editing the saved agent configuration to refresh the selection.
 
+The named agent's `tool_groups` also selects configured and extension tools for
+the embedded lead agent and its delegations. `null` inherits all groups, `[]`
+selects no groups, and a list selects those groups. Built-in tools and MCP plugin
+selection retain their own policies. Call `client.reset_agent()` after changing
+the saved group selection.
+
 `DeerFlowClient.stream()` includes `summary_text` in each `values` event. This is the current compacted context summary, or `None` when absent. Consumers can record changes without reading checkpoint internals; repeated snapshots may carry the same summary, and an initial snapshot may already contain one from an earlier turn.
 
 DeerFlow can be used as an embedded Python library without running the full HTTP services. The `DeerFlowClient` provides direct in-process access to all agent and Gateway capabilities, returning the same response schemas as the HTTP Gateway API.
@@ -60,6 +122,27 @@ The HTTP Gateway exposes `DELETE /api/threads/{thread_id}` to remove a thread's
 files, checkpoints, and metadata. If checkpoint deletion fails, the Gateway
 returns 500 and retains the owner record for retry.
 [Thread cleanup API](../../backend/docs/API.md#thread-cleanup)
+
+User-scoped attachment directories distinguish thread ID casing on every filesystem.
+Lowercase IDs keep their directory name. IDs containing uppercase letters use
+`~` followed by the hex-encoded ID. Clients use the original ID in requests and links.
+
+Stop Gateway workers and sandboxes before upgrading. On startup with a persistent database, the Gateway moves
+directories whose spelling and owner match the thread records. It logs and preserves
+unmatched or shared files under `users/<owner>/threads/.attachment-recovery/` for
+manual recovery. The check uses the source filesystem’s case behavior, so perform
+the upgrade before transferring old data to a volume with different case behavior.
+Restart sandboxes after migration to refresh their mounts.
+
+With `database.backend: memory`, the Gateway skips the upgrade because it has no
+persisted ownership records. To migrate these files offline, or for standalone deployments, run the helpers in `deerflow.persistence.thread_meta.directory_upgrade`
+with writers stopped. Use `upgrade_user_thread_root(data_root, rows)` with all original
+`(thread_id, owner)` pairs for a user data volume. For a provisioner hostPath, including
+`THREADS_HOST_PATH`, use `upgrade_thread_bucket(host_path, thread_ids, user_data_only=True)`
+with all thread IDs on the volume. It moves the sandbox’s `user-data` subtree and records completion
+on that volume so later runs leave new attachments in place. If the hostPath also serves
+as the legacy thread root, run the hostPath upgrade before running
+`migrate_user_isolation.py`. The importer skips that tree once the hostPath upgrade begins.
 
 An embedded `DeerFlowClient(config_path="custom/config.yaml")` keeps the process
 config singleton on that file, even after a working-directory change. Later edits
