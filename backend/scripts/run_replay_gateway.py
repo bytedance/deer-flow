@@ -30,6 +30,7 @@ def main() -> int:
     parser.add_argument("--fixture", default=str(_BACKEND / "tests" / "fixtures" / "replay" / "write_read_file.ultra.json"))
     parser.add_argument("--cors", default="http://localhost:3000")
     parser.add_argument("--workspace-search", action="store_true", help="Enable the packaged workspace search provider for full-stack search tests")
+    parser.add_argument("--channel-catalog", action="store_true", help="Register the test-only text channel for the authenticated Settings E2E")
     args = parser.parse_args()
 
     from _replay_fixture import REPLAY_MODEL_BLOCK, build_config_yaml, prepare_hermetic_extras
@@ -37,6 +38,9 @@ def main() -> int:
     home = Path(tempfile.mkdtemp(prefix="replay-gw-"))
     cfg = home / "config.yaml"
     cfg.write_text(build_config_yaml(model_block=REPLAY_MODEL_BLOCK, home=home), encoding="utf-8")
+    if args.channel_catalog:
+        with cfg.open("a", encoding="utf-8") as stream:
+            stream.write("\nchannel_connections:\n  enabled: true\n  catalog-text:\n    enabled: true\n")
     if args.workspace_search:
         sys.path.insert(0, str(_BACKEND.parent / "examples/deerflow-extension-workspace-search"))
         with cfg.open("a", encoding="utf-8") as stream:
@@ -56,6 +60,13 @@ def main() -> int:
     import uvicorn
 
     target: str | object = "app.gateway.app:app"
+    if args.channel_catalog:
+        from support.catalog_channel import mount_replay_channel
+
+        from app.gateway.app import app as gateway_app
+
+        mount_replay_channel(gateway_app)
+        target = gateway_app
     # Test-only: attach the run/message seeder used by the multi-run render-order
     # e2e (#3352). Imported from tests/ and mounted here only — never in the
     # production app. Pass the app object (not the import string) so the extra
