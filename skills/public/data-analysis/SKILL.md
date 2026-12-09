@@ -139,6 +139,11 @@ hold exactly (typically more than 15 significant digits) stops the export before
 the output file is opened. CAST it to `DOUBLE` to accept rounding, or to
 `VARCHAR` to keep every digit as text.
 
+JSON exports write DATE, TIME and TIMESTAMP values as ISO 8601 text and BLOB
+values as hex text, also inside lists, structs and maps. JSON object keys are
+text, so a MAP key that is a date, timestamp, decimal, or blob is written as its
+text form, for example `{"2024-01-02": 1}`.
+
 ### Parameters
 
 | Parameter | Required | Description |

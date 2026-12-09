@@ -209,6 +209,41 @@ def test_json_export_writes_decimals_as_numbers(
 
 
 @pytest.mark.parametrize(
+    "expression, expected",
+    [
+        # Top-level values set the form that nested values must follow.
+        ("TIMESTAMP '2024-01-02 03:04:05'", "2024-01-02T03:04:05"),
+        ("'\\xDE\\xAD'::BLOB", "dead"),
+        ("[TIMESTAMP '2024-01-02 03:04:05']", ["2024-01-02T03:04:05"]),
+        ("{'at': TIMESTAMP '2024-01-02 03:04:05'}", {"at": "2024-01-02T03:04:05"}),
+        (
+            "[{'at': [TIMESTAMP '2024-01-02 03:04:05']}]",
+            [{"at": ["2024-01-02T03:04:05"]}],
+        ),
+        ("['\\xDE\\xAD'::BLOB]", ["dead"]),
+        ("[DATE '2024-01-02', NULL]", ["2024-01-02", None]),
+        ("[TIME '10:11:12']", ["10:11:12"]),
+        ("MAP {'k': TIMESTAMP '2024-01-02 03:04:05'}", {"k": "2024-01-02T03:04:05"}),
+        # JSON object keys are text, whatever type the MAP key has.
+        ("MAP {1: 'one'}", {"1": "one"}),
+        ("MAP {DATE '2024-01-02': 1}", {"2024-01-02": 1}),
+        ("MAP {TIMESTAMP '2024-01-02 03:04:05': 1}", {"2024-01-02T03:04:05": 1}),
+        ("MAP {1.50::DECIMAL(3, 2): 'x'}", {"1.50": "x"}),
+        ("MAP {'\\xDE\\xAD'::BLOB: 1}", {"dead": 1}),
+        ("MAP {'k': 2.50::DECIMAL(10, 2)}", {"k": 2.5}),
+    ],
+)
+def test_json_export_converts_nested_values_like_top_level_values(
+    analysis, tmp_path, expression, expected
+):
+    output = tmp_path / "result.json"
+    with duckdb.connect() as con:
+        analysis["action_query"](con, f"SELECT {expression} AS value", {}, str(output))
+    exported = json.loads(output.read_text(encoding="utf-8"))
+    assert json.dumps(exported) == json.dumps([{"value": expected}])
+
+
+@pytest.mark.parametrize(
     "expression",
     [
         "12345678901234567890.0123456789::DECIMAL(38, 10)",

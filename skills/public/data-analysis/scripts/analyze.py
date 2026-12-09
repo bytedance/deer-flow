@@ -579,6 +579,26 @@ def _json_default(value: object) -> object:
     return str(value)
 
 
+def _json_key(key: object) -> object:
+    """JSON object keys are text; json.dumps already writes str, int, float and bool."""
+    if key is None or isinstance(key, (str, int, float, bool)):
+        return key
+    return str(_json_value(key))
+
+
+def _json_value(value: object) -> object:
+    """Convert a DuckDB value to JSON form at any depth, including MAP keys."""
+    if isinstance(value, dict):
+        return {_json_key(key): _json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_value(item) for item in value]
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    return value
+
+
 def _validate_export_target(output_file: str, input_files: Sequence[str]) -> None:
     if not input_files or not os.path.exists(output_file):
         return
@@ -618,18 +638,9 @@ def _export_results(
                 + ", ".join(repr(name) for name in duplicates)
                 + ". Use SQL aliases (AS) to give each result column a distinct name."
             )
-        records = []
-        for row in rows:
-            record = {}
-            for i, col in enumerate(columns):
-                val = row[i]
-                # Handle non-JSON-serializable types
-                if hasattr(val, "isoformat"):
-                    val = val.isoformat()
-                elif isinstance(val, (bytes, bytearray)):
-                    val = val.hex()
-                record[col] = val
-            records.append(record)
+        records = [
+            {col: _json_value(val) for col, val in zip(columns, row)} for row in rows
+        ]
         # Reject non-JSON numbers, including nested values, before touching the
         # destination so a failed export cannot overwrite an existing result.
         serialized = json.dumps(

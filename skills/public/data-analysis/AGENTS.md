@@ -51,6 +51,10 @@ preserving nulls. Change the XLS cache key when this materialization changes.
   otherwise the export fails before it opens the output file. A string
   fallback would change the JSON type, and a plain float conversion would
   round silently.
+- **JSON export converts nested values with the same rules as top-level ones.**
+  `json.dumps` calls its `default` hook for values but never for object keys,
+  so a MAP key such as a date must be converted before serializing, or the
+  export fails with a `TypeError` traceback.
 - **JSON export rejects duplicate column names** before it opens the output
   file, and tells the caller to add SQL aliases. CSV and Markdown keep
   duplicates.
