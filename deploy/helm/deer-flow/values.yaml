@@ -255,6 +255,98 @@ provisioner:
   #    See `docker/lark-cli-broker/`.
   larkCliBrokerImage: ""
 
+# -- Optional isolated desktop for Computer Use (`computer_use.backend:
+#    remote_cua`). Off by default and nothing is pulled while it is off. When
+#    enabled the chart renders one unprivileged desktop Deployment + Service
+#    and two NetworkPolicies that cannot be turned off: egress allows DNS and
+#    the public internet but blocks cluster-internal ranges, and ingress admits
+#    only the Gateway on `port`. NetworkPolicies need a CNI that enforces them
+#    (Calico, Cilium, ...). Point the Gateway at the Service in `config`:
+#      computer_use:
+#        backend: remote_cua
+#        remote:
+#          base_url: http://<release>-deer-flow-desktop.<namespace>.svc.cluster.local:3211
+#          token: $CUA_ENV_TOKEN
+#          allow_insecure_http: true   # plain in-cluster HTTP; see docs/guide/computer-use.md
+#    Same template as docker/provisioner/desktop.py; see
+#    docs/guide/computer-use.md#kubernetes-desktop-template.
+computerUse:
+  desktop:
+    enabled: false
+    # -- REQUIRED when enabled: an operator-supplied desktop runtime image that
+    #    serves the cua MCP surface (GET /health, POST/DELETE /mcp) on `port`
+    #    and runs as a non-root user. DeerFlow ships no desktop image and never
+    #    defaults to an FSL-1.1-MIT image such as cua-spacesd.
+    image: ""
+    imagePullPolicy: IfNotPresent
+    # -- Port the desktop runtime listens on for MCP-over-HTTP.
+    port: 3211
+    # -- Non-root ids; 0 fails the render.
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    # -- Immutable image filesystem. Every path the runtime writes to must be
+    #    in `writablePaths` (an emptyDir each). Add the image's HOME and any
+    #    X11/D-Bus runtime directory it uses outside these; set false only for
+    #    an image that cannot run read-only.
+    readOnlyRootFilesystem: true
+    writablePaths:
+      - /tmp
+      - /var/tmp
+      - /run
+    # -- sizeLimit of each writable emptyDir (counts against ephemeral-storage).
+    writableSizeLimit: 1Gi
+    # -- Memory-backed /dev/shm for browsers and X servers (counts against the
+    #    memory limit).
+    shmSizeLimit: 1Gi
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+        ephemeral-storage: 1Gi
+      limits:
+        cpu: "2"
+        memory: 4Gi
+        ephemeral-storage: 4Gi
+    # -- Bearer token the desktop requires and the Gateway sends as
+    #    `computer_use.remote.token`. Empty `secretName` reads `secretKey` from
+    #    the provider Secret (`secrets` / `existingSecret`), which the Gateway
+    #    already loads through envFrom, so both share one value. A separate
+    #    Secret also works, but then give the Gateway the same value.
+    token:
+      secretName: ""
+      secretKey: CUA_ENV_TOKEN
+      # -- Environment variable the desktop image reads the token from.
+      envName: CUA_ENV_TOKEN
+    # -- Extra plain env entries for the desktop container (image settings
+    #    such as screen size). Never put secrets here.
+    env: []
+    service:
+      # -- `ClusterIP` keeps the desktop inside the cluster. `NodePort` is only
+      #    for a Gateway outside the cluster; pair it with
+      #    `networkPolicy.ingressCIDRs`.
+      type: ClusterIP
+    networkPolicy:
+      # -- Extra destinations to block on top of the built-in RFC 1918, CGNAT,
+      #    link-local (incl. 169.254.169.254), loopback, fc00::/7, fe80::/10
+      #    and NAT64 (64:ff9b::/96) forms of the IPv4 ranges. Add the cluster Pod and Service CIDRs when
+      #    they are outside those ranges, and any other internal network.
+      extraBlockedCIDRs: []
+      dns:
+        # -- Namespace and labels of the cluster DNS Pods (CoreDNS/kube-dns).
+        namespace: kube-system
+        podSelector:
+          k8s-app: kube-dns
+        # -- Extra DNS server addresses reachable on port 53 only, e.g. a
+        #    NodeLocal DNSCache address such as 169.254.20.10/32.
+        cidrs: []
+      # -- Extra ingress sources (CIDRs) besides the chart's Gateway Pods, for a
+      #    Gateway that runs outside the cluster.
+      ingressCIDRs: []
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+
 # -- PostgreSQL database. Bundled mode (default) deploys a single-instance
 #    postgres StatefulSet; set `enabled: false` to use an external managed DB.
 #    The gateway reads DATABASE_URL from the resolved Secret and config.yaml

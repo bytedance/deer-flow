@@ -58,6 +58,64 @@ Custom agents with an explicit `tool_groups` allowlist must include `computer` t
 - **Shared-desktop state warning**: In multi-user deployments, any login session or application state left inside a remote desktop remains visible to the next conversation that acquires that endpoint unless the operator resets the desktop between sessions. Operators should decide whether to dedicate or reset remote desktops before enabling `remote_cua` for multiple users.
 - **Transport security**: Non-loopback plain `http://` URLs are blocked unless `computer_use.remote.allow_insecure_http: true` is explicitly set for a trusted private network.
 
+#### Kubernetes desktop template
+
+DeerFlow ships an unprivileged Kubernetes template for one `remote_cua` desktop. It ships no desktop image: you supply an image that serves the call surface above on one port and runs as a non-root user. DeerFlow never defaults to an FSL-1.1-MIT image such as `cua-spacesd`. If you use one, you obtain and license it yourself.
+
+The template renders four objects:
+
+| Object | What it enforces |
+| --- | --- |
+| Deployment (1 replica, `Recreate`) | `runAsNonRoot` with a non-zero uid/gid, `allowPrivilegeEscalation: false`, all capabilities dropped, seccomp `RuntimeDefault`, `readOnlyRootFilesystem: true` with an `emptyDir` per writable path and a memory-backed `/dev/shm`, CPU/memory/ephemeral-storage requests and limits, `automountServiceAccountToken: false`, no service links, no host network, PID, IPC or `hostPath` |
+| Service | The desktop's MCP port (default `3211`), `ClusterIP` by default |
+| Egress NetworkPolicy | DNS on port 53 to the cluster DNS Pods, then any public address. Blocks `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16` (including the `169.254.169.254` metadata service), `127.0.0.0/8`, `fc00::/7`, `fe80::/10`, `::1/128`, the same IPv4 ranges under the NAT64 prefix `64:ff9b::/96`, plus any extra CIDRs you configure |
+| Ingress NetworkPolicy | Only the Gateway Pods (or CIDRs you list for an out-of-cluster Gateway), and only on the MCP port |
+
+The NetworkPolicies are always rendered and cannot be disabled, because a browser on the desktop would otherwise reach cluster-internal services and cloud credentials. They take effect only on a CNI that enforces NetworkPolicy, such as Calico or Cilium, so verify that your cluster's CNI enforces them before you rely on the isolation. Add your cluster's Pod and Service CIDRs to the extra blocked list when they lie outside the built-in ranges. Also add the node addresses when they are public, because the desktop could otherwise reach NodePort Services such as the sandbox Pods, and add a custom NAT64 prefix if your IPv6-only cluster uses one. When the nodes run NodeLocal DNSCache, add its address (for example `169.254.20.10/32`) to the DNS CIDRs, because the link-local block covers it otherwise.
+
+The desktop requires a bearer token. Store it under `CUA_ENV_TOKEN` in the Secret the Gateway already loads, so `computer_use.remote.token: $CUA_ENV_TOKEN` and the desktop share one value. The token is injected into the container as `CUA_ENV_TOKEN`; change the variable name if your image reads another one.
+
+**Helm.** Enable `computerUse.desktop` in your values. When the template is enabled, the render fails unless `image` is set and the token is available from `secrets`, `existingSecret` or `computerUse.desktop.token.secretName`:
+
+```yaml
+secrets:
+  CUA_ENV_TOKEN: "<random token>"
+computerUse:
+  desktop:
+    enabled: true
+    image: registry.example.com/my-desktop:1.0   # required, operator-supplied
+    writablePaths: [/tmp, /var/tmp, /run, /home/desktop]   # add the image's HOME
+    networkPolicy:
+      extraBlockedCIDRs: [203.0.113.0/24]   # e.g. a public-range Pod CIDR
+```
+
+`deploy/helm/deer-flow/values.yaml` documents every value, and `helm install` prints the Gateway configuration in its notes.
+
+**Without Helm.** The provisioner image carries the same template as `desktop.py`, configured through `DESKTOP_*` environment variables (documented in `docker/provisioner/README.md`). Run it in the provisioner container, which already has `K8S_NAMESPACE`, then validate the result against the API server before you apply it. `kubectl apply` keeps going after one object fails, so a rejected NetworkPolicy would otherwise leave the desktop running unisolated:
+
+```bash
+docker exec -e DESKTOP_IMAGE=registry.example.com/my-desktop:1.0 \
+  -e DESKTOP_TOKEN_SECRET=deer-flow-desktop-token \
+  deer-flow-provisioner python desktop.py > desktop.yaml
+kubectl apply --dry-run=server -f desktop.yaml && kubectl apply -f desktop.yaml
+```
+
+In this setup the Gateway usually runs in Docker Compose, outside the cluster, so it cannot resolve the in-cluster Service name and its Pods carry no Gateway label. Set `DESKTOP_SERVICE_TYPE=NodePort` and list in `DESKTOP_INGRESS_CIDRS` the source addresses the desktop sees. With the default `externalTrafficPolicy: Cluster` those are node addresses, because kube-proxy rewrites the source. Then point `base_url` at `http://<NODE_HOST>:<nodePort>`.
+
+**Connect the Gateway.** Point `remote_cua` at the Service. The traffic is plain HTTP inside the cluster, and only the Gateway can reach the port, so set `allow_insecure_http: true`. Leave it unset when your image terminates TLS, and use `https://` instead:
+
+```yaml
+computer_use:
+  enabled: true
+  backend: remote_cua
+  remote:
+    base_url: http://<release>-deer-flow-desktop.<namespace>.svc.cluster.local:3211
+    token: $CUA_ENV_TOKEN
+    allow_insecure_http: true
+```
+
+The template runs one desktop, so one conversation can use it at a time and the desktop keeps application state between conversations (see the shared-desktop warning above). Restart the Deployment (`kubectl rollout restart deployment/<name>`) to reset the desktop: the writable paths are `emptyDir` volumes, so a new Pod starts clean.
+
 ### Local host driver (`local_cua_driver`)
 
 `local_cua_driver` drives applications on the Gateway host through the pinned MIT `cua-driver` runtime and is strictly fail-closed:

@@ -1,0 +1,280 @@
+{{- /*
+Optional Computer Use desktop for `computer_use.backend: remote_cua`.
+Mirrors docker/provisioner/desktop.py: keep both renderings in step
+(backend/tests/test_provisioner_desktop.py compares them). The two
+NetworkPolicies are part of the desktop, not an option: without them a browser
+on the desktop could reach cluster-internal services and cloud metadata.
+*/ -}}
+{{- with .Values.computerUse.desktop -}}
+{{- if .enabled -}}
+{{- $root := $ -}}
+{{- $d := . -}}
+{{- if not (and (kindIs "string" $d.image) (trim $d.image)) -}}
+{{- fail "computerUse.desktop.image is required when computerUse.desktop.enabled is true: DeerFlow ships no desktop image. Supply an operator-built desktop runtime image that serves the cua MCP surface (GET /health, POST/DELETE /mcp)." -}}
+{{- end -}}
+{{- range $field := list "runAsUser" "runAsGroup" "fsGroup" -}}
+{{- if lt (int (get $d $field)) 1 -}}
+{{- fail (printf "computerUse.desktop.%s must be a non-zero, non-root id (got %v)" $field (get $d $field)) -}}
+{{- end -}}
+{{- end -}}
+{{- $port := int $d.port -}}
+{{- if or (lt $port 1) (gt $port 65535) -}}
+{{- fail (printf "computerUse.desktop.port must be in [1, 65535] (got %v)" $d.port) -}}
+{{- end -}}
+{{- $seenPaths := dict -}}
+{{- range $path := $d.writablePaths -}}
+{{- if or (not (hasPrefix "/" $path)) (eq $path "/") (hasPrefix "//" $path) (ne (clean $path) $path) -}}
+{{- fail (printf "computerUse.desktop.writablePaths entry %q must be an absolute, normalized, non-root path" $path) -}}
+{{- end -}}
+{{- if eq $path "/dev/shm" -}}
+{{- fail "computerUse.desktop.writablePaths must not list /dev/shm; it is always mounted as a memory-backed volume (computerUse.desktop.shmSizeLimit)" -}}
+{{- end -}}
+{{- if hasKey $seenPaths $path -}}
+{{- fail (printf "computerUse.desktop.writablePaths lists %q twice" $path) -}}
+{{- end -}}
+{{- $_ := set $seenPaths $path true -}}
+{{- end -}}
+{{- /* The bearer token the Gateway sends as computer_use.remote.token. The
+     Gateway reads the provider Secret through envFrom, so storing the token
+     there under CUA_ENV_TOKEN gives both sides the same value. */ -}}
+{{- $tokenSecret := $d.token.secretName -}}
+{{- if not $tokenSecret -}}
+{{- if $root.Values.existingSecret -}}
+{{- $tokenSecret = $root.Values.existingSecret -}}
+{{- else if and $root.Values.secrets (hasKey $root.Values.secrets $d.token.secretKey) -}}
+{{- $tokenSecret = include "deer-flow.providerSecret" $root -}}
+{{- else -}}
+{{- fail (printf "computerUse.desktop needs a bearer token: set secrets.%s (or carry it in existingSecret), or point computerUse.desktop.token.secretName at a Secret with key %s. The Gateway must hold the same value as computer_use.remote.token." $d.token.secretKey $d.token.secretKey) -}}
+{{- end -}}
+{{- end -}}
+{{- $name := printf "%s-desktop" (include "deer-flow.fullname" $root) -}}
+{{- $namespace := include "deer-flow.namespace" $root -}}
+{{- $selector := dict "app.kubernetes.io/name" (include "deer-flow.name" $root) "app.kubernetes.io/instance" $root.Release.Name "app.kubernetes.io/component" "computer-desktop" -}}
+{{- $np := $d.networkPolicy -}}
+{{- $blockedV4 := list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "100.64.0.0/10" "169.254.0.0/16" "127.0.0.0/8" -}}
+{{- /* The last six are the IPv4 ranges above under the NAT64 well-known
+     prefix 64:ff9b::/96, which a NAT64 gateway would translate back. */ -}}
+{{- $blockedV6 := list "fc00::/7" "fe80::/10" "::1/128" "64:ff9b::a00:0/104" "64:ff9b::ac10:0/108" "64:ff9b::c0a8:0/112" "64:ff9b::6440:0/106" "64:ff9b::a9fe:0/112" "64:ff9b::7f00:0/104" -}}
+{{- range $cidr := $np.extraBlockedCIDRs -}}
+{{- if regexMatch "(?i)^(0{0,4}:){1,5}ffff:" $cidr -}}
+{{- fail (printf "computerUse.desktop.networkPolicy.extraBlockedCIDRs entry %q is an IPv4-mapped IPv6 range, which Kubernetes rejects; list the IPv4 range instead" $cidr) -}}
+{{- end -}}
+{{- if contains ":" $cidr -}}
+{{- $blockedV6 = append $blockedV6 $cidr | uniq -}}
+{{- else -}}
+{{- $blockedV4 = append $blockedV4 $cidr | uniq -}}
+{{- end -}}
+{{- end -}}
+{{- if not (and $d.resources $d.resources.requests $d.resources.limits) -}}
+{{- fail "computerUse.desktop.resources needs both requests and limits" -}}
+{{- end -}}
+{{- /* An unset value keeps the root filesystem read-only; only an explicit
+     false relaxes it. */ -}}
+{{- $readOnlyRoot := not (and (kindIs "bool" $d.readOnlyRootFilesystem) (not $d.readOnlyRootFilesystem)) -}}
+{{- if not $np.dns.podSelector -}}
+{{- fail "computerUse.desktop.networkPolicy.dns.podSelector must select the cluster DNS Pods; an empty selector would admit every Pod in the DNS namespace" -}}
+{{- end -}}
+# Egress: DNS to the cluster resolver and the public internet only. Rules are
+# unioned, so the DNS rule is the only way into the blocked ranges below, and
+# only on port 53 to the selected DNS Pods. Requires a CNI that enforces
+# NetworkPolicy (Calico, Cilium, ...); otherwise the desktop is not isolated.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-egress
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "deer-flow.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: computer-desktop
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $selector | nindent 6 }}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $np.dns.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $np.dns.podSelector | nindent 14 }}
+        {{- range $cidr := $np.dns.cidrs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: "0.0.0.0/0"
+            except:
+              {{- toYaml $blockedV4 | nindent 14 }}
+        - ipBlock:
+            cidr: "::/0"
+            except:
+              {{- toYaml $blockedV6 | nindent 14 }}
+---
+# Ingress: only the Gateway, and only on the cua MCP port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-ingress
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "deer-flow.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: computer-desktop
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $selector | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "deer-flow.selectorLabels" $root | nindent 14 }}
+              app.kubernetes.io/component: gateway
+        {{- range $cidr := $np.ingressCIDRs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $port }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "deer-flow.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: computer-desktop
+spec:
+  type: {{ $d.service.type | default "ClusterIP" }}
+  selector:
+    {{- toYaml $selector | nindent 4 }}
+  ports:
+    - name: mcp
+      port: {{ $port }}
+      targetPort: mcp
+      protocol: TCP
+---
+# One replica: a remote_cua endpoint serves one conversation at a time.
+# Recreate keeps a single desktop behind the Service during a rollout. The Pod
+# must never carry `app=deer-flow-sandbox`: the provisioner's orphan sweep
+# deletes every such Pod that no sandbox Service addresses.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "deer-flow.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: computer-desktop
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- toYaml $selector | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- toYaml $selector | nindent 8 }}
+        app: deer-flow-desktop
+    spec:
+      {{- include "deer-flow.imagePullSecrets" $root | nindent 6 }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ int $d.runAsUser }}
+        runAsGroup: {{ int $d.runAsGroup }}
+        fsGroup: {{ int $d.fsGroup }}
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with $d.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $d.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $d.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: desktop
+          image: {{ $d.image | trim | quote }}
+          imagePullPolicy: {{ $d.imagePullPolicy | default "IfNotPresent" }}
+          ports:
+            - name: mcp
+              containerPort: {{ $port }}
+              protocol: TCP
+          env:
+            - name: {{ $d.token.envName }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $tokenSecret | quote }}
+                  key: {{ $d.token.secretKey | quote }}
+            {{- with $d.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: {{ int $d.runAsUser }}
+            runAsGroup: {{ int $d.runAsGroup }}
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: {{ $readOnlyRoot }}
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            tcpSocket:
+              port: mcp
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            tcpSocket:
+              port: mcp
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml $d.resources | nindent 12 }}
+          volumeMounts:
+            {{- range $index, $path := $d.writablePaths }}
+            - name: writable-{{ $index }}
+              mountPath: {{ $path | quote }}
+            {{- end }}
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        {{- range $index, $path := $d.writablePaths }}
+        - name: writable-{{ $index }}
+          emptyDir:
+            sizeLimit: {{ $d.writableSizeLimit | quote }}
+        {{- end }}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ $d.shmSizeLimit | quote }}
+{{- end -}}
+{{- end -}}
