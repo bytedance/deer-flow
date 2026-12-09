@@ -2253,6 +2253,11 @@ class FeishuChannel(Channel):
         elif "content" in content and isinstance(content["content"], list):
             # Handle rich-text messages with a top-level "content" list (e.g., topic groups/posts)
             text_paragraphs: list[str] = []
+            title = content.get("title")
+            if isinstance(title, str):
+                title = title.strip()
+                if title:
+                    text_paragraphs.append(title)
             for paragraph in content["content"]:
                 if isinstance(paragraph, list):
                     paragraph_text_parts: list[str] = []
