@@ -116,37 +116,34 @@ def test_signal_scan_keeps_its_matches(text, expected):
 
 def test_signal_scan_stays_linear_on_long_runs():
     # The scan runs on the event loop before every model call, whether or not
-    # prewarm is enabled. Each input here is at most 200 KB.
+    # prewarm is enabled. A linear scan of these inputs takes well under a
+    # second; restoring any one quadratic pattern takes minutes. The subprocess
+    # deadline sits far from both, so ordinary CI load does not decide the result.
+    blank_run = "\n" * 500_000
     inputs = {
-        "blank lines": ("Please look\n" + "\n" * 100_000 + "thanks", False),
-        "empty spreadsheet rows": ("\t\t\t\n" * 25_000, False),
-        "CRLF blank lines": ("\r\n" * 50_000 + "x", False),
-        "dotted run": ("a." * 100_000, False),
-        "command after blank lines": ("\n" * 100_000 + "  pytest tests", True),
-        "traceback after blank lines": ("\n" * 100_000 + '  File "x.py", line 3', True),
+        "blank lines": ("Please look\n" + blank_run + "thanks", False),
+        "empty spreadsheet rows": ("\t\t\t\n" * 125_000, False),
+        "CRLF blank lines": ("\r\n" * 250_000 + "x", False),
+        "dotted run": ("a." * 500_000, False),
+        "command after blank lines": (blank_run + "  pytest tests", True),
+        "traceback after blank lines": (blank_run + '  File "x.py", line 3', True),
     }
     env = os.environ.copy()
     harness = Path(__file__).resolve().parents[1] / "packages" / "harness"
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(harness), env.get("PYTHONPATH", ""))))
     script = """
-import json, sys, time
+import json, sys
 from langchain_core.messages import HumanMessage
 from deerflow.sandbox.prewarm import should_prewarm_sandbox
-results = {}
-for name, (text, _) in json.load(sys.stdin).items():
-    started = time.perf_counter()
-    found = should_prewarm_sandbox({"messages": [HumanMessage(content=text)]})
-    results[name] = [found, time.perf_counter() - started]
-print(json.dumps(results))
+found = {name: should_prewarm_sandbox({"messages": [HumanMessage(content=text)]}) for name, (text, _) in json.load(sys.stdin).items()}
+print(json.dumps(found))
 """
 
-    # A subprocess deadline stops a quadratic scan instead of hanging the run.
-    result = subprocess.run([sys.executable, "-c", script], input=json.dumps(inputs), env=env, capture_output=True, text=True, timeout=60, check=False)
+    # A quadratic scan runs into this deadline and raises TimeoutExpired.
+    result = subprocess.run([sys.executable, "-c", script], input=json.dumps(inputs), env=env, capture_output=True, text=True, timeout=30, check=False)
 
     assert result.returncode == 0, result.stderr
-    for name, (found, elapsed) in json.loads(result.stdout).items():
-        assert found is inputs[name][1], name
-        assert elapsed < 1.0, (name, elapsed)
+    assert json.loads(result.stdout) == {name: expected for name, (_, expected) in inputs.items()}
 
 
 @pytest.mark.anyio
