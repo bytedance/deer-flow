@@ -375,6 +375,34 @@ describe("ComputerUsePluginSettings", () => {
     expect(screen.queryByText("macOS permissions")).toBeNull();
   });
 
+  it("lists a blocker reported by both registration and readiness once", async () => {
+    const multiProcess = {
+      code: "MULTI_PROCESS",
+      message: "Computer Use sessions are process-local.",
+    };
+    serve([
+      {
+        items: [
+          installation(
+            {},
+            {
+              blockers: [multiProcess, multiProcess],
+              host_install_available: false,
+              host_install_refusal: "MULTI_PROCESS",
+            },
+          ),
+        ],
+        can_manage: true,
+      },
+    ]);
+    renderPanel();
+    expect(
+      await screen.findAllByText(
+        "Computer Use sessions are process-local; run a single Gateway process.",
+      ),
+    ).toHaveLength(1);
+  });
+
   it("falls back to the server message for an unknown blocker code", async () => {
     serve([
       {

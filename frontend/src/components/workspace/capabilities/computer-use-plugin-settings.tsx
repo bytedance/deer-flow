@@ -110,11 +110,17 @@ function Blockers({
   item: CapabilityInstallation;
   copy: ComputerUseCopy;
 }) {
+  // Registration and local-driver readiness can both report MULTI_PROCESS, so
+  // each code is listed once.
   const blockers = status
-    ? status.blockers.map((blocker) => ({
-        key: blocker.code,
-        text: blockerText(blocker, copy),
-      }))
+    ? [
+        ...new Map(
+          status.blockers.map((blocker) => [
+            blocker.code,
+            { key: blocker.code, text: blockerText(blocker, copy) },
+          ]),
+        ).values(),
+      ]
     : item.description
       ? [{ key: "description", text: item.description }]
       : [];
