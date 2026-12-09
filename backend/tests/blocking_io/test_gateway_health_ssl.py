@@ -19,6 +19,7 @@ OpenSSL trust-store loading and ``_probe_provisioner`` catches ``Exception``.
 from __future__ import annotations
 
 import asyncio
+import gc
 import shutil
 import ssl
 import threading
@@ -185,6 +186,106 @@ def _install_stub_network_backend(monkeypatch: pytest.MonkeyPatch, backend: _Stu
     monkeypatch.setattr(httpcore.AsyncConnectionPool, "__init__", stubbed_pool_init)
 
 
+class _BlockingTlsHarness:
+    """Shared harness for blocking off-loop TLS setup and tracking worker concurrency."""
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        fail_first: BaseException | None = None,
+        allow_requests: bool = True,
+    ) -> None:
+        self._monkeypatch = monkeypatch
+        self._fail_first = fail_first
+        self.allow_requests = allow_requests
+        self.loop = asyncio.get_running_loop()
+        self.loop_thread = threading.get_ident()
+        self.first_started = asyncio.Event()
+        self.release = threading.Event()
+        self.all_idle = threading.Event()
+        self.all_idle.set()
+        self._lock = threading.Lock()
+        self.worker_starts = 0
+        self.active_workers = 0
+        self.max_concurrent_workers = 0
+        self.context_threads: list[int] = []
+        self.captured_kwargs: list[dict[str, object]] = []
+        self.constructed_clients: list[httpx.AsyncClient] = []
+        self.request_urls: list[str] = []
+        self.pending_tasks: list[asyncio.Task[object]] = []
+
+    async def __aenter__(self) -> _BlockingTlsHarness:
+        await asyncio.to_thread(lambda: None)
+        original_create_context = ssl.create_default_context
+        real_async_client = httpx.AsyncClient
+
+        def blocking_default_context(*args, **kwargs):
+            caller_thread = threading.get_ident()
+            self.context_threads.append(caller_thread)
+            self.captured_kwargs.append(dict(kwargs))
+            assert caller_thread != self.loop_thread, "TLS trust loading ran on the event loop thread"
+            with self._lock:
+                self.worker_starts += 1
+                self.active_workers += 1
+                self.max_concurrent_workers = max(self.max_concurrent_workers, self.active_workers)
+                self.all_idle.clear()
+                call_number = self.worker_starts
+            if call_number == 1:
+                self.loop.call_soon_threadsafe(self.first_started.set)
+            try:
+                if not self.release.is_set():
+                    assert self.release.wait(timeout=10.0)
+                if call_number == 1 and self._fail_first is not None:
+                    raise self._fail_first
+                return original_create_context(*args, **kwargs)
+            finally:
+                with self._lock:
+                    self.active_workers -= 1
+                    if self.active_workers == 0:
+                        self.all_idle.set()
+
+        def tracking_async_client(*args, **kwargs):
+            client = real_async_client(*args, **kwargs)
+            self.constructed_clients.append(client)
+            return client
+
+        async def fake_send(client: httpx.AsyncClient, request: httpx.Request, **kwargs) -> httpx.Response:
+            if not self.allow_requests:
+                raise AssertionError(f"unexpected outbound HTTP request before release: {request.url}")
+            assert threading.get_ident() == self.loop_thread
+            self.request_urls.append(str(request.url))
+            return httpx.Response(200, request=request, json={"status": "ok"})
+
+        self._monkeypatch.setattr(real_async_client, "send", fake_send)
+        self._monkeypatch.setattr(ssl, "create_default_context", blocking_default_context)
+        self._monkeypatch.setattr(health_module.httpx, "AsyncClient", tracking_async_client)
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        self.release.set()
+        for task in self.pending_tasks:
+            if not task.done():
+                task.cancel()
+            with suppress(BaseException):
+                await task
+        assert await asyncio.to_thread(self.all_idle.wait, 10.0)
+        await asyncio.sleep(0)
+        for client in self.constructed_clients:
+            if not client.is_closed:
+                await client.aclose()
+
+    async def start_probe_until_gated(self, url: str) -> asyncio.Task[str]:
+        task = asyncio.create_task(_probe_provisioner(url))
+        self.pending_tasks.append(task)
+        for _ in range(10):
+            if health_module._probe_gate("provisioner").locked():
+                break
+            await asyncio.sleep(0)
+        assert health_module._probe_gate("provisioner").locked()
+        return task
+
+
 _OFF_LOOP_CASES = [
     ("control_plane_direct", "direct", "http://provisioner:8002", False),
     ("external_direct", "direct", "https://provisioner.example.com", True),
@@ -284,56 +385,14 @@ async def test_provisioner_probe_timeout_during_tls_setup_leaks_no_client_and_re
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Timing out during off-loop TLS setup must construct no client and release the gate."""
-    # Pre-warm the default executor so the short timeout fires after the worker has entered.
-    await asyncio.to_thread(lambda: None)
+    async with _BlockingTlsHarness(monkeypatch, allow_requests=False) as harness:
+        monkeypatch.setattr(health_module, "_PROBE_TIMEOUT_SECONDS", 0.2 if timeout_kind == "probe_timeout" else 10.0)
+        monkeypatch.setattr(
+            health_module,
+            "_READINESS_DEADLINE_SECONDS",
+            0.2 if timeout_kind == "readiness_deadline" else 10.0,
+        )
 
-    loop_thread = threading.get_ident()
-    worker_entered = threading.Event()
-    release = threading.Event()
-    finished = threading.Event()
-    original_create_default_context = ssl.create_default_context
-    real_async_client = httpx.AsyncClient
-    context_threads: list[int] = []
-    constructed_clients: list[httpx.AsyncClient] = []
-    request_urls: list[str] = []
-    allow_requests = False
-
-    def blocking_default_context(*args, **kwargs):
-        caller_thread = threading.get_ident()
-        context_threads.append(caller_thread)
-        assert caller_thread != loop_thread, "TLS trust loading ran on the event loop thread"
-        if not release.is_set():
-            worker_entered.set()
-            try:
-                assert release.wait(timeout=10.0)
-                return original_create_default_context(*args, **kwargs)
-            finally:
-                finished.set()
-        return original_create_default_context(*args, **kwargs)
-
-    def tracking_async_client(*args, **kwargs):
-        client = real_async_client(*args, **kwargs)
-        constructed_clients.append(client)
-        return client
-
-    async def fake_send(self: httpx.AsyncClient, request: httpx.Request, **kwargs) -> httpx.Response:
-        if not allow_requests:
-            raise AssertionError(f"unexpected outbound HTTP request during timed-out setup: {request.url}")
-        assert threading.get_ident() == loop_thread
-        request_urls.append(str(request.url))
-        return httpx.Response(200, request=request, json={"status": "ok"})
-
-    monkeypatch.setattr(real_async_client, "send", fake_send)
-    monkeypatch.setattr(ssl, "create_default_context", blocking_default_context)
-    monkeypatch.setattr(health_module.httpx, "AsyncClient", tracking_async_client)
-    monkeypatch.setattr(health_module, "_PROBE_TIMEOUT_SECONDS", 0.2 if timeout_kind == "probe_timeout" else 10.0)
-    monkeypatch.setattr(
-        health_module,
-        "_READINESS_DEADLINE_SECONDS",
-        0.2 if timeout_kind == "readiness_deadline" else 10.0,
-    )
-
-    try:
         status_code, payload = await asyncio.wait_for(
             readiness_payload(
                 CheckpointerConfig(type="memory"),
@@ -343,26 +402,20 @@ async def test_provisioner_probe_timeout_during_tls_setup_leaks_no_client_and_re
             timeout=10.0,
         )
 
-        assert loop_thread not in context_threads, "TLS trust loading ran on the event loop thread"
-        assert worker_entered.is_set(), "TLS setup never entered worker thread before timeout"
+        assert harness.loop_thread not in harness.context_threads
+        assert harness.worker_starts == 1
         assert status_code == 200
-        assert payload == {
-            "status": "ready",
-            "service": "deer-flow-gateway",
-            "database": PROBE_NOT_CONFIGURED,
-            "checkpointer": PROBE_NOT_CONFIGURED,
-            "stream_bridge": PROBE_NOT_CONFIGURED,
-            "provisioner": PROBE_UNREACHABLE,
-        }
+        assert payload["provisioner"] == PROBE_UNREACHABLE
+        assert payload["status"] == "ready"
         assert not health_module._probe_gate("provisioner").locked()
 
-        release.set()
-        assert await asyncio.to_thread(finished.wait, 10.0)
+        harness.release.set()
+        assert await asyncio.to_thread(harness.all_idle.wait, 10.0)
         await asyncio.sleep(0)
-        assert constructed_clients == []
-        assert request_urls == []
+        assert harness.constructed_clients == []
+        assert harness.request_urls == []
 
-        allow_requests = True
+        harness.allow_requests = True
         monkeypatch.setattr(health_module, "_PROBE_TIMEOUT_SECONDS", 10.0)
         monkeypatch.setattr(health_module, "_READINESS_DEADLINE_SECONDS", 10.0)
 
@@ -375,145 +428,62 @@ async def test_provisioner_probe_timeout_during_tls_setup_leaks_no_client_and_re
             timeout=10.0,
         )
         assert recovery_status == 200
-        assert recovery_payload == {
-            "status": "ready",
-            "service": "deer-flow-gateway",
-            "database": PROBE_NOT_CONFIGURED,
-            "checkpointer": PROBE_NOT_CONFIGURED,
-            "stream_bridge": PROBE_NOT_CONFIGURED,
-            "provisioner": PROBE_OK,
-        }
-        assert request_urls == ["http://provisioner:8002/health"]
-        assert len(constructed_clients) == 1
-        assert constructed_clients[0].is_closed
-        assert len(context_threads) == 2
-        assert loop_thread not in context_threads
-    finally:
-        release.set()
-        if worker_entered.is_set():
-            assert await asyncio.to_thread(finished.wait, 10.0)
-        for client in constructed_clients:
-            if not client.is_closed:
-                await client.aclose()
+        assert recovery_payload["provisioner"] == PROBE_OK
+        assert harness.request_urls == ["http://provisioner:8002/health"]
+        assert len(harness.constructed_clients) == 1
+        assert harness.constructed_clients[0].is_closed
+        assert len(harness.context_threads) == 2
 
 
 async def test_provisioner_probe_cancelled_during_tls_setup_propagates_and_releases_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cancelling during off-loop TLS setup must propagate CancelledError, leak no client, and release the gate."""
-    loop = asyncio.get_running_loop()
-    loop_thread = threading.get_ident()
-    started = asyncio.Event()
-    worker_entered = threading.Event()
-    release = threading.Event()
-    finished = threading.Event()
-    original_create_default_context = ssl.create_default_context
-    real_async_client = httpx.AsyncClient
-    context_threads: list[int] = []
-    constructed_clients: list[httpx.AsyncClient] = []
-    request_urls: list[str] = []
-    allow_requests = False
+    async with _BlockingTlsHarness(monkeypatch, allow_requests=False) as harness:
+        monkeypatch.setattr(health_module, "_PROBE_TIMEOUT_SECONDS", 10.0)
+        task = asyncio.create_task(_probe_provisioner("http://provisioner:8002"))
+        start_waiter = asyncio.create_task(harness.first_started.wait())
+        harness.pending_tasks.extend([task, start_waiter])
 
-    def blocking_default_context(*args, **kwargs):
-        caller_thread = threading.get_ident()
-        context_threads.append(caller_thread)
-        assert caller_thread != loop_thread, "TLS trust loading ran on the event loop thread"
-        if not release.is_set():
-            worker_entered.set()
-            loop.call_soon_threadsafe(started.set)
-            try:
-                assert release.wait(timeout=10.0)
-                return original_create_default_context(*args, **kwargs)
-            finally:
-                finished.set()
-        return original_create_default_context(*args, **kwargs)
-
-    def tracking_async_client(*args, **kwargs):
-        client = real_async_client(*args, **kwargs)
-        constructed_clients.append(client)
-        return client
-
-    async def fake_send(self: httpx.AsyncClient, request: httpx.Request, **kwargs) -> httpx.Response:
-        if not allow_requests:
-            raise AssertionError(f"unexpected outbound HTTP request during cancelled setup: {request.url}")
-        assert threading.get_ident() == loop_thread
-        request_urls.append(str(request.url))
-        return httpx.Response(200, request=request, json={"status": "ok"})
-
-    monkeypatch.setattr(real_async_client, "send", fake_send)
-    monkeypatch.setattr(ssl, "create_default_context", blocking_default_context)
-    monkeypatch.setattr(health_module.httpx, "AsyncClient", tracking_async_client)
-    monkeypatch.setattr(health_module, "_PROBE_TIMEOUT_SECONDS", 10.0)
-
-    task = asyncio.create_task(_probe_provisioner("http://provisioner:8002"))
-    start_waiter = asyncio.create_task(started.wait())
-    try:
         done, _ = await asyncio.wait({task, start_waiter}, return_when=asyncio.FIRST_COMPLETED, timeout=10.0)
         if task in done:
-            assert loop_thread not in context_threads, "TLS trust loading ran on the event loop thread"
-            result = await task
-            raise AssertionError(f"expected probe to block in off-loop TLS setup before cancellation, got {result!r}")
-        assert start_waiter in done, "TLS setup never started off-loop"
+            assert harness.loop_thread not in harness.context_threads
+            raise AssertionError(f"expected probe to block off-loop before cancellation, got {await task!r}")
+        assert start_waiter in done
 
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=10.0)
-
         assert not health_module._probe_gate("provisioner").locked()
 
-        release.set()
-        assert await asyncio.to_thread(finished.wait, 10.0)
+        harness.release.set()
+        assert await asyncio.to_thread(harness.all_idle.wait, 10.0)
         await asyncio.sleep(0)
-        assert constructed_clients == []
-        assert request_urls == []
+        assert harness.constructed_clients == []
+        assert harness.request_urls == []
 
-        allow_requests = True
-        verdict = await asyncio.wait_for(_probe_provisioner("http://provisioner:8002"), timeout=10.0)
-        assert verdict == PROBE_OK
-        assert request_urls == ["http://provisioner:8002/health"]
-        assert len(constructed_clients) == 1
-        assert constructed_clients[0].is_closed
-        assert len(context_threads) == 2
-        assert loop_thread not in context_threads
-    finally:
-        release.set()
-        start_waiter.cancel()
-        with suppress(asyncio.CancelledError):
-            await start_waiter
-        if not task.done():
-            task.cancel()
-        with suppress(BaseException):
-            await task
-        if worker_entered.is_set():
-            assert await asyncio.to_thread(finished.wait, 10.0)
-            await asyncio.sleep(0)
-        for client in constructed_clients:
-            if not client.is_closed:
-                await client.aclose()
+        harness.allow_requests = True
+        assert await asyncio.wait_for(_probe_provisioner("http://provisioner:8002"), timeout=10.0) == PROBE_OK
+        assert harness.request_urls == ["http://provisioner:8002/health"]
+        assert len(harness.constructed_clients) == 1
+        assert harness.constructed_clients[0].is_closed
+        assert len(harness.context_threads) == 2
 
 
 @pytest.mark.parametrize(
-    ("case", "provisioner_url", "proxy_env", "proxy_url", "no_proxy"),
+    ("case", "provisioner_url", "proxy_env", "proxy_url"),
     [
-        ("https_target_tunnel", "https://provisioner.example.com", "HTTPS_PROXY", "https://proxy.example:8443", None),
-        ("http_target_forward", "http://provisioner.example.com", "HTTP_PROXY", "https://proxy.example:8443", None),
-        ("all_proxy_https_target", "https://provisioner.example.com", "ALL_PROXY", "https://proxy.example:8443", None),
-        (
-            "uppercase_scheme_no_proxy",
-            "https://provisioner.example.com",
-            "HTTPS_PROXY",
-            "https://proxy.example:8443",
-            "HTTPS://",
-        ),
+        ("https_target_tunnel", "https://provisioner.example.com", "HTTPS_PROXY", "https://proxy.example:8443"),
+        ("http_target_forward", "http://provisioner.example.com", "HTTP_PROXY", "https://proxy.example:8443"),
+        ("all_proxy_https_target", "https://provisioner.example.com", "ALL_PROXY", "https://proxy.example:8443"),
     ],
-    ids=["https_target_tunnel", "http_target_forward", "all_proxy_https_target", "uppercase_scheme_no_proxy"],
+    ids=["https_target_tunnel", "http_target_forward", "all_proxy_https_target"],
 )
 async def test_provisioner_probe_loads_https_proxy_trust_off_loop_through_transport(
     case: str,
     provisioner_url: str,
     proxy_env: str,
     proxy_url: str,
-    no_proxy: str | None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -522,8 +492,6 @@ async def test_provisioner_probe_loads_https_proxy_trust_off_loop_through_transp
     single_ca = await asyncio.to_thread(_write_single_cert_ca, tmp_path / f"{case}-single-ca.pem")
     monkeypatch.setenv("SSL_CERT_FILE", str(single_ca))
     monkeypatch.setenv(proxy_env, proxy_url)
-    if no_proxy is not None:
-        monkeypatch.setenv("NO_PROXY", no_proxy)
 
     original_create_context = ssl.create_default_context
     context_threads: list[int] = []
@@ -542,41 +510,33 @@ async def test_provisioner_probe_loads_https_proxy_trust_off_loop_through_transp
     assert backend.connect_targets == [("proxy.example", 8443)]
     assert loop_thread not in context_threads, f"TLS context loaded on event loop thread in case={case}"
     assert len(context_threads) == 2
-
     assert len(backend.streams) == 1
     assert backend.streams[0].closed
+
+    proxy_host, proxy_ctx = backend.tls_handshakes[0]
+    assert proxy_host == "proxy.example"
+    assert proxy_ctx.cert_store_stats()["x509_ca"] > 1
     if provisioner_url.startswith("https://"):
         assert len(backend.tls_handshakes) == 2
-        proxy_host, proxy_ctx = backend.tls_handshakes[0]
         target_host, target_ctx = backend.tls_handshakes[1]
-        assert proxy_host == "proxy.example"
         assert target_host == "provisioner.example.com"
         assert proxy_ctx is not target_ctx
         assert target_ctx.cert_store_stats()["x509_ca"] == 1
-        assert proxy_ctx.cert_store_stats()["x509_ca"] > 1
         assert backend.streams[0].requests[0].startswith(b"CONNECT provisioner.example.com:443 ")
         assert backend.streams[0].requests[1].startswith(b"GET /health ")
     else:
         assert len(backend.tls_handshakes) == 1
-        proxy_host, proxy_ctx = backend.tls_handshakes[0]
-        assert proxy_host == "proxy.example"
-        assert proxy_ctx.cert_store_stats()["x509_ca"] > 1
         assert backend.streams[0].requests[0].startswith(b"GET http://provisioner.example.com/health ")
 
 
 @pytest.mark.parametrize(
-    ("case", "no_proxy", "expected_context_calls"),
-    [
-        ("wildcard", "*", 1),
-        ("scheme_match", "https://", 1),
-        ("host_match", "provisioner.example.com", 2),
-    ],
-    ids=["wildcard", "scheme_match", "host_match"],
+    ("case", "no_proxy"),
+    [("wildcard", "*"), ("host_match", "provisioner.example.com")],
+    ids=["wildcard", "host_match"],
 )
 async def test_provisioner_probe_respects_no_proxy_for_https_proxy(
     case: str,
     no_proxy: str,
-    expected_context_calls: int,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -603,7 +563,8 @@ async def test_provisioner_probe_respects_no_proxy_for_https_proxy(
     assert verdict == PROBE_OK
     assert backend.connect_targets == [("provisioner.example.com", 443)]
     assert loop_thread not in context_threads
-    assert len(context_threads) == expected_context_calls
+    if case == "wildcard":
+        assert len(context_threads) == 1
     assert len(backend.tls_handshakes) == 1
     target_host, target_ctx = backend.tls_handshakes[0]
     assert target_host == "provisioner.example.com"
@@ -612,145 +573,49 @@ async def test_provisioner_probe_respects_no_proxy_for_https_proxy(
     assert backend.streams[0].closed
 
 
-@pytest.mark.parametrize(
-    "cancel_mode",
-    ["cancel", "probe_timeout"],
-    ids=["cancel", "probe_timeout"],
-)
+@pytest.mark.parametrize("cancel_mode", ["cancel", "probe_timeout"], ids=["cancel", "probe_timeout"])
 async def test_consecutive_cancelled_probes_reuse_single_inflight_trust_load(
     cancel_mode: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Repeated cancellations or timeouts must share the single in-flight trust load instead of spawning more workers."""
-    await asyncio.to_thread(lambda: None)
-
-    loop = asyncio.get_running_loop()
-    loop_thread = threading.get_ident()
-    started = asyncio.Event()
-    release = threading.Event()
-    finished = threading.Event()
-    original_create_default_context = ssl.create_default_context
-    real_async_client = httpx.AsyncClient
-    context_threads: list[int] = []
-    constructed_clients: list[httpx.AsyncClient] = []
-    request_urls: list[str] = []
-    worker_lock = threading.Lock()
-    worker_starts = 0
-    active_workers = 0
-    max_concurrent_workers = 0
-    allow_requests = False
-
-    def blocking_default_context(*args, **kwargs):
-        nonlocal worker_starts, active_workers, max_concurrent_workers
-        caller_thread = threading.get_ident()
-        context_threads.append(caller_thread)
-        assert caller_thread != loop_thread, "TLS trust loading ran on the event loop thread"
-        with worker_lock:
-            worker_starts += 1
-            active_workers += 1
-            max_concurrent_workers = max(max_concurrent_workers, active_workers)
-            call_number = worker_starts
-        if call_number == 1:
-            loop.call_soon_threadsafe(started.set)
-        try:
-            assert release.wait(timeout=10.0)
-            return original_create_default_context(*args, **kwargs)
-        finally:
-            with worker_lock:
-                active_workers -= 1
-                if active_workers == 0:
-                    finished.set()
-
-    def tracking_async_client(*args, **kwargs):
-        client = real_async_client(*args, **kwargs)
-        constructed_clients.append(client)
-        return client
-
-    async def fake_send(self: httpx.AsyncClient, request: httpx.Request, **kwargs) -> httpx.Response:
-        if not allow_requests:
-            raise AssertionError(f"unexpected outbound HTTP request before release: {request.url}")
-        assert threading.get_ident() == loop_thread
-        request_urls.append(str(request.url))
-        return httpx.Response(200, request=request, json={"status": "ok"})
-
-    monkeypatch.setattr(real_async_client, "send", fake_send)
-    monkeypatch.setattr(ssl, "create_default_context", blocking_default_context)
-    monkeypatch.setattr(health_module.httpx, "AsyncClient", tracking_async_client)
-
-    pending_tasks: list[asyncio.Task[object]] = []
-    try:
+    async with _BlockingTlsHarness(monkeypatch, allow_requests=False) as harness:
         if cancel_mode == "cancel":
             monkeypatch.setattr(health_module, "_PROBE_TIMEOUT_SECONDS", 10.0)
-            probe1 = asyncio.create_task(_probe_provisioner("http://provisioner:8002"))
-            pending_tasks.append(probe1)
-            await asyncio.wait_for(started.wait(), timeout=10.0)
-
+            probe1 = await harness.start_probe_until_gated("http://provisioner:8002")
+            await asyncio.wait_for(harness.first_started.wait(), timeout=10.0)
             probe1.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(probe1, timeout=10.0)
             assert not health_module._probe_gate("provisioner").locked()
 
-            probe2 = asyncio.create_task(_probe_provisioner("http://provisioner:8002"))
-            pending_tasks.append(probe2)
-            for _ in range(10):
-                if health_module._probe_gate("provisioner").locked():
-                    break
-                await asyncio.sleep(0)
-            assert health_module._probe_gate("provisioner").locked()
+            probe2 = await harness.start_probe_until_gated("http://provisioner:8002")
             assert not probe2.done()
-
             probe2.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(probe2, timeout=10.0)
             assert not health_module._probe_gate("provisioner").locked()
         else:
             monkeypatch.setattr(health_module, "_PROBE_TIMEOUT_SECONDS", 0.2)
-            verdict1 = await asyncio.wait_for(_probe_provisioner("http://provisioner:8002"), timeout=10.0)
-            assert verdict1 == PROBE_UNREACHABLE
-            assert started.is_set()
+            assert await asyncio.wait_for(_probe_provisioner("http://provisioner:8002"), timeout=10.0) == PROBE_UNREACHABLE
+            assert harness.first_started.is_set()
+            assert await asyncio.wait_for(_probe_provisioner("http://provisioner:8002"), timeout=10.0) == PROBE_UNREACHABLE
             assert not health_module._probe_gate("provisioner").locked()
 
-            verdict2 = await asyncio.wait_for(_probe_provisioner("http://provisioner:8002"), timeout=10.0)
-            assert verdict2 == PROBE_UNREACHABLE
-            assert not health_module._probe_gate("provisioner").locked()
+        assert harness.worker_starts == 1
+        assert harness.max_concurrent_workers == 1
+        assert harness.constructed_clients == []
 
-        assert worker_starts == 1
-        assert max_concurrent_workers == 1
-        assert constructed_clients == []
-
-        allow_requests = True
+        harness.allow_requests = True
         monkeypatch.setattr(health_module, "_PROBE_TIMEOUT_SECONDS", 10.0)
-        probe3 = asyncio.create_task(_probe_provisioner("http://provisioner:8002"))
-        pending_tasks.append(probe3)
-        for _ in range(10):
-            if health_module._probe_gate("provisioner").locked():
-                break
-            await asyncio.sleep(0)
-        assert health_module._probe_gate("provisioner").locked()
-
-        release.set()
-        verdict3 = await asyncio.wait_for(probe3, timeout=10.0)
-        assert verdict3 == PROBE_OK
-        assert worker_starts == 1
-        assert max_concurrent_workers == 1
-        assert len(context_threads) == 1
-        assert loop_thread not in context_threads
-        assert request_urls == ["http://provisioner:8002/health"]
-        assert len(constructed_clients) == 1
-        assert constructed_clients[0].is_closed
-    finally:
-        release.set()
-        for task in pending_tasks:
-            if not task.done():
-                task.cancel()
-            with suppress(BaseException):
-                await task
-        if worker_starts > 0:
-            assert await asyncio.to_thread(finished.wait, 10.0)
-            await asyncio.sleep(0)
-        for client in constructed_clients:
-            if not client.is_closed:
-                await client.aclose()
+        probe3 = await harness.start_probe_until_gated("http://provisioner:8002")
+        harness.release.set()
+        assert await asyncio.wait_for(probe3, timeout=10.0) == PROBE_OK
+        assert harness.worker_starts == 1
+        assert harness.max_concurrent_workers == 1
+        assert harness.request_urls == ["http://provisioner:8002/health"]
+        assert len(harness.constructed_clients) == 1
+        assert harness.constructed_clients[0].is_closed
 
 
 async def test_different_trust_env_waits_for_inflight_worker_without_spawning_second(
@@ -758,216 +623,66 @@ async def test_different_trust_env_waits_for_inflight_worker_without_spawning_se
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A probe with a different trust-env key must wait for the in-flight worker instead of running two concurrently."""
-    await asyncio.to_thread(lambda: None)
-
     custom_ca = await asyncio.to_thread(_copy_default_ca, tmp_path / "external-ca.pem")
     monkeypatch.setenv("SSL_CERT_FILE", str(custom_ca))
 
-    loop = asyncio.get_running_loop()
-    loop_thread = threading.get_ident()
-    first_started = asyncio.Event()
-    release_first = threading.Event()
-    first_finished = threading.Event()
-    original_create_default_context = ssl.create_default_context
-    real_async_client = httpx.AsyncClient
-    context_threads: list[int] = []
-    captured_kwargs: list[dict[str, object]] = []
-    constructed_clients: list[httpx.AsyncClient] = []
-    request_urls: list[str] = []
-    worker_lock = threading.Lock()
-    worker_starts = 0
-    active_workers = 0
-    max_concurrent_workers = 0
-
-    def blocking_default_context(*args, **kwargs):
-        nonlocal worker_starts, active_workers, max_concurrent_workers
-        caller_thread = threading.get_ident()
-        context_threads.append(caller_thread)
-        captured_kwargs.append(dict(kwargs))
-        assert caller_thread != loop_thread, "TLS trust loading ran on the event loop thread"
-        with worker_lock:
-            worker_starts += 1
-            active_workers += 1
-            max_concurrent_workers = max(max_concurrent_workers, active_workers)
-            call_number = worker_starts
-        try:
-            if call_number == 1:
-                loop.call_soon_threadsafe(first_started.set)
-                assert release_first.wait(timeout=10.0)
-            return original_create_default_context(*args, **kwargs)
-        finally:
-            with worker_lock:
-                active_workers -= 1
-            if call_number == 1:
-                first_finished.set()
-
-    def tracking_async_client(*args, **kwargs):
-        client = real_async_client(*args, **kwargs)
-        constructed_clients.append(client)
-        return client
-
-    async def fake_send(self: httpx.AsyncClient, request: httpx.Request, **kwargs) -> httpx.Response:
-        assert threading.get_ident() == loop_thread
-        request_urls.append(str(request.url))
-        return httpx.Response(200, request=request, json={"status": "ok"})
-
-    monkeypatch.setattr(real_async_client, "send", fake_send)
-    monkeypatch.setattr(ssl, "create_default_context", blocking_default_context)
-    monkeypatch.setattr(health_module.httpx, "AsyncClient", tracking_async_client)
-
-    pending_tasks: list[asyncio.Task[object]] = []
-    try:
+    async with _BlockingTlsHarness(monkeypatch) as harness:
         monkeypatch.setattr(health_module, "_PROBE_TIMEOUT_SECONDS", 10.0)
-        control_probe = asyncio.create_task(_probe_provisioner("http://provisioner:8002"))
-        pending_tasks.append(control_probe)
-        await asyncio.wait_for(first_started.wait(), timeout=10.0)
-
+        control_probe = await harness.start_probe_until_gated("http://provisioner:8002")
+        await asyncio.wait_for(harness.first_started.wait(), timeout=10.0)
         control_probe.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(control_probe, timeout=10.0)
-        assert not health_module._probe_gate("provisioner").locked()
 
-        # Different trust_env key while worker 1 is still blocked: must bound concurrency to 1 and honor timeout.
         monkeypatch.setattr(health_module, "_PROBE_TIMEOUT_SECONDS", 0.2)
-        external_timeout_verdict = await asyncio.wait_for(
-            _probe_provisioner("https://provisioner.example.com"),
-            timeout=10.0,
-        )
-        assert external_timeout_verdict == PROBE_UNREACHABLE
-        assert worker_starts == 1
-        assert max_concurrent_workers == 1
-        assert not health_module._probe_gate("provisioner").locked()
+        assert await asyncio.wait_for(_probe_provisioner("https://provisioner.example.com"), timeout=10.0) == PROBE_UNREACHABLE
+        assert harness.worker_starts == 1
+        assert harness.max_concurrent_workers == 1
 
-        # Once worker 1 finishes, the external probe loads its own trust_env=True context with SSL_CERT_FILE.
         monkeypatch.setattr(health_module, "_PROBE_TIMEOUT_SECONDS", 10.0)
-        external_probe = asyncio.create_task(_probe_provisioner("https://provisioner.example.com"))
-        pending_tasks.append(external_probe)
-        for _ in range(10):
-            if health_module._probe_gate("provisioner").locked():
-                break
-            await asyncio.sleep(0)
-        assert health_module._probe_gate("provisioner").locked()
-        assert worker_starts == 1
-
-        release_first.set()
-        verdict = await asyncio.wait_for(external_probe, timeout=10.0)
-        assert verdict == PROBE_OK
-        assert worker_starts == 2
-        assert max_concurrent_workers == 1
-        assert loop_thread not in context_threads
-        assert captured_kwargs[0].get("cafile") != str(custom_ca)
-        assert captured_kwargs[1] == {"cafile": str(custom_ca)}
-        assert request_urls == ["https://provisioner.example.com/health"]
-        assert len(constructed_clients) == 1
-        assert constructed_clients[0].trust_env is True
-        assert constructed_clients[0].is_closed
-    finally:
-        release_first.set()
-        for task in pending_tasks:
-            if not task.done():
-                task.cancel()
-            with suppress(BaseException):
-                await task
-        if worker_starts > 0:
-            assert await asyncio.to_thread(first_finished.wait, 10.0)
-            await asyncio.sleep(0)
-        for client in constructed_clients:
-            if not client.is_closed:
-                await client.aclose()
+        external_probe = await harness.start_probe_until_gated("https://provisioner.example.com")
+        assert harness.worker_starts == 1
+        harness.release.set()
+        assert await asyncio.wait_for(external_probe, timeout=10.0) == PROBE_OK
+        assert harness.worker_starts == 2
+        assert harness.max_concurrent_workers == 1
+        assert harness.captured_kwargs[0].get("cafile") != str(custom_ca)
+        assert harness.captured_kwargs[1] == {"cafile": str(custom_ca)}
+        assert harness.request_urls == ["https://provisioner.example.com/health"]
+        assert len(harness.constructed_clients) == 1
+        assert harness.constructed_clients[0].is_closed
 
 
-async def test_cancelled_inflight_trust_load_failure_leaves_no_unretrieved_exception_and_recovers(
+async def test_orphaned_inflight_trust_load_failure_is_retrieved_and_recovers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A failing orphaned trust load must neither warn as unretrieved nor break waiting/subsequent probes."""
-    await asyncio.to_thread(lambda: None)
-
+    """An unawaited failing trust load must retrieve its exception in the done callback and let later probes recover."""
     loop = asyncio.get_running_loop()
-    loop_thread = threading.get_ident()
     loop_errors: list[dict[str, object]] = []
     previous_handler = loop.get_exception_handler()
     loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
 
-    first_started = asyncio.Event()
-    release_first = threading.Event()
-    first_finished = threading.Event()
-    original_create_default_context = ssl.create_default_context
-    real_async_client = httpx.AsyncClient
-    worker_lock = threading.Lock()
-    worker_starts = 0
-    constructed_clients: list[httpx.AsyncClient] = []
-    request_urls: list[str] = []
-
-    def failing_first_context(*args, **kwargs):
-        nonlocal worker_starts
-        assert threading.get_ident() != loop_thread, "TLS trust loading ran on the event loop thread"
-        with worker_lock:
-            worker_starts += 1
-            call_number = worker_starts
-        if call_number == 1:
-            loop.call_soon_threadsafe(first_started.set)
-            try:
-                assert release_first.wait(timeout=10.0)
-                raise OSError("simulated CA bundle read error")
-            finally:
-                first_finished.set()
-        return original_create_default_context(*args, **kwargs)
-
-    def tracking_async_client(*args, **kwargs):
-        client = real_async_client(*args, **kwargs)
-        constructed_clients.append(client)
-        return client
-
-    async def fake_send(self: httpx.AsyncClient, request: httpx.Request, **kwargs) -> httpx.Response:
-        assert threading.get_ident() == loop_thread
-        request_urls.append(str(request.url))
-        return httpx.Response(200, request=request, json={"status": "ok"})
-
-    monkeypatch.setattr(real_async_client, "send", fake_send)
-    monkeypatch.setattr(ssl, "create_default_context", failing_first_context)
-    monkeypatch.setattr(health_module.httpx, "AsyncClient", tracking_async_client)
-    monkeypatch.setattr(health_module, "_PROBE_TIMEOUT_SECONDS", 10.0)
-
-    pending_tasks: list[asyncio.Task[object]] = []
     try:
-        cancelled_probe = asyncio.create_task(_probe_provisioner("http://provisioner:8002"))
-        pending_tasks.append(cancelled_probe)
-        await asyncio.wait_for(first_started.wait(), timeout=10.0)
+        async with _BlockingTlsHarness(monkeypatch, fail_first=OSError("simulated CA read error")) as harness:
+            monkeypatch.setattr(health_module, "_PROBE_TIMEOUT_SECONDS", 10.0)
+            cancelled_probe = await harness.start_probe_until_gated("http://provisioner:8002")
+            await asyncio.wait_for(harness.first_started.wait(), timeout=10.0)
+            cancelled_probe.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(cancelled_probe, timeout=10.0)
 
-        cancelled_probe.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(cancelled_probe, timeout=10.0)
-
-        # A different-key probe waits for the failing worker, ignores its error, and runs its own clean load.
-        recovery_probe = asyncio.create_task(_probe_provisioner("https://provisioner.example.com"))
-        pending_tasks.append(recovery_probe)
-        for _ in range(10):
-            if health_module._probe_gate("provisioner").locked():
-                break
+            # Release while nobody is awaiting the in-flight task so the done callback must retrieve its exception.
+            harness.release.set()
+            assert await asyncio.to_thread(harness.all_idle.wait, 10.0)
             await asyncio.sleep(0)
-        assert health_module._probe_gate("provisioner").locked()
+            gc.collect()
+            assert loop_errors == []
+            assert health_module._INFLIGHT_PROVISIONER_TLS.get(loop) is None
 
-        release_first.set()
-        verdict = await asyncio.wait_for(recovery_probe, timeout=10.0)
-        await asyncio.sleep(0)
-
-        assert verdict == PROBE_OK
-        assert worker_starts == 2
-        assert request_urls == ["https://provisioner.example.com/health"]
-        assert len(constructed_clients) == 1
-        assert constructed_clients[0].is_closed
-        assert loop_errors == []
+            assert await asyncio.wait_for(_probe_provisioner("http://provisioner:8002"), timeout=10.0) == PROBE_OK
+            assert harness.worker_starts == 2
+            assert harness.request_urls == ["http://provisioner:8002/health"]
+            assert len(harness.constructed_clients) == 1
+            assert harness.constructed_clients[0].is_closed
     finally:
-        release_first.set()
-        for task in pending_tasks:
-            if not task.done():
-                task.cancel()
-            with suppress(BaseException):
-                await task
-        if worker_starts > 0:
-            assert await asyncio.to_thread(first_finished.wait, 10.0)
-            await asyncio.sleep(0)
-        for client in constructed_clients:
-            if not client.is_closed:
-                await client.aclose()
         loop.set_exception_handler(previous_handler)

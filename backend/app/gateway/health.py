@@ -47,8 +47,7 @@ import ssl
 import urllib.request
 import weakref
 from collections.abc import Awaitable
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import httpcore
 import httpx
@@ -330,117 +329,89 @@ _PROVISIONER_TLS_ENV_KEYS = (
 )
 
 
-@dataclass(frozen=True)
-class _ProvisionerTlsState:
-    """Off-loop TLS trust state prepared for one provisioner probe client."""
-
+class _ProvisionerTlsState(NamedTuple):
     verify: ssl.SSLContext
     https_proxies: tuple[tuple[str, str], ...]
     proxy_ssl_context: ssl.SSLContext | None
 
 
-@dataclass(frozen=True)
-class _InFlightTlsLoad:
-    """Single in-flight off-loop TLS trust load bound to one event loop."""
+_InFlightTlsEntry = tuple[tuple[object, ...], asyncio.Task[_ProvisionerTlsState]]
 
-    key: tuple[object, ...]
-    task: asyncio.Task[_ProvisionerTlsState]
-
-
-# At most one off-loop TLS trust load may be in flight per running event loop.
-# Public ``/health/ready`` probes can time out or be cancelled while OpenSSL is
-# still reading CA bundles in ``asyncio.to_thread``; without this bound,
-# repeated cancelled probes would keep releasing the probe gate and spawning
+# Cap in-flight off-loop TLS trust loads to one per running event loop so
+# repeated cancelled/timed-out public ``/health/ready`` probes cannot pile up
 # unbounded worker threads against the default executor.
-_INFLIGHT_PROVISIONER_TLS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _InFlightTlsLoad] = weakref.WeakKeyDictionary()
+_INFLIGHT_PROVISIONER_TLS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _InFlightTlsEntry] = weakref.WeakKeyDictionary()
 
 
 def _https_env_proxies() -> tuple[tuple[str, str], ...]:
-    """Return ``(mount_key, proxy_url)`` pairs for env-configured ``https://`` proxies.
-
-    Mirrors ``httpx._utils.get_environment_proxies()`` for scheme-level proxies
-    so HTTPS proxy transports can carry a prebuilt off-loop
-    ``proxy_ssl_context`` while leaving host-level ``NO_PROXY`` rules to httpx.
-    """
+    """Return ``(mount_key, proxy_url)`` pairs for env-configured ``https://`` proxies."""
     proxy_info = urllib.request.getproxies()
-    no_proxy_hosts = [host.strip() for host in proxy_info.get("no", "").split(",")]
-    if "*" in no_proxy_hosts:
+    no_proxy = [host.strip() for host in proxy_info.get("no", "").split(",")]
+    if "*" in no_proxy:
         return ()
 
-    disabled_schemes = {host for host in no_proxy_hosts if "://" in host}
+    disabled = {host for host in no_proxy if "://" in host}
     proxies: list[tuple[str, str]] = []
     for scheme in ("http", "https", "all"):
-        raw_proxy = proxy_info.get(scheme)
-        if not raw_proxy:
-            continue
+        raw = proxy_info.get(scheme)
         mount_key = f"{scheme}://"
-        if mount_key in disabled_schemes:
+        if not raw or mount_key in disabled:
             continue
-        proxy_url = raw_proxy if "://" in raw_proxy else f"http://{raw_proxy}"
+        proxy_url = raw if "://" in raw else f"http://{raw}"
         if httpx.URL(proxy_url).scheme == "https":
             proxies.append((mount_key, proxy_url))
     return tuple(proxies)
 
 
 def _load_provisioner_tls_state(trust_env: bool) -> _ProvisionerTlsState:
-    """Load target (and, when needed, HTTPS proxy) TLS trust in a worker thread.
+    """Load target and optional HTTPS-proxy TLS trust in a worker thread.
 
-    Target verification uses ``httpx.create_ssl_context(trust_env=trust_env)``,
-    matching ``httpx.AsyncClient(trust_env=trust_env)``. HTTPS proxy transports
-    use ``httpcore.default_ssl_context()``, matching the default trust policy
-    httpcore applies when ``Proxy.ssl_context`` is omitted.
+    Target verification matches ``httpx.AsyncClient(trust_env=trust_env)``,
+    while HTTPS proxy mounts use ``httpcore.default_ssl_context()`` to keep
+    httpcore's default proxy trust policy intact.
     """
     verify = httpx.create_ssl_context(trust_env=trust_env)
     https_proxies = _https_env_proxies() if trust_env else ()
     proxy_ssl_context = httpcore.default_ssl_context() if https_proxies else None
-    return _ProvisionerTlsState(
-        verify=verify,
-        https_proxies=https_proxies,
-        proxy_ssl_context=proxy_ssl_context,
-    )
+    return _ProvisionerTlsState(verify, https_proxies, proxy_ssl_context)
 
 
-def _provisioner_tls_cache_key(trust_env: bool) -> tuple[object, ...]:
-    """Build an in-memory key identifying the effective TLS/proxy env inputs."""
+def _provisioner_tls_key(trust_env: bool) -> tuple[object, ...]:
     if not trust_env:
         return (False, ())
-    env_snapshot = tuple((name, os.environ[name]) for name in _PROVISIONER_TLS_ENV_KEYS if name in os.environ)
-    return (True, env_snapshot)
+    return (True, tuple((name, os.environ[name]) for name in _PROVISIONER_TLS_ENV_KEYS if name in os.environ))
 
 
 async def _acquire_provisioner_tls_state(trust_env: bool) -> _ProvisionerTlsState:
-    """Return off-loop TLS trust state while bounding in-flight loads to one per loop.
+    """Load TLS trust off-loop with at most one in-flight worker per event loop.
 
-    Same-key probes arriving while a previous load is still running join the
-    in-flight task via ``asyncio.shield`` so caller timeouts/cancellations remain
-    immediate without spawning additional worker threads. Different-key probes
-    wait for the single in-flight worker to finish before starting a replacement
-    load. Results are never cached after completion, so fresh probes observe
-    updated CA bundles or environment variables.
+    Same-key probes join the in-flight load via ``asyncio.shield`` so timeouts
+    and cancellations remain immediate; different-key probes wait for the active
+    worker to exit before starting a replacement load. Results are not cached
+    after completion, so fresh probes observe rotated CA bundles or env changes.
     """
     loop = asyncio.get_running_loop()
-
     while True:
-        key = _provisioner_tls_cache_key(trust_env)
+        key = _provisioner_tls_key(trust_env)
         inflight = _INFLIGHT_PROVISIONER_TLS.get(loop)
-        if inflight is not None and not inflight.task.done():
-            if inflight.key == key:
-                return await asyncio.shield(inflight.task)
+        if inflight is not None and not inflight[1].done():
+            if inflight[0] == key:
+                return await asyncio.shield(inflight[1])
             try:
-                await asyncio.shield(inflight.task)
+                await asyncio.shield(inflight[1])
             except Exception:
                 pass
             continue
 
         task: asyncio.Task[_ProvisionerTlsState] = loop.create_task(asyncio.to_thread(_load_provisioner_tls_state, trust_env))
-        entry = _InFlightTlsLoad(key=key, task=task)
+        entry: _InFlightTlsEntry = (key, task)
         _INFLIGHT_PROVISIONER_TLS[loop] = entry
 
         def _clear_inflight(
             done: asyncio.Task[_ProvisionerTlsState],
             *,
             _loop: asyncio.AbstractEventLoop = loop,
-            _entry: _InFlightTlsLoad = entry,
+            _entry: _InFlightTlsEntry = entry,
         ) -> None:
             if _INFLIGHT_PROVISIONER_TLS.get(_loop) is _entry:
                 _INFLIGHT_PROVISIONER_TLS.pop(_loop, None)
