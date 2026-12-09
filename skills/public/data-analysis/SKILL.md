@@ -139,6 +139,13 @@ hold exactly (typically more than 15 significant digits) stops the export before
 the output file is opened. CAST it to `DOUBLE` to accept rounding, or to
 `VARCHAR` to keep every digit as text.
 
+SQL execution errors, missing summary tables, and unsupported export formats also
+exit nonzero and report diagnostics on stderr without overwriting existing output
+files. Unsupported output extensions are rejected before creating parent
+directories. Correct the SQL, table name, or output extension before retrying.
+Successful operations, including valid queries returning zero rows, exit zero and
+keep their normal stdout output.
+
 ### Parameters
 
 | Parameter | Required | Description |

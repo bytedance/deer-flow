@@ -129,8 +129,9 @@ def test_cli_query_failure_leaves_export_parent_untouched(
         tmp_path, input_sources, "SELECT missing_column FROM first", output
     )
 
-    assert "SQL Error:" in completed.stdout
-    assert "Available tables:" in completed.stdout
+    assert completed.returncode == 1
+    assert "SQL Error:" in completed.stderr
+    assert "Available tables:" in completed.stderr
     assert "Results exported" not in completed.stdout
     assert "Traceback" not in completed.stderr
     assert not output.exists()
