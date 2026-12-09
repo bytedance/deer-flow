@@ -279,7 +279,6 @@ def test_before_agent_keeps_the_shared_skill_view_with_an_eager_sandbox_update(m
     assert update == {
         "sandbox": {"sandbox_id": "sync-sandbox"},
         SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("allowed",),
-        SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: None,
     }
 
 
@@ -501,7 +500,7 @@ async def test_fresh_skill_projection_defers_acquire_until_first_tool(monkeypatc
         result = await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)
         # No sandbox is bound yet, but the shared view is checkpointed for a
         # resumed run.
-        assert result == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("allowed",), SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: None}
+        assert result == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("allowed",)}
         assert prepared == [("thread-lazy-policy", "owner-policy")]
         assert provider.thread_ids == []
         assert provider.skill_syncs == []
@@ -540,7 +539,7 @@ async def test_deferred_skill_projection_still_authorizes_first_tool(monkeypatch
     try:
         runtime = Runtime(context=context)
         result = await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)
-        assert result == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: (), SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: None}
+        assert result == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ()}
         tool_runtime = ToolRuntime(state={}, context=context, config={}, stream_writer=lambda _: None, tools=[], tool_call_id="tool-1", store=None)
         with pytest.raises(SandboxAuthorizationError, match="denied at first tool"):
             if async_hook:

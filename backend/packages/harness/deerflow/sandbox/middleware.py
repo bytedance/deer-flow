@@ -179,10 +179,12 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         revision_json = revision.to_json() if revision is not None else None
         if shared_view is None and state.get(SHARED_THREAD_SKILL_VIEW_STATE_KEY) is None and state.get(SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY) is None:
             return None
-        return {
-            SHARED_THREAD_SKILL_VIEW_STATE_KEY: shared_view,
-            SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: revision_json,
-        }
+        update = {SHARED_THREAD_SKILL_VIEW_STATE_KEY: shared_view}
+        # Only carry the revision key when there is one to record or the state already has one to
+        # clear; a run that never had a revision keeps the exact update it had before.
+        if revision_json is not None or SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY in state:
+            update[SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY] = revision_json
+        return update
 
     @staticmethod
     def _merge_state_update(update: dict | None, shared_view_update: dict | None) -> dict | None:
