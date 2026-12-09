@@ -94,6 +94,22 @@ That prompt is intended for coding agents. It tells the agent to clone the repo 
 
 ## Quick Start
 
+> **Local hardening:** Docker gateway and LangGraph services run as the
+> unprivileged `deerflow` UID with a read-only root filesystem. They do not
+> receive the host Docker socket, provider credential homes, or the repository
+> `.env`; native cloud providers and Docker-backed sandboxing therefore remain
+> disabled until isolated workers/provisioners are configured. The default
+> nginx host publication is loopback-only.
+>
+> **Private local-LLM bridge:** only the DeerFlow `gateway` and `langgraph`
+> containers receive the bridge credential, as a read-only Compose secret from
+> the credential-aware launcher. The model factory accepts that credential only
+> from `/run/credentials/deerflow-local-llm/bridge-token` and only for
+> `http://llm-gateway.internal:4010/v1`; never put its bearer value in config or
+> an environment variable. The host Articulated MCP does not receive this
+> credential and its direct local-gateway worker stays disabled until an
+> authenticated supervisor route is introduced.
+
 ### Configuration
 
 1. **Clone the DeerFlow repository**
@@ -712,6 +728,14 @@ DeerFlow has key high-privilege capabilities including **system command executio
 We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, workflow, and guidelines.
 
 Regression coverage includes Docker sandbox mode detection and provisioner kubeconfig-path handling tests in `backend/tests/`.
+
+Backend integration tests must run through the fail-closed launcher. From
+`backend/`, run `make test-safety-python` for the pure refusal gate and
+`make test-integration` for the root-created transient OS sandbox. The latter
+uses private networking and `/tmp`, hides the real home, removes capabilities,
+applies finite cgroup limits, and then creates marked temporary
+artifact/worktree roots, fake provider homes/CLIs, and an ephemeral random-port
+Redis instance. Direct live/E2E and legacy test invocation is prohibited.
 Gateway artifact serving now forces active web content types (`text/html`, `application/xhtml+xml`, `image/svg+xml`) to download as attachments instead of inline rendering, reducing XSS risk for generated artifacts.
 
 ## License

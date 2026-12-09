@@ -60,16 +60,13 @@ CMD ["sh", "-c", "cd backend && PYTHONPATH=. uv run uvicorn app.gateway.app:app 
 
 # ── Stage 3: Runtime ──────────────────────────────────────────────────────────
 # Clean image without build-essential — reduces size (~200 MB) and attack surface.
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-bookworm AS runtime
 
 # Copy Node.js runtime from builder (provides npx for MCP servers)
 COPY --from=builder /usr/bin/node /usr/bin/node
 COPY --from=builder /usr/lib/node_modules /usr/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/bin/npx
-
-# Install Docker CLI (for DooD: allows starting sandbox containers via host Docker socket)
-COPY --from=docker:cli /usr/local/bin/docker /usr/local/bin/docker
 
 # Install uv (source image overridable via UV_IMAGE build arg)
 COPY --from=uv-source /uv /uvx /usr/local/bin/
@@ -78,7 +75,13 @@ COPY --from=uv-source /uv /uvx /usr/local/bin/
 WORKDIR /app
 
 # Copy backend with pre-built virtualenv from builder
-COPY --from=builder /app/backend ./backend
+RUN groupadd --gid 983 deerflow \
+    && useradd --uid 10001 --gid 983 --home-dir /var/lib/deerflow \
+      --create-home --shell /usr/sbin/nologin deerflow \
+    && chmod 0700 /var/lib/deerflow
+COPY --from=builder --chown=10001:983 /app/backend ./backend
+
+USER 10001:983
 
 # Expose ports (gateway: 8001, langgraph: 2024)
 EXPOSE 8001 2024

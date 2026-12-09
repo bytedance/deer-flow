@@ -17,6 +17,14 @@ DeerFlow is a LangGraph-based AI super agent system with a full-stack architectu
 - **Standard mode** (`make dev`): LangGraph Server handles agent execution as a separate process. 4 processes total.
 - **Gateway mode** (`make dev-pro`, experimental): Agent runtime embedded in Gateway via `RunManager` + `run_agent()` + `StreamBridge` (`packages/harness/deerflow/runtime/`). Service manages its own concurrency via async tasks. 3 processes total, no LangGraph Server.
 
+**Container security boundary**: Gateway and LangGraph runtime containers use
+UID/GID `10001`, a read-only root filesystem, dropped capabilities, and
+`no-new-privileges`. They have only explicit configuration, skills, and
+`.deer-flow` state mounts. Do not restore the host Docker socket, complete
+`.claude`/`.codex`/`.gemini` homes, root cache mounts, or backend `.env` files.
+Docker-backed sandboxing and native cloud routes must fail closed until their
+separate provisioner/worker boundaries are deployed.
+
 **Project Structure**:
 ```
 deer-flow/
@@ -98,6 +106,16 @@ make test       # Run all backend tests
 make lint       # Lint with ruff
 make format     # Format code with ruff
 ```
+
+Backend tests are fail-closed through the shared local-agent-fabric launcher.
+`make test-safety-python` runs only the dependency-light refusal contract;
+`make test` is an alias for that non-mutating gate. `make test-integration`
+enters a root-created transient systemd service with private networking and
+`/tmp`, a hidden home, read-only system/repository paths, no capabilities, and
+finite cgroup limits. Inside it, the launcher creates a UUID-marked temporary
+root, ephemeral random-port Redis, fake provider homes/CLIs, and a second
+loopback-only Python socket guard. `make test-legacy` refuses execution. Do not
+invoke legacy live, E2E, integration, or chaos tests directly.
 
 Regression tests related to Docker/provisioner behavior:
 - `tests/test_docker_sandbox_mode_detection.py` (mode detection from `config.yaml`)
@@ -290,6 +308,17 @@ Proxied through nginx: `/api/langgraph/*` → LangGraph, all other `/api/*` → 
 - **Installation**: `POST /api/skills/install` extracts .skill ZIP archive to custom/ directory
 
 ### Model Factory (`packages/harness/deerflow/models/factory.py`)
+
+#### Private Local-Gateway Credential Boundary
+
+For the private local gateway, the factory reads a bearer only from the fixed
+container path `/run/credentials/deerflow-local-llm/bridge-token`. It rejects
+other paths, static API-key fields, unvetted provider classes, and any base URL
+other than `http://llm-gateway.internal:4010/v1`. The Docker Compose launcher
+mounts that path as a read-only secret for `gateway` and `langgraph` only. Do
+not add a token environment variable, config value, host MCP mount, or logging
+of this credential. Test this boundary through the repository safety launcher,
+not a direct host pytest command.
 
 - `create_chat_model(name, thinking_enabled)` instantiates LLM from config via reflection
 - Supports `thinking_enabled` flag with per-model `when_thinking_enabled` overrides

@@ -19,6 +19,8 @@ services:
   # cluster via the K8s API.
   # Backend accesses sandboxes directly via host.docker.internal:{NodePort}.
   provisioner:
+    profiles:
+      - sandbox-provisioner
     build:
       context: ./provisioner
       dockerfile: Dockerfile
@@ -26,7 +28,7 @@ services:
         APT_MIRROR: ${APT_MIRROR:-}
     container_name: deer-flow-provisioner
     volumes:
-      - ~/.kube/config:/root/.kube/config:ro
+      - ${DEER_FLOW_PROVISIONER_KUBECONFIG:-/dev/null}:/run/credentials/kubeconfig:ro
     environment:
       - K8S_NAMESPACE=deer-flow
       - SANDBOX_IMAGE=enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest
@@ -36,18 +38,23 @@ services:
       #   export DEER_FLOW_ROOT=/absolute/path/to/deer-flow
       - SKILLS_HOST_PATH=${DEER_FLOW_ROOT}/skills
       - THREADS_HOST_PATH=${DEER_FLOW_ROOT}/backend/.deer-flow/threads
-      - KUBECONFIG_PATH=/root/.kube/config
+      - KUBECONFIG_PATH=/run/credentials/kubeconfig
       - NODE_HOST=host.docker.internal
       # Override K8S API server URL since kubeconfig uses 127.0.0.1
       # which is unreachable from inside the container
       - K8S_API_SERVER=https://host.docker.internal:26443
-    env_file:
-      - ../.env
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
       - deer-flow-dev
-    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=128m
+    restart: "no"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
       interval: 10s
@@ -63,7 +70,7 @@ services:
     image: nginx:alpine
     container_name: deer-flow-nginx
     ports:
-      - "2026:2026"
+      - "127.0.0.1:2026:2026"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf.template:ro
     environment:
@@ -79,6 +86,12 @@ services:
     networks:
       - deer-flow-dev
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2026/"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 30s
 
   # Frontend - Next.js Development Server
   frontend:
@@ -116,112 +129,137 @@ services:
     build:
       context: ../
       dockerfile: backend/Dockerfile
-      target: dev
+      target: runtime
       # cache_from disabled - requires manual setup: mkdir -p /tmp/docker-cache-gateway
       args:
         APT_MIRROR: ${APT_MIRROR:-}
         UV_IMAGE: ${UV_IMAGE:-ghcr.io/astral-sh/uv:0.7.20}
         UV_INDEX_URL: ${UV_INDEX_URL:-https://pypi.org/simple}
     container_name: deer-flow-gateway
-    command: sh -c "{ cd backend && (uv sync || (echo '[startup] uv sync failed; recreating .venv and retrying once' && uv venv --allow-existing .venv && uv sync)) && PYTHONPATH=. uv run uvicorn app.gateway.app:app --host 0.0.0.0 --port 8001 --reload --reload-include='*.yaml .env'; } > /app/logs/gateway.log 2>&1"
+    user: "10001:983"
+    init: true
+    command: /app/backend/.venv/bin/python -m uvicorn app.gateway.app:app --host 0.0.0.0 --port 8001 --no-access-log
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=256m
+      - /run/deerflow:rw,nosuid,nodev,size=16m,uid=10001,gid=983,mode=0700
     volumes:
-      - ../backend/:/app/backend/
-      # Preserve the .venv built during Docker image build — mounting the full backend/
-      # directory above would otherwise shadow it with the (empty) host directory.
-      - gateway-venv:/app/backend/.venv
-      - ../config.yaml:/app/config.yaml
-      - ../extensions_config.json:/app/extensions_config.json
-      - ../skills:/app/skills
-      - ../logs:/app/logs
-      # Mount uv cache for faster dependency installation
-      - ~/.cache/uv:/root/.cache/uv
-      # DooD: same as gateway — AioSandboxProvider runs inside LangGraph process.
-      - /var/run/docker.sock:/var/run/docker.sock
-      # CLI auth directories for auto-auth (Claude Code + Codex CLI)
-      - type: bind
-        source: ${HOME:?HOME must be set}/.claude
-        target: /root/.claude
-        read_only: true
-        bind:
-          create_host_path: true
-      - type: bind
-        source: ${HOME:?HOME must be set}/.codex
-        target: /root/.codex
-        read_only: true
-        bind:
-          create_host_path: true
-    working_dir: /app
+      - ../backend/.deer-flow:/app/backend/.deer-flow:rw
+      - ../config.yaml:/app/backend/config.yaml:ro
+      - ../extensions_config.json:/app/backend/extensions_config.json:ro
+      - ../skills:/app/skills:ro
+    secrets:
+      - source: deerflow-local-llm-bridge-token
+        target: /run/credentials/deerflow-local-llm/bridge-token
+        uid: "10001"
+        gid: "983"
+        mode: 0400
+    working_dir: /app/backend
     environment:
       - CI=true
+      - HOME=/run/deerflow
+      - PYTHONDONTWRITEBYTECODE=1
+      - XDG_CACHE_HOME=/tmp/cache
       - DEER_FLOW_HOME=/app/backend/.deer-flow
+      - DEER_FLOW_CONFIG_PATH=/app/backend/config.yaml
+      - DEER_FLOW_EXTENSIONS_CONFIG_PATH=/app/backend/extensions_config.json
+      - DEERFLOW_LOCAL_MODEL_BASE_URL=http://llm-gateway.internal:4010/v1
       - DEER_FLOW_CHANNELS_LANGGRAPH_URL=${DEER_FLOW_CHANNELS_LANGGRAPH_URL:-http://langgraph:2024}
       - DEER_FLOW_CHANNELS_GATEWAY_URL=${DEER_FLOW_CHANNELS_GATEWAY_URL:-http://gateway:8001}
       - DEER_FLOW_HOST_BASE_DIR=${DEER_FLOW_ROOT}/backend/.deer-flow
       - DEER_FLOW_HOST_SKILLS_PATH=${DEER_FLOW_ROOT}/skills
       - DEER_FLOW_SANDBOX_HOST=host.docker.internal
-    env_file:
-      - ../.env
     extra_hosts:
       # For Linux: map host.docker.internal to host gateway
       - "host.docker.internal:host-gateway"
+      - "llm-gateway.internal:192.168.200.1"
     networks:
-      - deer-flow-dev
+      deer-flow-dev:
+        ipv4_address: 192.168.200.4
+    ports:
+      # Publish gateway on host loopback so the Articulated Farm AI DeerFlow
+      # MCP (which probes 127.0.0.1:8765 per PR-3 design) can reach it.
+      - "127.0.0.1:8765:8001"
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/app/backend/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 30s
 
   # Backend - LangGraph Server
   langgraph:
     build:
       context: ../
       dockerfile: backend/Dockerfile
-      target: dev
+      target: runtime
       # cache_from disabled - requires manual setup: mkdir -p /tmp/docker-cache-langgraph
       args:
         APT_MIRROR: ${APT_MIRROR:-}
         UV_IMAGE: ${UV_IMAGE:-ghcr.io/astral-sh/uv:0.7.20}
         UV_INDEX_URL: ${UV_INDEX_URL:-https://pypi.org/simple}
     container_name: deer-flow-langgraph
-    command: sh -c "cd backend && { (uv sync || (echo '[startup] uv sync failed; recreating .venv and retrying once' && uv venv --allow-existing .venv && uv sync)) && allow_blocking='' && if [ \"\${LANGGRAPH_ALLOW_BLOCKING:-0}\" = '1' ]; then allow_blocking='--allow-blocking'; fi && uv run langgraph dev --no-browser \${allow_blocking} --host 0.0.0.0 --port 2024 --n-jobs-per-worker \${LANGGRAPH_JOBS_PER_WORKER:-10}; } > /app/logs/langgraph.log 2>&1"
+    user: "10001:983"
+    init: true
+    command: /app/backend/.venv/bin/langgraph dev --no-browser --host 0.0.0.0 --port 2024 --n-jobs-per-worker ${LANGGRAPH_JOBS_PER_WORKER:-10}
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=256m
+      - /run/deerflow:rw,nosuid,nodev,size=16m,uid=10001,gid=983,mode=0700
+      - /app/backend/.langgraph_api:rw,nosuid,nodev,size=256m,uid=10001,gid=983
     volumes:
-      - ../backend/:/app/backend/
-      # Preserve the .venv built during Docker image build — mounting the full backend/
-      # directory above would otherwise shadow it with the (empty) host directory.
-      - langgraph-venv:/app/backend/.venv
-      - ../config.yaml:/app/config.yaml
-      - ../extensions_config.json:/app/extensions_config.json
-      - ../skills:/app/skills
-      - ../logs:/app/logs
-      # Mount uv cache for faster dependency installation
-      - ~/.cache/uv:/root/.cache/uv
-      # DooD: same as gateway — AioSandboxProvider runs inside LangGraph process.
-      - /var/run/docker.sock:/var/run/docker.sock
-      # CLI auth directories for auto-auth (Claude Code + Codex CLI)
-      - type: bind
-        source: ${HOME:?HOME must be set}/.claude
-        target: /root/.claude
-        read_only: true
-        bind:
-          create_host_path: true
-      - type: bind
-        source: ${HOME:?HOME must be set}/.codex
-        target: /root/.codex
-        read_only: true
-        bind:
-          create_host_path: true
-    working_dir: /app
+      - ../backend/.deer-flow:/app/backend/.deer-flow:rw
+      - ../config.yaml:/app/backend/config.yaml:ro
+      - ../extensions_config.json:/app/backend/extensions_config.json:ro
+      - ../skills:/app/skills:ro
+    secrets:
+      - source: deerflow-local-llm-bridge-token
+        target: /run/credentials/deerflow-local-llm/bridge-token
+        uid: "10001"
+        gid: "983"
+        mode: 0400
+    working_dir: /app/backend
     environment:
       - CI=true
+      - HOME=/run/deerflow
+      - PYTHONDONTWRITEBYTECODE=1
+      - XDG_CACHE_HOME=/tmp/cache
       - DEER_FLOW_HOME=/app/backend/.deer-flow
+      - DEER_FLOW_CONFIG_PATH=/app/backend/config.yaml
+      - DEER_FLOW_EXTENSIONS_CONFIG_PATH=/app/backend/extensions_config.json
+      - DEERFLOW_LOCAL_MODEL_BASE_URL=http://llm-gateway.internal:4010/v1
       - DEER_FLOW_HOST_BASE_DIR=${DEER_FLOW_ROOT}/backend/.deer-flow
       - DEER_FLOW_HOST_SKILLS_PATH=${DEER_FLOW_ROOT}/skills
       - DEER_FLOW_SANDBOX_HOST=host.docker.internal
-    env_file:
-      - ../.env
     extra_hosts:
       # For Linux: map host.docker.internal to host gateway
       - "host.docker.internal:host-gateway"
+      - "llm-gateway.internal:192.168.200.1"
     networks:
-      - deer-flow-dev
+      deer-flow-dev:
+        ipv4_address: 192.168.200.5
+    ports:
+      # Publish LangGraph on host loopback so the Articulated Farm AI DeerFlow
+      # MCP (which probes 127.0.0.1:2024) can reach it.
+      - "127.0.0.1:2024:2024"
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/app/backend/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:2024/ok', timeout=3).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 30s
 
 volumes:
   # Persist .venv across container restarts so dependencies installed during
@@ -229,9 +267,16 @@ volumes:
   gateway-venv:
   langgraph-venv:
 
+secrets:
+  deerflow-local-llm-bridge-token:
+    # The credential-aware systemd launcher expands this path; it is a filename,
+    # never a bearer value, and must not be supplied from an env file.
+    file: ${DEER_FLOW_BRIDGE_CREDENTIAL_FILE:?set only by the credential-aware launcher}
+
 networks:
   deer-flow-dev:
     driver: bridge
     ipam:
       config:
         - subnet: 192.168.200.0/24
+          gateway: 192.168.200.1
