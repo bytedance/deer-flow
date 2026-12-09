@@ -13,10 +13,8 @@ pytest.importorskip("coincurve")
 from app.channels import buzz_nostr
 from app.channels.base import Channel
 from app.channels.buzz import EDIT_MAX_BYTES, MAX_CACHED_CHANNELS, MAX_CHANNEL_SUBSCRIPTIONS, MAX_RESUBSCRIBE_ATTEMPTS, MEMBERSHIP_LOOKBACK_SECONDS, BuzzChannel, _chunk_text
-from app.channels.manager import CHANNEL_CAPABILITIES
+from app.channels.catalog import CHANNEL_DEFINITIONS
 from app.channels.message_bus import InboundMessage, InboundMessageType, InboundQueueFullError, MessageBus, OutboundMessage
-from app.channels.run_policy import CHANNEL_RUN_POLICY
-from app.channels.service import _CHANNEL_CREDENTIAL_KEYS, _CHANNEL_REGISTRY
 
 SK3_HEX = "0000000000000000000000000000000000000000000000000000000000000003"
 PK3_HEX = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
@@ -44,9 +42,13 @@ def _channel(**overrides) -> BuzzChannel:
 
 
 def test_registered_in_framework_registries():
-    assert _CHANNEL_REGISTRY["buzz"] == "app.channels.buzz:BuzzChannel"
-    assert _CHANNEL_CREDENTIAL_KEYS["buzz"] == ["private_key"]
-    assert CHANNEL_CAPABILITIES["buzz"] == {"supports_streaming": True, "proactive_notifications": False, "proactive_group_notifications": False}
+    from app.channels.manager import CHANNEL_RUN_POLICY
+
+    definition = CHANNEL_DEFINITIONS["buzz"]
+    assert definition.adapter == "app.channels.buzz:BuzzChannel"
+    assert definition.supports_streaming is True
+    assert definition.proactive_notifications is False
+    assert definition.proactive_group_notifications is False
     policy = CHANNEL_RUN_POLICY["buzz"]
     assert policy.serialize_thread_runs is True and policy.requires_bound_identity is False
 
@@ -923,9 +925,10 @@ def test_channel_connections_config_knows_buzz():
 def test_browser_provider_wiring_for_buzz():
     from app.gateway.routers import channel_connections as cc
 
-    assert cc._PROVIDER_META["buzz"] == {"display_name": "Buzz", "auth_mode": "binding_code"}
-    assert {f["name"] for f in cc._CREDENTIAL_FIELDS["buzz"]} == {"relay_url", "private_key"}
-    assert cc._RUNTIME_REQUIREMENTS["buzz"] == ("relay_url", "private_key")
+    fields = cc._credential_fields("buzz")
+    assert {field.name: field.type for field in fields} == {"relay_url": "text", "private_key": "password"}
+    assert cc._runtime_channel_configured("buzz", {"buzz": {"enabled": True, "private_key": "fixture", "relay_url": "wss://buzz.example.com"}})
+    assert not cc._runtime_channel_configured("buzz", {"buzz": {"enabled": True, "private_key": "fixture"}})
 
 
 # -- FINAL REVIEW FINDING 1 (Critical): the resubscribe cursor is peer-controlled --
