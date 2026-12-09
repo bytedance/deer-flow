@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import time
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
@@ -654,18 +655,26 @@ def test_stream_target_cleared_when_overflow_chunk_send_fails(monkeypatch):
 # -- never be reported as a failed bind -------------------------------------------
 
 
-def test_connect_success_sends_confirmation_reply():
-    repo = FakeConnectionRepo(states={"tok-conf": "owner-conf"})
-    ch, captured = _started(connection_repo=repo)
-    transport = FakeTransport()
-    ch._transport = transport
-    _dispatch(ch, _event(sk=SK_NEWCOMER, content="/connect tok-conf", mentions=()))
-    events = _events_of(transport)
-    assert len(events) == 1
-    assert events[0]["kind"] == 9
-    assert events[0]["content"] == "Buzz connected to DeerFlow."
-    assert ["p", NEWCOMER] in events[0]["tags"]
-    assert captured == []  # still never published as a chat message
+@pytest.mark.anyio
+async def test_connect_redelivery_uses_the_receipt_with_an_empty_seen_cache(sql_connection_repo):
+    await sql_connection_repo.create_oauth_state(owner_user_id="owner-conf", provider="buzz", state="tok-conf", expires_at=datetime.now(UTC) + timedelta(minutes=5))
+    event = _event(sk=SK_NEWCOMER, content="/connect tok-conf", mentions=())
+    frame = json.dumps(["EVENT", "sub1", event])
+
+    # Each delivery starts with an empty relay-event cache. Both adapters share the SQL receipt.
+    for expected in ("Buzz connected to DeerFlow.", "Buzz connection request was already processed."):
+        ch, captured = _started(connection_repo=sql_connection_repo)
+        transport = FakeTransport()
+        ch._transport = transport
+        await ch.handle_relay_frame(frame)
+        (reply,) = _events_of(transport)
+        assert reply["kind"] == 9
+        assert reply["content"] == expected
+        assert ["p", NEWCOMER] in reply["tags"]
+        assert captured == []
+
+    (connection,) = await sql_connection_repo.list_connections("owner-conf")
+    assert connection["external_account_id"] == NEWCOMER
 
 
 def test_connect_invalid_code_sends_error_reply():
@@ -1045,8 +1054,6 @@ async def test_bound_pubkey_unmentioned_reply_follows_a_thread_the_manager_mappe
     bound authors and their unmentioned follow-ups were silently dropped. Driven
     through the real manager, JSON store, and SQL repository (bound via a real
     ``/connect``) so the write and read sides cannot drift apart."""
-    from datetime import UTC, datetime, timedelta
-
     from app.channels.manager import ChannelManager
     from app.channels.store import JsonChannelStore
 
