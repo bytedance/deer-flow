@@ -73,7 +73,22 @@ class FakeWebSocket {
   receive(payload: object) {
     this.onmessage?.({ data: JSON.stringify(payload) });
   }
+
+  disconnect() {
+    this.readyState = FakeWebSocket.CLOSED;
+    this.onclose?.({ code: 1006 });
+  }
 }
+
+const HELLO = {
+  type: "hello",
+  backend: "remote_cua",
+  controller: "idle",
+  human_input: true,
+  lease_expires_in_seconds: 600,
+  takeover_requested: true,
+  takeover_reason: "Log in",
+};
 
 const REMOTE_SESSION: ComputerSessionStatus = {
   active: true,
@@ -124,6 +139,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  rs.useRealTimers();
   rs.restoreAllMocks();
   rs.unstubAllGlobals();
   FakeWebSocket.instances = [];
@@ -162,6 +178,46 @@ describe("ComputerViewProvider", () => {
       }),
     );
     await waitFor(() => expect(socket.sent).toEqual([{ type: "takeover" }]));
+  });
+
+  it("keeps a queued takeover through a retry and drops it once retries run out", async () => {
+    mockedFetchSession.mockResolvedValue(REMOTE_SESSION);
+    renderProvider({ enabled: true });
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    rs.useFakeTimers();
+
+    // A retry still serves the takeover the user asked for.
+    act(() => latest!.requestTakeover());
+    act(() => FakeWebSocket.instances.at(-1)!.disconnect());
+    act(() => {
+      void rs.advanceTimersByTime(10_000);
+    });
+    const retried = FakeWebSocket.instances.at(-1)!;
+    act(() => {
+      retried.open();
+      retried.receive(HELLO);
+    });
+    expect(retried.sent).toEqual([{ type: "takeover" }]);
+
+    // Once the retry budget is spent, a later Reconnect only watches.
+    act(() => retried.disconnect());
+    act(() => latest!.requestTakeover());
+    for (let attempt = 0; attempt < 7; attempt += 1) {
+      act(() => {
+        void rs.advanceTimersByTime(10_000);
+      });
+      act(() => FakeWebSocket.instances.at(-1)!.disconnect());
+    }
+    expect(latest!.stream.retrying).toBe(false);
+    expect(latest!.stream.state.status).toBe("closed");
+
+    act(() => latest!.stream.reconnect());
+    const watcher = FakeWebSocket.instances.at(-1)!;
+    act(() => {
+      watcher.open();
+      watcher.receive(HELLO);
+    });
+    expect(watcher.sent).toEqual([]);
   });
 
   it("opens no socket for the local driver, which has no live stream", async () => {

@@ -130,7 +130,14 @@ function ComputerViewController({
     if (!takeoverIntentRef.current) {
       return;
     }
-    if (!liveAvailable || !expanded || status === "ended") {
+    // A failed connection that has stopped retrying abandons the intent, so a
+    // later Reconnect to watch never takes control the user did not ask for.
+    if (
+      !liveAvailable ||
+      !expanded ||
+      status === "ended" ||
+      (status === "closed" && !retrying)
+    ) {
       takeoverIntentRef.current = false;
       return;
     }
@@ -138,7 +145,14 @@ function ComputerViewController({
       takeoverIntentRef.current = false;
       requestStreamTakeover();
     }
-  }, [controller, expanded, liveAvailable, requestStreamTakeover, status]);
+  }, [
+    controller,
+    expanded,
+    liveAvailable,
+    requestStreamTakeover,
+    retrying,
+    status,
+  ]);
 
   const showPanel = useCallback(() => {
     setExpanded(true);
