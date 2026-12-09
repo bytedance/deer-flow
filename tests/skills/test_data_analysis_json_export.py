@@ -192,6 +192,7 @@ def test_json_export_keeps_finite_numbers_nulls_and_nonfinite_text(analysis, tmp
         ("[1.25, 2.5]", [1.25, 2.5]),
         ("{'price': 5.50::DECIMAL(10, 2)}", {"price": 5.5}),
         ("5.0", 5.0),
+        ("5::DECIMAL(38, 0)", 5.0),
         ("-9223372036854775808::DECIMAL(38, 0)", -9223372036854775808),
         ("9223372036854775808.00::DECIMAL(38, 2)", 9223372036854775808),
     ],

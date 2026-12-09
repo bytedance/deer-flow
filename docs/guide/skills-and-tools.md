@@ -292,8 +292,9 @@ values nested in lists or structs, before opening the destination. Filter them
 or replace them with `NULL` in SQL; the CLI reports an error and preserves any
 existing output rather than writing invalid JSON.
 DECIMAL results, such as `qty * 1.1` or `CAST(price AS DECIMAL(10,2))`, are
-exported as JSON numbers rather than strings, and integral values that a double
-holds exactly as JSON integers. A DECIMAL value with more digits
+exported as JSON numbers rather than strings when the shortest float text equals
+the value. Otherwise an integer that a double holds exactly, such as
+`-9223372036854775808`, is exported as a JSON integer. A DECIMAL value with more digits
 than a double-precision number holds exactly stops the export before the output
 file is opened; cast it to `DOUBLE` to accept rounding or to `VARCHAR` to keep
 every digit as text.
