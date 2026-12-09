@@ -45,6 +45,12 @@ preserving nulls. Change the XLS cache key when this materialization changes.
   bare file name.
 - **Markdown export escapes headers and values the same way**, and turns line
   breaks into `<br>`, so one result row stays one table row.
+- **JSON export writes DECIMAL values as numbers only when nothing is lost.**
+  The shortest float text must equal the original value, or the value must be
+  an integer that a double holds exactly, which is written as a JSON integer;
+  otherwise the export fails before it opens the output file. A string
+  fallback would change the JSON type, and a plain float conversion would
+  round silently.
 - **JSON export rejects duplicate column names** before it opens the output
   file, and tells the caller to add SQL aliases. CSV and Markdown keep
   duplicates.
