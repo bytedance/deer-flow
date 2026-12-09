@@ -270,6 +270,27 @@ describe("useComputerStream", () => {
     expect(result.current.state.you).toBe(false);
   });
 
+  test("unmounting closes the socket and ignores its late events", () => {
+    rs.useFakeTimers();
+    const { result, unmount, socket } = connect();
+    act(() => {
+      result.current.requestTakeover();
+      socket.receive({ type: "control", controller: "human", you: true });
+    });
+    const stream = result.current;
+    unmount();
+    expect(socket.closeCalls).toBe(1);
+    // Nothing from the gone view reaches the desktop or reconnects.
+    socket.sent = [];
+    act(() => {
+      expect(stream.sendInput(CLICK)).toBe(false);
+      socket.disconnect();
+      void rs.advanceTimersByTime(60_000);
+    });
+    expect(socket.sent).toEqual([]);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
   function takeControl(
     result: { current: ReturnType<typeof useComputerStream> },
     socket: FakeWebSocket,

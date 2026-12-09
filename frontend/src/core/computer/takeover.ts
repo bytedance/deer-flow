@@ -67,7 +67,3 @@ export function countComputerToolActivity(messages: readonly Message[]) {
   }
   return count;
 }
-
-export function isComputerToolName(name: string) {
-  return name.startsWith(COMPUTER_TOOL_PREFIX);
-}
