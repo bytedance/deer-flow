@@ -137,6 +137,11 @@ def test_failed_loader_leaves_no_database_for_retry(tmp_path, input_file):
             "城市\n北京\n".encode("gbk"),
             'not valid UTF-8. Convert it to UTF-8 (for example, save it as "CSV UTF-8"',
         ),
+        (
+            "second.csv",
+            "value\n13\n".encode("utf-8-sig") + b"\xff\n",
+            "not valid UTF-8. Convert it to UTF-8",
+        ),
         # Valid UTF-8 rejected beyond the sniffer sample keeps DuckDB's reason.
         (
             "second.csv",
@@ -187,7 +192,7 @@ def test_cli_does_not_publish_partial_input(
     assert not list(generations.iterdir())
 
     second = tmp_path / "second.csv"
-    second.write_text("value\n13\n", encoding="utf-8")
+    second.write_bytes("value\n13\n".encode("utf-8-sig"))
     sql = "SELECT (SELECT SUM(value) FROM report) + (SELECT SUM(value) FROM second) AS total"
     rebuilt = query(second, sql)
     assert rebuilt.returncode == 0, rebuilt.stderr
