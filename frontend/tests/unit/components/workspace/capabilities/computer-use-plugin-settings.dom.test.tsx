@@ -342,7 +342,7 @@ describe("ComputerUsePluginSettings", () => {
     );
   });
 
-  it("shows a remote runtime without any host install", async () => {
+  it("explains that a remote runtime installs nothing on the host", async () => {
     serve([
       {
         items: [
@@ -363,7 +363,15 @@ describe("ComputerUsePluginSettings", () => {
     renderPanel();
     expect(await screen.findByText("Remote desktop runtime")).toBeTruthy();
     expect(screen.getByText("Ready for desktop sessions")).toBeTruthy();
-    expect(screen.queryByText("Local driver installation")).toBeNull();
+    expect(
+      screen.getByText(
+        "This deployment uses a remote desktop runtime, so nothing is installed on the Gateway host.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(/The pinned driver is installed/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Install cua-driver" })).toBe(
+      null,
+    );
     expect(screen.queryByText("macOS permissions")).toBeNull();
   });
 

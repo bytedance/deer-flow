@@ -186,19 +186,20 @@ function InstallSection({
   onInstall: () => void;
   copy: ComputerUseCopy;
 }) {
-  // A remote runtime installs nothing on the Gateway host, and a disabled
-  // deployment has nothing to install yet; the blockers already say why.
-  if (status.backend !== "local_cua_driver" || item.enabled !== true)
-    return null;
+  // A disabled deployment has nothing to install yet; its DISABLED blocker
+  // already says why. A remote runtime still states that nothing is installed
+  // on the Gateway host, because no blocker reports that.
+  if (item.enabled !== true) return null;
+  const local = status.backend === "local_cua_driver";
   let body: React.ReactNode;
-  if (item.installed) {
+  if (local && item.installed) {
     body = (
       <p className="flex gap-2 text-sm leading-6">
         <CheckCircle2Icon aria-hidden className="mt-1 size-4 shrink-0" />
         <span>{copy.installDone}</span>
       </p>
     );
-  } else if (status.host_install_available) {
+  } else if (local && status.host_install_available) {
     body = (
       <>
         <p className="text-muted-foreground text-sm leading-6">
