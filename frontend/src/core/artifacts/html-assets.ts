@@ -18,11 +18,11 @@ async function rewriteCss(
   css: string,
   replace: (value: string, stylesheet: boolean) => Promise<string>,
 ) {
-  const quoteUrl = (value: string) =>
-    `"${value
+  const quoteUrl = (value: string, quote = '"') =>
+    `${quote}${value
       .replace(/\\/g, "\\\\")
-      .replace(/"/g, '\\"')
-      .replace(/[\r\n\f]/g, "\\A ")}"`;
+      .replaceAll(quote, `\\${quote}`)
+      .replace(/[\r\n\f]/g, "\\A ")}${quote}`;
   const tokens = /\/\*|["']|\burl\s*\(|@import(?=\s|["']|\/\*)/gi;
   let result = "";
   let copied = 0;
@@ -93,11 +93,11 @@ async function rewriteCss(
     );
     const replacement = await replace(value, imported);
     const formattedReplacement =
-      replacement === value || quote
-        ? replacement === value
-          ? raw
-          : replacement
-        : quoteUrl(replacement);
+      replacement === value
+        ? raw
+        : quote
+          ? quoteUrl(replacement, quote).slice(1, -1)
+          : quoteUrl(replacement);
     result += css.slice(copied, valueStart) + formattedReplacement;
     copied = end;
     tokens.lastIndex = end + (quote ? 1 : 0);

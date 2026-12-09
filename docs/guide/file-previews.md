@@ -26,6 +26,7 @@ Page-local links accept surrounding URL whitespace. Browser-loaded scripts and
 stylesheets retain their integrity checks when their URLs are normalized.
 Imported report stylesheets also load when CSS comments separate `@import`
 from its quoted filename or `url()` reference.
+Normalized CSS addresses preserve escaped quotes inside quoted references.
 These adjustments apply to the preview; downloads preserve the original HTML.
 
 Deployments can add binary readers through the optional `artifactPreviews` browser
