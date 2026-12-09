@@ -58,10 +58,11 @@ from deerflow.tools.types import Runtime
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, resolve_trace_id
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.custom_events import aemit_custom_event
-from deerflow.utils.file_io import run_file_io
+from deerflow.utils.file_io import await_drained, run_file_io
 
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
+    from deerflow.skills.projection import ThreadSkillViewPin
 
 logger = logging.getLogger(__name__)
 
@@ -327,10 +328,10 @@ async def _pin_resumed_shared_skill_view(
     config: SubagentConfig,
     thread_id: str,
     user_id: str,
-    app_config: "AppConfig",
+    app_config: "AppConfig | None",
     tool_call_id: str,
     capacity: SubagentExecutionCapacity | None,
-) -> object | None:
+) -> "ThreadSkillViewPin | None":
     """Verify and pin a checkpointed view before a resumed task reuses it.
 
     The pin both checks the revision against the current projection and the
@@ -342,28 +343,50 @@ async def _pin_resumed_shared_skill_view(
     revision = snapshot.revision
     if revision is None:
         return None
-    try:
-        return await run_assembly(
+    pin: ThreadSkillViewPin | None = None
+
+    async def reserve() -> None:
+        nonlocal pin
+        pin_app_config = app_config if app_config is not None else await run_assembly(get_app_config)
+        pin = await run_assembly(
             pin_parent_sandbox_skill_view,
             {"skills": list(snapshot.skills), "revision": revision.to_json()},
             item_skills=config.skills,
             thread_id=thread_id,
             user_id=user_id,
-            app_config=app_config,
+            app_config=pin_app_config,
             owner=f"task:{tool_call_id}:{uuid.uuid4().hex}",
             holder=f"task {tool_call_id}",
             ttl_seconds=_task_view_pin_ttl_seconds(config, capacity),
         )
+
+    try:
+        await await_drained(reserve())
+    except asyncio.CancelledError:
+        # The offloaded write can create a pin after the caller is cancelled.
+        await _release_task_view_pin(pin)
+        raise
     except Exception:
         logger.warning("Could not verify the checkpointed skill view of thread %s; the task keeps its own view", thread_id, exc_info=True)
         return None
+    return pin
 
 
-async def _release_task_view_pin(pin: object | None) -> None:
+async def _release_task_view_pin(pin: "ThreadSkillViewPin | None", *, execution_id: str | None = None, result: object | None = None) -> None:
     if pin is None:
         return
+    if execution_id is not None:
+        if result is None or result is _STATUS_UNREADABLE:
+            logger.warning("Could not confirm teardown of execution %s; its skill view pin will expire", execution_id)
+            return
+        execution_done = getattr(result, "execution_done_event", None)
+        if isinstance(execution_done, threading.Event) and not execution_done.is_set():
+            from deerflow.subagents.batch_service import defer_parent_skill_view_pin_release
+
+            defer_parent_skill_view_pin_release(execution_id, result, pin, poll_seconds=_SUBAGENT_POLL_INTERVAL_SECONDS, max_wait_seconds=pin.ttl_seconds)
+            return
     try:
-        await run_file_io(pin.release)
+        await await_drained(run_file_io(pin.release))
     except Exception:
         logger.warning("Could not release a task skill view pin; it expires on its own", exc_info=True)
 
@@ -1230,34 +1253,6 @@ async def task_tool(
         "acceptance_criteria": acceptance_criteria,
     }
     explicit_capacity = _explicit_execution_capacity.get()
-    # A run continued from a checkpoint (for example, after a Gateway restart)
-    # resumes at this tool node without running before_agent, so its live
-    # context carries no view. The checkpointed private channel still does, but
-    # its saved names can outlive the projection they describe. Verify the
-    # revision and pin it before reusing the lead's sandbox; anything that
-    # cannot be verified keeps the task on its own isolated view.
-    view_snapshot = resolve_shared_thread_skill_view_snapshot(parent_context, getattr(runtime, "state", None))
-    parent_sandbox_skills = view_snapshot.skills if view_snapshot is not None else None
-    view_pin = None
-    if view_snapshot is not None and view_snapshot.from_checkpoint:
-        parent_sandbox_skills = None
-        if view_snapshot.revision is not None and thread_id is not None:
-            pin_app_config = resolved_app_config or runtime_app_config
-            if pin_app_config is None:
-                pin_app_config = await run_assembly(get_app_config)
-            view_pin = await _pin_resumed_shared_skill_view(
-                view_snapshot,
-                config=config,
-                thread_id=str(thread_id),
-                user_id=user_id,
-                app_config=pin_app_config,
-                tool_call_id=tool_call_id,
-                capacity=explicit_capacity,
-            )
-            if view_pin is not None:
-                parent_sandbox_skills = view_pin.skills
-    if parent_sandbox_skills is not None:
-        executor_kwargs["parent_sandbox_skills"] = parent_sandbox_skills
     approval_runtime = parent_context.get("__tool_approval_runtime")
     if approval_runtime is not None:
         executor_kwargs["approval_runtime"] = approval_runtime.child()
@@ -1288,18 +1283,6 @@ async def task_tool(
         executor_kwargs["execution_capacity"] = explicit_capacity
     if input_gate is not None:
         executor_kwargs["input_gate"] = input_gate
-    try:
-        executor = SubagentExecutor(**executor_kwargs)
-
-        # Keep the provider tool-call ID for stream/message correlation, but use a
-        # server-generated execution ID for process-wide background task control.
-        execution_id = executor.execute_async(prompt, task_id=tool_call_id)
-        if input_control is not None:
-            input_control.bind_execution(tool_call_id, execution_id)
-    except BaseException:
-        await _release_task_view_pin(view_pin)
-        raise
-
     # Poll for task completion in backend (removes need for LLM to poll)
     poll_count = 0
     last_status = None
@@ -1310,10 +1293,49 @@ async def task_tool(
         getattr(explicit_capacity, "queue_timeout_seconds", None),
     )
 
+    view_pin = None
+    try:
+        # Checkpoint continuations skip before_agent. Saved names may outlive
+        # their projection, so reuse requires a verified revision.
+        view_snapshot = resolve_shared_thread_skill_view_snapshot(parent_context, getattr(runtime, "state", None))
+        if view_snapshot is not None:
+            if not view_snapshot.from_checkpoint:
+                executor_kwargs["parent_sandbox_skills"] = view_snapshot.skills
+            elif thread_id is not None:
+                view_pin = await _pin_resumed_shared_skill_view(
+                    view_snapshot,
+                    config=config,
+                    thread_id=str(thread_id),
+                    user_id=user_id,
+                    app_config=resolved_app_config or runtime_app_config,
+                    tool_call_id=tool_call_id,
+                    capacity=explicit_capacity,
+                )
+                if view_pin is not None and not view_pin.is_live():
+                    await _release_task_view_pin(view_pin)
+                    view_pin = None
+                if view_pin is not None:
+                    executor_kwargs["parent_sandbox_skills"] = view_pin.skills
+        executor = SubagentExecutor(**executor_kwargs)
+        # Keep the provider tool-call ID for correlation and use the server's
+        # execution ID for process-wide background task control.
+        execution_id = executor.execute_async(prompt, task_id=tool_call_id)
+    except BaseException:
+        try:
+            await _release_task_view_pin(view_pin)
+        finally:
+            if middleware_recorder is not None:
+                await middleware_recorder.aclose()
+        raise
+
     logger.info(f"[trace={trace_id}] Started background task {tool_call_id} (execution_id={execution_id}, subagent={subagent_type}, timeout={config.timeout_seconds}s, polling_limit={max_poll_count} polls)")
 
-    writer = get_stream_writer()
+    # Keep the teardown fence even if registry cleanup removes the result.
+    pinned_result = _peek_subagent_result(execution_id, trace_id=trace_id) if view_pin is not None else None
     try:
+        if input_control is not None:
+            input_control.bind_execution(tool_call_id, execution_id)
+        writer = get_stream_writer()
         # Send Task Started message. This is a real await point (registered
         # handlers run here), so it belongs inside the guarded region: an emit
         # failure must take the same cooperative-cancel + deferred-cleanup
@@ -1604,6 +1626,8 @@ async def task_tool(
             raise asyncio.CancelledError
         raise
     finally:
-        await _release_task_view_pin(view_pin)
-        if middleware_recorder is not None:
-            await middleware_recorder.aclose()
+        try:
+            await _release_task_view_pin(view_pin, execution_id=execution_id, result=pinned_result)
+        finally:
+            if middleware_recorder is not None:
+                await middleware_recorder.aclose()

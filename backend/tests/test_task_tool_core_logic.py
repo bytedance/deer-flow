@@ -21,6 +21,7 @@ from deerflow.sandbox.skill_view import (
     SHARED_THREAD_SKILL_VIEW_KEY,
     SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY,
     SHARED_THREAD_SKILL_VIEW_STATE_KEY,
+    SharedThreadSkillViewSnapshot,
 )
 from deerflow.skills.projection import ThreadSkillViewRevision
 from deerflow.subagents.capacity import SubagentExecutionCapacity
@@ -467,8 +468,10 @@ def test_task_tool_forwards_the_run_extension_snapshot_to_executor(monkeypatch):
 _TEST_VIEW_REVISION = ThreadSkillViewRevision(("specialist-skill",), "source-signature", "view-signature")
 
 
-def _capture_task_executor_kwargs(monkeypatch, runtime):
+def _capture_task_executor_kwargs(monkeypatch, runtime, *, result=None):
     captured = {}
+    if result is None:
+        result = _make_result(FakeSubagentStatus.COMPLETED, result="done")
 
     class DummyExecutor:
         def __init__(self, **kwargs):
@@ -483,7 +486,7 @@ def _capture_task_executor_kwargs(monkeypatch, runtime):
     monkeypatch.setattr(
         task_tool_module,
         "get_background_task_result",
-        lambda _: _make_result(FakeSubagentStatus.COMPLETED, result="done"),
+        lambda _: result,
     )
     monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _event: None)
     monkeypatch.setattr(task_tool_module.asyncio, "sleep", _no_sleep)
@@ -533,9 +536,13 @@ class _FakeViewPin:
     def __init__(self, skills):
         self.skills = skills
         self.released = False
+        self.ttl_seconds = 30
 
     def release(self):
         self.released = True
+
+    def is_live(self):
+        return not self.released
 
 
 @pytest.mark.parametrize(
@@ -596,6 +603,68 @@ def test_task_tool_keeps_the_isolated_path_without_a_checkpointed_revision(monke
 
     assert calls == []
     assert "parent_sandbox_skills" not in executor_kwargs
+
+
+@pytest.mark.asyncio
+async def test_cancelled_resume_releases_a_pin_reserved_after_cancellation(monkeypatch):
+    pin = _FakeViewPin(("specialist-skill",))
+    started = asyncio.Event()
+    allow_reservation = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def reserve(*args, **kwargs):
+        loop.call_soon_threadsafe(started.set)
+        assert allow_reservation.wait(timeout=5)
+        return pin
+
+    monkeypatch.setattr("deerflow.subagents.batch_service.pin_parent_sandbox_skill_view", reserve)
+    pinning = asyncio.create_task(
+        task_tool_module._pin_resumed_shared_skill_view(
+            SharedThreadSkillViewSnapshot(pin.skills, _TEST_VIEW_REVISION, True),
+            config=_make_subagent_config(),
+            thread_id="thread-1",
+            user_id="alice",
+            app_config=SimpleNamespace(),
+            tool_call_id="tc-pin",
+            capacity=None,
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        pinning.cancel()
+        allow_reservation.set()
+        with pytest.raises(asyncio.CancelledError):
+            await pinning
+        assert pin.released
+    finally:
+        allow_reservation.set()
+        if not pinning.done():
+            pinning.cancel()
+            await asyncio.gather(pinning, return_exceptions=True)
+
+
+def test_resumed_task_keeps_the_pin_until_timed_out_execution_tears_down(monkeypatch):
+    runtime = _make_runtime(app_config=SimpleNamespace(custom_agents={}))
+    runtime.state[SHARED_THREAD_SKILL_VIEW_STATE_KEY] = ["specialist-skill"]
+    runtime.state[SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY] = _TEST_VIEW_REVISION.to_json()
+    pin = _FakeViewPin(("specialist-skill",))
+    result = _make_result(FakeSubagentStatus.TIMED_OUT, error="timed out")
+    result.execution_done_event = threading.Event()
+    deferred_releases = []
+    monkeypatch.setattr("deerflow.subagents.batch_service.pin_parent_sandbox_skill_view", lambda *args, **kwargs: pin)
+    monkeypatch.setattr("deerflow.subagents.batch_service._schedule_release", lambda release, **kwargs: deferred_releases.append(release))
+    monkeypatch.setattr(task_tool_module, "_schedule_deferred_subagent_cleanup", MagicMock())
+
+    try:
+        executor_kwargs = _capture_task_executor_kwargs(monkeypatch, runtime, result=result)
+        assert executor_kwargs["parent_sandbox_skills"] == pin.skills
+        assert not pin.released
+        assert len(deferred_releases) == 1
+    finally:
+        result.execution_done_event.set()
+        for release in deferred_releases:
+            asyncio.run(release)
+    assert pin.released
 
 
 def test_task_tool_installs_and_closes_narrow_middleware_recorder(monkeypatch):

@@ -41,7 +41,11 @@ from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxRun
 from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.middleware import SandboxMiddleware
 from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
-from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_STATE_KEY
+from deerflow.sandbox.skill_view import (
+    SHARED_THREAD_SKILL_VIEW_REVISION_KEY,
+    SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY,
+    SHARED_THREAD_SKILL_VIEW_STATE_KEY,
+)
 from deerflow.skills.projection import get_thread_skill_projection_paths
 from deerflow.skills.storage import get_or_new_user_skill_storage
 
@@ -1397,6 +1401,13 @@ def _make_tree_writable(root: Path) -> None:
                     pass
 
 
+def _checkpointed_skill_view(runtime: Runtime, skills: tuple[str, ...]) -> dict:
+    return {
+        SHARED_THREAD_SKILL_VIEW_STATE_KEY: skills,
+        SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: runtime.context[SHARED_THREAD_SKILL_VIEW_REVISION_KEY].to_json(),
+    }
+
+
 def _remote_skills(remote):
     return {item.parent.name for item in remote.skill_root.rglob("SKILL.md")}
 
@@ -1648,7 +1659,7 @@ def test_opensandbox_skill_views_replace_on_warm_reuse(opensandbox_skill_view):
         # reclaims the warm remote with the run's scoped view. The prepared
         # view is checkpointed, not acquired.
         update = SandboxMiddleware(lazy_init=True, available_skills=allowlist).before_agent({}, runtime)
-        assert update == (None if allowlist is None else {SHARED_THREAD_SKILL_VIEW_STATE_KEY: tuple(sorted(allowlist))})
+        assert update == (None if allowlist is None else _checkpointed_skill_view(runtime, tuple(sorted(allowlist))))
         assert "sandbox_id" not in runtime.context
         assert env.provider.acquire("thread", user_id="alice") == alice_id
         assert _remote_skills(alice) == expected
@@ -1686,7 +1697,7 @@ def test_opensandbox_policy_run_without_sandbox_tool_creates_no_remote(opensandb
     env.skill("alpha")
     runtime = Runtime(context={"thread_id": "fresh", "user_id": "alice"})
 
-    assert SandboxMiddleware(lazy_init=True, available_skills=set()).before_agent({}, runtime) == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ()}
+    assert SandboxMiddleware(lazy_init=True, available_skills=set()).before_agent({}, runtime) == _checkpointed_skill_view(runtime, ())
     assert env.sdk.remotes == []
     assert "sandbox_id" not in runtime.context
 
@@ -1712,7 +1723,7 @@ def test_opensandbox_policy_run_syncs_a_remote_an_upload_holds(opensandbox_skill
     update = SandboxMiddleware(lazy_init=True, available_skills={"alpha", "beta"}).before_agent({}, runtime)
     assert update == {
         "sandbox": {"sandbox_id": sandbox_id},
-        SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("alpha", "beta"),
+        **_checkpointed_skill_view(runtime, ("alpha", "beta")),
     }
     assert env.sdk.remotes == [remote]
     assert _remote_skills(remote) == {"alpha", "beta"}
@@ -1761,7 +1772,7 @@ def test_opensandbox_policy_run_syncs_a_remote_an_upload_is_initializing(opensan
             env.skill("beta")
             # Another user's run on the same thread ID can still stay lazy.
             other_user = Runtime(context={"thread_id": "thread", "user_id": "bob"})
-            assert SandboxMiddleware(lazy_init=True, available_skills={"alpha"}).before_agent({}, other_user) == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("alpha",)}
+            assert SandboxMiddleware(lazy_init=True, available_skills={"alpha"}).before_agent({}, other_user) == _checkpointed_skill_view(other_user, ("alpha",))
             run = executor.submit(middleware.before_agent, {}, runtime)
             assert decision_made.wait(10)
         finally:
@@ -1775,7 +1786,7 @@ def test_opensandbox_policy_run_syncs_a_remote_an_upload_is_initializing(opensan
     assert _remote_skills(remote) == {"alpha", "beta"}
     assert update == {
         "sandbox": {"sandbox_id": sandbox_id},
-        SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("alpha", "beta"),
+        **_checkpointed_skill_view(runtime, ("alpha", "beta")),
     }
 
 
@@ -1811,10 +1822,11 @@ def test_opensandbox_skill_partial_upload_preserves_warm_workspace(opensandbox_s
     assert remote.destroy_calls == 0
     assert (remote.skill_root / "custom" / "allowed").exists() is not restricted
 
+    update = middleware.before_agent({}, runtime)
     expected_update = {"sandbox": {"sandbox_id": sandbox_id}}
     if restricted:
-        expected_update[SHARED_THREAD_SKILL_VIEW_STATE_KEY] = ("allowed",)
-    assert middleware.before_agent({}, runtime) == expected_update
+        expected_update.update(_checkpointed_skill_view(runtime, ("allowed",)))
+    assert update == expected_update
     assert len(env.sdk.remotes) == 1
     assert env.provider.get(sandbox_id).read_file(draft) == "unsaved work"
     assert _remote_skills(remote) == ({"allowed"} if restricted else {"alpha", "beta", "allowed"})
@@ -1839,7 +1851,7 @@ def test_opensandbox_skill_upload_preserves_package_links(opensandbox_skill_view
     (package / "empty link").symlink_to("assets/empty", target_is_directory=True)
 
     runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
-    assert SandboxMiddleware(lazy_init=True, available_skills={"allowed"}).before_agent({}, runtime) == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("allowed",)}
+    assert SandboxMiddleware(lazy_init=True, available_skills={"allowed"}).before_agent({}, runtime) == _checkpointed_skill_view(runtime, ("allowed",))
     env.provider.acquire("thread", user_id="alice")
     uploaded = env.sdk.remotes[0].skill_root / "custom" / "allowed"
     assert (uploaded / "file link").is_symlink()
