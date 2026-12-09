@@ -1,4 +1,11 @@
-import { afterEach, describe, expect, rs, test } from "@rstest/core";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  rs,
+  test,
+} from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -89,6 +96,8 @@ const THREADS: AgentThread[] = [
 ];
 
 const clients: QueryClient[] = [];
+const NEW_RUN = "2026-12-08T09:45:00Z";
+const OLD_RUN = "2026-12-08T08:45:00Z";
 
 function cacheThreads(queryClient: QueryClient, threads: AgentThread[]) {
   queryClient.setQueryData<InfiniteThreadsData>(
@@ -161,7 +170,12 @@ function openRow(link: HTMLElement) {
   fireEvent.click(link);
 }
 
+beforeEach(() => {
+  rs.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-08T09:00:00Z"));
+});
+
 afterEach(() => {
+  rs.restoreAllMocks();
   cleanup();
   window.localStorage.clear();
   nav.activeThreadId = null;
@@ -306,11 +320,14 @@ describe("RecentChatList execution status", () => {
       const row = rowLink(OWN_THREAD);
       openRow(row);
       expect(ownStatus(label)).toBeNull();
-      expect(within(row).queryByTestId("thread-unread-dot")).toBeNull();
+      expect(within(row).getByTestId("thread-unread-dot")).not.toBeNull();
       initial.unmount();
 
       const reopened = renderRun({ updated_at: "2026-12-08T10:30:00Z" });
       expect(ownStatus(label)).toBeNull();
+      expect(
+        within(rowLink(OWN_THREAD)).getByTestId("thread-unread-dot"),
+      ).not.toBeNull();
       reopened.unmount();
 
       const otherAccount = renderRun({}, "user-2");
@@ -333,7 +350,11 @@ describe("RecentChatList execution status", () => {
         execution_status: "running" as const,
         execution_created_at: "2026-12-08T09:45:00Z",
       };
-      const other = { ...THREADS[0]!, execution_status: state };
+      const other = {
+        ...THREADS[0]!,
+        execution_status: state,
+        execution_created_at: NEW_RUN,
+      };
       const result = { ...running, execution_status: state };
       const open = renderList("en-US", OWN_THREAD, [running, other]);
       expect(ownStatus("Running")).not.toBeNull();
@@ -354,6 +375,68 @@ describe("RecentChatList execution status", () => {
         { ...result, execution_created_at: "2026-12-08T11:00:00Z" },
       ]);
       expect(ownStatus(label)).not.toBeNull();
+    },
+  );
+
+  test("a fresh browser skips historical results but shows the next interactive result even if it is not unread", async () => {
+    const result = {
+      ...thread(OWN_THREAD, "Daily report", {}, false),
+      execution_status: "completed" as const,
+      execution_created_at: OLD_RUN,
+    };
+    const view = renderList("en-US", null, [result]);
+    expect(ownStatus("Completed")).toBeNull();
+
+    const next = { ...result, execution_created_at: NEW_RUN };
+    act(() => cacheThreads(view.queryClient, [next]));
+    await waitFor(() => expect(ownStatus("Completed")).not.toBeNull());
+    view.unmount();
+
+    rs.mocked(Date.now).mockReturnValue(Date.parse("2026-12-08T10:00:00Z"));
+    renderList("en-US", null, [next]);
+    expect(ownStatus("Completed")).not.toBeNull();
+  });
+
+  test.each([false, true])(
+    "keeps the result of an in-flight run observed on first use (scheduled: %s)",
+    async (scheduled) => {
+      const chat = thread(OWN_THREAD, "Daily report", {}, false);
+      const inFlight = {
+        ...chat,
+        execution_status: "running" as const,
+        execution_created_at: OLD_RUN,
+      };
+      const task = makeScheduledTask({
+        origin_thread_id: OWN_THREAD,
+        active_run_status: "running",
+        latest_occurrence_status: "running",
+        latest_occurrence_created_at: OLD_RUN,
+        last_run_id: "earlier",
+      });
+      const view = scheduled
+        ? renderList("en-US", null, [chat], [task])
+        : renderList("en-US", null, [inFlight]);
+      expect(ownStatus("Running")).not.toBeNull();
+      act(() => {
+        if (scheduled) {
+          view.queryClient.setQueryData(
+            ["scheduled-tasks"],
+            [
+              {
+                ...task,
+                active_run_status: null,
+                latest_occurrence_status: "success",
+                last_run_id: "finished",
+              },
+            ],
+          );
+        } else {
+          cacheThreads(view.queryClient, [
+            { ...inFlight, execution_status: "completed" },
+          ]);
+        }
+      });
+      await waitFor(() => expect(ownStatus("Completed")).not.toBeNull());
     },
   );
 
@@ -389,7 +472,7 @@ describe("RecentChatList execution status", () => {
     ["en-US", true],
   ] as const) {
     const name = scheduled
-      ? "a scheduled chat uses only its latest run marker"
+      ? "a scheduled chat keeps the origin clock next to its latest run marker"
       : `shows the latest run without hiding unread or older chats (${locale})`;
     test(name, () => {
       const metadata = scheduled
@@ -398,6 +481,7 @@ describe("RecentChatList execution status", () => {
       const rows = statuses.map(([execution_status], index) => ({
         ...thread(`status-${index}`, `Report ${index}`, metadata, true),
         execution_status,
+        execution_created_at: NEW_RUN,
       }));
       renderList(locale, null, scheduled ? rows : [...rows, ...THREADS]);
       for (const [index, [status, en, zh]] of statuses.entries()) {
@@ -409,10 +493,10 @@ describe("RecentChatList execution status", () => {
         const contents = within(link);
         const marker = contents.getByRole("img", { name: label });
         if (scheduled) {
-          expect(contents.getAllByRole("img")).toHaveLength(1);
+          expect(contents.getAllByRole("img")).toHaveLength(2);
           expect(
-            link.querySelector('[data-origin-kind="schedule"]'),
-          ).toBeNull();
+            contents.getByRole("img", { name: "Scheduled run" }),
+          ).not.toBeNull();
           expect(link.textContent).not.toMatch(/\d+:\d+/);
         }
         expect(marker.title).toBe(label);
@@ -448,7 +532,16 @@ describe("RecentChatList execution status", () => {
         ).not.toBeNull();
       }
       // An old idle thread with no run evidence isn't a successful run.
-      if (!scheduled) {
+      if (scheduled) {
+        const completed = rowLink("status-4");
+        openRow(completed);
+        expect(
+          within(completed).queryByRole("img", { name: "Completed" }),
+        ).toBeNull();
+        expect(
+          within(completed).getByRole("img", { name: "Scheduled run" }),
+        ).not.toBeNull();
+      } else {
         expect(within(rowLink(OWN_THREAD)).queryByRole("img")).toBeNull();
       }
     });
@@ -458,20 +551,24 @@ describe("RecentChatList execution status", () => {
 describe("configured schedule rows", () => {
   const scheduled = makeScheduledTask();
 
-  test("a page-created schedule is available before there are chats and links to the actual task", () => {
-    renderList("en-US", null, [], [scheduled]);
-    const link = screen.getByRole("link", { name: "Daily report Scheduled" });
-    expect(link.getAttribute("href")).toBe(
-      "/workspace/scheduled-tasks?task_id=plan",
-    );
-    expect(within(link).getAllByRole("img")).toHaveLength(1);
+  test.each([
+    scheduled,
+    {
+      ...scheduled,
+      latest_occurrence_status: "failed" as const,
+      last_thread_id: RUN_THREAD,
+    },
+  ])("does not add a page-created schedule to Recent Chats (%j)", (task) => {
+    renderList("en-US", null, [], [task]);
+    expect(screen.queryAllByRole("link")).toHaveLength(0);
   });
   test.each([
-    ["en-US", "Goal not met"],
-    ["zh-CN", "目标未达成"],
+    ["en-US", "Goal not met", false],
+    ["zh-CN", "目标未达成", false],
+    ["en-US", "Couldn't check the goal", true],
   ] as const)(
-    "shows an amber unmet goal distinct from failure (%s)",
-    (locale, label) => {
+    "shows the goal outcome without treating it as a run failure (%s, %s)",
+    (locale, label, goalCheckFailed) => {
       const chat = thread(OWN_THREAD, "Daily report", {}, false);
       const once = {
         ...scheduled,
@@ -479,6 +576,8 @@ describe("configured schedule rows", () => {
         schedule_type: "once",
         status: "failed",
         latest_occurrence_status: "unmet",
+        latest_occurrence_created_at: NEW_RUN,
+        latest_occurrence_goal_check_failed: goalCheckFailed,
       } as const;
       renderList(locale, null, [chat], [once]);
       const marker = ownStatus(label);
@@ -493,6 +592,7 @@ describe("configured schedule rows", () => {
       ...scheduled,
       origin_thread_id: OWN_THREAD,
       latest_occurrence_status: "success" as const,
+      latest_occurrence_created_at: NEW_RUN,
       last_run_id: "first",
     };
     const first = renderList("en-US", null, [chat], [task]);
@@ -506,26 +606,47 @@ describe("configured schedule rows", () => {
     expect(ownStatus("Completed")).toBeNull();
     second.unmount();
 
-    renderList("en-US", null, [chat], [{ ...edited, last_run_id: "second" }]);
-    expect(ownStatus("Completed")).not.toBeNull();
-  });
-
-  test("a chat-created schedule replaces the setup turn's completed dot, without adding a second row", () => {
-    const own = {
-      ...thread(OWN_THREAD, "Daily report", {}, false),
-      execution_status: "completed" as const,
-      execution_created_at: "2026-12-01T09:59:50Z",
-    };
     renderList(
       "en-US",
       null,
-      [own],
-      [{ ...scheduled, origin_thread_id: OWN_THREAD }],
+      [chat],
+      [
+        {
+          ...edited,
+          last_run_id: "second",
+          latest_occurrence_created_at: "2026-12-08T11:00:00Z",
+        },
+      ],
     );
-    expect(ownStatus("Scheduled")).not.toBeNull();
-    openRow(rowLink(OWN_THREAD));
-    expect(ownStatus("Scheduled")).not.toBeNull();
-    expect(ownStatus("Completed")).toBeNull();
-    expect(screen.getAllByRole("link")).toHaveLength(1);
+    expect(ownStatus("Completed")).not.toBeNull();
   });
+
+  test.each([false, true])(
+    "a linked schedule uses one clock on its chat row (scheduled origin: %s)",
+    (hasOrigin) => {
+      const own = {
+        ...thread(
+          OWN_THREAD,
+          "Daily report",
+          hasOrigin ? { deerflow_origin: { kind: "schedule" } } : {},
+          false,
+        ),
+        execution_status: "completed" as const,
+        execution_created_at: "2026-12-01T09:59:50Z",
+      };
+      renderList(
+        "en-US",
+        null,
+        [own],
+        [{ ...scheduled, origin_thread_id: OWN_THREAD }],
+      );
+      const clock = hasOrigin ? "Scheduled run" : "Scheduled";
+      expect(ownStatus(clock)).not.toBeNull();
+      expect(within(rowLink(OWN_THREAD)).getAllByRole("img")).toHaveLength(1);
+      openRow(rowLink(OWN_THREAD));
+      expect(ownStatus(clock)).not.toBeNull();
+      expect(ownStatus("Completed")).toBeNull();
+      expect(screen.getAllByRole("link")).toHaveLength(1);
+    },
+  );
 });

@@ -1287,11 +1287,11 @@ async def test_active_run_status_for_reports_running_recurring_tasks_in_one_quer
 
     sf, tasks, _runs = await _sql_repos(tmp_path)
     try:
-        for task_id in ("task-running", "task-queued", "task-idle", "new", "interrupted", "failed-before-launch"):
+        for task_id in ("task-running", "task-queued", "task-idle", "new", "interrupted", "failed-before-launch", "goal-unchecked", "goal-unmet"):
             await create_task(tasks, task_id)
         await create_task(tasks, "foreign", user_id="another")
         # The newest sequence wins even if the earlier row has a later timestamp.
-        earlier = occurrence("early", "task-idle", seq=1, status="failed")
+        earlier = occurrence("early", "task-idle", seq=1, status="unmet", error="evaluator_failed")
         earlier.created_at += timedelta(days=1)
         async with sf() as session:
             session.add_all(
@@ -1302,6 +1302,8 @@ async def test_active_run_status_for_reports_running_recurring_tasks_in_one_quer
                     occurrence("i", "task-idle", seq=2),
                     occurrence("stop", "interrupted", seq=1, status="interrupted"),
                     occurrence("rejected", "failed-before-launch", seq=1, status="failed", accounted=False),
+                    occurrence("unchecked", "goal-unchecked", seq=1, status="unmet", error="evaluator_failed"),
+                    occurrence("unmet", "goal-unmet", seq=1, status="unmet", error="no_progress_detected"),
                 ]
             )
             await session.commit()
@@ -1328,7 +1330,10 @@ async def test_active_run_status_for_reports_running_recurring_tasks_in_one_quer
             "new": None,
             "interrupted": "interrupted",
             "failed-before-launch": "failed",
+            "goal-unchecked": "unmet",
+            "goal-unmet": "unmet",
         }
+        assert [row["id"] for row in listed if row["latest_occurrence_goal_check_failed"]] == ["goal-unchecked"]
         assert len(statements) == 1
         assert by_id["task-idle"]["latest_occurrence_created_at"] == "2026-10-01T01:02:00+00:00"
         assert by_id["new"]["latest_occurrence_created_at"] is None

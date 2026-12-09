@@ -50,6 +50,8 @@ export type ScheduledTask = {
   latest_occurrence_status?: ScheduledTaskRun["status"] | null;
   /** Creation time of the same occurrence as latest_occurrence_status. */
   latest_occurrence_created_at?: string | null;
+  /** The same occurrence finished, but its goal could not be checked. */
+  latest_occurrence_goal_check_failed?: boolean;
   created_at: string;
   updated_at: string;
 };

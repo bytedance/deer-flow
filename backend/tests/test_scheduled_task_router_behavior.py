@@ -1626,7 +1626,7 @@ async def test_list_projects_latest_occurrence_only_for_sidebar_opt_in(http, mon
     monkeypatch.setattr(scheduled_tasks, "get_config", lambda: config)
     task = await _seed(http.repo)
     async with http.sf.begin() as session:
-        session.add(occurrence("rejected", task["id"], seq=1, status="failed", accounted=False))
+        session.add(occurrence("unchecked", task["id"], seq=1, status="unmet", error="evaluator_failed"))
 
     response = await http.client.get("/api/scheduled-tasks")
     assert response.status_code == 200, response.text
@@ -1635,11 +1635,13 @@ async def test_list_projects_latest_occurrence_only_for_sidebar_opt_in(http, mon
     assert listed["status"] == "enabled"
     assert listed["active_run_status"] is None
     if enabled:
-        assert listed["latest_occurrence_status"] == "failed"
+        assert listed["latest_occurrence_status"] == "unmet"
         assert listed["latest_occurrence_created_at"] == "2026-10-01T01:01:00+00:00"
+        assert listed["latest_occurrence_goal_check_failed"] is True
     else:
         assert "latest_occurrence_status" not in listed
         assert "latest_occurrence_created_at" not in listed
+        assert "latest_occurrence_goal_check_failed" not in listed
 
 
 @pytest.mark.asyncio

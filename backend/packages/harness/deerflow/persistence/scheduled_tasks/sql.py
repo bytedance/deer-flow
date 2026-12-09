@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
-from deerflow.persistence.scheduled_task_runs.finalization import FinalizationObserver, automatic_runs_used, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker, utc
+from deerflow.persistence.scheduled_task_runs.finalization import CHECK_FAILURE_CODES, FinalizationObserver, automatic_runs_used, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker, utc
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
 from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project
 from deerflow.persistence.scheduled_tasks.model import ACTIVE_RUN_STATUSES, LIVE_TASK_STATUSES, ONCE_TASK_STATUS_BY_RUN_STATUS, TERMINAL_RUN_STATUSES, TERMINAL_TASK_STATUSES, ScheduledTaskRow
@@ -241,7 +241,7 @@ class ScheduledTaskRepository:
             .correlate(ScheduledTaskRow)
             .scalar_subquery()
         )
-        stmt = stmt.add_columns(ScheduledTaskRunRow.status, ScheduledTaskRunRow.created_at).outerjoin_from(ScheduledTaskRow, ScheduledTaskRunRow, ScheduledTaskRunRow.id == latest_occurrence_id)
+        stmt = stmt.add_columns(ScheduledTaskRunRow.status, ScheduledTaskRunRow.created_at, ScheduledTaskRunRow.error).outerjoin_from(ScheduledTaskRow, ScheduledTaskRunRow, ScheduledTaskRunRow.id == latest_occurrence_id)
         async with self._sf() as session:
             result = await session.execute(stmt)
             return [
@@ -249,8 +249,9 @@ class ScheduledTaskRepository:
                     **self._row_to_dict(row),
                     "latest_occurrence_status": status,
                     "latest_occurrence_created_at": coerce_iso(created_at) if created_at is not None else None,
+                    "latest_occurrence_goal_check_failed": status == "unmet" and error in CHECK_FAILURE_CODES,
                 }
-                for row, status, created_at in result
+                for row, status, created_at, error in result
             ]
 
     async def get_active_run_status(self, task_id: str) -> str | None:

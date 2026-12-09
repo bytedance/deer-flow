@@ -72,13 +72,15 @@ Hover over a marker for its label; screen readers can read the label too.
 | Amber question bubble | Waiting for your answer or approval. Open the chat to respond. |
 | Solid blue dot | Completed. |
 | Solid red dot | Failed or timed out. |
-| Solid amber dot | The scheduled goal was not met. |
+| Solid amber dot | The scheduled goal was not met or could not be checked. Hover to distinguish them. |
 
 Chat-created schedules appear on their chat's row. Schedules without a chat
-link to task details until the first launch creates a chat. Opening a chat or
-staying in it until its result arrives clears that chat's result dot in this
-browser without changing the recorded outcome. A later run can show a new dot
-when the chat is not open. Runs stopped from the composer have no status marker.
+stay on the Scheduled Tasks page. A chat's origin clock stays visible regardless
+of its run status. Opening a chat or staying in it until its result arrives clears
+that result dot in this browser. The original unread dot is controlled separately
+by the server. A browser shows new results from when it first uses the feature, including
+runs it saw in progress, without reviving historical results. Runs stopped
+from the composer have no status marker.
 
 Only structured requests show the reply marker. Older runs recorded as
 successful before this feature are not backfilled.

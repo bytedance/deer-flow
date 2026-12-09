@@ -109,7 +109,7 @@ describe("sidebar schedule markers", () => {
     expect(resolveSidebarStatus(null, marker).state).toBe("failed");
   });
   it("binds the setup marker to creator and reuse threads, never to past fresh run chats", () => {
-    const { byThread, unattached } = indexSidebarSchedules([
+    const { byThread } = indexSidebarSchedules([
       task({
         thread_id: "target",
         context_mode: "reuse_thread",
@@ -117,23 +117,10 @@ describe("sidebar schedule markers", () => {
       }),
     ]);
     expect([...byThread.keys()].sort()).toEqual(["creator", "target"]);
-    expect(unattached).toHaveLength(0);
   });
-  it("exposes a task-page link only until there is a real thread; pause or cancel removes waiting clocks", () => {
-    const unbound = task({ origin_thread_id: null });
-    expect(
-      indexSidebarSchedules([unbound]).unattached.map((x) => x.id),
-    ).toEqual(["reminder"]);
-    expect(
-      indexSidebarSchedules([{ ...unbound, last_thread_id: "run" }]).unattached,
-    ).toEqual([]);
-    for (const state of ["paused", "cancelled"] as const) {
-      const result = indexSidebarSchedules([
-        task({ status: state }),
-        { ...unbound, status: state },
-      ]);
-      expect(result.byThread.size).toBe(0);
-      expect(result.unattached).toEqual([]);
+  it("omits waiting clocks when a task is paused or cancelled", () => {
+    for (const status of ["paused", "cancelled"] as const) {
+      expect(markerFor([task({ status })])).toBeUndefined();
     }
   });
   it("prefers an active occurrence; otherwise the newest occurrence wins, independent of API order", () => {

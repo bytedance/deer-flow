@@ -15,7 +15,7 @@ import {
   Trash2,
 } from "lucide-react";
 import Link from "next/link";
-import { useParams, usePathname, useSearchParams } from "next/navigation";
+import { useParams, usePathname } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -54,11 +54,9 @@ import { hasPermission, PERMISSIONS } from "@/core/auth/permissions";
 import { useI18n } from "@/core/i18n/hooks";
 import type { Translations } from "@/core/i18n/locales/types";
 import { useProjects } from "@/core/projects";
-import { taskPagePath } from "@/core/scheduled-tasks/events";
 import {
   isSidebarResult,
   type SidebarStatus,
-  type UnattachedSidebarTask,
 } from "@/core/scheduled-tasks/sidebar-status";
 import { useLocalSettings } from "@/core/settings";
 import { isStaticWebsiteOnly } from "@/core/static-mode";
@@ -234,11 +232,7 @@ export function ThreadSidebarItem({
     viewed,
     markViewed,
   } = useSidebarThreadStatus(thread, user?.id, isActive);
-  // A locally acknowledged result must not fall back to the old unread dot.
-  const unread = thread.unread === true && !isActive && !viewed;
-  // Without execution state, the schedule clock is origin information,
-  // not a replacement for the existing unread dot.
-  const showOrigin = origin?.kind !== "schedule" || current == null;
+  const unread = thread.unread === true && !isActive;
   const status = current === "stopped" || viewed ? null : current;
   const statusLabel = sidebarStatusLabel(status, t);
   const baseLabel = unread
@@ -247,7 +241,9 @@ export function ThreadSidebarItem({
   const rowLabel =
     baseLabel && statusLabel ? `${baseLabel} · ${statusLabel}` : baseLabel;
   const indicator =
-    status && statusLabel ? (
+    status &&
+    statusLabel &&
+    !(status === "scheduled" && origin?.kind === "schedule") ? (
       <ThreadRunStatusIndicator status={status} label={statusLabel} />
     ) : unread ? (
       <ThreadUnreadDot />
@@ -288,7 +284,7 @@ export function ThreadSidebarItem({
               {branchEntry.isLastSibling ? "└─" : "├─"}
             </span>
           )}
-          {showOrigin && <ThreadOriginIcon origin={origin} />}
+          <ThreadOriginIcon origin={origin} />
           {pinned && (
             <Pin
               aria-hidden="true"
@@ -489,6 +485,7 @@ function sidebarStatusLabel(
   t: Translations,
 ) {
   if (status === "unmet") return t.scheduledTasks.runStatus.unmet;
+  if (status === "unchecked") return t.scheduledTasks.goal.unchecked;
   return status && Object.hasOwn(t.chats.runStatus, status)
     ? t.chats.runStatus[status]
     : undefined;
@@ -498,6 +495,7 @@ const runResultColors = {
   completed: "bg-run-completed",
   failed: "bg-destructive",
   unmet: "bg-run-attention",
+  unchecked: "bg-run-attention",
 } as const;
 
 function ThreadRunStatusIndicator({
@@ -526,40 +524,8 @@ function ThreadRunStatusIndicator({
   );
 }
 
-/** Page-created fresh schedules have no chat to link to until first launch. */
-function UnattachedScheduleItem({ task }: { task: UnattachedSidebarTask }) {
-  const { t } = useI18n();
-  const path = usePathname();
-  const params = useSearchParams();
-  const label = sidebarStatusLabel(task.state, t);
-  return (
-    <SidebarMenuItem>
-      <SidebarMenuButton
-        asChild
-        isActive={
-          path === "/workspace/scheduled-tasks" &&
-          params.get("task_id") === task.id
-        }
-      >
-        <Link
-          className="text-muted-foreground min-w-0"
-          href={taskPagePath(task.id)}
-        >
-          <span className="min-w-0 truncate">{task.title}</span>
-          {label && (
-            <span className="ml-auto inline-flex shrink-0">
-              <ThreadRunStatusIndicator status={task.state} label={label} />
-            </span>
-          )}
-        </Link>
-      </SidebarMenuButton>
-    </SidebarMenuItem>
-  );
-}
-
 export function RecentChatList() {
-  const { enabled: watchExecution, unattached: unattachedTasks } =
-    useSidebarSchedules();
+  const { enabled: watchExecution } = useSidebarSchedules();
   const { t } = useI18n();
   const pathname = usePathname();
   const { thread_id: threadIdFromPath } = useParams<{
@@ -684,7 +650,6 @@ export function RecentChatList() {
   // exist on the server. Keep the pagination controls mounted then; flat mode
   // keeps the original "empty list renders nothing" behavior.
   if (
-    unattachedTasks.length === 0 &&
     visibleThreads.length === 0 &&
     !(grouped && hasNextPage && threadListModel.canLoadMore)
   ) {
@@ -704,9 +669,6 @@ export function RecentChatList() {
             className="flex w-full flex-col gap-1"
             style={{ overflowAnchor: "none" }}
           >
-            {unattachedTasks.map((task) => (
-              <UnattachedScheduleItem key={task.id} task={task} />
-            ))}
             <VirtualThreadList
               estimateSize={36}
               gap={4}

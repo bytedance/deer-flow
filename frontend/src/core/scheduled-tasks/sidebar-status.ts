@@ -8,27 +8,28 @@ type ScheduleState =
   | "completed"
   | "failed"
   | "unmet"
+  | "unchecked"
   | "stopped";
 
 export type SidebarStatus = ThreadExecutionStatus | ScheduleState;
 
 export function isSidebarResult(
   state: SidebarStatus | null | undefined,
-): state is "completed" | "failed" | "unmet" {
-  return state === "completed" || state === "failed" || state === "unmet";
+): state is "completed" | "failed" | "unmet" | "unchecked" {
+  return (
+    state === "completed" ||
+    state === "failed" ||
+    state === "unmet" ||
+    state === "unchecked"
+  );
 }
 
 type Marker = {
   state: ScheduleState;
   changedAt: number;
+  createdAt: string | null;
   id: string;
   revision: string;
-};
-
-export type UnattachedSidebarTask = {
-  id: string;
-  title: string;
-  state: Exclude<ScheduleState, "stopped">;
 };
 
 function takesPriority(marker: Marker, previous: Marker) {
@@ -44,7 +45,9 @@ function scheduleState(task: ScheduledTask): ScheduleState | null {
   if (task.active_run_status === "queued") return "scheduled";
   if (task.status === "cancelled" || task.status === "paused") return null;
   // An unmet one-time occurrence also marks its parent task as failed.
-  if (task.latest_occurrence_status === "unmet") return "unmet";
+  if (task.latest_occurrence_status === "unmet") {
+    return task.latest_occurrence_goal_check_failed ? "unchecked" : "unmet";
+  }
   if (task.status === "failed") return "failed";
   switch (task.latest_occurrence_status) {
     case "success":
@@ -70,7 +73,6 @@ function scheduleState(task: ScheduledTask): ScheduleState | null {
 
 export function indexSidebarSchedules(tasks: readonly ScheduledTask[]) {
   const byThread = new Map<string, Marker>();
-  const unattached: UnattachedSidebarTask[] = [];
   for (const task of tasks) {
     const state = scheduleState(task);
     if (!state) continue;
@@ -85,6 +87,7 @@ export function indexSidebarSchedules(tasks: readonly ScheduledTask[]) {
       changedAt: Number.isFinite(changedAt)
         ? changedAt
         : Number.NEGATIVE_INFINITY,
+      createdAt: task.latest_occurrence_created_at ?? null,
       id: task.id,
       // Task edits should not revive a dismissed occurrence result.
       revision: `schedule:${task.id}:${task.last_run_id ?? task.last_run_at ?? task.latest_occurrence_created_at ?? task.updated_at}`,
@@ -93,9 +96,6 @@ export function indexSidebarSchedules(tasks: readonly ScheduledTask[]) {
       task.origin_thread_id,
       task.context_mode === "reuse_thread" ? task.thread_id : null,
     ];
-    if (!targets.some(Boolean) && !task.last_thread_id && state !== "stopped") {
-      unattached.push({ id: task.id, title: task.title, state });
-    }
     for (const threadId of targets) {
       if (!threadId) continue;
       const prev = byThread.get(threadId);
@@ -104,7 +104,7 @@ export function indexSidebarSchedules(tasks: readonly ScheduledTask[]) {
       }
     }
   }
-  return { byThread, unattached };
+  return { byThread };
 }
 
 export function resolveSidebarStatus(
@@ -112,7 +112,8 @@ export function resolveSidebarStatus(
   marker: Marker | undefined,
   runCreatedAt?: string | null,
 ) {
-  const chat = { state: run, revision: runCreatedAt ?? null };
+  const createdAt = runCreatedAt ?? null;
+  const chat = { state: run, revision: createdAt, createdAt };
   if (!marker || run === "running" || run === "queued" || run === "waiting")
     return chat;
   const admitted = runCreatedAt ? Date.parse(runCreatedAt) : NaN;
