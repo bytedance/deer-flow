@@ -128,6 +128,11 @@ function ConfiguredPluginSettings({
 const LarkSettings = dynamic(() =>
   import("./lark-plugin-settings").then((module) => module.LarkPluginSettings),
 );
+const ComputerUseSettings = dynamic(() =>
+  import("./computer-use-plugin-settings").then(
+    (module) => module.ComputerUsePluginSettings,
+  ),
+);
 /** One registration per integration flow, never one conditional per catalog item. */
 export const pluginSettingsAdapters: Record<
   string,
@@ -136,4 +141,5 @@ export const pluginSettingsAdapters: Record<
   mcp: ConfiguredPluginSettings,
   business: ConfiguredPluginSettings,
   lark: () => <LarkSettings />,
+  computer_use: ComputerUseSettings,
 };
