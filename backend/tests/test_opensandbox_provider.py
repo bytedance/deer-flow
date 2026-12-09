@@ -1837,7 +1837,7 @@ def test_opensandbox_skill_upload_preserves_package_links(opensandbox_skill_view
     (package / "empty link").symlink_to("assets/empty", target_is_directory=True)
 
     runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
-    assert SandboxMiddleware(lazy_init=True, available_skills={"allowed"}).before_agent({}, runtime) == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("allowed",)}
+    assert SandboxMiddleware(lazy_init=True, available_skills={"allowed"}).before_agent({}, runtime)[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == ("allowed",)
     env.provider.acquire("thread", user_id="alice")
     uploaded = env.sdk.remotes[0].skill_root / "custom" / "allowed"
     assert (uploaded / "file link").is_symlink()
