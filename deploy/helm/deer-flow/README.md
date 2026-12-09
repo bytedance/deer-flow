@@ -506,6 +506,7 @@ container escalates privileges or runs as uid 0.
 | provisioner | 1000 | — | no PVC; `PYTHONDONTWRITEBYTECODE=1` |
 | postgres | 999 (`postgres`) | 999 | the default `postgres:16` initializes a new database in `pgdata/` on the writable volume and reuses an existing database at the volume root |
 | redis | 999 (`redis`) | 999 | official `redis:7-alpine` entrypoint detects non-root and skips the gosu dance; data PVC group-writable via fsGroup |
+| computer desktop (optional) | 1000 (configurable, never 0) | 1000 | `readOnlyRootFilesystem: true`; an `emptyDir` per `computerUse.desktop.writablePaths` entry plus a memory-backed `/dev/shm`; no ServiceAccount token |
 
 Every container sets:
 
@@ -682,6 +683,42 @@ credentials still follow the normal install/authorize flow. The Lark
 integration status reports `sandbox_runtime_mode` / `sandbox_runtime_ready` so
 the Settings UI surfaces a missing runtime instead of a later
 `command not found`.
+
+## Computer Use desktop (optional)
+
+`computerUse.desktop` deploys one isolated desktop for the `remote_cua`
+Computer Use backend. It is off by default, and the chart has no default image:
+set `image` to a desktop runtime image you supply. DeerFlow never defaults to
+an FSL-1.1-MIT image such as `cua-spacesd`. While the desktop is enabled, the
+render fails when `image` is empty, when no bearer token is available, or when
+a uid/gid is `0`.
+
+```yaml
+secrets:
+  CUA_ENV_TOKEN: "<random token>"   # the Gateway reads it via envFrom too
+computerUse:
+  desktop:
+    enabled: true
+    image: registry.example.com/my-desktop:1.0
+    writablePaths: [/tmp, /var/tmp, /run, /home/desktop]
+    networkPolicy:
+      extraBlockedCIDRs: []          # add Pod/Service CIDRs outside the built-in ranges
+      ingressCIDRs: []               # only for a Gateway outside the cluster
+```
+
+The chart renders a Deployment and Service `<release>-deer-flow-desktop` and two
+NetworkPolicies. The Pod runs non-root with every capability dropped, a
+read-only root filesystem (an `emptyDir` for each `writablePaths` entry and a
+memory-backed `/dev/shm`), seccomp `RuntimeDefault`, requests and limits, and
+no ServiceAccount token. The egress policy allows DNS to the `dns` Pods and the
+public internet but blocks RFC 1918, CGNAT, link-local (including
+`169.254.169.254`), loopback, `fc00::/7`, `fe80::/10` and `extraBlockedCIDRs`.
+The ingress policy admits only this release's Gateway Pods on `port`. The
+policies cannot be turned off, and they need a CNI that enforces NetworkPolicy.
+
+`helm install` prints the `computer_use` block to add to `config`. Read
+[Kubernetes desktop template](../../../docs/guide/computer-use.md#kubernetes-desktop-template)
+for the security model, and `values.yaml` for every option.
 
 ## Lint / dry-run
 

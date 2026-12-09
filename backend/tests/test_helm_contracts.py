@@ -1080,6 +1080,94 @@ def test_rendered_notes_use_the_configured_nginx_port(tmp_path: Path, port: int)
         assert "2026:2026" not in notes
 
 
+# --- test_helm_computer_desktop ---
+# The rendered objects are compared with docker/provisioner/desktop.py in
+# test_provisioner_desktop.py; these cases cover the chart's own gates.
+
+DESKTOP_ON = ("computerUse.desktop.enabled=true", "computerUse.desktop.image=registry.example.com/desktop:1.0")
+
+
+def _helm_failure(*settings: str) -> str:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("helm is unavailable")
+    command = [helm, "template", RELEASE, str(CHART)]
+    for setting in settings:
+        command.extend(["--set", setting])
+    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+    assert result.returncode != 0, f"render unexpectedly succeeded for {settings}"
+    return result.stderr
+
+
+def _desktop_objects(documents: list[dict]) -> list[dict]:
+    return [document for document in documents if document.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/component") == "computer-desktop"]
+
+
+def test_computer_desktop_renders_nothing_by_default() -> None:
+    assert _desktop_objects(_render_chart()) == []
+    assert _values()["computerUse"]["desktop"]["image"] == "", "the chart must not default to any desktop image"
+
+
+@pytest.mark.parametrize(
+    ("settings", "fragment"),
+    [
+        (("computerUse.desktop.enabled=true",), "computerUse.desktop.image is required"),
+        (DESKTOP_ON, "computerUse.desktop needs a bearer token"),
+        ((*DESKTOP_ON, "secrets.OTHER=x"), "secrets.CUA_ENV_TOKEN"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.runAsUser=0"), "runAsUser"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.writablePaths={/tmp,/tmp}"), "twice"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.writablePaths={/dev/shm}"), "/dev/shm"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.writablePaths={/var/../etc}"), "normalized"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.networkPolicy.extraBlockedCIDRs={0.0.0.0/0}"), "extraBlockedCIDRs"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.networkPolicy.dns.podSelector=null"), "podSelector"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.networkPolicy.enabled=false"), "enabled"),
+    ],
+)
+def test_computer_desktop_render_gates(settings: tuple[str, ...], fragment: str) -> None:
+    assert fragment in _helm_failure(*settings)
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected_secret"),
+    [
+        (("secrets.CUA_ENV_TOKEN=x",), "deer-flow-deer-flow-provider"),
+        (("existingSecret=operator-secrets",), "operator-secrets"),
+        (("computerUse.desktop.token.secretName=desktop-token",), "desktop-token"),
+    ],
+)
+def test_computer_desktop_token_follows_the_gateway_secret(settings: tuple[str, ...], expected_secret: str) -> None:
+    documents = _render_chart(*DESKTOP_ON, *settings, release=RELEASE)
+    desktop = _container(documents, "desktop")
+    assert _secret_ref(desktop, "CUA_ENV_TOKEN") == {"name": expected_secret, "key": "CUA_ENV_TOKEN"}
+    if not settings[0].startswith("computerUse."):
+        gateway = _container(documents, "gateway")
+        assert {"secretRef": {"name": expected_secret}} in gateway["envFrom"], "the Gateway must read the same token as computer_use.remote.token"
+
+
+def test_computer_desktop_ingress_admits_only_this_releases_gateway() -> None:
+    documents = _render_chart(*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.networkPolicy.ingressCIDRs={192.168.65.0/24}", "computerUse.desktop.service.type=NodePort", release=RELEASE)
+    gateway = _by_kind(documents, "Deployment", "-gateway")
+    policy = _by_kind(documents, "NetworkPolicy", "-desktop-ingress")
+    (rule,) = policy["spec"]["ingress"]
+    assert rule["from"] == [
+        {"podSelector": {"matchLabels": gateway["spec"]["selector"]["matchLabels"]}},
+        {"ipBlock": {"cidr": "192.168.65.0/24"}},
+    ]
+    assert rule["ports"] == [{"protocol": "TCP", "port": 3211}]
+    assert _by_kind(documents, "Service", "-desktop")["spec"]["type"] == "NodePort"
+    # Every desktop object is labelled for the release; no sandbox label leaks
+    # in, or the provisioner's orphan sweep would delete the desktop Pod.
+    desktop_pod = _by_kind(documents, "Deployment", "-desktop")["spec"]["template"]["metadata"]["labels"]
+    assert desktop_pod.get("app") != "deer-flow-sandbox"
+    assert {document["kind"] for document in _desktop_objects(documents)} == {"NetworkPolicy", "Service", "Deployment"}
+
+
+def test_rendered_notes_print_the_desktop_base_url(tmp_path: Path) -> None:
+    notes = _render_notes(tmp_path, *DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x")
+    assert "base_url: http://deer-flow-deer-flow-desktop.deer-flow.svc.cluster.local:3211" in notes
+    assert "base_url: http://" not in _render_notes(tmp_path / "off")
+
+
 # --- Published backend images (container.yaml / nightly.yaml) ---
 
 # The published backend images and the extras baked into them (#8311).

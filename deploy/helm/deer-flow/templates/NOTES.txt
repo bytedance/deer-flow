@@ -141,6 +141,26 @@ write_file, str_replace, bash - run inside the AIO sandbox) and web tools
 (web_search, web_fetch, image_search - no API key) by default. Add or swap
 tools under `config` -> `tools:` (see config.example.yaml); the web tools need
 outbound internet from the gateway pod.
+{{- if .Values.computerUse.desktop.enabled }}
+
+Computer Use desktop (operator image {{ .Values.computerUse.desktop.image }}):
+  • Deployment + Service `{{ include "deer-flow.fullname" . }}-desktop` run one
+    unprivileged desktop; one conversation can use it at a time.
+  • NetworkPolicies `{{ include "deer-flow.fullname" . }}-desktop-egress` and
+    `-ingress` block cluster-internal destinations and admit only the gateway.
+    They take effect only with a CNI that enforces NetworkPolicy.
+  • Point the gateway at it under `config`:
+
+      computer_use:
+        enabled: true
+        backend: remote_cua
+        remote:
+          base_url: http://{{ include "deer-flow.fullname" . }}-desktop.{{ include "deer-flow.namespace" . }}.svc.cluster.local:{{ .Values.computerUse.desktop.port }}
+          token: ${{ .Values.computerUse.desktop.token.secretKey }}
+          allow_insecure_http: true
+
+    and complete the hitl_approval prerequisites in docs/guide/computer-use.md.
+{{- end }}
 
 Pod security:
   • All pods run non-root: gateway/frontend/provisioner uid 1000, nginx uid 101,
