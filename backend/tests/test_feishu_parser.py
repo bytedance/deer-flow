@@ -1405,6 +1405,36 @@ def test_feishu_post_code_block_inside_a_paragraph_starts_on_its_own_line():
     assert parsed.text == "Run\n\n```bash\nmake test\n```\n\nand see [the log](https://example.com/log)"
 
 
+def test_feishu_post_keeps_mentions_like_a_text_message():
+    """A post ``at`` element carries ``user_id``/``user_name`` and no ``text``; the mention must survive like ``@_user_N`` does in a text message."""
+    channel = FeishuChannel(MessageBus(), {"app_id": "test", "app_secret": "test"})
+    post = _make_post_event(
+        {
+            "title": "",
+            "content": [
+                [
+                    {"tag": "at", "user_id": "@_user_1", "user_name": "DeerFlow", "style": []},
+                    {"tag": "text", "text": "please ask", "style": []},
+                    {"tag": "at", "user_id": "@_user_2", "user_name": "Alice", "style": []},
+                    {"tag": "text", "text": "to review", "style": []},
+                ]
+            ],
+        }
+    )
+    text = _make_post_event({"text": "@_user_1 please ask @_user_2 to review"})
+
+    parsed_post = channel._parse_message_event(post)
+    parsed_text = channel._parse_message_event(text)
+
+    assert parsed_post is not None and parsed_text is not None
+    assert parsed_post.text == "@_user_1 please ask @_user_2 to review"
+    assert parsed_post.text == parsed_text.text
+
+    mention_only = channel._parse_message_event(_make_post_event({"content": [[{"tag": "at", "user_id": "@_user_2", "user_name": "Alice", "style": []}]]}))
+    assert mention_only is not None
+    assert mention_only.text == "@_user_2"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("code", ["bind-code", None])
 async def test_feishu_post_connect_reads_only_the_caption(monkeypatch, code):
@@ -1441,7 +1471,7 @@ async def test_feishu_post_goal_parses_caption_before_loading_files(tmp_path, mo
     monkeypatch.setattr(channel, "_schedule_prepare_inbound", schedule)
     event = _make_post_event(
         {
-            "content": [[{"tag": "at", "text": "@_user_1"}, {"tag": "text", "text": f"/goal {argument}"}]],
+            "content": [[{"tag": "at", "user_id": "@_user_1", "user_name": "DeerFlow", "style": []}, {"tag": "text", "text": f"/goal {argument}"}]],
             "files": [{"file_key": "file_a"}, {"file_key": "file_b"}],
         }
     )

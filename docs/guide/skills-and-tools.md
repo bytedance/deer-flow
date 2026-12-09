@@ -210,10 +210,10 @@ The [image-generation skill](../../skills/public/image-generation/SKILL.md#outpu
 decodes Gemini base64 image data before opening the output file,
 preserving an existing image when decoding fails. For OpenAI-compatible providers,
 the CLI rejects an empty download or empty data URL before creating the output
-directory or opening the file. If a MiniMax prompt exceeds 1500 characters, the CLI
-reports the limit on stderr and exits with status 1 before contacting the provider.
-With the legacy MiniMax `/v1/image_generation` endpoint, a decode failure can still
-erase an existing output image. Use a fresh `--output-file` path to keep the previous image.
+directory or opening the file. The default MiniMax H3 path does the same. With
+`MINIMAX_IMAGE_MODEL=image-01`, the legacy MiniMax `/v1/image_generation` endpoint is
+used, and a decode failure can still erase an existing output image. Use a fresh
+`--output-file` path to keep the previous image.
 
 The [music-generation skill](../../skills/public/music-generation/SKILL.md#output-handling) preserves existing output when the provider returns malformed, empty or unrecognized audio.
 Its optional `is_instrumental` field accepts the JSON booleans `true` and `false`. For other values, the CLI prints the error to stderr and exits with status 1 before sending a request to MiniMax.

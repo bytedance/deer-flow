@@ -141,7 +141,7 @@ class _ScriptedAgent:
                 state["title"] = self.title
 
             if self.checkpointer is not None:
-                await _write_checkpoint(self.checkpointer, thread_id=thread_id, state=state)
+                await _write_checkpoint(self.checkpointer, thread_id=thread_id, state=state, metadata=config["metadata"])
             self.controller.checkpoint_written.set()
 
             yield _stream_item_for_mode(stream_mode, state)
@@ -492,7 +492,7 @@ def _last_human_text(graph_input: dict) -> str:
     return str(content)
 
 
-async def _write_checkpoint(checkpointer: Any, *, thread_id: str, state: dict[str, Any]) -> None:
+async def _write_checkpoint(checkpointer: Any, *, thread_id: str, state: dict[str, Any], metadata: dict[str, Any] | None = None) -> None:
     from langgraph.checkpoint.base import empty_checkpoint
 
     checkpoint = empty_checkpoint()
@@ -500,6 +500,7 @@ async def _write_checkpoint(checkpointer: Any, *, thread_id: str, state: dict[st
     checkpoint["channel_versions"] = {key: 1 for key in state}
     config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
     metadata = {
+        **(metadata or {}),
         "source": "loop",
         "step": 1,
         "writes": {"scripted_agent": {"title": state.get("title"), "message_count": len(state.get("messages", []))}},
@@ -872,6 +873,40 @@ def test_static_breakpoint_resumes_with_null_input(isolated_app, checkpoint_mode
         replies = [message["content"] for message in state["values"]["messages"] if message["type"] == "ai"]
         assert replies == ["One model call."]
         assert "failed to project MCP task state" not in caplog.text
+
+
+@pytest.mark.parametrize("route", ["thread", "stateless"])
+@pytest.mark.parametrize("checkpoint_mode", ["full", "delta"])
+def test_wait_returns_own_checkpoint_after_next_run(isolated_app, monkeypatch, route, checkpoint_mode):
+    from starlette.testclient import TestClient
+
+    from app.gateway.routers import runs, thread_runs
+    from deerflow.config.app_config import get_app_config
+
+    get_app_config().database.checkpoint_channel_mode = checkpoint_mode
+    model = FakeToolCallingModel(responses=[AIMessage(content="Answer A"), AIMessage(content="Answer B")])
+    with patch("deerflow.agents.lead_agent.agent.create_chat_model", return_value=model), TestClient(isolated_app) as client:
+        headers = {"X-CSRF-Token": _register_user(client)}
+        thread_id = _create_thread(client, headers["X-CSRF-Token"])
+        path = f"/api/threads/{thread_id}/runs/wait" if route == "thread" else "/api/runs/wait"
+        body = _run_body(config={"configurable": {"thread_id": thread_id}}, context={"thinking_enabled": False, "subagent_enabled": False})
+        router = thread_runs if route == "thread" else runs
+        wait = router.wait_for_run_completion
+
+        async def finish_b_before_a_reads(*args, **kwargs):
+            completed = await wait(*args, **kwargs)
+            monkeypatch.setattr(router, "wait_for_run_completion", wait)
+            second = await asyncio.to_thread(client.post, path, json=body, headers=headers)
+            assert second.status_code == 200, second.text
+            assert second.json()["messages"][-1]["content"] == "Answer B"
+            return completed
+
+        monkeypatch.setattr(router, "wait_for_run_completion", finish_b_before_a_reads)
+        first = client.post(path, json=body, headers=headers)
+        assert first.status_code == 200, first.text
+        assert first.json()["messages"][-1]["content"] == "Answer A"
+        head = client.get(f"/api/threads/{thread_id}/state").json()
+        assert head["values"]["messages"][-1]["content"] == "Answer B"
 
 
 @pytest.mark.parametrize("checkpoint_mode", ["full", "delta"])
