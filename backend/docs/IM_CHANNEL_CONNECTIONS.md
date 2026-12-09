@@ -62,18 +62,9 @@ sequenceDiagram
     Gateway-->>Browser: code, attempt ID, and Telegram deep link when applicable
 
     Chat->>Worker: /connect <code> (Telegram: /start <code>)
-    alt Slack or Telegram
-        Worker->>Store: confirm_binding(code, validated platform identity, message ID)
-        Note over Store: One commit for code, connection, ownership transfer, and receipt
-        Store-->>Worker: confirmed, already processed, or invalid
-    else Other bindable channels
-        Worker->>Store: consume_oauth_state(code)
-        Store-->>Worker: owner or invalid
-        opt Valid code and identity
-            Worker->>Store: upsert_connection(owner, platform identity)
-            Store-->>Worker: connection row
-        end
-    end
+    Worker->>Store: confirm_binding(code, validated platform identity, message ID)
+    Note over Store: One commit for code, connection, ownership transfer, and receipt
+    Store-->>Worker: confirmed, already processed, or invalid
     Worker-->>Chat: localized confirmation or error
 ```
 
@@ -328,7 +319,7 @@ sequenceDiagram
 - [AGENTS.md](../AGENTS.md) → "IM Channels System" — the index view in `backend/AGENTS.md` (configuration knobs, message flow, component list)
 - [GITHUB_AGENTS.md](GITHUB_AGENTS.md) — webhook-driven GitHub channel, agent bindings, fan-out, token lifecycle
 - `app/channels/manager.py` — dispatcher, `_channel_storage_user_id`, `_handle_chat`, `_handle_streaming_chat`
-- `deerflow.persistence.channel_connections` — SQL tables (`channel_connections`, `channel_oauth_states`, `channel_conversations`, `channel_credentials`) and `upsert_connection` / `consume_oauth_state` / `find_connection_by_external_identity`
+- `deerflow.persistence.channel_connections` — SQL tables (`channel_connections`, `channel_oauth_states`, `channel_conversations`, `channel_credentials`) and `confirm_binding` / `find_connection_by_external_identity`
 
 ---
 
@@ -459,17 +450,17 @@ The user can close the dialog or return to Settings to see the actual list.
 
 Every worker answers the bind message in the chat: `<Provider> connected to DeerFlow.` on success, otherwise that the code (Telegram: the link) is invalid or expired, or that the bind could not be completed from that message. Replies use the code owner's web UI language once the code is consumed, else `channel_connections.notification_locale` ([reply language](#goal-status-goal)).
 
-Slack and Telegram validate the message's platform identity before confirming
+Each worker validates the message's platform identity before confirming
 the binding. The database commits the code consumption, connection, any
 ownership transfer, and the browser receipt together. If the write rolls back,
 the previous binding stays active and the same confirmation can retry until
 the code expires.
 
-The bot sends its confirmation reply after commit. If the platform redelivers
-that same message within the code's lifetime, the bot reports the request as
-already processed. The replay leaves the connection and its owner as they are,
-including after an unlink or transfer. A fresh code and confirmation can bind
-the account again.
+The bot sends its confirmation reply after commit. When a redelivery reaches
+the binding handler with the original platform message ID within the code's
+lifetime, the bot reports the request as already processed. The replay leaves
+the connection and its owner as they are, including after an unlink or transfer.
+A fresh code and confirmation can bind the account again.
 
 Telegram:
 
