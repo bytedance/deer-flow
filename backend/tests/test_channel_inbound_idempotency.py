@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+import pytest_asyncio
 from langgraph_sdk.errors import ConflictError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -496,25 +497,64 @@ async def test_new_command_still_rebinds_the_conversation(tmp_path):
         await engine.dispose()
 
 
-async def test_connection_bound_conversation_converges_through_the_repository(tmp_path):
+@pytest_asyncio.fixture
+async def connection_repo(tmp_path):
     from deerflow.persistence.channel_connections import ChannelConnectionRepository, ChannelCredentialCipher
     from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
 
     await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'connections.db'}", sqlite_dir=str(tmp_path))
     try:
-        repo = ChannelConnectionRepository(get_session_factory(), cipher=ChannelCredentialCipher.from_key("k"))
-        connection = await repo.upsert_connection(owner_user_id="alice", provider="slack", external_account_id="U1", workspace_id="T1")
-        msg = _slack()
-        msg.connection_id, msg.owner_user_id = connection["id"], "alice"
-        manager_a, manager_b = _manager(), _manager()
-        manager_a._connection_repo = manager_b._connection_repo = repo
-        client_b = _client("thread-b")
-
-        assert await manager_a._get_or_create_thread(_client("thread-a"), msg) == ("thread-a", True)
-        manager_b._lookup_thread_id = AsyncMock(return_value=None)
-        assert await manager_b._get_or_create_thread(client_b, msg) == ("thread-a", False)
-
-        assert client_b.threads.delete.await_args.args == ("thread-b",)
-        assert await repo.get_thread_id(connection["id"], "C1") == "thread-a"
+        yield ChannelConnectionRepository(get_session_factory(), cipher=ChannelCredentialCipher.from_key("k"))
     finally:
         await close_engine()
+
+
+async def test_connection_bound_conversation_converges_through_the_repository(connection_repo):
+    connection = await connection_repo.upsert_connection(owner_user_id="alice", provider="slack", external_account_id="U1", workspace_id="T1")
+    msg = _slack()
+    msg.connection_id, msg.owner_user_id = connection["id"], "alice"
+    manager_a, manager_b = _manager(), _manager()
+    manager_a._connection_repo = manager_b._connection_repo = connection_repo
+    client_b = _client("thread-b")
+
+    assert await manager_a._get_or_create_thread(_client("thread-a"), msg) == ("thread-a", True)
+    manager_b._lookup_thread_id = AsyncMock(return_value=None)
+    assert await manager_b._get_or_create_thread(client_b, msg) == ("thread-a", False)
+
+    assert client_b.threads.delete.await_args.args == ("thread-b",)
+    assert await connection_repo.get_thread_id(connection["id"], "C1") == "thread-a"
+
+
+async def test_matching_external_accounts_keep_their_own_threads_and_files(connection_repo, tmp_path, monkeypatch):
+    from app.channels.dingtalk import DingTalkChannel
+    from app.channels.message_bus import INBOUND_FILE_CONTENT_KEY
+    from app.channels.slack import SlackChannel
+    from deerflow.config.paths import Paths
+
+    paths = Paths(tmp_path)
+    monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "0")
+    monkeypatch.setattr("deerflow.config.paths._paths", paths)
+    manager = ChannelManager(bus=MessageBus(), store=JsonChannelStore(tmp_path / "threads.json"), connection_repo=connection_repo, require_bound_identity=True)
+    adapter_config = {"connection_repo": connection_repo}
+    deliveries = [
+        (SlackChannel(manager.bus, adapter_config), "alice", {"team_id": "room"}),
+        (DingTalkChannel(manager.bus, adapter_config), "bob", {"conversation_type": "2", "conversation_id": "room"}),
+    ]
+    for channel, owner, _ in deliveries:
+        await connection_repo.upsert_connection(owner_user_id=owner, provider=channel.name, external_account_id="sender", workspace_id="room")
+    client = _client()
+    client.threads.create.side_effect = [{"thread_id": "thread-a"}, {"thread_id": "thread-b"}]
+    manager._client = client
+    for channel, owner, metadata in deliveries:
+        files = [{"filename": "report.txt", INBOUND_FILE_CONTENT_KEY: channel.name.encode()}]
+        msg = InboundMessage(channel_name=channel.name, chat_id="room", user_id="sender", text="Read the report", files=files, metadata=metadata)
+        await channel._attach_connection_identity(msg)
+        assert msg.owner_user_id == owner
+        await manager._handle_chat(msg)
+        thread_id, _ = client.runs.wait.await_args.args
+        assert client.runs.wait.await_args.kwargs["context"]["user_id"] == owner
+        assert await connection_repo.get_thread_id(msg.connection_id, "room") == thread_id
+        assert (paths.sandbox_uploads_dir(thread_id, user_id=owner) / "report.txt").read_bytes() == channel.name.encode()
+    assert {call.args[0] for call in client.runs.wait.await_args_list} == {"thread-a", "thread-b"}
+    assert not paths.sandbox_uploads_dir("thread-b", user_id="alice").exists()
+    assert not paths.sandbox_uploads_dir("thread-a", user_id="bob").exists()
