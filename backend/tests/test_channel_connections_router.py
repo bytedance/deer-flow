@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from functools import partial
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,8 +13,8 @@ from uuid import UUID
 import pytest
 from _router_auth_helpers import make_authed_test_app
 from fastapi.testclient import TestClient
+from support import catalog_channel
 
-from app.channels.base import Channel
 from app.channels.runtime_config_store import ChannelRuntimeConfigStore, merge_runtime_channel_configs
 from app.gateway.auth.models import User
 from app.gateway.routers import channel_connections
@@ -93,47 +94,17 @@ def _channels(app) -> dict:
     return result
 
 
-class _CatalogTextChannel(Channel):
-    def __init__(self, bus, config):
-        super().__init__("catalog-text", bus, config)
-
-    async def start(self):
-        self._running = True
-
-    async def stop(self):
-        self._running = False
-
-    async def send(self, msg):
-        return None
-
-    async def confirm(self, code):
-        repo = self._connection_repo
-        state = await repo.consume_oauth_state(provider=self.name, state=code)
-        assert state is not None
-        return await repo.upsert_connection(
-            provider=self.name,
-            owner_user_id=state["owner_user_id"],
-            external_account_id="catalog-account",
-            external_account_name="Catalog account",
-            binding_attempt_id=state["attempt_id"],
-        )
-
-
 @pytest.mark.parametrize("binding", [{"enabled": True}, BindingCodeChannelConnectionConfig(enabled=True)], ids=["mapping", "model"])
 def test_catalog_entry_uses_shared_setup_and_binding_routes(tmp_path, monkeypatch, binding):
     import anyio
 
     from app.channels import service as channels
-    from app.channels.catalog import CHANNEL_DEFINITIONS, ChannelCredentialField, ChannelDefinition
+    from app.channels.catalog import CHANNEL_DEFINITIONS
     from app.channels.store import JsonChannelStore
     from deerflow.config.app_config import get_app_config
 
-    provider = "catalog-text"
-    monkeypatch.setitem(
-        CHANNEL_DEFINITIONS,
-        provider,
-        ChannelDefinition("Catalog Text", f"{__name__}:_CatalogTextChannel", credential_fields=(ChannelCredentialField("token", "Token", secret=True),)),
-    )
+    provider = catalog_channel.PROVIDER
+    monkeypatch.setitem(CHANNEL_DEFINITIONS, provider, catalog_channel.DEFINITION)
     repo = anyio.run(_make_repo, tmp_path)
     config = ChannelConnectionsConfig(enabled=True, **{provider: binding, "unregistered": {"enabled": True}, "github": {"enabled": True}})
     runtime = {provider: {"enabled": True, "token": "local-fixture"}}
@@ -148,13 +119,15 @@ def test_catalog_entry_uses_shared_setup_and_binding_routes(tmp_path, monkeypatc
             client.portal.call(service.start)
             try:
                 transport = service.get_channel(provider)
-                assert isinstance(transport, _CatalogTextChannel) and transport.is_running
+                assert isinstance(transport, catalog_channel.CatalogTextChannel) and transport.is_running
                 response = client.get("/api/channels/providers")
                 assert response.status_code == 200
                 [entry] = response.json()["providers"]
                 assert entry["provider"] == provider and entry["connectable"] and entry["setup_mode"] == "credentials"
                 assert entry["credential_values"] == {"token": "********"} and "adapter" not in entry
                 assert not entry["proactive_notifications"] and not entry["proactive_group_notifications"]
+                with pytest.raises(NotImplementedError):
+                    client.portal.call(partial(transport.send_notification, target="catalog-account", text_markdown="Update"))
                 for other in ("unregistered", "github"):
                     assert client.post(f"/api/channels/{other}/connect").status_code == 404
                 assert client.post(f"/api/channels/{provider}/connect", json={"group_name": "test group"}).status_code == 422
@@ -164,10 +137,11 @@ def test_catalog_entry_uses_shared_setup_and_binding_routes(tmp_path, monkeypatc
                 assert bind["mode"] == "binding_code"
                 receipt = f"/api/channels/{provider}/connect/{bind['attempt_id']}"
                 assert client.get(receipt).json() == {"connection_id": None}
-                connection = client.portal.call(transport.confirm, bind["code"])
-                assert client.get(receipt).json() == {"connection_id": connection["id"]}
+                confirmation = client.portal.call(transport.receive, f"/connect {bind['code']}", "message-1")
+                assert confirmation is not None
+                assert client.get(receipt).json() == {"connection_id": confirmation.connection_id}
                 [row] = client.get("/api/channels/connections").json()["connections"]
-                assert row["id"] == connection["id"] and row["external_account_name"] == "Catalog account"
+                assert row["id"] == confirmation.connection_id and row["external_account_name"] == "Catalog account"
                 assert client.delete(f"/api/channels/{provider}/runtime-config").status_code == 403
                 assert client.delete(f"/api/channels/connections/{row['id']}").status_code == 204
                 assert client.get(receipt).json() == {"connection_id": None}
@@ -1689,7 +1663,7 @@ def test_runtime_config_change_invalidates_qr_only_for_wechat(monkeypatch, metho
         "catalog-text",
         ChannelDefinition(
             "Catalog Text",
-            f"{__name__}:_CatalogTextChannel",
+            catalog_channel.DEFINITION.adapter,
             setup_mode="wechat_qr",
             credential_fields=(ChannelCredentialField("bot_token", "Bot token", secret=True),),
         ),
