@@ -118,11 +118,17 @@ def test_failed_index_replacement_preserves_existing_fact(tmp_path: Path, failur
             metadata["cycle"] = metadata
             expected_error = ValueError
 
+        statements: list[str] = []
+        index._conn.set_trace_callback(statements.append)
         try:
             with pytest.raises(expected_error):
                 index.index_fact("existing", "replacement preference", fact_data=metadata)
         finally:
+            index._conn.set_trace_callback(None)
             index._conn.set_authorizer(None)
+
+        if failure == "serialization":
+            assert statements == []
 
         index.index_fact("unrelated", "another independent memory")
         assert [fact["id"] for fact in index.search("original")] == ["existing"]

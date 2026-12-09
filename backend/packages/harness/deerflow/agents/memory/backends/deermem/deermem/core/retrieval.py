@@ -282,6 +282,19 @@ class FTS5Retrieval:
         fact_data: dict[str, Any] | None = None,
     ) -> None:
         """Insert or update a fact in the FTS5 index."""
+        row = self._row_from_document(
+            {
+                "fact_id": fact_id,
+                "content": content,
+                "category": category,
+                "scope_user": scope_user or "",
+                "scope_agent": scope_agent or "",
+                "created_at": created_at,
+                "confidence": confidence,
+                "source": source,
+                "fact_data": fact_data,
+            }
+        )
         with self._lock, self._conn as conn:
             # FTS5 requires explicit deletion before replacing a document.
             conn.execute("DELETE FROM memory_fts WHERE doc_id = ?", (fact_id,))
@@ -292,19 +305,7 @@ class FTS5Retrieval:
                     created_at, confidence, source, fact_json
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                self._row_from_document(
-                    {
-                        "fact_id": fact_id,
-                        "content": content,
-                        "category": category,
-                        "scope_user": scope_user or "",
-                        "scope_agent": scope_agent or "",
-                        "created_at": created_at,
-                        "confidence": confidence,
-                        "source": source,
-                        "fact_data": fact_data,
-                    }
-                ),
+                row,
             )
 
     def replace_documents(self, documents: list[dict[str, Any]], *, scopes: list[tuple[str, str]] | None = None) -> None:
