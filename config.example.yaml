@@ -267,6 +267,35 @@ models:
   #       chat_template_kwargs:
   #         enable_thinking: true
 
+  # Example: private local LLM bridge (container deployment only).
+  # The credential is injected by the credential-aware launcher as a mounted
+  # secret. Its file path is fixed by the model factory; never place a bearer
+  # token in this file, config, or an environment variable.
+  # - name: local-gateway
+  #   display_name: Private local gateway
+  #   use: langchain_openai:ChatOpenAI
+  #   model: local/example
+  #   base_url: http://llm-gateway.internal:4010/v1
+  #   local_gateway_bearer_token_file: /run/credentials/deerflow-local-llm/bridge-token
+
+  # Example: AtomicChat Qwen4 35B-A3B Q5_K_M local lane.
+  # - name: qwen4-35b-q5
+  #   display_name: Qwen4 35B-A3B Q5_K_M (Local)
+  #   use: deerflow.models.vllm_provider:VllmChatModel
+  #   model: local/qwen4-35b-q5
+  #   api_key: local-dev
+  #   base_url: $DEERFLOW_LOCAL_MODEL_BASE_URL
+  #   request_timeout: 600.0
+  #   max_retries: 2
+  #   max_tokens: 8192
+  #   supports_thinking: true
+  #   supports_reasoning_effort: false
+  #   supports_vision: false
+  #   when_thinking_enabled:
+  #     extra_body:
+  #       chat_template_kwargs:
+  #         enable_thinking: true
+
 # ============================================================================
 # Tool Groups Configuration
 # ============================================================================

@@ -1,0 +1,14 @@
+{
+  "$schema": "https://langgra.ph/schema.json",
+  "python_version": "3.12",
+  "dependencies": [
+    "/apps/projects/deer-flow/backend"
+  ],
+  "env": "/apps/projects/deer-flow/.env",
+  "graphs": {
+    "lead_agent": "deerflow.agents:make_lead_agent"
+  },
+  "checkpointer": {
+    "path": "/apps/projects/deer-flow/backend/packages/harness/deerflow/agents/checkpointer/async_provider.py:make_checkpointer"
+  }
+}
