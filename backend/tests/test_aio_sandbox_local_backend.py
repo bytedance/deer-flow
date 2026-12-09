@@ -174,6 +174,7 @@ def test_restricted_network_requires_docker_engine_28(monkeypatch):
     ("operating_system", "expected"),
     [
         ('"Docker Desktop"', True),
+        ('"OrbStack"', True),
         ('"Ubuntu 24.04.3 LTS"', False),
     ],
 )
@@ -719,6 +720,26 @@ def test_resolve_docker_bind_host_uses_loopback_on_docker_desktop(monkeypatch, s
     )
 
     assert _resolve_docker_bind_host() == "127.0.0.1"
+
+
+def test_resolve_docker_bind_host_uses_loopback_on_orbstack(monkeypatch):
+    """OrbStack maps host.docker.internal to an internal VM IP (0.250.250.254), so bind 127.0.0.1."""
+    monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda cmd, **_kwargs: SimpleNamespace(stdout='"OrbStack"\n', stderr="", returncode=0),
+    )
+    monkeypatch.setattr(
+        "deerflow.community.aio_sandbox.local_backend._resolve_sandbox_host_address",
+        lambda host: "0.250.250.254",
+    )
+
+    _docker_server_is_desktop.cache_clear()
+    try:
+        assert _resolve_docker_bind_host() == "127.0.0.1"
+    finally:
+        _docker_server_is_desktop.cache_clear()
 
 
 def test_resolve_docker_bind_host_preserves_custom_host_on_docker_desktop(monkeypatch):

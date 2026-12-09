@@ -346,7 +346,7 @@ _DOCKER_SERVER_IS_DESKTOP: bool | None = None
 
 
 def _docker_server_is_desktop() -> bool:
-    """Detect Desktop from the daemon, including a Linux DooD Gateway."""
+    """Detect Desktop Docker daemons (Docker Desktop, OrbStack) from the daemon, including a Linux DooD Gateway."""
     global _DOCKER_SERVER_IS_DESKTOP
     if _DOCKER_SERVER_IS_DESKTOP is not None:
         return _DOCKER_SERVER_IS_DESKTOP
@@ -370,7 +370,7 @@ def _docker_server_is_desktop() -> bool:
         operating_system = json.loads(raw)
     except json.JSONDecodeError:
         operating_system = raw
-    is_desktop = isinstance(operating_system, str) and "docker desktop" in operating_system.lower()
+    is_desktop = isinstance(operating_system, str) and any(token in operating_system.lower() for token in ("docker desktop", "orbstack"))
     _DOCKER_SERVER_IS_DESKTOP = is_desktop
     return is_desktop
 
@@ -398,10 +398,10 @@ def _resolve_docker_bind_host(sandbox_host: str | None = None, bind_host: str | 
     follows the daemon's ``host-gateway-ip`` mapping (customizable, possibly
     IPv6), so resolving it yields exactly where the gateway will connect —
     the published port and the advertised sandbox URL always match. On
-    Docker Desktop, resolving ``host.docker.internal`` yields an internal VM
-    gateway address that the host OS cannot bind, so Desktop daemons default
-    to host loopback (127.0.0.1) for ``host.docker.internal``; Desktop forwards
-    ``host.docker.internal`` to host loopback automatically. Custom non-loopback
+    Docker Desktop and OrbStack, resolving ``host.docker.internal`` yields an
+    internal VM gateway address that the host OS cannot bind, so Desktop
+    daemons default to host loopback (127.0.0.1) for ``host.docker.internal``;
+    they forward ``host.docker.internal`` to host loopback automatically. Custom non-loopback
     sandbox hosts on Desktop daemons continue to bind their resolved address.
     Only when resolution fails does the
     default bridge gateway serve as a best-effort fallback (with a warning).
