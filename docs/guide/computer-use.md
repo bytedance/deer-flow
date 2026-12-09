@@ -7,7 +7,7 @@ DeerFlow includes an optional, per-thread Computer Use sidecar (`computer_use`) 
 Computer Use requires three deployment prerequisites before any desktop action or session tool is registered:
 
 1. Enable `computer_use.enabled: true` in `config.yaml` and configure a backend (`remote_cua` or `local_cua_driver`).
-2. Enable `hitl_approval.enabled: true` and list `computer_session_start` in `hitl_approval.always_ask_tools` (and `computer_install` as well when `computer_use.local_driver.allow_agent_install: true`).
+2. Enable `hitl_approval.enabled: true` and list `computer_session_start` in `hitl_approval.always_ask_tools` (and `computer_install` as well when `computer_use.local_driver.allow_agent_install: true`, and `computer_type_secret` when `computer_use.secrets` is not empty).
 3. Run a single Gateway process (`GATEWAY_WORKERS=1`, `WEB_CONCURRENCY` unset or `1`, and `deployment.multi_instance: false`). Desktop sessions and consent leases are process-local.
 
 To avoid an approval prompt on every observation or input step while still requiring explicit human consent to start a session, add the non-consent tools to `hitl_approval.allow_tools`:
@@ -18,6 +18,7 @@ hitl_approval:
   always_ask_tools:
     - computer_session_start
     # Add computer_install too when local_driver.allow_agent_install is true.
+    # Add computer_type_secret too when computer_use.secrets is not empty.
   allow_tools:
     - computer_setup_status
     - computer_observe
@@ -97,11 +98,44 @@ Issue one `computer_*` tool call at a time; concurrent calls in the same turn re
 | `computer_observe` | Read / transient capture | List on-screen windows or inspect one window's accessibility tree and optional screenshot |
 | `computer_click` | Act (`full` lease) | Click an element by `element_index` or pixel coordinates `(x, y)` |
 | `computer_type` | Act (`full` lease) | Type text into an element or focused window (never passwords or secrets) |
+| `computer_type_secret` | Consent (`always_ask_tools`, optional) + Act (`full` lease) | Type an operator-configured secret by reference name (`secret_ref`); registered only when `computer_use.secrets` is not empty |
 | `computer_key` | Act (`full` lease) | Send a key press with optional `cmd`/`ctrl`/`alt`/`shift` modifiers |
 | `computer_scroll` | Act (`full` lease) | Scroll a window, element, or coordinate |
 | `computer_drag` | Act (`full` lease) | Drag between pixel coordinates (requires a screenshot snapshot) |
 | `computer_request_takeover` | Handoff | Pause the run and ask the user to complete a manual step (such as login, MFA, or CAPTCHA) |
 | `computer_session_close` | Lifecycle | Close the active desktop session immediately (idempotent) |
+
+### Typing secrets
+
+`computer_type_secret(snapshot_id, secret_ref, element_index?)` types a static credential, such as a service-account password, without the value ever reaching the model. The operator maps reference names to environment variable names:
+
+```yaml
+hitl_approval:
+  always_ask_tools:
+    - computer_session_start
+    - computer_type_secret
+
+computer_use:
+  secrets:
+    crm_password: CRM_DESKTOP_PASSWORD   # bare variable name, never $CRM_DESKTOP_PASSWORD
+```
+
+- **Configuration holds names, not values.** Write the bare variable name. `$NAME` would make the config loader substitute the value into the in-memory configuration; values that are not valid variable names are rejected without being echoed, but a value that happens to look like a variable name cannot be detected, so always write the bare name. Set the variable in the Gateway environment; it is read each time the tool runs, so rotating it needs no config edit.
+- **Approval every time.** While `computer_use.secrets` is not empty, `computer_type_secret` must be in `hitl_approval.always_ask_tools`, or DeerFlow registers only `computer_setup_status`. The approval card shows the tool arguments, which are the reference name, `snapshot_id` and the target `element_index`; it never shows the value. The tool description lists the configured reference names so the model can choose one.
+- **Same checks as `computer_type`.** The call needs an active `full` lease, the agent controller, and the current window snapshot. The environment variable is read only after those checks pass and is passed directly to the backend's existing type path.
+- **Where the value never appears**: tool arguments, the approval card, guardrail input, the `ToolMessage` (it carries only `status`, `effect` and `snapshot_id`), checkpoints, the run journal, LangSmith/Langfuse/Monocle traces and DeerFlow logs. An unexpected backend failure is logged by exception type only.
+- **Errors name only the reference.** An unknown reference returns `SECRET_REF_UNKNOWN`. An unset or empty variable, a value longer than 2000 characters, or a value containing a control character returns `SECRET_UNAVAILABLE`. Neither message names the variable or includes the value. Control characters are refused because a trailing newline, common in values loaded from files or Kubernetes secrets, would press Enter and submit the form early; strip it from the variable.
+- **The value does leave DeerFlow towards the desktop runtime.** It travels in the `type_text` request to the backend (`remote_cua` sends it over HTTP(S) to the operator's runtime), and the runtime or the target application may handle it however they do. Use HTTPS and trust the runtime as you would any host that receives the credential.
+
+**Limitation: the approval card cannot show the target field.** The card shows `element_index`, not which application or field that index is, because accessibility text never leaves process memory. A malicious page could steer the agent into typing the secret into a search or chat box, and the desktop can also change while approval is pending without invalidating the snapshot. Before approving, confirm the target on the desktop itself: on the host for `local_cua_driver`, or for `remote_cua` through a client that renders the `/computer/stream` frames (DeerFlow's own embedded viewer is not available yet; see [Controller arbitration and human takeover](#controller-arbitration-and-human-takeover)). Reject the call when you cannot confirm the target.
+
+**Limitation: later observations.** After the value is typed, the desktop itself may display it. DeerFlow replaces exact occurrences of every currently configured secret value in accessibility-tree text with `[redacted secret]` before an observation is stored or shown to the model. This does not cover:
+
+- screenshots: a plain text field renders the value in pixels, and a screenshot is sent to the model when `include_screenshot` is true. Secure password fields normally render bullets and do not expose their value in the accessibility tree;
+- partial, reformatted, or escaped renderings, such as a field that shows only part of the value or an application that echoes it with different characters;
+- values whose environment variable was changed or unset after typing, because redaction uses the current values.
+
+Type secrets only into password fields, and avoid screenshots of a plain text field that holds a secret. Very short values make redaction replace unrelated text too. When these limits are unacceptable, use `computer_request_takeover` and let the user type the credential.
 
 ### Consent leases and revocation
 
@@ -131,7 +165,7 @@ In Phase 1, `computer_request_takeover` pauses the run by emitting a structured 
 - `ComputerObservationMiddleware` injects only the current turn's observation text and up to `observation.max_frames` (1 or 2) transient PNG screenshots as a hidden (`hide_from_ui: true`) `HumanMessage` inside the model request.
 - Tracing never records that injected message. The LangSmith and Langfuse callbacks drop it from model inputs. Monocle records `message.content` inside the model client, so DeerFlow records no Monocle span for a model call that carries an observation; other model calls are still traced. If the installed `monocle_apptrace` version cannot be guarded, Monocle setup fails while `computer_use.enabled` is true.
 - Models without `supports_vision: true` and Codex Responses models (`_llm_type == "codex-responses"`) never capture or receive image blocks; `computer_observe` reports `screenshot: "unavailable_model"`.
-- Because `computer_type` arguments are recorded in the tool call (and therefore in checkpoints and approval cards), never type passwords, passkeys, or secrets with `computer_type`; call `computer_request_takeover` instead.
+- Because `computer_type` arguments are recorded in the tool call (and therefore in checkpoints and approval cards), never type passwords, passkeys, or secrets with `computer_type`. Use `computer_type_secret` with an operator-configured reference (see [Typing secrets](#typing-secrets)), or call `computer_request_takeover`.
 
 ## Live Stream Protocol (`/api/threads/{thread_id}/computer/stream`)
 
