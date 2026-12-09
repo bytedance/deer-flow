@@ -117,6 +117,8 @@ _MCP_CLOSED_STREAM_ERRORS = (
     anyio.EndOfStream,
 )
 
+_MCP_DISCONNECT_CLEANUP_TIMEOUT_SECONDS = 5.0
+
 
 def _is_mcp_transport_disconnect(error: Exception) -> bool:
     if isinstance(error, _MCP_CLOSED_STREAM_ERRORS):
@@ -124,14 +126,38 @@ def _is_mcp_transport_disconnect(error: Exception) -> bool:
     return isinstance(error, McpError) and error.error.code == CONNECTION_CLOSED and error.error.message == "Connection closed"
 
 
-async def _finish_session_cleanup(cleanup: asyncio.Task[Any], server_name: str) -> bool:
-    """Wait for cleanup despite cancellation and report whether it was requested."""
+async def _finish_session_cleanup(
+    cleanup: asyncio.Task[Any],
+    server_name: str,
+    *,
+    timeout_seconds: float,
+) -> bool:
+    """Wait for cleanup up to a bound despite cancellation and report caller cancellation."""
     cancelled = False
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, timeout_seconds)
     while not cleanup.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            logger.warning(
+                "Timed out waiting for disconnected MCP session cleanup for server '%s' after %.1fs; teardown remains supervised",
+                server_name,
+                timeout_seconds,
+            )
+            cleanup.cancel()
+            return cancelled
         try:
-            await asyncio.shield(cleanup)
+            await asyncio.wait_for(asyncio.shield(cleanup), timeout=remaining)
         except asyncio.CancelledError:
             cancelled = True
+        except TimeoutError:
+            logger.warning(
+                "Timed out waiting for disconnected MCP session cleanup for server '%s' after %.1fs; teardown remains supervised",
+                server_name,
+                timeout_seconds,
+            )
+            cleanup.cancel()
+            return cancelled
         except Exception:
             logger.warning(
                 "Failed to close disconnected MCP session for server '%s'",
@@ -174,8 +200,12 @@ async def call_pooled_session_tool(
         except Exception as error:
             if _is_mcp_transport_disconnect(error):
                 cleanup_call = pool.close_session_if_current(server_name, scope_key, session) if domain == "deployment" else pool.close_session_if_current(server_name, scope_key, session, domain=domain)
-                cleanup = asyncio.create_task(cleanup_call)
-                if await _finish_session_cleanup(cleanup, server_name):
+                cleanup = asyncio.create_task(cleanup_call, name=f"mcp-disconnect-cleanup:{server_name}")
+                pool._track_owner_teardown(cleanup)
+                timeout_seconds = getattr(pool, "SESSION_CLOSE_TIMEOUT", None)
+                if type(timeout_seconds) not in (int, float):
+                    timeout_seconds = _MCP_DISCONNECT_CLEANUP_TIMEOUT_SECONDS
+                if await _finish_session_cleanup(cleanup, server_name, timeout_seconds=float(timeout_seconds)):
                     raise asyncio.CancelledError
             raise
 
@@ -184,7 +214,7 @@ class MCPSessionPool:
     """Manages persistent MCP sessions scoped by ``(server_name, scope_key, owning_loop, ownership_domain)``."""
 
     MAX_SESSIONS = 256
-    SESSION_CLOSE_TIMEOUT = 5.0  # seconds to wait when closing a session on a foreign loop
+    SESSION_CLOSE_TIMEOUT = _MCP_DISCONNECT_CLEANUP_TIMEOUT_SECONDS  # disconnect + synchronous foreign-loop close bound
 
     def __init__(self) -> None:
         # Each entry: (session, owning_loop, owner_task, close_event).
@@ -588,13 +618,21 @@ class MCPSessionPool:
                 self._inflight[key] = (current_loop, ready, task, close_evt)
                 task.add_done_callback(lambda owner: self._discard_owner(key, owner))
 
-        for loop, _ent_task, ent_close in evicted:
+        for loop, ent_task, ent_close in evicted:
+            if loop is not current_loop:
+                self._track_detached_owner(loop, ent_task)
             self._signal_close(loop, ent_close)
+        evict_idx = 0
         try:
-            for loop, ent_task, ent_close in evicted:
+            while evict_idx < len(evicted):
+                loop, ent_task, ent_close = evicted[evict_idx]
+                evict_idx += 1
                 if loop is current_loop and not loop.is_closed():
                     await self._shutdown(ent_close, ent_task)
         except BaseException:
+            for rem_loop, rem_task, _rem_close in evicted[evict_idx:]:
+                if rem_loop is current_loop:
+                    self._track_detached_owner(rem_loop, rem_task)
             if task is not None and not self._creation_committed(ready):
                 assert ready is not None and close_evt is not None
                 try:
@@ -621,14 +659,10 @@ class MCPSessionPool:
             session = await asyncio.shield(ready)
         except BaseException:
             if not self._creation_committed(ready):
-                owner_already_failed = ready.done() and not ready.cancelled() and ready.exception() is not None
-                if not owner_already_failed:
-                    close_evt.set()
-                    task.cancel()
                 try:
-                    await asyncio.shield(task)
+                    await self._shutdown(close_evt, task, cancel=True, ready=ready)
                 except BaseException:
-                    logger.debug("Owner task ended during get_session unwind", exc_info=True)
+                    logger.debug("Owner teardown interrupted during get_session unwind", exc_info=True)
                 with self._lock:
                     if self._inflight.get(key) == (current_loop, ready, task, close_evt):
                         self._inflight.pop(key)
@@ -850,18 +884,28 @@ class MCPSessionPool:
         a cancellation of the close call can never strand an owner that is no
         longer reachable through the registries: each has its close event (and,
         for in-flight creations, its guarded cancel) in hand and tears down in
-        its own task regardless. The awaiting phase adds best-effort
-        determinism on top; skipping the remaining awaits on unwind is safe.
+        its own task regardless. If the close call is cancelled mid-loop, the
+        interrupted and remaining detached owners are handed to
+        ``_track_detached_owner`` so their teardown stays strongly retained in
+        ``_teardown_tasks``.
         """
         for _session, loop, ent_task, ent_close in entries:
             self._signal_close(loop, ent_close)
         for loop, ent_ready, ent_task, ent_close in inflight:
             self._signal_close(loop, ent_close)
             self._cancel_owner(loop, ent_task, ent_ready)
-        for _session, loop, ent_task, ent_close in entries:
-            await self._shutdown_entry(loop, ent_task, ent_close)
-        for loop, ent_ready, ent_task, ent_close in inflight:
-            await self._shutdown_entry(loop, ent_task, ent_close, ready=ent_ready)
+        targets: list[tuple[asyncio.AbstractEventLoop, asyncio.Task[Any], asyncio.Event, asyncio.Future[ClientSession] | None]] = [(loop, ent_task, ent_close, None) for _session, loop, ent_task, ent_close in entries]
+        targets.extend((loop, ent_task, ent_close, ent_ready) for loop, ent_ready, ent_task, ent_close in inflight)
+        idx = 0
+        try:
+            while idx < len(targets):
+                loop, ent_task, ent_close, ent_ready = targets[idx]
+                idx += 1
+                await self._shutdown_entry(loop, ent_task, ent_close, ready=ent_ready)
+        except BaseException:
+            for rem_loop, rem_task, _rem_close, _rem_ready in targets[max(idx - 1, 0) :]:
+                self._track_detached_owner(rem_loop, rem_task)
+            raise
 
     async def close_scope(self, scope_key: str) -> None:
         """Close all sessions for a scope across ownership domains."""

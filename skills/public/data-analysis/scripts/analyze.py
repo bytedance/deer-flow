@@ -6,14 +6,21 @@ Supports schema inspection, SQL queries, statistical summaries, and result expor
 """
 
 import argparse
+import glob
 import hashlib
 import json
 import logging
 import os
 import re
+import shutil
 import sys
 import tempfile
+import uuid
 from collections import Counter
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from decimal import Decimal
+from pathlib import Path
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger(__name__)
@@ -34,17 +41,27 @@ except ImportError:
 
 # Cache directory for persistent DuckDB databases
 CACHE_DIR = os.path.join(tempfile.gettempdir(), ".data-analysis-cache")
-TABLE_MAP_SUFFIX = ".table_map.json"
+
+
+class ExportOverInputError(ValueError):
+    """The export destination refers to one of the source files."""
 
 
 def compute_files_hash(files: list[str]) -> str:
     """Hash the ordered names and contents that determine the loaded table map."""
-    # A new namespace also prevents reuse of maps built by the old allocator.
-    hasher = hashlib.sha256(b"data-analysis-inputs-v2\0")
+    # Older generations could silently omit a requested input.
+    hasher = hashlib.sha256(b"data-analysis-inputs-v3\0")
     for file_path in files:
         name = os.fsencode(os.path.basename(file_path))
         hasher.update(len(name).to_bytes(8, "big"))
         hasher.update(name)
+        extension = os.path.splitext(file_path)[1].lower()
+        if extension == ".csv":
+            # Older generations may contain rows from a glob-matched neighbor.
+            hasher.update(b"literal-csv-path\0")
+        elif extension == ".xls":
+            # Rebuild legacy caches that might have dropped a mixed-type sheet.
+            hasher.update(b"legacy-xls-v2\0")
         file_hasher = hashlib.sha256()
         try:
             with open(file_path, "rb") as f:
@@ -61,34 +78,145 @@ def compute_files_hash(files: list[str]) -> str:
     return hasher.hexdigest()
 
 
-def get_cache_db_path(files_hash: str) -> str:
-    """Get the path to the cached DuckDB database file."""
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    return os.path.join(CACHE_DIR, f"{files_hash}.duckdb")
-
-
-def get_table_map_path(files_hash: str) -> str:
-    """Get the path to the cached table map JSON file."""
-    return os.path.join(CACHE_DIR, f"{files_hash}{TABLE_MAP_SUFFIX}")
-
-
-def save_table_map(files_hash: str, table_map: dict[str, str]) -> None:
-    """Save table map to a JSON file alongside the cached DB."""
-    path = get_table_map_path(files_hash)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(table_map, f, ensure_ascii=False)
-
-
-def load_table_map(files_hash: str) -> dict[str, str] | None:
-    """Load table map from cache. Returns None if not found."""
-    path = get_table_map_path(files_hash)
-    if not os.path.exists(path):
-        return None
+def _open_cached_generation(root: Path, files_hash: str):
+    """Open one complete generation; invalid cache entries are ordinary misses."""
+    con = None
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
+        manifest = json.loads((root / f"{files_hash}.json").read_text(encoding="utf-8"))
+        if (
+            not isinstance(manifest, dict)
+            or type(manifest.get("format")) is not int
+            or manifest["format"] != 1
+        ):
+            return None
+        generation = manifest.get("generation")
+        table_map = manifest.get("table_map")
+        if not isinstance(generation, str) or not re.fullmatch(
+            rf"{files_hash}\.[0-9a-f]{{32}}", generation
+        ):
+            return None
+        if (
+            not isinstance(table_map, dict)
+            or not table_map
+            or not all(
+                isinstance(k, str) and isinstance(v, str) and k and v
+                for k, v in table_map.items()
+            )
+        ):
+            return None
+        aliases = {name.casefold() for name in table_map}
+        targets = {name.casefold() for name in table_map.values()}
+        if len(aliases) != len(table_map) or len(targets) != len(table_map):
+            return None
+        if any(
+            alias.casefold() in targets and alias.casefold() != target.casefold()
+            for alias, target in table_map.items()
+        ):
+            return None
+        directory = root / generation
+        database = directory / "data.duckdb"
+        if directory.is_symlink() or database.is_symlink():
+            return None
+        con = duckdb.connect(str(database), read_only=True)
+        physical_tables = {
+            row[0].casefold()
+            for row in con.execute(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema = 'main' AND table_type = 'BASE TABLE' "
+                "AND table_catalog = current_database()"
+            ).fetchall()
+        }
+        if targets != physical_tables:
+            raise ValueError("Cached table map does not match its database")
+        for table in table_map.values():
+            quoted = '"' + table.replace('"', '""') + '"'
+            con.execute(f"SELECT * FROM main.{quoted} LIMIT 0")
+        return con, table_map
+    except (OSError, ValueError, duckdb.Error):
+        if con is not None:
+            con.close()
+        logger.debug("Ignoring unreadable analysis cache", exc_info=True)
         return None
+    except BaseException:
+        if con is not None:
+            con.close()
+        raise
+
+
+@contextmanager
+def _prepare_cache_manifest(
+    root: Path, generation: str, table_map: dict[str, str]
+) -> Iterator[str]:
+    """Write and flush a private manifest before its atomic publication."""
+    fd, temporary = tempfile.mkstemp(prefix=".manifest-", suffix=".tmp", dir=root)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(
+                {"format": 1, "generation": generation, "table_map": table_map},
+                handle,
+                ensure_ascii=False,
+            )
+            handle.flush()
+            os.fsync(handle.fileno())
+        yield temporary
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+@contextmanager
+def open_analysis_cache(files: list[str]):
+    """Own a read-only analysis connection backed by an immutable generation."""
+    files_hash = compute_files_hash(files)
+    root = Path(CACHE_DIR) / "generations-v1"
+    root.mkdir(parents=True, exist_ok=True)
+    cached = _open_cached_generation(root, files_hash)
+    if cached is not None:
+        con, table_map = cached
+        logger.info("Cache hit! Using complete cached generation")
+        try:
+            yield con, table_map
+        finally:
+            con.close()
+        return
+
+    generation = f"{files_hash}.{uuid.uuid4().hex}"
+    directory = root / generation
+    directory.mkdir(mode=0o700)
+    database = directory / "data.duckdb"
+    con = None
+    possibly_published = False
+    try:
+        logger.info("Loading files into a private cache generation...")
+        con = duckdb.connect(str(database))
+        table_map = load_files(con, files)
+        if not table_map:
+            logger.error("No tables were loaded. Check file paths and formats.")
+            raise SystemExit(1)
+        con.close()
+        con = None
+        # Never expose a database still owned by a writer, including the first
+        # invocation's analysis action. Other processes may already be readers.
+        con = duckdb.connect(str(database), read_only=True)
+        destination = root / f"{files_hash}.json"
+        with _prepare_cache_manifest(root, generation, table_map) as temporary:
+            # Replacement may succeed before an interruption reaches Python.
+            possibly_published = True
+            try:
+                os.replace(temporary, destination)
+            except BaseException:
+                # A successful replacement consumes this unique source even
+                # if a concurrent builder has since replaced the destination.
+                if os.path.exists(temporary):
+                    possibly_published = False
+                raise
+        logger.info("Loaded %s table(s): %s", len(table_map), ", ".join(table_map))
+        yield con, table_map
+    finally:
+        if con is not None:
+            con.close()
+        if not possibly_published:
+            shutil.rmtree(directory)
 
 
 def sanitize_table_name(name: str) -> str:
@@ -124,13 +252,11 @@ def load_files(con: duckdb.DuckDBPyConnection, files: list[str]) -> dict[str, st
 
     Returns unique lookup aliases mapped to their canonical SQL table names.
     """
-    con.execute("INSTALL spatial; LOAD spatial;")
     table_map: dict[str, str] = {}
 
     for file_path in files:
         if not os.path.exists(file_path):
-            logger.error(f"File not found: {file_path}")
-            continue
+            raise ValueError(f"File not found: {file_path}")
 
         ext = os.path.splitext(file_path)[1].lower()
 
@@ -139,7 +265,7 @@ def load_files(con: duckdb.DuckDBPyConnection, files: list[str]) -> dict[str, st
         elif ext == ".csv":
             _load_csv(con, file_path, table_map)
         else:
-            logger.warning(f"Unsupported file format: {ext} ({file_path})")
+            raise ValueError(f"Unsupported file format: {ext} ({file_path})")
 
     return table_map
 
@@ -148,6 +274,11 @@ def _load_excel(
     con: duckdb.DuckDBPyConnection, file_path: str, table_map: dict[str, str]
 ) -> None:
     """Load all sheets from an Excel file into DuckDB tables."""
+    if os.path.splitext(file_path)[1].lower() == ".xls":
+        _load_legacy_excel(con, file_path, table_map)
+        return
+
+    con.execute("INSTALL spatial; LOAD spatial;")
     import openpyxl
 
     wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
@@ -180,6 +311,86 @@ def _load_excel(
             logger.warning(f"  Failed to load sheet '{sheet_name}': {e}")
 
 
+def _load_legacy_excel(
+    con: duckdb.DuckDBPyConnection, file_path: str, table_map: dict[str, str]
+) -> None:
+    """Read BIFF workbooks with xlrd through pandas, preserving inferred types."""
+    try:
+        import pandas
+        import xlrd  # noqa: F401 -- check the optional engine before opening a file
+    except ImportError:
+        raise SystemExit(
+            "Legacy .xls analysis requires pandas and xlrd. Prepare this Python "
+            "environment with: python -m pip install pandas xlrd"
+        ) from None
+
+    try:
+        workbook = pandas.ExcelFile(file_path, engine="xlrd")
+    except Exception as exc:
+        logger.warning(f"  Failed to load workbook '{file_path}': {exc}")
+        return
+
+    with workbook:
+        for sheet_name in workbook.sheet_names:
+            alias, table_name = _allocate_table_names(sheet_name, table_map)
+            try:
+                # Preserve literal strings such as "NA" and "00123"; only
+                # empty cells become nulls before DuckDB infers column types.
+                frame = workbook.parse(
+                    sheet_name, dtype=object, keep_default_na=False, na_values=[""]
+                )
+                if frame.columns.empty:
+                    logger.warning(f"  Skipping empty sheet '{sheet_name}'")
+                    continue
+                for column_name, column in frame.items():
+                    # Excel permits unrelated cell types in the same column.
+                    # Normalize those columns before DuckDB chooses a SQL type.
+                    kind = pandas.api.types.infer_dtype(column, skipna=True)
+                    if kind in ("mixed", "mixed-integer"):
+                        frame[column_name] = column.map(str, na_action="ignore")
+                original_sample = con.execute(
+                    "SELECT current_setting('pandas_analyze_sample')"
+                ).fetchone()[0]
+                try:
+                    # Infer compatible types from all rows, including rare values.
+                    con.execute(
+                        "SET pandas_analyze_sample = ?",
+                        [max(original_sample, len(frame))],
+                    )
+                    con.from_df(frame).create(table_name)
+                finally:
+                    con.execute("SET pandas_analyze_sample = ?", [original_sample])
+                table_map[alias] = table_name
+                logger.info(
+                    f"  Loaded sheet '{sheet_name}' -> table '{table_name}' ({len(frame)} rows)"
+                )
+            except Exception as e:
+                logger.warning(f"  Failed to load sheet '{sheet_name}': {e}")
+
+
+@contextmanager
+def _csv_source(file_path: str):
+    """Give DuckDB one local file, even when its name looks like a glob."""
+    path = str(Path(file_path).absolute())
+    pattern = glob.escape(path)
+    if pattern == path:
+        yield path
+    elif int(duckdb.__version__.split(".")[0]) >= 2:
+        # DuckDB accepts a list of explicit file entries without expanding globs.
+        yield [{"filename": path}]
+    elif os.name == "nt" or "\\" not in path:
+        yield pattern
+    else:
+        # Older glob readers split even POSIX filenames on literal backslashes.
+        with tempfile.TemporaryDirectory() as directory:
+            alias = Path(directory) / "input.csv"
+            try:
+                alias.symlink_to(path)
+            except OSError:
+                shutil.copyfile(path, alias)
+            yield glob.escape(str(alias))
+
+
 def _load_csv(
     con: duckdb.DuckDBPyConnection, file_path: str, table_map: dict[str, str]
 ) -> None:
@@ -188,13 +399,11 @@ def _load_csv(
     alias, table_name = _allocate_table_names(base_name, table_map)
 
     try:
-        con.execute(
-            f"""
-            CREATE TABLE {_quote_identifier(table_name)} AS
-            SELECT * FROM read_csv_auto(?)
-        """,
-            [file_path],
-        )
+        with _csv_source(file_path) as source:
+            con.execute(
+                f"CREATE TABLE {_quote_identifier(table_name)} AS SELECT * FROM read_csv_auto(?)",
+                [source],
+            )
         table_map[alias] = table_name
         row_count = con.execute(
             f"SELECT COUNT(*) FROM {_quote_identifier(table_name)}"
@@ -202,8 +411,9 @@ def _load_csv(
         logger.info(
             f"  Loaded CSV '{base_name}' -> table '{table_name}' ({row_count} rows)"
         )
-    except Exception as e:
-        logger.warning(f"  Failed to load CSV '{base_name}': {e}")
+    except (duckdb.Error, OSError) as e:
+        reason = str(e).strip().split("\n", 1)[0]
+        raise ValueError(f"Failed to load CSV '{file_path}': {reason}") from e
 
 
 def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) -> str:
@@ -272,6 +482,8 @@ def action_query(
     sql: str,
     table_map: dict[str, str],
     output_file: str | None = None,
+    *,
+    input_files: Sequence[str] = (),
 ) -> str:
     """Execute a SQL query and return/export results."""
     try:
@@ -297,7 +509,7 @@ def action_query(
 
     # Format output
     if output_file:
-        return _export_results(columns, rows, output_file)
+        return _export_results(columns, rows, output_file, input_files=input_files)
 
     # Print as table
     return _format_table(columns, rows)
@@ -350,9 +562,44 @@ def _markdown_cell(value: object) -> str:
     )
 
 
-def _export_results(columns: list[str], rows: list[tuple], output_file: str) -> str:
+def _json_default(value: object) -> object:
+    """Write DECIMAL results as JSON numbers only when no digits are lost."""
+    if isinstance(value, Decimal):
+        number = float(value)
+        # The shortest float text must still compare equal to the original.
+        if Decimal(repr(number)) == value:
+            return number
+        # Large integers such as -2**63 are exact doubles whose repr is shortened.
+        if value == value.to_integral_value() and Decimal(number) == value:
+            return int(value)
+        raise ValueError(
+            f"DECIMAL value {value} cannot be exported as an exact JSON number. "
+            "CAST it to DOUBLE to accept rounding, or to VARCHAR to keep every digit."
+        )
+    return str(value)
+
+
+def _validate_export_target(output_file: str, input_files: Sequence[str]) -> None:
+    if not input_files or not os.path.exists(output_file):
+        return
+    for file_path in input_files:
+        if os.path.exists(file_path) and os.path.samefile(output_file, file_path):
+            raise ExportOverInputError(
+                f"--output-file {output_file} refers to input file {file_path}"
+            )
+
+
+def _export_results(
+    columns: list[str],
+    rows: list[tuple],
+    output_file: str,
+    *,
+    input_files: Sequence[str] = (),
+) -> str:
     """Export query results to a file (CSV, JSON, or Markdown)."""
     os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
+    # Preparing the parent can make a previously unresolved target reachable.
+    _validate_export_target(output_file, input_files)
     ext = os.path.splitext(output_file)[1].lower()
 
     if ext == ".csv":
@@ -386,7 +633,11 @@ def _export_results(columns: list[str], rows: list[tuple], output_file: str) -> 
         # Reject non-JSON numbers, including nested values, before touching the
         # destination so a failed export cannot overwrite an existing result.
         serialized = json.dumps(
-            records, indent=2, ensure_ascii=False, default=str, allow_nan=False
+            records,
+            indent=2,
+            ensure_ascii=False,
+            default=_json_default,
+            allow_nan=False,
         )
         with open(output_file, "w", encoding="utf-8") as f:
             f.write(serialized)
@@ -564,51 +815,24 @@ def main():
     if args.action == "summary" and not args.table:
         parser.error("--table is required for 'summary' action")
 
-    # Compute file hash for caching
-    files_hash = compute_files_hash(args.files)
-    db_path = get_cache_db_path(files_hash)
-    cached_table_map = load_table_map(files_hash)
-
-    if cached_table_map and os.path.exists(db_path):
-        # Cache hit: connect to existing DB
-        logger.info(f"Cache hit! Using cached database: {db_path}")
-        con = duckdb.connect(db_path, read_only=True)
-        table_map = cached_table_map
-        logger.info(
-            f"Loaded {len(table_map)} table(s) from cache: {', '.join(table_map.keys())}"
-        )
-    else:
-        # Cache miss: load files and persist to DB
-        logger.info("Loading files (first time, will cache for future use)...")
-        con = duckdb.connect(db_path)
-        table_map = load_files(con, args.files)
-
-        if not table_map:
-            logger.error("No tables were loaded. Check file paths and formats.")
-            # Clean up empty DB file
-            con.close()
-            if os.path.exists(db_path):
-                os.remove(db_path)
-            sys.exit(1)
-
-        # Save table map for future cache lookups
-        save_table_map(files_hash, table_map)
-        logger.info(
-            f"\nLoaded {len(table_map)} table(s): {', '.join(table_map.keys())}"
-        )
-        logger.info(f"Cached database saved to: {db_path}")
-
     try:
-        if args.action == "inspect":
-            action_inspect(con, table_map)
-        elif args.action == "query":
-            action_query(con, args.sql, table_map, args.output_file)
-        elif args.action == "summary":
-            action_summary(con, args.table, table_map)
+        if args.action == "query" and args.output_file:
+            _validate_export_target(args.output_file, args.files)
+
+        with open_analysis_cache(args.files) as (con, table_map):
+            if args.action == "inspect":
+                action_inspect(con, table_map)
+            elif args.action == "query":
+                action_query(
+                    con, args.sql, table_map, args.output_file, input_files=args.files
+                )
+            elif args.action == "summary":
+                action_summary(con, args.table, table_map)
+    except ExportOverInputError as exc:
+        parser.error(str(exc))
     except ValueError as exc:
-        sys.exit(f"Error: {exc}")
-    finally:
-        con.close()
+        logger.error("Error: %s", exc)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -75,6 +75,8 @@ class _FakeFS:
 
     def __init__(self, owner: _FakeSandbox) -> None:
         self._owner = owner
+        self.read_bytes_calls: list[str] = []
+        self.read_text_calls: list[str] = []
 
     def _guard(self) -> None:
         if self._owner.fs_error is not None:
@@ -86,11 +88,13 @@ class _FakeFS:
 
     def read_bytes(self, path: str) -> bytes:
         self._guard()
+        self.read_bytes_calls.append(path)
         if path not in self._owner.files:
             raise _FakeMissingFileError(f"no such file or directory: {path}")
         return self._owner.files[path]
 
     def read_text(self, path: str, *, encoding: str = "utf-8") -> str:
+        self.read_text_calls.append(path)
         return self.read_bytes(path).decode(encoding, errors="replace")
 
     def read_stream(self, path: str, *, offset: int = 0, length: int = 0, chunk_bytes: int = 0):
@@ -536,6 +540,56 @@ def test_read_missing_file_returns_error() -> None:
     assert box.read_file("/mnt/user-data/workspace/nope.txt").startswith("Error:")
 
 
+def test_read_file_raises_on_non_utf8() -> None:
+    # The SDK's read_text decodes with errors="replace"; the adapter must ask
+    # the native fs for bytes and decode strictly so str_replace cannot write
+    # U+FFFD back.
+    fake = _FakeSandbox()
+    path = "/mnt/user-data/workspace/gbk.csv"
+    resolved = "/home/tenki/workspace/gbk.csv"
+    fake.files[resolved] = "省份,城市\n".encode("gbk")
+    box = TenkiSandbox("sb", fake)
+
+    with pytest.raises(UnicodeDecodeError):
+        box.read_file(path)
+
+    assert fake.fs.read_bytes_calls == [resolved]
+    assert fake.fs.read_text_calls == []
+
+
+def test_read_file_non_utf8_through_real_sdk() -> None:
+    # Optional-SDK contract: keep the real Tenki client and sandbox, and fake
+    # only the RPC transport. This runs when the tenki extra is installed and
+    # skips in the default offline CI.
+    pytest.importorskip("tenki_sandbox")
+    from tenki_sandbox._pb import pb
+    from tenki_sandbox.client import Client
+    from tenki_sandbox.models import SandboxInfo
+    from tenki_sandbox.sandbox import Sandbox
+
+    class FakeRPC:
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def create_session_credential(self, request):
+            return pb.CreateSessionCredentialResponse()
+
+        def read_file(self, request):
+            self.reads.append(request.path)
+            return pb.ReadFileResponse(content="省份,城市\n".encode("gbk"))
+
+        def close(self) -> None:
+            pass
+
+    rpc = FakeRPC()
+    box = TenkiSandbox("sb", Sandbox(Client(rpc=rpc), SandboxInfo(id="sb")))
+
+    with pytest.raises(UnicodeDecodeError):
+        box.read_file("/mnt/user-data/workspace/gbk.csv")
+
+    assert rpc.reads == ["/home/tenki/workspace/gbk.csv"]
+
+
 def test_read_file_supports_bounded_ranges() -> None:
     """The tools layer passes ``start_line``/``end_line`` on every ranged read."""
     box = TenkiSandbox("sb", _FakeSandbox())
@@ -625,6 +679,39 @@ def test_search_results_use_virtual_paths() -> None:
 
     # Results feed straight back into the file APIs.
     assert box.read_file(found[0]).startswith("def foo()")
+
+
+def test_access_control_path_maps_virtual_results_back_to_the_home() -> None:
+    """The disabled-skill filter compares against skills.container_path, which
+    uses the sandbox-internal home spelling, not the virtual prefix."""
+    box = TenkiSandbox("sb", _FakeSandbox())
+    home = box.artifact_root
+
+    assert box.resolve_access_control_path("/mnt/user-data/skills/public/demo/SKILL.md") == f"{home}/skills/public/demo/SKILL.md"
+    assert box.resolve_access_control_path(f"{home}/skills/public/demo/SKILL.md") == f"{home}/skills/public/demo/SKILL.md"
+    assert box.resolve_access_control_path("/mnt/skills/public/demo/SKILL.md") == "/mnt/skills/public/demo/SKILL.md"
+
+
+def test_disabled_skill_filter_resolves_the_tenki_virtual_alias(monkeypatch) -> None:
+    """The provider mapping and the tools filter must agree on the spelling:
+    a result reported under the virtual prefix is checked against the backing
+    home path the configured skills root uses."""
+    from deerflow.sandbox import tools as sandbox_tools
+
+    box = TenkiSandbox("sb", _FakeSandbox())
+    home = box.artifact_root
+    monkeypatch.setattr(sandbox_tools, "_get_skills_container_path", lambda: f"{home}/skills")
+    monkeypatch.setattr(sandbox_tools, "_is_disabled_skill_path", lambda path, user_id=None: "secret-skill" in path)
+
+    kept = sandbox_tools._drop_disabled_skill_paths(
+        [
+            "/mnt/user-data/skills/public/secret-skill/SKILL.md",
+            "/mnt/user-data/skills/public/open-skill/SKILL.md",
+        ],
+        sandbox=box,
+    )
+
+    assert kept == ["/mnt/user-data/skills/public/open-skill/SKILL.md"]
 
 
 def test_grep_glob_keeps_its_directory_prefix() -> None:

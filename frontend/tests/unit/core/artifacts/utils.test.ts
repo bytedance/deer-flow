@@ -1,3 +1,4 @@
+import type { AIMessage, Message, ToolMessage } from "@langchain/langgraph-sdk";
 import {
   afterEach,
   beforeEach,
@@ -158,6 +159,7 @@ describe("artifact URL helpers", () => {
 
   test("maps static demo artifact paths to bundled public files", async () => {
     setEnv("NEXT_PUBLIC_STATIC_WEBSITE_ONLY", "true");
+    setEnv("NEXT_PUBLIC_BACKEND_BASE_URL", "https://gateway.example/prefix");
 
     const { resolveArtifactURL, urlOfArtifact } =
       await loadFreshArtifactUtils();
@@ -168,6 +170,14 @@ describe("artifact URL helpers", () => {
         threadId: "thread-1",
       }),
     ).toBe("/demo/threads/thread-1/user-data/outputs/index.html");
+    expect(
+      urlOfArtifact({
+        filepath: "/mnt/user-data/outputs/index.html",
+        threadId: "thread-1",
+        isMock: true,
+        download: true,
+      }),
+    ).toBe("/demo/threads/thread-1/user-data/outputs/index.html?download=true");
     expect(
       resolveArtifactURL("/mnt/user-data/outputs/style.css", "thread-1"),
     ).toBe("/demo/threads/thread-1/user-data/outputs/style.css");
@@ -450,6 +460,284 @@ describe("artifact URL helpers", () => {
     ]);
     // Without present_files the state array is returned as-is.
     expect(collectThreadArtifactPaths(state, [messages[0]!])).toBe(state);
+  });
+
+  // The backend rejects the whole call when a path is outside the outputs
+  // directory. A result reports the failure by its status, which these cases
+  // check apart from the text; history saved before results carried a status
+  // marks it only by the "Error:" prefix.
+  test.each([
+    [
+      "an error status",
+      {
+        content: "present_files was not run",
+        additional_kwargs: { deerflow_tool_meta: { status: "error" } },
+      },
+    ],
+    [
+      "a ToolMessage error status",
+      { content: "present_files was not run", status: "error" },
+    ],
+    [
+      "only the error prefix",
+      {
+        content:
+          "Error: Only files in /mnt/user-data/outputs can be presented: /mnt/user-data/uploads/secret.md",
+      },
+    ],
+  ])(
+    "collectThreadArtifactPaths skips a present_files call rejected with %s",
+    async (_label, result) => {
+      const { collectThreadArtifactPaths } = await loadFreshArtifactUtils();
+      const messages = [
+        { type: "human", id: "h", content: "go" },
+        {
+          type: "ai",
+          id: "a1",
+          content: "",
+          tool_calls: [
+            {
+              id: "p1",
+              name: "present_files",
+              args: {
+                filepaths: [
+                  "/mnt/user-data/outputs/a.md",
+                  "/mnt/user-data/uploads/secret.md",
+                ],
+              },
+            },
+            {
+              id: "p2",
+              name: "present_files",
+              args: { filepaths: ["/mnt/user-data/outputs/b.md"] },
+            },
+          ],
+        },
+        {
+          type: "tool",
+          id: "t1",
+          tool_call_id: "p1",
+          ...result,
+        },
+        {
+          type: "tool",
+          id: "t2",
+          tool_call_id: "p2",
+          content: "Successfully presented files",
+        },
+      ] as Parameters<typeof collectThreadArtifactPaths>[1];
+
+      expect(collectThreadArtifactPaths([], messages)).toEqual([
+        "/mnt/user-data/outputs/b.md",
+      ]);
+    },
+  );
+
+  // Spreading a list this long into one call exceeds the engine's argument
+  // limit, which would keep the thread from opening.
+  test("collectThreadArtifactPaths keeps a saved present_files list of any length", async () => {
+    const { collectThreadArtifactPaths } = await loadFreshArtifactUtils();
+    const filepaths = Array.from(
+      { length: 200_000 },
+      (_, index) => `/mnt/user-data/outputs/${index}.md`,
+    );
+    const messages = [
+      {
+        type: "ai",
+        id: "a1",
+        content: "",
+        tool_calls: [{ id: "p1", name: "present_files", args: { filepaths } }],
+      },
+    ] as Parameters<typeof collectThreadArtifactPaths>[1];
+
+    expect(collectThreadArtifactPaths([], messages)).toHaveLength(200_000);
+  });
+
+  describe("shared artifacts in thread history", () => {
+    const origin = "source-thread";
+    const sha256 = "a".repeat(64);
+    const outputs = "/mnt/user-data/outputs";
+    const receipt = `Successfully presented shared artifact; origin_thread_id=${origin}; sha256=${sha256}`;
+
+    function handoff(id: string, path: string) {
+      return {
+        id,
+        name: "present_shared_artifact",
+        args: { path, origin_thread_id: origin, sha256 },
+      };
+    }
+
+    function result(
+      toolCallId: string,
+      fields: Partial<ToolMessage> = {},
+    ): ToolMessage {
+      return {
+        type: "tool",
+        tool_call_id: toolCallId,
+        content: receipt,
+        ...fields,
+      };
+    }
+
+    test("restores only handoffs with their own confirmed receipt", async () => {
+      const { collectThreadArtifactPaths } = await loadFreshArtifactUtils();
+      const delivered = `${outputs}/lesson.pptx`;
+      const messages: Message[] = [
+        {
+          type: "ai",
+          content: "",
+          tool_calls: [
+            handoff("delivered", delivered),
+            handoff("failed", `${outputs}/failed.pptx`),
+            handoff("pending", `${outputs}/pending.pptx`),
+            handoff("wrong-hash", `${outputs}/wrong-hash.pptx`),
+            handoff("error-status", `${outputs}/error-status.pptx`),
+            handoff("ambiguous", `${outputs}/ambiguous.pptx`),
+            handoff("ambiguous", `${outputs}/ambiguous-other.pptx`),
+          ],
+        },
+        // History can serialize unnamed results with null. / 历史回执的名称可能为 null。
+        { ...result("delivered"), name: null } as unknown as ToolMessage,
+        result("failed", { content: "Error: Source artifact changed" }),
+        result("unrelated"),
+        result("wrong-hash", {
+          content: receipt.replace(sha256, "b".repeat(64)),
+        }),
+        result("error-status", { status: "error" }),
+        result("ambiguous"),
+      ];
+
+      expect(collectThreadArtifactPaths([], messages)).toEqual([delivered]);
+      expect(collectThreadArtifactPaths([delivered], messages)).toEqual([
+        delivered,
+      ]);
+    });
+
+    test("restores a handoff once with identical success receipts", async () => {
+      const { collectThreadArtifactPaths } = await loadFreshArtifactUtils();
+      const delivered = `${outputs}/report.md`;
+      const success = result("duplicate", {
+        id: "receipt-1",
+        name: "present_shared_artifact",
+        status: "success",
+        additional_kwargs: { deerflow_tool_meta: { status: "success" } },
+      });
+      const messages: Message[] = [
+        {
+          type: "ai",
+          content: "",
+          tool_calls: [handoff("duplicate", delivered)],
+        },
+        success,
+        { ...success, id: "receipt-2" },
+      ];
+
+      expect(collectThreadArtifactPaths([], messages)).toEqual([delivered]);
+    });
+
+    test.each([
+      ["an explicit error", { status: "error" }],
+      [
+        "different receipt text",
+        { content: receipt.replace(origin, "other-thread") },
+      ],
+      ["a different tool name", { name: "present_files" }],
+      [
+        "an unknown status",
+        { status: "pending" } as unknown as Partial<ToolMessage>,
+      ],
+      [
+        "error metadata",
+        { additional_kwargs: { deerflow_tool_meta: { status: "error" } } },
+      ],
+      [
+        "partial success metadata",
+        {
+          additional_kwargs: {
+            deerflow_tool_meta: { status: "partial_success" },
+          },
+        },
+      ],
+      ["malformed metadata", { additional_kwargs: { deerflow_tool_meta: {} } }],
+    ] satisfies [string, Partial<ToolMessage>][])(
+      "skips a handoff when a matching receipt has %s",
+      async (_reason, fields) => {
+        const { collectThreadArtifactPaths } = await loadFreshArtifactUtils();
+        const messages: Message[] = [
+          {
+            type: "ai",
+            content: "",
+            tool_calls: [handoff("conflicting", `${outputs}/report.md`)],
+          },
+          result("conflicting", { id: "receipt-1", status: "success" }),
+          result("conflicting", {
+            id: "receipt-2",
+            status: "success",
+            ...fields,
+          }),
+        ];
+
+        expect(collectThreadArtifactPaths([], messages)).toEqual([]);
+      },
+    );
+
+    test("skips a handoff without a matching receipt", async () => {
+      const { collectThreadArtifactPaths } = await loadFreshArtifactUtils();
+      const messages: Message[] = [
+        {
+          type: "ai",
+          content: "",
+          tool_calls: [handoff("pending", `${outputs}/pending.md`)],
+        },
+        result("unrelated"),
+      ];
+
+      expect(collectThreadArtifactPaths([], messages)).toEqual([]);
+    });
+
+    test("keeps reused call IDs scoped to their assistant occurrence", async () => {
+      const { collectThreadArtifactPaths } = await loadFreshArtifactUtils();
+      const delivered = `${outputs}/first.md`;
+      const first: AIMessage = {
+        type: "ai",
+        content: "",
+        tool_calls: [handoff("reused", delivered)],
+      };
+      const second: AIMessage = {
+        type: "ai",
+        content: "",
+        tool_calls: [handoff("reused", `${outputs}/second.md`)],
+      };
+      const messages = [
+        first,
+        result("reused", { id: "first-receipt" }),
+        result("reused", { id: "retried-receipt" }),
+        second,
+        result("reused", { content: "Error: Destination already exists" }),
+      ];
+
+      expect(collectThreadArtifactPaths([], messages)).toEqual([delivered]);
+    });
+
+    test("restores the canonical output path and rejects escapes", async () => {
+      const { collectThreadArtifactPaths } = await loadFreshArtifactUtils();
+      const messages: Message[] = [
+        {
+          type: "ai",
+          content: "",
+          tool_calls: [
+            handoff("canonicalized", `${outputs}//notes/../report%20one.md`),
+            handoff("escape", `${outputs}/../outside.md`),
+          ],
+        },
+        result("canonicalized"),
+        result("escape"),
+      ];
+
+      expect(collectThreadArtifactPaths([], messages)).toEqual([
+        `${outputs}/report%20one.md`,
+      ]);
+    });
   });
 
   test("builds encoded write-file URLs without undefined query parameters", async () => {

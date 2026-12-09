@@ -2,7 +2,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   Code2Icon,
   CopyIcon,
-  DownloadIcon,
   EyeIcon,
   LoaderIcon,
   PackageIcon,
@@ -56,6 +55,7 @@ import {
 } from "@/core/artifacts/viewer";
 import { useAuth } from "@/core/auth/AuthProvider";
 import { writeTextToClipboard } from "@/core/clipboard";
+import { useArtifactPreviewRenderer } from "@/core/extensions/artifact-previews";
 import { useI18n } from "@/core/i18n/hooks";
 import { findToolCallResult } from "@/core/messages/utils";
 import { installSkill, SkillRequestError } from "@/core/skills/api";
@@ -68,16 +68,19 @@ import {
 import { env } from "@/env";
 import { cn } from "@/lib/utils";
 
+import { FileTypeIcon } from "../file-type-icon";
 import { useThread } from "../messages/context";
 import { Tooltip } from "../tooltip";
 
+import { ArtifactDownloadButton } from "./artifact-download-button";
 import {
-  ArtifactDownloadFallback,
   ArtifactFilePreview,
   ArtifactPreviewError,
   formatArtifactBytes,
 } from "./artifact-file-preview";
 import { useArtifacts } from "./context";
+import { PluginArtifactPreview } from "./plugin-artifact-preview";
+import { useArtifactSelection } from "./use-artifact-selection";
 
 const WRITE_FILE_PREVIEW_REFRESH_INTERVAL_MS = 3000;
 
@@ -116,6 +119,8 @@ export function ArtifactFileDetail({
     [filepathFromProps, isWriteFile],
   );
   const filepath = parsedWriteFile?.path ?? filepathFromProps;
+  const filename = getFileName(filepath);
+  const { match: pluginPreview } = useArtifactPreviewRenderer(filepath);
   // Keep these local because ChatBox replaces context artifacts with thread state.
   const [openedPresentedFilepaths, setOpenedPresentedFilepaths] = useState<
     string[]
@@ -268,15 +273,38 @@ export function ArtifactFileDetail({
   }, [content, filepath, isWriteFile, setDrafts, sha256, truncated]);
 
   const [viewMode, setViewMode] = useState<"code" | "preview">(
-    artifactViewState.initialViewMode,
+    isEditing ? "code" : artifactViewState.initialViewMode,
   );
   const [isInstalling, setIsInstalling] = useState(false);
   const isLoadingFullContent = fullContentRequested && isLoading;
   const effectiveViewMode =
     truncated && language === "html" ? "code" : viewMode;
+  const selection = useArtifactSelection({
+    filepath,
+    threadId,
+    ownerId: user?.id,
+    source: editorContent,
+    revision: activeDraft.baselineSha256,
+    enabled:
+      isCodeFile &&
+      !isWriteFile &&
+      !isSkillFile &&
+      !isMock &&
+      !isLoading &&
+      !error &&
+      !thread.isLoading &&
+      !isSaving &&
+      env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY !== "true",
+    editable:
+      canEdit &&
+      !thread.isLoading &&
+      !isSaving &&
+      !activeDraft.conflict &&
+      activeDraft.baselineSha256 === sha256,
+  });
   useEffect(() => {
-    setViewMode(artifactViewState.initialViewMode);
-  }, [artifactViewState.initialViewMode, filepathFromProps]);
+    setViewMode(isEditing ? "code" : artifactViewState.initialViewMode);
+  }, [artifactViewState.initialViewMode, filepathFromProps, isEditing]);
 
   const confirmDiscard = useCallback(() => {
     return !isDirty || window.confirm(t.artifactEditing.discardChanges);
@@ -435,12 +463,13 @@ export function ArtifactFileDetail({
     }
   }, [threadId, filepath, isInstalling, t]);
   return (
-    <Artifact className={cn(className)}>
-      <ArtifactHeader className="px-2">
-        <div className="flex items-center gap-2">
-          <ArtifactTitle>
+    <Artifact className={cn("@container/artifact", className)}>
+      <ArtifactHeader className="shrink-0 flex-wrap gap-x-2 gap-y-1 px-2 @lg/artifact:grid @lg/artifact:grid-cols-[minmax(0,1fr)_auto_auto]">
+        <div className="flex min-w-0 basis-full items-center gap-1">
+          <FileTypeIcon filename={filepath} compact />
+          <ArtifactTitle className="min-w-0">
             {isWriteFile ? (
-              <div className="px-2">{getFileName(filepath)}</div>
+              <div className="px-2 wrap-anywhere">{filename}</div>
             ) : (
               <Select
                 value={filepath}
@@ -453,10 +482,13 @@ export function ArtifactFileDetail({
                   }
                 }}
               >
-                <SelectTrigger className="border-none bg-transparent! shadow-none select-none focus:outline-0 active:outline-0">
+                <SelectTrigger
+                  title={filename}
+                  className="max-w-full border-none bg-transparent! shadow-none select-none focus:outline-0 active:outline-0 *:data-[slot=select-value]:block *:data-[slot=select-value]:truncate"
+                >
                   <SelectValue placeholder="Select a file" />
                 </SelectTrigger>
-                <SelectContent className="select-none">
+                <SelectContent className="max-w-[calc(100vw-2rem)] wrap-anywhere select-none">
                   <SelectGroup>
                     {artifactOptions.map((option) => (
                       <SelectItem key={option} value={option}>
@@ -469,10 +501,9 @@ export function ArtifactFileDetail({
             )}
           </ArtifactTitle>
         </div>
-        <div className="flex min-w-0 grow items-center justify-center gap-2">
+        <div className="flex max-w-full flex-wrap items-center gap-2 empty:hidden">
           {artifactViewState.canPreview && (!truncated || isTabular) && (
             <ToggleGroup
-              className="mx-auto"
               type="single"
               variant="outline"
               size="sm"
@@ -515,8 +546,8 @@ export function ArtifactFileDetail({
             </span>
           )}
         </div>
-        <div className="flex items-center gap-2">
-          <ArtifactActions>
+        <div className="ml-auto min-w-0 @lg/artifact:col-start-3">
+          <ArtifactActions className="flex-wrap justify-end">
             {canEdit && !isEditing && (
               <ArtifactAction
                 icon={PencilIcon}
@@ -602,7 +633,12 @@ export function ArtifactFileDetail({
                 }
                 onClick={() => {
                   const w = window.open(
-                    resolveArtifactOpenURL({ filepath, threadId, isMock }),
+                    resolveArtifactOpenURL({
+                      filepath,
+                      threadId,
+                      isMock,
+                      hasPluginPreview: !!pluginPreview,
+                    }),
                     "_blank",
                     "noopener,noreferrer",
                   );
@@ -634,27 +670,11 @@ export function ArtifactFileDetail({
               />
             )}
             {!isEditing && !isWriteFile && (
-              <ArtifactAction
-                icon={DownloadIcon}
-                label={t.common.download}
-                tooltip={
-                  isTabular && isDirty
-                    ? t.artifactTable.savedVersion
-                    : t.common.download
-                }
-                onClick={() => {
-                  const w = window.open(
-                    urlOfArtifact({
-                      filepath,
-                      threadId,
-                      download: true,
-                      isMock,
-                    }),
-                    "_blank",
-                    "noopener,noreferrer",
-                  );
-                  if (w) w.opener = null;
-                }}
+              <ArtifactDownloadButton
+                filepath={filepath}
+                threadId={threadId}
+                isMock={isMock}
+                compact
               />
             )}
             <ArtifactAction
@@ -676,6 +696,7 @@ export function ArtifactFileDetail({
         </div>
       </ArtifactHeader>
       <ArtifactContent className="flex flex-col p-0">
+        {selection.toolbar}
         {truncated && !(isTabular && effectiveViewMode === "preview") && (
           <div className="border-border bg-muted/40 flex shrink-0 items-center justify-between gap-3 border-b px-4 py-2 text-sm">
             <span className="text-muted-foreground">
@@ -719,6 +740,7 @@ export function ArtifactFileDetail({
                 url={url}
                 truncated={truncated}
                 active={effectiveViewMode === "preview" && !isLoading}
+                onTextSelection={selection.onTextSelection}
               />
             )}
           {isCodeFile &&
@@ -742,6 +764,7 @@ export function ArtifactFileDetail({
                   }));
                 }}
                 onSave={() => void handleSave()}
+                onSelectionChange={selection.onSourceSelection}
                 language={language}
               />
             )}
@@ -768,14 +791,15 @@ export function ArtifactFileDetail({
               src={urlOfArtifact({ filepath, threadId, isMock })}
               // Accessible name for the frame (WCAG frame titles); the PDF
               // branch must not be located by a bare ``iframe:not([title])``.
-              title={getFileName(filepath)}
+              title={filename}
             />
           )}
           {!isCodeFile && !canPreviewInBrowser && (
-            <ArtifactDownloadFallback
+            <PluginArtifactPreview
               filepath={filepath}
               threadId={threadId}
               isMock={isMock}
+              isRunning={thread.isLoading}
             />
           )}
         </div>

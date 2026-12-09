@@ -7,6 +7,8 @@ which need a live box.
 from __future__ import annotations
 
 import asyncio
+import base64
+import errno
 import hashlib
 import logging
 import os
@@ -87,13 +89,7 @@ def _no_existing_boxlite_boxes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep provider startup reconciliation isolated from the real SDK state."""
 
     class _EmptyRuntime:
-        def start(self):
-            return self
-
-        def stop(self):
-            pass
-
-        def list_info(self):
+        async def list_info(self):
             return []
 
     class _EmptyBoxlite:
@@ -101,7 +97,7 @@ def _no_existing_boxlite_boxes(monkeypatch: pytest.MonkeyPatch) -> None:
         def default():
             return _EmptyRuntime()
 
-    monkeypatch.setattr("deerflow.community.boxlite.provider._import_sync_boxlite_runtime", lambda: _EmptyBoxlite)
+    monkeypatch.setattr("deerflow.community.boxlite.provider._import_boxlite_runtime", lambda: _EmptyBoxlite)
 
 
 def test_import_simplebox_missing_raises_actionable(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -230,11 +226,13 @@ def test_read_file_supports_optional_line_ranges(monkeypatch: pytest.MonkeyPatch
 
     box = BoxliteBox("box-id", box=object(), run=_fake_run)
 
-    def _fake_exec(*argv: str):
+    def _fake_exec(*argv: str, **_kwargs):
         calls.append(argv)
         return types.SimpleNamespace(
             exit_code=0,
-            stdout="line 1\nline 2\nline 3\nline 4\nline 5",
+            # The adapter reads bytes through base64: SimpleBox.exec would
+            # otherwise decode stdout with errors="replace".
+            stdout=base64.b64encode(b"line 1\nline 2\nline 3\nline 4\nline 5").decode("ascii"),
             stderr="",
         )
 
@@ -249,7 +247,251 @@ def test_read_file_supports_optional_line_ranges(monkeypatch: pytest.MonkeyPatch
     assert box.read_file("/mnt/user-data/workspace/range.txt", start_line=99) == ""
     assert box.read_file("/mnt/user-data/workspace/range.txt", start_line=-1) == "line 1\nline 2\nline 3\nline 4\nline 5"
     assert box.read_file("/mnt/user-data/workspace/range.txt", end_line=-1) == ""
-    assert all(call == ("cat", "--", "/mnt/user-data/workspace/range.txt") for call in calls)
+    assert all(call == ("base64", "--", "/mnt/user-data/workspace/range.txt") for call in calls)
+
+
+def test_read_file_raises_on_non_utf8_bytes() -> None:
+    # Drive the adapter through the fake SimpleBox.exec boundary: the SDK
+    # decodes exec stdout with errors="replace", so the adapter must request
+    # base64 and decode the recovered bytes strictly.
+    payload = "省份,城市\n".encode("gbk")
+
+    class _Base64Box(_FakeBox):
+        async def exec(self, *argv, env=None, timeout=None):
+            assert argv == ("base64", "--", "/mnt/user-data/workspace/gbk.csv")
+            return types.SimpleNamespace(
+                exit_code=0,
+                stdout=base64.b64encode(payload).decode("ascii"),
+                stderr="",
+            )
+
+    box = BoxliteBox("box-id", box=_Base64Box(name="box-id"), run=_fake_run)
+
+    with pytest.raises(UnicodeDecodeError):
+        box.read_file("/mnt/user-data/workspace/gbk.csv")
+
+
+def test_read_file_falls_back_to_cat_when_base64_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/a.csv"
+    text = "省份,城市\n广东,深圳\n"
+    calls: list[tuple[str, ...]] = []
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        calls.append(argv)
+        if argv[0] == "base64":
+            return types.SimpleNamespace(exit_code=127, stdout="", stderr="base64: not found")
+        assert argv == ("cat", "--", path)
+        return types.SimpleNamespace(exit_code=0, stdout=text, stderr="")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    assert box.read_file(path) == text
+    assert box.read_file(path, start_line=2, end_line=2) == "广东,深圳"
+    assert calls[0] == ("base64", "--", path)
+
+
+def test_read_file_cat_fallback_rejects_non_utf8_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/gbk.csv"
+    # SimpleBox.exec decodes with errors="replace"; the fallback sees U+FFFD.
+    lossy = "省份,城市\n".encode("gbk").decode("utf-8", errors="replace")
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        if argv[0] == "base64":
+            return types.SimpleNamespace(exit_code=127, stdout="", stderr="base64: not found")
+        return types.SimpleNamespace(exit_code=0, stdout=lossy, stderr="")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(UnicodeDecodeError):
+        box.read_file(path)
+
+
+def test_read_file_cat_fallback_missing_file_raises_file_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/missing.csv"
+    calls: list[tuple[str, ...]] = []
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        calls.append(argv)
+        if argv[0] == "base64":
+            return types.SimpleNamespace(exit_code=127, stdout="", stderr="base64: not found")
+        if argv[0] == "cat":
+            return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"cat: {path}: No such file or directory")
+        assert argv[0] == "sh" and "test -e" in argv[2]
+        return types.SimpleNamespace(exit_code=1, stdout="", stderr="")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(FileNotFoundError):
+        box.read_file(path)
+    assert [call[0] for call in calls] == ["base64", "cat", "sh"]
+
+
+def test_read_file_reads_utf8_when_exec_raises_missing_base64_errno(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/a.csv"
+    text = "hello 你好\n"
+    calls: list[tuple[str, ...]] = []
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        calls.append(argv)
+        if argv[0] == "base64":
+            # Missing command reported as an errno, not a "not found" string.
+            raise FileNotFoundError("[Errno 2] No such file or directory: 'base64'")
+        assert argv == ("cat", "--", path)
+        return types.SimpleNamespace(exit_code=0, stdout=text, stderr="")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    assert box.read_file(path) == text
+    assert [call[0] for call in calls] == ["base64", "cat"]
+
+
+def test_read_file_reads_utf8_when_exec_reports_execvp_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/a.csv"
+    text = "hello 你好\n"
+    calls: list[tuple[str, ...]] = []
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        calls.append(argv)
+        if argv[0] == "base64":
+            # execvp's diagnostic names no command at all.
+            return types.SimpleNamespace(exit_code=1, stdout="", stderr="failed to execvp: No such file or directory")
+        assert argv == ("cat", "--", path)
+        return types.SimpleNamespace(exit_code=0, stdout=text, stderr="")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    assert box.read_file(path) == text
+    assert [call[0] for call in calls] == ["base64", "cat"]
+
+
+def test_read_file_missing_file_classifies_after_cat_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/missing.csv"
+    calls: list[tuple[str, ...]] = []
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        calls.append(argv)
+        if argv[0] == "base64":
+            return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"base64: {path}: No such file or directory")
+        if argv[0] == "cat":
+            return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"cat: {path}: No such file or directory")
+        assert argv[0] == "sh" and "test -e" in argv[2]
+        return types.SimpleNamespace(exit_code=1, stdout="", stderr="")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(FileNotFoundError):
+        box.read_file(path)
+    assert [call[0] for call in calls] == ["base64", "cat", "sh"]
+
+
+def test_read_file_missing_path_containing_permission_denied_is_creatable(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/Permission denied.log"
+    calls: list[tuple[str, ...]] = []
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        calls.append(argv)
+        if argv[0] == "base64":
+            return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"base64: {path}: No such file or directory")
+        if argv[0] == "cat":
+            return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"cat: '{path}': No such file or directory")
+        assert argv[0] == "sh" and "test -e" in argv[2]
+        return types.SimpleNamespace(exit_code=1, stdout="", stderr="")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(FileNotFoundError):
+        box.read_file(path)
+    assert [call[0] for call in calls] == ["base64", "cat", "sh"]
+
+
+def test_read_file_real_permission_denied_with_path_phrase_still_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/Permission denied.log"
+    calls: list[tuple[str, ...]] = []
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        calls.append(argv)
+        assert argv[0] in ("base64", "cat"), "real permission errors need no probe"
+        return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"{argv[0]}: '{path}': Permission denied")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(PermissionError):
+        box.read_file(path)
+    assert [call[0] for call in calls] == ["base64", "cat"]
+
+
+def test_read_file_ambiguous_missing_error_probes_existing_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/exists.csv"
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        if argv[0] in ("base64", "cat"):
+            # execvp's missing command also says "No such file or directory".
+            return types.SimpleNamespace(exit_code=1, stdout="", stderr="failed to execvp: No such file or directory")
+        assert argv[0] == "sh" and "test -e" in argv[2]
+        return types.SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(OSError) as exc_info:
+        box.read_file(path)
+    assert not isinstance(exc_info.value, FileNotFoundError)
+    assert exc_info.value.errno == errno.EIO
+
+
+def test_read_file_ambiguous_missing_error_probes_absent_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/missing.csv"
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        if argv[0] in ("base64", "cat"):
+            return types.SimpleNamespace(exit_code=1, stdout="", stderr="failed to execvp: No such file or directory")
+        assert argv[0] == "sh" and "test -e" in argv[2]
+        return types.SimpleNamespace(exit_code=1, stdout="", stderr="")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(FileNotFoundError):
+        box.read_file(path)
+
+
+def test_read_file_maps_permission_denied_to_permission_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/locked.csv"
+    calls: list[tuple[str, ...]] = []
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        calls.append(argv)
+        assert argv[0] in ("base64", "cat"), "permission errors need no probe"
+        return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"{argv[0]}: {path}: Permission denied")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(PermissionError):
+        box.read_file(path)
+    assert [call[0] for call in calls] == ["base64", "cat"]
+
+
+def test_read_file_decodes_wrapped_base64_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/lines.txt"
+    payload = b"line 1\nline 2\n" * 40
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        assert argv == ("base64", "--", path)
+        return types.SimpleNamespace(exit_code=0, stdout=base64.encodebytes(payload).decode("ascii"), stderr="")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    assert box.read_file(path) == payload.decode("utf-8")
 
 
 def test_grep_always_prints_filename_for_single_file_paths() -> None:
@@ -437,51 +679,76 @@ def test_create_box_passes_prefixed_sandbox_id_as_name(monkeypatch):
 
 
 def test_startup_reconciliation_adopts_prefixed_existing_boxes(monkeypatch):
-    """Existing DeerFlow-named BoxLite boxes are adopted into the warm pool."""
+    """Recovered boxes keep independent failure callbacks after warm-pool adoption."""
     monkeypatch.setattr(
         "deerflow.community.boxlite.provider.get_app_config",
         lambda: _stub_config(),
     )
     stopped: list[str] = []
+    commands = []
+    first_id = BoxliteProvider._sandbox_id("thread", "user")
+    second_id = BoxliteProvider._sandbox_id("other-thread", "user")
+    monkeypatch.setitem(sys.modules, "boxlite", types.SimpleNamespace(ExecResult=types.SimpleNamespace))
 
     class _NativeBox:
-        def stop(self):
-            stopped.append("adopted")
+        def __init__(self, sandbox_id):
+            self.sandbox_id = sandbox_id
+
+        async def exec(self, command, args=None, env=None, tty=False, user=None, timeout_secs=None, cwd=None):
+            commands.append((command, args, env, timeout_secs, threading.get_ident()))
+            if args[-1] == "echo disconnected":
+                raise RuntimeError("vsock disconnected")
+
+            async def stream(*values):
+                for value in values:
+                    yield value
+
+            async def wait():
+                return types.SimpleNamespace(exit_code=0, error_message=None)
+
+            return types.SimpleNamespace(stdout=lambda: stream("ok\n" if args[-1] == "echo ok" else "restored\n"), stderr=lambda: stream(), wait=wait)
+
+        async def stop(self):
+            stopped.append(self.sandbox_id)
+
+    recovered = {f"deer-flow-boxlite-{sandbox_id}": _NativeBox(sandbox_id) for sandbox_id in (first_id, second_id)}
 
     class _Runtime:
-        def start(self):
-            return self
+        async def list_info(self):
+            return [types.SimpleNamespace(name=name) for name in [*recovered, "unrelated-box", None]]
 
-        def stop(self):
-            pass
-
-        def list_info(self):
-            return [
-                types.SimpleNamespace(name="deer-flow-boxlite-adopted"),
-                types.SimpleNamespace(name="unrelated-box"),
-                types.SimpleNamespace(name=None),
-            ]
-
-        def get(self, name):
-            if name == "deer-flow-boxlite-adopted":
-                return _NativeBox()
-            raise AssertionError(f"unexpected box lookup: {name}")
+        async def get(self, name):
+            return recovered[name]
 
     class _Boxlite:
         @staticmethod
         def default():
             return _Runtime()
 
-    monkeypatch.setattr("deerflow.community.boxlite.provider._import_sync_boxlite_runtime", lambda: _Boxlite)
+    monkeypatch.setattr("deerflow.community.boxlite.provider._import_boxlite_runtime", lambda: _Boxlite)
 
     provider = BoxliteProvider()
 
-    assert list(provider._warm_pool) == ["adopted"]
-    adopted_box = provider._warm_pool["adopted"][0]
-    assert adopted_box.id == "adopted"
+    try:
+        assert list(provider._warm_pool) == [first_id, second_id]
+        first_box = provider._warm_pool[first_id][0]
+        second_box = provider._warm_pool[second_id][0]
+        assert provider.acquire("thread", user_id="user") == first_id
+        assert provider.get(first_id) is first_box
+        assert first_box.execute_command("echo restored", env={"KEY": "value"}, timeout=2) == "restored\n"
+        assert commands == [
+            ("sh", ["-lc", "echo ok"], None, 5, provider._loop._thread.ident),
+            ("sh", ["-lc", "echo restored"], [("KEY", "value")], 2, provider._loop._thread.ident),
+        ]
 
-    provider.shutdown()
-    assert stopped == ["adopted"]
+        assert first_box.execute_command("echo disconnected") == "Error: vsock disconnected"
+        assert provider.get(first_id) is None
+        assert stopped == [first_id]
+        assert provider._warm_pool[second_id][0] is second_box
+    finally:
+        provider.shutdown()
+
+    assert stopped == [first_id, second_id]
 
 
 def test_release_parks_in_warm_pool(monkeypatch):
@@ -841,6 +1108,67 @@ def test_stale_closed_adapter_cannot_invalidate_recreated_box(monkeypatch):
     assert replacement._closed is False
 
     provider.shutdown()
+
+
+def test_late_terminal_failure_from_replaced_box_keeps_replacement(monkeypatch):
+    """A replaced generation's late failure must not close the recreated box.
+
+    Unlike the stale-closed case above, this command is already past the
+    ``_closed`` check when the scope is rebuilt, so its terminal failure
+    reaches the provider after the replacement exists (#8619).
+    """
+    monkeypatch.setattr(
+        "deerflow.community.boxlite.provider.get_app_config",
+        lambda: _stub_config({"health_check_skip_seconds": 5}),
+    )
+    monkeypatch.setattr(
+        "deerflow.community.boxlite.provider._import_simplebox",
+        lambda: _FakeBox,
+    )
+
+    provider = BoxliteProvider()
+    provider._loop.run = _fake_run
+
+    sid = provider.acquire("thread-1", user_id="u1")
+    old = provider.get(sid)
+    assert old is not None
+
+    slow_mode, entered, gate = threading.Event(), threading.Event(), threading.Event()
+
+    def controlled_run(coro, *, timeout=None):
+        if slow_mode.is_set():
+            coro.close()
+            entered.set()
+            gate.wait(10)
+            raise RuntimeError("vsock disconnected")
+        return _fake_run(coro, timeout=timeout)
+
+    old._run = controlled_run
+    slow_mode.set()
+    result: list[str] = []
+    worker = threading.Thread(target=lambda: result.append(old.execute_command("echo slow")), daemon=True)
+    try:
+        worker.start()
+        assert entered.wait(10)  # the command is inside the runner
+        slow_mode.clear()
+        provider._invalidate_box(sid, "vsock disconnected")  # a concurrent failure evicts this generation
+        provider._loop.run = _fake_run
+        sid2 = provider.acquire("thread-1", user_id="u1")
+        replacement = provider.get(sid2)
+        assert sid2 == sid
+        assert replacement is not None
+        assert replacement is not old
+        gate.set()  # the in-flight command now fails terminally
+        worker.join(10)
+        assert not worker.is_alive()
+        assert result == ["Error: vsock disconnected"]
+
+        assert provider.get(sid2) is replacement
+        assert replacement._closed is False
+    finally:
+        gate.set()
+        worker.join(10)
+        provider.shutdown()
 
 
 def test_acquire_different_threads_dont_reclaim_each_other(monkeypatch):

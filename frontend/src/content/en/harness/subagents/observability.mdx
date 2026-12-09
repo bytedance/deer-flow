@@ -46,7 +46,7 @@ The run worker persists those events to the run event store under the `subagent`
 | `subagent.step`  | `task_id`, `message_index`, `kind` (`ai` or `tool`), `text`, `truncated`; assistant steps add `tool_calls`, tool steps add `tool_name`         |
 | `subagent.end`   | `task_id`, `status` (`completed` / `failed` / `cancelled` / `timed_out`), `model_name`, `usage`, and `result` or `error` with truncation flags |
 
-Step text is capped at 8,192 characters. Events are written in batches of 25, `subagent.end` flushes immediately, and a failed write is re-buffered for the next attempt rather than dropped.
+Step text is capped at 8,192 characters. Events are written in batches of 25 and `subagent.end` flushes immediately. Only a write explicitly confirmed as uncommitted is re-buffered for retry (including transient DB pre-commit failures and successful JSONL I/O rollback). Three consecutive failed attempts, an ambiguous error, or store cancellation stops further subagent-event persistence for that run and releases pending payloads. Live streaming continues, but reloaded history may be incomplete. Finalization logs unconfirmed and skipped event counts plus a bounded sample of affected task IDs. An unconfirmed batch may already be stored; its count is not a count of definitely lost events.
 
 Query endpoint:
 
@@ -63,7 +63,7 @@ The terminal `ToolMessage` of a `task` carries these keys in `additional_kwargs`
 | Key                           | Meaning                                                    |
 | ----------------------------- | ---------------------------------------------------------- |
 | `subagent_status`             | One of the five terminal statuses                          |
-| `subagent_stop_reason`        | `token_capped` / `turn_capped` / `loop_capped` / `model_length_capped`, optional |
+| `subagent_stop_reason`        | `token_capped` / `turn_capped` / `loop_capped` / `model_length_capped` / `model_stream_interrupted`, optional |
 | `subagent_error`              | Error text for non-`completed` results, up to 2,000 characters |
 | `subagent_result_brief`       | Result brief for `completed`, up to 2,000 characters       |
 | `subagent_result_sha256`      | SHA-256 of the full result                                 |
@@ -111,7 +111,7 @@ Durable batches have no SSE; the workspace UI polls, every 2 seconds while a bat
 | `POST /{batch_id}/pause`                   | Pause                                                                            |
 | `POST /{batch_id}/resume`                  | Resume                                                                           |
 | `POST /{batch_id}/cancel`                  | Cancel; 503 when the worker is not running                                       |
-| `POST /{batch_id}/items/{item_id}/retry`   | Retry one item; only `failed` items, otherwise 409                               |
+| `POST /{batch_id}/items/{item_id}/retry`   | Retry one `failed` item; 409 otherwise or when the batch is cancelled            |
 | `GET /{batch_id}/items/{position}`         | Read one owner/thread-scoped report and captured evidence snapshot                |
 | `GET /{batch_id}/results.jsonl`            | Stream every item as NDJSON, including full results and acceptance verdicts      |
 

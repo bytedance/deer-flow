@@ -32,7 +32,8 @@ from uuid import UUID, uuid4
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, ToolMessage, messages_from_dict
-from langgraph.types import Command
+from langgraph.errors import GraphRecursionError
+from langgraph.types import Command, StateSnapshot
 
 from deerflow.agents.human_input import read_human_input_response
 from deerflow.agents.middlewares.skill_usage import MAX_SKILL_SNAPSHOT_CHARS, SKILL_USAGES_KEY
@@ -60,7 +61,7 @@ _LEGACY_SUMMARY_MESSAGE_NAME = "summary"
 # lease-loss close cannot hang forever on an uncooperative backend. This is a
 # bound on waiting, not proof the underlying I/O stopped.
 _WRITE_SETTLE_TIMEOUT_SECONDS = 5.0
-_PERSISTED_HIDDEN_HUMAN_INPUT_RESPONSE_SOURCES = frozenset({"ask_clarification", "sandbox_network"})
+_PERSISTED_HIDDEN_HUMAN_INPUT_RESPONSE_SOURCES = frozenset({"ask_clarification", "sandbox_network", "computer_takeover"})
 _MAX_RUN_SKILL_SNAPSHOTS = 64
 
 
@@ -329,11 +330,17 @@ class RunJournal(BaseCallbackHandler):
         self.thread_id = thread_id
         self._evidence_owner_id = user_id if isinstance(event_store, DbRunEventStore) else AUTO
         self._store: RunEventStore | None = event_store
+        from deerflow.runtime.events.producer import current_producer
+
+        # Callback threads may have an empty Context. Keep the host admission
+        # captured at construction; never infer a replacement from event data.
+        self._event_producer = current_producer()
         self._closed = False
         self._accepting_evidence = True
         self._producer_lock = threading.Lock()
         self._pending_producer_callbacks = 0
         self._track_tokens = track_token_usage
+        self.step_limit_root: UUID | None = None
         self._flush_threshold = flush_threshold
         self._progress_reporter = progress_reporter
         self._progress_flush_interval = progress_flush_interval
@@ -507,7 +514,20 @@ class RunJournal(BaseCallbackHandler):
         )
         self._flush_sync()
 
-    def on_chain_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
+    def record_step_limit_outcome(self, error: GraphRecursionError, completed: StateSnapshot | None) -> None:
+        """Record the worker's resolved outcome using the usual root callback."""
+        root_id, self.step_limit_root = self.step_limit_root, None
+        if root_id is None:
+            return
+        if completed is None:
+            self.on_chain_error(error, run_id=root_id)
+        else:
+            self.on_chain_end(completed.values, run_id=root_id)
+
+    def on_chain_error(self, error: BaseException, *, run_id: UUID, parent_run_id: UUID | None = None, **kwargs: Any) -> None:
+        # The worker checks its own root checkpoint before recording this one outcome.
+        if run_id == self.step_limit_root and parent_run_id is None and isinstance(error, GraphRecursionError):
+            return
         self._put(
             event_type=RUN_ERROR_EVENT.event_type,
             category=RUN_ERROR_EVENT.category,
@@ -898,6 +918,18 @@ class RunJournal(BaseCallbackHandler):
             self._current_tool_result_ids.pop(tool_call_id, None)
             self._terminal_task_results.discard(tool_call_id)
 
+    def adopt_resumed_tool_calls(self, calls: Mapping[str, str]) -> None:
+        """Own lead-agent calls an earlier Run paused and this Run resolves.
+
+        A HITL resume answers calls the paused Run dispatched. An approved call
+        executes here and reaches ``on_tool_end``, but a rejection is written by
+        the middleware without any tool callback, so final-output
+        reconciliation must treat these calls as this Run's to persist it.
+        """
+        for tool_call_id, name in calls.items():
+            if isinstance(tool_call_id, str) and tool_call_id:
+                self._current_run_tool_call_names[tool_call_id] = str(name or "")
+
     def _persist_tool_result_message(self, message: BaseMessage) -> None:
         # Tool callbacks run before the graph reducer assigns missing ids.
         # Assign on the returned object so the feed and checkpoint share the
@@ -1216,7 +1248,10 @@ class RunJournal(BaseCallbackHandler):
         store = self._store
         if store is None:
             return
-        store_task: asyncio.Task[None] = asyncio.ensure_future(store.put_batch(batch))
+        from deerflow.runtime.events.producer import producer_scope
+
+        with producer_scope(self._event_producer):
+            store_task: asyncio.Task[None] = asyncio.ensure_future(store.put_batch(batch))
         try:
             await asyncio.shield(store_task)
         except asyncio.CancelledError:

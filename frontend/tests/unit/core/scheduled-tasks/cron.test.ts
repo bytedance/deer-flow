@@ -132,6 +132,21 @@ describe("parseCron", () => {
     expect(parseCron("garbage").preset).toBe("custom");
     expect(parseCron("garbage").parts.raw).toBe("garbage");
   });
+
+  test.each([
+    "60 * * * *",
+    "99 9 * * *",
+    "0 24 * * *",
+    "0 9 0 * *",
+    "0 9 32 * *",
+  ])("keeps the out-of-range cron %j as custom", (cron) => {
+    expect(parseCron(cron)).toEqual({ preset: "custom", parts: { raw: cron } });
+  });
+
+  test("accepts inclusive upper bounds for numeric fields", () => {
+    expect(parseCron("59 23 * * *").preset).toBe("daily");
+    expect(parseCron("0 9 31 * *").preset).toBe("monthly");
+  });
 });
 
 describe("describeSchedule", () => {
@@ -544,6 +559,35 @@ describe("zonedLocalToUtcIso DST transitions", () => {
 });
 
 describe("onceRunAtInstant", () => {
+  test.each([
+    ["2026-12-07T09:00.5", "Asia/Shanghai", "2026-12-07T01:00:00.5+00:00"],
+    ["2026-12-07T09:00,5", "Asia/Shanghai", "2026-12-07T01:00:00.5+00:00"],
+    [
+      "2026-12-07T09:00:45,123",
+      "Asia/Shanghai",
+      "2026-12-07T01:00:45.123+00:00",
+    ],
+    ["2026-11-01T01:30.5", "America/New_York", "2026-11-01T05:30:00.5+00:00"],
+    [
+      "2026-12-07T09:00:45.123456",
+      "Asia/Shanghai",
+      "2026-12-07T01:00:45.123456+00:00",
+    ],
+    ["2026-12-07 09:00:45", "Asia/Shanghai", "2026-12-07T01:00:45+00:00"],
+    [
+      "2026-11-01T01:30:45.123",
+      "America/New_York",
+      "2026-11-01T05:30:45.123+00:00",
+    ],
+    [
+      "2026-03-08T02:30:45.123",
+      "America/New_York",
+      "2026-03-08T07:30:45.123+00:00",
+    ],
+  ])("preserves sub-minute precision for %s in %s", (value, zone, expected) => {
+    expect(onceRunAtInstant(value, zone)).toBe(expected);
+  });
+
   test("a run_at without an offset is wall-clock time in the task's zone", () => {
     expect(onceRunAtInstant("2026-10-07T09:00:00", "Asia/Shanghai")).toBe(
       "2026-10-07T01:00:00+00:00",
@@ -564,6 +608,30 @@ describe("onceRunAtInstant", () => {
     );
   });
 
+  test.each([
+    ["2026-12-12T09+08", "2026-12-12T09:00:00+08:00"],
+    ["2026-12-12t09-05", "2026-12-12T09:00:00-05:00"],
+    ["2026-12-12T09+00", "2026-12-12T09:00:00+00:00"],
+    ["2026-12-12T09:30:00+08", "2026-12-12T09:30:00+08:00"],
+    ["2026-12-12t09:30:00+08", "2026-12-12T09:30:00+08:00"],
+    ["2026-12-12t09:30,5-05", "2026-12-12T09:30:00.5-05:00"],
+    ["2026-12-12T09:30:00-05", "2026-12-12T09:30:00-05:00"],
+    ["2026-12-12T09:30+00", "2026-12-12T09:30:00+00:00"],
+    ["2026-12-12T09:30:00,5+08", "2026-12-12T09:30:00.5+08:00"],
+    ["2026-12-12T09:30.5+08", "2026-12-12T09:30:00.5+08:00"],
+    ["2026-12-12T09:30,5-05", "2026-12-12T09:30:00.5-05:00"],
+    ["2026-12-12 09:30:45,123+00", "2026-12-12T09:30:45.123+00:00"],
+    ["2026-12-12T09:30:45.123+08", "2026-12-12T09:30:45.123+08:00"],
+  ])(
+    "normalizes an hour-only UTC offset for browser parsing: %s",
+    (value, expected) => {
+      expect(onceRunAtInstant(value, "America/New_York")).toBe(expected);
+      expect(Date.parse(onceRunAtInstant(value, "America/New_York"))).toBe(
+        Date.parse(expected),
+      );
+    },
+  );
+
   test("a run_at with an offset is already an instant", () => {
     for (const value of [
       "2026-10-07T01:00:00Z",
@@ -581,6 +649,30 @@ describe("describeTaskSchedule", () => {
     schedule_spec: { cron },
     timezone,
   });
+
+  test.each([
+    "2026-12-12T09:30:00+08",
+    "2026-12-12T09:30:00,5+08",
+    "2026-12-12T09:30.5+08",
+    "2026-12-12t09:30:00+08",
+  ])(
+    "shows the same one-time summary for short and full offsets: %s",
+    (runAt) => {
+      const task = {
+        schedule_type: "once" as const,
+        schedule_spec: { run_at: runAt },
+        timezone: "Asia/Shanghai",
+      };
+      const summary = describeTaskSchedule(task, "en-US");
+      expect(summary).toEqual(
+        describeTaskSchedule(
+          { ...task, schedule_spec: { run_at: "2026-12-12T09:30:00+08:00" } },
+          "en-US",
+        ),
+      );
+      expect(summary.text).toContain("09:30");
+    },
+  );
 
   test("Mon–Fri reads as weekdays, with the cron only in raw", () => {
     expect(describeTaskSchedule(cronTask("0 9 * * 1-5"), "en-US")).toEqual({
@@ -601,6 +693,13 @@ describe("describeTaskSchedule", () => {
     ).toBe("工作日 08:30 (Asia/Shanghai)");
   });
 
+  test("max valid weekdays still read as weekdays", () => {
+    expect(describeTaskSchedule(cronTask("59 23 * * 1-5"), "en-US")).toEqual({
+      text: "Weekdays at 23:59 (Asia/Shanghai)",
+      raw: "59 23 * * 1-5",
+    });
+  });
+
   test("daily reuses the preset wording", () => {
     expect(describeTaskSchedule(cronTask("0 9 * * *"), "en-US").text).toBe(
       "Every day at 09:00 (Asia/Shanghai)",
@@ -609,6 +708,16 @@ describe("describeTaskSchedule", () => {
       "每天 09:00 (Asia/Shanghai)",
     );
   });
+
+  test.each(["60 9 * * 1-5", "0 24 * * 1-5"])(
+    "does not describe the out-of-range cron %j as a preset",
+    (cron) => {
+      expect(describeTaskSchedule(cronTask(cron), "en-US")).toEqual({
+        text: "Custom schedule (Asia/Shanghai)",
+        raw: cron,
+      });
+    },
+  );
 
   test("a custom cron never shows the expression in text", () => {
     const { text, raw } = describeTaskSchedule(
@@ -635,6 +744,20 @@ describe("describeTaskSchedule", () => {
     });
     expect(describeTaskSchedule(interval, "zh-CN").text).toBe("每 30 分钟");
     expect(describeTaskSchedule(interval, "en-US").text).not.toContain("UTC");
+  });
+
+  test("marks stored intervals without a duration as invalid", () => {
+    for (const spec of [42, [42], { cron: "0 9 * * *" }]) {
+      const task = {
+        schedule_type: "interval" as const,
+        schedule_spec: spec,
+        timezone: "UTC",
+      };
+      expect(describeTaskSchedule(task, "zh-CN")).toEqual({
+        text: "无效的执行计划",
+        raw: null,
+      });
+    }
   });
 
   test("one-time tasks read their local time, relative when labels are given", () => {

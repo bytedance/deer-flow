@@ -214,8 +214,11 @@ class Channel(ABC):
            (not connected, socket closed, timeout); any other exception counts
            against the retry budget;
         3. set ``proactive_notifications`` to ``True`` for that provider in
-           ``CHANNEL_CAPABILITIES`` (a test fails while the flag and this
+           the channel catalog (a test fails while the flag and this
            override disagree).
+        4. register the provider in ``IM_NOTIFICATION_PROVIDERS`` in
+           ``deerflow.persistence.user.im_notifications``. The scheduler uses
+           this registry to resolve the owner's preference before enqueueing.
 
         The outbox, deduplication, retries, localized text and the Settings
         label are shared and need no provider code.
@@ -250,7 +253,12 @@ class Channel(ABC):
         log_prefix: str | None = None,
         operation_name: str = "send",
     ) -> T:
-        """Run an outbound send operation with the shared channel retry policy."""
+        """Run an outbound send operation with the shared channel retry policy.
+
+        The wait between attempts is ``_outbound_retry_delay``. The default
+        is ``2**attempt``; a provider that is told how long to wait overrides
+        that without changing the attempt bound or the other channels.
+        """
         prefix = log_prefix or f"[{self.name}]"
         last_exc: Exception | None = None
         for attempt in range(max_retries):
@@ -259,9 +267,9 @@ class Channel(ABC):
             except Exception as exc:
                 last_exc = exc
                 if attempt < max_retries - 1:
-                    delay = 2**attempt
+                    delay = self._outbound_retry_delay(attempt, exc)
                     logger.warning(
-                        "%s %s failed (attempt %d/%d), retrying in %ds: %s",
+                        "%s %s failed (attempt %d/%d), retrying in %ss: %s",
                         prefix,
                         operation_name,
                         attempt + 1,
@@ -275,6 +283,16 @@ class Channel(ABC):
         if last_exc is None:
             raise RuntimeError(f"{self.name} {operation_name} failed without an exception from any attempt")
         raise last_exc
+
+    def _outbound_retry_delay(self, attempt: int, exc: Exception) -> float:
+        """Seconds to wait before the next attempt.
+
+        ``exc`` is the failure just caught. The shared policy ignores it and
+        sleeps ``2**attempt`` (1s, then 2s, then 4s, ...). A provider that
+        receives a server wait hint overrides this and may return a longer
+        delay; it must not shorten the local backoff.
+        """
+        return 2**attempt
 
     def _log_future_error(self, fut: Any, name: str, msg_id: Any) -> None:
         """Callback for concurrent futures scheduled from channel worker threads."""

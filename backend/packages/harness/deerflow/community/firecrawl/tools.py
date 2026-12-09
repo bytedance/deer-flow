@@ -2,13 +2,16 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 
 from firecrawl import AsyncFirecrawlApp
 from langchain.tools import tool
 
+from deerflow.community.provider_credentials import resolve_api_key
 from deerflow.community.search_max_results import DEFAULT_MAX_RESULTS, coerce_max_results
 from deerflow.community.url_safety import safe_public_result_url, validate_delegated_backend_url, validate_public_http_url
 from deerflow.config import get_app_config
+from deerflow.utils.file_io import await_drained
 
 logger = logging.getLogger(__name__)
 
@@ -83,13 +86,38 @@ def _get_firecrawl_client(
     """
     if cfg is None:
         cfg = _get_tool_config_extra(tool_name)
-    api_key = cfg.get("api_key")
+    api_key = resolve_api_key(cfg.get("api_key")) or resolve_api_key(os.getenv("FIRECRAWL_API_KEY"))
     if api_url is None:
         api_url = cfg.get("base_url")
-    kwargs = {"api_key": api_key}
+    # The SDK re-reads FIRECRAWL_API_KEY unstripped when api_key is None; "" makes
+    # a blank value act as a missing key.
+    kwargs = {"api_key": api_key or ""}
     if api_url:
         kwargs["api_url"] = api_url
     return AsyncFirecrawlApp(**kwargs)  # type: ignore[arg-type]
+
+
+async def _get_firecrawl_client_async(
+    tool_name: str = "web_search",
+    *,
+    cfg: dict | None = None,
+    api_url: str | None = None,
+) -> AsyncFirecrawlApp:
+    """Construct Firecrawl's client off-loop and close it if construction is cancelled."""
+    construction = asyncio.create_task(asyncio.to_thread(_get_firecrawl_client, tool_name, cfg=cfg, api_url=api_url))
+    try:
+        return await asyncio.shield(construction)
+    except asyncio.CancelledError:
+
+        async def close_after_construction() -> None:
+            try:
+                client = await construction
+            except (Exception, asyncio.CancelledError):
+                return
+            await _aclose_firecrawl_client(client)
+
+        await await_drained(close_after_construction())
+        raise
 
 
 @tool("web_search", parse_docstring=True)
@@ -106,7 +134,7 @@ async def web_search_tool(query: str) -> str:
         cfg = await asyncio.to_thread(_get_tool_config_extra, "web_search")
         max_results = coerce_max_results(cfg.get("max_results", DEFAULT_MAX_RESULTS), provider="Firecrawl", logger=logger)
 
-        client = _get_firecrawl_client("web_search", cfg=cfg)
+        client = await _get_firecrawl_client_async("web_search", cfg=cfg)
         result = await client.search(query, limit=max_results)
 
         # result.web contains list of SearchResultWeb objects
@@ -152,7 +180,7 @@ async def web_fetch_tool(url: str) -> str:
             backend_error = await asyncio.to_thread(_validate_backend_base_url, cfg, api_url)
             if backend_error:
                 return backend_error
-        client = _get_firecrawl_client("web_fetch", cfg=cfg, api_url=api_url)
+        client = await _get_firecrawl_client_async("web_fetch", cfg=cfg, api_url=api_url)
         result = await client.scrape(url, formats=["markdown"])
 
         markdown_content = result.markdown or ""

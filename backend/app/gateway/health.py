@@ -33,24 +33,29 @@ process-local backend (``memory``) has nothing to probe and reports
 unreachable. Connection-opening probes are serialized behind strict
 per-process gates, one per probe kind: the route is public through the
 ``/health`` auth prefix, so unlimited concurrent requests must never translate
-into unlimited new PostgreSQL connections, Redis pool growth or a connection
-flood at the provisioner.
+into unlimited new PostgreSQL connections, an ORM or Redis pool held by probe
+traffic or a connection flood at the provisioner.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import pathlib
+import ssl
+import urllib.request
 import weakref
 from collections.abc import Awaitable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
+import httpcore
 import httpx
 from sqlalchemy import text
 
 from deerflow.persistence.engine import get_engine
 from deerflow.utils.file_io import await_drained
+from deerflow.utils.http_policy import control_plane_trust_env
 
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
@@ -122,19 +127,27 @@ PROBE_UNREACHABLE = "unreachable"
 
 
 async def check_database_health() -> str:
-    """Probe the persistence engine; return one of the PROBE_* values."""
+    """Probe the persistence engine; return one of the PROBE_* values.
+
+    The probe checks a connection out of the application's own engine pool,
+    the one every repository uses. Probes are serialized so unauthenticated
+    probe traffic holds at most one of those connections per process instead
+    of the whole pool, which would leave request handlers waiting for
+    database connections.
+    """
     engine = get_engine()
     if engine is None:
         # backend=memory, or the engine has not been initialized yet: there is
         # no database to probe.
         return PROBE_NOT_CONFIGURED
-    try:
-        async with asyncio.timeout(_PROBE_TIMEOUT_SECONDS):
-            async with engine.connect() as connection:
-                await connection.execute(text("SELECT 1"))
-    except Exception:
-        logger.warning("Readiness database probe failed", exc_info=True)
-        return PROBE_UNREACHABLE
+    async with _probe_gate("database"):
+        try:
+            async with asyncio.timeout(_PROBE_TIMEOUT_SECONDS):
+                async with engine.connect() as connection:
+                    await connection.execute(text("SELECT 1"))
+        except Exception:
+            logger.warning("Readiness database probe failed", exc_info=True)
+            return PROBE_UNREACHABLE
     return PROBE_OK
 
 
@@ -302,7 +315,114 @@ def resolve_provisioner_url(startup_config: AppConfig) -> str | None:
     return normalized or None
 
 
-def _make_provisioner_client(provisioner_url: str) -> httpx.AsyncClient:
+_PROVISIONER_TLS_ENV_KEYS = (
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+)
+
+
+class _ProvisionerTlsState(NamedTuple):
+    verify: ssl.SSLContext
+    https_proxies: tuple[tuple[str, str], ...]
+    proxy_ssl_context: ssl.SSLContext | None
+
+
+_InFlightTlsEntry = tuple[tuple[object, ...], asyncio.Task[_ProvisionerTlsState]]
+
+# Cap in-flight off-loop TLS trust loads to one per running event loop so
+# repeated cancelled/timed-out public ``/health/ready`` probes cannot pile up
+# unbounded worker threads against the default executor.
+_INFLIGHT_PROVISIONER_TLS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _InFlightTlsEntry] = weakref.WeakKeyDictionary()
+
+
+def _https_env_proxies() -> tuple[tuple[str, str], ...]:
+    """Return ``(mount_key, proxy_url)`` pairs for env-configured ``https://`` proxies."""
+    proxy_info = urllib.request.getproxies()
+    no_proxy = [host.strip() for host in proxy_info.get("no", "").split(",")]
+    if "*" in no_proxy:
+        return ()
+
+    disabled = {host for host in no_proxy if "://" in host}
+    proxies: list[tuple[str, str]] = []
+    for scheme in ("http", "https", "all"):
+        raw = proxy_info.get(scheme)
+        mount_key = f"{scheme}://"
+        if not raw or mount_key in disabled:
+            continue
+        proxy_url = raw if "://" in raw else f"http://{raw}"
+        if httpx.URL(proxy_url).scheme == "https":
+            proxies.append((mount_key, proxy_url))
+    return tuple(proxies)
+
+
+def _load_provisioner_tls_state(trust_env: bool) -> _ProvisionerTlsState:
+    """Load target and optional HTTPS-proxy TLS trust in a worker thread.
+
+    Target verification matches ``httpx.AsyncClient(trust_env=trust_env)``,
+    while HTTPS proxy mounts use ``httpcore.default_ssl_context()`` to keep
+    httpcore's default proxy trust policy intact.
+    """
+    verify = httpx.create_ssl_context(trust_env=trust_env)
+    https_proxies = _https_env_proxies() if trust_env else ()
+    proxy_ssl_context = httpcore.default_ssl_context() if https_proxies else None
+    return _ProvisionerTlsState(verify, https_proxies, proxy_ssl_context)
+
+
+def _provisioner_tls_key(trust_env: bool) -> tuple[object, ...]:
+    if not trust_env:
+        return (False, ())
+    return (True, tuple((name, os.environ[name]) for name in _PROVISIONER_TLS_ENV_KEYS if name in os.environ))
+
+
+async def _acquire_provisioner_tls_state(trust_env: bool) -> _ProvisionerTlsState:
+    """Load TLS trust off-loop with at most one in-flight worker per event loop.
+
+    Same-key probes join the in-flight load via ``asyncio.shield`` so timeouts
+    and cancellations remain immediate; different-key probes wait for the active
+    worker to exit before starting a replacement load. Results are not cached
+    after completion, so fresh probes observe rotated CA bundles or env changes.
+    """
+    loop = asyncio.get_running_loop()
+    while True:
+        key = _provisioner_tls_key(trust_env)
+        inflight = _INFLIGHT_PROVISIONER_TLS.get(loop)
+        if inflight is not None and not inflight[1].done():
+            if inflight[0] == key:
+                return await asyncio.shield(inflight[1])
+            try:
+                await asyncio.shield(inflight[1])
+            except Exception:
+                pass
+            continue
+
+        task: asyncio.Task[_ProvisionerTlsState] = loop.create_task(asyncio.to_thread(_load_provisioner_tls_state, trust_env))
+        entry: _InFlightTlsEntry = (key, task)
+        _INFLIGHT_PROVISIONER_TLS[loop] = entry
+
+        def _clear_inflight(
+            done: asyncio.Task[_ProvisionerTlsState],
+            *,
+            _loop: asyncio.AbstractEventLoop = loop,
+            _entry: _InFlightTlsEntry = entry,
+        ) -> None:
+            if _INFLIGHT_PROVISIONER_TLS.get(_loop) is _entry:
+                _INFLIGHT_PROVISIONER_TLS.pop(_loop, None)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_clear_inflight)
+        return await asyncio.shield(task)
+
+
+async def _make_provisioner_client(provisioner_url: str) -> httpx.AsyncClient:
     """Build the short-lived client for one provisioner probe (replaced in tests).
 
     Proxy handling mirrors the provisioner-bound sandbox clients: a loopback,
@@ -312,11 +432,33 @@ def _make_provisioner_client(provisioner_url: str) -> httpx.AsyncClient:
     requests-based sandbox calls, httpx does not honour CIDR entries in
     ``NO_PROXY``, so without this a private provisioner behind a proxy-only
     egress would be reported unreachable on every probe.
-    """
-    # Lazy: importing the aio_sandbox package pulls in the whole provider stack.
-    from deerflow.community.aio_sandbox.backend import sandbox_http_trust_env
 
-    return httpx.AsyncClient(timeout=_PROBE_TIMEOUT_SECONDS, trust_env=sandbox_http_trust_env(provisioner_url))
+    Loading target and HTTPS-proxy TLS trust off the event loop before creating
+    the client keeps CA-bundle filesystem I/O off the shared Gateway loop
+    without risking an unclosed HTTP client if the probe times out or is
+    cancelled mid-setup, and caps in-flight trust-loading workers to one per
+    event loop.
+    """
+    trust_env = control_plane_trust_env(provisioner_url)
+    tls_state = await _acquire_provisioner_tls_state(trust_env)
+    mounts = (
+        {
+            mount_key: httpx.AsyncHTTPTransport(
+                verify=tls_state.verify,
+                trust_env=True,
+                proxy=httpx.Proxy(url=proxy_url, ssl_context=tls_state.proxy_ssl_context),
+            )
+            for mount_key, proxy_url in tls_state.https_proxies
+        }
+        if tls_state.https_proxies
+        else None
+    )
+    return httpx.AsyncClient(
+        timeout=_PROBE_TIMEOUT_SECONDS,
+        trust_env=trust_env,
+        verify=tls_state.verify,
+        mounts=mounts,
+    )
 
 
 async def _probe_provisioner(provisioner_url: str | None) -> str:
@@ -333,7 +475,7 @@ async def _probe_provisioner(provisioner_url: str | None) -> str:
     async with _probe_gate("provisioner"):
         try:
             async with asyncio.timeout(_PROBE_TIMEOUT_SECONDS):
-                async with _make_provisioner_client(provisioner_url) as client:
+                async with await _make_provisioner_client(provisioner_url) as client:
                     response = await client.get(f"{provisioner_url}/health")
         except Exception:
             logger.warning("Readiness provisioner probe failed", exc_info=True)
