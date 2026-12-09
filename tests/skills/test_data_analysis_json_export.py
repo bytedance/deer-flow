@@ -7,6 +7,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -275,47 +276,32 @@ def test_json_export_rejects_inexact_decimals_before_writing(
 
 
 def _union_map(first, second, members):
-    """A two-entry MAP whose keys are cast to one UNION type."""
     union = f"UNION({members})"
     return f"MAP([{first}::{union}, {second}::{union}], [17, 23])"
 
 
-def _collision(typed, member, text, reverse=False):
-    """A MAP whose two keys, one typed and one VARCHAR, share one JSON name."""
-    keys = [typed, f"'{text}'"]
-    if reverse:
-        keys.reverse()
-    return _union_map(*keys, f"m {member}, s VARCHAR")
+_DATE_VARCHAR = _union_map("DATE '2024-01-02'", "'2024-01-02'", "d DATE, s VARCHAR")
+_NS = "TIMESTAMP_NS '2024-01-01 00:00:00.00000000"
+# DuckDB keeps both entries of each MAP; fetchall() merges or hides the pair.
+_LOSSY_MAPS = [
+    _union_map("1.50::DECIMAL(8, 2)", "1.5::DOUBLE", "d DECIMAL(8, 2), f DOUBLE"),
+    _union_map("1", "1.0::DOUBLE", "i INTEGER, f DOUBLE"),
+    _union_map("1", "true", "i INTEGER, b BOOLEAN"),
+    _union_map("1", "1.0::DECIMAL(3, 1)", "i INTEGER, d DECIMAL(3, 1)"),
+    _union_map("1::BIGINT", "1::HUGEINT", "b BIGINT, h HUGEINT"),
+    _union_map("'2024-01-02'", "DATE '2024-01-02'", "s VARCHAR, d DATE"),
+    _union_map("1", "'1'", "i INTEGER, s VARCHAR"),
+    f"MAP([{_NS}1', {_NS}2'], [17, 23])",
+    _DATE_VARCHAR,
+    f"[{_DATE_VARCHAR}]",
+    f"MAP {{'k': {_DATE_VARCHAR}}}",
+]
 
 
-@pytest.mark.parametrize(
-    "expression, key_text",
-    [
-        (_collision("DATE '2024-01-02'", "DATE", "2024-01-02"), "2024-01-02"),
-        (_collision("DATE '2024-01-02'", "DATE", "2024-01-02", True), "2024-01-02"),
-        (
-            _collision(
-                "TIMESTAMP '2024-01-02 03:04:05'", "TIMESTAMP", "2024-01-02T03:04:05"
-            ),
-            "2024-01-02T03:04:05",
-        ),
-        (_collision("TIME '10:11:12'", "TIME", "10:11:12"), "10:11:12"),
-        (_collision("1.50::DECIMAL(3, 2)", "DECIMAL(3, 2)", "1.50"), "1.50"),
-        (_collision("'\\xDE\\xAD'::BLOB", "BLOB", "dead"), "dead"),
-        (_collision("1", "INTEGER", "1"), "1"),
-        (_collision("1", "INTEGER", "1", True), "1"),
-        (_collision("1.5::DOUBLE", "DOUBLE", "1.5"), "1.5"),
-        (_collision("true", "BOOLEAN", "true"), "true"),
-        (_collision("false", "BOOLEAN", "false"), "false"),
-        (_collision("union_value(m := NULL::INTEGER)", "INTEGER", "null"), "null"),
-        (f"[{_collision('1', 'INTEGER', '1')}]", "1"),
-        (f"{{'inner': {_collision('1', 'INTEGER', '1')}}}", "1"),
-        (f"MAP {{'outer': {_collision('1', 'INTEGER', '1')}}}", "1"),
-    ],
-)
+@pytest.mark.parametrize("expression", _LOSSY_MAPS)
 @pytest.mark.parametrize("existing", [False, True])
-def test_json_export_rejects_map_keys_that_collide_as_json_text(
-    analysis, tmp_path, expression, key_text, existing
+def test_json_export_rejects_maps_whose_keys_python_can_merge(
+    analysis, tmp_path, expression, existing
 ):
     output = tmp_path / "result.json"
     original = b'[{"previous": "keep me"}]\n'
@@ -323,44 +309,37 @@ def test_json_export_rejects_map_keys_that_collide_as_json_text(
         output.write_bytes(original)
 
     with duckdb.connect() as con:
-        sql = f"SELECT {expression} AS m"
         with pytest.raises(ValueError) as error:
-            analysis["action_query"](con, sql, {}, str(output))
+            analysis["action_query"](con, f"SELECT {expression} AS m", {}, str(output))
 
     assert str(error.value).startswith(
-        "JSON export requires MAP keys that stay distinct as JSON text; "
-        f"column 'm' has duplicate key {key_text!r}. "
+        "JSON export requires MAP keys that Python keeps apart; column 'm' has keys"
     )
-    assert "CAST" in str(error.value) and "VARCHAR" in str(error.value)
-    if existing:
-        assert output.read_bytes() == original
-    else:
-        assert not output.exists()
+    assert 'map_entries("m")' in str(error.value) and "VARCHAR" in str(error.value)
+    assert output.read_bytes() == original if existing else not output.exists()
+
+
+@pytest.mark.parametrize("pair", [(date(2024, 1, 2), "2024-01-02"), (1, "1")])
+def test_json_export_rejects_distinct_keys_with_the_same_json_text(
+    analysis, tmp_path, pair
+):
+    with pytest.raises(ValueError, match="distinct as JSON text; column 'm' has dup"):
+        analysis["_export_results"](
+            ["m"], [(dict.fromkeys(pair, 1),)], str(tmp_path / "result.json")
+        )
 
 
 @pytest.mark.parametrize(
     "expression, expected",
     [
+        ("MAP {'k': 1::UNION(i INTEGER, s VARCHAR)}", {"k": 1}),
         (
-            _union_map("DATE '2024-01-02'", "'2024-01-03'", "m DATE, s VARCHAR"),
-            {"2024-01-02": 17, "2024-01-03": 23},
+            f"map_entries({_LOSSY_MAPS[0]})",
+            [{"key": 1.5, "value": 17}, {"key": 1.5, "value": 23}],
         ),
-        (
-            _union_map("1", "'01'", "m INTEGER, s VARCHAR"),
-            {"1": 17, "01": 23},
-        ),
-        (
-            _union_map(
-                "DATE '2024-01-02'",
-                "TIMESTAMP '2024-01-02 00:00:00'",
-                "m DATE, s TIMESTAMP",
-            ),
-            {"2024-01-02": 17, "2024-01-02T00:00:00": 23},
-        ),
-        ("[MAP {1: 'a'}, MAP {1: 'b'}]", [{"1": "a"}, {"1": "b"}]),
     ],
 )
-def test_json_export_keeps_map_keys_that_stay_distinct(
+def test_json_export_keeps_maps_whose_entries_stay_distinct(
     analysis, tmp_path, expression, expected
 ):
     output = tmp_path / "result.json"

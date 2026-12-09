@@ -497,6 +497,7 @@ def action_query(
                 )
         result = con.execute(sql)
         columns = [desc[0] for desc in result.description]
+        column_types = [desc[1] for desc in result.description]
         rows = result.fetchall()
     except Exception as e:
         error_msg = f"SQL Error: {e}\n\nAvailable tables:\n"
@@ -509,7 +510,13 @@ def action_query(
 
     # Format output
     if output_file:
-        return _export_results(columns, rows, output_file, input_files=input_files)
+        return _export_results(
+            columns,
+            rows,
+            output_file,
+            input_files=input_files,
+            column_types=column_types,
+        )
 
     # Print as table
     return _format_table(columns, rows)
@@ -579,6 +586,23 @@ def _json_default(value: object) -> object:
     return str(value)
 
 
+def _lossy_map_key_type(column_type: object) -> str | None:
+    """Return a MAP key type, at any depth, whose entries fetchall() can merge."""
+    type_id = getattr(column_type, "id", None)
+    if type_id not in ("map", "list", "array", "struct", "union"):
+        return None
+    children = list(column_type.children)
+    # UNION keys that DuckDB keeps apart (1.50 and 1.5) become one equal Python
+    # key, and so do TIMESTAMP_NS keys within a microsecond.
+    if type_id == "map" and children[0][1].id in ("union", "timestamp_ns"):
+        return str(children[0][1])
+    for _, child in children:
+        found = _lossy_map_key_type(child)
+        if found:
+            return found
+    return None
+
+
 def _json_key(key: object, column: str) -> str:
     """Return the text a JSON object key is written as."""
     if isinstance(key, str):
@@ -628,6 +652,7 @@ def _export_results(
     output_file: str,
     *,
     input_files: Sequence[str] = (),
+    column_types: Sequence[object] = (),
 ) -> str:
     """Export query results to a file (CSV, JSON, or Markdown)."""
     os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
@@ -651,6 +676,18 @@ def _export_results(
                 + ", ".join(repr(name) for name in duplicates)
                 + ". Use SQL aliases (AS) to give each result column a distinct name."
             )
+        for col, column_type in zip(columns, column_types):
+            key_type = _lossy_map_key_type(column_type)
+            if key_type:
+                hint = f"map_entries({_quote_identifier(col)})"
+                raise ValueError(
+                    "JSON export requires MAP keys that Python keeps apart; "
+                    f"column {col!r} has keys of type {key_type}, where keys such "
+                    "as 1.50 and 1.5 in a UNION, or timestamps a nanosecond apart, "
+                    f"merge and lose entries. Use {hint} in SQL to export "
+                    "key-value pairs as a list, or CAST the keys to one plain "
+                    "type, such as VARCHAR."
+                )
         records = [
             {col: _json_value(val, col) for col, val in zip(columns, row)}
             for row in rows
