@@ -19,6 +19,7 @@ import uuid
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -561,6 +562,23 @@ def _markdown_cell(value: object) -> str:
     )
 
 
+def _json_default(value: object) -> object:
+    """Write DECIMAL results as JSON numbers only when no digits are lost."""
+    if isinstance(value, Decimal):
+        number = float(value)
+        # The shortest float text must still compare equal to the original.
+        if Decimal(repr(number)) == value:
+            return number
+        # Large integers such as -2**63 are exact doubles whose repr is shortened.
+        if value == value.to_integral_value() and Decimal(number) == value:
+            return int(value)
+        raise ValueError(
+            f"DECIMAL value {value} cannot be exported as an exact JSON number. "
+            "CAST it to DOUBLE to accept rounding, or to VARCHAR to keep every digit."
+        )
+    return str(value)
+
+
 def _validate_export_target(output_file: str, input_files: Sequence[str]) -> None:
     if not input_files or not os.path.exists(output_file):
         return
@@ -615,7 +633,11 @@ def _export_results(
         # Reject non-JSON numbers, including nested values, before touching the
         # destination so a failed export cannot overwrite an existing result.
         serialized = json.dumps(
-            records, indent=2, ensure_ascii=False, default=str, allow_nan=False
+            records,
+            indent=2,
+            ensure_ascii=False,
+            default=_json_default,
+            allow_nan=False,
         )
         with open(output_file, "w", encoding="utf-8") as f:
             f.write(serialized)
