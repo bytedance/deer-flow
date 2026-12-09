@@ -550,12 +550,25 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
     return result
 
 
+# Keep table escapes and encode inline markup as text. Character references
+# avoid producing backslash-bracket pairs that the preview treats as LaTeX.
+_MARKDOWN_CELL_ESCAPES = str.maketrans(
+    {
+        **{char: f"&#{ord(char)};" for char in "*_[]`~$"},
+        "\\": r"\\",
+        "|": r"\|",
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+    }
+)
+
+
 def _markdown_cell(value: object) -> str:
-    """Keep table delimiters and line breaks inside a single Markdown cell."""
+    """Preserve cell text and render only source line breaks as ``<br>``."""
     return (
         str(value)
-        .replace("\\", "\\\\")
-        .replace("|", "\\|")
+        .translate(_MARKDOWN_CELL_ESCAPES)
         .replace("\r\n", "\n")
         .replace("\r", "\n")
         .replace("\n", "<br>")
