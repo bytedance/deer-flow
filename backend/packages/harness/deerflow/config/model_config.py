@@ -12,6 +12,13 @@ class ModelConfig(BaseModel):
         description="Class path of the model provider(e.g. langchain_openai.ChatOpenAI)",
     )
     model: str = Field(..., description="Model name")
+    local_gateway_bearer_token_file: str | None = Field(
+        default=None,
+        description=(
+            "Fixed in-container file for the private local LLM bridge bearer token. "
+            "Only vetted OpenAI-compatible local gateway models may set it."
+        ),
+    )
     model_config = ConfigDict(extra="allow")
     use_responses_api: bool | None = Field(
         default=None,

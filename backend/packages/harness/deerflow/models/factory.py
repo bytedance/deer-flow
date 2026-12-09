@@ -1,12 +1,61 @@
 import logging
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from langchain.chat_models import BaseChatModel
+from pydantic import SecretStr
 
 from deerflow.config import get_app_config
+from deerflow.models.local_gateway_credentials import load_local_gateway_bearer_token
 from deerflow.reflection import resolve_class
 from deerflow.tracing import build_tracing_callbacks
 
 logger = logging.getLogger(__name__)
+
+_LOCAL_GATEWAY_CREDENTIAL_PATH = Path(
+    "/run/credentials/deerflow-local-llm/bridge-token"
+)
+_LOCAL_GATEWAY_OPENAI_PROVIDERS = frozenset(
+    {
+        "langchain_openai:ChatOpenAI",
+        "deerflow.models.patched_minimax:PatchedChatMiniMax",
+        "deerflow.models.patched_openai:PatchedChatOpenAI",
+        "deerflow.models.vllm_provider:VllmChatModel",
+    }
+)
+
+
+def _inject_local_gateway_credential(model_settings: dict, *, provider: str) -> None:
+    credential_file = model_settings.pop("local_gateway_bearer_token_file", None)
+    if credential_file is None:
+        return
+    if provider not in _LOCAL_GATEWAY_OPENAI_PROVIDERS:
+        raise ValueError("local gateway file credentials require a vetted OpenAI-compatible provider")
+    if Path(credential_file) != _LOCAL_GATEWAY_CREDENTIAL_PATH:
+        raise ValueError("local gateway credential path is not approved")
+    if "api_key" in model_settings or "openai_api_key" in model_settings:
+        raise ValueError("local gateway file credentials cannot be combined with an API key")
+    base_url = model_settings.get("base_url")
+    if not isinstance(base_url, str) or not _is_private_local_gateway_base_url(base_url):
+        raise ValueError("local gateway file credentials require the private local gateway base URL")
+    model_settings["api_key"] = SecretStr(load_local_gateway_bearer_token(credential_file))
+
+
+def _is_private_local_gateway_base_url(value: str) -> bool:
+    try:
+        endpoint = urlsplit(value)
+        return (
+            endpoint.scheme == "http"
+            and endpoint.hostname == "llm-gateway.internal"
+            and endpoint.port == 4010
+            and endpoint.username is None
+            and endpoint.password is None
+            and endpoint.path.rstrip("/") == "/v1"
+            and not endpoint.query
+            and not endpoint.fragment
+        )
+    except ValueError:
+        return False
 
 
 def _deep_merge_dicts(base: dict | None, override: dict) -> dict:
@@ -59,6 +108,10 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
             "thinking",
             "supports_vision",
         },
+    )
+    _inject_local_gateway_credential(
+        model_settings_from_config,
+        provider=model_config.use,
     )
     # Compute effective when_thinking_enabled by merging in the `thinking` shortcut field.
     # The `thinking` shortcut is equivalent to setting when_thinking_enabled["thinking"].
