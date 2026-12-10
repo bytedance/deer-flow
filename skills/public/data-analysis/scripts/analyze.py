@@ -522,11 +522,13 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
         print(msg)
         return msg
 
+    rows = [["NULL" if v is None else _text_cell(v) for v in row] for row in rows]
+
     # Calculate column widths
     col_widths = [len(str(c)) for c in columns]
     for row in rows:
         for i, val in enumerate(row):
-            col_widths[i] = max(col_widths[i], len(str(val)))
+            col_widths[i] = max(col_widths[i], len(val))
 
     # Cap column width
     max_width = 40
@@ -540,7 +542,7 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
     parts.append(separator)
     for row in rows:
         row_str = " | ".join(
-            str(v)[:max_width].ljust(col_widths[i]) for i, v in enumerate(row)
+            v[:max_width].ljust(col_widths[i]) for i, v in enumerate(row)
         )
         parts.append(row_str)
 
@@ -550,10 +552,47 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
     return result
 
 
+def _text_value(value: object) -> object:
+    """Convert a nested DuckDB value to JSON-ready data, with text for MAP keys."""
+    if isinstance(value, dict):
+        # Keys that print the same, possible only with UNION keys, keep the
+        # last entry. This is display text; use the JSON export for exact keys.
+        return {
+            key
+            if key is None or isinstance(key, (str, int, float, bool))
+            else str(_text_value(key)): _text_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_text_value(item) for item in value]
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    if isinstance(value, Decimal):
+        try:
+            return _json_default(value)
+        except ValueError:
+            return str(value)
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    # DATE, TIME, TIMESTAMP, INTERVAL, UUID: the text a top-level cell gets.
+    return str(value)
+
+
+def _text_cell(value: object) -> str:
+    """Render one result value for CSV, Markdown or the console without Python reprs."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple, dict)):
+        return json.dumps(_text_value(value), ensure_ascii=False)
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    return str(value)
+
+
 def _markdown_cell(value: object) -> str:
     """Keep table delimiters and line breaks inside a single Markdown cell."""
     return (
-        str(value)
+        _text_cell(value)
         .replace("\\", "\\\\")
         .replace("|", "\\|")
         .replace("\r\n", "\n")
@@ -608,7 +647,7 @@ def _export_results(
         with open(output_file, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(columns)
-            writer.writerows(rows)
+            writer.writerows([_text_cell(v) for v in row] for row in rows)
 
     elif ext == ".json":
         duplicates = [name for name, count in Counter(columns).items() if count > 1]

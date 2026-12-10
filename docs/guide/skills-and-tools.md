@@ -281,6 +281,8 @@ Users can explicitly activate an enabled skill for a single turn by starting the
 
 Data-analysis Markdown exports escape pipes and backslashes in column names and values, and render cell line breaks as `<br>` so multiline data stays within its table cell.
 
+Data-analysis CSV and Markdown exports and the printed query table write nested LIST, STRUCT and MAP values as JSON text, with dates, times and timestamps as text and BLOBs as hex, instead of Python reprs. NULL is an empty cell in both exports and `NULL` in the printed table.
+
 Data-analysis JSON exports require unique result column names. For joins that
 return repeated names such as `id`, use SQL aliases (`AS left_id`, `AS right_id`)
 before exporting. Duplicate names cause an error before the output file is opened,
