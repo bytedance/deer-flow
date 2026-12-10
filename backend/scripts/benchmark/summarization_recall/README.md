@@ -11,7 +11,10 @@ gold answers.
 1. Loads a transcript and caps it at `--cap-tokens`.
 2. Writes `--questions` recall questions with gold answers from the whole capped
    transcript, system messages excluded. The question set is cached and shared
-   by every arm, so the arms' scores are comparable.
+   by every arm, so the arms' scores are comparable. Before caching, items
+   without a non-empty `q` and `gold` are dropped, with a warning when fewer
+   than `--questions` remain; a reply that is not a list, or leaves no usable
+   question, stops the run and caches nothing.
 3. For each policy, compacts a copy of the transcript with
    `create_summarization_middleware(...).compact_state(...)`.
 4. Answers every question from the compacted context alone. A judge then grades
@@ -108,7 +111,8 @@ the transcript is answered unchanged.
 ### Scoring
 
 The judge grades each answer 2, 1 or 0 against the gold answer. A judge reply
-that is not valid JSON scores 0. Recall for one repetition is
+scores 0 unless it is a JSON object whose `score` is one of those values, as a
+number or a numeric string. Recall for one repetition is
 `100 * sum(scores) / (2 * questions)`. The scorecard row holds the mean recall,
 `recall_pct_min`, `recall_pct_max`, every repetition's recall and scores, and the
 mean of `after_tokens`, `after_msgs` and `compress_seconds`.

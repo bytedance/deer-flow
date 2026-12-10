@@ -86,15 +86,14 @@ _SOURCE_FIELDS = ("generator", "thread_id", "checkpoint_count", "first_checkpoin
 _EVALUATOR: dict = {}
 
 
-def _call(system_prompt: str, user_prompt: str, max_tokens: int = 2000) -> str:
-
+def _call(system_prompt: str, user_prompt: str, *, run_name: str, max_tokens: int = 2000) -> str:
+    """Make one evaluator call. ``run_name`` labels the call in LangChain and Langfuse, so each step is told apart."""
     from deerflow.config import get_app_config
     from deerflow.utils.oneshot_llm import run_oneshot_llm
 
     app_config = get_app_config()
     overrides = {**_EVALUATOR, "max_tokens": max_tokens}
-    resp = asyncio.run(run_oneshot_llm(system_instruction=system_prompt, user_content=user_prompt, run_name="questions-generation", app_config=app_config, model_overrides=overrides))
-
+    resp = asyncio.run(run_oneshot_llm(system_instruction=system_prompt, user_content=user_prompt, run_name=run_name, app_config=app_config, model_overrides=overrides))
     return resp if isinstance(resp, str) else str(resp)
 
 
@@ -132,6 +131,30 @@ def _write_cache(path: Path, data) -> None:
     tmp.replace(path)
 
 
+def _usable_questions(parsed, n: int) -> list[dict]:
+    """Keep the first ``n`` validated questions that have a non-empty ``q`` and ``gold``."""
+    
+    if not isinstance(parsed, list):
+        raise ValueError(f"the question writer returned {type(parsed).__name__}, not a list of questions")
+
+    def text(value) -> str | None:
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            return None
+        return str(value).strip() or None
+
+    usable = []
+    for item in parsed:
+        if isinstance(item, dict) and text(item.get("q")) and text(item.get("gold")):
+            usable.append({**item, "q": text(item["q"]), "gold": text(item["gold"])})
+    usable = usable[:n]
+    if not usable:
+        raise ValueError(f"the question writer returned no usable questions (each needs a non-empty q and gold) among {len(parsed)} items")
+    if len(usable) < n:
+        # Recall is normalized over the questions that are left, so a short exam is easy to miss.
+        print(f"warning: the question writer returned {len(usable)} of {n} questions usable; scoring over {len(usable)}", file=sys.stderr)
+    return usable
+
+
 def generate_questions(messages, n: int, cache_path: Path) -> list:
     """Write the exam from the whole (capped) transcript, independent of any compaction policy.
 
@@ -142,8 +165,8 @@ def generate_questions(messages, n: int, cache_path: Path) -> list:
         return json.loads(cache_path.read_text(encoding="utf-8"))
 
     text = serialize_for_exam(messages)
-    raw = _call(QUESTION_PROMPT.format(n=n), text, max_tokens=16000)
-    questions = _extract_json(raw)[:n]
+    raw = _call(QUESTION_PROMPT.format(n=n), text, run_name="questions-generation", max_tokens=16000)
+    questions = _usable_questions(_extract_json(raw), n)
     _write_cache(cache_path, questions)
     return questions
 
@@ -189,17 +212,25 @@ def _summarize_with_policy(spec: dict, messages: list) -> list:
     )
 
 
+def _parse_verdict(raw: str) -> dict:
+    """Return the judge's ``score`` and ``why``."""
+    try:
+        verdict = _extract_json(raw)
+        score = int(verdict["score"])
+        if score not in (0, 1, 2):
+            raise ValueError(f"score out of range: {score}")
+    except Exception:
+        return {"score": 0, "why": f"judge parse failure: {raw[:100]}"}
+    return {"score": score, "why": verdict.get("why", "")}
+
+
 def answer_and_judge(context_text: str, questions: list) -> list[dict]:
     """Answer every question from ``context_text`` alone, then grade it against gold."""
     results = []
     for qa in questions:
-        answer = _call(ANSWER_PROMPT.format(context=context_text), qa["q"], max_tokens=400)
-        verdict_raw = _call(JUDGE_PROMPT.format(question=qa["q"], gold=qa["gold"]), answer, max_tokens=300)
-        try:
-            verdict = _extract_json(verdict_raw)
-        except Exception:
-            verdict = {"score": 0, "why": f"judge parse failure: {verdict_raw[:100]}"}
-        results.append({"q": qa["q"], "gold": qa["gold"], "answer": answer, **verdict})
+        answer = _call(ANSWER_PROMPT.format(context=context_text), qa["q"], run_name="answering qustions", max_tokens=400)
+        verdict_raw = _call(JUDGE_PROMPT.format(question=qa["q"], gold=qa["gold"]), answer, run_name="judging answers", max_tokens=300)
+        results.append({"q": qa["q"], "gold": qa["gold"], "answer": answer, **_parse_verdict(verdict_raw)})
     return results
 
 

@@ -44,7 +44,9 @@ class _Endpoint:
 
     A request with no system message is the summary prompt: it keeps every planted deploy code it is
     shown, unless ``forget``, with ``filler`` between codes. The question writer, answerer and judge
-    are told apart by their system prompts. ``fail_status`` answers every request with that error.
+    are told apart by their system prompts. ``edit_questions`` rewrites the question writer's list
+    before it is sent, and ``judge_reply`` replaces every judge reply. ``fail_status`` answers every
+    request with that error.
     """
 
     def __init__(self) -> None:
@@ -52,6 +54,8 @@ class _Endpoint:
         self.requests: list[dict] = []  # decoded payloads of the question, answer and judge calls
         self.forget = False
         self.filler = ""
+        self.edit_questions = None  # callable: the question list -> what the writer replies, as JSON
+        self.judge_reply: str | None = None
         self.fail_status: int | None = None
         self.attempts = 0
 
@@ -70,6 +74,10 @@ class _Endpoint:
         else:
             self.requests.append(body)
             out = self._oneshot(system, messages[-1]["content"])
+            if self.judge_reply is not None and system.startswith("Score this answer"):
+                out = self.judge_reply
+            if self.edit_questions is not None and system.startswith("You are building a factual recall exam"):
+                out = json.dumps(self.edit_questions(json.loads(out)))
         return httpx.Response(
             200,
             json={
@@ -268,6 +276,77 @@ def test_lossy_summary_lowers_policy_recall_only(bench, llm, monkeypatch, tmp_pa
     assert by_policy["uncompacted"]["recall_pct"] == 100.0
     # Every planted code (turns 0, 10, ..., 50) lies before the last ten messages.
     assert by_policy["msgs10"]["recall_pct"] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("reply", "score"),
+    [
+        ("The answer looks right.", 0),  # not JSON
+        ('{"verdict": "good"}', 0),  # no score
+        ('[{"score": 2}]', 0),  # a list, not an object
+        ('{"score": "good"}', 0),
+        ('{"score": null}', 0),
+        ('{"score": 5}', 0),  # outside 0-2, which would push recall past 100%
+        ('{"score": "2"}', 2),  # a number sent as a string still counts
+    ],
+)
+def test_malformed_judge_reply_is_scored_without_stopping_the_run(bench, llm, monkeypatch, tmp_path, reply, score):
+    runner, _fixtures, synthetic = bench
+    llm.judge_reply = reply
+    transcript = synthetic.write_synthetic_transcript(tmp_path / "t.json", n_turns=60)
+
+    card = _run_main(runner, monkeypatch, transcript, tmp_path / "out")
+
+    assert {s for row in card for run in row["scores"] for s in run} == {score}
+    assert {row["recall_pct"] for row in card} == {50.0 * score}
+
+
+def _break_first(item: dict) -> object:
+    return {k: v for k, v in item.items() if k != "gold"}
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        _break_first,  # no gold
+        lambda item: {**item, "q": "  "},  # blank question
+        lambda item: {**item, "gold": None},
+        lambda item: item["q"],  # a bare string, not an object
+    ],
+)
+def test_malformed_questions_are_dropped_before_caching(bench, llm, monkeypatch, tmp_path, capsys, broken):
+    runner, _fixtures, synthetic = bench
+    llm.edit_questions = lambda qs: [broken(qs[0]), *qs[1:]]
+    transcript = synthetic.write_synthetic_transcript(tmp_path / "t.json", n_turns=60)
+
+    card = _run_main(runner, monkeypatch, transcript, tmp_path / "out")
+
+    (questions,) = (tmp_path / "out").glob("questions-*.json")
+    cached = json.loads(questions.read_text(encoding="utf-8"))
+    assert len(cached) == 5 and all(q["q"].strip() and q["gold"].strip() for q in cached)
+    assert all(len(run) == 5 for row in card for run in row["scores"])
+    (run,) = (tmp_path / "out").glob("run-*.json")
+    assert json.loads(run.read_text(encoding="utf-8"))["questions_written"] == 5
+    assert "5 of 6 questions" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        lambda qs: {"questions": qs},  # an object, not a list
+        lambda qs: [_break_first(q) for q in qs],  # nothing usable left
+    ],
+)
+def test_unusable_question_set_stops_the_run_without_caching_it(bench, llm, monkeypatch, tmp_path, reply):
+    runner, _fixtures, synthetic = bench
+    llm.edit_questions = reply
+    transcript = synthetic.write_synthetic_transcript(tmp_path / "t.json", n_turns=60)
+
+    with pytest.raises(ValueError, match="question writer"):
+        _run_main(runner, monkeypatch, transcript, tmp_path / "out")
+
+    assert not list(tmp_path.glob("out/questions-*.json"))  # a rerun asks the writer again
+    assert not llm.prompts  # stopped before any compaction call
 
 
 def test_answerer_reads_the_summary_as_durable_context_renders_it(bench, llm, monkeypatch, tmp_path):
