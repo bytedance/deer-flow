@@ -811,3 +811,52 @@ class TestAlternatingLoopGraph:
         assert failed.additional_kwargs[TOOL_META_KEY]["status"] == "error"
         assert "OSCILLATION DETECTED" in failed.content
         assert failed.additional_kwargs[HARNESS_GUARD_KEY]["oscillation_warning"] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("async_mode", [False, True])
+    async def test_fallback_run_id_released_after_agent(self, async_mode):
+        from _agent_e2e_helpers import FakeToolCallingModel
+        from langchain.agents import create_agent
+        from langchain_core.messages import AIMessage
+        from langchain_core.tools import tool
+
+        guard = HarnessGuardMiddleware(HarnessGuardConfig())
+        seen_fallback_counts: list[int] = []
+
+        @tool
+        def ping(msg: str) -> str:
+            """Return msg."""
+            return msg
+
+        original_post_process = guard._post_process_tool_message
+
+        def _tracking_post_process(request, result):
+            out = original_post_process(request, result)
+            seen_fallback_counts.append(len(guard._fallback_run_ids))
+            return out
+
+        guard._post_process_tool_message = _tracking_post_process
+        responses = [
+            AIMessage(content="", tool_calls=[{"name": "ping", "args": {"msg": "hi"}, "id": "c1", "type": "tool_call"}]),
+            AIMessage(content="", tool_calls=[{"name": "ping", "args": {"msg": "again"}, "id": "c2", "type": "tool_call"}]),
+            AIMessage(content="done"),
+        ]
+        graph = create_agent(model=FakeToolCallingModel(responses=responses), tools=[ping], middleware=[guard])
+
+        if async_mode:
+            await graph.ainvoke({"messages": [("user", "ping")]}, context={"thread_id": "t-no-run-id"})
+        else:
+            graph.invoke({"messages": [("user", "ping")]}, context={"thread_id": "t-no-run-id"})
+
+        assert seen_fallback_counts == [1, 1]
+        assert guard._fallback_run_ids == {}
+
+    @pytest.mark.asyncio
+    async def test_contextless_run_detects_oscillation_and_releases_fallback(self):
+        graph = _alternating_loop_graph(final_query_succeeds=False)
+        state = await graph.ainvoke({"messages": [("user", "count the rows")]}, context={"thread_id": "t-no-run-id-osc"})
+
+        failed = _last_tool_message(state)
+        assert failed.additional_kwargs[TOOL_META_KEY]["status"] == "error"
+        assert "OSCILLATION DETECTED" in failed.content
+        assert failed.additional_kwargs[HARNESS_GUARD_KEY]["oscillation_warning"] is True

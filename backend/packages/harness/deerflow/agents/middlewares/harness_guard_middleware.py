@@ -232,6 +232,26 @@ class HarnessGuardMiddleware(AgentMiddleware):
                 return thread_id
         return "default"
 
+    @staticmethod
+    def _fallback_anchor(runtime: Any) -> object:
+        """Resolve a stable per-invocation anchor shared across tool calls and after_agent."""
+        control = getattr(runtime, "control", None)
+        if control is not None:
+            return control
+
+        # ToolRuntime in wrap_tool_call has no direct .control attribute, but carries
+        # the parent Pregel Runtime under config["configurable"]["__pregel_runtime"].
+        config = getattr(runtime, "config", None)
+        if isinstance(config, dict):
+            configurable = config.get("configurable")
+            if isinstance(configurable, dict):
+                pregel_runtime = configurable.get("__pregel_runtime")
+                if pregel_runtime is not None:
+                    pregel_control = getattr(pregel_runtime, "control", None)
+                    return pregel_control if pregel_control is not None else pregel_runtime
+
+        return runtime
+
     def _get_run_id(self, runtime: Any) -> str | None:
         ctx = getattr(runtime, "context", None)
         if isinstance(ctx, dict) and "run_id" in ctx:
@@ -242,9 +262,8 @@ class HarnessGuardMiddleware(AgentMiddleware):
         if execution_run_id is not None:
             return str(execution_run_id)
 
-        # Standalone context-less run: anchor to Runtime.control
-        control = getattr(runtime, "control", None)
-        anchor = control if control is not None else runtime
+        # Standalone context-less run: anchor to the invocation's RunControl
+        anchor = self._fallback_anchor(runtime)
         anchor_id = id(anchor)
         with self._lock:
             existing = self._fallback_run_ids.get(anchor_id)
@@ -258,6 +277,33 @@ class HarnessGuardMiddleware(AgentMiddleware):
             while len(self._fallback_run_ids) > self._max_fallback_run_ids:
                 self._fallback_run_ids.popitem(last=False)
             return fallback_run_id
+
+    def _release_fallback_run_id(self, runtime: Any) -> None:
+        """Release a completed invocation's fallback anchor, if it used one."""
+        ctx = getattr(runtime, "context", None)
+        if isinstance(ctx, dict) and "run_id" in ctx:
+            return
+
+        execution_info = getattr(runtime, "execution_info", None)
+        if getattr(execution_info, "run_id", None) is not None:
+            return
+
+        anchor = self._fallback_anchor(runtime)
+        anchor_id = id(anchor)
+        with self._lock:
+            existing = self._fallback_run_ids.get(anchor_id)
+            if existing is not None and existing[0] is anchor:
+                self._fallback_run_ids.pop(anchor_id, None)
+
+    @override
+    def after_agent(self, state: Any, runtime: Any) -> dict | None:
+        self._release_fallback_run_id(runtime)
+        return None
+
+    @override
+    async def aafter_agent(self, state: Any, runtime: Any) -> dict | None:
+        self._release_fallback_run_id(runtime)
+        return None
 
     def _scope_key(self, request: ToolCallRequest) -> _ScopeKey:
         return self._get_thread_id(request.runtime), self._get_run_id(request.runtime)
