@@ -1025,6 +1025,46 @@ def test_compaction_does_not_move_a_result_across_a_reused_id_turn() -> None:
     assert prompt.index("b.txt") < prompt.index("B_FILE_BODY")
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_compaction_keeps_a_result_that_arrived_after_a_later_turn(asynchronous: bool) -> None:
+    """A result stored after a later turn can still name exactly one call.
+
+    ``call_1`` is issued by the first turn and ``call_2`` by the second; both
+    results are stored after the second turn. Each id belongs to one turn, so
+    the summary must keep both results under their own calls instead of marking
+    ``call_1`` interrupted and dropping ``result_1``.
+    """
+    middleware = _middleware()
+    messages = [
+        HumanMessage(content="first request", id="first"),
+        AIMessage(content="reading a", id="plan-1", tool_calls=[{"id": "call_1", "name": "read_file", "args": {"path": "a.txt"}}]),
+        HumanMessage(content="second request", id="second"),
+        AIMessage(content="reading b", id="plan-2", tool_calls=[{"id": "call_2", "name": "read_file", "args": {"path": "b.txt"}}]),
+        ToolMessage(content="A_FILE_BODY", tool_call_id="call_1", id="result-1"),
+        ToolMessage(content="B_FILE_BODY", tool_call_id="call_2", id="result-2"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    if asynchronous:
+        await middleware.abefore_model({"messages": messages}, _runtime())
+        calls = middleware.model.ainvoke.call_args_list
+    else:
+        middleware.before_model({"messages": messages}, _runtime())
+        calls = middleware.model.invoke.call_args_list
+
+    assert calls, "the summary model must receive the source text"
+    prompt = "\n".join(str(call.args[0]) for call in calls)
+    assert "[Tool call was interrupted and did not return a result.]" not in prompt
+    assert prompt.count("A_FILE_BODY") == 1
+    assert prompt.count("B_FILE_BODY") == 1
+    # Each result is rendered under the call it answers: result_1 moves back to
+    # the first turn, result_2 stays after the second.
+    assert prompt.index("a.txt") < prompt.index("A_FILE_BODY") < prompt.index("second request")
+    assert prompt.index("b.txt") < prompt.index("B_FILE_BODY")
+
+
 def test_cutoff_on_an_untraceable_result_still_summarizes_coherently() -> None:
     """When the size cutoff lands on a ToolMessage, the base-class search retreats
     to the issuing AIMessage only if the ids match. A result whose call it cannot

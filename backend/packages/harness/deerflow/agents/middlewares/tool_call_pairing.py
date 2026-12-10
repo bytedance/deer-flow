@@ -456,7 +456,7 @@ def _claim_result_from_owning_turn(
     queue: deque[tuple[int | None, ToolMessage]] | None,
     owner: int,
 ) -> ToolMessage | None:
-    """Return the earliest result issued by ``owner``'s turn, leaving others queued."""
+    """Return the earliest result whose issuing turn is ``owner``, leaving others queued."""
     if not queue:
         return None
     for entry in queue:
@@ -480,10 +480,14 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True) -> 
     name a call in several turns. ``cross_turn_reuse=True`` keeps the request
     path's FIFO contract: the earliest unclaimed result for an id fills the
     earliest call with that id, which is the only replay shape tested against
-    strict providers. ``cross_turn_reuse=False`` keeps a result with the turn
-    that produced it, so a reused id cannot fill an interrupted call from an
-    earlier turn. The summarizer passes ``False`` because moving a later turn's
-    output under an earlier call would misattribute it in the summary text.
+    strict providers. ``cross_turn_reuse=False`` pairs a result with the latest
+    AI turn before it that declared the same id. A reused id names several
+    turns, and the latest declaring turn is the one that produced the result, so
+    it cannot fill an interrupted call from an earlier turn. An id declared by
+    exactly one turn is unambiguous even when its result arrives after a later
+    turn, and it stays with that call. The summarizer passes ``False`` because
+    moving a reused id's output under an earlier call would misattribute it in
+    the summary text.
 
     The input list and its messages are not modified; changed messages are
     copies. Returns the repaired list, the number of placeholders injected and
@@ -491,17 +495,24 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True) -> 
     """
     normalized = _normalize_tool_call_ids(messages)
 
-    # Track which AI turn issued each stored result: the nearest preceding AI
-    # message. The request path only consults this in strict mode; the summary
+    # Track which AI turn issued each stored result: the latest AI message
+    # before it that declared the same tool-call id. A result can arrive after
+    # a later AI turn (call_1 -> user message -> call_2 -> result_1 ->
+    # result_2) while still naming exactly one issuing turn. A reused id names
+    # several turns, and the latest declaring turn is the one that produced the
+    # result. The request path only consults this in strict mode; the summary
     # path uses it to refuse attribution across a reused id.
     tool_messages_by_id: dict[str, deque[tuple[int | None, ToolMessage]]] = defaultdict(deque)
-    owning_ai: int | None = None
+    last_issuer_by_id: dict[str, int] = {}
     for index, msg in enumerate(normalized):
         if getattr(msg, "type", None) == "ai":
-            owning_ai = index
+            for tool_call in message_tool_calls(msg):
+                tc_id = tool_call.get("id")
+                if tc_id:
+                    last_issuer_by_id[tc_id] = index
             continue
         if isinstance(msg, ToolMessage):
-            tool_messages_by_id[msg.tool_call_id].append((owning_ai, msg))
+            tool_messages_by_id[msg.tool_call_id].append((last_issuer_by_id.get(msg.tool_call_id), msg))
 
     tool_call_ids: set[str] = set()
     for msg in normalized:
