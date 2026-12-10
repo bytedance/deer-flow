@@ -352,3 +352,131 @@ async def test_completion_commit_failure_rolls_back_outcome_and_accounting(tmp_p
         assert task["run_count"] == 1
         assert occurrence["status"] == "success"
         assert occurrence["launch_accounted"] is True
+
+
+async def _launching_occurrence_with_terminal_run(
+    sf,
+    occurrences,
+    *,
+    suffix: str,
+    metadata=None,
+    goal_verdict=None,
+    goal_objective=None,
+):
+    """Point an already-claimed occurrence at a durable terminal run."""
+    run_id = f"run-{suffix}"
+    occurrence_id = f"occurrence-{suffix}"
+    await occurrences.update_status(occurrence_id, status="launching", run_id=run_id)
+    if metadata is None:
+        metadata = {"scheduled_task_id": f"task-{suffix}", "scheduled_task_run_id": occurrence_id}
+    async with sf() as session:
+        occurrence = await session.get(ScheduledTaskRunRow, occurrence_id)
+        assert occurrence is not None
+        # The claim above starts its lease on the database clock; expire it so
+        # the recovery passes see the row as an abandoned launch.
+        occurrence.lease_expires_at = datetime(2000, 1, 1, tzinfo=UTC)
+        if goal_objective is not None:
+            occurrence.goal_objective = goal_objective
+        session.add(
+            RunRow(
+                run_id=run_id,
+                thread_id=f"thread-{suffix}",
+                user_id="user-1",
+                status="success",
+                metadata_json=metadata,
+                goal_verdict=goal_verdict,
+            )
+        )
+        await session.commit()
+
+
+async def _occurrence_status(sf, occurrence_id: str) -> str:
+    async with sf() as session:
+        occurrence = await session.get(ScheduledTaskRunRow, occurrence_id)
+        assert occurrence is not None
+        return occurrence.status
+
+
+@pytest.mark.asyncio
+async def test_recover_expired_launch_claims_isolates_a_poisoned_occurrence(tmp_path, caplog):
+    import logging
+
+    async with _database(tmp_path) as (_engine, sf):
+        tasks, occurrences, now = await _launching_occurrence(sf, schedule_type="cron", suffix="aaa-poisoned")
+        await _launching_occurrence(sf, schedule_type="cron", suffix="zzz-healthy")
+        await _launching_occurrence_with_terminal_run(sf, occurrences, suffix="aaa-poisoned")
+        await _launching_occurrence_with_terminal_run(sf, occurrences, suffix="zzz-healthy")
+
+        async def poisoned_observer(session, task, occurrence, *, events):
+            if task is not None and task.id == "task-aaa-poisoned":
+                raise RuntimeError("poisoned finalization observer")
+
+        occurrences.set_finalization_observer(poisoned_observer)
+
+        with caplog.at_level(logging.ERROR):
+            recovered = await occurrences.recover_expired_launch_claims(error="recovery", now=now)
+
+        assert recovered == 1
+        assert await _occurrence_status(sf, "occurrence-zzz-healthy") == "success"
+        assert await _occurrence_status(sf, "occurrence-aaa-poisoned") == "launching"
+        assert "Failed to recover expired scheduled launch occurrence-aaa-poisoned" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_recover_expired_launch_claims_tolerates_stored_json_shapes(tmp_path):
+    async with _database(tmp_path) as (_engine, sf):
+        tasks, occurrences, now = await _launching_occurrence(sf, schedule_type="cron", suffix="metadata")
+        await _launching_occurrence_with_terminal_run(sf, occurrences, suffix="metadata", metadata=[{"scheduled_task_run_id": "metadata"}])
+        assert await occurrences.recover_expired_launch_claims(error="recovery", now=now) == 1
+        assert await _occurrence_status(sf, "occurrence-metadata") == "success"
+
+        await _launching_occurrence(sf, schedule_type="cron", suffix="verdict")
+        await _launching_occurrence_with_terminal_run(sf, occurrences, suffix="verdict", goal_objective="ship it", goal_verdict=["not", "an", "object"])
+        assert await occurrences.recover_expired_launch_claims(error="recovery", now=now) == 1
+        assert await _occurrence_status(sf, "occurrence-verdict") == "unmet"
+
+
+@pytest.mark.asyncio
+async def test_mark_stale_active_runs_isolates_a_poisoned_occurrence(tmp_path, caplog):
+    import logging
+
+    async with _database(tmp_path) as (_engine, sf):
+        tasks, occurrences, now = await _running_occurrence_with_terminal_run(sf, run_status="success", suffix="aaa-poisoned")
+        await _running_occurrence_with_terminal_run(sf, run_status="success", suffix="zzz-healthy")
+
+        async def poisoned_observer(session, task, occurrence, *, events):
+            if task is not None and task.id == "task-aaa-poisoned":
+                raise RuntimeError("poisoned finalization observer")
+
+        occurrences.set_finalization_observer(poisoned_observer)
+
+        with caplog.at_level(logging.ERROR):
+            recovered = await occurrences.mark_stale_active_runs(error="restart")
+
+        assert recovered == 1
+        assert await _occurrence_status(sf, "occurrence-zzz-healthy") == "success"
+        assert await _occurrence_status(sf, "occurrence-aaa-poisoned") == "running"
+        assert "Failed to reconcile stale scheduled occurrence occurrence-aaa-poisoned at startup" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_reconcile_active_runs_isolates_a_poisoned_occurrence(tmp_path, caplog):
+    import logging
+
+    async with _database(tmp_path) as (_engine, sf):
+        tasks, occurrences, now = await _running_occurrence_with_terminal_run(sf, run_status="success", suffix="aaa-poisoned")
+        await _running_occurrence_with_terminal_run(sf, run_status="success", suffix="zzz-healthy")
+
+        async def poisoned_observer(session, task, occurrence, *, events):
+            if task is not None and task.id == "task-aaa-poisoned":
+                raise RuntimeError("poisoned finalization observer")
+
+        occurrences.set_finalization_observer(poisoned_observer)
+
+        with caplog.at_level(logging.ERROR):
+            stale = await occurrences.reconcile_active_runs(error="reconcile", now=now, lease_grace_seconds=10)
+
+        assert stale == 1
+        assert await _occurrence_status(sf, "occurrence-zzz-healthy") == "success"
+        assert await _occurrence_status(sf, "occurrence-aaa-poisoned") == "running"
+        assert "Failed to reconcile scheduled occurrence occurrence-aaa-poisoned" in caplog.text

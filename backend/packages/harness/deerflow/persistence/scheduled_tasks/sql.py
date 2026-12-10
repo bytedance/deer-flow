@@ -1005,33 +1005,44 @@ class ScheduledTaskRepository:
         )
         async with self._sf() as session:
             task_ids = list((await session.execute(stmt)).scalars())
-            if not task_ids:
-                return 0
-            now = datetime.now(UTC)
-            reconciled = 0
-            for task_id in task_ids:
-                # Row lock (no SQLite writer emulation, so the race regressions
-                # can still commit concurrently): on Postgres this serialises
-                # against admission, which locks the parent before inserting a
-                # queued occurrence, so no live row can appear between the
-                # probe below and this commit.
-                task_row = await session.get(ScheduledTaskRow, task_id, with_for_update=True)
-                if task_row is None or task_row.status != "running" or task_row.lease_expires_at is not None:
-                    continue
-                run_row = await self._fetch_latest_run(session, task_id)
-                if await self._has_active_occurrence(session, task_id):
-                    # The live row is the newest admission whatever its clock or
-                    # sequence; its own completion, or a later pass once it is
-                    # terminal, owns the parent.
-                    continue
-                if run_row is not None and not can_project(task_row, run_row):
-                    # Same eligibility rule as every other parent write: a row
-                    # that cannot project leaves the parent untouched.
-                    continue
-                if self._finalise_once_task_from_run(task_row, run_row, error=error, now=now):
-                    reconciled += 1
-            await session.commit()
-            return reconciled
+        now = datetime.now(UTC)
+        reconciled = 0
+        for task_id in task_ids:
+            try:
+                async with self._sf() as session:
+                    # Row lock (no SQLite writer emulation, so the race
+                    # regressions can still commit concurrently): on Postgres
+                    # this serialises against admission, which locks the parent
+                    # before inserting a queued occurrence, so no live row can
+                    # appear between the probe below and this commit.
+                    task_row = await session.get(ScheduledTaskRow, task_id, with_for_update=True)
+                    if task_row is None or task_row.status != "running" or task_row.lease_expires_at is not None:
+                        await session.rollback()
+                        continue
+                    run_row = await self._fetch_latest_run(session, task_id)
+                    if await self._has_active_occurrence(session, task_id):
+                        # The live row is the newest admission whatever its clock
+                        # or sequence; its own completion, or a later pass once it
+                        # is terminal, owns the parent.
+                        await session.rollback()
+                        continue
+                    if run_row is not None and not can_project(task_row, run_row):
+                        # Same eligibility rule as every other parent write: a
+                        # row that cannot project leaves the parent untouched.
+                        await session.rollback()
+                        continue
+                    if self._finalise_once_task_from_run(task_row, run_row, error=error, now=now):
+                        reconciled += 1
+                    await session.commit()
+            except Exception:
+                # The per-row session above rolls back this task only. A damaged
+                # occurrence must not abort the startup sweep or leave every
+                # other stuck once task unreconciled.
+                logger.exception(
+                    "Failed to reconcile stuck once task %s at startup; continuing with the remaining tasks",
+                    task_id,
+                )
+        return reconciled
 
     async def reconcile_stuck_once_tasks(
         self,
@@ -1077,69 +1088,85 @@ class ScheduledTaskRepository:
                 )
             )
             task_ids = list(result.scalars())
-            cancelled = 0
-            for task_id in task_ids:
-                task = await session.get(ScheduledTaskRow, task_id, with_for_update=True)
-                if task is None or task.status != "running":
-                    continue
-                if _lease_is_alive(task.lease_expires_at, now=now, grace_seconds=0):
-                    continue
-                run_result = await session.execute(
-                    select(ScheduledTaskRunRow)
-                    .where(
-                        ScheduledTaskRunRow.task_id == task.id,
-                        ScheduledTaskRunRow.status.in_(("queued", "launching", "running")),
-                    )
-                    .order_by(ScheduledTaskRunRow.created_at.desc())
-                    .limit(1)
-                )
-                task_run = run_result.scalars().first()
-                candidate = await self._find_underlying_run(session, task_run, task)
-                if candidate is not None and candidate.status in {"pending", "running"}:
-                    if _lease_is_alive(candidate.lease_expires_at, now=now, grace_seconds=lease_grace_seconds):
+        cancelled = 0
+        for task_id in task_ids:
+            try:
+                async with self._sf() as session:
+                    task = await session.get(ScheduledTaskRow, task_id, with_for_update=True)
+                    if task is None or task.status != "running":
+                        await session.rollback()
                         continue
-                    # Run takeover commits the durable RunRow in its own short
-                    # transaction.  Its occurrence projection may remain active
-                    # until reconcile_active_runs runs, so this pass can defer the
-                    # parent and let the next poll finish task bookkeeping.
-                    claimed = await self._run_repository.claim_for_takeover(
-                        candidate.run_id,
-                        grace_seconds=lease_grace_seconds,
-                        error=error,
-                        stop_reason="scheduled_task_orphan_recovered",
-                    )
-                    if claimed and self._recovery_terminal_publisher is not None:
-                        target = self._recovery_terminal_publisher.authorize_takeover(
-                            claimed=claimed,
-                            thread_id=candidate.thread_id,
-                            run_id=candidate.run_id,
-                            user_id=candidate.user_id,
-                            operation_kind=candidate.operation_kind,
-                            run_incarnation=candidate.run_incarnation,
-                            retention_revision=candidate.evidence_retention_revision,
+                    if _lease_is_alive(task.lease_expires_at, now=now, grace_seconds=0):
+                        await session.rollback()
+                        continue
+                    run_result = await session.execute(
+                        select(ScheduledTaskRunRow)
+                        .where(
+                            ScheduledTaskRunRow.task_id == task.id,
+                            ScheduledTaskRunRow.status.in_(("queued", "launching", "running")),
                         )
-                        if target is not None:
-                            recovery_targets.append(target)
-                    if not claimed:
-                        refreshed = await self._run_repository.get(candidate.run_id, user_id=None)
-                        if refreshed is not None and refreshed.get("status") in {"pending", "running"}:
+                        .order_by(ScheduledTaskRunRow.created_at.desc())
+                        .limit(1)
+                    )
+                    task_run = run_result.scalars().first()
+                    candidate = await self._find_underlying_run(session, task_run, task)
+                    if candidate is not None and candidate.status in {"pending", "running"}:
+                        if _lease_is_alive(candidate.lease_expires_at, now=now, grace_seconds=lease_grace_seconds):
+                            await session.rollback()
                             continue
-                # Finalise from the latest scheduled_task_run (unconditional lookup).
-                # Filtering by terminal status only could exclude a newer skipped
-                # or active row, causing us to finalise based on an older run.
-                run_row = await self._fetch_latest_run(session, task.id)
-                if await self._has_active_occurrence(session, task.id):
-                    # Any live occurrence, sequenced or not, is the newest
-                    # admission; reconcile_active_runs terminalises it once its
-                    # durable run is gone and the next pass finalises the parent.
-                    continue
-                if run_row is not None and not can_project(task, run_row):
-                    # Same eligibility rule as every other parent write.
-                    continue
-                if self._finalise_once_task_from_run(task, run_row, error=error, now=now):
-                    cancelled += 1
-            await session.commit()
-            return cancelled
+                        # Run takeover commits the durable RunRow in its own short
+                        # transaction.  Its occurrence projection may remain active
+                        # until reconcile_active_runs runs, so this pass can defer
+                        # the parent and let the next poll finish task bookkeeping.
+                        claimed = await self._run_repository.claim_for_takeover(
+                            candidate.run_id,
+                            grace_seconds=lease_grace_seconds,
+                            error=error,
+                            stop_reason="scheduled_task_orphan_recovered",
+                        )
+                        if claimed and self._recovery_terminal_publisher is not None:
+                            target = self._recovery_terminal_publisher.authorize_takeover(
+                                claimed=claimed,
+                                thread_id=candidate.thread_id,
+                                run_id=candidate.run_id,
+                                user_id=candidate.user_id,
+                                operation_kind=candidate.operation_kind,
+                                run_incarnation=candidate.run_incarnation,
+                                retention_revision=candidate.evidence_retention_revision,
+                            )
+                            if target is not None:
+                                recovery_targets.append(target)
+                        if not claimed:
+                            refreshed = await self._run_repository.get(candidate.run_id, user_id=None)
+                            if refreshed is not None and refreshed.get("status") in {"pending", "running"}:
+                                await session.rollback()
+                                continue
+                    # Finalise from the latest scheduled_task_run (unconditional lookup).
+                    # Filtering by terminal status only could exclude a newer skipped
+                    # or active row, causing us to finalise based on an older run.
+                    run_row = await self._fetch_latest_run(session, task.id)
+                    if await self._has_active_occurrence(session, task.id):
+                        # Any live occurrence, sequenced or not, is the newest
+                        # admission; reconcile_active_runs terminalises it once its
+                        # durable run is gone and the next pass finalises the parent.
+                        await session.rollback()
+                        continue
+                    if run_row is not None and not can_project(task, run_row):
+                        # Same eligibility rule as every other parent write.
+                        await session.rollback()
+                        continue
+                    if self._finalise_once_task_from_run(task, run_row, error=error, now=now):
+                        cancelled += 1
+                    await session.commit()
+            except Exception:
+                # The per-row session above rolls back this task only. Keep the
+                # remaining tasks eligible for this pass instead of letting one
+                # damaged occurrence block every stuck once task.
+                logger.exception(
+                    "Failed to reconcile stuck once task %s; continuing with the remaining tasks",
+                    task_id,
+                )
+        return cancelled
 
     @staticmethod
     async def _find_underlying_run(session: AsyncSession, task_run: ScheduledTaskRunRow | None, task: ScheduledTaskRow) -> RunRow | None:
@@ -1148,7 +1175,11 @@ class ScheduledTaskRepository:
             candidate = await session.get(RunRow, run_id)
             if candidate is None:
                 continue
-            linked_task_run_id = (candidate.metadata_json or {}).get("scheduled_task_run_id")
+            # The column is JSON: a manual or legacy write can leave a non-object
+            # value. Treat that as "no link" instead of failing every recovery
+            # pass on the row; the status/lease checks below still decide.
+            metadata = candidate.metadata_json if isinstance(candidate.metadata_json, dict) else {}
+            linked_task_run_id = metadata.get("scheduled_task_run_id")
             if task_run is None or linked_task_run_id is None or linked_task_run_id == task_run.id:
                 return candidate
 
