@@ -141,7 +141,7 @@ def trim_messages_to_budget(messages: list[Any], *, target_tokens: int, digest_t
         total -= unit_tokens[drop]
         drop += 1
     trimmed = head + [message for unit in units[drop:] for message in unit] + protected
-    if len(trimmed) >= len(messages) and not any(isinstance(a) and a.content != b.content for a, b in zip(trimmed, messages)):
+    if len(trimmed) >= len(messages) and not any(isinstance(a, ToolMessage) and a.content != b.content for a, b in zip(trimmed, messages)):
         return None
     return trimmed
 

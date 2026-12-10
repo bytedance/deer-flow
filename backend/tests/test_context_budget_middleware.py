@@ -141,3 +141,27 @@ def test_sync_and_async_agree_on_the_trimmed_request() -> None:
     asyncio.run(middleware.awrap_model_call(request, async_handler))
 
     assert [m.content for m in captured["sync"]] == [m.content for m in captured["async"]]
+
+
+def test_synopsis_alone_keeps_every_message_when_it_fits_the_budget() -> None:
+    # The digest pass can satisfy the budget without dropping a message, so the
+    # "nothing changed" guard must compare tool content; it used to assume a
+    # shorter list and raised TypeError when only tool results were shortened.
+    middleware = ContextBudgetMiddleware(1_200, output_reserve_tokens=200)
+    messages = _history(turns=2)
+    original = list(messages)
+    original_tool_content = messages[-2].content
+
+    seen, request = _run(middleware, messages)
+
+    delivered = seen[0]
+    assert len(delivered) == len(messages) == 8
+    assert count_tokens_approximately(delivered) <= 1_000
+    assert delivered[-1].content == "latest question"
+    assert delivered[-2].content != original_tool_content
+    assert "elided" in delivered[-2].content
+    assert [m.content for m in delivered[:-2]] == [m.content for m in messages[:-2]]
+    # The stored history and the request stay untouched.
+    assert request.messages is messages
+    assert all(a is b for a, b in zip(messages, original))
+    assert messages[-2].content == original_tool_content
