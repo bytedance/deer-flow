@@ -382,6 +382,21 @@ def test_render_config_writes_a_file_with_a_generated_header(tmp_path):
     assert yaml.safe_load(text)["deployment"]["multi_instance"] is True
 
 
+@pytest.mark.parametrize(("smoke_model", "lease_seconds"), [(False, 180), (True, 30)], ids=["regular", "smoke"])
+def test_render_config_bounds_the_heartbeat_only_for_smoke_model(tmp_path, smoke_model, lease_seconds):
+    base = tmp_path / "base.yaml"
+    base.write_text("run_ownership:\n  lease_seconds: 180\n  grace_seconds: 45\n", encoding="utf-8")
+    out = tmp_path / "config.yaml"
+
+    mi.render_config(base, out, database_url=DATABASE_URL, redis_url=REDIS_URL, state_dir=tmp_path, smoke_model=smoke_model)
+
+    assert yaml.safe_load(out.read_text(encoding="utf-8"))["run_ownership"] == {
+        "heartbeat_enabled": True,
+        "lease_seconds": lease_seconds,
+        "grace_seconds": 45,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Shared secrets and nginx front
 # ---------------------------------------------------------------------------
