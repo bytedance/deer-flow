@@ -27,8 +27,29 @@ from deerflow.sandbox.path_patterns import PATH_START_BOUNDARY, replace_output_p
 from deerflow.sandbox.sandbox import CommandOutput, Sandbox, _validate_extra_env
 from deerflow.sandbox.search import GrepMatch, find_glob_matches, find_grep_matches, is_user_data_path, path_matches
 from deerflow.utils.atomic_write import publish_bytes_atomically
+from deerflow.utils.host_paths import extended_length_path
 
 logger = logging.getLogger(__name__)
+
+_WINDOWS_MAX_PATH = 260
+
+
+def _path_for_io(path: str | Path) -> str | Path:
+    """Return a host path spelling suitable for filesystem I/O.
+
+    Keep ordinary spellings for short paths so diagnostics, mocks and the
+    normal Win32 path behavior remain unchanged. Extended-length syntax is
+    needed only once the path reaches the legacy Windows limit.
+    """
+    candidate = Path(path)
+    if os.name == "nt":
+        # Win32's wide-character APIs count UTF-16 code units. Python's
+        # ``len`` counts astral Unicode characters as one code point, while
+        # Windows counts each surrogate in the pair.
+        path_length = len(os.fspath(candidate).encode("utf-16-le", "surrogatepass")) // 2
+        if path_length >= _WINDOWS_MAX_PATH:
+            return extended_length_path(candidate)
+    return path
 
 
 # Default wall-clock timeout (seconds) for a single host bash command. A
@@ -61,7 +82,7 @@ def _existing_regular_file_head(path: str) -> bytes:
     read.
     """
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        fd = os.open(_path_for_io(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except OSError:
         return b""
     try:
@@ -75,7 +96,7 @@ def _existing_regular_file_head(path: str) -> bytes:
             os.close(fd)
 
 
-def _open_regular_file(path: str, flags: int) -> int:
+def _open_regular_file(path: str | Path, flags: int) -> int:
     """Give ``open`` a checked regular-file descriptor without waiting on FIFOs.
 
     ``open()`` on a FIFO blocks in the kernel until the other end connects,
@@ -712,6 +733,17 @@ class LocalSandbox(Sandbox):
         Returns:
             Container path if mapping exists, otherwise original path
         """
+        # Extended-length paths are an internal spelling for Win32 I/O. Keep
+        # them out of virtual paths and error messages before applying mount
+        # matching, whose roots use ordinary host spellings.
+        if path.startswith("\\\\?\\UNC\\"):
+            path = "\\\\" + path[len("\\\\?\\UNC\\") :]
+        elif path.startswith("\\\\?\\"):
+            path = path[len("\\\\?\\") :]
+        elif path.startswith("//?/UNC/"):
+            path = "//" + path[len("//?/UNC/") :]
+        elif path.startswith("//?/"):
+            path = path[len("//?/") :]
         normalized_path = path.replace("\\", "/")
         path_str = os.path.realpath(normalized_path)
 
@@ -1281,6 +1313,7 @@ class LocalSandbox(Sandbox):
 
     def list_dir(self, path: str, max_depth=2) -> list[str]:
         resolved_path = self._resolve_path(path)
+        io_path = Path(_path_for_io(resolved_path))
         container_path = path.rstrip("/")
         virtual_children: list[PathMapping] = []
         for mapping in self.path_mappings:
@@ -1290,13 +1323,13 @@ class LocalSandbox(Sandbox):
             if "/" in child_rel:
                 continue
             try:
-                if os.path.isdir(self._resolved_local_paths[mapping]):
+                if os.path.isdir(_path_for_io(self._resolved_local_paths[mapping])):
                     virtual_children.append(mapping)
             except OSError:
                 pass
 
         try:
-            entries = list_dir(resolved_path, max_depth, user_data=self._is_user_data_path(path))
+            entries = list_dir(str(io_path), max_depth, user_data=self._is_user_data_path(path))
         except FileNotFoundError:
             # The requested path may exist only in the container, as the
             # parent of mounted sub-directories (e.g. /mnt/skills with only
@@ -1304,7 +1337,7 @@ class LocalSandbox(Sandbox):
             # with virtual children only when the resolved host path is
             # missing. An existing file is not a directory and must still
             # raise, as must a path without direct virtual children.
-            if not virtual_children or os.path.exists(resolved_path):
+            if not virtual_children or io_path.exists():
                 raise
             entries = []
         except OSError as e:
@@ -1362,8 +1395,9 @@ class LocalSandbox(Sandbox):
         try:
             # Reject oversized files before reading and cap reads in case the
             # file grows. The read-before-write gate relies on EFBIG here.
-            check_size(os.path.getsize(resolved_path))
-            with open(resolved_path, "rb", opener=_open_regular_file) as f:
+            io_path = _path_for_io(resolved_path)
+            check_size(os.path.getsize(io_path))
+            with open(io_path, "rb", opener=_open_regular_file) as f:
                 if should_slice:
                     start = max(start_line or 1, 1)
                     selected: list[str] = []
@@ -1411,10 +1445,11 @@ class LocalSandbox(Sandbox):
 
         resolved_path = self._resolve_path(path)
         try:
-            file_size = os.path.getsize(resolved_path)
+            io_path = _path_for_io(resolved_path)
+            file_size = os.path.getsize(io_path)
             if file_size > max_download_size:
                 raise OSError(errno.EFBIG, f"File exceeds maximum download size of {max_download_size} bytes", path)
-            with open(resolved_path, "rb", opener=_open_regular_file) as f:
+            with open(io_path, "rb", opener=_open_regular_file) as f:
                 data = f.read(max_download_size + 1)
             if len(data) > max_download_size:
                 raise OSError(errno.EFBIG, f"File exceeds maximum download size of {max_download_size} bytes", path)
@@ -1431,7 +1466,7 @@ class LocalSandbox(Sandbox):
         try:
             dir_path = os.path.dirname(resolved_path)
             if dir_path:
-                os.makedirs(dir_path, exist_ok=True)
+                os.makedirs(_path_for_io(dir_path), exist_ok=True)
             # Resolve container paths in content to local paths, but only for
             # executable content: a script needs host-resolvable paths when
             # bash runs it, while a document's bytes must survive the write.
@@ -1439,7 +1474,7 @@ class LocalSandbox(Sandbox):
             resolved_content = self._resolve_paths_in_content(content) if translate_paths else content
             if append or sys.platform not in {"darwin", "linux"}:
                 # Other hosts retain their existing write/ACL semantics.
-                with open(resolved_path, "a" if append else "w", encoding="utf-8", newline="") as f:
+                with open(_path_for_io(resolved_path), "a" if append else "w", encoding="utf-8", newline="") as f:
                     f.write(resolved_content)
             else:
                 _publish_file_revision(resolved_path, resolved_content)
@@ -1471,7 +1506,7 @@ class LocalSandbox(Sandbox):
             if mounts is None:
                 mounts = []
             # Explicit mounts stay visible; ignore rules apply within each mount.
-            root = Path(self._resolved_local_paths[mapping])
+            root = Path(_path_for_io(self._resolved_local_paths[mapping]))
             # A broken mount is an error, not permission to walk the host parent.
             try:
                 if not stat.S_ISDIR(root.stat().st_mode):
@@ -1518,7 +1553,7 @@ class LocalSandbox(Sandbox):
                     if len(results) > max_results:
                         return results[:max_results], True
                 return results, False
-            resolved_path = Path(self._resolve_path(path))
+            resolved_path = Path(_path_for_io(self._resolve_path(path)))
             matches, truncated = find_glob_matches(resolved_path, pattern, include_dirs=include_dirs, max_results=max_results, user_data=user_data)
         except OSError as e:
             if e.filename is None:
@@ -1575,7 +1610,7 @@ class LocalSandbox(Sandbox):
                     if len(results) > max_results:
                         return results[:max_results], True
                 return results, False
-            resolved_path = Path(self._resolve_path(path))
+            resolved_path = Path(_path_for_io(self._resolve_path(path)))
             matches, truncated = find_grep_matches(
                 resolved_path,
                 pattern,
@@ -1610,8 +1645,8 @@ class LocalSandbox(Sandbox):
         try:
             dir_path = os.path.dirname(resolved_path)
             if dir_path:
-                os.makedirs(dir_path, exist_ok=True)
-            with open(resolved_path, "wb") as f:
+                os.makedirs(_path_for_io(dir_path), exist_ok=True)
+            with open(_path_for_io(resolved_path), "wb") as f:
                 f.write(content)
         except OSError as e:
             # Re-raise with the original path for clearer error messages, hiding internal resolved paths

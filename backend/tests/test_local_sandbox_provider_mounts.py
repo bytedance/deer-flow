@@ -33,6 +33,33 @@ class TestPathMapping:
 
 
 class TestLocalSandboxPathResolution:
+    def test_file_operations_route_host_paths_through_long_path_converter(self, tmp_path, monkeypatch):
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        target = workspace / "nested" / "note.txt"
+        sandbox = LocalSandbox("test", [PathMapping("/mnt/user-data/workspace", str(workspace))])
+        calls = []
+
+        def record(path):
+            calls.append(path)
+            return path
+
+        monkeypatch.setattr(local_sandbox, "_path_for_io", record)
+
+        sandbox.write_file("/mnt/user-data/workspace/nested/note.txt", "first")
+        assert sandbox.read_file("/mnt/user-data/workspace/nested/note.txt") == "first"
+        assert sandbox.download_file("/mnt/user-data/workspace/nested/note.txt") == b"first"
+        sandbox.update_file("/mnt/user-data/workspace/nested/note.txt", b"second")
+        assert sandbox.read_file("/mnt/user-data/workspace/nested/note.txt") == "second"
+        sandbox.write_file("/mnt/user-data/workspace/nested/note.txt", " third", append=True)
+        sandbox.list_dir("/mnt/user-data/workspace/nested")
+        sandbox.glob("/mnt/user-data/workspace/nested", "*.txt")
+        sandbox.grep("/mnt/user-data/workspace/nested", "second")
+
+        called_paths = {str(path) for path in calls}
+        assert str(target.parent) in called_paths
+        assert str(target) in called_paths
+
     def test_resolve_path_exact_match(self):
         sandbox = LocalSandbox(
             "test",
