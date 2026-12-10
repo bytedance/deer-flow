@@ -74,6 +74,27 @@ def test_ppt_keeps_opaque_images_as_jpeg(tmp_path, mode):
         assert embedded.size == (64, 64)
 
 
+@pytest.mark.parametrize(
+    ("mode", "suffix"), [("I;16", ".png"), ("I;16", ".tif"), ("I;16B", ".tif")]
+)
+def test_ppt_scales_16_bit_grayscale_to_8_bit(tmp_path, mode, suffix):
+    source = tmp_path / f"slide{suffix}"
+    with Image.new(mode, (64, 64), 32768) as image:
+        image.save(source)
+    with Image.open(source) as original:
+        assert original.mode == mode
+    plan = tmp_path / "plan.json"
+    plan.write_text("{}", encoding="utf-8")
+    output = tmp_path / "slides.pptx"
+
+    runpy.run_path(str(SCRIPT))["generate_ppt"](str(plan), [str(source)], str(output))
+
+    picture = Presentation(output).slides[0].shapes[0]
+    with Image.open(BytesIO(picture.image.blob)) as embedded:
+        assert embedded.format == "JPEG"
+        assert embedded.convert("L").getextrema() == (128, 128)
+
+
 # The CLI must report composition failures through its exit status: callers
 # present the output file when the command succeeds.
 

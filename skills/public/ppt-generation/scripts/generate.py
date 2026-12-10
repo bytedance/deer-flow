@@ -68,6 +68,11 @@ def generate_ppt(
             if "A" in img.getbands() or "transparency" in img.info:
                 img = img.convert("RGBA")
                 image_format = "PNG"
+            elif img.mode.startswith("I;16"):
+                # JPEG is 8-bit and convert() clamps instead of scaling.
+                img = (
+                    img.convert("I").point(lambda value: value * (1 / 256)).convert("L")
+                )
             elif img.mode == "P":
                 img = img.convert("RGB")
 
