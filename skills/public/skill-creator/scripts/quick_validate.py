@@ -8,6 +8,64 @@ import re
 import yaml
 from pathlib import Path
 
+_YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
+_YAML_MERGE_KEY = object()
+
+
+class UniqueKeySafeLoader(yaml.SafeLoader):
+    """SafeLoader that rejects duplicate mapping keys, like the runtime loader.
+
+    Mirrors ``_UniqueKeySafeLoader`` in
+    backend/packages/harness/deerflow/skills/frontmatter.py. Skill scripts run
+    standalone without the harness installed, so they cannot import it.
+    Keep in sync with the copy in utils.py.
+    """
+
+    def flatten_mapping(self, node):
+        # PyYAML rewrites node.value while expanding merge keys (<<), so check
+        # each mapping's own keys, and its merge sources, before that happens.
+        state = getattr(node, "_unique_keys", None)
+        if state == "checking":
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                "found recursive merge reference",
+                node.start_mark,
+            )
+        if state is None:
+            node._unique_keys = "checking"
+            seen = set()
+            for key_node, value_node in node.value:
+                if key_node.tag == _YAML_MERGE_TAG:
+                    key = _YAML_MERGE_KEY
+                    for source in (
+                        value_node.value
+                        if isinstance(value_node, yaml.SequenceNode)
+                        else [value_node]
+                    ):
+                        if isinstance(source, yaml.MappingNode):
+                            self.flatten_mapping(source)
+                else:
+                    if key_node.tag == "tag:yaml.org,2002:value":
+                        key_node.tag = "tag:yaml.org,2002:str"
+                    key = self.construct_object(key_node)
+                try:
+                    duplicate = key in seen
+                except TypeError:
+                    continue  # unhashable key: SafeLoader reports it itself
+                if duplicate:
+                    shown = "<<" if key is _YAML_MERGE_KEY else key
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        f"found duplicate key {shown!r}",
+                        key_node.start_mark,
+                    )
+                seen.add(key)
+            node._unique_keys = "checked"
+        super().flatten_mapping(node)
+
+
 def validate_skill(skill_path):
     """Basic validation of a skill"""
     skill_path = Path(skill_path)
@@ -36,7 +94,7 @@ def validate_skill(skill_path):
 
     # Parse YAML frontmatter
     try:
-        frontmatter = yaml.safe_load(frontmatter_text)
+        frontmatter = yaml.load(frontmatter_text, Loader=UniqueKeySafeLoader)  # noqa: S506 - SafeLoader subclass
         if not isinstance(frontmatter, dict):
             return False, "Frontmatter must be a YAML dictionary"
         # YAML permits non-string keys; downstream validation expects strings.
