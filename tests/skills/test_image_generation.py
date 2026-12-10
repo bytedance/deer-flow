@@ -16,6 +16,7 @@ def clean_env(monkeypatch):
     for k in [
         "GEMINI_API_KEY",
         "MINIMAX_API_KEY",
+        "BYTEPLUS_AGENTPLAN_API_KEY",
         "IMAGE_GENERATION_PROVIDER",
         "MINIMAX_API_HOST",
         "MINIMAX_IMAGE_MODEL",
@@ -23,6 +24,9 @@ def clean_env(monkeypatch):
         "IMAGE_GENERATION_BASE_URL",
         "IMAGE_GENERATION_MODEL",
         "IMAGE_GENERATION_SIZE",
+        "BYTEPLUS_AGENTPLAN_BASE_URL",
+        "BYTEPLUS_AGENTPLAN_IMAGE_MODEL",
+        "BYTEPLUS_AGENTPLAN_IMAGE_SIZE",
     ]:
         monkeypatch.delenv(k, raising=False)
 
@@ -132,7 +136,7 @@ def test_minimax_builds_payload_and_writes(monkeypatch, tmp_path):
         captured["json"] = json
         return FakeResp(
             {
-                "data": {"image_base64": [base64.b64encode(raw).decode()]},
+                "data": [{"b64_json": base64.b64encode(raw).decode()}],
                 "base_resp": {"status_code": 0, "status_msg": "success"},
             }
         )
@@ -144,14 +148,40 @@ def test_minimax_builds_payload_and_writes(monkeypatch, tmp_path):
     msg = img.generate_image(str(prompt_file), [], str(out), "16:9")
 
     assert out.read_bytes() == raw
-    assert captured["url"].endswith("/v1/image_generation")
+    assert captured["url"].endswith("/v1/images/generations")
     assert captured["headers"]["Authorization"] == "Bearer m"
-    assert captured["json"]["model"] == "image-01"
-    assert captured["json"]["response_format"] == "base64"
+    assert captured["json"]["model"] == "MiniMax-H3-Image"
+    assert captured["json"]["response_format"] == "b64_json"
     assert captured["json"]["aspect_ratio"] == "16:9"
     assert captured["json"]["n"] == 1
-    assert captured["json"]["prompt_optimizer"] is True
+    assert "prompt_optimizer" not in captured["json"]
     assert "Successfully generated image" in msg
+
+
+def test_minimax_image_01_uses_legacy_endpoint(monkeypatch, tmp_path):
+    monkeypatch.setenv("MINIMAX_API_KEY", "m")
+    monkeypatch.setenv("MINIMAX_IMAGE_MODEL", "image-01")
+    captured = {}
+
+    def fake_post(url, headers=None, json=None, **kw):
+        captured["url"] = url
+        captured["json"] = json
+        return FakeResp(
+            {
+                "data": {"image_base64": [base64.b64encode(b"x").decode()]},
+                "base_resp": {"status_code": 0},
+            }
+        )
+
+    monkeypatch.setattr(img.requests, "post", fake_post)
+    prompt_file = tmp_path / "p.txt"
+    prompt_file.write_text("scene", encoding="utf-8")
+    out = tmp_path / "o.jpg"
+    img.generate_image(str(prompt_file), [], str(out), "1:1")
+
+    assert captured["url"].endswith("/v1/image_generation")
+    assert captured["json"]["model"] == "image-01"
+    assert out.read_bytes() == b"x"
 
 
 def test_minimax_reference_image_as_data_url(monkeypatch, tmp_path):
@@ -159,10 +189,11 @@ def test_minimax_reference_image_as_data_url(monkeypatch, tmp_path):
     captured = {}
 
     def fake_post(url, headers=None, json=None, **kw):
+        captured["url"] = url
         captured["json"] = json
         return FakeResp(
             {
-                "data": {"image_base64": [base64.b64encode(b"x").decode()]},
+                "data": [{"b64_json": base64.b64encode(b"x").decode()}],
                 "base_resp": {"status_code": 0},
             }
         )
@@ -174,12 +205,12 @@ def test_minimax_reference_image_as_data_url(monkeypatch, tmp_path):
     prompt_file.write_text("scene", encoding="utf-8")
     img.generate_image(str(prompt_file), [str(ref)], str(tmp_path / "o.jpg"), "1:1")
 
-    subj = captured["json"]["subject_reference"]
-    assert subj[0]["type"] == "character"
-    assert subj[0]["image_file"].startswith("data:image/jpeg;base64,")
+    assert captured["url"].endswith("/v1/images/edits")
+    images = captured["json"]["images"]
+    assert images[0]["image_url"].startswith("data:image/jpeg;base64,")
     import base64 as _b64
 
-    encoded = subj[0]["image_file"].split(",", 1)[1]
+    encoded = images[0]["image_url"].split(",", 1)[1]
     assert _b64.b64decode(encoded) == b"\xff\xd8refbytes"
 
 
@@ -199,6 +230,38 @@ def test_minimax_raises_on_base_resp_error(monkeypatch, tmp_path):
     assert "1004" in str(e.value)
 
 
+@pytest.mark.parametrize("with_reference", [False, True], ids=["generation", "edits"])
+def test_minimax_h3_http_error_keeps_status_and_error_detail(
+    monkeypatch, tmp_path, with_reference
+):
+    monkeypatch.setenv("MINIMAX_API_KEY", "m")
+    resp = img.requests.Response()
+    resp.status_code = 500
+    resp._content = (
+        b'{"data": [{"error": {"code": "1027", "message": "image failed"}}]}'
+    )
+    monkeypatch.setattr(img.requests, "post", lambda *a, **kw: resp)
+    ref = tmp_path / "ref.jpg"
+    ref.write_bytes(b"\xff\xd8ref")
+    prompt_file = tmp_path / "p.json"
+    prompt_file.write_text("x", encoding="utf-8")
+    refs = [str(ref)] if with_reference else []
+    with pytest.raises(Exception, match="HTTP 500.*1027.*image failed"):
+        img.generate_image(str(prompt_file), refs, str(tmp_path / "o.jpg"), "1:1")
+
+
+def test_minimax_h3_http_error_without_json_detail_is_unchanged(monkeypatch, tmp_path):
+    monkeypatch.setenv("MINIMAX_API_KEY", "m")
+    resp = img.requests.Response()
+    resp.status_code = 500
+    resp._content = b"upstream down"
+    monkeypatch.setattr(img.requests, "post", lambda *a, **kw: resp)
+    prompt_file = tmp_path / "p.json"
+    prompt_file.write_text("x", encoding="utf-8")
+    with pytest.raises(img.requests.HTTPError, match="500"):
+        img.generate_image(str(prompt_file), [], str(tmp_path / "o.jpg"), "1:1")
+
+
 def test_minimax_extracts_json_prompt_field(monkeypatch, tmp_path):
     monkeypatch.setenv("MINIMAX_API_KEY", "m")
     captured = {}
@@ -207,7 +270,7 @@ def test_minimax_extracts_json_prompt_field(monkeypatch, tmp_path):
         captured["json"] = json
         return FakeResp(
             {
-                "data": {"image_base64": [base64.b64encode(b"x").decode()]},
+                "data": [{"b64_json": base64.b64encode(b"x").decode()}],
                 "base_resp": {"status_code": 0},
             }
         )
@@ -223,11 +286,10 @@ def test_minimax_extracts_json_prompt_field(monkeypatch, tmp_path):
 
     # Only the JSON `prompt` field reaches MiniMax — no other fields, no JSON syntax.
     assert captured["json"]["prompt"] == "a red barn at dawn"
-    assert captured["json"]["prompt_optimizer"] is True
 
 
 @pytest.mark.parametrize(
-    "prompt", ["a red apple on a table", "x" * 1500], ids=["short", "at-limit"]
+    "prompt", ["a red apple on a table", "x" * 1501], ids=["short", "over-legacy-limit"]
 )
 def test_minimax_plaintext_prompt_passes_through(monkeypatch, tmp_path, prompt):
     monkeypatch.setenv("MINIMAX_API_KEY", "m")
@@ -237,7 +299,7 @@ def test_minimax_plaintext_prompt_passes_through(monkeypatch, tmp_path, prompt):
         captured["json"] = json
         return FakeResp(
             {
-                "data": {"image_base64": [base64.b64encode(b"x").decode()]},
+                "data": [{"b64_json": base64.b64encode(b"x").decode()}],
                 "base_resp": {"status_code": 0},
             }
         )
@@ -250,11 +312,15 @@ def test_minimax_plaintext_prompt_passes_through(monkeypatch, tmp_path, prompt):
     assert captured["json"]["prompt"] == prompt
 
 
+@pytest.mark.parametrize("with_reference", [False, True], ids=["generate", "edit"])
 @pytest.mark.parametrize(
     "existing", [False, True], ids=["new-output", "existing-output"]
 )
-def test_cli_minimax_rejects_overlong_prompt(monkeypatch, tmp_path, capsys, existing):
+def test_cli_minimax_image01_rejects_overlong_prompt(
+    monkeypatch, tmp_path, capsys, existing, with_reference
+):
     monkeypatch.setenv("MINIMAX_API_KEY", "m")
+    monkeypatch.setenv("MINIMAX_IMAGE_MODEL", "image-01")
 
     def fake_post(*args, **kwargs):
         pytest.fail("Overlong prompts must be rejected before calling MiniMax")
@@ -265,11 +331,12 @@ def test_cli_minimax_rejects_overlong_prompt(monkeypatch, tmp_path, capsys, exis
     out = tmp_path / "o.jpg"
     if existing:
         out.write_bytes(b"previous image")
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [img.__file__, "--prompt-file", str(prompt_file), "--output-file", str(out)],
-    )
+    argv = [img.__file__, "--prompt-file", str(prompt_file), "--output-file", str(out)]
+    if with_reference:
+        ref = tmp_path / "ref.png"
+        ref.write_bytes(b"ref")
+        argv += ["--reference-images", str(ref)]
+    monkeypatch.setattr(sys, "argv", argv)
 
     with pytest.raises(SystemExit) as error:
         runpy.run_path(img.__file__, run_name="__main__")
@@ -292,7 +359,7 @@ def test_minimax_creates_nested_output_dir(monkeypatch, tmp_path):
     def fake_post(url, headers=None, json=None, **kw):
         return FakeResp(
             {
-                "data": {"image_base64": [base64.b64encode(b"img").decode()]},
+                "data": [{"b64_json": base64.b64encode(b"img").decode()}],
                 "base_resp": {"status_code": 0},
             }
         )
@@ -862,3 +929,186 @@ def test_guess_mime_by_extension():
     assert img._guess_mime("/a/b.webp") == "image/webp"
     assert img._guess_mime("/a/b.jpg") == "image/jpeg"
     assert img._guess_mime("/a/b.unknown") == "image/jpeg"
+
+
+def test_resolve_falls_back_to_byteplus_agentplan(monkeypatch):
+    monkeypatch.setenv("BYTEPLUS_AGENTPLAN_API_KEY", "bp-key")
+    assert (
+        img._resolve_provider("IMAGE_GENERATION_PROVIDER", "gemini", False)
+        == "byteplus_agentplan"
+    )
+
+
+def _make_test_image(fmt: str = "PNG", size: tuple[int, int] = (8, 6)) -> bytes:
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    mode = "RGBA" if fmt == "PNG" else "RGB"
+    color = (20, 120, 220, 255) if mode == "RGBA" else (20, 120, 220)
+    Image.new(mode, size, color).save(buf, format=fmt)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    "alias", ["byteplus", "byteplus_agentplan", "byteplus-agentplan", "seedream"]
+)
+def test_byteplus_agentplan_generation_writes_base64(monkeypatch, tmp_path, alias):
+    monkeypatch.setenv("IMAGE_GENERATION_PROVIDER", alias)
+    monkeypatch.setenv("BYTEPLUS_AGENTPLAN_API_KEY", "bp-key")
+    jpeg_bytes = _make_test_image("JPEG")
+    captured = {}
+
+    def fake_post(url, headers=None, json=None, **kwargs):
+        captured.update(url=url, headers=headers, json=json, kwargs=kwargs)
+        return FakeResp({"data": [{"b64_json": base64.b64encode(jpeg_bytes).decode()}]})
+
+    monkeypatch.setattr(img.requests, "post", fake_post)
+    structured_prompt = (
+        '{"prompt": "glassmorphism slide", "style": "keynote", '
+        '"composition": "wide hero", "negative_prompt": "cluttered"}'
+    )
+    prompt_file = tmp_path / "prompt.json"
+    prompt_file.write_text(structured_prompt, encoding="utf-8")
+    output_file = tmp_path / "nested" / "slide.jpg"
+
+    result = img.generate_image(str(prompt_file), [], str(output_file), "16:9")
+
+    assert captured["url"] == "https://ark.ap-southeast.bytepluses.com/api/plan/v3/images/generations"
+    assert captured["headers"]["Authorization"] == "Bearer bp-key"
+    assert captured["json"] == {
+        "model": "dola-seedream-5.0-pro",
+        "prompt": structured_prompt,
+        "size": "2560x1440",
+        "response_format": "b64_json",
+        "output_format": "jpeg",
+        "watermark": False,
+    }
+    assert output_file.read_bytes() == jpeg_bytes
+    assert "Successfully generated image" in result
+
+
+def test_byteplus_agentplan_aspect_ratio_21_9_and_unmapped_rejected(monkeypatch, tmp_path):
+    monkeypatch.setenv("BYTEPLUS_AGENTPLAN_API_KEY", "bp-key")
+    png_bytes = _make_test_image("PNG")
+    captured = []
+
+    def fake_post(url, headers=None, json=None, **kwargs):
+        captured.append(json)
+        return FakeResp({"data": [{"b64_json": base64.b64encode(png_bytes).decode()}]})
+
+    monkeypatch.setattr(img.requests, "post", fake_post)
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("cinematic panorama", encoding="utf-8")
+
+    img.generate_image(str(prompt_file), [], str(tmp_path / "wide.png"), "21:9")
+    assert captured[0]["size"] == "3136x1344"
+    assert captured[0]["output_format"] == "png"
+
+    with pytest.raises(ValueError, match="Unsupported aspect ratio '5:4'"):
+        img.generate_image(str(prompt_file), [], str(tmp_path / "bad.png"), "5:4")
+    assert len(captured) == 1
+
+
+def test_byteplus_agentplan_converts_mismatched_png_for_jpg_slide_chain(monkeypatch, tmp_path):
+    monkeypatch.setenv("BYTEPLUS_AGENTPLAN_API_KEY", "bp-key")
+    png_bytes = _make_test_image("PNG")
+    assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+
+    posts = []
+
+    def fake_post(url, headers=None, json=None, **kwargs):
+        posts.append(json)
+        return FakeResp({"data": [{"b64_json": base64.b64encode(png_bytes).decode()}]})
+
+    monkeypatch.setattr(img.requests, "post", fake_post)
+    prompt_file = tmp_path / "prompt.json"
+    prompt_file.write_text('{"prompt": "title slide", "style": "clean"}', encoding="utf-8")
+
+    slide1 = tmp_path / "slide-01.jpg"
+    slide2 = tmp_path / "slide-02.jpg"
+    img.generate_image(str(prompt_file), [], str(slide1), "16:9")
+    img.generate_image(str(prompt_file), [str(slide1)], str(slide2), "16:9")
+
+    assert posts[0]["output_format"] == "jpeg"
+    assert slide1.read_bytes().startswith(b"\xff\xd8\xff")
+    assert slide2.read_bytes().startswith(b"\xff\xd8\xff")
+    ref_data_url = posts[1]["image"]
+    assert isinstance(ref_data_url, str)
+    assert ref_data_url.startswith("data:image/jpeg;base64,")
+    assert base64.b64decode(ref_data_url.split(",", 1)[1]).startswith(b"\xff\xd8\xff")
+
+
+@pytest.mark.parametrize(
+    "bad_bytes",
+    [
+        b"<html>not an image</html>",
+        _make_test_image("JPEG", size=(64, 64))[:120],
+    ],
+    ids=["non-image-payload", "truncated-jpeg"],
+)
+def test_byteplus_agentplan_rejects_corrupt_or_truncated_image_and_preserves_slide(
+    monkeypatch, tmp_path, bad_bytes
+):
+    monkeypatch.setenv("BYTEPLUS_AGENTPLAN_API_KEY", "bp-key")
+    monkeypatch.setattr(
+        img.requests,
+        "post",
+        lambda *args, **kwargs: FakeResp(
+            {"data": [{"b64_json": base64.b64encode(bad_bytes).decode()}]}
+        ),
+    )
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("slide update", encoding="utf-8")
+    existing_slide = _make_test_image("JPEG")
+    slide_path = tmp_path / "slide-01.jpg"
+    slide_path.write_bytes(existing_slide)
+
+    with pytest.raises(ValueError, match="invalid or corrupted image data"):
+        img.generate_image(str(prompt_file), [], str(slide_path), "16:9")
+
+    assert slide_path.read_bytes() == existing_slide
+
+
+def test_byteplus_agentplan_single_and_multi_reference_images_and_overrides(monkeypatch, tmp_path):
+    monkeypatch.setenv("BYTEPLUS_AGENTPLAN_API_KEY", "bp-key")
+    monkeypatch.setenv("BYTEPLUS_AGENTPLAN_BASE_URL", "https://plan.example/api/plan/v3/")
+    monkeypatch.setenv("BYTEPLUS_AGENTPLAN_IMAGE_MODEL", "dola-seedream-5.5")
+    monkeypatch.setenv("BYTEPLUS_AGENTPLAN_IMAGE_SIZE", "2K")
+    png_bytes = _make_test_image("PNG")
+    posts = []
+
+    def fake_post(url, headers=None, json=None, **kwargs):
+        posts.append((url, json))
+        return FakeResp({"data": [{"b64_json": base64.b64encode(png_bytes).decode()}]})
+
+    monkeypatch.setattr(img.requests, "post", fake_post)
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("matching next slide", encoding="utf-8")
+    ref1 = tmp_path / "slide1.png"
+    ref1.write_bytes(b"\x89PNGone")
+    ref2 = tmp_path / "slide2.jpg"
+    ref2.write_bytes(b"\xff\xd8two")
+
+    img.generate_image(str(prompt_file), [str(ref1)], str(tmp_path / "out1.png"), "16:9")
+    img.generate_image(str(prompt_file), [str(ref1), str(ref2)], str(tmp_path / "out2.png"), "9:16")
+
+    assert posts[0][0] == "https://plan.example/api/plan/v3/images/generations"
+    assert posts[0][1]["model"] == "dola-seedream-5.5"
+    assert posts[0][1]["size"] == "2K"
+    assert posts[0][1]["output_format"] == "png"
+    assert isinstance(posts[0][1]["image"], str)
+    assert posts[0][1]["image"].startswith("data:image/png;base64,")
+
+    assert isinstance(posts[1][1]["image"], list)
+    assert len(posts[1][1]["image"]) == 2
+    assert posts[1][1]["image"][0].startswith("data:image/png;base64,")
+    assert posts[1][1]["image"][1].startswith("data:image/jpeg;base64,")
+
+
+def test_byteplus_agentplan_missing_key_raises(monkeypatch, tmp_path):
+    monkeypatch.setenv("IMAGE_GENERATION_PROVIDER", "byteplus_agentplan")
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("a deer", encoding="utf-8")
+    with pytest.raises(ValueError, match="BYTEPLUS_AGENTPLAN_API_KEY is not set"):
+        img.generate_image(str(prompt_file), [], str(tmp_path / "o.png"), "1:1")

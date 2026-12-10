@@ -675,6 +675,54 @@ export function getAssistantTurnCopyData(
   return copyData;
 }
 
+function promptBlockText(block: string | { type?: string; text?: unknown }) {
+  if (typeof block === "string") return block;
+  if (
+    block.type == null ||
+    block.type === "text" ||
+    block.type === "input_text"
+  ) {
+    return typeof block.text === "string" ? block.text : "";
+  }
+  return "";
+}
+
+export function getMessageEditText(message: Message): string {
+  const displayText = modelControlDisplayText(message);
+  if (displayText !== null) return displayText;
+
+  const content = message.content;
+  const original = message.additional_kwargs?.original_user_content;
+  if (!Array.isArray(content)) {
+    return typeof original === "string" ? original : (content ?? "");
+  }
+
+  // Mirror the Gateway for checkpoint copies that still carry upload metadata.
+  // Journal history already contains the restored blocks and has no marker.
+  const preamble = /^<(current_uploads|uploaded_files)>[\s\S]*?<\/\1>\s*/;
+  const first = content[0] === undefined ? "" : promptBlockText(content[0]);
+  const prompt = content.map(promptBlockText).filter(Boolean).join("\n");
+  if (typeof original !== "string") return prompt;
+
+  const allText = (blocks: typeof content) =>
+    blocks
+      .map((block) =>
+        typeof block === "string"
+          ? block
+          : "text" in block
+            ? block.text
+            : undefined,
+      )
+      .filter((text): text is string => typeof text === "string" && text !== "")
+      .join("\n");
+  if (preamble.exec(first)?.[0] === first && first !== "") {
+    const remaining = content.slice(1);
+    const caption = remaining.map(promptBlockText).filter(Boolean).join("\n");
+    if (original === caption || original === allText(remaining)) return caption;
+  }
+  return original === allText(content) ? prompt : original;
+}
+
 export function getMessageCopyData(message: Message) {
   const content = extractContentFromMessage(message);
   if (message.type === "human") {

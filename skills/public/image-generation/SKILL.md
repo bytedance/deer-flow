@@ -159,12 +159,10 @@ Gemini image data is base64-decoded before the output directory or
 file is created. If decoding fails, an existing output image is preserved and no
 empty output file is left behind.
 
-The OpenAI-compatible path rejects an empty download or an empty data URL before
-the output directory or file is created, so an existing image is preserved too.
-
-The legacy MiniMax `/v1/image_generation` writer opens the destination before
-decoding. If decoding fails, it can leave an empty file or erase an existing
-image. Use a fresh `--output-file` path when you need to keep the previous image.
+The OpenAI-compatible and MiniMax paths reject an empty download or an empty
+data URL before the output directory or file is created, so an existing image
+is preserved too. With `MINIMAX_IMAGE_MODEL=image-01`, the legacy MiniMax writer
+can erase an existing image if decoding fails; use a fresh `--output-file` path.
 
 After generation:
 
@@ -193,16 +191,25 @@ For scenarios where visual accuracy is critical, **use the `image_search` tool f
 
 This approach significantly improves generation quality by providing the model with concrete visual guidance rather than relying solely on text descriptions.
 
-## Providers (Gemini / MiniMax / OpenAI-compatible)
+## Providers (Gemini / MiniMax / OpenAI-compatible / BytePlus Agent Plan)
 
 This skill auto-selects the provider by environment variables (no CLI change):
 
 - `GEMINI_API_KEY` set → use Gemini (default, unchanged).
-- Otherwise, `MINIMAX_API_KEY` set → use MiniMax (`/v1/image_generation`, model `image-01`).
+- Otherwise, `MINIMAX_API_KEY` set → use MiniMax (`/v1/images/generations`, model `MiniMax-H3-Image`).
 - Otherwise, `IMAGE_GENERATION_API_KEY` set → use an OpenAI-compatible Images API.
-- Force one explicitly with `IMAGE_GENERATION_PROVIDER=gemini|minimax|openai`.
-  `openai-compatible` is also accepted as an alias for `openai`.
+- Otherwise, `BYTEPLUS_AGENTPLAN_API_KEY` set → use BytePlus Agent Plan Seedream (`/api/plan/v3/images/generations`, default model `dola-seedream-5.0-pro`; also powers `ppt-generation` slide decks with the same key).
+- Force one explicitly with `IMAGE_GENERATION_PROVIDER=gemini|minimax|openai|byteplus_agentplan`.
+  `openai-compatible` is accepted as an alias for `openai`; `byteplus`, `byteplus-agentplan`, and `seedream` are accepted as aliases for `byteplus_agentplan`.
   If the selected provider's key is missing, the CLI names it on stderr and exits with status 1.
+
+BytePlus Agent Plan settings:
+
+- `BYTEPLUS_AGENTPLAN_API_KEY` (required; available on all Personal and Enterprise Agent Plan tiers)
+- `BYTEPLUS_AGENTPLAN_BASE_URL` (default `https://ark.ap-southeast.bytepluses.com/api/plan/v3`)
+- `BYTEPLUS_AGENTPLAN_IMAGE_MODEL` (default `dola-seedream-5.0-pro`; also supports `dola-seedream-5.5` and `dola-seedream-5.0-flash`)
+- `BYTEPLUS_AGENTPLAN_IMAGE_SIZE` (optional fixed-size override such as `2K` or `2048x2048`; by default maps `--aspect-ratio` across `1:1`, `16:9`, `9:16`, `4:3`, `3:4`, `3:2`, `2:3`, and `21:9` to Seedream 2K dimensions and rejects unmapped ratios explicitly)
+- The full structured JSON prompt is forwarded intact (preserving `style`, `composition`, `negative_prompt`, and slide instructions), and `output_format` matches the destination suffix (`.jpg`/`.jpeg` requests `jpeg`; other extensions request `png`). Every response is decoded and validated (container + pixel load) in memory — converting mismatched codecs when needed — before opening the destination file, preserving any existing output on invalid, truncated, or failed responses. Reference images passed via `--reference-images` are sent as data URLs in the JSON `image` field of `POST {base_url}/images/generations` (single string for one image, list for multiple images).
 
 OpenAI-compatible settings:
 
@@ -231,18 +238,18 @@ HTTP 307 or 308 redirects on the same scheme, host, and port. These redirects
 preserve the POST body, including reference images.
 
 MiniMax optional overrides: `MINIMAX_API_HOST` (default `https://api.minimaxi.com`),
-`MINIMAX_IMAGE_MODEL` (default `image-01`). Reference images are sent as the MiniMax
-`subject_reference` character image. The CLI and `--prompt-file` / `--reference-images`
-/ `--output-file` / `--aspect-ratio` arguments are identical for both providers.
+`MINIMAX_IMAGE_MODEL` (default `MiniMax-H3-Image`). Text-to-image uses
+`POST /v1/images/generations`. Reference-image calls use JSON
+`POST /v1/images/edits` with `images[].image_url` data URLs. Setting
+`MINIMAX_IMAGE_MODEL=image-01` keeps the legacy `POST /v1/image_generation` route. The CLI and
+`--prompt-file` / `--reference-images` / `--output-file` / `--aspect-ratio`
+arguments are identical for all providers.
 
 **MiniMax prompt handling (provider-internal).** Authoring is provider-agnostic — write
-the same structured JSON regardless of which provider is active. MiniMax `image-01`
-consumes a single text string, so the MiniMax path itself sends only the JSON `prompt`
-field (the other fields such as `style` / `composition` / `negative_prompt` apply to the
-Gemini path) and enables `prompt_optimizer` so MiniMax expands it server-side. MiniMax
-accepts prompts up to 1500 characters. For longer prompts, the CLI reports the length
-limit on stderr and exits with status 1 before contacting MiniMax or writing the image.
-The Gemini path receives the full structured JSON.
+the same structured JSON regardless of which provider is active. MiniMax consumes a
+single text string, so the MiniMax path itself sends only the JSON `prompt` field
+(the other fields such as `style` / `composition` / `negative_prompt` apply to the
+Gemini path). The Gemini path receives the full structured JSON.
 
 ## Notes
 

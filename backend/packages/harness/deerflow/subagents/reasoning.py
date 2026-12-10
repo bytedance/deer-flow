@@ -39,7 +39,9 @@ def resolve_subagent_reasoning(
                 thinking = True
             elif contract.thinking == "unsupported":
                 thinking = False
-        if effort is None and isinstance(parent_reasoning_effort, str):
+        # A caller's off value must not override the child's enabled template.
+        disables_child_thinking = thinking is True and parent_thinking_enabled is False and parent_reasoning_effort == "none"
+        if effort is None and isinstance(parent_reasoning_effort, str) and not disables_child_thinking:
             target = contract.effort
             parent = resolve_reasoning_contract(parent_model_config).effort
             inherited = parent_reasoning_effort

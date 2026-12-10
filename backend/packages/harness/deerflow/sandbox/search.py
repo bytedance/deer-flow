@@ -1,11 +1,18 @@
 import errno
 import fnmatch
 import os
+import posixpath
 import re
 import stat
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+
+import regex
+
+from deerflow.config.paths import VIRTUAL_PATH_PREFIX
+from deerflow.sandbox.exceptions import RegexSearchTimeoutError
 
 # Repository noise: version-control metadata, dependency trees, build output
 # and editor scratch. These names are machinery, never user content.
@@ -73,6 +80,21 @@ DEFAULT_MAX_FILE_SIZE_BYTES = 1_000_000
 DEFAULT_LINE_SUMMARY_LENGTH = 200
 _GREP_RACE_ERRNOS = {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR, getattr(errno, "ESTALE", errno.ENOENT)}
 
+# A model-supplied pattern such as ``(a|aa)+$`` backtracks exponentially, even on
+# a short line. ``re`` cannot be stopped and holds the GIL while it matches, so
+# such a search would stall every request in the process. Regex searches
+# therefore match with the ``regex`` engine, which can stop at a timeout and
+# releases the GIL. One search call gets this much matching time in total.
+# The engines still differ on some Unicode details: ``\w`` in ``regex`` covers
+# combining marks but not ``²`` or ``①``, which ``re`` counts as word characters.
+REGEX_SEARCH_BUDGET_SECONDS = 10.0
+_REPEAT_BRACE = re.compile(r"\{\d*(?:,\d*)?\}")
+# ``(?flags)`` or ``(?flags-flags:``. Group 1 holds the flags turned on, group 2
+# the flags turned off and group 3 says whether a scoped group starts.
+_FLAG_GROUP = re.compile(r"\(\?([aiLmsux]*)(?:-([imsx]*))?([:)])")
+# Under the verbose flag ``re`` skips only these; ``regex`` skips any Unicode space.
+_RE_VERBOSE_SPACE = frozenset(" \t\n\r\v\f")
+
 
 @dataclass(frozen=True)
 class GrepMatch:
@@ -109,7 +131,11 @@ class IgnoreRules:
 
 
 _REPOSITORY_RULES = IgnoreRules(*_compile_ignore_patterns(IGNORE_PATTERNS))
-_CONTENT_RULES = IgnoreRules(*_compile_ignore_patterns([*REPO_IGNORE_PATTERNS, *STAGING_PATTERNS]))
+# User-data roots keep hiding repository machinery and in-flight uploads; only
+# the data-looking names become content. The remote ``ls`` prune list prunes
+# exactly these names, so it must stay in sync with ``_CONTENT_RULES``.
+USER_DATA_IGNORE_PATTERNS = [*REPO_IGNORE_PATTERNS, *STAGING_PATTERNS]
+_CONTENT_RULES = IgnoreRules(*_compile_ignore_patterns(USER_DATA_IGNORE_PATTERNS))
 
 
 def should_ignore_name(name: str) -> bool:
@@ -119,6 +145,24 @@ def should_ignore_name(name: str) -> bool:
 
 def _names_user_data(pattern: str) -> bool:
     return any(fnmatch.fnmatchcase(part, candidate) for part in pattern.split("/") for candidate in USER_DATA_PATTERNS)
+
+
+def search_uses_content_rules(*, glob: str | None, user_data: bool) -> bool:
+    """Whether a search treats data-looking names (``*.log``, ``logs/``) as content.
+
+    A ``user_data`` root always does; so does an explicit glob that names user
+    data, because asking for ``*.log`` is a request for logs even in a checkout.
+    The in-sandbox ``find`` prune list must make the same choice, or the walk
+    would prune away a name the caller asked for.
+    """
+    return user_data or (glob is not None and _names_user_data(glob))
+
+
+def _rules_for_search(*, glob: str | None, user_data: bool) -> IgnoreRules:
+    """The one place the user-data / explicit-glob rule split is decided."""
+    if search_uses_content_rules(glob=glob, user_data=user_data):
+        return _CONTENT_RULES
+    return _REPOSITORY_RULES
 
 
 def ignore_rules_for(search_root: Path, *, glob: str | None = None, user_data: bool = False) -> IgnoreRules:
@@ -131,13 +175,49 @@ def ignore_rules_for(search_root: Path, *, glob: str | None = None, user_data: b
     glob the caller spelled out wins over the defaults: asking for ``*.log`` is
     a request for logs, even in a checkout.
     """
-    if user_data or (glob is not None and _names_user_data(glob)):
-        return _CONTENT_RULES
-    return _REPOSITORY_RULES
+    return _rules_for_search(glob=glob, user_data=user_data)
 
 
-def should_ignore_path(path: str) -> bool:
-    return any(should_ignore_name(segment) for segment in path.replace("\\", "/").split("/") if segment)
+def normalize_sandbox_path(path: str) -> str:
+    """Collapse redundant separators and ``.`` segments in a POSIX sandbox path.
+
+    Remote tools pass the caller's path through, so ``/mnt//user-data`` and
+    ``/mnt/./user-data`` address the same tree as ``/mnt/user-data`` and must
+    receive the same ignore rules.
+    """
+    normalized = posixpath.normpath(path.replace("\\", "/"))
+    if normalized.startswith("//"):
+        # POSIX reserves a leading ``//``; the sandboxes treat it as ``/``.
+        normalized = "/" + normalized.lstrip("/")
+    return normalized
+
+
+def is_user_data_path(path: str) -> bool:
+    """Whether a container path belongs to the user's own files.
+
+    Providers that keep DeerFlow's virtual paths (local mounts, AIO, Boxlite,
+    OpenSandbox, Boxd) label search roots with this. Providers that rewrite
+    ``/mnt/user-data`` into another directory (e2b, Tenki) must label the
+    original path before rewriting: their backing directory can also hold
+    non-user-data trees.
+    """
+    normalized = normalize_sandbox_path(path)
+    return normalized == VIRTUAL_PATH_PREFIX or normalized.startswith(VIRTUAL_PATH_PREFIX + "/")
+
+
+def user_data_ignore_rules(*, user_data: bool) -> IgnoreRules:
+    """The name filter a ``user_data``-labeled root uses, without glob context.
+
+    ``ls`` has no glob to spell out, so its prune list and parser only need the
+    root label; ``glob``/``grep`` go through :func:`ignore_rules_for` or
+    :func:`should_ignore_path_under_root`, which also honor an explicit glob.
+    """
+    return _CONTENT_RULES if user_data else _REPOSITORY_RULES
+
+
+def should_ignore_path(path: str, *, rules: IgnoreRules | None = None) -> bool:
+    rules = rules if rules is not None else _REPOSITORY_RULES
+    return any(rules.should_ignore(segment) for segment in path.replace("\\", "/").split("/") if segment)
 
 
 def _match_segments(pattern_parts: tuple[str, ...], path_parts: tuple[str, ...]) -> bool:
@@ -154,7 +234,7 @@ def _match_segments(pattern_parts: tuple[str, ...], path_parts: tuple[str, ...])
     return len(path_parts) in reachable
 
 
-def should_ignore_path_under_root(path: str, root: str) -> bool:
+def should_ignore_path_under_root(path: str, root: str, *, glob: str | None = None, user_data: bool = False) -> bool:
     """Apply :func:`should_ignore_path` to ``path`` as seen from ``root``.
 
     Ignore patterns are scoped to the search root, the way ``list_dir`` already
@@ -164,19 +244,27 @@ def should_ignore_path_under_root(path: str, root: str) -> bool:
     soon as the search root, or one of its ancestors, is itself an ignored
     name, so ``glob``/``grep`` reported "no matches" for a directory the local
     walk lists without any trouble.
+
+    ``user_data`` and ``glob`` pick the rule set exactly as
+    :func:`ignore_rules_for` does for the local walk: a user-data root treats
+    ``*.log`` and ``logs/`` as content, and a glob the caller spelled out wins
+    over the defaults. The caller labels the root (see :func:`is_user_data_path`).
+    Both arguments are normalized first, so ``/mnt//user-data`` and
+    ``/mnt/./user-data`` scope like their canonical spelling instead of falling
+    back to an absolute check that sees the root's own name as an ignored one.
     """
-    root_clean = root.rstrip("/")
-    if not root_clean:
-        root_clean = "/"
-    if path == root_clean:
+    rules = _rules_for_search(glob=glob, user_data=user_data)
+    root_clean = normalize_sandbox_path(root) if root else "/"
+    path_clean = normalize_sandbox_path(path) if path else path
+    if path_clean == root_clean:
         # The caller asked for this exact path. There is nothing relative to
         # test, and an ignored name must not hide what was explicitly
         # requested (a single-file ``grep`` hits this on every match).
         return False
     prefix = "/" if root_clean == "/" else f"{root_clean}/"
-    if path.startswith(prefix):
-        return should_ignore_path(path[len(prefix) :])
-    return should_ignore_path(path)
+    if path_clean.startswith(prefix):
+        return should_ignore_path(path_clean[len(prefix) :], rules=rules)
+    return should_ignore_path(path_clean, rules=rules)
 
 
 def path_matches(pattern: str, rel_path: str) -> bool:
@@ -298,6 +386,134 @@ def _make_literal_matcher(pattern: str, *, case_sensitive: bool) -> Callable[[st
     return matches_line
 
 
+def _pin_re_literals(pattern: str) -> str:
+    """Escape the ``{`` and ``[`` that ``re`` reads as literals.
+
+    ``regex`` reads some of them as syntax that ``re`` does not have. For
+    example, ``Error: {e}`` would become a fuzzy match and ``[[:space:]]`` a
+    POSIX class. Escaping them keeps the match that ``re`` would give. The scan
+    follows ``re``'s rules for escapes, sets, ``(?#...)`` comments and ``#``
+    comments under the verbose flag, so a ``[`` that ``re`` ignores is not
+    mistaken for the start of a set.
+
+    Under the verbose flag, a Unicode space that ``re`` keeps as a literal is
+    escaped, because ``regex`` would skip it.
+    """
+    out: list[str] = []
+    index, length = 0, len(pattern)
+    in_set = False
+    verbose = [False]
+    while index < length:
+        char = pattern[index]
+        if char == "\\":
+            end = index + 2
+            if pattern.startswith("N{", index + 1):
+                close = pattern.find("}", index + 3)
+                end = length if close < 0 else close + 1
+            out.append(pattern[index:end])
+            index = end
+            continue
+        if in_set:
+            if char == "]":
+                in_set = False
+            out.append("\\[" if char == "[" else char)
+            index += 1
+            continue
+        end = index + 1
+        if char == "[":
+            # A ``]`` right after ``[`` or ``[^`` is a member, not the end.
+            if pattern.startswith("^", end):
+                end += 1
+            if pattern.startswith("]", end):
+                end += 1
+            in_set = True
+        elif char == "(":
+            flags = _FLAG_GROUP.match(pattern, index)
+            if pattern.startswith("(?#", index):
+                end = _skip_comment(pattern, index + 3, ")")
+            elif flags is not None:
+                end = flags.end()
+                on = "x" in flags.group(1) or (verbose[-1] and "x" not in (flags.group(2) or ""))
+                if flags.group(3) == ":":
+                    verbose.append(on)
+                else:
+                    verbose[-1] = on
+            else:
+                if pattern.startswith("(?(", index):
+                    # The condition of ``(?(name)yes|no)`` closes before the group does.
+                    close = pattern.find(")", index + 3)
+                    end = length if close < 0 else close + 1
+                verbose.append(verbose[-1])
+        elif char == ")":
+            if len(verbose) > 1:
+                verbose.pop()
+        elif char == "#" and verbose[-1]:
+            # ``regex`` would end the comment at an escaped newline, so its text is left out.
+            index = _skip_comment(pattern, index + 1, "\n")
+            out.append("#\n")
+            continue
+        elif verbose[-1] and char.isspace() and char not in _RE_VERBOSE_SPACE:
+            out.append(f"\\u{ord(char):04x}")
+            index += 1
+            continue
+        elif char == "{":
+            brace = _REPEAT_BRACE.match(pattern, index)
+            if brace is not None and brace.group() != "{}":
+                end = brace.end()
+            else:
+                out.append("\\{")
+                index += 1
+                continue
+        out.append(pattern[index:end])
+        index = end
+    return "".join(out)
+
+
+def _skip_comment(pattern: str, index: int, terminator: str) -> int:
+    """Return the index after the comment that runs from ``index``.
+
+    Like ``re``, an escaped character never ends the comment.
+    """
+    length = len(pattern)
+    while index < length:
+        if pattern[index] == "\\":
+            index += 2
+        elif pattern[index] == terminator:
+            return index + 1
+        else:
+            index += 1
+    return length
+
+
+def _make_regex_matcher(pattern: str, *, case_sensitive: bool) -> Callable[[str], bool]:
+    # ``re`` still decides which patterns are valid, and its error reaches the caller.
+    re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
+    compiled = regex.compile(_pin_re_literals(pattern), regex.VERSION0 | (0 if case_sensitive else regex.IGNORECASE))
+    remaining = REGEX_SEARCH_BUDGET_SECONDS
+
+    def matches_line(line: str) -> bool:
+        nonlocal remaining
+        if remaining <= 0:
+            raise _regex_budget_error()
+        started = time.perf_counter()
+        try:
+            return compiled.search(line, timeout=remaining, concurrent=True) is not None
+        except TimeoutError:
+            # The builtin TimeoutError is an OSError, which the file loop
+            # would treat as a read failure.
+            raise _regex_budget_error() from None
+        finally:
+            remaining -= time.perf_counter() - started
+
+    return matches_line
+
+
+def _regex_budget_error() -> RegexSearchTimeoutError:
+    return RegexSearchTimeoutError(
+        f"Regex search stopped after {REGEX_SEARCH_BUDGET_SECONDS:g} seconds of matching. Nested or overlapping repetition such as (a|aa)+ can take exponential time. Simplify the pattern, narrow the path or glob, or set literal=true."
+    )
+
+
 def find_grep_matches(
     root: Path,
     pattern: str,
@@ -334,8 +550,7 @@ def find_grep_matches(
     if literal:
         matches_line = _make_literal_matcher(pattern, case_sensitive=case_sensitive)
     else:
-        regex = re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
-        matches_line = regex.search
+        matches_line = _make_regex_matcher(pattern, case_sensitive=case_sensitive)
 
     # Only regex searches need the long-line work guard. Literal matching
     # avoids repeated-prefix rescans, including case-insensitive searches.

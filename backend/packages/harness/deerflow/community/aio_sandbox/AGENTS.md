@@ -68,8 +68,17 @@ make test-blocking-io
   only the children first lets it run the rest of the command.
 - **Broker logs carry argument count, exit code and duration**, never argument
   values.
-- **`read_file` returns content or an `Error: ...` string and never raises.** A
-  missing file is expected when a write probes first, and is logged at debug.
+- **`read_file` returns content or a marked `ReadFailureText`.** A missing
+  file is expected when a write probes first, and is logged at debug. The
+  failure text is a `str` subclass and the provider declares
+  `marks_read_failures`, so `str_replace` returns it without writing and a
+  successful read stays plain text even when the content starts with `Error:`.
+  Only a file over the download limit raises `EFBIG`; the
+  read-before-write gate blocks on it instead of failing open, because no read
+  can ever mark that file.
+- **`read_file` reads the download route, not `/v1/file/read`.** That route
+  turns every line ending into `\n` and splits ranges at a bare `\r` too, so
+  `str_replace` would write a CRLF file back as LF.
 
 ## Restricted network mode
 

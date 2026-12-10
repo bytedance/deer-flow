@@ -1283,6 +1283,43 @@ def test_feishu_post_with_text_and_top_level_files_extracts_attachments():
         assert mock_make_inbound.call_args[1]["files"] == [{"file_key": "file_inv_a"}, {"file_key": "file_inv_b"}, {"file_key": "file_po"}]
 
 
+@pytest.mark.parametrize(
+    ("coordination_enabled", "caption"),
+    [
+        pytest.param(False, "/task Summarize [file]", id="disabled-skill"),
+        pytest.param(True, "/task Summarize [file]", id="enabled-skill"),
+        pytest.param(False, "/task start the migration", id="disabled-start"),
+    ],
+)
+def test_feishu_task_skill_post_preserves_attachments(monkeypatch, coordination_enabled, caption):
+    bus = MessageBus()
+    bus.coordination_tasks_enabled = coordination_enabled
+    channel = FeishuChannel(bus, {})
+    event = _make_post_event(
+        {
+            "content": [[{"tag": "text", "text": caption}]],
+            "files": [{"file_key": "file_notes", "file_name": "notes.txt", "is_folder": False}],
+        }
+    )
+    schedule = MagicMock()
+    monkeypatch.setattr(channel, "_schedule_prepare_inbound", schedule)
+    path = "/mnt/user-data/uploads/notes.txt"
+    receive = AsyncMock(return_value=path)
+    monkeypatch.setattr(channel, "_receive_single_file", receive)
+
+    channel._on_message(event)
+
+    schedule.assert_called_once()
+    _, inbound = schedule.call_args.args
+    assert inbound.msg_type == InboundMessageType.CHAT
+    assert inbound.text == f"{caption}\n\n[file]"
+    assert inbound.files == [{"file_key": "file_notes"}]
+    assert inbound.metadata[feishu_module._POST_FILES_COUNT_METADATA_KEY] == 1
+    result = _run(channel.receive_file(inbound, "thread_1"))
+    assert result.text == f"{caption}\n\n{path}"
+    receive.assert_awaited_once()
+
+
 def test_feishu_post_keeps_links_and_code_blocks():
     """Feishu sends a message with a hyperlink or a code block as a post with ``a`` and ``code_block`` elements."""
     channel = FeishuChannel(MessageBus(), {"app_id": "test", "app_secret": "test"})
@@ -1368,6 +1405,36 @@ def test_feishu_post_code_block_inside_a_paragraph_starts_on_its_own_line():
     assert parsed.text == "Run\n\n```bash\nmake test\n```\n\nand see [the log](https://example.com/log)"
 
 
+def test_feishu_post_keeps_mentions_like_a_text_message():
+    """A post ``at`` element carries ``user_id``/``user_name`` and no ``text``; the mention must survive like ``@_user_N`` does in a text message."""
+    channel = FeishuChannel(MessageBus(), {"app_id": "test", "app_secret": "test"})
+    post = _make_post_event(
+        {
+            "title": "",
+            "content": [
+                [
+                    {"tag": "at", "user_id": "@_user_1", "user_name": "DeerFlow", "style": []},
+                    {"tag": "text", "text": "please ask", "style": []},
+                    {"tag": "at", "user_id": "@_user_2", "user_name": "Alice", "style": []},
+                    {"tag": "text", "text": "to review", "style": []},
+                ]
+            ],
+        }
+    )
+    text = _make_post_event({"text": "@_user_1 please ask @_user_2 to review"})
+
+    parsed_post = channel._parse_message_event(post)
+    parsed_text = channel._parse_message_event(text)
+
+    assert parsed_post is not None and parsed_text is not None
+    assert parsed_post.text == "@_user_1 please ask @_user_2 to review"
+    assert parsed_post.text == parsed_text.text
+
+    mention_only = channel._parse_message_event(_make_post_event({"content": [[{"tag": "at", "user_id": "@_user_2", "user_name": "Alice", "style": []}]]}))
+    assert mention_only is not None
+    assert mention_only.text == "@_user_2"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("code", ["bind-code", None])
 async def test_feishu_post_connect_reads_only_the_caption(monkeypatch, code):
@@ -1404,7 +1471,7 @@ async def test_feishu_post_goal_parses_caption_before_loading_files(tmp_path, mo
     monkeypatch.setattr(channel, "_schedule_prepare_inbound", schedule)
     event = _make_post_event(
         {
-            "content": [[{"tag": "at", "text": "@_user_1"}, {"tag": "text", "text": f"/goal {argument}"}]],
+            "content": [[{"tag": "at", "user_id": "@_user_1", "user_name": "DeerFlow", "style": []}, {"tag": "text", "text": f"/goal {argument}"}]],
             "files": [{"file_key": "file_a"}, {"file_key": "file_b"}],
         }
     )
@@ -1629,6 +1696,89 @@ def test_feishu_post_ignores_non_list_files_field():
         assert kwargs["text"] == "先看文字"
         assert kwargs["files"] == []
         assert feishu_module._POST_FILES_COUNT_METADATA_KEY not in kwargs["metadata"]
+
+
+def test_feishu_post_preserves_title_before_body_paragraphs():
+    """Rich-text posts carry a top-level ``title`` that must not be dropped."""
+    channel = FeishuChannel(MessageBus(), {"app_id": "test", "app_secret": "test"})
+    event = _make_post_event(
+        {
+            "title": "  Q4 复盘要点  ",
+            "content": [
+                [{"tag": "text", "text": "帮我总结三个风险点", "style": []}],
+                [{"tag": "text", "text": "重点看转化率", "style": []}],
+            ],
+        }
+    )
+
+    with pytest.MonkeyPatch.context() as m:
+        mock_make_inbound = MagicMock()
+        m.setattr(channel, "_make_inbound", mock_make_inbound)
+        channel._on_message(event)
+
+    mock_make_inbound.assert_called_once()
+    assert mock_make_inbound.call_args[1]["text"] == "Q4 复盘要点\n\n帮我总结三个风险点\n\n重点看转化率"
+
+
+def test_feishu_post_title_only_message_is_not_dropped():
+    """A rich-text post with only a title and empty body paragraphs must still be delivered."""
+    channel = FeishuChannel(MessageBus(), {"app_id": "test", "app_secret": "test"})
+    event = _make_post_event(
+        {
+            "title": "帮我看下今天的告警",
+            "content": [[]],
+        }
+    )
+
+    with pytest.MonkeyPatch.context() as m:
+        mock_make_inbound = MagicMock()
+        m.setattr(channel, "_make_inbound", mock_make_inbound)
+        channel._on_message(event)
+
+    mock_make_inbound.assert_called_once()
+    assert mock_make_inbound.call_args[1]["text"] == "帮我看下今天的告警"
+
+
+@pytest.mark.parametrize("bad_title", ["", "   \n\t  ", None, 123, ["title"]])
+def test_feishu_post_ignores_blank_or_non_string_title(bad_title):
+    """Blank or non-string ``title`` values must be ignored without breaking parsing."""
+    channel = FeishuChannel(MessageBus(), {"app_id": "test", "app_secret": "test"})
+    event = _make_post_event(
+        {
+            "title": bad_title,
+            "content": [[{"tag": "text", "text": "正文内容", "style": []}]],
+        }
+    )
+
+    with pytest.MonkeyPatch.context() as m:
+        mock_make_inbound = MagicMock()
+        m.setattr(channel, "_make_inbound", mock_make_inbound)
+        channel._on_message(event)
+
+    mock_make_inbound.assert_called_once()
+    assert mock_make_inbound.call_args[1]["text"] == "正文内容"
+
+
+def test_feishu_post_title_with_top_level_files_keeps_placeholders_after_body():
+    """Preserving ``title`` keeps top-level file placeholder replacement intact."""
+    channel = FeishuChannel(MessageBus(), {"app_id": "test", "app_secret": "test"})
+    event = _make_post_event(
+        {
+            "title": "请汇总附件",
+            "content": [],
+            "files": [{"file_key": "file_top", "file_name": "report.csv", "is_folder": False}],
+        }
+    )
+
+    with pytest.MonkeyPatch.context() as m:
+        mock_make_inbound = MagicMock()
+        m.setattr(channel, "_make_inbound", mock_make_inbound)
+        channel._on_message(event)
+
+    kwargs = mock_make_inbound.call_args[1]
+    assert kwargs["text"] == "请汇总附件\n\n[file]"
+    assert kwargs["files"] == [{"file_key": "file_top"}]
+    assert kwargs["metadata"][feishu_module._POST_FILES_COUNT_METADATA_KEY] == 1
 
 
 def _make_text_event(
@@ -2109,3 +2259,43 @@ def test_feishu_leading_mention_before_chat_keeps_mention():
         mock_make_inbound.assert_called_once()
         assert mock_make_inbound.call_args[1]["msg_type"].value == "chat"
         assert mock_make_inbound.call_args[1]["text"] == "@_user_1 please summarise this"
+
+
+@pytest.mark.parametrize(
+    ("coordination_enabled", "text", "msg_type", "expected_text"),
+    [
+        (True, "@_user_1 /task Summarize notes", InboundMessageType.CHAT, "@_user_1 /task Summarize notes"),
+        (True, "@_user_1 /task start Write a report", InboundMessageType.COMMAND, "/task start Write a report"),
+        (False, "@_user_1 /task start Write a report", InboundMessageType.CHAT, "@_user_1 /task start Write a report"),
+    ],
+)
+def test_feishu_task_routing_preserves_chat_mentions(monkeypatch, coordination_enabled, text, msg_type, expected_text):
+    bus = MessageBus()
+    bus.coordination_tasks_enabled = coordination_enabled
+    channel = FeishuChannel(bus, {})
+    event = _make_text_event(text)
+    event.event.message.chat_type = "group"
+    schedule = MagicMock()
+    monkeypatch.setattr(channel, "_schedule_prepare_inbound", schedule)
+
+    channel._on_message(event)
+
+    schedule.assert_called_once()
+    _, inbound = schedule.call_args.args
+    assert inbound.msg_type == msg_type
+    assert inbound.text == expected_text
+
+
+@pytest.mark.parametrize("bus_factory", [MagicMock, SimpleNamespace])
+def test_feishu_task_start_stays_chat_on_bus_without_capability(monkeypatch, bus_factory):
+    channel = FeishuChannel(bus_factory(), {})
+    text = "/task start Write a report"
+    schedule = MagicMock()
+    monkeypatch.setattr(channel, "_schedule_prepare_inbound", schedule)
+
+    channel._on_message(_make_text_event(text))
+
+    schedule.assert_called_once()
+    _, inbound = schedule.call_args.args
+    assert inbound.msg_type == InboundMessageType.CHAT
+    assert inbound.text == text

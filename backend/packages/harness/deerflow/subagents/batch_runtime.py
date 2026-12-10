@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from typing import Any, NotRequired, Protocol, TypedDict
 
 BATCH_CONTINUATION_NAMESPACE = "native-subagent-batches"
+BATCH_SUBMISSION_KEY_PREFIX = "batch-v1:"
+BATCH_SUBMISSION_DIGEST_KEY = "_submission_digest"
 
 
 def batch_continuation_key(batch_id: str) -> str:
@@ -39,6 +41,17 @@ class BatchSubmitRequest:
 
 
 class SubagentBatchSubmitter(Protocol):
+    """Durable batch backend used by the batch tools.
+
+    Optional attributes: ``accepts_continuation_authority`` (bool),
+    ``max_items_per_batch`` (int) and ``has_submission`` (async, keyword
+    arguments ``user_id``, ``thread_id``, ``submission_key``). With the limit,
+    ``batch_task`` rejects an ``item_template`` whose count exceeds it before
+    building any item, unless ``has_submission`` reports that the same model
+    call already created a batch: that replay is built and submitted, so the
+    digest check returns the original batch or a conflict.
+    """
+
     async def submit(self, request: BatchSubmitRequest) -> dict[str, Any]: ...
 
     async def get_batch(self, *, batch_id: str, user_id: str) -> dict[str, Any] | None: ...

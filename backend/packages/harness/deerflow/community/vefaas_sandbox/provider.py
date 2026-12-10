@@ -24,6 +24,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -163,6 +164,7 @@ VEFAAS_EXTRA_CONFIG_KEYS = frozenset(
         "max_snapshots_per_sandbox",
         "precache_images",
         "precache_on_startup",
+        "command",
     }
 )
 _TOS_MOUNT_KEYS = frozenset({"enabled", "bucket", "prefix", "local_mount_path", "read_only", "endpoint"})
@@ -497,6 +499,19 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             DEFAULT_COMMAND_TIMEOUT,
         )
 
+        raw_command = opt("command")
+        if raw_command is None:
+            command = None
+        elif isinstance(raw_command, str) and raw_command.strip():
+            command = raw_command.strip()
+        else:
+            raise ValueError("sandbox.command must be a non-empty string")
+
+        image = getattr(sandbox_config, "image", None)
+        port = getattr(sandbox_config, "port", None)
+        if (command or image) and port is None:
+            raise ValueError("sandbox.port is required when sandbox.vefaas.command or sandbox.image is set (veFaaS CreateSandbox requires InstanceImageInfo.Port whenever InstanceImageInfo is supplied)")
+
         return {
             "region": region,
             "endpoint": endpoint,
@@ -513,8 +528,9 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             "ready_timeout": self._positive_float("ready_timeout", opt("ready_timeout"), DEFAULT_READY_TIMEOUT),
             "request_timeout": self._positive_float("request_timeout", opt("request_timeout"), DEFAULT_REQUEST_TIMEOUT),
             "allow_insecure_http": allow_insecure_http,
-            "image": getattr(sandbox_config, "image", None),
-            "port": getattr(sandbox_config, "port", None),
+            "image": image,
+            "port": port,
+            "command": command,
             "tos_mount": tos_mount_cfg,
             "metadata": dict(raw_metadata),
             "snapshot_id": snapshot_id,
@@ -1773,12 +1789,14 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         metadata = self._scoped_metadata(sandbox_id)
 
         image_info: dict[str, Any] | None = None
-        if self._config["image"] or self._config["port"]:
+        if self._config["image"] or self._config["port"] or self._config["command"]:
             image_info = {}
             if self._config["image"]:
                 image_info["Image"] = self._config["image"]
             if self._config["port"]:
                 image_info["Port"] = self._config["port"]
+            if self._config["command"]:
+                image_info["Command"] = self._config["command"]
 
         tos_mount_config = self._build_tos_mount_config(sandbox_id)
         auto_pause_config: dict[str, Any] | None = None
@@ -2593,6 +2611,7 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         *,
         dest_root: str,
         replace: tuple[str, ...] = (),
+        read_only: bool = False,
     ) -> bool:
         budget = _UploadBudget(max_files=_MAX_UPLOAD_FILES, max_bytes=_MAX_UPLOAD_BYTES)
         complete = True
@@ -2625,7 +2644,12 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             staging_dir = f"{dest_root}/.vefaas-stage-{token}"
             quoted_stage = shlex.quote(staging_dir)
             stage_dirs = " ".join(shlex.quote(f"{staging_dir}/{name}") for name in replace)
-            swap_steps = " ".join(f"rm -rf -- {shlex.quote(f'{dest_root}/{name}')}; mv -- {shlex.quote(f'{staging_dir}/{name}')} {shlex.quote(f'{dest_root}/{name}')};" for name in replace)
+            swap_steps = " ".join(
+                (f"chmod -R -- u+w {shlex.quote(f'{dest_root}/{name}')} 2>/dev/null || true; " if read_only else "")
+                + f"rm -rf -- {shlex.quote(f'{dest_root}/{name}')}; mv -- {shlex.quote(f'{staging_dir}/{name}')} {shlex.quote(f'{dest_root}/{name}')};"
+                + (f" chmod -R -- a-w {shlex.quote(f'{dest_root}/{name}')};" if read_only else "")
+                for name in replace
+            )
             script = (
                 f"set +e; ( set -e; trap 'rm -rf -- {quoted_tar} {quoted_stage}' EXIT; "
                 f"if [ -L {quoted_root} ]; then echo 'Refusing symlinked destination' >&2; exit 2; fi; "
@@ -2634,12 +2658,15 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                 f"{swap_steps} echo UPLOAD_OK )"
             )
         else:
+            unlock_root = f"chmod -R -- u+w {quoted_root} 2>/dev/null || true; " if read_only else ""
+            lock_root = f"chmod -R -- a-w {quoted_root}; " if read_only else ""
             script = (
                 f"set +e; ( set -e; trap 'rm -f -- {quoted_tar}' EXIT; "
                 f"if [ -L {quoted_root} ]; then echo 'Refusing symlinked destination' >&2; exit 2; fi; "
                 f"mkdir -p -- {quoted_root}; "
+                f"{unlock_root}"
                 f"tar -xzf {quoted_tar} -C {quoted_root} --no-same-owner; "
-                f"echo UPLOAD_OK )"
+                f"{lock_root}echo UPLOAD_OK )"
             )
         output = sandbox.execute_command(script)
         if "UPLOAD_OK" not in output:
@@ -2698,6 +2725,7 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             sources,
             dest_root=self._config["skills_container_path"],
             replace=SKILL_CATEGORIES,
+            read_only=True,
         ):
             raise RuntimeError("Skills projection exceeds the veFaaS upload limit")
 
@@ -3099,6 +3127,36 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             raise ValueError("Unsafe output path")
         return tuple(parts)
 
+    @staticmethod
+    def _output_name_key(name: str) -> str:
+        return unicodedata.normalize("NFC", name.casefold())
+
+    @classmethod
+    def _ambiguous_output_paths(cls, remote_paths: list[str]) -> set[str]:
+        # The sandbox filesystem is case-sensitive but the mirroring host may not
+        # be, so two names that differ only by case or Unicode normalization
+        # collide on it. Component IDs keep this preflight linear in the bounded
+        # listing size, even for deeply nested names, and a directory alias
+        # rejects all children. Mirrors OpenSandbox and boxd.
+        components: dict[tuple[int, str], tuple[str, int]] = {}
+        ambiguous: set[int] = set()
+        path_nodes: dict[str, list[int]] = {}
+        for remote_path in remote_paths:
+            try:
+                parts = cls._output_parts(remote_path)
+            except ValueError:
+                continue
+            parent = 0
+            nodes = path_nodes.setdefault(remote_path, [])
+            for part in parts:
+                key = (parent, cls._output_name_key(part))
+                spelling, node = components.setdefault(key, (part, len(components) + 1))
+                if spelling != part:
+                    ambiguous.add(node)
+                nodes.append(node)
+                parent = node
+        return {path for path, nodes in path_nodes.items() if ambiguous.intersection(nodes)}
+
     @classmethod
     def _output_destination(cls, root: Path, remote_path: str) -> Path:
         parts = cls._output_parts(remote_path)
@@ -3106,6 +3164,16 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         for component in reversed((target, *target.parents)):
             if component.is_symlink() or component.is_junction():
                 raise ValueError("Symlinked output destination")
+        # A same-key spelling already in an existing directory must never be
+        # overwritten by this mirror: the staged file is discarded instead.
+        parent = root
+        for part in parts:
+            if parent.is_dir():
+                key = cls._output_name_key(part)
+                with os.scandir(parent) as entries:
+                    if any(entry.name != part and cls._output_name_key(entry.name) == key for entry in entries):
+                        raise ValueError("Output destination aliases an existing path")
+            parent = parent / part
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.exists() and not stat.S_ISREG(target.stat().st_mode):
             raise ValueError("Output destination is not a regular file")
@@ -3120,11 +3188,18 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         if not listing or len(listing.encode("utf-8", errors="ignore")) > _MAX_SYNC_LISTING_BYTES:
             return
         remote_paths = [line.strip() for line in listing.splitlines() if line.strip().startswith(f"{OUTPUTS_ROOT}/")]
+        # The preflight covers the whole listing, including records beyond the
+        # transfer caps below: publishing the first of two aliases would expose
+        # its bytes through both artifact URLs.
+        ambiguous_paths = self._ambiguous_output_paths(remote_paths)
         deadline = time.monotonic() + _SYNC_DEADLINE_SECONDS
         total = 0
         for index, remote_path in enumerate(remote_paths):
             if index >= _MAX_SYNC_FILES or total >= _MAX_SYNC_TOTAL_BYTES or time.monotonic() >= deadline:
                 break
+            if remote_path in ambiguous_paths:
+                logger.warning("Skipping ambiguous veFaaS output %r", remote_path)
+                continue
             staged: Path | None = None
             try:
                 target = self._output_destination(root, remote_path)

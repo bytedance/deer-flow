@@ -15,8 +15,11 @@ export interface ChannelProvider {
   enabled: boolean;
   configured: boolean;
   connectable?: boolean;
+  /** Auth-disabled local runtimes receive messages without personal binding. */
+  personal_binding_enabled?: boolean;
   unavailable_reason?: string | null;
   auth_mode: string;
+  setup_mode?: "credentials" | "wechat_qr";
   connection_status: string;
   credential_fields: ChannelCredentialField[];
   credential_values?: ChannelRuntimeConfigValues;
@@ -54,8 +57,14 @@ export interface ChannelConnectResponse {
   mode: string;
   url?: string | null;
   code: string;
+  /** A non-secret receipt for this code. Older Gateways omit it. */
+  attempt_id?: string;
   instruction: string;
   expires_in: number;
+}
+
+export interface ChannelConnectStatus {
+  connection_id: string | null;
 }
 
 export type WechatQRLoginSession = {

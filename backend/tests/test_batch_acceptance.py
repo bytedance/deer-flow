@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
+from langchain_core.messages import AIMessage
 
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.paths import Paths
@@ -111,7 +112,8 @@ async def test_tool_preserves_per_item_criteria_and_legacy_shape(env, monkeypatc
         lambda *args, **kwargs: SubagentConfig(name="general-purpose", description="Worker", prompt_overlay=PromptOverlay(prepend="First", append="Last")),
     )
     tools = {tool.name: tool for tool in bind_batch_tools(env.service)}
-    runtime = SimpleNamespace(state={}, context={"thread_id": "thread-1", "user_id": "user-1"}, config={"metadata": {}})
+    dispatch = AIMessage(content="", id="batch-dispatch", tool_calls=[{"name": "batch_task", "id": "c1", "args": {}}])
+    runtime = SimpleNamespace(state={"messages": [dispatch]}, context={"thread_id": "thread-1", "user_id": "user-1"}, config={"metadata": {}})
     command = await tools["batch_task"].coroutine(
         runtime=runtime, title="Batch", items=[BatchTaskItem(key="one", prompt="p", acceptance_criteria=["file:../outputs/report.md exists"]), BatchTaskItem(key="two", prompt="q")], subagent_type="general-purpose", tool_call_id="c1"
     )
@@ -169,6 +171,37 @@ async def test_json_criterion_survives_batch_execution_and_storage(env):
     leaf = item["acceptance_verdict"]["leaves"][0]
     assert (leaf["family"], leaf["checked"], leaf["holds"]) == ("file_json_valid", True, False)
     assert item["attempt"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("content", "holds"), [(b'{"summary":null,"expectations":[]}', True), (b"{}", False)])
+async def test_json_keys_criterion_survives_batch_execution_and_storage(env, content, holds):
+    output = env.paths.sandbox_outputs_dir("thread-1", user_id="user-1") / "report.json"
+    output.write_bytes(content)
+    batch = await _submit(env, ['file:../outputs/report.json json-keys:["summary","expectations"]'])
+    await _execute(env)
+    item = (await env.repo.list_items(batch["id"], user_id="user-1"))[0]
+    assert item["status"] == "succeeded"
+    leaf = item["acceptance_verdict"]["leaves"][0]
+    assert (leaf["family"], leaf["checked"], leaf["holds"]) == ("file_json_keys", True, holds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("content", "holds"), [(b"# Summary\n## Risks\n", True), (b"# Summary\n", False)])
+async def test_markdown_headings_criterion_survives_batch_execution_and_storage(env, content, holds):
+    output = env.paths.sandbox_outputs_dir("thread-1", user_id="user-1") / "report.md"
+    output.write_bytes(content)
+    criterion = 'file:../outputs/report.md markdown-headings:["Summary","Risks"]'
+    batch = await _submit(env, [criterion])
+    await _execute(env)
+    repo = SubagentBatchRepository(get_session_factory())
+    item = (await repo.list_items(batch["id"], user_id="user-1"))[0]
+    assert item["status"] == "succeeded"
+    assert item["attempt"] == 1
+    assert item["acceptance_criteria"] == [criterion]
+    assert item["acceptance_verdict"]["all_hold"] is holds
+    leaf = item["acceptance_verdict"]["leaves"][0]
+    assert (leaf["family"], leaf["checked"], leaf["holds"]) == ("file_markdown_headings", True, holds)
 
 
 @pytest.mark.asyncio

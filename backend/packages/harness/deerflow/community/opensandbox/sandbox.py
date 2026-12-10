@@ -15,11 +15,12 @@ from typing import TYPE_CHECKING, Any
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.sandbox.download import DEFAULT_DOWNLOAD_LIMIT as _MAX_DOWNLOAD_SIZE
 from deerflow.sandbox.download import download_limit, read_download_stream
+from deerflow.sandbox.read_failure import ReadFailureText
 from deerflow.sandbox.read_file_contract import split_file_lines
 from deerflow.sandbox.remote_list_dir import parse_remote_list_dir_output, remote_list_dir_command
 from deerflow.sandbox.remote_search import parse_remote_search_output, remote_search_command
 from deerflow.sandbox.sandbox import Sandbox, _validate_extra_env
-from deerflow.sandbox.search import GrepMatch, path_matches, should_ignore_path_under_root, truncate_line
+from deerflow.sandbox.search import GrepMatch, is_user_data_path, path_matches, should_ignore_path_under_root, truncate_line
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -120,6 +121,7 @@ class OpenSandboxSandbox(Sandbox):
     #: survives into the next command.
     persistent_shell_sessions = False
     artifact_root = "/mnt/user-data"
+    marks_read_failures = True
 
     def __init__(
         self,
@@ -150,6 +152,9 @@ class OpenSandboxSandbox(Sandbox):
         self._operation_lock = threading.Lock()
         self._append_lock = threading.Lock()
         self._closed = False
+        # Signature of the thread skill view last installed here (the
+        # projection's view_signature), or None for any other or no view.
+        self.skill_view_signature: str | None = None
 
     @property
     def remote_id(self) -> str:
@@ -312,7 +317,7 @@ class OpenSandboxSandbox(Sandbox):
             raise
         except Exception as exc:
             logger.error("Failed to read OpenSandbox file %s: %s", resolved, exc)
-            return f"Error: {exc}"
+            return ReadFailureText(f"Error: {exc}")
         if start_line is None and end_line is None:
             return content or ""
         lines = split_file_lines(content or "")
@@ -383,7 +388,8 @@ class OpenSandboxSandbox(Sandbox):
         if depth < 0:
             raise ValueError("max_depth must be non-negative")
         resolved = self._resolve_path(path)
-        execution = self._run(remote_list_dir_command(resolved, depth))
+        user_data = is_user_data_path(resolved)
+        execution = self._run(remote_list_dir_command(resolved, depth, user_data=user_data))
         error = getattr(execution, "error", None)
         if error is not None:
             detail = f"{getattr(error, 'name', type(error).__name__)}: {getattr(error, 'value', error)}"
@@ -392,6 +398,7 @@ class OpenSandboxSandbox(Sandbox):
             execution_stdout(execution),
             resolved,
             pipeline_exit_code=getattr(execution, "exit_code", None),
+            user_data=user_data,
         )
 
     def glob(self, path: str, pattern: str, *, include_dirs: bool = False, max_results: int = 200) -> tuple[list[str], bool]:
@@ -410,10 +417,11 @@ class OpenSandboxSandbox(Sandbox):
         matches: list[str] = []
         root = resolved.rstrip("/") or "/"
         root_prefix = root if root == "/" else f"{root}/"
+        user_data = is_user_data_path(root)
         # Records are LF-delimited; other splitlines() boundaries can be path characters.
         for entry in output.text.split("\n"):
             # Do NOT strip: trailing whitespace can be part of the filename.
-            if not entry or (entry != root and not entry.startswith(root_prefix)) or should_ignore_path_under_root(entry, root):
+            if not entry or (entry != root and not entry.startswith(root_prefix)) or should_ignore_path_under_root(entry, root, glob=pattern, user_data=user_data):
                 continue
             relative = entry[len(root) :].lstrip("/")
             if relative and path_matches(pattern, relative):
@@ -464,6 +472,7 @@ class OpenSandboxSandbox(Sandbox):
 
         root = resolved.rstrip("/") or "/"
         root_prefix = root if root == "/" else f"{root}/"
+        user_data = is_user_data_path(root)
         matches: list[GrepMatch] = []
         seen_positions: set[tuple[str, int]] = set()
         # Keep non-LF separators inside filenames and matched text intact.
@@ -473,7 +482,7 @@ class OpenSandboxSandbox(Sandbox):
                 line_number = int(line_number_text)
             except ValueError:
                 continue
-            if should_ignore_path_under_root(file_path, root):
+            if should_ignore_path_under_root(file_path, root, glob=glob, user_data=user_data):
                 continue
             if glob is not None:
                 if file_path != root and not file_path.startswith(root_prefix):

@@ -11,6 +11,7 @@ import pytest
 from _router_auth_helpers import call_unwrapped, make_authed_test_app
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from support.run_start import reporting_reuse
 
 from app.gateway import services
 from app.gateway.auth.models import User
@@ -49,6 +50,8 @@ def _make_client(monkeypatch, user: User, admissions: dict[str, RunRecord]) -> T
         return record
 
     monkeypatch.setattr(thread_runs, "start_run", fake_start_run)
+
+    monkeypatch.setattr(thread_runs, "start_run_reporting_reuse", reporting_reuse(fake_start_run))
     app = make_authed_test_app(user_factory=lambda: user)
     app.include_router(thread_runs.router)
     app.state.stream_bridge = MagicMock(stream_exists=AsyncMock(return_value=False))
@@ -215,12 +218,13 @@ def test_wait_reused_store_only_run_does_not_return_stale_checkpoint(monkeypatch
         return _StaleSnapshot()
 
     monkeypatch.setattr(thread_runs, "start_run", fake_start_run)
+
+    monkeypatch.setattr(thread_runs, "start_run_reporting_reuse", reporting_reuse(fake_start_run))
     monkeypatch.setattr(
         services,
         "build_checkpoint_state_accessor",
         lambda *args, **kwargs: (SimpleNamespace(aget=fake_aget), {}),
     )
-    monkeypatch.setattr(thread_runs, "serialize_channel_values_for_api", lambda values: values)
 
     app = make_authed_test_app(user_factory=lambda: _user("alice@example.com"))
     app.include_router(thread_runs.router)
@@ -262,12 +266,13 @@ def test_wait_reused_completed_run_does_not_return_later_checkpoint(monkeypatch)
         )
 
     monkeypatch.setattr(thread_runs, "start_run", fake_start_run)
+
+    monkeypatch.setattr(thread_runs, "start_run_reporting_reuse", reporting_reuse(fake_start_run))
     monkeypatch.setattr(
         services,
         "build_checkpoint_state_accessor",
         lambda *args, **kwargs: (SimpleNamespace(aget=fake_aget), {}),
     )
-    monkeypatch.setattr(thread_runs, "serialize_channel_values_for_api", lambda values: values)
 
     app = make_authed_test_app(user_factory=lambda: _user("alice@example.com"))
     app.include_router(thread_runs.router)
@@ -294,6 +299,7 @@ async def test_wait_original_request_keeps_checkpoint_when_retry_overlaps():
     bridge = MemoryStreamBridge()
     record = RunRecord(
         run_id="run-a",
+        final_checkpoint_id="cp-a",
         thread_id="thread-1",
         assistant_id=None,
         status=RunStatus.running,
@@ -304,6 +310,7 @@ async def test_wait_original_request_keeps_checkpoint_when_retry_overlaps():
     record.task = asyncio.create_task(asyncio.Event().wait())
     snapshot = SimpleNamespace(
         config={"configurable": {"checkpoint_id": "cp-a"}},
+        metadata={"step": 1},
         values={"messages": [{"type": "ai", "content": "FIRST_RUN_RESULT"}]},
     )
     request = SimpleNamespace(headers={}, is_disconnected=AsyncMock(return_value=False))
@@ -318,6 +325,7 @@ async def test_wait_original_request_keeps_checkpoint_when_retry_overlaps():
 
     with (
         patch.object(thread_runs, "start_run", fake_start_run),
+        patch.object(thread_runs, "start_run_reporting_reuse", reporting_reuse(fake_start_run)),
         patch.object(thread_runs, "get_stream_bridge", return_value=bridge),
         patch.object(thread_runs, "get_run_manager", return_value=MagicMock()),
         patch.object(
@@ -325,7 +333,6 @@ async def test_wait_original_request_keeps_checkpoint_when_retry_overlaps():
             "build_checkpoint_state_accessor",
             lambda *args, **kwargs: (SimpleNamespace(aget=fake_aget), {}),
         ),
-        patch.object(thread_runs, "serialize_channel_values_for_api", lambda values: values),
     ):
         wait_task = asyncio.create_task(
             call_unwrapped(
@@ -384,6 +391,7 @@ async def test_wait_peer_refreshes_status_after_owner_completes():
 
     with (
         patch.object(thread_runs, "start_run", fake_start_run),
+        patch.object(thread_runs, "start_run_reporting_reuse", reporting_reuse(fake_start_run)),
         patch.object(thread_runs, "get_stream_bridge", return_value=bridge),
         patch.object(thread_runs, "get_run_manager", return_value=peer),
         patch.object(
@@ -450,7 +458,7 @@ def test_stream_reused_store_only_running_run_returns_409(monkeypatch):
             idempotency_reused=True,
         )
 
-    monkeypatch.setattr(thread_runs, "start_run", fake_start_run)
+    monkeypatch.setattr(thread_runs, "start_run_reporting_reuse", reporting_reuse(fake_start_run))
 
     app = make_authed_test_app(user_factory=lambda: _user("alice@example.com"))
     app.include_router(thread_runs.router)
@@ -731,6 +739,46 @@ async def test_start_run_reuses_store_backed_running_row_without_attaching_worke
     assert record.store_only is True
     assert record.task is None
     assert attached is False
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("retry_worker", ["same", "peer"])
+async def test_start_run_reports_only_the_admitting_request_as_creator(_stub_app_config, retry_worker):
+    """A same-key retry is never the creator, and it cannot demote the request that was.
+
+    A same-worker retry receives the creator's own cached record and sets its
+    sticky ``idempotency_reused`` flag; a peer retry receives a store-only handle.
+    """
+    from app.gateway.services import start_run_reporting_reuse
+
+    input_payload = {"messages": [{"role": "user", "content": "hello"}]}
+    store = MemoryRunStore()
+    owner = RunManager(store=store, worker_id="worker-a")
+    retrier = owner if retry_worker == "same" else RunManager(store=store, worker_id="worker-b")
+
+    async def fake_run_agent(*args, **kwargs):
+        del args, kwargs
+        await asyncio.Event().wait()
+
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+        patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
+    ):
+        first = await start_run_reporting_reuse(RunCreateRequest(input=input_payload), "thread-1", _make_start_run_request(owner), idempotency_key="http-run:same")
+        try:
+            retry = await start_run_reporting_reuse(RunCreateRequest(input=input_payload), "thread-1", _make_start_run_request(retrier), idempotency_key="http-run:same")
+
+            assert (first.created, first.reused) == (True, False)
+            assert (retry.created, retry.reused) == (False, True)
+            assert retry.record.run_id == first.record.run_id
+            assert (retry.record is first.record) is (retry_worker == "same")
+            assert retry.record.store_only is (retry_worker == "peer")
+            assert retry.record.task is None or retry.record.task is first.record.task
+            # The shared flag now reads True on the creator's record too.
+            assert first.record.idempotency_reused is (retry_worker == "same")
+        finally:
+            first.record.task.cancel()
+            await asyncio.gather(first.record.task, return_exceptions=True)
 
 
 @pytest.mark.anyio
@@ -2083,12 +2131,13 @@ async def test_wait_retry_after_later_run_does_not_return_later_checkpoint(monke
         )
 
     monkeypatch.setattr(thread_runs, "start_run", fake_start_run)
+
+    monkeypatch.setattr(thread_runs, "start_run_reporting_reuse", reporting_reuse(fake_start_run))
     monkeypatch.setattr(
         services,
         "build_checkpoint_state_accessor",
         lambda *args, **kwargs: (SimpleNamespace(aget=fake_aget), {}),
     )
-    monkeypatch.setattr(thread_runs, "serialize_channel_values_for_api", lambda values: values)
 
     app = make_authed_test_app(user_factory=lambda: _user("alice@example.com"))
     app.include_router(thread_runs.router)

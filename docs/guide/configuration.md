@@ -86,6 +86,12 @@ internal retry loops so middleware retries pass through request admission again.
 Middleware retries also cover HTTP 529 overload responses.
 A warning identifies `retry_max_attempts` values overridden by admission.
 
+In `make setup`, **Google Gemini** uses the native Gemini SDK. Press Enter at
+the model prompt to use `gemini-3.8-flash` or enter a different Gemini model ID.
+The generated model profile uses `api_key: $GEMINI_API_KEY`. For Gemini 3.8
+Flash, DeerFlow omits sampling parameters and candidate count, and echoes
+Gemini's call ID with each tool result.
+
 For Google's official Gemini OpenAI-compatible endpoint, use the
 [Gemini reasoning profile](../../backend/docs/CONFIGURATION.md#gemini-via-googles-openai-compatible-endpoint).
 
@@ -219,6 +225,9 @@ fences, including unclosed fences, in complete and streamed replies.
    Optional per-model pricing must use one currency across all priced models.
    DeerFlow disables Console cost estimates when currencies are mixed rather
    than presenting an invalid aggregate.
+   When a provider reports a dated snapshot ID such as `gpt-4o-2024-08-06`,
+   Console prices it at the configured `gpt-4o` entry unless that snapshot has
+   its own pricing.
    For older runs without a per-model usage breakdown, Console attributes the
    recorded total and input token counts to the run's model.
 
@@ -329,6 +338,14 @@ fences, including unclosed fences, in complete and streamed replies.
        api_key: $OPPER_API_KEY
        base_url: https://api.opper.ai/v3/compat
 
+     - name: nvidia-nemotron-3.5-super-vl
+       display_name: Nemotron 3.5 Super VL 120B (NVIDIA NIM)
+       use: langchain_openai:ChatOpenAI
+       model: nvidia/nemotron-3.5-super-vl-120b-a12b
+       api_key: $NVIDIA_API_KEY
+       base_url: https://integrate.api.nvidia.com/v1
+       supports_vision: true
+
      - name: api-route-gpt-6.1-sol
        display_name: GPT 6.1 Sol (API Route)
        use: langchain_openai:ChatOpenAI
@@ -405,7 +422,13 @@ fences, including unclosed fences, in complete and streamed replies.
    - Codex honors `tool_choice` in `bind_tools` and direct calls: `auto`, `none`, `required`, or a function name/selection. `any` and `True` mean `required`; `None` and `False` keep the provider default. Per-call choices override the bound policy. Bound choices are validated when binding; direct calls and overrides are validated before HTTP. `required` needs at least one function tool, and named selections must match a supplied function. `auto` and `none` also work without tools.
    - Completed Codex responses still return their text and tool calls when token usage is null, omitted, or empty; usage metadata remains unavailable.
    - The Codex model provider returns completed responses without waiting for the SSE connection to close. Failed or incomplete responses report the provider's error or reason; partial output is not returned as a successful answer. Non-object error details are reported as text.
-   - `ClaudeChatModel` honors integer-second and HTTP-date `Retry-After` hints in its provider retry loop. Dates use UTC; past dates retry immediately, while invalid hints or delays beyond 24 hours retain local backoff.
+   - In its own retry loop, `ClaudeChatModel` prefers a valid `retry-after-ms`
+     hint in milliseconds, then checks `Retry-After` for seconds (including
+     fractional values) or an HTTP date. Dates use UTC, and past dates allow
+     immediate retry. The adapter uses local backoff if neither header gives a
+     usable delay of up to 24 hours. With `request_admission` enabled, LLM error
+     handling uses the first nonempty header in that order and falls back to
+     local backoff if the selected hint is unusable.
 
    - Claude Code accepts `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_CREDENTIALS_PATH`, or `~/.claude/.credentials.json`
    - `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR` accepts a UTF-8 token handoff and reuses it for later model instances in the same process. Undecodable handoffs are skipped so Claude Code can still try its override or default credentials file.
