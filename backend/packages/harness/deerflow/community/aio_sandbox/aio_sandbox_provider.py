@@ -438,6 +438,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             "port": sandbox_config.port or DEFAULT_PORT,
             "container_prefix": sandbox_config.container_prefix or DEFAULT_CONTAINER_PREFIX,
             "idle_timeout": idle_timeout if idle_timeout is not None else DEFAULT_IDLE_TIMEOUT,
+            "auto_restart": getattr(sandbox_config, "auto_restart", True),
             "command_timeout": command_timeout,
             "replicas": replicas if replicas is not None else DEFAULT_REPLICAS,
             "mounts": sandbox_config.mounts or [],
@@ -2141,11 +2142,57 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
 
     def _check_tracked_sandbox_alive(self, sandbox_id: str, info: SandboxInfo) -> bool | None:
         """Return whether a tracked sandbox appears alive, or None if unknown."""
+        auto_restart = self._config.get("auto_restart", True)
+        restricted = isinstance(self._backend, LocalContainerBackend) and self._backend.restricted_network_enabled
+        if not auto_restart and not restricted:
+            return True
         try:
+            if not auto_restart:
+                return self._backend.is_alive(info, check_liveness=False)
             return self._backend.is_alive(info)
-        except Exception as e:
-            logger.warning("Sandbox %s health check failed (%s)", sandbox_id, type(e).__name__)
+        except SandboxRecoveryDeferredError:
+            raise
+        except Exception as exc:
+            logger.warning("Sandbox %s health check failed (%s)", sandbox_id, type(exc).__name__)
+            if restricted:
+                raise SandboxPolicyReplacementDeferredError(sandbox_id, reason="has an unverified restricted network policy; retry shortly") from None
             return None
+
+    def check_cached_sandbox(self, ref: SandboxInstanceRef) -> bool:
+        """Check the exact scope-validated client before tool reuse."""
+        with self._lock:
+            key = self._active_sandbox_identity.get(ref.sandbox_id)
+        serializer = self._acquire_serializer.hold(key) if key is not None else contextlib.nullcontext()
+        with serializer:
+            return self._probe_cached_sandbox(ref, key)
+
+    async def check_cached_sandbox_async(self, ref: SandboxInstanceRef) -> bool:
+        """Wait for acquisition separately from the worker that probes health."""
+        with self._lock:
+            key = self._active_sandbox_identity.get(ref.sandbox_id)
+        serializer = self._acquire_serializer.hold_async(key) if key is not None else contextlib.nullcontext()
+        async with serializer:
+            return await _run_started_acquire_worker(self._acquire_worker_executor, self._probe_cached_sandbox, ref, key)
+
+    def _probe_cached_sandbox(self, ref: SandboxInstanceRef, key: tuple[str, str] | None) -> bool:
+        self._raise_if_shutting_down()
+        sandbox_id = ref.sandbox_id
+        with self._lock:
+            if self._active_sandbox_identity.get(sandbox_id) != key or self._being_torn_down_locally(sandbox_id):
+                return False
+            if self._sandboxes.get(sandbox_id) is not ref.sandbox:
+                return False
+            info = self._sandbox_infos.get(sandbox_id)
+            if info is not None and info.pending_recovery is not None:
+                return False
+        if info is not None and self._check_tracked_sandbox_alive(sandbox_id, info) is False:
+            # Let acquisition verify the generation and complete fenced
+            # teardown. Do not replace a failure reported during the probe.
+            with self._lock:
+                if self._sandboxes.get(sandbox_id) is ref.sandbox and self._sandbox_infos.get(sandbox_id) is info and info.pending_recovery is None:
+                    info.pending_recovery = PendingRecovery(SandboxFailureEvidence.SUSPECT)
+            return False
+        return self.get(sandbox_id) is ref.sandbox
 
     def _on_client_failure(self, sandbox: AioSandbox, evidence: SandboxFailureEvidence) -> None:
         self.report_failure(SandboxInstanceRef(sandbox.id, sandbox), evidence)
@@ -2173,8 +2220,12 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
     def _check_reusable_instance(self, info: SandboxInfo) -> tuple[bool, PendingRecovery | None]:
         with self._lock:
             observation = info.pending_recovery
+            teardown_started = info.recovery_teardown_started
         if observation is None:
-            if self._check_tracked_sandbox_alive(info.sandbox_id, info) is True:
+            alive = self._check_tracked_sandbox_alive(info.sandbox_id, info)
+            # An indeterminate provisioner status alone does not suspend a
+            # running client. A reported failure always needs verification.
+            if alive is True or (alive is None and isinstance(self._backend, RemoteSandboxBackend)):
                 return True, None
             with self._lock:
                 if info.pending_recovery is None:
@@ -2182,6 +2233,12 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 observation = info.pending_recovery
         if observation.retry_after > time.monotonic():
             raise SandboxRecoveryDeferredError(info.sandbox_id, "runtime health remains unverified")
+
+        if teardown_started:
+            # A partial DELETE can remove the Service before the Pod. Resume
+            # the fenced stop without requiring the Service-backed probe.
+            self._drop_unhealthy_sandbox(info.sandbox_id, "quarantined", expected_info=info, verified=observation)
+            return False, None
 
         if not self._claim_ownership(info.sandbox_id):
             self._defer_probe(info, "could not confirm sandbox ownership")
@@ -2280,8 +2337,10 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         if not self._claim_ownership(sandbox_id, for_destroy=True):
             self._defer_probe(info, "could not reserve the runtime for teardown")
         with self._held_teardown_lease(sandbox_id):
-            status = self._probe_instance(info)
-            remove_runtime = status == "stopped" or (status == "ready" and destroy_ready) or (status == "incompatible" and (destroy_ready or destroy_incompatible))
+            store = self._quarantine_store()
+            resuming_teardown = info.recovery_teardown_started and store.contains_generation(info)
+            status = "quarantined" if resuming_teardown else self._probe_instance(info)
+            remove_runtime = status in ("quarantined", "stopped") or (status == "ready" and destroy_ready) or (status == "incompatible" and (destroy_ready or destroy_incompatible))
             if not remove_runtime and status not in ("gone", "replaced"):
                 self._defer_probe(info, "runtime changed during teardown")
             if remove_runtime and not info.generation:
@@ -2296,11 +2355,20 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 # lease. Drain it before deleting or publishing a successor.
                 self._defer_probe(info, "the observed client still has outstanding work")
             if remove_runtime:
-                store = self._quarantine_store()
-                store.mark(info)
+                if not resuming_teardown:
+                    store.mark(info)
+                remote_generation = info.generation if isinstance(self._backend, RemoteSandboxBackend) else None
+                if remote_generation is not None:
+                    with self._lock:
+                        info.recovery_teardown_started = True
                 # Quarantine persists across failed stops and process restarts.
                 # A successful DELETE alone does not prove the runtime is gone.
-                if not self._complete_quarantined_teardown(sandbox_id, store, retire_replaced=True):
+                if not self._complete_quarantined_teardown(
+                    sandbox_id,
+                    store,
+                    retire_replaced=True,
+                    expected_remote_generation=remote_generation,
+                ):
                     self._backend.retire_replaced_instance(info)
             elif status == "gone":
                 self._backend.complete_absent_teardown(sandbox_id)
@@ -2748,7 +2816,14 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         info.requires_replacement = True
         self._quarantine_store().mark(info)
 
-    def _complete_quarantined_teardown(self, sandbox_id: str, store: SandboxQuarantine, *, retire_replaced: bool) -> bool:
+    def _complete_quarantined_teardown(
+        self,
+        sandbox_id: str,
+        store: SandboxQuarantine,
+        *,
+        retire_replaced: bool,
+        expected_remote_generation: str | None = None,
+    ) -> bool:
         """Retry under the caller's local reservation and ownership heartbeat."""
         if self._backend.is_absent(sandbox_id) is not True:
             inspect_runtime = getattr(self._backend, "inspect_runtime", None)
@@ -2758,6 +2833,8 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             if current is not None:
                 if not isinstance(current, SandboxInfo) or current.sandbox_id != sandbox_id:
                     raise RuntimeError(f"Runtime inspection returned invalid identity for sandbox {sandbox_id}")
+                if expected_remote_generation is not None and not current.generation:
+                    raise SandboxRecoveryDeferredError(sandbox_id, "could not verify the quarantined Pod's identity")
                 # A replacement can share the logical ID while its Service
                 # is still unavailable. Do not stop that unquarantined
                 # runtime; create can repair its endpoint and validate the
@@ -2766,7 +2843,8 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 # per Pod/container), so prune only those stale records —
                 # a full retire() would also wipe a fence a peer may have
                 # just written for this live generation.
-                if not store.contains(current):
+                generation_changed = expected_remote_generation is not None and current.generation != expected_remote_generation
+                if generation_changed or not store.contains(current):
                     if retire_replaced:
                         store.retire_replaced_generations(current)
                         with self._lock:
@@ -2775,10 +2853,17 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 # Inspection recovers runtime identity, but replacement
                 # cleanup must also remove its previous policy resources.
                 current.requires_replacement = True
-                self._destroy_discovered_instance(current)
+                if isinstance(self._backend, RemoteSandboxBackend):
+                    self._backend.destroy_generation(current)
+                else:
+                    self._destroy_discovered_instance(current)
             # DELETE acceptance cannot prove the Pod/container vanished.
             # Also recheck when it disappeared between our observations.
-            if self._backend.is_absent(sandbox_id) is not True:
+            if current is not None and expected_remote_generation is not None and isinstance(self._backend, RemoteSandboxBackend):
+                absent = self._backend.wait_for_pod_removal(sandbox_id)
+            else:
+                absent = self._backend.is_absent(sandbox_id)
+            if absent is not True:
                 raise SandboxPolicyReplacementDeferredError(
                     sandbox_id,
                     reason="is quarantined and its previous runtime is still present; the fence is retained",

@@ -6,6 +6,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -909,43 +910,99 @@ def test_is_alive_delegates_to_provisioner_is_alive(monkeypatch):
     assert alive is True
 
 
-def test_provisioner_is_alive_distinguishes_running_from_transitional_phase(monkeypatch):
+@pytest.mark.parametrize(
+    ("payload", "alive"),
+    [
+        ({"status": "Running"}, True),
+        ({"status": "Running", "sandbox_crash_looping": True}, False),
+        ({"status": "Unknown", "sandbox_crash_looping": True}, None),
+        ({"status": "Failed"}, False),
+        ({"status": "Succeeded"}, False),
+    ],
+)
+def test_provisioner_distinguishes_failed_and_indeterminate_health(monkeypatch, payload, alive):
     backend = RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: _StubResponse(payload=payload))
 
-    def mock_get_running(url: str, timeout: int, headers=None):
-        return _StubResponse(payload={"status": "Running"})
-
-    monkeypatch.setattr(requests, "get", mock_get_running)
-    assert backend._provisioner_is_alive("abc123") is True
-
-    def mock_get_pending(url: str, timeout: int, headers=None):
-        return _StubResponse(payload={"status": "Pending"})
-
-    monkeypatch.setattr(requests, "get", mock_get_pending)
-    with pytest.raises(RuntimeError, match="cannot confirm"):
-        backend._provisioner_is_alive("abc123")
+    assert backend._provisioner_is_alive("abc123") is alive
 
 
-def test_provisioner_is_alive_confirms_absence_after_service_404(monkeypatch):
+@pytest.mark.parametrize("phase", ["Pending", "Terminating"])
+def test_provisioner_defers_reuse_of_non_serving_pod(monkeypatch, phase):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: _StubResponse(payload={"status": phase}))
+    with pytest.raises(SandboxRecoveryDeferredError, match=phase.lower()):
+        backend.is_alive(SandboxInfo("abc123", "http://sandbox"))
+
+
+@pytest.mark.parametrize("status", [404, 409])
+def test_generation_delete_does_not_fall_back_to_name_only(monkeypatch, status):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    delete = Mock(return_value=_StubResponse(status_code=status))
+    monkeypatch.setattr(requests, "delete", delete)
+
+    with pytest.raises(SandboxRecoveryDeferredError):
+        backend.destroy_generation(SandboxInfo("abc123", "http://sandbox", container_id="pod-uid"))
+    delete.assert_called_once_with("http://provisioner:8002/api/sandboxes/abc123/recovery", params={"pod_uid": "pod-uid"}, headers=backend._auth_headers(), timeout=15)
+
+
+@pytest.mark.parametrize("pod_exists", [False, True], ids=["pod-missing", "service-missing"])
+def test_provisioner_verifies_pod_absence_after_status_404(monkeypatch, pod_exists):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
     def mock_get(url: str, timeout: int, headers=None):
         if url.endswith("/presence"):
-            return _StubResponse(payload={"sandbox_id": "abc123", "exists": False})
+            return _StubResponse(payload={"sandbox_id": "abc123", "exists": pod_exists})
         return _StubResponse(status_code=404)
 
     monkeypatch.setattr(requests, "get", mock_get)
-    assert backend._provisioner_is_alive("abc123") is False
+    if pod_exists:
+        with pytest.raises(SandboxRecoveryDeferredError, match="no ready Service"):
+            backend._provisioner_is_alive("abc123")
+    else:
+        assert backend._provisioner_is_alive("abc123") is False
+
+
+@pytest.mark.parametrize("absent", [False, True], ids=["still-present", "removed"])
+def test_wait_for_pod_removal_verifies_presence_across_polls(monkeypatch, absent):
+    from deerflow.community.aio_sandbox import remote_backend
+
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    presence = iter((False, absent))
+    monkeypatch.setattr(backend, "is_absent", lambda _id: next(presence))
+    time_values = iter((0.0, 0.0, 0.5))
+    sleep = Mock()
+    monkeypatch.setattr(remote_backend, "time", SimpleNamespace(monotonic=lambda: next(time_values), sleep=sleep))
+
+    assert backend.wait_for_pod_removal("abc123", timeout=0.5) is absent
+    sleep.assert_called_once_with(0.5)
 
 
 @pytest.mark.parametrize(
-    ("phase", "generation", "expected"),
-    [("Running", "uid", "ready"), ("Failed", "uid", "stopped"), ("Succeeded", "uid", "stopped"), ("Unknown", "uid", "unknown"), ("Terminating", "uid", "unknown"), ("Running", None, "unknown"), ("Failed", "successor", "replaced")],
+    ("phase", "generation", "crash_loop", "expected"),
+    [
+        ("Running", "uid", False, "ready"),
+        ("Running", "uid", True, "stopped"),
+        ("Running", "successor", True, "replaced"),
+        ("Failed", "uid", False, "stopped"),
+        ("Succeeded", "uid", False, "stopped"),
+        ("Unknown", "uid", True, "unknown"),
+        ("Terminating", "uid", False, "unknown"),
+        ("Running", None, False, "unknown"),
+        ("Failed", "successor", False, "replaced"),
+    ],
 )
-def test_probe_compares_pod_generation_and_phase_before_contacting_endpoint(monkeypatch, phase, generation, expected):
+def test_probe_compares_pod_generation_and_phase_before_contacting_endpoint(monkeypatch, phase, generation, crash_loop, expected):
     backend = RemoteSandboxBackend("http://provisioner")
     info = SandboxInfo("box", "http://sandbox", container_id="uid")
-    monkeypatch.setattr(requests, "get", lambda *a, **kw: _StubResponse(payload={"status": phase, "container_id": generation, "sandbox_url": info.sandbox_url, "sandbox_id": "box"}))
+    payload = {"status": phase, "container_id": generation, "sandbox_url": info.sandbox_url, "sandbox_id": "box", "sandbox_crash_looping": crash_loop}
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: _StubResponse(payload=payload))
     endpoint = Mock(return_value="ready")
     monkeypatch.setattr(remote_backend_mod, "probe_endpoint", endpoint)
     assert backend.probe_instance(info) == expected

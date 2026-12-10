@@ -1698,6 +1698,89 @@ def test_feishu_post_ignores_non_list_files_field():
         assert feishu_module._POST_FILES_COUNT_METADATA_KEY not in kwargs["metadata"]
 
 
+def test_feishu_post_preserves_title_before_body_paragraphs():
+    """Rich-text posts carry a top-level ``title`` that must not be dropped."""
+    channel = FeishuChannel(MessageBus(), {"app_id": "test", "app_secret": "test"})
+    event = _make_post_event(
+        {
+            "title": "  Q4 复盘要点  ",
+            "content": [
+                [{"tag": "text", "text": "帮我总结三个风险点", "style": []}],
+                [{"tag": "text", "text": "重点看转化率", "style": []}],
+            ],
+        }
+    )
+
+    with pytest.MonkeyPatch.context() as m:
+        mock_make_inbound = MagicMock()
+        m.setattr(channel, "_make_inbound", mock_make_inbound)
+        channel._on_message(event)
+
+    mock_make_inbound.assert_called_once()
+    assert mock_make_inbound.call_args[1]["text"] == "Q4 复盘要点\n\n帮我总结三个风险点\n\n重点看转化率"
+
+
+def test_feishu_post_title_only_message_is_not_dropped():
+    """A rich-text post with only a title and empty body paragraphs must still be delivered."""
+    channel = FeishuChannel(MessageBus(), {"app_id": "test", "app_secret": "test"})
+    event = _make_post_event(
+        {
+            "title": "帮我看下今天的告警",
+            "content": [[]],
+        }
+    )
+
+    with pytest.MonkeyPatch.context() as m:
+        mock_make_inbound = MagicMock()
+        m.setattr(channel, "_make_inbound", mock_make_inbound)
+        channel._on_message(event)
+
+    mock_make_inbound.assert_called_once()
+    assert mock_make_inbound.call_args[1]["text"] == "帮我看下今天的告警"
+
+
+@pytest.mark.parametrize("bad_title", ["", "   \n\t  ", None, 123, ["title"]])
+def test_feishu_post_ignores_blank_or_non_string_title(bad_title):
+    """Blank or non-string ``title`` values must be ignored without breaking parsing."""
+    channel = FeishuChannel(MessageBus(), {"app_id": "test", "app_secret": "test"})
+    event = _make_post_event(
+        {
+            "title": bad_title,
+            "content": [[{"tag": "text", "text": "正文内容", "style": []}]],
+        }
+    )
+
+    with pytest.MonkeyPatch.context() as m:
+        mock_make_inbound = MagicMock()
+        m.setattr(channel, "_make_inbound", mock_make_inbound)
+        channel._on_message(event)
+
+    mock_make_inbound.assert_called_once()
+    assert mock_make_inbound.call_args[1]["text"] == "正文内容"
+
+
+def test_feishu_post_title_with_top_level_files_keeps_placeholders_after_body():
+    """Preserving ``title`` keeps top-level file placeholder replacement intact."""
+    channel = FeishuChannel(MessageBus(), {"app_id": "test", "app_secret": "test"})
+    event = _make_post_event(
+        {
+            "title": "请汇总附件",
+            "content": [],
+            "files": [{"file_key": "file_top", "file_name": "report.csv", "is_folder": False}],
+        }
+    )
+
+    with pytest.MonkeyPatch.context() as m:
+        mock_make_inbound = MagicMock()
+        m.setattr(channel, "_make_inbound", mock_make_inbound)
+        channel._on_message(event)
+
+    kwargs = mock_make_inbound.call_args[1]
+    assert kwargs["text"] == "请汇总附件\n\n[file]"
+    assert kwargs["files"] == [{"file_key": "file_top"}]
+    assert kwargs["metadata"][feishu_module._POST_FILES_COUNT_METADATA_KEY] == 1
+
+
 def _make_text_event(
     text: str,
     *,

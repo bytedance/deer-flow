@@ -10,6 +10,13 @@ This document covers both **architecture** (how the bind / dispatch / file pipel
 
 ## Architecture Overview
 
+The built-in channel catalog supplies adapter paths, setup fields, and delivery
+capabilities to the runtime, Settings, and scheduler. Platform SDKs load when
+their transports start. The running service still determines readiness and
+lease ownership. Telegram needs a separate bot username for its browser
+binding link, while GitHub receives repository webhooks without a personal
+connection card.
+
 A user-owned IM channel connection is a **per-DeerFlow-user bind layer** layered on top of the existing provider bot credentials in `channels.*`. The connection layer adds three things the bot credentials alone cannot give you:
 
 1. **Owner identity** — each `(provider, external account, workspace)` maps to exactly one DeerFlow account (`owner_user_id`). Every run created from that connection runs in the owner's bucket (memory, uploads, outputs, custom agent).
@@ -46,33 +53,27 @@ sequenceDiagram
     autonumber
     participant Browser as Browser (Settings)
     participant Gateway as Gateway<br/>/api/channels/...
-    participant Store as SQL store<br/>channel_oauth_states
-    participant Worker as Provider worker<br/>(Telegram/Slack/...)
-    participant Repo as ChannelConnection repo<br/>(upsert_connection)
+    participant Store as Connection repository
+    participant Worker as Provider worker
     participant Chat as IM chat
 
     Browser->>Gateway: POST /api/channels/{provider}/connect
-    Gateway->>Store: insert code (token_urlsafe(16), TTL=600s, single-use)
-    Gateway-->>Browser: code + (Telegram: deep-link URL)
+    Gateway->>Store: insert hashed code with a 600s TTL
+    Gateway-->>Browser: code, attempt ID, and Telegram deep link when applicable
 
     Chat->>Worker: /connect <code> (Telegram: /start <code>)
-    Worker->>Store: consume_oauth_state(code)
-    alt valid + unexpired
-        Store-->>Worker: ok (state consumed once)
-        Worker->>Repo: upsert_connection(provider, external_account_id, workspace_id, owner_user_id)
-        Repo-->>Worker: connection row (active)
-        Worker-->>Chat: "connected" reply in the code owner's web UI language
-    else invalid / expired / used
-        Store-->>Worker: reject
-        Worker-->>Chat: "invalid or expired" reply in channel_connections.notification_locale
-    end
-
-    Note over Repo: Partial unique index uq_channel_connection_active_identity<br/>revokes prior owner's active row for the same identity
+    Worker->>Store: confirm_binding(code, validated platform identity, message ID)
+    Note over Store: One commit for code, connection, ownership transfer, and receipt
+    Store-->>Worker: confirmed, already processed, or invalid
+    Worker-->>Chat: localized confirmation or error
 ```
 
 ## Single-active-owner Transfer
 
-The partial unique index is the source of truth — application code never has to "revoke the previous owner" explicitly because the upsert that re-uses an identity fails on conflict and the loser retries against the now-visible revoked state.
+The repository revokes the previous owner's connection and removes its
+credentials before publishing the new owner. The partial unique index enforces
+one active connection per external identity across replicas. When a competing
+insert wins, the repository rolls back and retries against the committed state.
 
 ```mermaid
 graph LR
@@ -162,7 +163,9 @@ Shutdown first closes admission and cancels follow-up watchers, but keeps provid
 
 ## Sync vs Streaming Channels
 
-The two paths split on `ChannelRunPolicy.supports_streaming` (per-channel registration in `CHANNEL_CAPABILITIES`):
+`ChannelManager` uses the adapter instance's `supports_streaming` property to
+choose the streaming or synchronous path. If no adapter instance is available,
+it uses `ChannelDefinition.supports_streaming` from the built-in channel catalog.
 
 ```mermaid
 graph TB
@@ -316,7 +319,7 @@ sequenceDiagram
 - [AGENTS.md](../AGENTS.md) → "IM Channels System" — the index view in `backend/AGENTS.md` (configuration knobs, message flow, component list)
 - [GITHUB_AGENTS.md](GITHUB_AGENTS.md) — webhook-driven GitHub channel, agent bindings, fan-out, token lifecycle
 - `app/channels/manager.py` — dispatcher, `_channel_storage_user_id`, `_handle_chat`, `_handle_streaming_chat`
-- `deerflow.persistence.channel_connections` — SQL tables (`channel_connections`, `channel_oauth_states`, `channel_conversations`, `channel_credentials`) and `upsert_connection` / `consume_oauth_state` / `find_connection_by_external_identity`
+- `deerflow.persistence.channel_connections` — SQL tables (`channel_connections`, `channel_oauth_states`, `channel_conversations`, `channel_credentials`) and `confirm_binding` / `find_connection_by_external_identity`
 
 ---
 
@@ -446,6 +449,18 @@ upgrade, a worker that predates binding receipts can still bind an account.
 The user can close the dialog or return to Settings to see the actual list.
 
 Every worker answers the bind message in the chat: `<Provider> connected to DeerFlow.` on success, otherwise that the code (Telegram: the link) is invalid or expired, or that the bind could not be completed from that message. Replies use the code owner's web UI language once the code is consumed, else `channel_connections.notification_locale` ([reply language](#goal-status-goal)).
+
+Each worker validates the message's platform identity before confirming
+the binding. The database commits the code consumption, connection, any
+ownership transfer, and the browser receipt together. If the write rolls back,
+the previous binding stays active and the same confirmation can retry until
+the code expires.
+
+The bot sends its confirmation reply after commit. When a redelivery reaches
+the binding handler with the original platform message ID within the code's
+lifetime, the bot reports the request as already processed. The replay leaves
+the connection and its owner as they are, including after an unlink or transfer.
+A fresh code and confirmation can bind the account again.
 
 Telegram:
 

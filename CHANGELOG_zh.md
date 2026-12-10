@@ -630,6 +630,14 @@
 
 ### 修复
 
+- **智能体：** 压缩被跳过或失败后，长线程不会再因此无法调用模型。每次模型请求前，
+  `ContextBudgetMiddleware` 会把请求的近似 token 数与模型条目声明的 `context_window`
+  （扣除为模型回复预留的空间）比较，只裁剪发给模型的请求副本。它会保留系统消息和当前
+  用户轮次，保持工具调用与结果成对，先压缩较旧的工具输出，再移除最早的对话轮次，而
+  checkpoint 与界面展示的历史保持不变。如果 provider 仍返回上下文超限的 400/413/422，
+  `LLMErrorHandlingMiddleware` 会按 provider 给出的上限（没有数字时按被拒请求的保守比例）
+  裁剪并重试一次。([#9099])
+
 - **知识：** 检索条目不再能在预算裁剪后失去其所引用的证据而存留。provider 可以用 `RetrievalHit.depends_on`
   （一组去重的、从 1 开始的更早命中位置）声明某个命中所需的证据，而 tool-output 预算此前独立裁剪各条目，
   因此被保留的条目可能丢失其 `Evidence: result [n]` 行背后的结果，或内联引用的摘录与来源记录。格式化
@@ -16403,3 +16411,4 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#8867]: https://github.com/bytedance/deer-flow/pull/8867
 [#8870]: https://github.com/bytedance/deer-flow/pull/8870
 [#8884]: https://github.com/bytedance/deer-flow/pull/8884
+[#9099]: https://github.com/bytedance/deer-flow/issues/9099

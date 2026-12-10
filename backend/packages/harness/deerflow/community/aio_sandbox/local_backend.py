@@ -1665,18 +1665,24 @@ class LocalContainerBackend(SandboxBackend):
                 self._pending_cleanup_ports.pop(container_id)
                 release_port(entry[1])
 
-    def is_alive(self, info: SandboxInfo) -> bool:
-        """Check if the container is still running (lightweight, no HTTP)."""
-        if info.container_name:
+    @property
+    def restricted_network_enabled(self) -> bool:
+        return self._network_mode != "open"
+
+    def is_alive(self, info: SandboxInfo, *, check_liveness: bool = True) -> bool:
+        """Check runtime liveness and validate the restricted network before reuse."""
+        if check_liveness:
+            if not info.container_name:
+                return False
             if self._runtime == "container":
                 return bool(info.apple_generation) and self._is_container_running(info.container_name, apple_generation=info.apple_generation)
             if not self._is_container_running(info.container_name):
                 return False
-            if self._network_mode != "open":
+            if self.restricted_network_enabled:
                 proxy_name, _ = self._resource_names(info.sandbox_id)
-                return self._is_container_running(proxy_name) and self._restricted_resources_status(info.sandbox_id) == "compatible"
-            return True
-        return False
+                if not self._is_container_running(proxy_name):
+                    return False
+        return not self.restricted_network_enabled or self._restricted_resources_status(info.sandbox_id) == "compatible"
 
     def _verify_apple_endpoint_owner(self, name: str, info: SandboxInfo) -> InstanceProbe | None:
         current = self._inspect_apple_container(name)

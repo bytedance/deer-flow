@@ -18,7 +18,8 @@ from langchain.agents import create_agent
 from langchain.agents.middleware.types import ModelResponse
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import StructuredTool
 from langchain_openai import ChatOpenAI
@@ -3180,10 +3181,6 @@ def test_structured_openai_rate_limit_codes_are_retriable(code: str) -> None:
             _in_stream_error("The response was filtered due to the prompt triggering content management policy.", type="invalid_request_error", code="content_filter"),
             id="content-filter",
         ),
-        pytest.param(
-            _in_stream_error("This model's maximum context length is 131072 tokens. However, your messages resulted in 130504 tokens.", type="invalid_request_error", code="context_length_exceeded"),
-            id="context-length",
-        ),
         pytest.param(_in_stream_error("Upstream request failed.", code=400), id="code-400"),
         pytest.param(_in_stream_error("Upstream request failed.", code=400, type="server_error"), id="code-400-beats-server-error-type"),
         pytest.param(_in_stream_error("upstream failed [999]"), id="out-of-range-status"),
@@ -3493,3 +3490,179 @@ async def test_in_stream_error_after_partial_output_is_retried_from_the_start() 
     assert result.content == "recovered"
     assert "deerflow_error_fallback" not in result.additional_kwargs
     assert "".join(streamed) == "partial answrecovered"
+
+
+def test_classify_error_context_length_400_is_context_overflow() -> None:
+    middleware = _build_middleware()
+    exc = FakeError(
+        "Error code: 400 - This model's maximum context length is 32768 tokens. However, your messages resulted in 34812 tokens.",
+        status_code=400,
+        code="context_length_exceeded",
+        body={"code": "context_length_exceeded"},
+    )
+    assert middleware._classify_error(exc) == (False, "context_overflow")
+
+
+def test_classify_error_unrelated_400_stays_generic() -> None:
+    middleware = _build_middleware()
+    exc = FakeError("invalid value for temperature", status_code=400)
+    assert middleware._classify_error(exc) == (False, "generic")
+
+
+def test_async_context_overflow_trims_the_request_once_and_retries() -> None:
+    middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
+    messages = [
+        SystemMessage(content="sys"),
+        *[HumanMessage(content="old-" + "x" * 400) for _ in range(6)],
+        HumanMessage(content="latest question"),
+    ]
+    seen: list[list[Any]] = []
+    attempts = 0
+
+    async def handler(request) -> AIMessage:
+        nonlocal attempts
+        attempts += 1
+        seen.append(list(request.messages))
+        if attempts == 1:
+            raise FakeError(
+                "Error code: 400 - This model's maximum context length is 500 tokens. However, your messages resulted in 900 tokens.",
+                status_code=400,
+                code="context_length_exceeded",
+            )
+        return AIMessage(content="recovered")
+
+    result = asyncio.run(middleware.awrap_model_call(SimpleNamespace(messages=messages), handler))
+
+    assert isinstance(result, AIMessage)
+    assert result.content == "recovered"
+    assert attempts == 2
+    assert len(seen[1]) < len(seen[0])
+    assert seen[1][0].content == "sys"
+    assert seen[1][-1].content == "latest question"
+
+
+def test_overflow_retry_counts_the_static_system_prompt() -> None:
+    # The provider's limit covers the system prompt, so the retry has to reserve
+    # its tokens before trimming history; otherwise the retried request stays
+    # over the same limit.
+    middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
+    messages = [HumanMessage(content="old-" + "x" * 300) for _ in range(8)]
+    system_message = SystemMessage(content="sys " + "s" * 900)
+    seen: list[list[Any]] = []
+    attempts = 0
+
+    async def handler(request) -> AIMessage:
+        nonlocal attempts
+        attempts += 1
+        seen.append(list(request.messages))
+        if attempts == 1:
+            raise FakeError(
+                "Error code: 400 - This model's maximum context length is 600 tokens. However, your messages resulted in 900 tokens.",
+                status_code=400,
+                code="context_length_exceeded",
+            )
+        return AIMessage(content="recovered")
+
+    request = SimpleNamespace(messages=messages, system_message=system_message)
+    result = asyncio.run(middleware.awrap_model_call(request, handler))
+
+    assert isinstance(result, AIMessage)
+    assert result.content == "recovered"
+    system_tokens = count_tokens_approximately([system_message])
+    delivered = count_tokens_approximately(seen[1]) + system_tokens
+    assert delivered <= 540
+
+
+def test_overflow_trim_retry_runs_with_retry_max_attempts_one() -> None:
+    # The trim sends a different, smaller payload, so it stays available even
+    # when the operator disabled transient retries ("1 = no retry").
+    middleware = _build_middleware(retry_max_attempts=1, retry_base_delay_ms=10, retry_cap_delay_ms=10)
+    messages = [HumanMessage(content="old-" + "x" * 400) for _ in range(6)]
+    messages.append(HumanMessage(content="latest question"))
+    attempts = 0
+
+    async def handler(request) -> AIMessage:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise FakeError(
+                "Error code: 400 - This model's maximum context length is 500 tokens. However, your messages resulted in 900 tokens.",
+                status_code=400,
+                code="context_length_exceeded",
+            )
+        return AIMessage(content="recovered")
+
+    result = asyncio.run(middleware.awrap_model_call(SimpleNamespace(messages=messages), handler))
+
+    assert isinstance(result, AIMessage)
+    assert result.content == "recovered"
+    assert attempts == 2
+
+
+def test_persistent_overflow_trims_once_then_returns_fallback() -> None:
+    middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
+    messages = [HumanMessage(content="old-" + "x" * 400) for _ in range(6)]
+    messages.append(HumanMessage(content="latest question"))
+    attempts = 0
+
+    async def handler(request) -> AIMessage:
+        nonlocal attempts
+        attempts += 1
+        raise FakeError(
+            "Error code: 400 - This model's maximum context length is 500 tokens. However, your messages resulted in 900 tokens.",
+            status_code=400,
+            code="context_length_exceeded",
+        )
+
+    result = asyncio.run(middleware.awrap_model_call(SimpleNamespace(messages=messages), handler))
+
+    assert attempts == 2
+    assert result.additional_kwargs["deerflow_error_fallback"] is True
+
+
+def test_untrimmable_overflow_surfaces_without_a_retry() -> None:
+    middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
+    messages = [HumanMessage(content="one giant turn " + "x" * 4000)]
+    attempts = 0
+
+    async def handler(request) -> AIMessage:
+        nonlocal attempts
+        attempts += 1
+        raise FakeError(
+            "Error code: 400 - This model's maximum context length is 20 tokens. However, your messages resulted in 1000 tokens.",
+            status_code=400,
+            code="context_length_exceeded",
+        )
+
+    result = asyncio.run(middleware.awrap_model_call(SimpleNamespace(messages=messages), handler))
+
+    assert attempts == 1
+    assert result.additional_kwargs["deerflow_error_fallback"] is True
+
+
+def test_overflow_retry_reserves_the_declared_output_cap() -> None:
+    # A model that declares a large output cap needs that room inside the
+    # provider limit, not just the fixed 10% margin.
+    middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
+    messages = [HumanMessage(content="old-" + "x" * 600) for _ in range(6)]
+    messages.append(HumanMessage(content="latest question"))
+    seen: list[list[Any]] = []
+    attempts = 0
+
+    async def handler(request) -> AIMessage:
+        nonlocal attempts
+        attempts += 1
+        seen.append(list(request.messages))
+        if attempts == 1:
+            raise FakeError(
+                "Error code: 400 - This model's maximum context length is 1000 tokens. However, your messages resulted in 1200 tokens.",
+                status_code=400,
+                code="context_length_exceeded",
+            )
+        return AIMessage(content="recovered")
+
+    request = SimpleNamespace(messages=messages, model_settings={"max_tokens": 400})
+    result = asyncio.run(middleware.awrap_model_call(request, handler))
+
+    assert result.content == "recovered"
+    assert count_tokens_approximately(seen[1]) <= 600
