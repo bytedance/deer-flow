@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from dataclasses import replace as dc_replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, override
@@ -171,10 +171,19 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         runtime.context[DEFERRED_SKILL_VIEW_KEY] = DeferredSkillView(scope, user_id, owner_id, partial(self._prepare_agent_skill_projection, scope, user_id=user_id))
         # A child may start with the parent's checkpointed sandbox. Drop that
         # reference before the model or any middleware can use it.
-        runtime.context.pop("sandbox_id", None)
+        return self._clear_sandbox_binding(state, runtime)
+
+    @staticmethod
+    def _clear_sandbox_binding(state: SandboxMiddlewareState, runtime: Runtime) -> dict | None:
+        if isinstance(runtime.context, MutableMapping):
+            runtime.context.pop("sandbox_id", None)
         if state.get("sandbox") is not None:
             return {"sandbox": Overwrite(None)}
         return None
+
+    @property
+    def _has_explicit_skill_policy(self) -> bool:
+        return self._skill_storage is not None or self._available_skills is not None
 
     def _prepare_agent_skill_projection(
         self,
@@ -186,30 +195,39 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         if not self._owns_agent_skill_projection and not isinstance(thread_id, SkillSandboxScope):
             return None
 
+        from deerflow.config import get_app_config
         from deerflow.config.paths import get_paths
 
-        # Preserve the zero-copy shared view for ordinary threads. A thread
-        # that previously used a restricted Agent keeps its stable mount root;
-        # an unrestricted run repopulates that root with all enabled skills.
-        if self._skill_storage is None and self._available_skills is None and not get_paths().thread_skills_view_dir(thread_id, user_id=user_id).exists():
+        app_config = self._app_config
+        if app_config is None and not self._has_explicit_skill_policy:
+            # SDK-created graphs can run with or without an operator config.
+            # The async entry point calls this method on a lifecycle worker.
+            try:
+                app_config = get_app_config()
+            except FileNotFoundError:
+                pass
+        project_unrestricted = getattr(getattr(app_config, "sandbox", None), "thread_skill_views", False)
+        requires_view = project_unrestricted or self._has_explicit_skill_policy
+        # An unrestricted run also refreshes a mount root left by a scoped Agent.
+        if not requires_view and not get_paths().thread_skills_view_dir(thread_id, user_id=user_id).exists():
             return None
 
         provider = get_sandbox_provider()
         if isinstance(thread_id, SkillSandboxScope) and not self._lazy_init:
             provider.require_isolated_skill_scope()
         if not provider.supports_agent_skill_isolation:
-            if self._available_skills is not None or self._skill_storage is not None:
+            if requires_view:
                 raise SandboxRuntimeError(f"Sandbox provider {provider.__class__.__name__} cannot enforce per-Agent skill filesystem isolation")
             # The thread projection may have been created under a different
             # provider. An unrestricted run does not need that policy view and
             # may safely use this provider's ordinary shared skill behavior.
             return None
 
-        from deerflow.config import get_app_config
         from deerflow.skills.projection import SkillViewPinnedError, ensure_thread_skill_projection
         from deerflow.skills.storage import get_or_new_user_skill_storage
 
-        app_config = self._app_config if self._app_config is not None else get_app_config()
+        if app_config is None:
+            app_config = get_app_config()
         try:
             if self._skill_storage is not None:
                 from deerflow.skills.storage.skill_storage import validate_injected_skill_storage
@@ -217,7 +235,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                 validate_injected_skill_storage(self._skill_storage, container_root=app_config.skills.container_path, user_id=user_id)
                 return ensure_thread_skill_projection(self._skill_storage, thread_id, self._available_skills, projection_user_id=user_id)
             storage = get_or_new_user_skill_storage(user_id, app_config=app_config)
-            return ensure_thread_skill_projection(storage, thread_id, self._available_skills)
+            return ensure_thread_skill_projection(storage, thread_id, self._available_skills, materialize_unrestricted=project_unrestricted)
         except SkillViewPinnedError as exc:
             # Running durable batch items share this thread's view.
             raise SandboxRuntimeError(f"{exc} Running durable batch items share it: retry after they finish, or cancel the batch.") from exc
@@ -379,25 +397,20 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         existing_sandbox_id = self._read_sandbox_id_from_state(state)
         if existing_sandbox_id is None or projection is not None:
             # Phase 3: enforce sandbox:execute authorization before acquiring
-            # (eager path). On deny, skip the eager acquisition instead of
-            # raising: an exception here is outside any tool call, so it would
-            # surface as a run-level graph error rather than the RFC §9
-            # friendly ToolMessage. Shared-view runs skip and defer to the lazy
-            # gate inside ``ensure_sandbox_initialized``. Policy-scoped runs
-            # abort here because retaining an older checkpointed sandbox would
-            # bypass the new filesystem view.
+            # (eager path). A mount-only refresh can fall back to the tool gate
+            # after discarding the stale binding. An explicit policy must be
+            # applied before the graph can continue.
             try:
                 authorize_sandbox_execution(
                     context=runtime.context or {},
                     app_config=safe_app_config(),
                 )
             except SandboxAuthorizationError:
-                if projection is not None:
-                    # An explicit skill policy cannot leave a checkpointed,
-                    # previously shared sandbox reusable by downstream tools.
-                    # Abort this run before the model can reach that state.
+                if projection is not None and self._has_explicit_skill_policy:
                     raise
                 logger.info("Sandbox execution denied for this role; skipping eager sandbox acquisition (thread_id=%s)", thread_id)
+                if projection is not None:
+                    return self._clear_sandbox_binding(state, runtime)
                 return None
             provider = get_sandbox_provider()
             self._require_projection_support(provider, projection)
@@ -506,18 +519,18 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         existing_sandbox_id = self._read_sandbox_id_from_state(state)
         if existing_sandbox_id is None or projection is not None:
             # Phase 3: enforce sandbox:execute authorization before acquiring
-            # (eager path, async counterpart of the gate in before_agent). On
-            # deny, shared-view runs skip and defer to the lazy tool gate;
-            # policy-scoped runs abort before an older sandbox can be reused.
+            # (eager path, async counterpart of the gate in before_agent).
             try:
                 await authorize_sandbox_execution_async(
                     context=runtime.context or {},
                     app_config=await safe_app_config_async(),
                 )
             except SandboxAuthorizationError:
-                if projection is not None:
+                if projection is not None and self._has_explicit_skill_policy:
                     raise
                 logger.info("Sandbox execution denied for this role; skipping eager sandbox acquisition (thread_id=%s)", thread_id)
+                if projection is not None:
+                    return self._clear_sandbox_binding(state, runtime)
                 return None
             provider = get_sandbox_provider()
             self._require_projection_support(provider, projection)

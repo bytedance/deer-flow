@@ -28,22 +28,27 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.runtime import Runtime
+from langgraph.types import Overwrite
 
+from deerflow.agents.factory import create_deerflow_agent
+from deerflow.agents.features import RuntimeFeatures
 from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
 from deerflow.community.aio_sandbox.backend import InstanceProbe
 from deerflow.community.aio_sandbox.local_backend import LocalContainerBackend
+from deerflow.community.aio_sandbox.remote_backend import _provisioner_extra_mounts_payload
 from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.paths import Paths
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.skills_config import SkillsConfig
 from deerflow.sandbox import lease as sandbox_lease
-from deerflow.sandbox.exceptions import SandboxRuntimeError
+from deerflow.sandbox.exceptions import SandboxAuthorizationError, SandboxRuntimeError
 from deerflow.sandbox.lease import SANDBOX_LEASE_OWNER_CONTEXT_KEY, get_sandbox_lease_manager, sandbox_lease_owner
 from deerflow.sandbox.middleware import SandboxMiddleware
 from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef
 from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
 from deerflow.sandbox.tools import bash_tool, ensure_sandbox_initialized, ensure_sandbox_initialized_async
+from deerflow.skills.storage import get_or_new_user_skill_storage
 
 
 class _RecordingContainerBackend(LocalContainerBackend):
@@ -192,6 +197,116 @@ def _tool_runtime(state: dict, context: dict | None) -> ToolRuntime:
         tool_call_id="first-sandbox-tool",
         store=None,
     )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("async_init", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("user_id", ["alice", "carol"])
+@pytest.mark.parametrize("sdk", [False, True], ids=["explicit-config", "sdk"])
+async def test_unrestricted_aio_thread_projects_skills_for_userdata_pvc(lazy_aio_env, monkeypatch, provisioner_module, async_init, user_id, sdk):
+    env = lazy_aio_env
+    config = aio_mod.get_app_config()
+    config.sandbox = SandboxConfig(
+        use="deerflow.community.aio_sandbox:AioSandboxProvider",
+        provisioner_url="http://provisioner.invalid",
+        thread_skill_views=True,
+    )
+    monkeypatch.setenv("DEER_FLOW_HOST_BASE_DIR", "/state")
+    provisioner_module.DEER_FLOW_HOST_BASE_DIR = "/state"
+    provisioner_module.USERDATA_PVC_NAME = "userdata-pvc"
+    provisioner_module.SKILLS_PVC_NAME = "skills-pvc"
+    _write_skill(env.paths.user_custom_skills_dir("bob"), "bob-private")
+    get_or_new_user_skill_storage("alice", app_config=config).set_skill_enabled_state("custom-denied", False)
+
+    thread_id = "pvc-thread"
+    state = {"messages": [HumanMessage(content="Hello")]}
+    context = {"thread_id": thread_id, "user_id": user_id}
+    if sdk:
+        compile_graph = Mock()
+        monkeypatch.setattr("deerflow.agents.factory.create_agent", compile_graph)
+        model = FakeMessagesListChatModel(responses=[AIMessage(content="Hello")])
+        create_deerflow_agent(model, features=RuntimeFeatures(sandbox=True))
+        middleware = next(middleware for middleware in compile_graph.call_args.kwargs["middleware"] if isinstance(middleware, SandboxMiddleware))
+    else:
+        middleware = SandboxMiddleware(lazy_init=True, app_config=config)
+    runtime = Runtime(context=context)
+    if async_init:
+        assert await middleware.abefore_agent(state, runtime) is None
+    else:
+        assert middleware.before_agent(state, runtime) is None
+    assert env.backend.created == []
+
+    view = env.paths.thread_skills_view_dir(thread_id, user_id=user_id)
+    for path in ("public/public-allowed", "integrations/test-provider/integration-allowed"):
+        assert (view / path / "SKILL.md").is_file()
+    assert (view / "custom/custom-allowed/SKILL.md").is_file() == (user_id == "alice")
+    assert (view / "legacy/legacy-denied/SKILL.md").is_file() == (user_id == "carol")
+    assert not (view / "custom/bob-private").exists()
+    assert not (view / "custom/custom-denied").exists()
+
+    tool_runtime = _tool_runtime(state, context)
+    if async_init:
+        sandbox = await ensure_sandbox_initialized_async(tool_runtime)
+    else:
+        sandbox = ensure_sandbox_initialized(tool_runtime)
+
+    [(created_thread, _, options)] = env.backend.created
+    assert created_thread == thread_id
+    payload = _provisioner_extra_mounts_payload(options["extra_mounts"])
+    pod = provisioner_module._build_pod(
+        sandbox.id,
+        thread_id,
+        user_id=user_id,
+        extra_mounts=[provisioner_module.ExtraMount(**mount) for mount in payload],
+    )
+    mounts = {mount.mount_path: mount for mount in pod.spec.containers[0].volume_mounts}
+    assert "/mnt/skills" not in mounts
+    assert all(volume.name != "skills" for volume in pod.spec.volumes)
+    for category in ("public", "custom", "legacy", "integrations"):
+        mount = mounts[f"/mnt/skills/{category}"]
+        assert mount.name == "user-data"
+        assert mount.sub_path == f"deer-flow/users/{user_id}/threads/{thread_id}/skills_view/{category}"
+        assert mount.read_only is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("async_init", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("context_type", [dict, UserDict], ids=["dict", "mutable-mapping"])
+async def test_unrestricted_pvc_chat_can_continue_after_sandbox_denial(lazy_aio_env, monkeypatch, async_init, context_type):
+    config = aio_mod.get_app_config()
+    config.sandbox.thread_skill_views = True
+    calls = []
+
+    def deny(**_kwargs):
+        calls.append("denied")
+        raise SandboxAuthorizationError("sandbox access denied")
+
+    async def deny_async(**kwargs):
+        deny(**kwargs)
+
+    monkeypatch.setattr("deerflow.sandbox.middleware.authorize_sandbox_execution", deny)
+    monkeypatch.setattr("deerflow.sandbox.middleware.authorize_sandbox_execution_async", deny_async)
+    monkeypatch.setattr("deerflow.sandbox.tools.authorize_sandbox_execution", deny)
+    monkeypatch.setattr("deerflow.sandbox.tools.authorize_sandbox_execution_async", deny_async)
+    context = context_type(thread_id="pvc-denied", user_id="alice", sandbox_id="old-sandbox")
+    state = {"messages": [HumanMessage(content="Hello")], "sandbox": {"sandbox_id": "old-sandbox"}}
+    middleware = SandboxMiddleware(lazy_init=True, app_config=config)
+    runtime = Runtime(context=context)
+    update = await middleware.abefore_agent(state, runtime) if async_init else middleware.before_agent(state, runtime)
+
+    assert calls == ["denied"]
+    assert update == {"sandbox": Overwrite(None)}
+    assert "sandbox_id" not in context
+
+    tool_runtime = _tool_runtime({**state, **update}, context)
+    with pytest.raises(SandboxAuthorizationError, match="sandbox access denied"):
+        if async_init:
+            await ensure_sandbox_initialized_async(tool_runtime)
+        else:
+            ensure_sandbox_initialized(tool_runtime)
+    assert calls == ["denied", "denied"]
+    assert lazy_aio_env.backend.created == []
+    assert lazy_aio_env.backend.discovered == []
 
 
 @pytest.mark.anyio

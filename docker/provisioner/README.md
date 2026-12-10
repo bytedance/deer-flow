@@ -158,9 +158,9 @@ only in the broker container. This avoids repeated claim publication on NFS CSI
 drivers that cannot handle multiple volume declarations for one claim. Without
 `USERDATA_PVC_NAME`, each hostPath keeps its own volume.
 
-If `SKILLS_PVC_NAME` is also configured, use a different claim name from
-`USERDATA_PVC_NAME`: unrestricted threads still declare a separate `skills`
-volume, so using the same claim for both can reintroduce duplicate publication.
+If you use the optional prepopulated `SKILLS_PVC_NAME` fallback, give it a different
+claim from `USERDATA_PVC_NAME`. Pods that use the fallback declare a separate
+`skills` volume, and CSI drivers can reject two declarations of the same claim.
 
 The provisioner is configured via environment variables (set in [docker-compose-dev.yaml](../docker-compose-dev.yaml)):
 
@@ -277,7 +277,27 @@ SELECT thread_id, user_id FROM threads_meta WHERE user_id IS NOT NULL AND user_i
 
 Move each listed `users/default/threads/{thread_id}` that exists back to `threads/{thread_id}`, then run the script again (dry run first). Threads whose owner is `default` or not recorded stay where they are. If an owner has used the thread since, `users/<owner>/threads/{thread_id}` already exists; the script never overwrites it and sets the old copy aside in `migration-conflicts/{thread_id}` for you to merge by hand.
 
-In hostPath mode, the gateway materializes enabled-only views under `skills_view/public` and `users/{user_id}/skills_view/{custom,legacy}` beneath `DEER_FLOW_HOST_BASE_DIR`; the provisioner mounts those stable directories. A lead Agent with an explicit skills policy supplies all four category mounts from `users/{user_id}/threads/{thread_id}/skills_view`; those overrides replace the default hostPath or root skills-PVC mount. When `USERDATA_PVC_NAME` is configured, the provisioner mounts these thread categories from that PVC using `deer-flow/users/{user_id}/threads/{thread_id}/skills_view/{category}` subpaths. For unrestricted threads, operators can still set `SKILLS_PVC_NAME` and optionally configure `SKILLS_PVC_SUBPATH_TEMPLATE`; leaving the template empty mounts the skills PVC root unchanged. The gateway does not populate the unrestricted `SKILLS_PVC_SUBPATH_TEMPLATE` layout dynamically.
+### Skills mounts
+
+In hostPath mode, the Gateway materializes enabled-only views under `skills_view/public`
+and `users/{user_id}/skills_view/{custom,legacy}` beneath `DEER_FLOW_HOST_BASE_DIR`.
+An explicit Agent skills policy supplies four read-only category mounts from
+`users/{user_id}/threads/{thread_id}/skills_view`, replacing the default mounts.
+
+For PVC deployments, set `sandbox.thread_skill_views: true` in the Gateway
+configuration to use thread views for ordinary chats as well. Configure
+`USERDATA_PVC_NAME` with the claim that backs the Gateway's state directory at
+the `deer-flow` subpath, and give both services the same `DEER_FLOW_HOST_BASE_DIR`.
+The Gateway projects the requesting user's enabled public, custom, legacy and
+integration skills before sandbox acquisition. The provisioner mounts the four
+read-only directories from `deer-flow/users/{user_id}/threads/{thread_id}/skills_view/{category}`
+on the user-data claim. The Gateway stores a copy per thread and refreshes it at
+the start of a run when the catalog has changed.
+
+By default an unrestricted thread without a thread view uses the configured
+`SKILLS_PVC_NAME` fallback. `SKILLS_PVC_SUBPATH_TEMPLATE` optionally selects an
+operator-populated directory in that claim. Once a thread uses a thread view,
+later runs refresh that same mount even if `sandbox.thread_skill_views` is disabled.
 
 **hostPath skills volumes require the gateway and the K8s node to see the same `DEER_FLOW_HOST_BASE_DIR`** (single-node deployment, or NFS/shared storage mounted at that path on every node). The gateway writes the projection there before every sandbox acquire, so as long as that path is shared, the directory the provisioner mounts always exists by the time the Pod is scheduled — even a boot-time rebuild failure for one user self-heals on their next acquire, before the provisioner is called. `skills-custom` and `skills-legacy` use hostPath type `Directory` (not `DirectoryOrCreate`): if the shared-storage assumption is violated — the gateway wrote to a different node than the one the Pod lands on — Pod creation now fails visibly instead of silently mounting an empty directory. Use `SKILLS_PVC_NAME` instead of hostPath for genuinely multi-node clusters without shared storage.
 
@@ -657,7 +677,7 @@ it manages, so this path never runs there.
 
 ## Security Considerations
 
-1. **HostPath Volumes**: The provisioner mounts host directories into sandbox Pods by default. Ensure these paths contain only trusted data. For production, prefer PVC-based volumes (set `SKILLS_PVC_NAME` and `USERDATA_PVC_NAME`) to avoid node-specific data loss risks.
+1. **HostPath volumes** use node-local paths by default. For production, store Gateway state on the shared user-data PVC and use per-thread skills views as described above.
 
 2. **Resource Limits**: Each sandbox Pod has CPU, memory, and storage limits to prevent resource exhaustion.
 

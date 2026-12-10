@@ -412,6 +412,10 @@ class SandboxConfig(BaseModel):
         default=True,
         description="startup-only: AioSandboxProvider replaces crashed cached containers before reuse. Set false to skip liveness-based replacement.",
     )
+    thread_skill_views: bool = Field(
+        default=False,
+        description="Materialize each thread's enabled, user-visible skills for unrestricted runs. Use with a provisioner that shares the Gateway state directory through the user-data PVC.",
+    )
     thread_data_mounts: bool | None = Field(
         default=None,
         description=("AioSandboxProvider: override whether /mnt/user-data is already visible through shared mounts. Omitted uses backend auto-detection; true skips explicit upload synchronization; false forces it."),

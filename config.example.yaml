@@ -2078,6 +2078,9 @@ sandbox:
 # sandbox:
 #   use: deerflow.community.aio_sandbox:AioSandboxProvider
 #   provisioner_url: http://provisioner:8002
+#   # Enable when the provisioner uses the Gateway's shared user-data PVC.
+#   # Mount enabled, user-visible skills from that claim for ordinary chats too.
+#   # thread_skill_views: true
 #   # Required API key for provisioner authentication. Must match PROVISIONER_API_KEY
 #   # set on the provisioner container. Both sides must have the same value set;
 #   # surrounding whitespace is stripped on each side before comparing (a

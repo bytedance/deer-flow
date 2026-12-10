@@ -1769,6 +1769,12 @@ sandbox:
 
 When using Docker development (`make docker-start`), DeerFlow starts the `provisioner` service only if this provisioner mode is configured. In local or plain Docker sandbox modes, `provisioner` is skipped.
 
+When the Gateway and provisioner share the Gateway state through the user-data
+PVC, set `sandbox.thread_skill_views: true` to mount the enabled skills visible
+to the requesting user in ordinary chats. The default is `false`. See the
+[provisioner storage layout](../../docker/provisioner/README.md#skills-mounts)
+for the required PVC and directory settings.
+
 The provisioner answers `401` to every `/api/*` request without a matching
 `X-API-Key`, and to every request while its `PROVISIONER_API_KEY` is empty. Set
 `PROVISIONER_API_KEY` in the root `.env` (`openssl rand -hex 32`).
