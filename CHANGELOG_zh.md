@@ -630,6 +630,14 @@
 
 ### 修复
 
+- **记忆：** Honcho、mem0、OpenViking 的 `backend_config` 中不带值的字符串
+  配置项（`assistant_peer:`、`api_key_env:`、`default_peer_id:` 等）现在保留
+  默认值，而不是变成字面字符串 `"None"`。YAML 会把不带值的键解析为 `null`，
+  键存在时 `dict.get(key, default)` 返回 `None`，再经 `str()` 变成 `"None"`：
+  Honcho 的工作区前缀会从 `deerflow-u-` 变成 `None`，assistant peer 也叫 `None`，
+  mem0 会去读名为 `None` 的环境变量，OpenViking 会把会话存到 `None/` 目录下。
+  新后端照抄的 noop 模板也改用同样的解析方式。数值配置项此前已把 `null`
+  视为未设置（[#5555]）。([#6123])
 - **知识：** 检索条目不再能在预算裁剪后失去其所引用的证据而存留。provider 可以用 `RetrievalHit.depends_on`
   （一组去重的、从 1 开始的更早命中位置）声明某个命中所需的证据，而 tool-output 预算此前独立裁剪各条目，
   因此被保留的条目可能丢失其 `Evidence: result [n]` 行背后的结果，或内联引用的摘录与来源记录。格式化
@@ -15145,6 +15153,7 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#6115]: https://github.com/bytedance/deer-flow/pull/6115
 [#6117]: https://github.com/bytedance/deer-flow/pull/6117
 [#6122]: https://github.com/bytedance/deer-flow/pull/6122
+[#6123]: https://github.com/bytedance/deer-flow/pull/6123
 [#6126]: https://github.com/bytedance/deer-flow/pull/6126
 [#6127]: https://github.com/bytedance/deer-flow/pull/6127
 [#6128]: https://github.com/bytedance/deer-flow/pull/6128

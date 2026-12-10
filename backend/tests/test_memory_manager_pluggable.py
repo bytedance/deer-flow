@@ -198,3 +198,20 @@ def test_deermem_shutdown_flush_drains_a_pending_update() -> None:
     assert deermem._queue.pending_count == 0
     assert mock_updater.update_memory.call_count == 3
     reset_memory_manager()
+
+
+@pytest.mark.parametrize(
+    "backend_config, expected",
+    [
+        ({}, "default"),
+        ({"example_option": None}, "default"),
+        ({"example_option": "custom"}, "custom"),
+        ({"example_option": 7}, "7"),
+    ],
+)
+def test_noop_template_keeps_the_default_for_a_value_less_string_knob(backend_config: dict, expected: str) -> None:
+    # New backends copy the noop template, so it must parse a value-less
+    # ``example_option:`` (YAML null) as unset rather than the string "None".
+    from deerflow.agents.memory.backends.noop.config import NoopConfig
+
+    assert NoopConfig.from_backend_config(backend_config).example_option == expected
