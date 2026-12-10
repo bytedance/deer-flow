@@ -21,7 +21,7 @@ from langchain.agents.middleware.types import (
     ModelRequest,
     ModelResponse,
 )
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, SystemMessage
 from langgraph.errors import GraphBubbleUp
 
 from deerflow.agents.middlewares.context_window import overflow_target_tokens, replace_request_messages, trim_messages_to_budget
@@ -860,8 +860,15 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         messages = getattr(request, "messages", None)
         if not isinstance(messages, list):
             return None
-        current = count_tokens_approximately(list(messages))
-        target = overflow_target_tokens(exc, _extract_error_detail(exc), current)
+        # The provider counts the static system prompt too, so it comes out of the
+        # budget before the history is trimmed; otherwise a large prompt leaves the
+        # retry over the same limit it was supposed to clear.
+        system_message = getattr(request, "system_message", None)
+        system_tokens = count_tokens_approximately([system_message]) if isinstance(system_message, SystemMessage) else 0
+        current = count_tokens_approximately(list(messages)) + system_tokens
+        target = overflow_target_tokens(exc, _extract_error_detail(exc), current) - system_tokens
+        if target <= 0:
+            return None
         trimmed = trim_messages_to_budget(messages, target_tokens=target)
         if trimmed is None:
             return None

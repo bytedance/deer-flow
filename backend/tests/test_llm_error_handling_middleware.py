@@ -18,7 +18,8 @@ from langchain.agents import create_agent
 from langchain.agents.middleware.types import ModelResponse
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import StructuredTool
 from langchain_openai import ChatOpenAI
@@ -3509,8 +3510,6 @@ def test_classify_error_unrelated_400_stays_generic() -> None:
 
 
 def test_async_context_overflow_trims_the_request_once_and_retries() -> None:
-    from langchain_core.messages import SystemMessage
-
     middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
     messages = [
         SystemMessage(content="sys"),
@@ -3540,3 +3539,35 @@ def test_async_context_overflow_trims_the_request_once_and_retries() -> None:
     assert len(seen[1]) < len(seen[0])
     assert seen[1][0].content == "sys"
     assert seen[1][-1].content == "latest question"
+
+
+def test_overflow_retry_counts_the_static_system_prompt() -> None:
+    # The provider's limit covers the system prompt, so the retry has to reserve
+    # its tokens before trimming history; otherwise the retried request stays
+    # over the same limit.
+    middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
+    messages = [HumanMessage(content="old-" + "x" * 300) for _ in range(8)]
+    system_message = SystemMessage(content="sys " + "s" * 900)
+    seen: list[list[Any]] = []
+    attempts = 0
+
+    async def handler(request) -> AIMessage:
+        nonlocal attempts
+        attempts += 1
+        seen.append(list(request.messages))
+        if attempts == 1:
+            raise FakeError(
+                "Error code: 400 - This model's maximum context length is 600 tokens. However, your messages resulted in 900 tokens.",
+                status_code=400,
+                code="context_length_exceeded",
+            )
+        return AIMessage(content="recovered")
+
+    request = SimpleNamespace(messages=messages, system_message=system_message)
+    result = asyncio.run(middleware.awrap_model_call(request, handler))
+
+    assert isinstance(result, AIMessage)
+    assert result.content == "recovered"
+    system_tokens = count_tokens_approximately([system_message])
+    delivered = count_tokens_approximately(seen[1]) + system_tokens
+    assert delivered <= 540
