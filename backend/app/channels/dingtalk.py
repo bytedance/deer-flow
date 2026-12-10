@@ -643,6 +643,7 @@ class DingTalkChannel(Channel):
                             sender_staff_id=sender_staff_id,
                             sender_nick=sender_nick,
                             conversation_id=conversation_id,
+                            message_id=msg_id,
                             code=connect_code,
                         ),
                         self._main_loop,
@@ -1040,49 +1041,38 @@ class DingTalkChannel(Channel):
         sender_staff_id: str,
         sender_nick: str,
         conversation_id: str,
+        message_id: str,
         code: str,
     ) -> bool:
         if self._connection_repo is None or not code:
             return False
-
-        state = await self._connection_repo.consume_oauth_state(provider="dingtalk", state=code)
-        if state is None:
-            await self._send_connection_reply(
-                conversation_type,
-                sender_staff_id,
-                conversation_id,
-                await self._connect_reply_text("invalid_code"),
-            )
-            return True
 
         if not sender_staff_id:
             await self._send_connection_reply(
                 conversation_type,
                 sender_staff_id,
                 conversation_id,
-                await self._connect_reply_text("incomplete", owner_user_id=state["owner_user_id"]),
+                await self._connect_reply_text("incomplete"),
             )
             return True
 
-        await self._connection_repo.upsert_connection(
-            owner_user_id=state["owner_user_id"],
-            binding_attempt_id=state.get("attempt_id"),
+        confirmation = await self._connection_repo.confirm_binding(
             provider="dingtalk",
+            state=code,
             external_account_id=sender_staff_id,
             external_account_name=sender_nick or None,
             workspace_id=self._connection_workspace_id(conversation_type, conversation_id),
+            platform_event_id=f"{conversation_id}:{message_id}" if message_id else None,
             metadata={
                 "conversation_type": conversation_type,
                 "conversation_id": conversation_id,
             },
-            status="connected",
         )
-        await self._send_connection_reply(
-            conversation_type,
-            sender_staff_id,
-            conversation_id,
-            await self._connect_reply_text("connected", owner_user_id=state["owner_user_id"]),
-        )
+        if confirmation is None:
+            text = await self._connect_reply_text("invalid_code")
+        else:
+            text = await self._connect_reply_text("already_processed" if confirmation.replayed else "connected", owner_user_id=confirmation.owner_user_id)
+        await self._send_connection_reply(conversation_type, sender_staff_id, conversation_id, text)
         return True
 
     async def _send_connection_reply(

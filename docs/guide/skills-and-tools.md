@@ -210,10 +210,10 @@ The [image-generation skill](../../skills/public/image-generation/SKILL.md#outpu
 decodes Gemini base64 image data before opening the output file,
 preserving an existing image when decoding fails. For OpenAI-compatible providers,
 the CLI rejects an empty download or empty data URL before creating the output
-directory or opening the file. If a MiniMax prompt exceeds 1500 characters, the CLI
-reports the limit on stderr and exits with status 1 before contacting the provider.
-With the legacy MiniMax `/v1/image_generation` endpoint, a decode failure can still
-erase an existing output image. Use a fresh `--output-file` path to keep the previous image.
+directory or opening the file. The default MiniMax H3 path does the same. With
+`MINIMAX_IMAGE_MODEL=image-01`, the legacy MiniMax `/v1/image_generation` endpoint is
+used, and a decode failure can still erase an existing output image. Use a fresh
+`--output-file` path to keep the previous image.
 
 The [music-generation skill](../../skills/public/music-generation/SKILL.md#output-handling) preserves existing output when the provider returns malformed, empty or unrecognized audio.
 Its optional `is_instrumental` field accepts the JSON booleans `true` and `false`. For other values, the CLI prints the error to stderr and exits with status 1 before sending a request to MiniMax.
@@ -291,6 +291,13 @@ JSON exports likewise reject non-finite numbers (`NaN` and infinities), includin
 values nested in lists or structs, before opening the destination. Filter them
 or replace them with `NULL` in SQL; the CLI reports an error and preserves any
 existing output rather than writing invalid JSON.
+DECIMAL results, such as `qty * 1.1` or `CAST(price AS DECIMAL(10,2))`, are
+exported as JSON numbers rather than strings when the shortest float text equals
+the value. Otherwise an integer that a double holds exactly, such as
+`-9223372036854775808`, is exported as a JSON integer. A DECIMAL value with more digits
+than a double-precision number holds exactly stops the export before the output
+file is opened; cast it to `DOUBLE` to accept rounding or to `VARCHAR` to keep
+every digit as text.
 
 The **data-analysis** skill preserves each CSV file or Excel sheet when names collide across inputs. [Prepare its Python environment](../../skills/public/data-analysis/SKILL.md#environment-setup) explicitly with DuckDB and openpyxl; missing packages report setup instructions instead of installing themselves during analysis. Use the SQL names printed by `inspect` (such as `report`, `report_1`) for queries and summaries. Its cache follows ordered input basenames and contents, so renaming or reordering inputs rebuilds their table map instead of silently selecting a different source. Cache publication uses complete immutable generations: import writers close before their database and table map become visible together, so overlapping processes can read the same snapshot. Interrupted private builds are removed and damaged entries rebuild; legacy flat caches rebuild once. Complete generations remain available to active readers, so stop analyses before manually clearing `.data-analysis-cache/`. Automatic cache garbage collection is not provided. Quoted original names also resolve without rewriting query text; apostrophes in upload paths and double quotes in column names are preserved through loading, inspection, queries, and summaries. CSV, JSON, and Markdown exports accept bare filenames such as `report.csv` in the current working directory as well as nested relative and absolute paths.
 

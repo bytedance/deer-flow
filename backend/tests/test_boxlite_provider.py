@@ -271,6 +271,34 @@ def test_read_file_raises_on_non_utf8_bytes() -> None:
         box.read_file("/mnt/user-data/workspace/gbk.csv")
 
 
+def test_str_replace_edits_a_file_that_starts_with_the_error_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    # read_file raises on a failed read, so text beginning with "Error:" is
+    # file content. The provider declares marks_read_failures, which tells
+    # str_replace to edit it instead of refusing the result as a failed read.
+    from deerflow.sandbox.tools import str_replace_tool
+
+    source = "Error: timeout\nretry after 30s\n"
+    written: list[str] = []
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+    monkeypatch.setattr(box, "read_file", lambda path: source)
+    monkeypatch.setattr(box, "write_file", lambda path, content, append=False: written.append(content))
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: box)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda runtime: False)
+    runtime = types.SimpleNamespace(state={"sandbox": {"sandbox_id": "box-id"}}, context={"thread_id": "t1"})
+
+    result = str_replace_tool.func(
+        runtime=runtime,
+        description="replace in a log",
+        path="/mnt/user-data/outputs/log.txt",
+        old_str="30s",
+        new_str="60s",
+    )
+
+    assert result == "OK"
+    assert written == ["Error: timeout\nretry after 60s\n"]
+
+
 def test_read_file_falls_back_to_cat_when_base64_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     path = "/mnt/user-data/workspace/a.csv"
     text = "省份,城市\n广东,深圳\n"

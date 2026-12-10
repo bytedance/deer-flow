@@ -19,6 +19,14 @@ contributors push new commits, including on fork PRs. Maintainers can add
 while they remain in those states. The older `priority-close` label is separate
 from this policy.
 
+Before each stale scan, the workflow checks GitHub's linked PR relationships.
+An open PR updated within the last 30 days protects its issue with the
+`active-pr` label. The workflow also removes `stale` from a protected issue,
+including one marked stale before the PR was updated. When no linked PR remains
+active, it removes `active-pr` and the normal issue inactivity policy resumes.
+The check uses PRs that GitHub associates as closing or manually linked work;
+a PR that only mentions an issue without linking it does not qualify.
+
 To preview the action, run the workflow manually with `dry_run` enabled (the
 default for manual runs). To apply it manually, disable `dry_run`. Scheduled
 runs apply the policy automatically. The stale job uses the repository's

@@ -25,11 +25,13 @@ import pytest
 import pytest_asyncio
 from blockbuster import BlockingError
 from fastapi import FastAPI, Request
+from langchain_core.messages import AIMessage
 
 from app.gateway import authz
 from app.gateway.routers import input_polish, models, skills, suggestions
 from deerflow.config.app_config import get_app_config, reset_app_config
 from deerflow.config.extensions_config import reset_extensions_config
+from deerflow.utils import oneshot_llm
 
 pytestmark = pytest.mark.asyncio
 
@@ -151,14 +153,14 @@ async def test_input_polish_reads_model_authorization_off_the_loop(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    mock_llm = AsyncMock(return_value="Polished draft")
-    monkeypatch.setattr(input_polish, "run_oneshot_llm", mock_llm)
+    model = SimpleNamespace(ainvoke=AsyncMock(return_value=AIMessage(content="Polished draft")))
+    monkeypatch.setattr(oneshot_llm, "create_chat_model", lambda **_kwargs: model)
 
     response = await client.post("/api/input-polish", json={"text": "rough draft"})
 
     assert response.status_code == 200
     assert response.json() == {"rewritten_text": "Polished draft", "changed": True}
-    mock_llm.assert_awaited_once()
+    model.ainvoke.assert_awaited_once()
 
 
 async def test_sandbox_gate_reads_authorization_off_the_loop(app: FastAPI) -> None:

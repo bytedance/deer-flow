@@ -240,7 +240,7 @@ class SandboxBackend(ABC):
         ...
 
     @abstractmethod
-    def is_alive(self, info: SandboxInfo) -> bool:
+    def is_alive(self, info: SandboxInfo) -> bool | None:
         """Quick check whether a sandbox is still alive.
 
         This should be a lightweight check (e.g., container inspect)
@@ -250,7 +250,7 @@ class SandboxBackend(ABC):
             info: The sandbox metadata to check.
 
         Returns:
-            True if the sandbox appears to be alive.
+            True if alive, False if unusable, or None if liveness is unknown.
         """
         ...
 

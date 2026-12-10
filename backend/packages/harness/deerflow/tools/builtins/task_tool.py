@@ -919,6 +919,11 @@ async def task_tool(
       first UTF-8 header record (optional BOM), with exact required names and extra columns
       allowed. Empty/duplicate headers fail; incomplete or oversized headers are UNVERIFIED.
       The header budget is 50,000 bytes; data rows are not validated.
+    - Markdown deliverables can opt into `file:<path> markdown-headings:["Summary","Risks"]`
+      to require exact, case-sensitive ATX heading text in a complete
+      UTF-8 file up to 50,000 bytes. The check skips fenced code blocks, HTML blocks,
+      and opening YAML frontmatter.
+      Invalid lists, oversize files, or incomplete reads return UNVERIFIED.
     - `completed` means execution ended, not task acceptance. Read each criterion
       and retain useful work. For `does not hold`, inspect the reason and repair
       or recheck only the unmet condition, reusing unaffected outputs.

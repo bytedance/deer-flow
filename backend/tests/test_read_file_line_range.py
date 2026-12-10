@@ -33,6 +33,14 @@ def _local_runtime(tmp_path: Path) -> SimpleNamespace:
     )
 
 
+def _remote_runtime(tmp_path: Path, monkeypatch, *, marks_read_failures: bool) -> SimpleNamespace:
+    runtime = _local_runtime(tmp_path)
+    runtime.state["sandbox"]["sandbox_id"] = "sb-remote"
+    provider = SimpleNamespace(get=lambda _sandbox_id: SimpleNamespace(marks_read_failures=marks_read_failures))
+    monkeypatch.setattr("deerflow.sandbox.tools.get_sandbox_provider", lambda: provider)
+    return runtime
+
+
 def _read(tmp_path, monkeypatch, **kwargs) -> str:
     runtime = _local_runtime(tmp_path)
     (tmp_path / "uploads" / "five.txt").write_text(_FIVE_LINES, encoding="utf-8", newline="\n")
@@ -208,10 +216,34 @@ def test_numbered_display_does_not_change_output_when_it_exceeds_budget(tmp_path
 
 @pytest.mark.parametrize("content", ["Error: remote read unavailable", " (start_line exceeds file length) "])
 def test_model_range_preserves_in_band_read_failure_text(tmp_path, monkeypatch, content) -> None:
-    runtime = _local_runtime(tmp_path)
+    runtime = _remote_runtime(tmp_path, monkeypatch, marks_read_failures=False)
     runtime.tool_call_id = "read-1"
     monkeypatch.setattr("deerflow.sandbox.tools._read_file_from_sandbox", lambda *args, **kwargs: content)
 
     result = read_file_tool.func(runtime=runtime, path="/mnt/user-data/uploads/five.txt", start_line=2, end_line=4)
 
     assert result.content == content
+
+
+def test_model_range_labels_genuine_error_prefixed_local_content(tmp_path, monkeypatch) -> None:
+    """The local provider raises on a failed read, so an ``Error:``-prefixed
+    string from it is genuine content and receives the `N | ` labels."""
+    runtime = _local_runtime(tmp_path)
+    runtime.tool_call_id = "read-1"
+    monkeypatch.setattr("deerflow.sandbox.tools._read_file_from_sandbox", lambda *args, **kwargs: "Error: timeout\nretry after 60s")
+
+    result = read_file_tool.func(runtime=runtime, path="/mnt/user-data/uploads/five.txt", start_line=1, end_line=2)
+
+    assert result.content == ("Source lines (for exact edits, copy the text after the first ' | '):\n1 | Error: timeout\n2 | retry after 60s")
+
+
+def test_model_range_labels_genuine_error_prefixed_content_on_a_marking_provider(tmp_path, monkeypatch) -> None:
+    """A provider that marks failed reads returns genuine content starting with
+    ``Error:`` as plain text, so the labeled range display applies to it."""
+    runtime = _remote_runtime(tmp_path, monkeypatch, marks_read_failures=True)
+    runtime.tool_call_id = "read-1"
+    monkeypatch.setattr("deerflow.sandbox.tools._read_file_from_sandbox", lambda *args, **kwargs: "Error: timeout\nretry after 60s")
+
+    result = read_file_tool.func(runtime=runtime, path="/mnt/user-data/uploads/five.txt", start_line=1, end_line=2)
+
+    assert result.content == ("Source lines (for exact edits, copy the text after the first ' | '):\n1 | Error: timeout\n2 | retry after 60s")

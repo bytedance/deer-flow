@@ -298,6 +298,7 @@ class RunRecord:
     error: str | None = None
     model_name: str | None = None
     store_only: bool = False
+    final_checkpoint_id: str | None = field(default=None, kw_only=True)
     total_input_tokens: int = 0
     total_output_tokens: int = 0
     total_tokens: int = 0

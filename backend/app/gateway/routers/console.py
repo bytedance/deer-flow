@@ -14,6 +14,7 @@ which persists no run history to report on.
 import asyncio
 import logging
 import math
+import re
 from datetime import UTC, datetime, time, timedelta
 from typing import NamedTuple
 
@@ -223,10 +224,25 @@ def _pricing_currency(pricing: dict[str, _ModelPricing]) -> str | None:
     return next(iter(pricing.values())).currency if pricing else None
 
 
+# Dated snapshot suffix providers append when they resolve an alias, e.g.
+# ``gpt-4o`` -> ``gpt-4o-2024-08-06``, ``claude-sonnet-4-5`` -> ``claude-sonnet-4-5-20250929``.
+_SNAPSHOT_SUFFIX = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$")
+
+
 def _lookup_pricing(pricing: dict[str, _ModelPricing], model: str | None) -> _ModelPricing | None:
+    """Price for a provider-reported model id.
+
+    Usage buckets carry the id the provider reported, which for an alias is
+    often a dated snapshot. An exact match wins, so a snapshot priced on its
+    own keeps that price; otherwise the snapshot falls back to its alias.
+    """
     if not model:
         return None
-    return pricing.get(model) or pricing.get(model.lower())
+    price = pricing.get(model) or pricing.get(model.lower())
+    if price is None:
+        base = _SNAPSHOT_SUFFIX.sub("", model)
+        price = pricing.get(base) or pricing.get(base.lower())
+    return price
 
 
 def _token_cost(input_tokens: int, output_tokens: int, price: _ModelPricing, cache_read_tokens: int = 0) -> float:
