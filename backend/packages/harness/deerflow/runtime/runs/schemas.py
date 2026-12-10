@@ -32,7 +32,9 @@ def should_stamp_stop_reason(ctx: object, candidate: str) -> bool:
     Run-level hard stops (``token_capped``, ``loop_capped``) outrank
     per-response provider stops (``safety_capped``, ``model_length_capped``,
     ``model_stream_interrupted``), which outrank non-terminal caps
-    (``subagent_limit_capped``). Equal-tier reasons preserve the first write.
+    (``subagent_limit_capped``). Unrecognized nonempty reasons share the lowest
+    tier, so they can fill an empty slot and can be replaced by a higher-tier
+    reason. Equal-tier reasons preserve the first write.
     """
     if not isinstance(ctx, dict):
         return False

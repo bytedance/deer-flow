@@ -399,3 +399,23 @@ def test_stop_reason_precedence_prevents_lower_or_equal_tier_overwrite():
     loop_mw._apply({"messages": [AIMessage(content="", tool_calls=tool_calls)]}, runtime)
     loop_mw._apply({"messages": [AIMessage(content="", tool_calls=tool_calls)]}, runtime)
     assert ctx["stop_reason"] == "token_capped"
+
+
+@pytest.mark.parametrize(
+    ("existing", "candidate", "expected"),
+    [
+        (None, "extension_capped", True),
+        ("extension_capped", "subagent_limit_capped", False),
+        ("extension_capped", "model_length_capped", True),
+        ("extension_capped", "loop_capped", True),
+        ("subagent_limit_capped", "extension_capped", False),
+        ("safety_capped", "extension_capped", False),
+        ("token_capped", "extension_capped", False),
+        ("extension_capped", "other_extension_capped", False),
+    ],
+)
+def test_unknown_stop_reason_has_lowest_priority_and_keeps_first_on_ties(existing, candidate, expected):
+    from deerflow.runtime.runs.schemas import should_stamp_stop_reason
+
+    context = {} if existing is None else {"stop_reason": existing}
+    assert should_stamp_stop_reason(context, candidate) is expected
