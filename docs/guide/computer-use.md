@@ -104,7 +104,7 @@ What the bridge does between DeerFlow and the driver:
 
 Limits:
 
-- Linux and X11 only, one application per desktop (`DESKTOP_APP_COMMAND`, default Firefox ESR), no CJK fonts unless you add them in a derived image. The image is about 1.5 GB and idles at about 500 MB of memory with Firefox.
+- Linux and X11 only, one application per desktop (`DESKTOP_APP_COMMAND`, default Firefox ESR), no CJK fonts unless you add them in a derived image. The image is about 1.3 GB and idles at about 500 MB of memory with Firefox.
 - The image has been exercised on arm64 only. The x86_64 `cua-driver` wheel is pinned the same way but has not been run.
 - Actions report `effect: unverifiable`; the agent confirms each one with a new observation.
 - An application needs the accessibility bus to expose its tree. Firefox does; for another application check `computer_observe` before you rely on element indices, otherwise the agent works from screenshots and pixels.
