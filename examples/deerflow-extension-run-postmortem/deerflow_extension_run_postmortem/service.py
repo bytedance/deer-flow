@@ -95,8 +95,9 @@ class PostmortemService:
         The feed is ordered by change sequence across *every* thread in the
         evidence grant, not by run recency, so a bounded scan cannot prove a run
         is the newest. Only a scan that reached the end of the feed may answer a
-        run; an incomplete scan answers ``complete: false`` so the caller can ask
-        for a run ID instead of being shown an older run as "latest".
+        run. Return ``complete: false`` when the feed is incomplete or the
+        snapshot lookup limit leaves unchecked candidates and no owned run
+        has been found. The caller can then ask for a run ID.
 
         ``list_changed_runs`` is allowlist-scoped for the plugin, not for the
         caller, so each candidate's snapshot is checked against the caller before
@@ -132,7 +133,7 @@ class PostmortemService:
                 continue
             if snapshot.owner_id == user_id:
                 return {"run": {"run_id": item.run_id, "status": item.status, "updated_at": item.updated_at}, "complete": True, "scanned": scanned}
-        return {"run": None, "complete": True, "scanned": scanned}
+        return {"run": None, "complete": len(newest_first) <= candidate_limit, "scanned": scanned}
 
     async def _read_events(self, evidence: CompletedRunEvidenceReader, snapshot: CompletedRunSnapshot, limits: EvidenceLimits) -> list[CompletedRunEvent]:
         """Follow the event cursor until the snapshot ends or the cap is met."""

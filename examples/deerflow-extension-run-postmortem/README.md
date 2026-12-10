@@ -48,10 +48,11 @@ The same plugin adds a **Run postmortem** page (sidebar entry, localized en/zh)
 with the same data. When the host supplies the current thread id to the surface,
 the page prefills it; hosts that mount pages without thread context leave the
 field empty, so it stays editable. The page can load the latest run the caller
-owns on that thread **when the changed-run feed can be read to its end**; a
-scan that reaches its page limit or cannot advance its cursor asks for a run
-ID without presenting an older run as latest. The page ranks runs by creation
-time and skips candidates that become unavailable before the owner check.
+owns on that thread after reading the changed-run feed to its end. The page
+ranks runs by creation time and skips candidates that become unavailable
+before the owner check. It asks for a run ID when pagination stops early or
+the snapshot lookup limit leaves unchecked candidates and no owned run has
+been found.
 It renders the verdict, anomalies, activity and a timeline that reveals
 further events on demand, and downloads the
 Markdown report. It reaches the host only
