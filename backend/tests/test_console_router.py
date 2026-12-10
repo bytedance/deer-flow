@@ -490,6 +490,17 @@ class TestPricing:
         assert by_id["r1"]["cost"] == pytest.approx(_R1_COST_CACHED)
         assert by_id["r3"]["cost"] is None  # unpriced model
 
+    def test_unpriced_usage_does_not_inherit_run_model_price(self, client, session_factory, monkeypatch):
+        monkeypatch.setattr(console, "get_app_config", lambda: _priced_config())
+        _insert_usage_row(session_factory, "r-unpriced", {"gpt-x": {"input_tokens": 800, "output_tokens": 400, "total_tokens": 1200}})
+
+        runs = client.get("/api/console/runs").json()["runs"]
+        assert next(row for row in runs if row["run_id"] == "r-unpriced")["cost"] is None
+        usage = client.get("/api/console/usage").json()
+        assert usage["by_model"]["gpt-x"]["cost"] is None
+        assert usage["total_cost"] == pytest.approx(_R1_COST_CACHED + _R2_COST)
+        assert client.get("/api/console/stats").json()["total_cost"] == pytest.approx(_R1_COST_CACHED + _R2_COST + _R4_COST)
+
     def test_cache_hits_billed_at_miss_price_without_hit_price(self, client, monkeypatch):
         """No input_cache_hit_per_million configured → conservative upper bound."""
         monkeypatch.setattr(console, "get_app_config", lambda: _priced_config(cache_hit_price=None))

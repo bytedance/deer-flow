@@ -228,6 +228,11 @@ fences, including unclosed fences, in complete and streamed replies.
    When a provider reports a dated snapshot ID such as `gpt-4o-2024-08-06`,
    Console prices it at the configured `gpt-4o` entry unless that snapshot has
    its own pricing.
+   If a run records that any model call omitted token usage, its cost is unknown
+   even when other calls reported tokens and have configured prices.
+   Otherwise, when per-model input or output counts show usage, Console sums
+   costs for the priced models. If none have a price, the run cost is unknown.
+   It uses the run's model for pricing only when no usable per-model counts exist.
    For older runs without a per-model usage breakdown, Console attributes the
    recorded total and input token counts to the run's model.
 
