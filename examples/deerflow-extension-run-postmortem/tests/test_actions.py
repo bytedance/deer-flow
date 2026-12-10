@@ -141,6 +141,22 @@ async def test_latest_run_follows_the_feed_to_its_end():
     assert evidence.run_calls == [None, "c2"]
 
 
+@pytest.mark.parametrize("new_created_at", ["2026-12-09T08:00:00.5Z", "2026-12-09T16:00:00.5+08:00"])
+async def test_latest_run_uses_creation_time_when_an_older_run_changes_later(new_created_at: str):
+    evidence = FakeEvidence(
+        runs=(
+            RunStatusView(thread_id="t1", run_id="new", status="success", created_at=new_created_at, updated_at="2026-12-09T08:01:00Z"),
+            RunStatusView(thread_id="t1", run_id="old", status="error", created_at="2026-12-09T08:00:00Z", updated_at="2026-12-09T08:02:00Z"),
+        ),
+        snapshots={"old": snapshot(run_id="old", status="error"), "new": snapshot(run_id="new")},
+    )
+    _, actions = await service_with(evidence)
+
+    result = await actions_by_name(actions)["latest"]({"thread_id": "t1"}, user("alice"))
+
+    assert result == {"run": {"run_id": "new", "status": "success", "updated_at": "2026-12-09T08:01:00Z"}, "complete": True, "scanned": 2}
+
+
 async def test_an_unscanned_feed_never_reports_an_older_run_as_latest():
     # The feed is ordered across every thread in the grant, so a run beyond the
     # scan bound may be newer than anything this thread showed.

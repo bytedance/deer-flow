@@ -8,6 +8,7 @@ the interpretation of one sealed run, exposed as JSON and Markdown.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Mapping
+from datetime import UTC, datetime
 from typing import Any
 
 from deerflow_extension_api import (
@@ -22,6 +23,7 @@ from deerflow_extension_api import (
     resolve_run_evidence_reader,
 )
 from deerflow_extension_api.plugins import ActionContext, BackendAction
+from deerflow_extension_api.run_evidence import RunStatusView
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
@@ -30,6 +32,14 @@ from deerflow_extension_run_postmortem.postmortem import Postmortem, build_postm
 DEFAULT_MAX_EVENTS = 200
 MAX_EVENTS = 2000
 _STATUS_BY_CODE = {"NOT_GRANTED": 409, "NOT_FOUND": 404, "BAD_REQUEST": 400}
+
+
+def _run_created_at(run: RunStatusView) -> datetime:
+    try:
+        created_at = datetime.fromisoformat(run.created_at)
+    except ValueError:
+        return datetime.min.replace(tzinfo=UTC)
+    return created_at if created_at.tzinfo is not None else created_at.replace(tzinfo=UTC)
 
 
 class PostmortemError(RuntimeError):
@@ -92,7 +102,7 @@ class PostmortemService:
         anything is returned.
         """
         evidence = self._require_evidence()
-        matched: list[Any] = []
+        matched: list[RunStatusView] = []
         scanned = 0
         cursor: str | None = None
         seen: set[str] = set()
@@ -108,7 +118,9 @@ class PostmortemService:
             cursor = page.next_cursor
         if not complete:
             return {"run": None, "complete": False, "scanned": scanned}
-        for item in reversed(matched[-candidate_limit:]):
+        # Stable sorting preserves the previous change order for tied or missing dates.
+        newest_first = sorted(reversed(matched), key=_run_created_at, reverse=True)
+        for item in newest_first[:candidate_limit]:
             snapshot = await evidence.get_snapshot(thread_id=item.thread_id, run_id=item.run_id, limits=EvidenceLimits(max_events=1))
             if snapshot.owner_id == user_id:
                 return {"run": {"run_id": item.run_id, "status": item.status, "updated_at": item.updated_at}, "complete": True, "scanned": scanned}

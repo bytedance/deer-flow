@@ -50,7 +50,8 @@ the page prefills it; hosts that mount pages without thread context leave the
 field empty, so it stays editable. The page can load the latest run the caller
 owns on that thread **when the changed-run feed can be read to its end**; a
 bounded scan that stops early says so and asks for a run ID instead of
-presenting an older run as latest. It renders the verdict, anomalies, activity
+presenting an older run as latest. The page ranks runs by creation time even
+when an older run is updated later. It renders the verdict, anomalies, activity
 and a timeline that reveals further events on demand, and downloads the
 Markdown report. It reaches the host only
 through three declared actions — `latest`, `report`, `markdown` — so the page
