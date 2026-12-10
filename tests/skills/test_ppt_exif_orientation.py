@@ -92,31 +92,90 @@ def _embedded_gray(tmp_path, image_path):
         return embedded.convert("L")
 
 
+def _embedded_gray_from_image(tmp_path, image):
+    """Run generate_ppt on an in-memory image, bypassing on-disk mode limits."""
+    image_path = tmp_path / "slide.tif"
+    image_path.touch()  # generate_ppt checks os.path.exists before opening
+
+    def fake_open(path, *_args, **_kwargs):
+        # Image objects implement the context-manager protocol, so returning a
+        # plain Image works both for generate_ppt's `with Image.open(...)` and
+        # for python-pptx's direct `PIL.Image.open(stream)` call.
+        if str(path) == str(image_path):
+            return image.copy()
+        return original_open(path, *_args, **_kwargs)
+
+    original_open = Image.open
+    Image.open = fake_open
+    try:
+        return _embedded_gray(tmp_path, image_path)
+    finally:
+        Image.open = original_open
+
+
 def test_16bit_gray_scaled_not_clamped(tmp_path):
-    """A mid-gray 16-bit scan must stay mid-gray, not turn white."""
+    """A partial-range 16-bit scan must stretch over 0..255, not crush to black."""
     image_path = tmp_path / "slide.png"
     with Image.new("I;16", (32, 32)) as image:
-        image.putdata([32768] * (32 * 32))
+        # Content tops out at 2000: a fixed /256 divisor gives gray 7; using the
+        # actual data range maps the mid value to mid-gray instead.
+        image.putdata([2000 if i % 2 else 0 for i in range(32 * 32)])
         image.save(image_path)
-    assert _embedded_gray(tmp_path, image_path).getpixel((16, 16)) == pytest.approx(
-        128, abs=2
-    )
+    gray = _embedded_gray(tmp_path, image_path)
+    assert gray.getextrema()[1] == pytest.approx(255, abs=2)
+    assert gray.getpixel((0, 0)) == pytest.approx(0, abs=2)
+    assert gray.getpixel((1, 0)) == pytest.approx(255, abs=2)
+
+
+@pytest.mark.parametrize("mode", ["I;16B", "I;16L"])
+def test_16bit_endian_gray_scaled(tmp_path, mode):
+    """point(callable) is unsupported on these modes; normalize via float instead."""
+    image = Image.new(mode, (32, 32))
+    image.putdata([65535 if i % 2 else 0 for i in range(32 * 32)])
+    gray = _embedded_gray_from_image(tmp_path, image)
+    assert gray.getextrema()[1] == pytest.approx(255, abs=2)
+    assert gray.getpixel((0, 0)) == pytest.approx(0, abs=2)
+    assert gray.getpixel((1, 0)) == pytest.approx(255, abs=2)
 
 
 def test_32bit_int_gray_scaled(tmp_path):
+    """A 32-bit I image with values above 65535 must not clamp to white."""
     image_path = tmp_path / "slide.tif"
     with Image.new("I", (32, 32)) as image:
-        image.putdata([32768] * (32 * 32))
+        image.putdata([100000 if i % 2 else 65536 for i in range(32 * 32)])
         image.save(image_path)
-    assert _embedded_gray(tmp_path, image_path).getpixel((16, 16)) == pytest.approx(
-        128, abs=2
-    )
+    gray = _embedded_gray(tmp_path, image_path)
+    assert gray.getpixel((0, 0)) == pytest.approx(0, abs=2)
+    assert gray.getpixel((1, 0)) == pytest.approx(255, abs=2)
 
 
 def test_float_gray_scaled_to_8bit(tmp_path):
+    """Normalized 0..1 float data must be stretched to 0..255."""
     image_path = tmp_path / "slide.tif"
     with Image.new("F", (32, 32)) as image:
-        image.putdata([0.5] * (32 * 32))
+        image.putdata([1.0 if i % 2 else 0.0 for i in range(32 * 32)])
+        image.save(image_path)
+    gray = _embedded_gray(tmp_path, image_path)
+    assert gray.getpixel((0, 0)) == pytest.approx(0, abs=2)
+    assert gray.getpixel((1, 0)) == pytest.approx(255, abs=2)
+
+
+def test_negative_float_gray_scaled(tmp_path):
+    """Signed float data (-1..0) must not be sent to black by a fixed scale."""
+    image_path = tmp_path / "slide.tif"
+    with Image.new("F", (32, 32)) as image:
+        image.putdata([0.0 if i % 2 else -1.0 for i in range(32 * 32)])
+        image.save(image_path)
+    gray = _embedded_gray(tmp_path, image_path)
+    assert gray.getpixel((0, 0)) == pytest.approx(0, abs=2)
+    assert gray.getpixel((1, 0)) == pytest.approx(255, abs=2)
+
+
+def test_flat_high_bitdepth_image_is_neutral(tmp_path):
+    """A no-contrast image gets a neutral gray instead of clamping to white."""
+    image_path = tmp_path / "slide.tif"
+    with Image.new("I", (32, 32)) as image:
+        image.putdata([100000] * (32 * 32))
         image.save(image_path)
     assert _embedded_gray(tmp_path, image_path).getpixel((16, 16)) == pytest.approx(
         128, abs=2

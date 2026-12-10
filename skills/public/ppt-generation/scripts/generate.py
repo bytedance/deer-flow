@@ -70,19 +70,25 @@ def generate_ppt(
                 image_format = "PNG"
             elif img.mode == "P":
                 img = img.convert("RGB")
-            elif img.mode in ("I;16", "I;16B", "I;16L", "I"):
+            elif img.mode in ("I;16", "I;16B", "I;16L", "I", "F"):
                 # JPEG cannot store high-bit-depth grayscale modes. Pillow's
-                # plain convert("L") clamps values above 255 to white instead
-                # of scaling them, so a mid-gray 16-bit scan would turn almost
-                # entirely white. Scale the 16-bit range down to 8 bits first.
-                img = img.point(lambda value: value / 256).convert("L").convert("RGB")
-            elif img.mode == "F":
-                # Floating-point images typically hold normalized 0..1 data,
-                # which a plain convert("L") would clamp to near-black. Bring
-                # that range up to 8 bits before the JPEG save.
-                _, high = img.getextrema()
-                scale = 255 / high if high > 1.0 else 255
-                img = img.point(lambda value, s=scale: value * s).convert("L")
+                # plain convert("L") clamps values above 255 to white, and a
+                # fixed /256 divisor crushes 32-bit `I` data to white and
+                # partial-range 16-bit data to near-black. Normalizing through
+                # 32-bit float using the image's actual range handles every
+                # case uniformly. The float conversion also sidesteps the
+                # fact that `point(callable)` is unsupported on I;16B/I;16L.
+                as_float = img.convert("F")
+                low, high = as_float.getextrema()
+                if high > low:
+                    scale = 255.0 / (high - low)
+                    img = as_float.point(
+                        lambda value, lo=low, s=scale: (value - lo) * s
+                    ).convert("L")
+                else:
+                    # No dynamic range (flat image); pick a neutral gray
+                    # instead of clamping high values to white.
+                    img = Image.new("L", img.size, 128)
                 img = img.convert("RGB")
 
             # Calculate dimensions to fill slide while maintaining aspect ratio
