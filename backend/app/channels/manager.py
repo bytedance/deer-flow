@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from html import escape
@@ -1540,6 +1540,23 @@ def _make_inbound_file_sandbox_readable(file_path: Path) -> None:
     apply_upload_sandbox_permits(file_path, stat.S_IRGRP | stat.S_IROTH)
 
 
+async def _open_inbound_http_client() -> httpx.AsyncClient:
+    """Load TLS trust off-loop and close any client built after cancellation."""
+    construction = asyncio.create_task(asyncio.to_thread(httpx.AsyncClient, timeout=httpx.Timeout(20.0)))
+    try:
+        return await asyncio.shield(construction)
+    except asyncio.CancelledError:
+
+        async def close_late_client() -> None:
+            client = await construction
+            await client.aclose()
+
+        # Preserve the original cancellation even if construction or close fails.
+        with suppress(Exception, asyncio.CancelledError):
+            await await_drained(close_late_client())
+        raise
+
+
 async def _ingest_inbound_files(thread_id: str, msg: InboundMessage, *, user_id: str | None = None) -> list[dict[str, Any]]:
     try:
         return await _ingest_inbound_files_impl(thread_id, msg, user_id=user_id)
@@ -1570,7 +1587,8 @@ async def _ingest_inbound_files_impl(thread_id: str, msg: InboundMessage, *, use
 
     created: list[dict[str, Any]] = []
     file_reader = INBOUND_FILE_READERS.get(msg.channel_name, _read_http_inbound_file)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+    client: httpx.AsyncClient | None = None
+    try:
         for idx, f in enumerate(msg.files):
             if not isinstance(f, dict):
                 continue
@@ -1584,6 +1602,8 @@ async def _ingest_inbound_files_impl(thread_id: str, msg: InboundMessage, *, use
             elif isinstance(inline_content, (bytearray, memoryview)):
                 data = bytes(inline_content)
             else:
+                if client is None:
+                    client = await _open_inbound_http_client()
                 try:
                     data = await file_reader(f, client)
                 except Exception as exc:
@@ -1651,6 +1671,9 @@ async def _ingest_inbound_files_impl(thread_id: str, msg: InboundMessage, *, use
                     "is_image": ftype == "image",
                 }
             )
+    finally:
+        if client is not None:
+            await await_drained(client.aclose())
 
     return created
 
