@@ -21,6 +21,37 @@ SCRIPT = (
         ("first\r\nsecond", "a\rb\r\nc", "first<br>second", "a<br>b<br>c"),
         ("path", r"a\|b", "path", r"a\\\|b"),
         ("数量", 12, "数量", "12"),
+        ("*Product*", "_SALE_", "&#42;Product&#42;", "&#95;SALE&#95;"),
+        (
+            "[Quarter]",
+            "[Q4](https://example.com)",
+            "&#91;Quarter&#93;",
+            "&#91;Q4&#93;(https&#58;//example.com)",
+        ),
+        (
+            "`code`",
+            "~~old~~ and $x$",
+            "&#96;code&#96;",
+            "&#126;&#126;old&#126;&#126; and &#36;x&#36;",
+        ),
+        (
+            "A & B",
+            "<br> &amp;\nnext",
+            "A &amp; B",
+            "&lt;br&gt; &amp;amp;<br>next",
+        ),
+        (
+            "https://example.com/a_b",
+            "https://example.com/a_b?first=1&second=2",
+            "https&#58;//example.com/a&#95;b",
+            "https&#58;//example.com/a&#95;b?first=1&amp;second=2",
+        ),
+        (
+            "www.example.com/a_b",
+            "first_last@example.com",
+            "www&#46;example.com/a&#95;b",
+            "first&#95;last&#64;example.com",
+        ),
     ],
 )
 def test_query_markdown_export_keeps_each_cell_on_one_line(

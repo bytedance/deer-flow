@@ -557,16 +557,30 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
     return result
 
 
+# Keep table escapes and encode inline markup as text. Character references
+# avoid producing backslash-bracket pairs that the preview treats as LaTeX.
+_MARKDOWN_CELL_ESCAPES = str.maketrans(
+    {
+        **{char: f"&#{ord(char)};" for char in "*_[]`~$@"},
+        "\\": r"\\",
+        "|": r"\|",
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+    }
+)
+_MARKDOWN_AUTOLINK_PREFIX = re.compile(r"https?:(?=//)|www\.", re.IGNORECASE)
+
+
 def _markdown_cell(value: object) -> str:
-    """Keep table delimiters and line breaks inside a single Markdown cell."""
-    return (
-        str(value)
-        .replace("\\", "\\\\")
-        .replace("|", "\\|")
-        .replace("\r\n", "\n")
-        .replace("\r", "\n")
-        .replace("\n", "<br>")
+    """Preserve cell text and render only source line breaks as ``<br>``."""
+    escaped = str(value).translate(_MARKDOWN_CELL_ESCAPES)
+    # GFM can consume entities verbatim inside a bare autolink. Defer link
+    # detection until after entity decoding by escaping the prefix punctuation.
+    escaped = _MARKDOWN_AUTOLINK_PREFIX.sub(
+        lambda match: f"{match[0][:-1]}&#{ord(match[0][-1])};", escaped
     )
+    return escaped.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>")
 
 
 def _json_default(value: object) -> object:
