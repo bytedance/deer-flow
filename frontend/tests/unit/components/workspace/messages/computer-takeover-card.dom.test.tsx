@@ -11,15 +11,16 @@ import type { ReactNode } from "react";
 
 const mocks = rs.hoisted(() => ({
   view: null as unknown,
+  heldByYou: false,
 }));
 
 rs.mock("@/components/workspace/computer/context", () => ({
   ComputerViewProvider: ({ children }: { children: ReactNode }) => children,
   useMaybeComputerView: () => mocks.view,
-  useComputerHeldByYou: () => false,
+  useComputerHeldByYou: () => mocks.heldByYou,
 }));
 rs.mock("@/components/ai-elements/conversation", () => ({
-  ConversationScrollButton: () => null,
+  ConversationScrollButton: () => <button data-testid="scroll-to-bottom" />,
   Conversation: ({ children }: { children: ReactNode }) => (
     <div>{children}</div>
   ),
@@ -152,6 +153,7 @@ function withI18n(children: ReactNode) {
 
 beforeEach(() => {
   mocks.view = null;
+  mocks.heldByYou = false;
 });
 
 afterEach(() => {
@@ -407,5 +409,16 @@ describe("MessageList computer takeover", () => {
         option_id: "done",
       }),
     );
+  });
+
+  it("hides the scroll-to-bottom button while this browser holds the desktop", () => {
+    mocks.view = fakeView().view;
+    const { rerender } = render(list(rs.fn(async () => true)));
+    expect(screen.queryByTestId("scroll-to-bottom")).not.toBeNull();
+
+    // It would sit on the live frame and take clicks meant for the desktop.
+    mocks.heldByYou = true;
+    rerender(list(rs.fn(async () => true)));
+    expect(screen.queryByTestId("scroll-to-bottom")).toBeNull();
   });
 });

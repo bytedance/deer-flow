@@ -105,7 +105,7 @@ What the bridge does between DeerFlow and the driver:
 Limits:
 
 - Linux and X11 only, one application per desktop (`DESKTOP_APP_COMMAND`, default Firefox ESR), no CJK fonts unless you add them in a derived image. The image is about 1.3 GB and idles at about 500 MB of memory with Firefox.
-- The image has been exercised on arm64 only. The x86_64 `cua-driver` wheel is pinned the same way but has not been run.
+- The image has been exercised natively on arm64 and on x86_64 under QEMU emulation, not on native x86_64 hardware.
 - Most actions report `effect: unverifiable` (typing can report `confirmed`), so the agent confirms each one with a new observation.
 - An application needs the accessibility bus to expose its tree. Firefox does; for another application check `computer_observe` before you rely on element indices, otherwise the agent works from screenshots and pixels.
 - Everything in the container runs as one unprivileged user, so the application can read the bridge's token from the process table. The token guards only this desktop: generate one per desktop and reuse it nowhere else. Firefox also runs without its user-namespace sandbox there, so the container boundary and the network policy are the isolation.
