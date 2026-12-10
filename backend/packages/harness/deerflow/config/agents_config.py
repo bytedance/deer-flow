@@ -290,6 +290,9 @@ class AgentConfig(BaseModel):
     # webhook events from the gateway dispatcher. None means "no GitHub
     # integration", which is the case for every existing agent.
     github: GitHubAgentConfig | None = None
+    # Optional per-agent turn budget translated via ``turn_budget.py`` from the
+    # assembled lead-agent middleware chain.
+    max_turns: int | None = Field(default=None, ge=1)
 
 
 # Fields explicitly managed by agent-update surfaces. Anything else declared

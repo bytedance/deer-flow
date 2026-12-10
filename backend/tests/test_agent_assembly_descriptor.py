@@ -307,6 +307,56 @@ class TestLeadAgentAssembly:
         assert subagent_policy["type_allowlist"] == ["general-purpose"]
         assert list(subagent_policy["runtime_limits"].keys()) == ["general-purpose"]
 
+    def test_assemble_lead_agent_translates_max_turns_from_middleware_chain(self, monkeypatch, caplog):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.extensions import bind_agent_build_extensions
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        self._isolate_from_the_ambient_config(monkeypatch)
+        with bind_agent_build_extensions(self._extensions_with_an_agent_assembly_observer()):
+            assembly = assemble_lead_agent({"configurable": {"thread_id": "t-turns", "max_turns": 10}})
+
+        middlewares = assembly.graph["middleware"]
+        expected = resolve_recursion_limit(10, middlewares)
+        assert expected > 100
+        assert assembly.recursion_limit == expected
+        assert assembly.descriptor.effective_policies["recursion_limit"] == expected
+
+        with caplog.at_level("WARNING"):
+            clamped = assemble_lead_agent({"configurable": {"thread_id": "t-clamp", "max_turns": 500}})
+        assert clamped.recursion_limit == 1000
+        assert any("clamped to 1000" in r.message for r in caplog.records)
+
+    def test_assemble_lead_agent_max_turns_precedence(self, monkeypatch):
+        from deerflow.agents.lead_agent import agent as lead_agent_module
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.config.agents_config import AgentConfig
+        from deerflow.config.app_config import AppConfig
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        self._isolate_from_the_ambient_config(monkeypatch)
+        app_config = AppConfig.model_validate(
+            {
+                "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+                "models": [{"name": "gpt-4o", "display_name": "GPT-4o", "use": "langchain_openai:ChatOpenAI", "model": "gpt-4o"}],
+                "max_turns": 15,
+            }
+        )
+
+        # Explicit non-default recursion_limit wins over app-level max_turns.
+        explicit = assemble_lead_agent({"configurable": {"thread_id": "t-explicit"}, "recursion_limit": 250}, app_config=app_config)
+        assert explicit.recursion_limit is None
+
+        # Default recursion_limit allows app-level max_turns to translate.
+        defaulted = assemble_lead_agent({"configurable": {"thread_id": "t-default"}, "recursion_limit": 100}, app_config=app_config)
+        assert defaulted.recursion_limit == resolve_recursion_limit(15, defaulted.graph["middleware"])
+
+        # Agent-level max_turns overrides app-level max_turns.
+        agent_config = AgentConfig(name="custom", max_turns=20)
+        monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda name, *, user_id=None: agent_config)
+        by_agent = assemble_lead_agent({"configurable": {"thread_id": "t-agent", "agent_name": "custom"}, "recursion_limit": 100}, app_config=app_config)
+        assert by_agent.recursion_limit == resolve_recursion_limit(20, by_agent.graph["middleware"])
+
     def test_observers_receive_the_descriptor(self, monkeypatch):
         from deerflow.agents.lead_agent.agent import assemble_lead_agent
         from deerflow.extensions import bind_agent_build_extensions

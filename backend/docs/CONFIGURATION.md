@@ -165,10 +165,16 @@ the Gateway logs one warning per such revision.
 Gateway runs use the top-level `recursion_limit` as their LangGraph super-step
 budget when the request does not include an explicit value. It defaults to
 `100`; raise it for deployments whose normal tasks need longer agent loops.
+Because LangGraph counts each middleware lifecycle node as a super-step, you
+can also set `max_turns` (globally in `config.yaml`, per custom agent, or per
+request in `configurable.max_turns` / `context.max_turns`) to budget by model
+turns instead; DeerFlow translates `max_turns` into the corresponding
+`recursion_limit` from the assembled middleware chain.
 Valid request values take precedence, while invalid values fall back to the
-configured default. `max_recursion_limit` (default `1000`) caps both sources to
-limit runaway LLM cost. Both settings are read per run, so changes apply to the
-next request without a Gateway restart.
+configured default. `max_recursion_limit` (default `1000`) caps all sources
+(including translated `max_turns`) to limit runaway LLM cost. These settings
+are read per run, so changes apply to the next request without a Gateway
+restart.
 
 A run that reaches its limit ends with status `error` and
 `stop_reason: recursion_capped`. Its error message lists up to five outputs it

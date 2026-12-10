@@ -109,6 +109,7 @@ class LeadAgentAssembly:
     graph: Any
     descriptor: Any
     effective_model: str | None = None
+    recursion_limit: int | None = None
 
 
 def unwrap_agent_graph(agent_result: Any) -> Any:
@@ -980,6 +981,57 @@ def _make_lead_agent(config: RunnableConfig, *, app_config: AppConfig):
     return _assemble_lead_agent(config, app_config=app_config).graph
 
 
+def _resolve_lead_recursion_limit(
+    cfg: Mapping[str, Any],
+    *,
+    config: RunnableConfig,
+    agent_config: Any,
+    app_config: AppConfig,
+    middlewares: list[Any],
+) -> int | None:
+    """Translate a configured ``max_turns`` budget through the assembled middleware chain.
+
+    Precedence:
+    1. Per-request ``max_turns`` in ``configurable``/``context`` (always wins).
+    2. Explicit non-default ``config['recursion_limit']`` from the caller.
+    3. ``agent_config.max_turns`` or ``app_config.max_turns``.
+
+    Returns ``None`` when no ``max_turns`` applies so callers keep their
+    existing ``recursion_limit`` unchanged.
+    """
+    from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+    requested_turns = cfg.get("max_turns")
+    if isinstance(requested_turns, bool) or not isinstance(requested_turns, int) or requested_turns < 1:
+        requested_turns = None
+
+    if requested_turns is None:
+        configured_limit = config.get("recursion_limit")
+        default_limit = min(app_config.recursion_limit, app_config.max_recursion_limit)
+        if isinstance(configured_limit, int) and not isinstance(configured_limit, bool) and configured_limit != default_limit:
+            return None
+        agent_turns = getattr(agent_config, "max_turns", None)
+        configured_turns = agent_turns if agent_turns is not None else app_config.max_turns
+        if isinstance(configured_turns, bool) or not isinstance(configured_turns, int) or configured_turns < 1:
+            return None
+        effective_turns = configured_turns
+    else:
+        effective_turns = requested_turns
+
+    raw_limit = resolve_recursion_limit(effective_turns, middlewares)
+    max_limit = app_config.max_recursion_limit
+    if raw_limit > max_limit:
+        logger.warning(
+            "Lead agent max_turns=%d translates to recursion_limit=%d, which exceeds max_recursion_limit=%d; clamped to %d",
+            effective_turns,
+            raw_limit,
+            max_limit,
+            max_limit,
+        )
+        return max_limit
+    return raw_limit
+
+
 def _complete_assembly(
     *,
     config: RunnableConfig,
@@ -998,6 +1050,7 @@ def _complete_assembly(
     deferred_names: frozenset[str],
     enabled_skills: list[object],
     effective_policies: dict[str, object],
+    recursion_limit: int | None = None,
 ) -> LeadAgentAssembly:
     """Describe the finished graph and hand the description to observers.
 
@@ -1016,7 +1069,7 @@ def _complete_assembly(
     from deerflow.runtime.assembly_evidence import capture_requested
 
     if not resolved_extensions.has_agent_assembly_observers and not capture_requested():
-        return LeadAgentAssembly(graph=graph, descriptor=None, effective_model=effective_model)
+        return LeadAgentAssembly(graph=graph, descriptor=None, effective_model=effective_model, recursion_limit=recursion_limit)
 
     from deerflow.agents.assembly_descriptor import build_assembly_descriptor
     from deerflow.extensions.notify import notify_agent_assembled
@@ -1024,7 +1077,7 @@ def _complete_assembly(
     resolved_policies = dict(effective_policies)
     resolved_policies.setdefault(
         "recursion_limit",
-        config.get("recursion_limit", "framework-default"),
+        recursion_limit if recursion_limit is not None else config.get("recursion_limit", "framework-default"),
     )
     descriptor = build_assembly_descriptor(
         namespace=namespace,
@@ -1043,7 +1096,7 @@ def _complete_assembly(
         effective_policies=resolved_policies,
     )
     notify_agent_assembled(descriptor, resolved_extensions)
-    return LeadAgentAssembly(graph=graph, descriptor=descriptor, effective_model=effective_model)
+    return LeadAgentAssembly(graph=graph, descriptor=descriptor, effective_model=effective_model, recursion_limit=recursion_limit)
 
 
 def _assemble_lead_agent(
@@ -1544,6 +1597,13 @@ def _assemble_lead_agent(
         state_schema=get_thread_state_schema(mode),
         context_schema=dict,
     )
+    resolved_recursion_limit = _resolve_lead_recursion_limit(
+        cfg,
+        config=config,
+        agent_config=agent_config,
+        app_config=resolved_app_config,
+        middlewares=middlewares,
+    )
     return _complete_assembly(
         config=config,
         graph=graph,
@@ -1560,6 +1620,7 @@ def _assemble_lead_agent(
         middlewares=middlewares,
         deferred_names=setup.deferred_names,
         enabled_skills=enabled_skills,
+        recursion_limit=resolved_recursion_limit,
         effective_policies={
             "bootstrap": False,
             "non_interactive": non_interactive,

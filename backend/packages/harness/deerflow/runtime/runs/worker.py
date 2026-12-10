@@ -1663,6 +1663,10 @@ async def run_agent(
         from deerflow.agents.lead_agent.agent import LeadAgentAssembly
 
         if isinstance(agent_result, LeadAgentAssembly):
+            if agent_result.recursion_limit is not None:
+                config["recursion_limit"] = agent_result.recursion_limit
+                initial_runnable_config = RunnableConfig(**config)
+                runnable_configs.append(initial_runnable_config)
             evidence = project_assembly_evidence(agent_result.descriptor, thread_id=thread_id, run_id=run_id)
             if evidence is not None:
                 await run_manager.record_assembly_evidence(run_id, evidence)
