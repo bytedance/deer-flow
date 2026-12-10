@@ -100,15 +100,54 @@ def test_core_constraints_are_declared():
     assert (ToolProgressMiddleware, ToolErrorHandlingMiddleware) in pairs
 
     from deerflow.agents.middlewares.artifact_resolution_middleware import ArtifactResolutionMiddleware
+    from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
     from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+    from deerflow.agents.middlewares.run_input_middleware import RunInputReplanMiddleware
+    from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
     from deerflow.agents.middlewares.sandbox_audit_middleware import SandboxAuditMiddleware
+    from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
+    from deerflow.agents.middlewares.token_usage_middleware import CompletedSubagentUsageMiddleware
     from deerflow.agents.middlewares.tool_receipt_middleware import ToolReceiptMiddleware
     from deerflow.guardrails.middleware import GuardrailMiddleware
 
     for policy in (GuardrailMiddleware, SandboxAuditMiddleware, ReadBeforeWriteMiddleware, ToolProgressMiddleware):
         assert (ArtifactResolutionMiddleware, policy) in pairs
     assert (ToolReceiptMiddleware, ArtifactResolutionMiddleware) in pairs
+    for inner_guard in (
+        TokenBudgetMiddleware,
+        CompletedSubagentUsageMiddleware,
+        ModelLengthFinishReasonMiddleware,
+        SafetyFinishReasonMiddleware,
+    ):
+        assert (RunInputReplanMiddleware, inner_guard) in pairs
     core_ordering_constraints.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "inner_path",
+    [
+        ("deerflow.agents.middlewares.token_budget_middleware", "TokenBudgetMiddleware"),
+        ("deerflow.agents.middlewares.token_usage_middleware", "CompletedSubagentUsageMiddleware"),
+        ("deerflow.agents.middlewares.model_length_finish_reason_middleware", "ModelLengthFinishReasonMiddleware"),
+        ("deerflow.agents.middlewares.safety_finish_reason_middleware", "SafetyFinishReasonMiddleware"),
+    ],
+)
+def test_run_input_replan_inner_guards_are_enforced_at_runtime(inner_path):
+    import importlib
+
+    from deerflow.agents.middlewares.run_input_middleware import RunInputReplanMiddleware
+    from deerflow.extensions.ordering import core_ordering_constraints
+
+    module_name, cls_name = inner_path
+    inner_cls = getattr(importlib.import_module(module_name), cls_name)
+
+    core_ordering_constraints.cache_clear()
+    try:
+        assert_ordering([RunInputReplanMiddleware(), inner_cls.__new__(inner_cls)], {})
+        with pytest.raises(RuntimeError, match=f"RunInputReplanMiddleware.*{cls_name}"):
+            assert_ordering([inner_cls.__new__(inner_cls), RunInputReplanMiddleware()], {})
+    finally:
+        core_ordering_constraints.cache_clear()
 
 
 def test_core_constraints_are_a_plain_tuple():

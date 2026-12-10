@@ -971,6 +971,33 @@ export const zhCN: Translations = {
     memorySaveFirst: "请先保存上方的指令修改，再转入记忆。",
     memoryLoadFailed: "无法加载项目记忆。",
     memoryActionFailed: "项目记忆更新失败，请刷新后重试。",
+    ruleTracking: {
+      track: "跟踪为规则",
+      tracked: "已跟踪此规则",
+      history: "已跟踪的规则",
+      pending: "待审核的变更",
+      pendingHint: "确认变更之前，现有规则继续生效。",
+      current: "当前规则",
+      quote: "对话原文",
+      effectiveDate: "生效日期",
+      retirementDate: "撤回日期",
+      replacement: "替换文本",
+      replacementHint:
+        "若要替换规则，请使用上方引用中的原文片段，最多 300 个字符。",
+      replace: "替换规则",
+      withdraw: "仅撤回",
+      ignore: "忽略建议",
+      more: "加载更多规则和变更",
+      unavailable: "源文本已不可用。",
+      active: "生效中",
+      superseded: "已替换",
+      withdrawn: "已撤回",
+      delete: "删除已跟踪的规则",
+      deleteLabel: (content) =>
+        content ? `删除已跟踪的规则：${content}` : "删除源文本不可用的规则",
+      deleteTitle: "要删除这条已跟踪的规则吗？",
+      deleteDescription: "此版本将从项目记忆和历史记录中删除，无法撤销。",
+    },
   },
 
   trash: {
@@ -1780,7 +1807,19 @@ export const zhCN: Translations = {
     connect: "连接",
     modify: "修改",
     reconnect: "重新连接",
-    disconnect: "断开连接",
+    addConnection: "添加连接",
+    reconnectForNotifications: "重新绑定以接收通知",
+    unlinkMyAccount: "解绑我的账号",
+    accountUnlinked: "账号已解绑",
+    channelAdministration: "渠道管理",
+    disableChannel: "停用整个渠道",
+    disableTitle: (name: string) => `停用“${name}”渠道？`,
+    disableDescription: (name: string) =>
+      `这将停止“${name}”机器人，移除其运行配置，并解绑此服务器上连接到该机器人的所有账号。`,
+    adminSetupRequired: "请联系管理员配置此渠道。",
+    providerListUnavailable: "无法加载渠道列表。",
+    connectionListUnavailable: "无法加载已绑定的账号。",
+    runtimeSaved: "渠道设置已保存",
     connected: "已连接",
     notConnected: "未连接",
     pending: "待完成",
@@ -1863,6 +1902,7 @@ export const zhCN: Translations = {
         /^[A-Za-z0-9]/.test(provider)
           ? `正在等待 ${provider} 中的绑定消息…`
           : `正在等待${provider}中的绑定消息…`,
+      checkConnections: "发送命令后，可在设置中查看已绑定的账号。",
       connected: (provider: string) =>
         /^[A-Za-z0-9]/.test(provider)
           ? `${provider} 已连接`
@@ -1890,7 +1930,6 @@ export const zhCN: Translations = {
       wechat: "通过 DeerFlow Bot 接收微信 iLink 消息。",
       wecom: "通过 DeerFlow AI Bot 接收企业微信消息。",
     },
-    connectedAs: (name: string) => `已连接为 ${name}。`,
     scheduledUpdates: {
       supported: "定时任务通知：已支持，可在通知设置中管理",
       supportedAfterConnect: "定时任务通知：已支持，连接后可管理通知",

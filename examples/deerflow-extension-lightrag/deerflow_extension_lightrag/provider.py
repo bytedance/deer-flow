@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 
@@ -13,6 +14,12 @@ from deerflow.knowledge import KnowledgeCapabilities, KnowledgeRequestContext, R
 from deerflow.knowledge.providers import validate_scope_capabilities
 from deerflow.knowledge.sources import redact_strings
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, field_validator
+
+_SUPPORTS_EVIDENCE_DEPENDENCIES = "depends_on" in RetrievalHit.model_fields
+# Hosts before the query excerpt keep cutting long chunks at their head.
+_SUPPORTS_QUERY_EXCERPT = "excerpt_chars" in inspect.signature(normalize_retrieval_result).parameters
+# The host formats provider results with format_result's default per-chunk budget.
+_EXCERPT_CHARS = 800
 
 
 class Settings(BaseModel):
@@ -80,10 +87,12 @@ def normalize_relations(data: dict) -> RetrievalResult:
                 evidence_positions[key] = len(hits)
             positions.append(evidence_positions[key])
         if positions:
-            # Evidence precedes its users, so prefix budgeting cannot leave an
-            # emitted edge referring to a chunk omitted by the shared formatter.
-            evidence_refs = ", ".join(f"result [{position}]" for position in positions)
-            hits.append(RetrievalHit(content=f"Evidence: {evidence_refs}.\n{path}"))
+            if _SUPPORTS_EVIDENCE_DEPENDENCIES:
+                hits.append(RetrievalHit(content=path, depends_on=positions))
+            else:
+                # Older hosts still expect the references in the hit text.
+                evidence_refs = ", ".join(f"result [{position}]" for position in positions)
+                hits.append(RetrievalHit(content=f"Evidence: {evidence_refs}.\n{path}"))
         elif evidence_omitted:
             hits.append(RetrievalHit(content=path + "\nEvidence omitted for this edge: bounded view."))
         else:
@@ -144,7 +153,10 @@ class LightRAGProvider:
         return redact_strings(payload["data"], key)
 
     async def search_scoped(self, query: str, *, context: KnowledgeRequestContext) -> RetrievalResult:
-        return normalize_retrieval_result(await self._data(query, context))
+        data = await self._data(query, context)
+        if _SUPPORTS_QUERY_EXCERPT:
+            return normalize_retrieval_result(data, query=query, excerpt_chars=_EXCERPT_CHARS)
+        return normalize_retrieval_result(data)
 
     async def relations_search(self, query: str, *, context: KnowledgeRequestContext) -> RetrievalResult:
         return normalize_relations(await self._data(query, context))

@@ -701,6 +701,30 @@ class ThreadBranchResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def _delete_sandbox_thread_storage(thread_id: str, *, user_id: str | None, workspace_config: AppConfig | None) -> None:
+    """Remove thread files the sandbox provider keeps outside the Gateway."""
+    from deerflow.config.app_config import pop_current_app_config, push_current_app_config
+    from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+    from deerflow.sandbox.sandbox_provider import get_initialized_sandbox_provider, get_sandbox_provider
+
+    try:
+        provider = get_initialized_sandbox_provider()
+        if provider is None:
+            if workspace_config is None:
+                return
+            push_current_app_config(workspace_config)
+            try:
+                provider = get_sandbox_provider()
+            finally:
+                pop_current_app_config()
+        provider.delete_thread_storage(thread_id, user_id=user_id)
+    except SandboxCapacityExceededError as exc:
+        raise HTTPException(status_code=503, detail="Sandboxes are busy; delete the thread again shortly.") from exc
+    except Exception as exc:
+        logger.exception("Failed to delete sandbox files for thread %s", sanitize_log_param(thread_id))
+        raise HTTPException(status_code=500, detail="Failed to delete the thread's sandbox files.") from exc
+
+
 def _delete_thread_data(thread_id: str, paths: Paths | None = None, *, user_id: str | None = None) -> ThreadDeleteResponse:
     """Delete local persisted filesystem data for a thread."""
     path_manager = paths or get_paths()
@@ -847,6 +871,8 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
     run_manager = get_run_manager(request)
     batch_repo = getattr(request.app.state, "subagent_batch_repo", None)
     approval_store = getattr(request.app.state, "approval_store", None)
+    # First, so a failure leaves the thread intact and the deletion retryable.
+    await await_drained(run_file_io(_delete_sandbox_thread_storage, thread_id, user_id=user_id, workspace_config=getattr(request.app.state, "thread_workspace_config", None)))
     if approval_store is not None:
         await await_drained(approval_store.delete_thread(thread_id, user_id=user_id))
     if batch_repo is not None:
@@ -964,6 +990,14 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
         pass  # Playwright is an optional dependency.
     except Exception:
         logger.debug("Could not close browser session for %s (not critical)", sanitize_log_param(thread_id))
+
+    # Tear down any process-local Computer Use session across all incarnations (best-effort).
+    try:
+        from deerflow.computer import get_computer_session_manager
+
+        await get_computer_session_manager().close_thread(user_id=user_id, thread_id=thread_id)
+    except Exception:
+        logger.debug("Could not close computer session for %s (not critical)", sanitize_log_param(thread_id))
 
     # Tear down persistent MCP sessions scoped to this user/thread (best-effort).
     # The same invariant as the browser session above applies, and harder: a

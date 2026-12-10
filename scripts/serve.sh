@@ -321,6 +321,22 @@ if [ "$ACTION" = "stop" ]; then
     exit 0
 fi
 
+# The Gateway starts in backend/. Check an explicit selector there, and use
+# that same directory for extras detection so a checkout file cannot shadow it.
+CONFIG_LOOKUP_DIR="$REPO_ROOT"
+if [ -n "$DEER_FLOW_CONFIG_PATH" ]; then
+    CONFIG_LOOKUP_DIR="$REPO_ROOT/backend"
+    if ! (cd "$CONFIG_LOOKUP_DIR" && [ -f "$DEER_FLOW_CONFIG_PATH" ]); then
+        echo "✗ No DeerFlow config file found at DEER_FLOW_CONFIG_PATH=$DEER_FLOW_CONFIG_PATH (checked from $CONFIG_LOOKUP_DIR)."
+        exit 1
+    fi
+elif [ ! -f "${DEER_FLOW_PROJECT_ROOT:-$REPO_ROOT}/config.yaml" ] && \
+     [ ! -f backend/config.yaml ] && [ ! -f config.yaml ]; then
+    echo "✗ No DeerFlow config file found."
+    echo "  Run 'make setup' (recommended) or 'make config' to generate config.yaml."
+    exit 1
+fi
+
 ALREADY_STOPPED=false
 if [ "$ACTION" = "restart" ]; then
     stop_all
@@ -397,27 +413,19 @@ if ! $ALREADY_STOPPED; then
     sleep 1
 fi
 
-# ── Config check ─────────────────────────────────────────────────────────────
-
-if ! { \
-        [ -n "$DEER_FLOW_CONFIG_PATH" ] && [ -f "$DEER_FLOW_CONFIG_PATH" ] || \
-        [ -f "$DEER_FLOW_PROJECT_ROOT/config.yaml" ] || \
-        [ -f backend/config.yaml ] || \
-        [ -f config.yaml ]; \
-    }; then
-    echo "✗ No DeerFlow config file found."
-    echo "  Run 'make setup' (recommended) or 'make config' to generate config.yaml."
-    exit 1
+CONFIG_UPGRADED=false
+# A successful early upgrade lets extras detection use the upgraded config.
+if $SKIP_INSTALL; then
+    bash "$REPO_ROOT/scripts/config-upgrade.sh"
+    CONFIG_UPGRADED=true
+elif (cd "$REPO_ROOT/backend" && uv run --no-sync python -c "import deerflow" >/dev/null 2>&1) &&
+    bash "$REPO_ROOT/scripts/config-upgrade.sh"; then
+    CONFIG_UPGRADED=true
+else
+    echo "[serve.sh] Deferring config upgrade until after backend dependency sync"
 fi
 
-bash "$REPO_ROOT/scripts/config-upgrade.sh"
-
 # ── Install dependencies ────────────────────────────────────────────────────
-
-# Pick a runnable Python for the extras detector. On Windows/Git Bash,
-# `python3` can resolve to the Microsoft Store alias in WindowsApps, which is
-# present on PATH but not executable from Bash.
-DETECT_PYTHON="$(_pick_python || true)"
 
 # Resolve uv extras (postgres, etc.) from UV_EXTRAS or config.yaml so that
 # `uv sync` does not wipe out optional dependencies on every restart. See
@@ -428,11 +436,21 @@ DETECT_PYTHON="$(_pick_python || true)"
 # Stderr is intentionally NOT redirected so the user sees:
 #   - whitelist warnings (e.g. "ignoring invalid UV_EXTRAS entry ';'");
 #   - detector crashes (e.g. unexpected Python error).
-# `|| true` keeps `set -e` from killing dev startup on a detector failure;
-# the result is just an empty UV_EXTRAS_FLAGS, which means "no extras".
+# If the detector fails, startup continues without extras.
 UV_EXTRAS_FLAGS=""
-if [ -n "$DETECT_PYTHON" ]; then
-    UV_EXTRAS_FLAGS=$("$DETECT_PYTHON" "$REPO_ROOT/scripts/detect_uv_extras.py" || { echo "[serve.sh] detect_uv_extras.py failed (exit $?) — proceeding without extras" >&2; echo ""; })
+# Resolve the probed Python before changing directories so a relative PATH
+# entry still points to the executable we probed at the checkout root.
+if DETECT_PYTHON="$(_pick_python)" && DETECT_PYTHON="$(command -v "$DETECT_PYTHON")"; then
+    case "$DETECT_PYTHON" in
+        /*|[A-Za-z]:/*) ;;
+        */*) DETECT_PYTHON="$REPO_ROOT/$DETECT_PYTHON" ;;
+    esac
+    UV_EXTRAS_FLAGS=$(
+        cd "$CONFIG_LOOKUP_DIR" && "$DETECT_PYTHON" "$REPO_ROOT/scripts/detect_uv_extras.py" || {
+            echo "[serve.sh] detect_uv_extras.py failed (exit $?) — proceeding without extras" >&2
+            echo ""
+        }
+    )
 fi
 
 if ! $SKIP_INSTALL; then
@@ -448,6 +466,12 @@ if ! $SKIP_INSTALL; then
     echo "✓ Dependencies synced"
 else
     echo "⏩ Skipping dependency install (--skip-install)"
+fi
+
+if ! $CONFIG_UPGRADED; then
+    # Extras were selected from the pre-upgrade config. Any extras newly required
+    # by this upgrade will be installed on the next dependency sync.
+    bash "$REPO_ROOT/scripts/config-upgrade.sh"
 fi
 
 # ── Banner ───────────────────────────────────────────────────────────────────

@@ -341,6 +341,123 @@ async def test_atomic_claim_ack_is_a_snapshot_of_the_committed_outcome(store):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("strategy", ["interrupt", "rollback"])
+async def test_atomic_claim_records_the_effective_cancel_action(store, strategy):
+    """The claim is an accepted cancellation: the durable row must carry the
+    strategy so peer retries apply the same cross-action rule as the owner."""
+    manager = manager_for(store)
+    old = await manager.create_or_reject("thread", user_id="review")
+    await manager.try_start(old.run_id)
+    await manager.create_or_reject("thread", multitask_strategy=strategy, user_id="review")
+    row = await store.get(old.run_id, user_id="review")
+    assert row["status"] == "interrupted"
+    assert row["cancel_action"] == strategy
+    assert row["cancel_requested_at"] is not None
+
+
+@pytest.mark.anyio
+async def test_atomic_claim_keeps_an_already_accepted_cancel_action(store):
+    """A rollback request accepted before the interrupt-strategy replacement
+    stays the winning action; the claim must not rewrite it, and the owner's
+    record must execute that same winner instead of the new run's strategy."""
+    manager = manager_for(store)
+    old = await manager.create_or_reject("thread", user_id="review")
+    await manager.try_start(old.run_id)
+    old.task = asyncio.create_task(asyncio.Event().wait())
+    try:
+        assert await store.request_cancel(old.run_id, action="rollback") == "rollback"
+        await manager.create_or_reject("thread", multitask_strategy="interrupt", user_id="review")
+        row = await store.get(old.run_id, user_id="review")
+        assert row["cancel_action"] == "rollback"
+        # The worker decides checkpoint restoration from abort_action; it must
+        # match the durable winner a peer retry reads, not the replacement's
+        # strategy.
+        assert old.abort_action == row["cancel_action"] == "rollback"
+        assert old.rollback_finalization_pending
+    finally:
+        old.task.cancel()
+        await asyncio.gather(old.task, return_exceptions=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("accepted,strategy", [("rollback", "interrupt"), ("interrupt", "rollback")])
+async def test_atomic_replacement_owner_and_peer_agree_on_the_winning_action(store, accepted, strategy):
+    """Whichever action was accepted first, the owner's retry verdict and the
+    peer's retry verdict must agree, in both orderings."""
+    from deerflow.runtime.runs.manager import CancelOutcome
+
+    manager = manager_for(store)
+    peer = RunManager(store=store, worker_id="peer", run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=5, grace_seconds=0))
+    old = await manager.create_or_reject("thread")
+    await manager.try_start(old.run_id)
+    old.task = asyncio.create_task(asyncio.Event().wait())
+    try:
+        assert await peer.cancel(old.run_id, action=accepted) == CancelOutcome.requested
+        await manager.create_or_reject("thread", multitask_strategy=strategy)
+        assert old.abort_action == accepted
+        owner_retry = await manager.cancel(old.run_id, action="rollback")
+        peer_retry = await peer.cancel(old.run_id, action="rollback")
+        if accepted == "rollback":
+            assert owner_retry == CancelOutcome.cancelled
+            assert peer_retry == CancelOutcome.requested
+        else:
+            assert owner_retry == CancelOutcome.not_cancellable
+            assert peer_retry == CancelOutcome.not_cancellable
+    finally:
+        old.task.cancel()
+        await asyncio.gather(old.task, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_foreign_expired_claim_does_not_advertise_rollback(store):
+    """A dead worker's expired run has no task and no rollback point on any
+    worker; a rollback-strategy claim must not advertise a rollback acceptance
+    nobody can execute."""
+    from deerflow.runtime.runs.manager import CancelOutcome
+
+    expiry = (datetime.now(UTC) + timedelta(seconds=-1)).isoformat()
+    await store.put("dead-run", thread_id="thread", status="running", owner_worker_id="dead-worker", lease_expires_at=expiry)
+    replacer = RunManager(store=store, worker_id="replacer", run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=5, grace_seconds=0))
+    peer = RunManager(store=store, worker_id="peer", run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=5, grace_seconds=0))
+    await replacer.create_or_reject("thread", multitask_strategy="rollback")
+    row = await store.get("dead-run")
+    assert row["status"] == "interrupted"
+    assert row["cancel_action"] == "interrupt"
+    assert "dead-run" not in replacer._runs
+    assert await peer.cancel("dead-run", action="rollback") == CancelOutcome.not_cancellable
+    assert await peer.cancel("dead-run") == CancelOutcome.requested
+
+
+@pytest.mark.anyio
+async def test_foreign_expired_claim_keeps_an_already_accepted_rollback(store):
+    """A rollback accepted while the owner was alive stays the winner even if
+    the owner later dies; the expired-claim downgrade only applies to rows
+    with no accepted action."""
+    expiry = (datetime.now(UTC) + timedelta(seconds=-1)).isoformat()
+    await store.put("dead-run", thread_id="thread", status="running", owner_worker_id="dead-worker", lease_expires_at=expiry)
+    assert await store.request_cancel("dead-run", action="rollback") == "rollback"
+    replacer = RunManager(store=store, worker_id="replacer", run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=5, grace_seconds=0))
+    await replacer.create_or_reject("thread", multitask_strategy="interrupt")
+    row = await store.get("dead-run")
+    assert row["cancel_action"] == "rollback"
+
+
+@pytest.mark.anyio
+async def test_peer_rollback_retry_after_atomic_rollback_claim_stays_accepted(store):
+    """While the claimed run is still finalizing its rollback, a peer retry
+    of that rollback keeps the idempotent acceptance instead of 409."""
+    from deerflow.runtime.runs.manager import CancelOutcome
+
+    manager = manager_for(store)
+    old = await manager.create_or_reject("thread")
+    await manager.try_start(old.run_id)
+    await manager.create_or_reject("thread", multitask_strategy="rollback")
+    peer = RunManager(store=store, worker_id="peer", run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=5, grace_seconds=0))
+    assert await peer.cancel(old.run_id, action="rollback") == CancelOutcome.requested
+    assert await peer.cancel(old.run_id) == CancelOutcome.requested
+
+
+@pytest.mark.anyio
 async def test_atomic_replacement_rejects_live_peer_without_ack(store):
     from deerflow.runtime.runs.manager import ConflictError
 
@@ -442,3 +559,81 @@ async def test_direct_cancel_keeps_terminal_confirmation_behind_rollback(store, 
         record.task.cancel()
         await asyncio.gather(record.task, return_exceptions=True)
         await manager.stop_heartbeat(timeout=0.1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("lease", ["expired", "null", "malformed"])
+async def test_foreign_claim_downgrades_rollback_for_every_unreachable_lease(store, lease):
+    """Every foreign row that reaches the claim mutation is unreachable: live
+    foreign leases raise ConflictError earlier, so expired, NULL and malformed
+    leases must all downgrade a rollback claim to the interrupt actually
+    performed."""
+    now = datetime.now(UTC)
+    if lease == "expired":
+        expiry = (now - timedelta(seconds=100)).isoformat()
+    elif lease == "null":
+        expiry = None
+    else:
+        expiry = "not-a-timestamp"
+    if lease == "malformed" and type(store).__name__ != "MemoryRunStore":
+        # SQL stores parse lease timestamps at the column boundary; the
+        # malformed-string shape is only reachable on dict-backed stores.
+        pytest.skip("SQL lease columns cannot hold a malformed timestamp")
+    await store.put("foreign-run", thread_id="thread", status="running", owner_worker_id="dead-worker", lease_expires_at=expiry)
+    replacer = RunManager(store=store, worker_id="replacer", run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=5, grace_seconds=10))
+    await replacer.create_or_reject("thread", multitask_strategy="rollback")
+    row = await store.get("foreign-run")
+    assert row["status"] == "interrupted"
+    assert row["cancel_action"] == "interrupt"
+
+
+@pytest.mark.anyio
+async def test_grace_window_foreign_claim_raises_before_any_mutation(store):
+    """A foreign lease expired less than grace_seconds ago is still treated as
+    live by the claim scan: it raises ConflictError untouched rather than
+    downgrading, matching the manager's grace-window takeover deferral."""
+    from deerflow.runtime.runs.manager import ConflictError
+
+    expiry = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    await store.put("foreign-grace", thread_id="thread", status="running", owner_worker_id="stalled-worker", lease_expires_at=expiry)
+    replacer = RunManager(store=store, worker_id="replacer", run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=5, grace_seconds=10))
+    with pytest.raises(ConflictError, match="owned by another worker"):
+        await replacer.create_or_reject("thread", multitask_strategy="rollback")
+    row = await store.get("foreign-grace")
+    assert row["status"] == "running"
+    assert row["cancel_action"] is None
+
+
+@pytest.mark.anyio
+async def test_live_foreign_lease_claim_raises_before_any_mutation(store):
+    """The claim's downgrade only sees unreachable foreign rows: a live
+    foreign lease must raise ConflictError with the row untouched."""
+    from deerflow.runtime.runs.manager import ConflictError
+
+    expiry = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
+    await store.put("foreign-live", thread_id="thread", status="running", owner_worker_id="other-worker", lease_expires_at=expiry)
+    replacer = RunManager(store=store, worker_id="replacer", run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=5, grace_seconds=0))
+    with pytest.raises(ConflictError, match="owned by another worker"):
+        await replacer.create_or_reject("thread", multitask_strategy="rollback")
+    row = await store.get("foreign-live")
+    assert row["status"] == "running"
+    assert row["cancel_action"] is None
+
+
+@pytest.mark.anyio
+async def test_try_start_failure_adopts_the_durable_cancel_winner(store):
+    """When start_run loses to a durable cancellation, the local record must
+    adopt the recorded winner instead of keeping the default interrupt, so
+    the owner's retry verdict matches what peers read from the row."""
+    from deerflow.runtime.runs.manager import RunStartOutcome
+
+    manager = manager_for(store)
+    record = await manager.create_or_reject("thread")
+    # request_cancel records the winner without changing status; start_run
+    # only fails once the row has actually left pending (claim or shutdown).
+    assert await store.request_cancel(record.run_id, action="rollback") == "rollback"
+    row = await store.get(record.run_id)
+    await store.put(record.run_id, thread_id=row["thread_id"], status="interrupted", owner_worker_id=row["owner_worker_id"], lease_expires_at=row["lease_expires_at"], created_at=row["created_at"])
+    assert await manager.try_start(record.run_id) == RunStartOutcome.cancelled
+    assert record.abort_action == "rollback"
+    assert record.abort_event.is_set()

@@ -390,13 +390,28 @@ status payload rather than the latest thread checkpoint: a later run on the
 same thread may have advanced the head, and `/wait` does not claim that head
 as this run's result. That status is the durable row after completion, not
 the hydrated record from admission time. The original creating `/wait` still
-returns this run's checkpoint even if a retry overlaps while it is waiting. Retrying a finished run whose SSE log is gone emits a `gap` frame
+reads the checkpoint identified by its worker, even if a later run finishes first.
+If that checkpoint is unavailable, it returns the run status and error.
+Retrying a finished run whose SSE log is gone emits a `gap` frame
 (`stream_replay_gap`, `recovery: reload_durable_state`) on the creating
 `/runs/stream` endpoint and closes without an `end` frame; reload durable
 thread/run state instead of treating the stream as empty. Observer joins of
 that same run still end with `end`. Stateless `/api/langgraph/runs/stream`
 does not accept this header and keeps the existing missing-stream close of
 `end`; the `gap` signal is only on a thread-scoped creating retry.
+
+`on_disconnect` governs the creating request of `/runs/stream` and `/runs/wait`,
+thread-scoped and stateless. With the default `cancel`, the Gateway interrupts
+the run once when the client closes the connection before the run ends, for
+example after a client or proxy read timeout, so a retry on the same thread is
+admitted once the cancellation completes. The run can read `interrupted` while
+it is still finalizing, so a retry may briefly get 409; back off and retry.
+`continue` keeps the run going; read
+its result from the run record and thread state. A run that ends first is never
+cancelled. Observer joins never cancel. Neither does a `/runs/stream` or
+`/runs/wait` retry with the same `Idempotency-Key`, whether the run is on this
+worker or another, nor a stream or wait on a managed coordination worker's
+thread, whose run the task driver started.
 
 **Request Body:**
 ```json
@@ -428,7 +443,7 @@ does not accept this header and keeps the existing missing-stream close of
 **Run Option Compatibility:**
 - Supported concurrency strategies: `reject`, `rollback`, and `interrupt`
 - Compatibility default: `if_not_exists="create"`; this matches DeerFlow's current behavior
-- Artifact delivery is enforced automatically when a run creates or modifies regular files under `/mnt/user-data/outputs`. `present_files` or `present_shared_artifact` must present at least one path produced by the current run (or a directory containing it), and the terminal receipt must be persisted; presenting only an unrelated file does not satisfy delivery. Runs without changed outputs retain ordinary conversational behavior. `artifact_delivery` is not a client-settable run option. A run failed this way is stored as `error`, and its stream carries an `error` event (name `RunError`) with the delivery message before `end`, matching the `/wait` error envelope and the step-limit event described under `recursion_limit`. Any other terminal `error` the worker commits after the graph ends — an unpersisted delivery receipt, or a scheduled-goal cleanup that failed — publishes the same event with that error message.
+- When DeerFlow detects new or modified regular files under `/mnt/user-data/outputs`, it checks whether `present_files` or `present_shared_artifact` presented at least one of those files or a directory containing one. Ordinary runs record the result with `advisory` enforcement and can succeed even if no presentation matches or the terminal receipt cannot be persisted. If the run participates in a goal or the worker cannot read the goal state, enforcement is `required`. The run then needs both a match and a persisted terminal receipt to succeed. Runs without changed outputs retain ordinary conversational behavior. `artifact_delivery` is not a client-settable run option. A run failed this way is stored as `error`, and its stream carries an `error` event (name `RunError`) with the delivery message before `end`, matching the `/wait` error envelope and the step-limit event described under `recursion_limit`. Any other terminal `error` the worker commits after the graph ends — an unpersisted delivery receipt, or a scheduled-goal cleanup that failed — publishes the same event with that error message.
 - Unsupported options return `422`: `webhook`, `stream_resumable=true`, `after_seconds`, `feedback_keys`, any non-null `on_completion` value (including the SDK values `"complete"` and `"continue"`), `if_not_exists="reject"`, and `multitask_strategy="enqueue"`
 - `stream_resumable=false` is accepted: it is the LangGraph SDK's default and requests the non-resumable stream DeerFlow already serves
 - Undeclared SDK options, including `checkpoint_during` and `durability`, also return `422` instead of being silently discarded
@@ -437,6 +452,7 @@ does not accept this header and keeps the existing missing-stream close of
 - `config.configurable` and `config.context` must be objects or `null`; any other value returns `422` (`invalid_run_config_section`)
 - An `assistant_id` that does not normalize to letters, digits and hyphens returns `422`, as does a non-string `agent_name` in `config.configurable`, `config.context` or `context`
 - A message in `input.messages` that cannot be parsed returns `400` naming its index
+- A bootstrap run (`is_bootstrap`) with no `agent_name` in its run context (`context` or `config.context`) returns `403` unless the caller is an admin. Its `setup_agent` call would replace the default agent's `SOUL.md`, which every user's default agent reads; a name only in `config.configurable` does not reach that tool. A personal access token never counts as an admin here, and an internal caller such as an IM channel is judged by the owner it acts for
 - These checks run before a run is created
 
 When outputs changed during the run, `run.delivery` events retain the Slice 1
@@ -1263,9 +1279,9 @@ Content-Type: application/json
 ```
 
 An archive that is not a valid skill returns `400`, for example one with unsafe
-or conflicting member paths, invalid frontmatter, a member CRC-32 mismatch found
-during extraction, or a `SKILL.md` that is missing or is not a file. A skill name
-that already exists returns `409`.
+or conflicting member paths, invalid frontmatter, a damaged, encrypted, or
+unsupported archive member found during extraction, or a `SKILL.md` that is
+missing or is not a file. A skill name that already exists returns `409`.
 
 #### Upload and Install Skill
 
@@ -1871,6 +1887,10 @@ GET /api/threads/{thread_id}/artifacts/{path}
 Owner-scoped task management for `/workspace/scheduled-tasks`. Reads need
 `threads:read`; mutations need `threads:write`, and create, update, resume and
 trigger also need `runs:create`.
+
+Schedule edits, changes to either limit (`end_at` or `max_runs`), and resumes
+can return `409 task_changed` if another writer changes the schedule, status,
+next occurrence or either limit after validation. Reload the task and retry.
 
 ```http
 GET    /api/scheduled-tasks

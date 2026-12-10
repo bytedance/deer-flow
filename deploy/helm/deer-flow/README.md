@@ -43,7 +43,7 @@ Point the chart at the published images:
 ```yaml
 image:
   registry: ghcr.io/<owner>     # owner prefix; images are <owner>/deer-flow-<name>
-  tag: "<version>"              # match the release tag (sans leading `v`)
+  tag: "v<version>"             # full Git release tag, e.g. v2.2.0
   pullSecrets:
     - { name: regcred }         # only if the GHCR package is private
 ```
@@ -76,8 +76,9 @@ REGISTRY=ghcr.io/yourorg
 TAG=latest
 
 # backend - build with the `postgres` extra so multi-replica deploys can use
-# shared Postgres (matches the published image)
-docker build -t $REGISTRY/deer-flow-backend:$TAG --build-arg UV_EXTRAS=postgres -f backend/Dockerfile .
+# shared Postgres, and `opensandbox` for OpenSandboxProvider (matches the
+# published image)
+docker build -t $REGISTRY/deer-flow-backend:$TAG --build-arg UV_EXTRAS=postgres,opensandbox -f backend/Dockerfile .
 # frontend
 docker build -t $REGISTRY/deer-flow-frontend:$TAG -f frontend/Dockerfile .
 # provisioner
@@ -157,7 +158,7 @@ they resolve from the `secrets` map):
 
 ```yaml
 config: |
-  config_version: 68
+  config_version: 69
   models:
     - name: gpt-4
       use: langchain_openai:ChatOpenAI
@@ -259,6 +260,9 @@ kubectl -n deer-flow port-forward svc/nginx 2026:2026
 curl http://localhost:2026/health          # gateway liveness via nginx
 curl http://localhost:2026/health/ready    # readiness: database, checkpointer, stream_bridge, provisioner
 ```
+
+If you changed `nginx.service.port` in your values, use that port on both
+sides of `port-forward` and in the URLs above.
 
 `/health/ready` is what the gateway `readinessProbe` hits. It answers 503 while
 Postgres or the Redis stream bridge is unreachable (`stream_bridge: unreachable`),
@@ -483,7 +487,9 @@ kubectl -n deer-flow exec deploy/deer-flow-provisioner -- curl -s localhost:8002
   (audited against `docker/provisioner/app.py`).
 - **Skills.** Disabled by default (emptyDir at `/app/skills`). Populate via
   `skills.existingClaim` or `skills.configMap`, or bake skills into a custom
-  gateway image.
+  gateway image. A ConfigMap needs `skills.configMapItems` to lay out skill
+  directories: its keys cannot contain `/`, so each item maps a key to a path
+  such as `public/<name>/SKILL.md`.
 
 ## Security
 
@@ -686,6 +692,23 @@ helm template deer-flow deploy/helm/deer-flow -n deer-flow -f my-values.yaml | \
 ```
 
 ## Upgrading an existing GitOps deployment
+
+### Preserve the bundled PostgreSQL password
+
+Older releases could generate a password even when you set
+`postgresql.auth.password`. On a cluster-connected Helm upgrade, the chart
+reuses the password from its installed Secret for both `postgres-password`
+and the Gateway connection string, even if the configured value differs.
+
+An offline `helm template` render cannot read the installed Secret. Before
+the first GitOps sync, verify that the installed Secret's `postgres-password`
+can authenticate to the existing database. Supply that password as
+`postgresql.auth.password` through your GitOps secret mechanism. Quote it in
+YAML and keep it set for subsequent syncs. An empty value generates a fresh
+password on each offline render. Changing this setting alone leaves the
+database role's password on the existing volume untouched.
+
+### Preserve StatefulSet volume claim templates
 
 If your controller syncs `helm template` output, the chart's `lookup` cannot
 read the installed StatefulSets. Kubernetes rejects changes to their

@@ -339,6 +339,10 @@ class E2BSandboxProvider(SandboxProvider):
         # IDs currently reconnecting or stopping. This grants one retry owner
         # to each tombstone and prevents a second call from freeing its slot.
         self._evictions_in_progress: set[str] = set()
+        # Last eviction attempt per id, so one unkillable tombstone cannot keep
+        # taking the turn while other warm entries stay unexamined.
+        self._eviction_attempts: dict[str, int] = {}
+        self._eviction_attempt_seq = 0
         # Remote IDs that are between tracked lifecycle states. Shutdown uses
         # this set to retain cleanup visibility during remote calls.
         self._remote_ops_in_progress: set[str] = set()
@@ -2827,24 +2831,46 @@ class E2BSandboxProvider(SandboxProvider):
             elapsed_ms,
         )
 
+    def _eviction_turn_locked(self, sandbox_id: str) -> int:
+        """Return an entry's place in the eviction rotation, joining new entries last.
+
+        A warm entry that was never attempted must not outrank a tombstone that
+        still waits for its retry: under create/release churn a steady supply of
+        fresh entries would otherwise keep the pending tombstone from ever being
+        examined, and its transitioning slot stays charged.
+        """
+        seq = self._eviction_attempts.get(sandbox_id)
+        if seq is None:
+            seq = self._eviction_attempt_seq
+            self._eviction_attempts[sandbox_id] = seq
+            self._eviction_attempt_seq += 1
+        return seq
+
     def _evict_oldest_warm(self) -> str | None:
-        """Evict the oldest warm entry, holding a transitioning slot.
+        """Evict the warm entry that has waited longest for an attempt.
 
         The warm entry is popped and a transitioning slot is taken.  The slot
-        stays occupied until the control plane confirms the VM is gone.
+        stays occupied until the control plane confirms the VM is gone.  A
+        tombstone whose destruction is still unconfirmed keeps its slot, but it
+        does not keep taking the turn: the least recently attempted candidate
+        wins, so every other warm entry is examined before one is retried.
         """
         with self._lock:
-            retryable = self._eviction_tombstones - self._evictions_in_progress
-            if retryable:
-                evict_id = next(iter(retryable))
-                self._evictions_in_progress.add(evict_id)
-            elif self._warm_pool:
-                evict_id, (_, _) = self._warm_pool.popitem(last=False)
-                self._eviction_tombstones.add(evict_id)
-                self._evictions_in_progress.add(evict_id)
-                self._begin_transition_locked()
-            else:
+            live = set(self._warm_pool) | self._eviction_tombstones
+            if len(self._eviction_attempts) > len(live):
+                self._eviction_attempts = {sid: seq for sid, seq in self._eviction_attempts.items() if sid in live}
+            candidates = [(self._eviction_turn_locked(sid), rank, sid) for rank, sid in enumerate(self._warm_pool) if sid not in self._evictions_in_progress]
+            candidates.extend((self._eviction_turn_locked(sid), len(self._warm_pool), sid) for sid in self._eviction_tombstones - self._evictions_in_progress)
+            if not candidates:
                 return None
+            _, _, evict_id = min(candidates)
+            self._eviction_attempts[evict_id] = self._eviction_attempt_seq
+            self._eviction_attempt_seq += 1
+            if evict_id in self._warm_pool:
+                del self._warm_pool[evict_id]
+                self._eviction_tombstones.add(evict_id)
+                self._begin_transition_locked()
+            self._evictions_in_progress.add(evict_id)
 
         if not self._claim_ownership(evict_id, for_destroy=True):
             logger.info("Deferring warm-pool eviction for %s because a peer owns it", evict_id)
@@ -3116,6 +3142,7 @@ class E2BSandboxProvider(SandboxProvider):
             self._warm_pool.clear()
             self._eviction_tombstones.clear()
             self._evictions_in_progress.clear()
+            self._eviction_attempts.clear()
             self._remote_ops_in_progress.clear()
             self._unowned_remote_ops_in_progress.clear()
             self._thread_sandboxes.clear()
