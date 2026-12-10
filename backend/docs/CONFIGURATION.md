@@ -1710,6 +1710,18 @@ embedded calls keep their existing acquisition behavior. Restart after changing
 these settings. Use the [sandbox benchmarks](../scripts/benchmark/sandbox/README.md)
 to measure first-tool wait, unused speculation, and resource pressure on your host.
 
+For AIO sandboxes, `sandbox.auto_restart` defaults to `true`. DeerFlow checks
+cached containers before reuse on acquire or the next tool call, including
+tools with isolated skill views. Checks for the same sandbox run one at a
+time, so parallel tool calls can wait for a slow runtime health check.
+Recovery verifies the runtime's identity and retires a confirmed failure under
+the ownership lease before acquiring a replacement.
+
+Set `sandbox.auto_restart` to `false` to skip proactive liveness checks.
+Docker network restrictions still apply, and failures reported by an existing
+client still go through recovery. Restart the Gateway to apply this setting.
+A command that was already submitted is never replayed automatically.
+
 **BoxLite micro-VM Sandbox** (runs sandbox code in daemonless OCI micro-VMs):
 ```yaml
 sandbox:
@@ -1739,6 +1751,14 @@ all boxes are active.
 **Docker Execution with Kubernetes** (runs sandbox code in Kubernetes pods via provisioner service):
 
 This mode runs each sandbox in an isolated Kubernetes Pod on your **host machine's cluster**. Requires Docker Desktop K8s, OrbStack, or similar local K8s setup.
+
+Use the matching provisioner image for crash-loop detection and generation-fenced
+recovery. An indeterminate health result alone permits cached reuse. A Pending
+or Terminating Pod, or a Pod without a ready Service, defers reuse. Recovery
+deletes the verified Pod UID and removes a Service only when it is bound to
+that UID. An unbound Service can be reused by the replacement Pod. If the Pod
+delete fails after Service removal, the next acquire uses Pod presence to
+resume the recorded teardown.
 
 ```yaml
 sandbox:

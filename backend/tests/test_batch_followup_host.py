@@ -547,6 +547,10 @@ async def test_worker_wakes_the_same_waiting_goal_and_accounts_once(batch_host, 
     launched = await controller.dispatch(batch)
     assert launched["status"] == "dispatched"
     assert (await runs.wait(thread_id=batch["thread_id"], run_id=launched["run_id"], timeout=5)).status == "success"
+    # The worker can report success before it writes the goal outcome.
+    record = await state.run_manager.get(launched["run_id"], user_id=batch["user_id"])
+    assert record is not None and record.task is not None
+    await asyncio.wait_for(asyncio.shield(record.task), timeout=5)
     result = await runs.get_state(thread_id=batch["thread_id"])
     assert result["values"]["goal_outcome"]["status"] == "achieved"
     assert result["values"]["goal_outcome"]["continuation_count"] == 1

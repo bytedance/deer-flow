@@ -9,7 +9,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from deerflow.sandbox.exceptions import SandboxNotFoundError, SandboxRuntimeError
-from deerflow.sandbox.lease import get_sandbox_lease_manager, run_sync_lifecycle_operation
+from deerflow.sandbox.lease import can_reuse_cached_sandbox, can_reuse_cached_sandbox_async, get_sandbox_lease_manager, run_sync_lifecycle_operation
 from deerflow.sandbox.recovery import SandboxInstanceRef, supports_instance_recovery
 from deerflow.sandbox.sandbox_provider import get_initialized_sandbox_provider, get_sandbox_provider
 
@@ -70,14 +70,28 @@ class DeferredSkillView:
         self.prepare()
         return provider
 
-    def _bound_sandbox(self) -> Sandbox | None:
+    def _bound_sandbox(self) -> tuple[SandboxProvider, SandboxInstanceRef] | None:
         sandbox = self.sandbox
         if sandbox is None:
             return None
         provider = get_initialized_sandbox_provider()
         if provider is None or get_sandbox_lease_manager(provider).binding_for(self.owner_id) != sandbox.id:
             return None
-        return sandbox if provider.get(sandbox.id) is sandbox else None
+        return (provider, SandboxInstanceRef(sandbox.id, sandbox)) if provider.get(sandbox.id) is sandbox else None
+
+    def _reuse_bound_sandbox(self) -> Sandbox | None:
+        if (bound := self._bound_sandbox()) is not None:
+            provider, ref = bound
+            if can_reuse_cached_sandbox(provider, ref):
+                return ref.sandbox
+        return None
+
+    async def _reuse_bound_sandbox_async(self) -> Sandbox | None:
+        if (bound := self._bound_sandbox()) is not None:
+            provider, ref = bound
+            if await can_reuse_cached_sandbox_async(provider, ref):
+                return ref.sandbox
+        return None
 
     @staticmethod
     def _publish(runtime: Any, sandbox: Sandbox) -> Sandbox:
@@ -107,10 +121,10 @@ class DeferredSkillView:
             logger.warning("Failed to roll back async sandbox acquisition: %s", ref.sandbox_id, exc_info=True)
 
     def initialize(self, runtime: Any) -> Sandbox:
-        if (sandbox := self._bound_sandbox()) is not None:
+        if (sandbox := self._reuse_bound_sandbox()) is not None:
             return self._publish(runtime, sandbox)
         with self._sync_lock:
-            if (sandbox := self._bound_sandbox()) is not None:
+            if (sandbox := self._reuse_bound_sandbox()) is not None:
                 return self._publish(runtime, sandbox)
             self.sandbox = None
             self._clear(runtime)
@@ -126,10 +140,10 @@ class DeferredSkillView:
             return self._publish(runtime, ref.sandbox)
 
     async def initialize_async(self, runtime: Any) -> Sandbox:
-        if (sandbox := self._bound_sandbox()) is not None:
+        if (sandbox := await self._reuse_bound_sandbox_async()) is not None:
             return self._publish(runtime, sandbox)
         async with self._get_async_lock():
-            if (sandbox := self._bound_sandbox()) is not None:
+            if (sandbox := await self._reuse_bound_sandbox_async()) is not None:
                 return self._publish(runtime, sandbox)
             self.sandbox = None
             self._clear(runtime)

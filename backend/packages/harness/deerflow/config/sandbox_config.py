@@ -263,6 +263,7 @@ class SandboxConfig(BaseModel):
     AioSandboxProvider specific options:
         port: Base port for sandbox containers (default: 8080)
         container_prefix: Prefix for container names (default: deer-flow-sandbox)
+        auto_restart: Replace crashed cached containers before reuse (default: true).
         mounts: List of volume mounts to share directories with the container
         thread_data_mounts: Override whether thread data is already visible to
             the sandbox through shared mounts. Omit to auto-detect from the backend.
@@ -406,6 +407,10 @@ class SandboxConfig(BaseModel):
     mounts: list[VolumeMountConfig] = Field(
         default_factory=list,
         description="List of volume mounts to share directories between host and container",
+    )
+    auto_restart: bool = Field(
+        default=True,
+        description="startup-only: AioSandboxProvider replaces crashed cached containers before reuse. Set false to skip liveness-based replacement.",
     )
     thread_data_mounts: bool | None = Field(
         default=None,

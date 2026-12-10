@@ -26,6 +26,7 @@ import pytest
 from deerflow.community.tenki.provider import _BOOTSTRAP_TIMEOUT, TenkiSandboxProvider, _import_client
 from deerflow.community.tenki.sandbox import TenkiSandbox
 from deerflow.config.app_config import AppConfig
+from deerflow.sandbox.read_failure import ReadFailureText
 
 # ── Fake Tenki SDK ────────────────────────────────────────────────────
 
@@ -537,7 +538,11 @@ def test_append_to_missing_file_creates_it() -> None:
 
 def test_read_missing_file_returns_error() -> None:
     box = TenkiSandbox("sb", _FakeSandbox())
-    assert box.read_file("/mnt/user-data/workspace/nope.txt").startswith("Error:")
+
+    content = box.read_file("/mnt/user-data/workspace/nope.txt")
+
+    assert content.startswith("Error:")
+    assert isinstance(content, ReadFailureText)
 
 
 def test_read_file_raises_on_non_utf8() -> None:
