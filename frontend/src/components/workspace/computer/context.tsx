@@ -244,3 +244,13 @@ function ComputerViewController({
 export function useMaybeComputerView(): ComputerViewContextValue | null {
   return useContext(ComputerViewContext);
 }
+
+/**
+ * True while this browser controls the desktop. Pointer input over the live
+ * frame then goes to the desktop, so overlays such as the conversation's
+ * scroll-to-bottom button must step aside.
+ */
+export function useComputerHeldByYou(): boolean {
+  const state = useContext(ComputerViewContext)?.stream.state;
+  return state?.status === "open" && state.you;
+}

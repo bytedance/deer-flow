@@ -106,14 +106,14 @@ Limits:
 
 - Linux and X11 only, one application per desktop (`DESKTOP_APP_COMMAND`, default Firefox ESR), no CJK fonts unless you add them in a derived image. The image is about 1.3 GB and idles at about 500 MB of memory with Firefox.
 - The image has been exercised on arm64 only. The x86_64 `cua-driver` wheel is pinned the same way but has not been run.
-- Actions report `effect: unverifiable`; the agent confirms each one with a new observation.
+- Most actions report `effect: unverifiable` (typing can report `confirmed`), so the agent confirms each one with a new observation.
 - An application needs the accessibility bus to expose its tree. Firefox does; for another application check `computer_observe` before you rely on element indices, otherwise the agent works from screenshots and pixels.
 - Everything in the container runs as one unprivileged user, so the application can read the bridge's token from the process table. The token guards only this desktop: generate one per desktop and reuse it nowhere else. Firefox also runs without its user-namespace sandbox there, so the container boundary and the network policy are the isolation.
 - `cua-driver` calls its HTTP mode a legacy interface. The bridge pins the driver version, and a version bump needs the end-to-end check again.
 
 #### Kubernetes desktop template
 
-DeerFlow ships an unprivileged Kubernetes template for one `remote_cua` desktop. It ships no desktop image: you supply an image that serves the call surface above on one port and runs as a non-root user. DeerFlow never defaults to an FSL-1.1-MIT image such as `cua-spacesd`. If you use one, you obtain and license it yourself. The desktop bridge image is built for the template's defaults: it listens on `3211`, reads `CUA_ENV_TOKEN`, runs as uid `1000` and writes only under `/tmp`. That combination was run with the equivalent Docker restrictions (read-only root, all capabilities dropped, no new privileges), not on a cluster.
+DeerFlow ships an unprivileged Kubernetes template for one `remote_cua` desktop. It ships no desktop image: you supply an image that serves the call surface above on one port and runs as a non-root user. DeerFlow never defaults to an FSL-1.1-MIT image such as `cua-spacesd`. If you use one, you obtain and license it yourself. The desktop bridge image is built for the template's defaults: it listens on `3211`, reads `CUA_ENV_TOKEN`, runs as uid `1000` and writes only under `/tmp`. That combination was run with the equivalent Docker restrictions (read-only root, all capabilities dropped, no new privileges) and on a local kind cluster with both renderings of the template.
 
 The template renders four objects:
 
@@ -124,7 +124,7 @@ The template renders four objects:
 | Egress NetworkPolicy | DNS on port 53 to the cluster DNS Pods, then any public address. Blocks `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16` (including the `169.254.169.254` metadata service), `127.0.0.0/8`, `fc00::/7`, `fe80::/10`, `::1/128`, the same IPv4 ranges under the NAT64 prefix `64:ff9b::/96`, plus any extra CIDRs you configure |
 | Ingress NetworkPolicy | Only the Gateway Pods (or CIDRs you list for an out-of-cluster Gateway), and only on the MCP port |
 
-The NetworkPolicies are always rendered and cannot be disabled, because a browser on the desktop would otherwise reach cluster-internal services and cloud credentials. They take effect only on a CNI that enforces NetworkPolicy, such as Calico or Cilium, so verify that your cluster's CNI enforces them before you rely on the isolation. Add your cluster's Pod and Service CIDRs to the extra blocked list when they lie outside the built-in ranges. Also add the node addresses when they are public, because the desktop could otherwise reach NodePort Services such as the sandbox Pods, and add a custom NAT64 prefix if your IPv6-only cluster uses one. When the nodes run NodeLocal DNSCache, add its address (for example `169.254.20.10/32`) to the DNS CIDRs, because the link-local block covers it otherwise.
+The NetworkPolicies are always rendered and cannot be disabled, because a browser on the desktop would otherwise reach cluster-internal services and cloud credentials. They take effect only on a CNI that enforces NetworkPolicy, such as Calico or Cilium, so verify that your cluster's CNI enforces them before you rely on the isolation. Some CNIs that enforce NetworkPolicy, kind's kindnet among them, do not police traffic from a Pod to its own node, so the desktop can still reach that node's kubelet, an API server on the same node and any other listener there. Test egress from the desktop Pod itself; on such a CNI, keep the desktop off control-plane nodes (the chart's `computerUse.desktop.nodeSelector` and `affinity`; add the same to manifests rendered by `desktop.py`), or use a CNI that also polices host-bound traffic. Add your cluster's Pod and Service CIDRs to the extra blocked list when they lie outside the built-in ranges. Also add the node addresses when they are public, because the desktop could otherwise reach NodePort Services such as the sandbox Pods, and add a custom NAT64 prefix if your IPv6-only cluster uses one. When the nodes run NodeLocal DNSCache, add its address (for example `169.254.20.10/32`) to the DNS CIDRs, because the link-local block covers it otherwise.
 
 The desktop requires a bearer token. Store it under `CUA_ENV_TOKEN` in the Secret the Gateway already loads, so `computer_use.remote.token: $CUA_ENV_TOKEN` and the desktop share one value. The token is injected into the container as `CUA_ENV_TOKEN`; change the variable name if your image reads another one.
 
@@ -281,7 +281,7 @@ While a thread has an active desktop session, the conversation ends with a **Des
 - **One viewer per session**: a second browser tab on the same session is refused. The panel retries a lost connection a bounded number of times, then offers **Reconnect**. When the session ends (`closed` and close code `4410`), the panel stops and disappears.
 - **Live view unavailable**: `local_cua_driver` sessions, and sessions with `computer_use.stream.enabled: false`, report `stream_available: false`. The panel then shows *Live view unavailable* with the reason and offers only **End session**; take over on the DeerFlow host desktop directly.
 
-A `computer_takeover` request renders as a takeover card under the step that asked for it. The card shows the agent's reason and offers **Take over**, **Release**, **Done** and **Cancel**. Take over opens the Desktop panel and requests control once the stream is connected. Done and Cancel answer the request the same way as every other human input card, which starts the next run; if this browser still holds control, the card releases it first, because the agent cannot observe the desktop while a person holds it. When the live view is unavailable, the card asks you to finish the step on the host and then choose Done. The side chat panel never attaches to a desktop stream.
+A `computer_takeover` request renders as a takeover card under the step that asked for it. The card shows the agent's reason and offers **Take over**, **Release**, **Done** and **Cancel**. Take over opens the Desktop panel and requests control once the stream is connected. Done and Cancel answer the request the same way as every other human input card, which starts the next run; if this browser still holds control, the card releases it first, because the agent cannot observe the desktop while a person holds it. When the live view is unavailable, the card for a `local_cua_driver` desktop asks you to finish the step on the host and then choose Done; for a `remote_cua` desktop with the stream disabled, it explains that the desktop cannot be taken over from the browser and suggests Cancel. The side chat panel never attaches to a desktop stream.
 
 ## Data Handling and Isolation
 
@@ -293,7 +293,7 @@ A `computer_takeover` request renders as a takeover card under the step that ask
 
 ## Live Stream Protocol (`/api/threads/{thread_id}/computer/stream`)
 
-Available for `remote_cua` sessions when `computer_use.stream.enabled: true`. At most one viewer may attach to a session at a time (a second viewer receives close code `4409`). Frames are delivered as raw binary PNG bytes without transcoding.
+Available for `remote_cua` sessions when `computer_use.stream.enabled: true`. At most one viewer may attach to a session at a time (the Gateway refuses a second viewer with close code `4409` before the handshake completes, so browsers see a failed connection rather than the code). Frames are delivered as raw binary PNG bytes without transcoding.
 
 | Direction | Message | Notes |
 | --- | --- | --- |

@@ -477,6 +477,8 @@ export const enUS: Translations = {
         "Take over the desktop, finish the step, release control, then choose Done.",
       instructionsUnavailable:
         "Live view is unavailable for this desktop. Finish the step on the DeerFlow host directly, then choose Done.",
+      instructionsStreamDisabled:
+        "The live desktop stream is off, so this desktop cannot be taken over from the browser. Choose Cancel, or ask an administrator to enable the stream.",
       sessionInactive:
         "The desktop session is no longer active. Choose Done or Cancel to tell the agent.",
       youHaveControl: "You have control of the desktop.",

@@ -404,6 +404,7 @@ export interface Translations {
       title: string;
       instructions: string;
       instructionsUnavailable: string;
+      instructionsStreamDisabled: string;
       sessionInactive: string;
       youHaveControl: string;
       takeOver: string;

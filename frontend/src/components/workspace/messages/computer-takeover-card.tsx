@@ -110,7 +110,11 @@ export function ComputerTakeoverCard({
     : session && !session.active
       ? copy.sessionInactive
       : session?.active && !liveAvailable
-        ? copy.instructionsUnavailable
+        ? // Only the local driver runs on the DeerFlow host; a remote
+          // desktop without a stream cannot be reached by the user at all.
+          session.backend === "local_cua_driver"
+          ? copy.instructionsUnavailable
+          : copy.instructionsStreamDisabled
         : copy.instructions;
 
   const answer = async (id: ComputerTakeoverOptionId) => {

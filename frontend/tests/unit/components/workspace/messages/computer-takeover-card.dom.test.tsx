@@ -16,6 +16,7 @@ const mocks = rs.hoisted(() => ({
 rs.mock("@/components/workspace/computer/context", () => ({
   ComputerViewProvider: ({ children }: { children: ReactNode }) => children,
   useMaybeComputerView: () => mocks.view,
+  useComputerHeldByYou: () => false,
 }));
 rs.mock("@/components/ai-elements/conversation", () => ({
   ConversationScrollButton: () => null,
@@ -259,6 +260,23 @@ describe("ComputerTakeoverCard", () => {
     );
     expect(
       screen.getByRole("button", { name: "Done" }).hasAttribute("disabled"),
+    ).toBe(false);
+  });
+
+  it("does not send the user to the host for a remote desktop without a stream", () => {
+    mocks.view = fakeView({
+      liveAvailable: false,
+      session: { backend: "remote_cua", streamAvailable: false },
+    }).view;
+    render(
+      withI18n(<ComputerTakeoverCard request={request} onSubmit={rs.fn()} />),
+    );
+    expect(screen.queryByRole("button", { name: "Take over" })).toBeNull();
+    expect(screen.getByTestId("computer-takeover-note").textContent).toBe(
+      enUS.computerUse.takeover.instructionsStreamDisabled,
+    );
+    expect(
+      screen.getByRole("button", { name: "Cancel" }).hasAttribute("disabled"),
     ).toBe(false);
   });
 

@@ -116,7 +116,11 @@ import { cn } from "@/lib/utils";
 
 import { ArtifactFileList } from "../artifacts/artifact-file-list";
 import { useMaybeBrowserView } from "../browser-view";
-import { ComputerSessionPanel, ComputerViewProvider } from "../computer";
+import {
+  ComputerSessionPanel,
+  ComputerViewProvider,
+  useComputerHeldByYou,
+} from "../computer";
 import { CopyButton } from "../copy-button";
 import { useMaybeSidecar } from "../sidecar/context";
 import { SkillUsageMenu } from "../skill-usage/skill-usage-menu";
@@ -358,6 +362,18 @@ export function MessageList(props: ComponentProps<typeof MessageListContent>) {
       <MessageListContent {...props} />
     </ComputerViewProvider>
   );
+}
+
+/**
+ * The jump-to-bottom button floats over the conversation. While this browser
+ * controls the desktop it would sit on top of the live frame and swallow
+ * clicks meant for the desktop, so it steps aside until control is released.
+ */
+function MessageListScrollButton(
+  props: ComponentProps<typeof ConversationScrollButton>,
+) {
+  const heldByYou = useComputerHeldByYou();
+  return heldByYou ? null : <ConversationScrollButton {...props} />;
 }
 
 function MessageListContent({
@@ -1943,7 +1959,7 @@ function MessageListContent({
           )}
           <div style={{ height: `${paddingBottom}px` }} />
         </ConversationContent>
-        <ConversationScrollButton
+        <MessageListScrollButton
           aria-label={t.common.scrollToBottom}
           className="z-10"
           // The jump button is explicit user intent that originates outside

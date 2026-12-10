@@ -4,6 +4,7 @@ export {
 } from "./computer-session-panel";
 export {
   ComputerViewProvider,
+  useComputerHeldByYou,
   useMaybeComputerView,
   type ComputerViewContextValue,
 } from "./context";

@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 
 import {
   ComputerViewProvider,
+  useComputerHeldByYou,
   useMaybeComputerView,
   type ComputerViewContextValue,
 } from "@/components/workspace/computer/context";
@@ -102,8 +103,10 @@ const REMOTE_SESSION: ComputerSessionStatus = {
 };
 
 let latest: ComputerViewContextValue | null = null;
+let heldByYou = false;
 function Probe() {
   latest = useMaybeComputerView();
+  heldByYou = useComputerHeldByYou();
   return null;
 }
 
@@ -135,6 +138,7 @@ beforeEach(() => {
   mockedFetchSession.mockReset();
   mockedCloseSession.mockReset();
   latest = null;
+  heldByYou = false;
 });
 
 afterEach(() => {
@@ -178,6 +182,17 @@ describe("ComputerViewProvider", () => {
       }),
     );
     await waitFor(() => expect(socket.sent).toEqual([{ type: "takeover" }]));
+    expect(heldByYou).toBe(false);
+
+    // Overlays step aside only while this browser holds control.
+    act(() =>
+      socket.receive({ type: "control", controller: "human", you: true }),
+    );
+    await waitFor(() => expect(heldByYou).toBe(true));
+    act(() =>
+      socket.receive({ type: "control", controller: "idle", you: false }),
+    );
+    await waitFor(() => expect(heldByYou).toBe(false));
   });
 
   it("keeps a queued takeover through a retry and drops it once retries run out", async () => {
