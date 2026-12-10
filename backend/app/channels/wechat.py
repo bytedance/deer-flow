@@ -175,6 +175,12 @@ def _detect_image_extension_and_mime(content: bytes) -> tuple[str, str] | None:
     return None
 
 
+async def _guess_mime_type(filename: str, default: str) -> str:
+    # A cold mimetypes database stats/reads system mime.types files on first lookup.
+    mime_type, _ = await asyncio.to_thread(mimetypes.guess_type, filename)
+    return mime_type or default
+
+
 def _parse_wechat_user_id(entry: Any) -> str | None:
     """A valid iLink user ID from a string or numeric scalar, else ``None``.
 
@@ -311,6 +317,8 @@ class WechatChannel(Channel):
         self._main_loop: asyncio.AbstractEventLoop | None = None
         self._poll_task: asyncio.Task | None = None
         self._client: httpx.AsyncClient | None = None
+        self._client_lock = asyncio.Lock()
+        self._client_generation = 0
         self._auth_lock = asyncio.Lock()
 
         self._base_url = str(config.get("base_url") or self.DEFAULT_BASE_URL).rstrip("/")
@@ -386,9 +394,13 @@ class WechatChannel(Channel):
                 pass
             self._poll_task = None
 
-        if self._client is not None:
-            await self._client.aclose()
+        while True:
+            self._client_generation += 1
+            client = self._client
             self._client = None
+            if client is None:
+                break
+            await client.aclose()
 
         logger.info("WeChat channel stopped")
 
@@ -800,6 +812,7 @@ class WechatChannel(Channel):
 
         text = self._extract_text(raw_message)
         context_token = str(raw_message.get("context_token") or "").strip()
+        message_id = str(raw_message.get("message_id") or raw_message.get("msg_id") or "").strip()
 
         # Handle the connect code before applying allowed_users so a browser-initiated
         # bind can bootstrap an external identity that is not yet whitelisted.
@@ -811,6 +824,7 @@ class WechatChannel(Channel):
             handled = await self._bind_connection_from_connect_code(
                 chat_id=chat_id,
                 context_token=context_token,
+                message_id=message_id,
                 code=connect_code,
             )
             if handled:
@@ -842,7 +856,7 @@ class WechatChannel(Channel):
                 metadata={
                     "context_token": context_token,
                     "ilink_user_id": chat_id,
-                    "message_id": str(raw_message.get("message_id") or raw_message.get("msg_id") or "").strip(),
+                    "message_id": message_id,
                     "ref_msg": self._extract_ref_message(raw_message),
                     "raw_message": raw_message,
                 },
@@ -866,29 +880,28 @@ class WechatChannel(Channel):
             workspace_id=inbound.chat_id,
         )
 
-    async def _bind_connection_from_connect_code(self, *, chat_id: str, context_token: str, code: str) -> bool:
+    async def _bind_connection_from_connect_code(self, *, chat_id: str, context_token: str, message_id: str, code: str) -> bool:
         if self._connection_repo is None or not code:
             return False
 
-        state = await self._connection_repo.consume_oauth_state(provider="wechat", state=code)
-        if state is None:
-            await self._send_connection_reply(chat_id, context_token, await self._connect_reply_text("invalid_code"))
-            return True
-
         if not chat_id:
-            await self._send_connection_reply(chat_id, context_token, await self._connect_reply_text("incomplete", owner_user_id=state["owner_user_id"]))
+            await self._send_connection_reply(chat_id, context_token, await self._connect_reply_text("incomplete"))
             return True
 
-        connection = await self._connection_repo.upsert_connection(
-            owner_user_id=state["owner_user_id"],
-            binding_attempt_id=state.get("attempt_id"),
+        confirmation = await self._connection_repo.confirm_binding(
             provider="wechat",
+            state=code,
             external_account_id=chat_id,
             workspace_id=chat_id,
-            status="connected",
+            platform_event_id=message_id or None,
         )
-        await self._remember_notification_context(connection_id=connection["id"], owner_user_id=state["owner_user_id"], chat_id=chat_id, context_token=context_token)
-        await self._send_connection_reply(chat_id, context_token, await self._connect_reply_text("connected", owner_user_id=state["owner_user_id"]))
+        if confirmation is None:
+            text = await self._connect_reply_text("invalid_code")
+        else:
+            if not confirmation.replayed:
+                await self._remember_notification_context(connection_id=confirmation.connection_id, owner_user_id=confirmation.owner_user_id, chat_id=chat_id, context_token=context_token)
+            text = await self._connect_reply_text("already_processed" if confirmation.replayed else "connected", owner_user_id=confirmation.owner_user_id)
+        await self._send_connection_reply(chat_id, context_token, text)
         return True
 
     async def _send_connection_reply(self, chat_id: str, context_token: str, text: str) -> None:
@@ -1059,10 +1072,24 @@ class WechatChannel(Channel):
         return data if isinstance(data, dict) else {}
 
     async def _ensure_client(self) -> httpx.AsyncClient:
-        if self._client is None:
+        if self._client is not None:
+            return self._client
+
+        generation = self._client_generation
+        async with self._client_lock:
+            if self._client_generation != generation:
+                raise ChannelUnavailable("WeChat channel was stopped while initializing HTTP client")
+            if self._client is not None:
+                return self._client
+            # Load TLS trust off the shared event loop before constructing the
+            # client so cancellation or a concurrent stop() cannot leak handles.
+            verify = await asyncio.to_thread(httpx.create_ssl_context)
+            if self._client_generation != generation:
+                raise ChannelUnavailable("WeChat channel was stopped while initializing HTTP client")
             timeout = max(self._polling_timeout + 5.0, 10.0)
-            self._client = httpx.AsyncClient(timeout=timeout)
-        return self._client
+            client = httpx.AsyncClient(timeout=timeout, verify=verify)
+            self._client = client
+            return client
 
     def _resolve_context_token(self, msg: OutboundMessage) -> str | None:
         metadata_token = msg.metadata.get("context_token")
@@ -1380,11 +1407,11 @@ class WechatChannel(Channel):
         detected_image = _detect_image_extension_and_mime(decrypted)
         image_extension = detected_image[0] if detected_image else ".jpg"
         filename = _safe_media_filename("wechat-image", image_extension, message_id=message_id, index=index)
+        mime_type = detected_image[1] if detected_image else await _guess_mime_type(filename, "image/jpeg")
         staged_file = await self._stage_inbound_file(filename, decrypted)
         if staged_file is None:
             return None
 
-        mime_type = detected_image[1] if detected_image else mimetypes.guess_type(filename)[0] or "image/jpeg"
         return {
             "type": "image",
             **staged_file,
@@ -1422,7 +1449,7 @@ class WechatChannel(Channel):
             return None
 
         filename = self._normalize_inbound_filename(file_item.get("file_name"), default_prefix="wechat-file", message_id=message_id, index=index)
-        mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        mime_type = await _guess_mime_type(filename, "application/octet-stream")
         if not self._is_allowed_file_type(filename, mime_type):
             logger.warning("[WeChat] inbound file type blocked, skipping message_id=%s filename=%s", message_id, filename)
             return None

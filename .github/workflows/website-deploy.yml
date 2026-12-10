@@ -87,8 +87,9 @@ jobs:
     environment:
       name: website-production
       url: ${{ vars.WEBSITE_PRODUCTION_URL }}
-    # A newer approved run waits for the current release instead of racing it;
-    # GitHub replaces an older run that is still waiting.
+    # A newer run waits for the current one instead of racing it. A run that
+    # waits for approval holds the group, and GitHub keeps only the newest run
+    # queued behind it, so cancel a stale waiting run to deploy the latest main.
     concurrency:
       group: website-deploy
       cancel-in-progress: false

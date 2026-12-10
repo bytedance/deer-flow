@@ -52,6 +52,8 @@ class SandboxInfo:
 
     # Guarded by the provider registry lock. Never exported as runtime identity.
     pending_recovery: PendingRecovery | None = field(default=None, init=False, repr=False, compare=False)
+    # True after the provider commits to tearing down this quarantined Pod.
+    recovery_teardown_started: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
     def generation(self) -> str | None:
