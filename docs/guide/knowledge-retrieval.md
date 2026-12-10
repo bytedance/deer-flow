@@ -104,6 +104,8 @@ Each model request includes at most four recently viewed images and 28 MiB of ba
 Advanced deployments can also extend the agent runtime itself by declaring `AgentMiddleware` classes under `extensions.middlewares` in `config.yaml` or `extensions_config.json`. Each entry is a `module.path:ClassName` string (zero-argument constructor) or an object `{class, kwargs, apply_to}` whose `kwargs` are passed to the constructor. Optional `apply_to` selects `both` (default), `lead`, or `subagent`; legacy strings still apply to both chains. `kwargs` values must be JSON types (object, array, string, number, boolean, or null); YAML dates and timestamps are coerced to ISO strings so they match JSON. DeerFlow loads the selected configured entries into the lead-agent and subagent pipelines after their built-in runtime middlewares and loop/token guards, but before the terminal-response/safety/clarification tail, so enterprise forks can add domain guardrails, tool-call governance, or observability hooks without patching the built-in middleware builders. Missing packages, invalid classes, broken modules, and constructor errors fail loudly at agent creation. Treat `config.yaml` and `extensions_config.json` as trusted operator-controlled files: middleware paths are code execution, just like custom tool, model, sandbox, guardrail, MCP server, and MCP interceptor declarations. Gateway skill/MCP toggle endpoints preserve this field but do not expose an API write path for `extensions.middlewares`. Entries excluded from a chain are not imported or constructed there. Invalid scope values fail configuration validation, and selected entries retain their relative order. Packaged extensions continue to use their existing `AgentScope` contract.
 
 For packaged and configurable runtime integrations, use DeerFlow's extension manager.
+See the [published extension directory](../../examples/README.md#published-extensions)
+for package names, repositories and compatible versions.
 It accepts a Python package requirement, a public HTTPS Git URL, or a local directory, installs the
 package into the backend's dedicated `extensions` dependency group, updates
 `backend/uv.lock`, and adds an enabled entry to the startup-only top-level `plugins:` list
@@ -111,7 +113,7 @@ in `config.yaml`:
 
 ```bash
 # PyPI — pin a version for a reproducible deployment
-make extension-install SOURCE="deerflow-extension-acme==1.2.3"
+make extension-install SOURCE="deerflow-extension-retrieval==0.1.0"
 
 # Public HTTPS Git — pin an immutable commit
 make extension-install \
@@ -174,7 +176,7 @@ libraries they import.
 Cancelled subagents report `aborted` to task-lifecycle hooks after stream cleanup;
 synchronous timeouts remain failures, and background hard timeouts retain their
 failure outcome.
-The [fetched-content screening example](../../examples/deerflow-extension-jev-screening/README.md)
+The [fetched-content screening example](https://github.com/deer-flow/deerflow-extension-jev-screening#readme)
 contributes one such middleware at the visible tool position. After operator opt-in it
 classifies the sanitized text a remote tool result shows the model, PII-redacted when
 `pii_redaction` is enabled, and adds an advisory warning through a lifecycle state
@@ -207,7 +209,7 @@ Model tools can opt into separate structured artifacts with
 `response_format="content_and_artifact"` and `PluginToolResult` (extension-api
 0.2.6). Artifact object keys must be strings at every depth. Existing tools keep
 their JSON text output. The
-[local retrieval example](../../examples/deerflow-extension-retrieval/README.md)
+[local retrieval example](https://github.com/deer-flow/deerflow-extension-retrieval#readme)
 demonstrates bounded, read-only results and checkpoint replay without an external
 knowledge service; artifacts do not automatically enable citations.
 
@@ -222,7 +224,7 @@ custom-agent conversations retain their original chat entry point, including old
 An enabled extension’s detail page links directly to its registered workspace pages. The page also includes usage guidance and keeps package details under **Technical details**.
 Extension packages can provide localized purpose and usage steps in `deerflow-extension.json`, including optional prerequisites. The same detail page supports background extensions without a browser module. All bundled examples include this description; see the [authoring contract](../../examples/README.md#describe-the-extension).
 
-The independent [Agent teams example](../../examples/deerflow-extension-agent-teams/README.md)
+The independent [Agent teams example](https://github.com/deer-flow/deerflow-extension-agent-teams#readme)
 lets full Custom Agents collaborate through native `@` mentions, shared messages and
 asynchronous peer requests, with a separate team page and persistent member conversations.
 Capability Center lists the example with localized installation information even before it is installed.

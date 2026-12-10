@@ -38,6 +38,7 @@ from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.lead_agent.prompt import apply_prompt_template, has_bash_tool
 from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
 from deerflow.agents.middlewares.configured_extensions import load_configured_extension_middlewares
+from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
 from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
 from deerflow.agents.middlewares.memory_middleware import MemoryMiddleware
 from deerflow.agents.middlewares.model_content_compatibility_middleware import ModelContentCompatibilityMiddleware
@@ -781,6 +782,13 @@ def build_middlewares(
     # message list, and outer of the MODEL_PHYSICAL extension anchor so
     # extensions placed there keep their final-request guarantee.
     middlewares.append(ModelContentCompatibilityMiddleware(supports_vision=model_config.supports_vision if model_config is not None else True))
+
+    # Backstop for turns where compaction was skipped or failed: keep the
+    # outbound request inside the declared context window by trimming the
+    # request copy only. Appended last so it sees the final message list; with
+    # no declared context_window it passes through and the overflow recovery
+    # in LLMErrorHandlingMiddleware still applies.
+    middlewares.append(ContextBudgetMiddleware.from_model_config(model_config))
 
     # Inject custom middlewares before ClarificationMiddleware
     if custom_middlewares:
