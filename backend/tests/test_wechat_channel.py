@@ -799,6 +799,57 @@ def test_send_uses_cached_context_token(monkeypatch):
     _run(go())
 
 
+def test_send_rejects_a_nonzero_errcode_even_when_ret_is_zero(monkeypatch):
+    from app.channels.wechat import WechatChannel
+
+    async def go():
+        def _client_factory(*args, **kwargs):
+            return _MockAsyncClient(responses=[{"ret": 0, "errcode": 40001}], **kwargs)
+
+        monkeypatch.setattr("app.channels.wechat.httpx.AsyncClient", _client_factory)
+
+        channel = WechatChannel(bus=MessageBus(), config={"bot_token": "bot-token"})
+        channel._context_tokens_by_chat["wx-user-1"] = "ctx-send"
+
+        with pytest.raises(RuntimeError, match="iLink sendmessage failed: ret=0 errcode=40001"):
+            await channel.send(
+                OutboundMessage(
+                    channel_name="wechat",
+                    chat_id="wx-user-1",
+                    thread_id="thread-1",
+                    text="reply text",
+                ),
+                _max_retries=1,
+            )
+
+    _run(go())
+
+
+def test_send_accepts_omitted_and_zero_success_codes(monkeypatch):
+    from app.channels.wechat import WechatChannel
+
+    async def go():
+        for payload in ({"ret": 0}, {"ret": 0, "errcode": 0}, {"ret": None, "errcode": 0}):
+
+            def _client_factory(*args, **kwargs):
+                return _MockAsyncClient(responses=[payload], **kwargs)
+
+            monkeypatch.setattr("app.channels.wechat.httpx.AsyncClient", _client_factory)
+            channel = WechatChannel(bus=MessageBus(), config={"bot_token": "bot-token"})
+            channel._context_tokens_by_chat["wx-user-1"] = "ctx-send"
+            await channel.send(
+                OutboundMessage(
+                    channel_name="wechat",
+                    chat_id="wx-user-1",
+                    thread_id="thread-1",
+                    text="reply text",
+                ),
+                _max_retries=1,
+            )
+
+    _run(go())
+
+
 def test_send_skips_when_context_token_missing(monkeypatch):
     from app.channels.wechat import WechatChannel
 

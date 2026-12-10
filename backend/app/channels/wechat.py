@@ -1704,10 +1704,14 @@ class WechatChannel(Channel):
         return _safe_media_filename(default_prefix, ".bin", message_id=message_id, index=index)
 
     def _ensure_success(self, data: dict[str, Any], operation: str) -> None:
-        ret = data.get("ret", 0)
-        if ret in (0, None):
-            return
+        ret = data.get("ret")
         errcode = data.get("errcode")
+        # iLink permits omitted success codes, but a present code must be a
+        # numeric zero. The notification path checks the same response from the
+        # same endpoint this way; a nonzero or malformed errcode is a rejection,
+        # not an ACK, even when ret is 0.
+        if not any(code is not None and (type(code) not in (int, float) or code != 0) for code in (ret, errcode)):
+            return
         errmsg = data.get("errmsg") or data.get("msg") or "unknown error"
         raise RuntimeError(f"iLink {operation} failed: ret={ret} errcode={errcode} errmsg={errmsg}")
 
