@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
 from uuid import NAMESPACE_URL, uuid5
@@ -244,7 +245,7 @@ async def list_thread_inputs(thread_id: str, request: Request):
     return {"items": [items[i] for i in sorted(keep)], "active_run_id": await store.active_input_run(thread_id, user_id=user_id)}
 
 
-async def dispatch_queued_inputs(inputs: RunInputs, *, agent_runs, thread_id: str):
+async def dispatch_queued_inputs(inputs: RunInputs, *, agent_runs, thread_id: str, awaiting_reply: Callable[[], Awaitable[bool]]):
     """Use normal admission/authorization and its stable idempotency key.
 
     This runs after the previous worker has fully finalized. No second main
@@ -258,6 +259,16 @@ async def dispatch_queued_inputs(inputs: RunInputs, *, agent_runs, thread_id: st
         if entry["mode"] != "queue" or entry["status"] != "pending":
             continue
         try:
+            # A successful turn can end by asking a question. An input queued
+            # before that question must not become its plain-text answer.
+            try:
+                waiting = await awaiting_reply()
+            except Exception:
+                logger.warning("Could not check for an unanswered question before queue dispatch for Run %s", inputs.run_id, exc_info=True)
+                waiting = True
+            if waiting:
+                await inputs.pause()
+                return
             try:
                 run = await agent_runs.dispatch_input(thread_id=thread_id, run_id=inputs.run_id, input_id=entry["id"])
             except InputCancelled:

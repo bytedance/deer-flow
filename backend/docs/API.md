@@ -315,6 +315,10 @@ and one `files` part per file. Set `mode` to `queue`. The text may be empty
 when the message includes files. Upload limits and thread write permission
 apply.
 
+If the current turn or a queued follow-up asks the user a question, remaining
+queued inputs stay available as `not_applied`. Answer the question, then retry
+or remove those inputs. Their text and staged attachments are retained.
+
 The input receipt and `GET /api/threads/{thread_id}/inputs` show attachment
 names and sizes. Files become readable by the Agent when the queued message's
 run starts. An available filename is preserved. If a name is taken, the

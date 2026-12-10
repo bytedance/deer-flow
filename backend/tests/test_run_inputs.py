@@ -4,7 +4,7 @@ import asyncio
 import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -377,7 +377,7 @@ async def test_queue_dispatch_skips_cancelled_input_and_runs_its_successor(input
         return SimpleNamespace(run_id=run_id, status="success", stop_reason=None)
 
     with caplog.at_level("INFO", logger="app.gateway.run_inputs"):
-        await dispatch_queued_inputs(inputs, agent_runs=SimpleNamespace(dispatch_input=dispatch_input, wait=wait), thread_id="thread")
+        await dispatch_queued_inputs(inputs, agent_runs=SimpleNamespace(dispatch_input=dispatch_input, wait=wait), thread_id="thread", awaiting_reply=AsyncMock(return_value=False))
 
     assert dispatched == ["B", "D"]
     expected_logs = [] if cancel_at == "before_snapshot" else ["Skipping cancelled queued input C for Run run"]
@@ -391,7 +391,7 @@ async def test_queue_dispatch_skips_cancelled_input_and_runs_its_successor(input
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["conflict", "permission", "uncertain_admission", "wait", "cancelled_wait"])
+@pytest.mark.parametrize("failure", ["checkpoint_read", "conflict", "permission", "uncertain_admission", "wait", "cancelled_wait"])
 async def test_queue_dispatch_stops_on_errors_other_than_confirmed_input_cancellation(input_store, failure):
     from deerflow_extension_api.agent_runs import AgentRunError
 
@@ -422,8 +422,13 @@ async def test_queue_dispatch_stops_on_errors_other_than_confirmed_input_cancell
             raise InputCancelled("Cancellation was reported while waiting, not claiming")
         raise RuntimeError("Cannot read child Run status")
 
-    await dispatch_queued_inputs(inputs, agent_runs=SimpleNamespace(dispatch_input=dispatch_input, wait=wait), thread_id="thread")
+    awaiting_reply = AsyncMock(side_effect=OSError("Checkpoint unavailable")) if failure == "checkpoint_read" else AsyncMock(return_value=False)
+    await dispatch_queued_inputs(inputs, agent_runs=SimpleNamespace(dispatch_input=dispatch_input, wait=wait), thread_id="thread", awaiting_reply=awaiting_reply)
 
+    if failure == "checkpoint_read":
+        assert attempted == []
+        assert [item["status"] for item in (await inputs.read())["items"]] == ["not_applied"] * 3
+        return
     assert attempted == ["B"]
     state = await inputs.read()
     assert state["items"][2]["status"] == "pending"

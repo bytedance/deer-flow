@@ -138,7 +138,7 @@ async def runtime(host, monkeypatch, tmp_path):
     import asyncio
 
     from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
-    from langchain_core.messages import AIMessage
+    from langchain_core.messages import AIMessage, ToolMessage
     from langgraph.checkpoint.memory import InMemorySaver
     from langgraph.graph import MessagesState, StateGraph
     from langgraph.runtime import Runtime
@@ -177,6 +177,11 @@ async def runtime(host, monkeypatch, tmp_path):
             await present(prompt, runtime)
         if prompt == "approve":
             prompt = interrupt({"question": "Continue?"})
+        if prompt == getattr(request.app.state, "clarify_on", None):
+            question = "Which quarter?"
+            call = {"name": "ask_clarification", "args": {"question": question}, "id": "quarter"}
+            artifact = {"human_input": {"kind": "human_input_request", "request_id": "quarter", "question": question}}
+            return {"messages": [AIMessage(content="", tool_calls=[call]), ToolMessage(content=question, tool_call_id="quarter", artifact=artifact)]}
         return {"messages": [AIMessage(content=f"answer:{prompt}")]}
 
     def factory(*, config):
@@ -1294,6 +1299,43 @@ async def test_queued_attachment_publication_failure_leaves_input_actionable(wor
     assert (uploads / destination).read_bytes() == screenshot
     records = await state.run_manager.list_by_thread(thread, user_id=owner)
     assert {record.run_id for record in records} == {initial.run_id, failed.run_id, reply["run_id"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clarify_on", ["wait", "Draft the report"])
+async def test_queued_message_cannot_answer_a_later_clarification(worker_gateway, clarify_on):
+    import asyncio
+
+    from deerflow.agents.human_input import extract_unanswered_human_input_request
+
+    client, runs, state, entered, owner = worker_gateway
+    state.clarify_on = clarify_on
+    thread = await runs.create_thread()
+    first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "wait"}]})
+    url = f"/api/threads/{thread}/runs/{first.run_id}/inputs"
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        if clarify_on != "wait":
+            (await client.post(url, json={"mode": "queue", "request_id": "draft", "text": clarify_on})).raise_for_status()
+        followup = "Format the result as a table"
+        receipt = (await client.post(url, json={"mode": "queue", "request_id": "format", "text": followup})).raise_for_status().json()
+        assert receipt["status"] == "pending"
+    finally:
+        state.release_worker.set()
+    source = await state.run_manager.get(first.run_id, user_id=owner)
+    await asyncio.wait_for(asyncio.shield(source.task), 10)
+    items = (await runs.list_inputs(thread_id=thread))["items"]
+    assert [(item["id"], item["status"]) for item in items] == ([("draft", "applied")] if clarify_on != "wait" else []) + [("format", "not_applied")]
+    messages = (await runs.get_state(thread_id=thread))["values"]["messages"]
+    assert extract_unanswered_human_input_request(messages)["question"] == "Which quarter?"
+    assert followup not in [message["content"] for message in messages]
+
+    answer = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "Q2"}]})
+    assert (await runs.wait(thread_id=thread, run_id=answer.run_id)).status == "success"
+    retry = (await client.post(f"{url}/format/retry")).raise_for_status().json()
+    assert (await runs.wait(thread_id=thread, run_id=retry["run_id"])).status == "success"
+    messages = (await runs.get_state(thread_id=thread))["values"]["messages"]
+    assert [message["content"] for message in messages if message["type"] == "human"][-2:] == ["Q2", followup]
 
 
 @pytest.mark.asyncio

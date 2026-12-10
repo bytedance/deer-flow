@@ -3297,10 +3297,16 @@ async def start_run_reporting_reuse(
                 if artifact_lifetime is not None:
                     await await_drained(artifact_lifetime.aclose())
             if execution_context.agent_runs is not None and run_mgr.input_store is not None:
+                from app.gateway.context_usage import _load_checkpoint_messages
                 from app.gateway.run_inputs import dispatch_queued_inputs
                 from deerflow.runtime.runs.inputs import RunInputs
 
-                await dispatch_queued_inputs(RunInputs(run_mgr.input_store, record.run_id, record.user_id), agent_runs=execution_context.agent_runs, thread_id=thread_id)
+                async def awaiting_reply() -> bool:
+                    accessor, head_config = await build_thread_checkpoint_state_accessor(request, thread_id=thread_id, fail_closed=True)
+                    messages = await _load_checkpoint_messages(accessor, head_config)
+                    return extract_unanswered_human_input_request(messages) is not None
+
+                await dispatch_queued_inputs(RunInputs(run_mgr.input_store, record.run_id, record.user_id), agent_runs=execution_context.agent_runs, thread_id=thread_id, awaiting_reply=awaiting_reply)
 
         try:
             async with goal_thread_lock(thread_id):
