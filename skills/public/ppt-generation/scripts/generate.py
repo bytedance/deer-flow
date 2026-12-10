@@ -70,6 +70,20 @@ def generate_ppt(
                 image_format = "PNG"
             elif img.mode == "P":
                 img = img.convert("RGB")
+            elif img.mode in ("I;16", "I;16B", "I;16L", "I"):
+                # JPEG cannot store high-bit-depth grayscale modes. Pillow's
+                # plain convert("L") clamps values above 255 to white instead
+                # of scaling them, so a mid-gray 16-bit scan would turn almost
+                # entirely white. Scale the 16-bit range down to 8 bits first.
+                img = img.point(lambda value: value / 256).convert("L").convert("RGB")
+            elif img.mode == "F":
+                # Floating-point images typically hold normalized 0..1 data,
+                # which a plain convert("L") would clamp to near-black. Bring
+                # that range up to 8 bits before the JPEG save.
+                _, high = img.getextrema()
+                scale = 255 / high if high > 1.0 else 255
+                img = img.point(lambda value, s=scale: value * s).convert("L")
+                img = img.convert("RGB")
 
             # Calculate dimensions to fill slide while maintaining aspect ratio
             img_width, img_height = img.size

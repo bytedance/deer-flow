@@ -74,3 +74,50 @@ def test_ppt_preserves_display_orientation(
         expected_size[0] / expected_size[1], rel=1e-5
     )
     assert "Title: Photo" in presentation.slides[0].notes_slide.notes_text_frame.text
+
+
+def _high_bitdepth_plan(tmp_path):
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps({"slides": [{"title": "Scan"}]}), encoding="utf-8")
+    return plan_path
+
+
+def _embedded_gray(tmp_path, image_path):
+    output_path = tmp_path / "presentation.pptx"
+    generate_ppt(
+        str(_high_bitdepth_plan(tmp_path)), [str(image_path)], str(output_path)
+    )
+    picture = Presentation(output_path).slides[0].shapes[0]
+    with Image.open(BytesIO(picture.image.blob)) as embedded:
+        return embedded.convert("L")
+
+
+def test_16bit_gray_scaled_not_clamped(tmp_path):
+    """A mid-gray 16-bit scan must stay mid-gray, not turn white."""
+    image_path = tmp_path / "slide.png"
+    with Image.new("I;16", (32, 32)) as image:
+        image.putdata([32768] * (32 * 32))
+        image.save(image_path)
+    assert _embedded_gray(tmp_path, image_path).getpixel((16, 16)) == pytest.approx(
+        128, abs=2
+    )
+
+
+def test_32bit_int_gray_scaled(tmp_path):
+    image_path = tmp_path / "slide.tif"
+    with Image.new("I", (32, 32)) as image:
+        image.putdata([32768] * (32 * 32))
+        image.save(image_path)
+    assert _embedded_gray(tmp_path, image_path).getpixel((16, 16)) == pytest.approx(
+        128, abs=2
+    )
+
+
+def test_float_gray_scaled_to_8bit(tmp_path):
+    image_path = tmp_path / "slide.tif"
+    with Image.new("F", (32, 32)) as image:
+        image.putdata([0.5] * (32 * 32))
+        image.save(image_path)
+    assert _embedded_gray(tmp_path, image_path).getpixel((16, 16)) == pytest.approx(
+        128, abs=2
+    )
