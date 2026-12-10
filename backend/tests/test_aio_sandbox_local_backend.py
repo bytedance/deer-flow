@@ -174,7 +174,7 @@ def test_restricted_network_requires_docker_engine_28(monkeypatch):
     ("operating_system", "expected"),
     [
         ('"Docker Desktop"', True),
-        ('"OrbStack"', True),
+        ('"OrbStack"', False),
         ('"Ubuntu 24.04.3 LTS"', False),
     ],
 )
@@ -685,7 +685,7 @@ def test_resolve_docker_bind_host_follows_host_gateway_mapping_for_dood(monkeypa
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
     monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
     monkeypatch.setattr(
-        "deerflow.community.aio_sandbox.local_backend._docker_server_is_desktop",
+        "deerflow.community.aio_sandbox.local_backend._docker_server_uses_loopback_bind",
         lambda: False,
     )
     monkeypatch.setattr(
@@ -723,21 +723,36 @@ def test_resolve_docker_bind_host_uses_loopback_on_docker_desktop(monkeypatch, s
 
 
 def test_resolve_docker_bind_host_uses_loopback_on_orbstack(monkeypatch):
-    """OrbStack maps host.docker.internal to an internal VM IP (0.250.250.254), so bind 127.0.0.1."""
+    """OrbStack binds host.docker.internal to 127.0.0.1 while restricted mode keeps synthetic DNS disabled."""
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
     monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
-    monkeypatch.setattr(
-        "subprocess.run",
-        lambda cmd, **_kwargs: SimpleNamespace(stdout='"OrbStack"\n', stderr="", returncode=0),
-    )
+
+    def fake_run(cmd, **_kwargs):
+        if cmd[:2] == ["docker", "info"]:
+            return SimpleNamespace(stdout='"OrbStack"\n', stderr="", returncode=0)
+        if cmd[:2] == ["docker", "version"]:
+            return SimpleNamespace(stdout="28.0.0\n", stderr="", returncode=0)
+        raise AssertionError(f"unexpected subprocess command: {cmd}")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
     monkeypatch.setattr(
         "deerflow.community.aio_sandbox.local_backend._resolve_sandbox_host_address",
         lambda host: "0.250.250.254",
     )
+    monkeypatch.setattr(LocalContainerBackend, "_detect_runtime", lambda self: "docker")
 
     _docker_server_is_desktop.cache_clear()
     try:
         assert _resolve_docker_bind_host() == "127.0.0.1"
+        backend = LocalContainerBackend(
+            image="sandbox:latest",
+            base_port=8080,
+            container_prefix="sandbox",
+            config_mounts=[],
+            environment={},
+            network_config={"mode": "restricted"},
+        )
+        assert backend._allow_synthetic_dns is False
     finally:
         _docker_server_is_desktop.cache_clear()
 
@@ -775,7 +790,7 @@ def test_resolve_docker_bind_host_brackets_ipv6_host_gateway(monkeypatch):
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
     monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
     monkeypatch.setattr(
-        "deerflow.community.aio_sandbox.local_backend._docker_server_is_desktop",
+        "deerflow.community.aio_sandbox.local_backend._docker_server_uses_loopback_bind",
         lambda: False,
     )
     monkeypatch.setattr(
@@ -831,7 +846,7 @@ def test_resolve_docker_bind_host_uses_discovered_bridge_gateway_when_resolution
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
     monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
     monkeypatch.setattr(
-        "deerflow.community.aio_sandbox.local_backend._docker_server_is_desktop",
+        "deerflow.community.aio_sandbox.local_backend._docker_server_uses_loopback_bind",
         lambda: False,
     )
     monkeypatch.setattr(
@@ -850,7 +865,7 @@ def test_resolve_docker_bind_host_falls_back_to_static_bridge_gateway(monkeypatc
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
     monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
     monkeypatch.setattr(
-        "deerflow.community.aio_sandbox.local_backend._docker_server_is_desktop",
+        "deerflow.community.aio_sandbox.local_backend._docker_server_uses_loopback_bind",
         lambda: False,
     )
     monkeypatch.setattr(
