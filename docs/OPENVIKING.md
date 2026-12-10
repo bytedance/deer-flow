@@ -1,11 +1,34 @@
-# OpenViking memory backend
+# OpenViking Integration
+
+DeerFlow and [OpenViking](https://github.com/volcengine/OpenViking) integrate in
+two complementary directions depending on which system is the host orchestrator:
+
+| Mode | Host / Orchestrator | What OpenViking Owns | What DeerFlow Owns | Guide |
+| --- | --- | --- | --- | --- |
+| **1. OpenViking as DeerFlow's Memory Backend** | DeerFlow (Gateway, Web UI, TUI, IM channels, or `DeerFlowClient`) | Remote long-term memory storage, extraction, and semantic recall (`langchain-openviking`) | Agent harness, conversation routing, tools, skills, subagents, and sandbox | [OpenViking as DeerFlow's Memory Backend](#openviking-as-deerflows-memory-backend) |
+| **2. DeerFlow as an OpenViking SuperAgent Runtime** | OpenViking SuperAgent daemon (`ovsa`) | IM channels (Feishu/Lark, WeChat, Slack, Telegram, QQ, DingTalk, email), routing, `SOUL.md` policy, and memory | Embedded `DeerFlowClient` harness: tools, skills, optional subagents, sandbox, and per-instance SQLite checkpoints | [DeerFlow as an OpenViking SuperAgent Runtime](#deerflow-as-an-openviking-superagent-runtime) |
+
+> [!NOTE]
+> The two modes have separate memory ownership and do not run both memory
+> pipelines simultaneously. When DeerFlow runs as an OpenViking SuperAgent
+> runtime (Mode 2), SuperAgent automatically isolates DeerFlow's config to
+> disable DeerFlow's built-in memory and strip OpenViking MCP servers so
+> OpenViking SuperAgent remains the single memory owner.
+>
+> For explicit, model-invoked OpenViking MCP tools inside standalone DeerFlow
+> (Mode 1), see
+> [OpenViking MCP Tools](../backend/docs/MCP_SERVER.md#openviking-mcp-tools).
+
+---
+
+## OpenViking as DeerFlow's Memory Backend
 
 DeerFlow can use a remote OpenViking server as an optional long-term memory
 backend. DeerMem remains the default. The OpenViking backend uses the maintained
 [`langchain-openviking`](https://pypi.org/project/langchain-openviking/)
 package instead of implementing OpenViking's HTTP protocol inside DeerFlow.
 
-## Current scope
+### Current scope
 
 The OpenViking integration preserves DeerFlow's automatic-memory behavior across
 both single-user and multi-user / multi-tenant deployments:
@@ -25,7 +48,7 @@ This backend supports `memory.mode: middleware`. It does not implement DeerMem
 fact CRUD, import/export, or the Settings memory-document view. OpenViking MCP
 tools are a separate integration surface and are not enabled by this backend.
 
-## Authentication boundary
+### Authentication boundary
 
 The supported server configuration is OpenViking `api_key` mode, where each
 ordinary OpenViking **USER API key** determines the OpenViking account and user
@@ -47,7 +70,7 @@ server-side. DeerFlow supports two isolation modes on top of `api_key` mode:
   client handle, headers, and session IDs. Multi-user configuration is mutually
   exclusive with `owner_user_id` and `api_key_env`.
 
-### Why `auth_mode: trusted` / `account` remains unsupported
+#### Why `auth_mode: trusted` / `account` remains unsupported
 
 In OpenViking `api_key` mode, OpenViking derives `account` and `user`
 server-side from the USER API key (`X-API-Key`). Accepting `auth_mode: trusted`
@@ -76,12 +99,12 @@ mappings differ from the old trusted-user mapping, previously captured
 trusted-mode data remains in its old OpenViking namespace rather than being
 silently reassigned.
 
-## Configure DeerFlow
+### Configure DeerFlow
 
 The dependency on `langchain-openviking==0.1.0` is declared by DeerFlow's
 harness package and is installed by the normal `uv sync` flow.
 
-### Single-user mode
+#### Single-user mode
 
 Create or select an OpenViking user, then copy its USER API key into DeerFlow's
 repository-root `.env`:
@@ -121,7 +144,7 @@ For a host-installed OpenViking used by Docker DeerFlow, set `base_url` to
 `http://host.docker.internal:1933` and `allow_insecure_http: true`. The optional
 Compose overlay uses the internal `http://openviking:1933` address.
 
-### Multi-user and multi-tenant isolation mode
+#### Multi-user and multi-tenant isolation mode
 
 Use `user_credentials` for a static per-user mapping, `credential_provider`
 for dynamic resolution, or both together (static `user_credentials` is checked
@@ -129,7 +152,7 @@ first, and `credential_provider` resolves users not listed statically). Do **not
 set `owner_user_id` or `api_key_env` at the `backend_config` top level when
 using multi-user mode.
 
-#### Static per-user mapping (`user_credentials`)
+##### Static per-user mapping (`user_credentials`)
 
 Put each user's OpenViking USER API key in DeerFlow's `.env` or service
 environment:
@@ -187,7 +210,7 @@ memory:
   configured, `user_credentials` must be non-empty.
 - Every statically configured user must have a distinct API key.
 
-#### Dynamic credential resolution (`credential_provider` and `host_hooks`)
+##### Dynamic credential resolution (`credential_provider` and `host_hooks`)
 
 For dynamic, KMS/vault-backed, or rotating user credentials, specify a dotted
 Python import path in `credential_provider` (`pkg.module:Attr` or
@@ -246,7 +269,7 @@ Provider resolution contract (`OpenVikingCredentialProvider`):
 - If the provider defines a callable `.close()` method, DeerFlow invokes it
   during graceful shutdown (`shutdown_flush()` / `close()`).
 
-#### Client pool (`client_pool`)
+##### Client pool (`client_pool`)
 
 Multi-user mode caches scoped `(tenant_id, user_id, key_fingerprint)` SDK
 recorder/retriever handles in a bounded pool:
@@ -260,7 +283,7 @@ recorder/retriever handles in a bounded pool:
   `900.0`-second default; setting `idle_ttl_seconds: null` explicitly disables
   TTL-based eviction.
 
-## Start the services
+### Start the services
 
 For a local OpenViking process, start and verify the server first:
 
@@ -307,7 +330,7 @@ the backend, `warm()` probes `GET {base_url}/health` without any user API key
 or ambient `ovcli.conf` headers, checks for HTTP 200 and JSON `status == "ok"`,
 and honors `startup_policy` (`fail_fast` vs `warn`).
 
-## Identity and session mapping
+### Identity and session mapping
 
 One DeerFlow thread maps deterministically to one OpenViking Session. A commit
 creates an archive inside that Session; it does not create a new Session, so a
@@ -332,7 +355,7 @@ IDs, conflict with the default, or enter the reserved `df-agent-` namespace are
 mapped to collision-resistant IDs. USER-key identity remains the security
 boundary; peers separate memory scopes within that user.
 
-## Security and isolation invariants
+### Security and isolation invariants
 
 - **Fail-closed user resolution**: in multi-user mode, `None`, empty, or
   whitespace-only `user_id` values, leading/trailing whitespace or control
@@ -382,7 +405,7 @@ boundary; peers separate memory scopes within that user.
   non-secret keys in `credential_provider_config`. Note that `GET /api/memory/status`
   returns HTTP `501` for OpenViking (same as `GET /api/memory`).
 
-## Retry and failure behavior
+### Retry and failure behavior
 
 - `read: fail_open` logs retrieval failures and continues the turn without
   recalled OpenViking context. `read: raise` aborts the turn when recall fails.
@@ -413,3 +436,218 @@ boundary; peers separate memory scopes within that user.
 
 For deployments where a lost memory update is unacceptable, a durable outbox
 is still required. This integration does not claim at-least-once delivery.
+
+---
+
+## DeerFlow as an OpenViking SuperAgent Runtime
+
+OpenViking SuperAgent (0.6.0+) supports `deerflow` (alias `deer-flow`) as a
+first-class local agent runtime. Instead of running DeerFlow's full HTTP
+Gateway, frontend, and nginx stack, SuperAgent drives DeerFlow's embedded
+`DeerFlowClient` directly through a long-lived Python stdio bridge.
+
+### Overview and architecture
+
+```text
+IM Channels (Feishu / Lark, WeChat, Slack, Telegram, QQ, DingTalk, Email)
+        │
+        ▼
+OpenViking SuperAgent Daemon (`ovsa`)
+  • Channel routing, `SOUL.md` policy, OpenViking memory, `personal_agent` Core MCP tools
+  • Runtime engine (`packages/daemon/src/runtime/engine.mjs`)
+  • DeerFlow driver (`packages/daemon/src/runtime/drivers/deerflow.mjs`)
+        │  NDJSON JSON-RPC 2.0 over stdio
+        ▼
+Python Bridge (`packages/daemon/src/deerflow-bridge.py`)
+  • Embedded `DeerFlowClient` (tools, skills, optional subagents, sandbox)
+  • `SuperAgentBridgeMiddleware` (policy, mounts, steering, cancellation, failure metadata)
+  • Per-instance SQLite LangGraph checkpointer (`<dataDir>/deerflow/checkpoints.db`)
+```
+
+- **No separate Gateway server required**: SuperAgent launches and manages the
+  `deerflow-bridge.py` subprocess directly on the host.
+- **Clear division of responsibilities**: OpenViking SuperAgent owns IM channel
+  connections, conversation routing, `SOUL.md` system policy, and OpenViking
+  long-term memory; DeerFlow provides the agent harness, tools, skills,
+  optional subagent delegation, and sandbox execution.
+- **Persistent sessions across restarts**: Each SuperAgent instance stores
+  LangGraph thread checkpoints in `<dataDir>/deerflow/checkpoints.db` (via
+  `SqliteSaver`) and isolates `DEER_FLOW_HOME` under `<dataDir>/deerflow/home`,
+  so daemon restarts and `/runtime` switches resume existing sessions cleanly.
+
+### Prerequisites and installation
+
+You need **Python 3.12+**, [`uv`](https://docs.astral.sh/uv/) (recommended),
+and OpenViking SuperAgent (`ovsa`).
+
+`deerflow-harness` and its workspace dependency `deerflow-extension-api` are
+not yet published on PyPI, so install DeerFlow from source using one of the
+following methods. `langgraph-checkpoint-sqlite` (`>=3.1.2,<3.2`) is already
+declared as a core dependency of `deerflow-harness` and is installed
+automatically.
+
+#### Option 1: Repository checkout with `uv sync` (recommended)
+
+Cloning the repository gives you `make setup` for generating `config.yaml` and
+DeerFlow's built-in `skills/public/` directory:
+
+```bash
+git clone https://github.com/bytedance/deer-flow.git
+cd deer-flow
+make setup              # interactive wizard: writes config.yaml and .env
+cd backend && uv sync --locked
+```
+
+This creates `backend/.venv/bin/python` and `backend/.venv/bin/deerflow`.
+Because `backend/.venv/bin` is not added to your global `PATH` automatically,
+export `DEERFLOW_PYTHON` (or `DEERFLOW_BIN`) and `DEER_FLOW_CONFIG_PATH` when
+configuring SuperAgent:
+
+```bash
+export DEERFLOW_PYTHON="/path/to/deer-flow/backend/.venv/bin/python"
+export DEER_FLOW_CONFIG_PATH="/path/to/deer-flow/config.yaml"
+```
+
+#### Option 2: Install the `deerflow` CLI globally with `uv tool`
+
+If you want `deerflow` on `PATH` so SuperAgent can locate the Python
+interpreter automatically via the `deerflow` script's `#!` shebang, install
+from a local checkout or directly from GitHub with `uv tool` (which resolves
+the sibling `deerflow-extension-api` workspace package automatically):
+
+```bash
+# From a local checkout:
+uv tool install --python 3.12 ./backend/packages/harness
+
+# Or directly from GitHub:
+uv tool install --python 3.12 "git+https://github.com/bytedance/deer-flow.git#subdirectory=backend/packages/harness"
+```
+
+When installing without a repository checkout, create a `config.yaml` manually
+(and optionally set `DEER_FLOW_SKILLS_PATH` if you want to load DeerFlow skills
+from disk).
+
+> [!NOTE]
+> If you install into an existing virtual environment with standard `pip`
+> instead of `uv`, pass both workspace packages together because
+> `deerflow-extension-api` is not on PyPI:
+>
+> ```bash
+> pip install ./backend/packages/extension-api ./backend/packages/harness
+> ```
+
+#### Model configuration and credentials
+
+1. Ensure your DeerFlow `config.yaml` defines at least one model under
+   `models:` (see [Configuration](guide/configuration.md)).
+2. Provide the model provider's API key environment variables in the
+   SuperAgent daemon environment or in `~/.ov-superagent/secrets.env`.
+3. Run `ovsa setup` with `DEERFLOW_PYTHON` (or `deerflow` on `PATH`) and
+   `DEER_FLOW_CONFIG_PATH` (or `DEERFLOW_CONFIG`) exported so SuperAgent
+   detects the runtime and pins those paths in the instance manifest.
+4. At runtime, you can also switch any chat to DeerFlow with:
+   - `/runtime deerflow`
+   - `/model deerflow:<model-name>`
+
+### Configuration and environment variables
+
+| Environment variable | Purpose | Default |
+| --- | --- | --- |
+| `DEERFLOW_PYTHON` | Explicit path to the Python interpreter with `deerflow-harness` installed (takes precedence over `DEERFLOW_BIN`) | Resolved from `DEERFLOW_BIN`'s `#!` shebang (or sibling `python3`/`python` next to a wrapper shim) |
+| `DEERFLOW_BIN` | Path or command name for the `deerflow` CLI whose `#!` shebang locates the virtualenv Python | `deerflow` |
+| `DEERFLOW_CONFIG` / `DEER_FLOW_CONFIG_PATH` | Source DeerFlow `config.yaml` path | Lookup order: `DEERFLOW_CONFIG` → `DEER_FLOW_CONFIG_PATH` → `$DEER_FLOW_HOME/config.yaml` → `<workspace>/config.yaml` |
+| `DEERFLOW_EXTENSIONS_CONFIG` / `DEER_FLOW_EXTENSIONS_CONFIG_PATH` | Source `extensions_config.json` (non-OpenViking MCP servers and middlewares are preserved) | Sibling `extensions_config.json` next to `config.yaml` (or `$DEER_FLOW_HOME` / `<workspace>`) |
+| `OV_SUPERAGENT_DEERFLOW_MODEL` | Initial DeerFlow model alias (matching `models[].name` in `config.yaml`) | First model in `config.yaml` |
+| `OV_SUPERAGENT_DEERFLOW_EFFORT` | Initial reasoning effort (`minimal`, `low`, `medium`, `high`, or empty) | `""` (model default) |
+| `OV_SUPERAGENT_DEERFLOW_SUBAGENTS` | Enable DeerFlow's built-in subagent delegation inside turns (`true`/`false`) | `false` |
+| `OV_SUPERAGENT_DEERFLOW_RECURSION_LIMIT` | LangGraph `recursion_limit` per turn (clamped by `max_recursion_limit` in `config.yaml`) | `1000` |
+
+> [!TIP]
+> During `ovsa setup`, runtime detection checks `DEERFLOW_CONFIG`,
+> `DEER_FLOW_CONFIG_PATH`, and `$DEER_FLOW_HOME/config.yaml` (not
+> `<workspace>/config.yaml`). Export `DEER_FLOW_CONFIG_PATH` or
+> `DEERFLOW_CONFIG` before running `ovsa setup` so DeerFlow is detected as
+> ready immediately.
+
+At launch, the SuperAgent driver also injects daemon-managed environment
+variables for the bridge subprocess — `DEER_FLOW_HOME`
+(`<dataDir>/deerflow/home`), `OV_SUPERAGENT_DEERFLOW_CHECKPOINT_DB`
+(`<dataDir>/deerflow/checkpoints.db`), and `OV_SUPERAGENT_DEERFLOW_MEDIA_DIR`
+— so you do not need to configure those manually.
+
+### Isolation and runtime guarantees
+
+- **Preflight verification**: Before starting the bridge, the driver resolves
+  the Python interpreter (`DEERFLOW_PYTHON` or the `#!` shebang of
+  `DEERFLOW_BIN`) and checks that `deerflow.client` and
+  `langgraph.checkpoint.sqlite` import cleanly.
+- **OpenViking isolation (`ovIsolation: 'config-home'`)**: Before spawning
+  `deerflow-bridge.py`, `prepareDeerflowConfigDir` writes sanitized,
+  daemon-owned copies of `config.yaml` and `extensions_config.json` into the
+  process's private temporary directory without modifying your original files:
+  - `config.yaml` forces `memory.enabled: false`,
+    `memory.injection_enabled: false`, and `hitl_approval.enabled: false`,
+    preventing dual memory writes and interactive approval stalls.
+  - `extensions_config.json` strips any user-configured OpenViking MCP servers
+    or middlewares while preserving other MCP servers, and mounts SuperAgent's
+    `personal_agent` stdio MCP server (`tool_name_prefix: false`) with the
+    instance's `--authority` token.
+  - Inside `deerflow-bridge.py`, `memory.enabled` and `hitl_approval.enabled`
+    are disabled again as defense in depth, and any surviving OpenViking MCP
+    server is detected and reported via `openVikingLoaded`.
+- **Unattended policy and messaging tools**: `SuperAgentBridgeMiddleware`
+  (`wrap_model_call`) installs SuperAgent's assembled conversation policy
+  (`SOUL.md` + channel rules) as the primary system message (preserving
+  DeerFlow's `<skill_system>` block only when skills are configured) and strips
+  `ask_clarification` from the tool list so unattended runs reply through
+  SuperAgent Core's messaging tools.
+- **Workspace and media sandbox mounts**: For non-veFaaS sandboxes,
+  `prepareDeerflowConfigDir` (and the bridge as defense in depth for
+  `LocalSandboxProvider`) mounts the SuperAgent workspace at
+  `/mnt/superagent-workspace` (read-write) and the daemon media directory at
+  `/mnt/superagent-media` (read-only) in `sandbox.mounts`. `wrap_tool_call`
+  rewrites `get_message_media` attachment paths (plain-text and JSON) and host
+  file paths to those mount prefixes. When `LocalSandboxProvider` disables
+  DeerFlow's host `bash` tool, `SuperAgentBridgeMiddleware` exposes a
+  cancellable workspace-scoped `bash` tool that translates mount prefixes and
+  surfaces non-zero exit codes (`failed: true`, `exitCode`). When an isolated
+  container or cloud sandbox (such as Docker or veFaaS) is configured,
+  DeerFlow's own sandbox `bash` tool is left untouched.
+- **Dynamic `/model` and `/effort`**: `deerflow.models.list` queries
+  `DeerFlowClient.list_models()` and maps each model's
+  `reasoning.effort.values` contract to SuperAgent's `/model` and `/effort`
+  commands. Setting changes apply on the next turn without restarting the
+  bridge process; models that reject reasoning effort automatically fall back
+  to their default effort on `open`, `resume`, and `applySettings`.
+- **Mid-turn steering (`activeInput: 'steer'`)**: Follow-up messages arriving
+  during an active turn (`deerflow.turn.send` with `mode: 'steer'`) queue into
+  the live turn. Before the next model call,
+  `SuperAgentBridgeMiddleware.before_model` drains queued steers, injects them
+  as `HumanMessage` items into the graph state, and emits `steer.taken`. Any
+  steer still unread when a turn ends or cancels emits `steer.dropped` before
+  `turn.ended` so the engine deterministically requeues it for the next turn.
+- **In-place cancellation (`turnCancel: 'in-place'`)**: `deerflow.turn.cancel`
+  sets the turn cancellation event, terminates any running local workspace
+  command, and closes the active `client.stream()` generator cleanly while
+  preserving completed checkpoints.
+- **Provider failure propagation**: DeerFlow's `LLMErrorHandlingMiddleware`
+  normally turns provider errors (such as HTTP 429) into synthetic
+  `deerflow_error_fallback` `AIMessage` responses. The bridge intercepts those
+  fallback messages and raw model exceptions, surfacing structured
+  `{ status, code }` metadata on `turn.ended` so SuperAgent's `FailurePolicy`
+  triggers automatic retries and model fallbacks cleanly.
+
+### Known limitations
+
+- Dedicated worker execution (`capabilities.worker`) is currently `false`;
+  subagent delegation inside a DeerFlow turn can optionally be enabled with
+  `OV_SUPERAGENT_DEERFLOW_SUBAGENTS=true`.
+- When running DeerFlow with a remote sandbox provider (such as BytePlus
+  veFaaS), ensure the required sandbox credentials are present in the daemon
+  environment or `~/.ov-superagent/secrets.env`.
+
+### Further reading
+
+- [OpenViking SuperAgent DeerFlow runtime guide](https://github.com/volcengine/OpenViking/blob/feat/vika/superagent/docs/deerflow-runtime.md)
+- [Embedded Python Client (`DeerFlowClient`)](guide/api-and-client.md#embedded-python-client)
+- [OpenViking MCP Tools](../backend/docs/MCP_SERVER.md#openviking-mcp-tools)
