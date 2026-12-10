@@ -22,6 +22,8 @@ GRANT_LIFETIME = 24 * 60 * 60
 WORKER_RUN_PERMISSIONS = frozenset({"runs:create", "runs:read", "threads:read", "threads:write"})
 WORKER_CANCEL_PERMISSIONS = frozenset({"runs:read", "runs:cancel"})
 WORKER_PERMISSIONS = WORKER_RUN_PERMISSIONS | WORKER_CANCEL_PERMISSIONS
+GRANT_REVOKED_ERROR = "Task authorization was revoked"
+COORDINATOR_GRANT_STALE_ERROR = "Coordinator authorization is no longer current"
 
 
 class CoordinationWorkers:
@@ -111,7 +113,7 @@ class CoordinationWorkers:
         async def validate():
             current = await self.repo.grant(owner, task_id)
             if current is None or current["id"] != grant["id"]:
-                raise AgentRunError(403, "Task authorization was revoked")
+                raise AgentRunError(403, GRANT_REVOKED_ERROR)
 
         runs = await self._host.restore_delegated_authority(
             user_id=owner,
@@ -134,6 +136,19 @@ class CoordinationWorkers:
         if fresh_grant_id == current_grant_id:
             return None
         return fresh_runs, fresh_grant_id
+
+    async def _resolve_rotated_authority(self, authorities, key, owner, task_id, current_grant_id, *, cancelling=False):
+        stored = authorities.get(key)
+        if stored is not None and stored[1] != current_grant_id:
+            return True
+        refreshed = await self._refresh_rotated_authority(owner, task_id, current_grant_id, cancelling=cancelling)
+        stored = authorities.get(key)
+        if stored is not None and stored[1] != current_grant_id:
+            return True
+        if refreshed is not None:
+            authorities[key] = refreshed
+            return True
+        return False
 
     async def authorize(self, runs, owner, task_id):
         await self.repo.set_grant(owner, task_id, await self._new_grant(runs.capture_authority()))
@@ -172,7 +187,7 @@ class CoordinationWorkers:
     async def submit_task_decision(self, owner, task_id, execution_id, run_id, grant_id, tasks):
         _, current_grant_id = await self.authority(owner, task_id)
         if grant_id != current_grant_id:
-            raise AgentRunError(403, "Coordinator authorization is no longer current")
+            raise AgentRunError(403, COORDINATOR_GRANT_STALE_ERROR)
         task_ids = await self.repo.submit_task_decision(owner, task_id, execution_id, run_id, grant_id, tasks)
         self._recovery_wakeup.set()
         return task_ids
@@ -252,8 +267,7 @@ class CoordinationWorkers:
                     try:
                         await self._drive(current_runs, owner, task_id, current_grant_id)
                     except AgentRunError as exc:
-                        if exc.status_code == 403 and (refreshed := await self._refresh_rotated_authority(owner, task_id, current_grant_id)) is not None:
-                            self._driver_authorities[key] = refreshed
+                        if exc.status_code in (403, 409) and await self._resolve_rotated_authority(self._driver_authorities, key, owner, task_id, current_grant_id):
                             continue
                         raise
                 except AgentRunError as exc:
@@ -297,6 +311,9 @@ class CoordinationWorkers:
             status = run.status
             restart = run.stop_reason == WORKER_SHUTDOWN or (run.stop_reason == ORPHAN_RECOVERY_STOP_REASON and run.error in (STARTUP_ORPHAN_RECOVERY_ERROR, LEASE_ORPHAN_RECOVERY_ERROR))
             if "expected_revision" in execution["frozen_input"]:
+                if not restart and status == "error" and run.error in (GRANT_REVOKED_ERROR, COORDINATOR_GRANT_STALE_ERROR):
+                    await self.authority(owner, task_id)
+                    restart = True
                 if restart and await self.repo.recover_checkpoint(owner, task_id, execution["id"], run.run_id, None):
                     continue
             elif restart:
@@ -360,8 +377,7 @@ class CoordinationWorkers:
                     await self._stop_subtree(current_runs, owner, task_id)
                     return await self.repo.confirm_cancel(owner, task_id, execution_epoch=epoch)
                 except AgentRunError as exc:
-                    if exc.status_code == 403 and (refreshed := await self._refresh_rotated_authority(owner, task_id, current_grant_id, cancelling=True)) is not None:
-                        self._cancellation_authorities[key] = refreshed
+                    if exc.status_code == 403 and await self._resolve_rotated_authority(self._cancellation_authorities, key, owner, task_id, current_grant_id, cancelling=True):
                         continue
                     raise
             except AgentRunError as exc:
