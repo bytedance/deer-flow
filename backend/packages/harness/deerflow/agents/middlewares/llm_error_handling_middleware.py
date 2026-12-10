@@ -853,6 +853,22 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         except Exception:
             logger.debug("Failed to emit async llm_retry event", exc_info=True)
 
+    @staticmethod
+    def _declared_output_cap(request: Any) -> int | None:
+        """Return the request's per-call output cap, when the caller declares one."""
+        settings = getattr(request, "model_settings", None)
+        if isinstance(settings, dict):
+            for key in ("max_tokens", "max_output_tokens"):
+                value = settings.get(key)
+                if isinstance(value, int) and value > 0:
+                    return value
+        profile = getattr(getattr(request, "model", None), "profile", None)
+        if isinstance(profile, dict):
+            value = profile.get("max_output_tokens")
+            if isinstance(value, int) and value > 0:
+                return value
+        return None
+
     def _trim_overflow_request(self, request: Any, exc: BaseException) -> Any | None:
         """Return a request with the oldest history dropped, or None when trimming cannot help."""
         from langchain_core.messages.utils import count_tokens_approximately
@@ -866,7 +882,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         system_message = getattr(request, "system_message", None)
         system_tokens = count_tokens_approximately([system_message]) if isinstance(system_message, SystemMessage) else 0
         current = count_tokens_approximately(list(messages)) + system_tokens
-        target = overflow_target_tokens(exc, _extract_error_detail(exc), current) - system_tokens
+        target = overflow_target_tokens(exc, _extract_error_detail(exc), current, output_reserve_tokens=self._declared_output_cap(request)) - system_tokens
         if target <= 0:
             return None
         trimmed = trim_messages_to_budget(messages, target_tokens=target)
@@ -906,7 +922,10 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 _share_rate_limit_cooldown(request, exc)
                 retriable, reason = self._classify_error(exc)
                 max_attempts = self._max_attempts_for(exc, reason)
-                if reason == "context_overflow" and not overflow_trimmed and attempt < max_attempts:
+                # The trim sends a smaller, different payload, so it is not a blind
+                # resend: keep it available even when retry_max_attempts is 1 ("no
+                # retry"). overflow_trimmed bounds it to a single attempt.
+                if reason == "context_overflow" and not overflow_trimmed:
                     trimmed_request = self._trim_overflow_request(request, exc)
                     if trimmed_request is not None:
                         overflow_trimmed = True
@@ -984,7 +1003,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                     _share_rate_limit_cooldown(request, exc)
                     retriable, reason = self._classify_error(exc)
                     max_attempts = self._max_attempts_for(exc, reason)
-                    if reason == "context_overflow" and not overflow_trimmed and attempt < max_attempts:
+                    # Same rationale as the sync path: one trim, then a bounded retry.
+                    if reason == "context_overflow" and not overflow_trimmed:
                         trimmed_request = self._trim_overflow_request(request, exc)
                         if trimmed_request is not None:
                             overflow_trimmed = True

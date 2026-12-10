@@ -420,7 +420,8 @@ the original history, so the next request starts from the same state.
 If a provider still rejects a request with a context-overflow error, the LLM
 error middleware recognizes the status and error code and retries once with the
 same request-only trim. It uses the provider's stated limit when the error
-contains one, and otherwise reduces the rejected request substantially. A
+contains one, reserving the request's declared output cap when one exists, and
+otherwise reduces the rejected request substantially. A
 provider overflow that cannot be reduced, for example because the current turn
 alone is larger than the window, still reaches the user as an error. The
 proactive guard also does nothing when the model entry has no

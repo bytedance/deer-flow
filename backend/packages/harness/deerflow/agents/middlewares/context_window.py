@@ -36,16 +36,21 @@ def parse_provider_limit(exc: BaseException, detail: str) -> int | None:
     return None
 
 
-def overflow_target_tokens(exc: BaseException, detail: str, current_tokens: int) -> int:
+def overflow_target_tokens(exc: BaseException, detail: str, current_tokens: int, *, output_reserve_tokens: int | None = None) -> int:
     """Estimate the input budget to trim toward after a provider overflow.
 
     The provider usually states its own limit ("maximum context length is N");
-    use 90% of it so the retry leaves room for framing tokens it adds. Without a
+    use 90% of it so the retry leaves room for framing tokens it adds. A model
+    that declares an output cap larger than that margin gets the cap reserved
+    instead, because the limit covers prompt and completion together. Without a
     number, keep 60% of the rejected request.
     """
     limit = parse_provider_limit(exc, detail)
     if limit is not None:
-        return max(1, int(limit * 0.9))
+        margin = int(limit * 0.9)
+        if isinstance(output_reserve_tokens, int) and output_reserve_tokens > 0:
+            margin = min(margin, limit - output_reserve_tokens)
+        return max(1, margin)
     return max(1, int(current_tokens * _OVERFLOW_KEEP_RATIO))
 
 
