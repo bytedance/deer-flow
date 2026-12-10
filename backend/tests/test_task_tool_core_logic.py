@@ -588,6 +588,70 @@ def test_task_tool_verifies_a_checkpointed_view_before_reusing_the_parent_sandbo
         assert pin is not None and pin.released is True
 
 
+def test_task_tool_keeps_the_resumed_view_pin_fresh_while_the_task_runs(monkeypatch):
+    """A pinned view is refreshed on the batch cadence, then stopped at teardown."""
+    runtime, pin = _resumed_view_pin_runtime(monkeypatch, _FakeViewPin(("specialist-skill",)))
+    heartbeat = {}
+
+    def fake_keep(view_pin, *, every, on_lost):
+        heartbeat.update(pin=view_pin, every=every, on_lost=on_lost)
+
+        async def keep_running():
+            await asyncio.Event().wait()
+
+        return keep_running()
+
+    monkeypatch.setattr("deerflow.subagents.batch_service._keep_view_pin", fake_keep)
+    futures = []
+    real_ensure_future = asyncio.ensure_future
+
+    def record_ensure_future(awaitable, *args, **kwargs):
+        future = real_ensure_future(awaitable, *args, **kwargs)
+        futures.append(future)
+        return future
+
+    monkeypatch.setattr(task_tool_module.asyncio, "ensure_future", record_ensure_future)
+
+    _capture_task_executor_kwargs(monkeypatch, runtime)
+
+    assert heartbeat["pin"] is pin
+    assert heartbeat["every"] == pytest.approx(pin.ttl_seconds / 6)
+    heartbeats = [future for future in futures if getattr(future.get_coro(), "__qualname__", "").endswith("keep_running")]
+    assert heartbeats and heartbeats[-1].cancelled() is True
+    assert pin.released is True
+
+
+def test_task_tool_cancels_a_resumed_task_when_its_view_pin_is_lost(monkeypatch):
+    """Losing the pin stops the child instead of letting it run on a revoked view."""
+    runtime, _pin = _resumed_view_pin_runtime(monkeypatch, _FakeViewPin(("specialist-skill",)))
+    heartbeat = {}
+    cancelled = []
+    monkeypatch.setattr(task_tool_module, "request_cancel_background_task", cancelled.append)
+
+    def fake_keep(view_pin, *, every, on_lost):
+        heartbeat["on_lost"] = on_lost
+
+        async def keep_running():
+            return None
+
+        return keep_running()
+
+    monkeypatch.setattr("deerflow.subagents.batch_service._keep_view_pin", fake_keep)
+
+    _capture_task_executor_kwargs(monkeypatch, runtime)
+    heartbeat["on_lost"]()
+
+    assert cancelled == ["tc-view"]
+
+
+def _resumed_view_pin_runtime(monkeypatch, pin):
+    runtime = _make_runtime(app_config=SimpleNamespace(custom_agents={}))
+    runtime.state[SHARED_THREAD_SKILL_VIEW_STATE_KEY] = ["specialist-skill"]
+    runtime.state[SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY] = _TEST_VIEW_REVISION.to_json()
+    monkeypatch.setattr("deerflow.subagents.batch_service.pin_parent_sandbox_skill_view", lambda *args, **kwargs: pin)
+    return runtime, pin
+
+
 def test_task_tool_keeps_the_isolated_path_without_a_checkpointed_revision(monkeypatch):
     runtime = _make_runtime()
     runtime.state[SHARED_THREAD_SKILL_VIEW_STATE_KEY] = ["specialist-skill"]

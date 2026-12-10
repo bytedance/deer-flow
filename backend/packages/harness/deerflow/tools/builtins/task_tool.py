@@ -1332,6 +1332,26 @@ async def task_tool(
 
     # Keep the teardown fence even if registry cleanup removes the result.
     pinned_result = _peek_subagent_result(execution_id, trace_id=trace_id) if view_pin is not None else None
+
+    # A pinned view can be rebuilt while the subagent runs: refresh the pin on
+    # the same cadence the durable batch workers use, and stop the child when
+    # the pin is lost so it never keeps running on a view that was revoked.
+    pin_heartbeat: asyncio.Future[None] | None = None
+    if view_pin is not None:
+        from deerflow.subagents.batch_service import _keep_view_pin, _pin_refresh_seconds
+
+        def pin_lost() -> None:
+            logger.warning(f"[trace={trace_id}] Resumed task {tool_call_id} lost its skill view pin; cancelling it")
+            request_cancel_background_task(execution_id)
+
+        pin_heartbeat = asyncio.ensure_future(
+            _keep_view_pin(
+                view_pin,
+                every=_pin_refresh_seconds(view_pin.ttl_seconds / 2),
+                on_lost=pin_lost,
+            )
+        )
+
     try:
         if input_control is not None:
             input_control.bind_execution(tool_call_id, execution_id)
@@ -1627,6 +1647,10 @@ async def task_tool(
         raise
     finally:
         try:
+            if pin_heartbeat is not None:
+                from deerflow.subagents.batch_service import _stop_pin_heartbeat
+
+                _stop_pin_heartbeat(pin_heartbeat)
             await _release_task_view_pin(view_pin, execution_id=execution_id, result=pinned_result)
         finally:
             if middleware_recorder is not None:
