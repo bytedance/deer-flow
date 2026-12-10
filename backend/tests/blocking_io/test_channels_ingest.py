@@ -16,6 +16,7 @@ the gate); the surface under test runs on the event loop inside the gated test.
 from __future__ import annotations
 
 import asyncio
+import logging
 import ssl
 import threading
 from pathlib import Path
@@ -116,6 +117,47 @@ async def test_reader_backed_inbound_files_open_client_off_loop(isolated_uploads
     assert isinstance(client, httpx.AsyncClient)
     assert reads == [("first.txt", loop_thread, client), ("second.txt", loop_thread, client)]
     assert client.is_closed
+
+
+async def test_client_setup_failure_skips_url_attachment_and_keeps_inline_files(isolated_uploads, tmp_path: Path, monkeypatch, caplog) -> None:
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing-ca.pem"))
+    loop_thread = threading.get_ident()
+    original_context = ssl.create_default_context
+    tls_threads = []
+
+    def create_context(*args, **kwargs):
+        tls_threads.append(threading.get_ident())
+        return original_context(*args, **kwargs)
+
+    monkeypatch.setattr(ssl, "create_default_context", create_context)
+    reader_spy = Mock(wraps=mgr._read_http_inbound_file)
+    monkeypatch.setattr(mgr, "_read_http_inbound_file", reader_spy)
+    cleanup = Mock()
+    msg = InboundMessage(
+        channel_name="unit-test-channel",
+        chat_id="c1",
+        user_id="u1",
+        text="hi",
+        files=[
+            {"type": "file", "filename": "before.txt", INBOUND_FILE_CONTENT_KEY: b"before"},
+            {"type": "file", "filename": "remote.txt", "url": "https://example.com/remote.txt?sig=secret", INBOUND_FILE_CLEANUP_KEY: cleanup},
+            {"type": "file", "filename": "after.txt", INBOUND_FILE_CONTENT_KEY: b"after"},
+        ],
+    )
+
+    with caplog.at_level(logging.WARNING):
+        created = await mgr._ingest_inbound_files("t1", msg)
+
+    assert tls_threads and loop_thread not in tls_threads
+    reader_spy.assert_not_called()
+    assert [entry["filename"] for entry in created] == ["before.txt", "after.txt"]
+    assert await asyncio.to_thread(lambda: (get_uploads_dir("t1") / "before.txt").read_bytes()) == b"before"
+    assert await asyncio.to_thread(lambda: (get_uploads_dir("t1") / "after.txt").read_bytes()) == b"after"
+    cleanup.assert_called_once_with()
+    assert "failed to read inbound file" in caplog.text
+    assert "FileNotFoundError" in caplog.text
+    assert "remote.txt" in caplog.text
+    assert "sig=secret" not in caplog.text
 
 
 async def test_cancelled_inbound_ingest_drains_client_construction(isolated_uploads, monkeypatch) -> None:

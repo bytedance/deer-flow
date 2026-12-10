@@ -1602,9 +1602,9 @@ async def _ingest_inbound_files_impl(thread_id: str, msg: InboundMessage, *, use
             elif isinstance(inline_content, (bytearray, memoryview)):
                 data = bytes(inline_content)
             else:
-                if client is None:
-                    client = await _open_inbound_http_client()
                 try:
+                    if client is None:
+                        client = await _open_inbound_http_client()
                     data = await file_reader(f, client)
                 except Exception as exc:
                     # Sanitized on purpose: the URL-bearing exception message
