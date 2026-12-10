@@ -48,7 +48,10 @@ class TestLocalSandboxPathResolution:
 
         sandbox.write_file("/mnt/user-data/workspace/nested/note.txt", "first")
         assert (str(target.parent), local_sandbox._WINDOWS_MAX_DIRECTORY_PATH) in calls
-        assert (str(target), local_sandbox._WINDOWS_MAX_PATH) in calls
+        if sys.platform in {"darwin", "linux"}:
+            assert (str(target), local_sandbox._WINDOWS_MAX_PATH) not in calls
+        else:
+            assert (str(target), local_sandbox._WINDOWS_MAX_PATH) in calls
 
         calls.clear()
         assert sandbox.read_file("/mnt/user-data/workspace/nested/note.txt") == "first"
