@@ -17,7 +17,24 @@ Prepare the Python environment before running analyses. Install the required pac
 python -m pip install duckdb openpyxl
 ```
 
-If either package is missing, the script exits with a setup instruction; it does not invoke an installer or modify the environment. DuckDB's existing spatial-extension setup for loading files is unchanged.
+If either package is missing, the script exits with a setup instruction; it does not invoke an installer or modify the environment. DuckDB's spatial extension is initialized only for `.xlsx` input. CSV and legacy `.xls` analysis do not install or load it, so they can run offline with an empty extension cache.
+
+Legacy Excel 97–2003 (`.xls`) workbooks additionally require:
+
+```bash
+python -m pip install pandas xlrd
+```
+
+These optional packages are loaded only for `.xls` input. A missing package produces
+an explicit setup instruction. Legacy workbooks are read sheet by sheet with pandas'
+xlrd engine, preserving cell values (including literal `NA` strings and leading
+zeros in text identifiers) and treating empty cells as nulls. Columns with
+incompatible cell types, such as a date and a number, are stored as text with
+nulls preserved. Compatible numeric types still produce numeric columns.
+Completely empty sheets are skipped. The `.xlsx` reader
+continues to use openpyxl and DuckDB's spatial extension. A legacy workbook that
+cannot be opened is reported and skipped so remaining inputs can still be
+analyzed. The command fails if no input produces a table.
 
 ## Core Capabilities
 
@@ -96,9 +113,12 @@ Supported output formats (auto-detected from extension):
 - `.md` — Markdown table
 
 Relative output paths are resolved from the current working directory. A bare
-filename such as `report.csv` writes there directly; missing parent directories
-in paths such as `reports/report.csv` are created automatically.
-An existing file at the target path is overwritten without warning.
+filename such as `report.csv` writes there directly. The exporter creates
+missing parent directories after the query succeeds.
+An existing result file at the target path is overwritten without warning.
+The CLI checks whether the output refers to any input file, including through
+symbolic and hard links, before loading data and again after preparing the
+export directory. Choose a separate path to preserve sources.
 
 JSON result column names must be unique. Use explicit SQL aliases for repeated
 names, for example `SELECT a.id AS left_id, b.id AS right_id FROM ...`.
@@ -111,11 +131,33 @@ including values inside lists or structs, before opening the output file. Filter
 or replace them in SQL, for example `CASE WHEN isfinite(ratio) THEN ratio ELSE
 NULL END AS ratio`. Finite numbers, nulls, and text such as `'NaN'` remain valid.
 
+DECIMAL results, such as `qty * 1.1` or `CAST(price AS DECIMAL(10,2))`, are
+written as JSON numbers when the shortest float text equals the value. Otherwise
+an integer that a double holds exactly, such as `-9223372036854775808`, is
+written as a JSON integer. A DECIMAL value that a double-precision number cannot
+hold exactly (typically more than 15 significant digits) stops the export before
+the output file is opened. CAST it to `DOUBLE` to accept rounding, or to
+`VARCHAR` to keep every digit as text.
+
+JSON exports write DATE, TIME and TIMESTAMP values as ISO 8601 text and BLOB
+values as hex text, also inside lists, structs and maps. JSON object keys are
+text, so a MAP key that is a date, timestamp, decimal, or blob is written as its
+text form, for example `{"2024-01-02": 1}`.
+
+A result column whose MAP keys have a UNION or TIMESTAMP_NS type, at any depth,
+stops the JSON export before the output file is opened. The DuckDB Python client
+can merge keys that DuckDB keeps apart, such as a DECIMAL key `1.50` and a DOUBLE
+key `1.5` in one UNION, or timestamps a nanosecond apart, and the merged entry
+would be lost without an error. Use `map_entries(<column>)` to export the
+key-value pairs as a list, or CAST the keys to one plain type, such as
+`VARCHAR`. Two keys that would be written as the same JSON text also stop the
+export.
+
 ### Parameters
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
-| `--files` | Yes | Space-separated paths to Excel/CSV files |
+| `--files` | Yes | Space-separated paths to Excel/CSV files. Quote CSV paths such as `'orders[1].csv'` so the shell passes the literal name. |
 | `--action` | Yes | One of: `inspect`, `query`, `summary` |
 | `--sql` | For `query` | SQL query to execute |
 | `--table` | For `summary` | Table/sheet name to summarize |
@@ -262,6 +304,7 @@ The script automatically caches loaded data to avoid re-parsing files on every c
 
 - On first load, files are parsed into a private DuckDB generation under the system temporary directory (.data-analysis-cache/generations-v1/). Its writer closes before a complete generation and table map become visible together through an atomic manifest replacement
 - The cache key hashes the ordered input basenames and a separate SHA256 digest of each file. Renaming, reordering, or changing inputs creates a new cache; moving unchanged, identically named inputs to another directory preserves reuse. Older flat caches are ignored and rebuilt from source without deleting the old files
+- Missing input paths, unsupported file formats, and CSV import errors stop the command before it exports results or publishes a cache. Earlier caches that may omit an input are rebuilt on demand.
 - Subsequent calls open a complete generation read-only. Overlapping readers can reuse it while another analysis is still running; invalid manifests or damaged databases rebuild from source
 - Cache is transparent — no extra parameters needed
 

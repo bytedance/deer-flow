@@ -26,7 +26,7 @@ fi
 # python/uv resolve through pyenv-win shim layers, arguments cross a cmd.exe
 # reparse boundary that mangles multi-line argv (observed as a bogus
 # "IndentationError: unexpected indent" on '|| goto :error'). stdin is safe.
-CONFIG="$(cd "$REPO_ROOT/backend" && REPO_ROOT_WIN_PATH="$REPO_ROOT_WIN" uv run python - <<'DEERFLOW_UPGRADE_PY'
+CONFIG="$(cd "$REPO_ROOT/backend" && REPO_ROOT_WIN_PATH="$REPO_ROOT_WIN" uv run --no-sync python - <<'DEERFLOW_UPGRADE_PY'
 import os
 import sys
 
@@ -80,7 +80,7 @@ else
     EXAMPLE_WIN="$EXAMPLE"
 fi
 
-cd "$REPO_ROOT/backend" && CONFIG_WIN_PATH="$CONFIG_WIN" EXAMPLE_WIN_PATH="$EXAMPLE_WIN" uv run python - <<'DEERFLOW_UPGRADE_PY'
+cd "$REPO_ROOT/backend" && CONFIG_WIN_PATH="$CONFIG_WIN" EXAMPLE_WIN_PATH="$EXAMPLE_WIN" uv run --no-sync python - <<'DEERFLOW_UPGRADE_PY'
 import os
 import sys, shutil, copy, re, secrets
 from pathlib import Path

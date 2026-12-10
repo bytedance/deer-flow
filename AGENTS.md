@@ -76,17 +76,21 @@ make check-agent-guidance                          # size budget of these guides
 - **Evaluate an extension first.** Before you add a feature to core code, check
   whether it can ship as a packaged extension. Core is the place for bug fixes
   and for changes to the agent loop, memory, context compaction and
-  authentication. When the existing hooks cannot express a feature, add a
-  generic hook to the extension contract and an extension that uses it; business
-  logic is not hard-coded into core. Contract and examples:
-  [extensions guide](backend/packages/harness/deerflow/extensions/AGENTS.md),
-  `examples/`.
+  authentication. Add reusable hooks to the public extension contract when
+  needed. Put extension-specific behavior in the independent package.
+- **Develop new extensions in independent repositories.** Open an
+  [Extension proposal](https://github.com/bytedance/deer-flow/issues/new?template=extension-proposal.yml)
+  issue first. After discussion, implement and test the extension in a
+  `deer-flow` organization repository or a self-hosted repository.
+  Keep new extension packages out of the main repository.
 - **Extensions are operator-controlled code.** They load from `plugins:` in
   `config.yaml`. The list stays out of the API-writable `extensions_config.json`,
   because loading an extension imports code with Gateway privileges. Install
   from trusted sources only, and restart the Gateway after every extension
   change.
-- **Ship tests with every feature and bug fix.**
+- **Cover behavior changes in the owning module's suite.** Fold regression cases
+  into that module's existing suite instead of opening a one-fix test file, and
+  update or delete obsolete tests in the same change.
 - **Document behavior next to its topic, in the same change**: user-facing
   behavior in `docs/guide/` or `backend/docs/`. `README.md` is an index; change
   it only to add or re-point a link.

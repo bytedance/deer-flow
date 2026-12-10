@@ -21,12 +21,13 @@ from langchain.agents.middleware.types import (
     ModelRequest,
     ModelResponse,
 )
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, SystemMessage
 from langgraph.errors import GraphBubbleUp
 
-from deerflow.agents.middlewares.model_response import append_visible_text, finish_reason, has_tool_call_intent, has_visible_content, last_ai_message
+from deerflow.agents.middlewares.context_window import overflow_target_tokens, replace_request_messages, trim_messages_to_budget
+from deerflow.agents.middlewares.model_response import append_visible_text, is_empty_stop_response, last_ai_message
 from deerflow.config.app_config import AppConfig
-from deerflow.models.request_admission import AdmissionError
+from deerflow.models.request_admission import AdmissionError, RequestAdmission
 from deerflow.models.response_errors import EmptyModelResponseError
 from deerflow.utils.custom_events import aemit_custom_event, emit_custom_event
 from deerflow.utils.retry_after import bounded_retry_after_ms, parse_retry_after_date_ms
@@ -45,14 +46,8 @@ class _CircuitAdmission:
 
 def _raise_for_empty_response(response: ModelCallResult) -> None:
     """在响应写入图状态前把零内容 stop 转换为可重试错误。"""
-    message = last_ai_message(response)
-    if message is None:
-        raise EmptyModelResponseError()
-    if has_visible_content(message) or has_tool_call_intent(message):
-        return
-    reason = finish_reason(message)
-    if reason in (None, "", "stop", "end_turn"):
-        raise EmptyModelResponseError(response_message=message)
+    if is_empty_stop_response(response):
+        raise EmptyModelResponseError(response_message=last_ai_message(response))
 
 
 def _consume_empty_response_retry(request: ModelRequest) -> bool:
@@ -69,6 +64,46 @@ def _consume_empty_response_retry(request: ModelRequest) -> bool:
 
 
 _RETRIABLE_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504, 529}
+
+# Context-window overflow reaches the middleware as a 400 on most providers (413
+# on a few gateways). It is not a transient failure: retrying the same payload
+# cannot succeed, and the generic 400 path gives up without shrinking anything.
+# These markers separate an overflow from other 400s (bad parameters, malformed
+# tool schemas), which must keep the generic path.
+_CONTEXT_OVERFLOW_CODES = frozenset(
+    {
+        "context_length_exceeded",
+        "context_overflow",
+        "prompt_too_long",
+        "input_too_long",
+        "request_too_large",
+        "string_above_max_length",
+    }
+)
+_CONTEXT_OVERFLOW_PHRASES = (
+    "maximum context length",
+    "context window of",
+    "context length exceeded",
+    "prompt is too long",
+    "input length exceeds",
+    "too many tokens",
+    "reduce the length of the messages",
+)
+
+
+def _is_context_overflow(exc: BaseException, *, status: int | None, code: Any) -> bool:
+    """Return True when the provider rejected the request for exceeding its window."""
+    if isinstance(code, str) and code.strip().casefold() in _CONTEXT_OVERFLOW_CODES:
+        return True
+    text = f"{_extract_error_detail(exc)} {exc}".casefold()
+    if not any(phrase in text for phrase in _CONTEXT_OVERFLOW_PHRASES):
+        return False
+    # Prose alone is diagnostic data in this middleware (see the in-stream error
+    # rule below); the status has to identify a rejected request, and the phrase
+    # separates an overflow from unrelated 400s about parameters or schemas.
+    return status in {400, 413, 422}
+
+
 # Per-exception retry budget overrides.
 #
 # Some transient errors are retriable in principle but expensive to retry at
@@ -540,6 +575,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             status = _extract_in_band_status(exc, include_type=False)
         code = _extract_error_code(exc)
         code = code.strip().casefold() if isinstance(code, str) else None
+        if _is_context_overflow(exc, status=status, code=code):
+            return False, "context_overflow"
         if status in {401, 403}:
             return False, "auth"
         # Exact provider codes refine a rate-limit response, never override a
@@ -697,6 +734,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         error_type: str,
         reason: str,
         detail: str,
+        error_status_code: int | None = None,
+        error_code: str | None = None,
         response_message: AIMessage | None = None,
     ) -> AIMessage:
         additional_kwargs = dict(response_message.additional_kwargs or {}) if response_message is not None else {}
@@ -708,6 +747,10 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 "error_detail": detail,
             }
         )
+        if isinstance(error_status_code, int) and not isinstance(error_status_code, bool):
+            additional_kwargs["error_status_code"] = error_status_code
+        if isinstance(error_code, str) and error_code:
+            additional_kwargs["error_code"] = error_code[:128]
         if response_message is not None:
             return response_message.model_copy(
                 update={
@@ -734,11 +777,17 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         return f"LLM request failed: {detail}"
 
     def _build_user_fallback_message(self, exc: BaseException, reason: str) -> AIMessage:
+        error_status_code = _extract_status_code(exc)
+        if error_status_code is None:
+            error_status_code = _extract_in_band_status(exc, include_type=False)
+        error_code = _extract_error_code(exc)
         return self._build_error_fallback_message(
             self._build_user_message(exc, reason),
             error_type=type(exc).__name__,
             reason=reason,
             detail=_extract_error_detail(exc),
+            error_status_code=error_status_code,
+            error_code=error_code if isinstance(error_code, str) else None,
             response_message=exc.response_message if isinstance(exc, EmptyModelResponseError) else None,
         )
 
@@ -804,6 +853,43 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         except Exception:
             logger.debug("Failed to emit async llm_retry event", exc_info=True)
 
+    @staticmethod
+    def _declared_output_cap(request: Any) -> int | None:
+        """Return the request's per-call output cap, when the caller declares one."""
+        settings = getattr(request, "model_settings", None)
+        if isinstance(settings, dict):
+            for key in ("max_tokens", "max_output_tokens"):
+                value = settings.get(key)
+                if isinstance(value, int) and value > 0:
+                    return value
+        profile = getattr(getattr(request, "model", None), "profile", None)
+        if isinstance(profile, dict):
+            value = profile.get("max_output_tokens")
+            if isinstance(value, int) and value > 0:
+                return value
+        return None
+
+    def _trim_overflow_request(self, request: Any, exc: BaseException) -> Any | None:
+        """Return a request with the oldest history dropped, or None when trimming cannot help."""
+        from langchain_core.messages.utils import count_tokens_approximately
+
+        messages = getattr(request, "messages", None)
+        if not isinstance(messages, list):
+            return None
+        # The provider counts the static system prompt too, so it comes out of the
+        # budget before the history is trimmed; otherwise a large prompt leaves the
+        # retry over the same limit it was supposed to clear.
+        system_message = getattr(request, "system_message", None)
+        system_tokens = count_tokens_approximately([system_message]) if isinstance(system_message, SystemMessage) else 0
+        current = count_tokens_approximately(list(messages)) + system_tokens
+        target = overflow_target_tokens(exc, _extract_error_detail(exc), current, output_reserve_tokens=self._declared_output_cap(request)) - system_tokens
+        if target <= 0:
+            return None
+        trimmed = trim_messages_to_budget(messages, target_tokens=target)
+        if trimmed is None:
+            return None
+        return replace_request_messages(request, trimmed)
+
     @override
     def wrap_model_call(
         self,
@@ -821,6 +907,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
 
         attempt = 1
         prev_delay_ms: int | None = None
+        overflow_trimmed = False
         while True:
             try:
                 response = self._bounded_model_call_sync(request, handler)
@@ -832,8 +919,23 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 self._release_half_open_probe(admission=admission)
                 raise
             except Exception as exc:
+                _share_rate_limit_cooldown(request, exc)
                 retriable, reason = self._classify_error(exc)
                 max_attempts = self._max_attempts_for(exc, reason)
+                # The trim sends a smaller, different payload, so it is not a blind
+                # resend: keep it available even when retry_max_attempts is 1 ("no
+                # retry"). overflow_trimmed bounds it to a single attempt.
+                if reason == "context_overflow" and not overflow_trimmed:
+                    trimmed_request = self._trim_overflow_request(request, exc)
+                    if trimmed_request is not None:
+                        overflow_trimmed = True
+                        request = trimmed_request
+                        attempt += 1
+                        logger.warning(
+                            "Context window exceeded; trimmed the outbound request and retrying once: %s",
+                            _extract_error_detail(exc),
+                        )
+                        continue
                 should_retry = retriable and attempt < max_attempts
                 if should_retry and reason == "empty_response":
                     should_retry = _consume_empty_response_retry(request)
@@ -885,6 +987,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
 
         attempt = 1
         prev_delay_ms: int | None = None
+        overflow_trimmed = False
         try:
             while True:
                 try:
@@ -897,8 +1000,21 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                     self._release_half_open_probe(admission=admission)
                     raise
                 except Exception as exc:
+                    _share_rate_limit_cooldown(request, exc)
                     retriable, reason = self._classify_error(exc)
                     max_attempts = self._max_attempts_for(exc, reason)
+                    # Same rationale as the sync path: one trim, then a bounded retry.
+                    if reason == "context_overflow" and not overflow_trimmed:
+                        trimmed_request = self._trim_overflow_request(request, exc)
+                        if trimmed_request is not None:
+                            overflow_trimmed = True
+                            request = trimmed_request
+                            attempt += 1
+                            logger.warning(
+                                "Context window exceeded; trimmed the outbound request and retrying once: %s",
+                                _extract_error_detail(exc),
+                            )
+                            continue
                     should_retry = retriable and attempt < max_attempts
                     if should_retry and reason == "empty_response":
                         should_retry = _consume_empty_response_retry(request)
@@ -1031,6 +1147,21 @@ def _as_http_status(value: Any) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool) and 400 <= value <= 599:
         return value
     return None
+
+
+def _share_rate_limit_cooldown(request: ModelRequest, exc: BaseException) -> None:
+    """Publish a 429 hint even when this call has exhausted its retry budget."""
+    if _extract_status_code(exc) != 429:
+        return
+    try:
+        limiter = getattr(request.model, "rate_limiter", None)
+        if isinstance(limiter, RequestAdmission):
+            wait_ms = _extract_retry_after_ms(exc)
+            if wait_ms is not None:
+                limiter.defer_for(wait_ms / 1000)
+    except Exception:
+        # Bookkeeping must not replace the provider's original error outcome.
+        logger.debug("Could not share provider cooldown with model admission")
 
 
 def _extract_retry_after_ms(exc: BaseException) -> int | None:

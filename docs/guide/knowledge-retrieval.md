@@ -104,6 +104,8 @@ Each model request includes at most four recently viewed images and 28 MiB of ba
 Advanced deployments can also extend the agent runtime itself by declaring `AgentMiddleware` classes under `extensions.middlewares` in `config.yaml` or `extensions_config.json`. Each entry is a `module.path:ClassName` string (zero-argument constructor) or an object `{class, kwargs, apply_to}` whose `kwargs` are passed to the constructor. Optional `apply_to` selects `both` (default), `lead`, or `subagent`; legacy strings still apply to both chains. `kwargs` values must be JSON types (object, array, string, number, boolean, or null); YAML dates and timestamps are coerced to ISO strings so they match JSON. DeerFlow loads the selected configured entries into the lead-agent and subagent pipelines after their built-in runtime middlewares and loop/token guards, but before the terminal-response/safety/clarification tail, so enterprise forks can add domain guardrails, tool-call governance, or observability hooks without patching the built-in middleware builders. Missing packages, invalid classes, broken modules, and constructor errors fail loudly at agent creation. Treat `config.yaml` and `extensions_config.json` as trusted operator-controlled files: middleware paths are code execution, just like custom tool, model, sandbox, guardrail, MCP server, and MCP interceptor declarations. Gateway skill/MCP toggle endpoints preserve this field but do not expose an API write path for `extensions.middlewares`. Entries excluded from a chain are not imported or constructed there. Invalid scope values fail configuration validation, and selected entries retain their relative order. Packaged extensions continue to use their existing `AgentScope` contract.
 
 For packaged and configurable runtime integrations, use DeerFlow's extension manager.
+See the [published extension directory](../../examples/README.md#published-extensions)
+for package names, repositories and compatible versions.
 It accepts a Python package requirement, a public HTTPS Git URL, or a local directory, installs the
 package into the backend's dedicated `extensions` dependency group, updates
 `backend/uv.lock`, and adds an enabled entry to the startup-only top-level `plugins:` list
@@ -111,7 +113,7 @@ in `config.yaml`:
 
 ```bash
 # PyPI — pin a version for a reproducible deployment
-make extension-install SOURCE="deerflow-extension-acme==1.2.3"
+make extension-install SOURCE="deerflow-extension-retrieval==0.1.0"
 
 # Public HTTPS Git — pin an immutable commit
 make extension-install \
@@ -174,7 +176,7 @@ libraries they import.
 Cancelled subagents report `aborted` to task-lifecycle hooks after stream cleanup;
 synchronous timeouts remain failures, and background hard timeouts retain their
 failure outcome.
-The [fetched-content screening example](../../examples/deerflow-extension-jev-screening/README.md)
+The [fetched-content screening example](https://github.com/deer-flow/deerflow-extension-jev-screening#readme)
 contributes one such middleware at the visible tool position. After operator opt-in it
 classifies the sanitized text a remote tool result shows the model, PII-redacted when
 `pii_redaction` is enabled, and adds an advisory warning through a lifecycle state
@@ -207,16 +209,22 @@ Model tools can opt into separate structured artifacts with
 `response_format="content_and_artifact"` and `PluginToolResult` (extension-api
 0.2.6). Artifact object keys must be strings at every depth. Existing tools keep
 their JSON text output. The
-[local retrieval example](../../examples/deerflow-extension-retrieval/README.md)
+[local retrieval example](https://github.com/deer-flow/deerflow-extension-retrieval#readme)
 demonstrates bounded, read-only results and checkpoint replay without an external
-knowledge service; artifacts do not automatically enable citations. It also appears
-in the extension catalog with localized installation-guide metadata.
+knowledge service; artifacts do not automatically enable citations.
+
+To find the example's localized installation guide, open **Capability Center →
+Extensions → All extensions**. Expand **Developer & demo examples** at the
+bottom to browse uninstalled examples, or search for `example.retrieval`.
+The **Installed** tab lists this deployment's installed extensions and their
+status.
+
 Reopening a bookmark resolves the conversation's current agent through the host, so
 custom-agent conversations retain their original chat entry point, including older bookmarks.
-In **Capabilities → Extensions**, an enabled extension’s detail page links directly to its registered workspace pages. The page also includes usage guidance and keeps package details under **Technical details**.
+An enabled extension’s detail page links directly to its registered workspace pages. The page also includes usage guidance and keeps package details under **Technical details**.
 Extension packages can provide localized purpose and usage steps in `deerflow-extension.json`, including optional prerequisites. The same detail page supports background extensions without a browser module. All bundled examples include this description; see the [authoring contract](../../examples/README.md#describe-the-extension).
 
-The independent [Agent teams example](../../examples/deerflow-extension-agent-teams/README.md)
+The independent [Agent teams example](https://github.com/deer-flow/deerflow-extension-agent-teams#readme)
 lets full Custom Agents collaborate through native `@` mentions, shared messages and
 asynchronous peer requests, with a separate team page and persistent member conversations.
 Capability Center lists the example with localized installation information even before it is installed.
@@ -335,7 +343,9 @@ Visible-content detection (`has_visible_content`, shared by the empty-response, 
 
 Backend response cleanup preserves unrelated tag names such as `<think-tank>` and `<think:note>` in follow-up suggestions and polished drafts; only the exact `<think>` name (optionally followed by attributes) starts a reasoning block. Self-closing `<think/>` and `<think />` tags are empty reasoning blocks and leave the following answer intact. Delimiters inside quoted attributes, such as `<think note=">"/>`, also leave the following answer intact.
 
-The Web UI composer can polish draft input before sending. The rewrite runs as a short Gateway LLM request using the `input_polish` model configuration, keeps slash skill prefixes such as `/data-analysis`, and only replaces the local draft after the user clicks the polish button; it does not create a thread run or persist a message.
+The Web UI composer can polish draft input before sending. The rewrite runs as a short Gateway LLM request using the `input_polish` model configuration, keeps slash skill prefixes such as `/data-analysis`, and only replaces the local draft after the user clicks the polish button; it does not create a thread run or persist a message. When model authorization is enabled, the caller must have `model:use` permission for `input_polish.model_name`—or for the deployment's default model (the first configured entry in `models`) when `input_polish.model_name` is unset—otherwise `/api/input-polish` returns HTTP `403`, so operators should configure a polishing model that the intended roles are allowed to use.
+
+Removing a code-fence wrapper from a polished draft preserves Unicode separators inside the draft, including JSON string values.
 
 Input polishing, follow-up suggestions, background project-file summaries, the
 LLM skill scanner, thread title generation, the `/goal` evaluator, and manual
@@ -353,11 +363,34 @@ If an attachment upload reports `success: false`, the Web UI stops the send even
 
 Document conversion reads the live PDF-converter setting and parses documents in a background worker, keeping configuration-file checks off the Gateway event loop.
 
-The Web UI composer supports `@` references at the cursor or through the `@` button. Search enabled skills, documents in the current project, and other conversations in a grouped picker; selected references appear inline alongside the draft text and can be removed with normal editing. Multiple skills can be selected in one message (up to 16 unique skills); selecting a checked skill again removes it, with each selection checked against the current user registry and agent allowlist. Project files are attached only after ingestion succeeds; conversation references require the `read_conversation` capability and retain its per-run limit. If capability discovery fails, saved conversation references remain intact and sending waits for a successful retry. Polishing preserves complete reference labels when instructions are reordered. The file group also offers local uploads. `/goal`, `/compact`, and legacy `/skill-name` input remain supported.
+The Web UI composer supports `@` references at the cursor or through the `@` button. Search enabled skills, documents in the current project, and other conversations in a grouped picker; selected references appear inline alongside the draft text and can be removed with normal editing. Side chats are not offered as conversations, including while a side chat is replying. Multiple skills can be selected in one message (up to 16 unique skills); selecting a checked skill again removes it, with each selection checked against the current user registry and agent allowlist. Project files are attached only after ingestion succeeds; conversation references require the `read_conversation` capability and retain its per-run limit. If capability discovery fails, saved conversation references remain intact and sending waits for a successful retry. Polishing preserves complete reference labels when instructions are reordered. The file group also offers local uploads. `/goal`, `/compact`, and legacy `/skill-name` input remain supported.
 
 After picking an inline reference, typing continues immediately after it. Moving the cursor keeps the position you chose, including when editing text beside a reference.
 
-The Web UI composer also supports browser-based voice dictation when the browser exposes the Web Speech API. The microphone button transcribes speech into the local draft only; DeerFlow receives only the transcribed text, while audio handling is delegated to the browser or operating system speech-recognition service according to that environment's policy. Users can review or edit the text before sending. Dictation keeps words separated when browsers trim transcript segments, preserves Chinese and Japanese joins, and attaches leading punctuation and percent signs without adding spaces.
+The Web UI composer supports optional voice input. The microphone appears beside Send only when the operator configures `voice_input` in `config.yaml`. Omitting the section or setting it to `null` hides the microphone and disables its shortcut. It is independent of chat models and does not need a built-in speech model or a browser speech-recognition service.
+
+```yaml
+voice_input:
+  base_url: https://speech.example.com/v1
+  model: your-transcription-model
+  api_key: $VOICE_INPUT_API_KEY # Omit for an endpoint without authentication.
+  # language: zh              # Optional ISO-639-1 hint; otherwise auto-detect.
+  max_audio_bytes: 10485760
+  max_duration_seconds: 120
+  timeout_seconds: 60
+```
+
+The service must support an OpenAI-compatible multipart `POST /audio/transcriptions` with `model`, `file`, and `response_format=json`, returning `{ "text": "..." }`. Choose a model that accepts the browser's format: WebM/Opus, MP4, or Ogg/Opus. `base_url` is the API prefix, not the full transcription URL. Credentials are resolved on the server using the same `$ENV_VAR` configuration mechanism as other model services. The feature response contains only availability and recording limits. The authenticated Gateway forwards audio to this service; it does not persist the recording or create a conversation message. Audio handling at the configured service follows that service's policy.
+
+Use HTTPS (or localhost), allow microphone access, then click the microphone or press `Ctrl+M` while the composer has focus. Click again, press `Ctrl+M`, or press `Enter` in the editor to finish. Recording also ends at the configured duration. The audio is uploaded when recording finishes; the completed transcript is appended to the draft for review, editing, or **Polish input** before sending. Sending and polishing wait during recording and transcription. Cancel (`Esc` or the status bar's cancel button) keeps the existing draft. Typing or switching conversations cancels pending recording/transcription, releases the microphone, and ignores late results. Cancelling after upload cannot recall audio already received by the service. Errors preserve the draft and allow retry.
+
+The configured microphone appears beside Send; recording adds a status bar with a cancel action:
+
+![Configured voice input beside Send](assets/voice-input/entry.png)
+
+![Recording status and cancel action](assets/voice-input/recording.png)
+
+The Gateway requires `runs:create`, accepts only supported audio MIME types, enforces `max_audio_bytes` even without `Content-Length`, and bounds upload/provider request time. The transcription service must return uncompressed JSON of at most 1 MiB. `max_duration_seconds` limits browser recording; the server enforces bytes rather than decoding audio duration. Set limits to match the chosen service. Removing the configuration disables new transcription requests immediately; refreshed feature discovery hides the UI.
 
 The Web UI displays a localized AI-generated-content disclaimer below the composer in both standard and custom-agent conversations, reminding users to verify important
 information.

@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from app.gateway import stream_auth
 from app.gateway.auth_disabled import get_auth_disabled_user
 from app.gateway.auth_middleware import AuthMiddleware
 from app.gateway.routers import browser
@@ -45,7 +46,7 @@ def test_browser_stream_enforces_write_permission(monkeypatch, role, writable, b
     monkeypatch.setattr("app.gateway.authz._get_cached_route_provider", lambda _: provider)
     user = SimpleNamespace(id="readonly-demo-owner", system_role=role, oauth_provider=None, oauth_id=None)
     monkeypatch.setattr("app.gateway.deps.get_current_user_from_request", AsyncMock(return_value=user))
-    monkeypatch.setattr(browser, "_authenticate_ws", AsyncMock(return_value=user))
+    monkeypatch.setattr(stream_auth, "_authenticate_ws", AsyncMock(return_value=user))
     monkeypatch.setattr(browser, "_browser_tools_enabled", lambda: True)
     monkeypatch.setattr("deerflow.config.get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: None))
 
@@ -148,7 +149,7 @@ async def test_browser_stream_uses_shared_authorization_failure_policy(monkeypat
         factory.side_effect = ValueError("synthetic invalid provider")
     monkeypatch.setattr("app.gateway.authz._get_cached_route_provider", factory)
     user = get_auth_disabled_user()  # Synthetic admin must NOT bypass configured authorization.
-    monkeypatch.setattr(browser, "_authenticate_ws", AsyncMock(return_value=user))
+    monkeypatch.setattr(stream_auth, "_authenticate_ws", AsyncMock(return_value=user))
     websocket = MagicMock()
     websocket.headers = {}
     websocket.close = AsyncMock()
@@ -173,7 +174,7 @@ async def test_browser_stream_uses_shared_authorization_failure_policy(monkeypat
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", [ValueError("synthetic config error"), asyncio.CancelledError()])
 async def test_browser_stream_authorization_setup_error_or_cancellation_never_accepts(monkeypatch, caplog, error):
-    monkeypatch.setattr(browser, "_authenticate_ws", AsyncMock(return_value=get_auth_disabled_user()))
+    monkeypatch.setattr(stream_auth, "_authenticate_ws", AsyncMock(return_value=get_auth_disabled_user()))
     monkeypatch.setattr("app.gateway.authz._get_route_authorization_config", MagicMock(side_effect=error))
     websocket = MagicMock()
     websocket.headers = {}
@@ -188,7 +189,7 @@ async def test_browser_stream_authorization_setup_error_or_cancellation_never_ac
     else:
         await browser.browser_stream(websocket, "test-thread")
         websocket.close.assert_awaited_once_with(code=4501)
-    records = [record for record in caplog.records if record.name == browser.logger.name and record.getMessage() == "Failed to resolve browser stream permissions"]
+    records = [record for record in caplog.records if record.name == stream_auth.logger.name and record.getMessage() == "Failed to resolve WebSocket stream permissions"]
     if isinstance(error, asyncio.CancelledError):
         assert records == []
     else:
@@ -207,9 +208,10 @@ async def test_browser_stream_rechecks_policy_on_new_connection(monkeypatch):
     provider = RbacAuthorizationProvider(roles={"admin": {"routes": {"allow": []}}})
     factory = MagicMock(return_value=provider)
     monkeypatch.setattr("app.gateway.authz._get_cached_route_provider", factory)
-    monkeypatch.setattr(browser, "_authenticate_ws", AsyncMock(return_value=get_auth_disabled_user()))
+    monkeypatch.setattr("app.gateway.auth_disabled.is_auth_disabled", lambda: True)
     monkeypatch.setattr(browser, "_browser_tools_enabled", lambda: True)
     websocket = MagicMock()
+    websocket.cookies = {}
     websocket.headers = {}
     websocket.close = AsyncMock()
     websocket.app.state.thread_store.get = AsyncMock(return_value={"user_id": get_auth_disabled_user().id})
@@ -230,7 +232,7 @@ async def test_browser_stream_cancellation_during_disconnect_cleanup_releases_se
     config = AuthorizationConfig(enabled=False)
     monkeypatch.setattr("app.gateway.authz._get_route_authorization_config", lambda: config)
     user = get_auth_disabled_user()
-    monkeypatch.setattr(browser, "_authenticate_ws", AsyncMock(return_value=user))
+    monkeypatch.setattr(stream_auth, "_authenticate_ws", AsyncMock(return_value=user))
     monkeypatch.setattr(browser, "_browser_tools_enabled", lambda: True)
     monkeypatch.setattr("deerflow.config.get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: None))
     monkeypatch.setattr(browser, "_negotiate_browser_frame_format", AsyncMock(return_value=False))
@@ -296,7 +298,7 @@ async def test_browser_stream_preserves_first_cancellation_across_cleanup_cancel
     config = AuthorizationConfig(enabled=False)
     monkeypatch.setattr("app.gateway.authz._get_route_authorization_config", lambda: config)
     user = get_auth_disabled_user()
-    monkeypatch.setattr(browser, "_authenticate_ws", AsyncMock(return_value=user))
+    monkeypatch.setattr(stream_auth, "_authenticate_ws", AsyncMock(return_value=user))
     monkeypatch.setattr(browser, "_browser_tools_enabled", lambda: True)
     monkeypatch.setattr("deerflow.config.get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: None))
     monkeypatch.setattr(browser, "_negotiate_browser_frame_format", AsyncMock(return_value=False))

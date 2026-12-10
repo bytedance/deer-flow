@@ -13,10 +13,11 @@ dependencies = [
     # the contract version it implements, extensions declare ranges. A range
     # here would let pip resolve a newer contract package than this harness
     # implements, making newer extensions look supported at runtime.
-    "deerflow-extension-api==0.2.11",
+    "deerflow-extension-api==0.2.13",
     "dotenv>=0.9.9",
     "exa-py>=1.0.0",
     "httpx>=0.28.0",
+    "idna>=3.0",
     "jsonschema>=4.26.0",
     "kubernetes>=30.0.0",
     # Lower bound reflects what the lockfile resolves and tests run against
@@ -34,6 +35,7 @@ dependencies = [
     # Standalone Studio's pre-runtime persistence repair is validated against
     # the 0.30.0 store lifecycle and must not resolve an older implementation.
     "langgraph-runtime-inmem>=0.30.0",
+    "markdown-it-py>=4.2.0",
     "markdownify>=1.2.2",
     "markitdown[all,xlsx]>=0.0.1a2",
     "packaging>=24.2",
@@ -46,7 +48,8 @@ dependencies = [
     "tiktoken>=0.8.0",
     "ddgs>=9.10.0",
     "duckdb>=1.4.4",
-    "langchain-google-genai>=4.2.1",
+    # 4.2.4 preserves the provider's function-call ID in LangChain messages.
+    "langchain-google-genai>=4.2.4",
     # Floor matters: 4.2.0 fixed the dropped first post-migration write, and
     # 4.3.0 makes same-superstep delta replay preserve live task-path order.
     # Older resolutions can silently reintroduce both replay defects.
@@ -97,7 +100,10 @@ boxlite = ["boxlite>=0.9.7"]
 tenki = ["tenki>=1.4.0"]
 # OpenSandbox remote sandbox provider (deerflow.community.opensandbox). The
 # sync SDK is loaded only when this provider is selected.
-opensandbox = ["opensandbox>=0.1.15,<0.2.0"]
+opensandbox = ["opensandbox>=1.1.0,<2.0.0"]
+# boxd machine sandbox provider (deerflow.community.boxd_sandbox). The SDK is
+# loaded only when this provider is selected.
+boxd = ["boxd>=0.3.2"]
 # Agent observability (Monocle). Optional so a default install stays free of the
 # OpenTelemetry stack; only pulled in when MONOCLE_TRACING is used.
 monocle = ["monocle_apptrace>=0.8.8"]

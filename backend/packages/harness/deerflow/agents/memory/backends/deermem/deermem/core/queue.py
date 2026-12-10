@@ -237,6 +237,8 @@ class MemoryUpdateQueue:
         # normal update this hold outlasts its debounce and max-wait deadlines.
         held_until = [c.due_at for c in self._items if c.bypass_watermark and queue_key(c.thread_id, c.user_id, c.agent_name) == key]
         due_at = max([due_at, *held_until])
+        if existing is not None and callable(self._config.merge_queue_messages):
+            messages = self._config.merge_queue_messages(existing.messages, messages)
         context = ConversationContext(
             thread_id=thread_id,
             messages=messages,

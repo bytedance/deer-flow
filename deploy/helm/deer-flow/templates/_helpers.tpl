@@ -21,6 +21,24 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
+{{/* StatefulSet claim templates are immutable, including their labels. Keep
+     the installed data template's labels across upgrades. New templates use
+     only labels that stay stable across chart versions. */}}
+{{- define "deer-flow.dataClaimLabels" -}}
+{{- $labels := dict
+      "app.kubernetes.io/managed-by" .root.Release.Service
+      "app.kubernetes.io/instance" .root.Release.Name
+      "app.kubernetes.io/component" .component -}}
+{{- with lookup "apps/v1" "StatefulSet" (include "deer-flow.namespace" .root) .name -}}
+  {{- range .spec.volumeClaimTemplates -}}
+    {{- if eq .metadata.name "data" -}}
+      {{- $labels = .metadata.labels -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- toYaml $labels -}}
+{{- end -}}
+
 {{- define "deer-flow.selectorLabels" -}}
 app.kubernetes.io/name: {{ include "deer-flow.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
@@ -37,22 +55,45 @@ imagePullSecrets:
 {{- end }}
 {{- end -}}
 
-{{/* Fully-qualified image refs for the three DeerFlow images.
+{{/* Fully-qualified image refs for the three DeerFlow images. Each takes its
+     own tag (`image.<name>Tag`) when set, otherwise `image.tag`.
      When `image.registry` is empty, omit the prefix so the ref is
      `deer-flow-gateway:latest` (local-image mode, imagePullPolicy: Never). */}}
 {{- define "deer-flow.gatewayImage" -}}
-{{- if .Values.image.registry -}}{{- printf "%s/%s:%s" .Values.image.registry .Values.image.gatewayImage .Values.image.tag -}}
-{{- else -}}{{- printf "%s:%s" .Values.image.gatewayImage .Values.image.tag -}}{{- end -}}
+{{- $tag := include "deer-flow.imageTag" (dict "Values" .Values "key" "gatewayTag") -}}
+{{- if .Values.image.registry -}}{{- printf "%s/%s:%s" .Values.image.registry .Values.image.gatewayImage $tag -}}
+{{- else -}}{{- printf "%s:%s" .Values.image.gatewayImage $tag -}}{{- end -}}
 {{- end -}}
 
 {{- define "deer-flow.frontendImage" -}}
-{{- if .Values.image.registry -}}{{- printf "%s/%s:%s" .Values.image.registry .Values.image.frontendImage .Values.image.tag -}}
-{{- else -}}{{- printf "%s:%s" .Values.image.frontendImage .Values.image.tag -}}{{- end -}}
+{{- $tag := include "deer-flow.imageTag" (dict "Values" .Values "key" "frontendTag") -}}
+{{- if .Values.image.registry -}}{{- printf "%s/%s:%s" .Values.image.registry .Values.image.frontendImage $tag -}}
+{{- else -}}{{- printf "%s:%s" .Values.image.frontendImage $tag -}}{{- end -}}
 {{- end -}}
 
 {{- define "deer-flow.provisionerImage" -}}
-{{- if .Values.image.registry -}}{{- printf "%s/%s:%s" .Values.image.registry .Values.image.provisionerImage .Values.image.tag -}}
-{{- else -}}{{- printf "%s:%s" .Values.image.provisionerImage .Values.image.tag -}}{{- end -}}
+{{- $tag := include "deer-flow.imageTag" (dict "Values" .Values "key" "provisionerTag") -}}
+{{- if .Values.image.registry -}}{{- printf "%s/%s:%s" .Values.image.registry .Values.image.provisionerImage $tag -}}
+{{- else -}}{{- printf "%s:%s" .Values.image.provisionerImage $tag -}}{{- end -}}
+{{- end -}}
+
+{{/* Tag of one DeerFlow image: `image.<key>` when it is a non-empty string,
+     otherwise `image.tag`. Takes a dict with `Values` and `key` (gatewayTag,
+     frontendTag or provisionerTag). A tag that is not a string fails the
+     render: `--set image.gatewayTag=20261118` arrives as an integer, which
+     printf renders as `%!s(int64=20261118)`, and `default` would silently
+     replace an integer 0 with `image.tag`. The check is on the type, not the
+     kind: Helm 3.18.0 hands an unquoted number from a parent chart's values
+     to the subchart as a json.Number, whose kind is "string", so `7.0` and
+     `0123` would render as 7 and 83. */}}
+{{- define "deer-flow.imageTag" -}}
+{{- $value := get .Values.image .key -}}
+{{- if kindIs "invalid" $value -}}{{- .Values.image.tag -}}
+{{- else if not (typeIs "string" $value) -}}
+{{- fail (printf "image.%s must be a string (got %s %v); quote it in YAML or set it with --set-string image.%s=..." .key (typeOf $value) $value .key) -}}
+{{- else if eq (toString $value) "" -}}{{- .Values.image.tag -}}
+{{- else -}}{{- toString $value -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "deer-flow.nginxImage" -}}
@@ -62,6 +103,13 @@ imagePullSecrets:
 {{/* Image of the gateway's init containers (init-home, init-extensions). */}}
 {{- define "deer-flow.initImage" -}}
 {{- printf "%s:%s" .Values.gateway.initContainers.image.repository .Values.gateway.initContainers.image.tag -}}
+{{- end -}}
+
+{{/* A Deployment strategy. With `type: Recreate`, `rollingUpdate` is dropped:
+     Kubernetes rejects the pair, and a parent chart cannot null the default
+     `rollingUpdate` of this chart's values (Helm keeps subchart defaults). */}}
+{{- define "deer-flow.strategy" -}}
+{{- if eq (.type | default "") "Recreate" -}}{{- toYaml (omit . "rollingUpdate") -}}{{- else -}}{{- toYaml . -}}{{- end -}}
 {{- end -}}
 
 {{/* PVC name for the .deer-flow home directory. */}}
@@ -133,9 +181,36 @@ imagePullSecrets:
 {{- end -}}
 {{- end -}}
 
+{{/* The Service shares its name with the StatefulSet. Kubernetes appends
+     "-0" for the Pod hostname and "-<hash>" for the controller-revision-hash
+     label. Reserve 11 of the label's 63 characters for the latter. Credential
+     Secrets keep their original names for lookups during upgrades. */}}
+{{- define "deer-flow.bundledServiceName" -}}
+{{- $name := printf "%s-%s" (include "deer-flow.fullname" .root) .component -}}
+{{- if gt (len $name) 52 -}}
+{{- $prefix := .root.Release.Name | replace "." "-" | trunc 24 | trimSuffix "-" -}}
+{{- printf "%s-%s-%.12s" .component $prefix (sha256sum $name) -}}
+{{- else -}}
+{{- $name -}}
+{{- end -}}
+{{- end -}}
+
+{{/* StatefulSet PVCs survive uninstall. Check for the old claim on both
+     install and upgrade before a renamed StatefulSet can request an empty one. */}}
+{{- define "deer-flow.checkBundledDataClaim" -}}
+{{- $oldClaim := printf "data-%s-%s-0" (include "deer-flow.fullname" .root) .component -}}
+{{- $newClaim := printf "data-%s-0" (include "deer-flow.bundledServiceName" .) -}}
+{{- if ne $oldClaim $newClaim -}}
+  {{- $ns := include "deer-flow.namespace" .root -}}
+  {{- if and (not (lookup "v1" "PersistentVolumeClaim" $ns $newClaim)) (lookup "v1" "PersistentVolumeClaim" $ns $oldClaim) -}}
+    {{- fail (printf "Bundled %s StatefulSet rename: PVC %s/%s exists. Restore its data into %s/%s before continuing (see docs/guide/deployment.md#helm-service-names)." .component $ns $oldClaim $ns $newClaim) -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Name of the postgres StatefulSet/Service. */}}
 {{- define "deer-flow.postgresFullname" -}}
-{{- printf "%s-postgres" (include "deer-flow.fullname" .) -}}
+{{- include "deer-flow.bundledServiceName" (dict "root" . "component" "postgres") -}}
 {{- end -}}
 
 {{/* Name of the operator-managed postgres Secret, or empty when the chart owns
@@ -159,12 +234,12 @@ imagePullSecrets:
        3. chart-managed secret `<release>-postgres`
      Only #3 is created by this chart; #1/#2 must exist already. */}}
 {{- define "deer-flow.databaseUrlSecret" -}}
-{{- include "deer-flow.databaseUserSecret" . | default (include "deer-flow.postgresFullname" .) -}}
+{{- include "deer-flow.databaseUserSecret" . | default (printf "%s-postgres" (include "deer-flow.fullname" .)) -}}
 {{- end -}}
 
 {{/* Name of the redis StatefulSet/Service. */}}
 {{- define "deer-flow.redisFullname" -}}
-{{- printf "%s-redis" (include "deer-flow.fullname" .) -}}
+{{- include "deer-flow.bundledServiceName" (dict "root" . "component" "redis") -}}
 {{- end -}}
 
 {{/* Name of the Secret holding the redis stream-bridge URL (key `redis-url`,
@@ -174,7 +249,7 @@ imagePullSecrets:
        3. chart-managed secret `<release>-redis`
      Only #3 is created by this chart; #1/#2 must exist already. */}}
 {{- define "deer-flow.redisUrlSecret" -}}
-{{- include "deer-flow.redisUserSecret" . | default (include "deer-flow.redisFullname" .) -}}
+{{- include "deer-flow.redisUserSecret" . | default (printf "%s-redis" (include "deer-flow.fullname" .)) -}}
 {{- end -}}
 
 {{/* Name of the operator-managed redis Secret, or empty when the chart owns the

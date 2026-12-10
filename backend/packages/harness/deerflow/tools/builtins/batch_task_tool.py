@@ -13,11 +13,14 @@ from typing import Annotated, Any, cast
 
 from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
 from langchain.tools import InjectedToolCallId, tool
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.types import Command
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, create_model
 
+from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.authz.principal import normalize_authz_attributes
+from deerflow.config.subagent_batches_config import MAX_ITEMS_PER_BATCH_CEILING
 from deerflow.config.tool_output_config import ToolOutputConfig
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
 from deerflow.mcp_scope import (
@@ -26,15 +29,21 @@ from deerflow.mcp_scope import (
     runtime_thread_incarnation,
 )
 from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_KEY
+from deerflow.skills.projection import ThreadSkillViewRevision
 from deerflow.subagents.batch_runtime import (
+    BATCH_SUBMISSION_KEY_PREFIX,
     BatchItemInput,
     BatchSubmitRequest,
     SubagentBatchSubmitter,
     get_subagent_batch_submitter,
 )
+from deerflow.subagents.config import resolve_subagent_skills
 from deerflow.subagents.registry import get_available_subagent_names, get_subagent_config
+from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, MAX_CRITERION_CHARS
 from deerflow.tools.sync import make_sync_tool_wrapper
 from deerflow.tools.types import Runtime
+from deerflow.utils.assembly_io import run_assembly
 
 
 class BatchTaskItem(BaseModel):
@@ -42,6 +51,81 @@ class BatchTaskItem(BaseModel):
     prompt: str = Field(min_length=1, max_length=100_000)
     acceptance_criteria: list[str] | None = Field(default=None, description="Optional completion requirements checked separately from execution status, using the same bounded checklist as task.")
     depends_on: list[str] = Field(default_factory=list, description="Keys of prerequisite items in this batch. Supply the required result paths in this item's prompt; no result text is copied automatically.")
+
+
+ITEM_NUMBER_PLACEHOLDER = "{n}"
+# Upper bound on the text one item_template may expand to: count times the
+# size of its largest built item. Listed items are bounded by the model's
+# output; a template is not, so a short call could otherwise make the Gateway
+# build gigabytes of prompts. At the 100,000-item ceiling this leaves about 100
+# characters per item; long shared instructions belong in a file that the item
+# prompt names, and larger runs split into several batches.
+MAX_TEMPLATE_EXPANSION_CHARS = 10_000_000
+# Item numbers stay short, so the size of the largest item bounds every item.
+MAX_TEMPLATE_FIRST = 1_000_000_000
+
+
+class BatchTaskItemTemplate(BaseModel):
+    """Items that differ only by a number, built in code instead of listed by the model."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: str = Field(min_length=1, max_length=100_000, description="Self-contained item prompt; every {n} becomes the item number.")
+    count: StrictInt = Field(ge=1, le=MAX_ITEMS_PER_BATCH_CEILING, description="Number of items, at most the configured items-per-batch limit.")
+    first: StrictInt = Field(default=1, ge=0, le=MAX_TEMPLATE_FIRST, description="Number of the first item; the last is first + count - 1.")
+    key: str = Field(default="item-{n}", min_length=1, max_length=128, description="Item key; every {n} becomes the item number.")
+    acceptance_criteria: list[Annotated[str, Field(max_length=MAX_CRITERION_CHARS)]] | None = Field(
+        default=None,
+        max_length=MAX_ACCEPTANCE_CRITERIA,
+        description="Optional criteria as for items; every {n} becomes the item number.",
+    )
+
+
+def _item_chars(item: BatchTaskItem) -> int:
+    return len(item.key) + len(item.prompt) + sum(len(criterion) for criterion in item.acceptance_criteria or ())
+
+
+def expand_item_template(template: BatchTaskItemTemplate) -> list[BatchTaskItem]:
+    """Return the items a template stands for, in item-number order.
+
+    Only the literal ``{n}`` is replaced, so other braces in a prompt stay as
+    written. Raises ``ValueError`` when the items would not be distinct or a
+    built item breaks a ``BatchTaskItem`` limit, or when ``count`` times the
+    size of the largest item exceeds ``MAX_TEMPLATE_EXPANSION_CHARS``. The item
+    with the highest number is built first: no item is longer, so both checks
+    fail before the others are built.
+    """
+    if template.count > 1:
+        missing = [name for name in ("key", "prompt") if ITEM_NUMBER_PLACEHOLDER not in getattr(template, name)]
+        if missing:
+            raise ValueError(f"The item template needs {ITEM_NUMBER_PLACEHOLDER} in {' and '.join(missing)} so its items differ.")
+
+    def build(number: int) -> BatchTaskItem:
+        def render(text: str) -> str:
+            return text.replace(ITEM_NUMBER_PLACEHOLDER, str(number))
+
+        item: dict[str, Any] = {"key": render(template.key), "prompt": render(template.prompt)}
+        if template.acceptance_criteria is not None:
+            item["acceptance_criteria"] = [render(criterion) for criterion in template.acceptance_criteria]
+            # Storage cuts longer criteria, which could cut off a file path.
+            if any(len(criterion) > MAX_CRITERION_CHARS for criterion in item["acceptance_criteria"]):
+                raise ValueError(f"Item {number} of the template is invalid: acceptance_criteria: a criterion is longer than {MAX_CRITERION_CHARS} characters once {ITEM_NUMBER_PLACEHOLDER} is replaced")
+        try:
+            return BatchTaskItem(**item)
+        except ValidationError as exc:
+            problem = "; ".join(f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in exc.errors())
+            raise ValueError(f"Item {number} of the template is invalid: {problem}") from None
+
+    last = template.first + template.count - 1
+    built_last = build(last)
+    if template.count * _item_chars(built_last) > MAX_TEMPLATE_EXPANSION_CHARS:
+        raise ValueError(f"The item template would expand to more than {MAX_TEMPLATE_EXPANSION_CHARS:,} characters. Shorten its prompt, for example by naming a file with the shared instructions, or use fewer items per batch.")
+    return [build(number) for number in range(template.first, last)] + [built_last]
+
+
+def _template_item_payloads(template: BatchTaskItemTemplate) -> list[BatchItemInput]:
+    """Expand a template and serialize its items in one pass; ``batch_task`` runs it on the assembly pool."""
+    return [cast(BatchItemInput, item.model_dump(exclude_none=True)) for item in expand_item_template(template)]
 
 
 _NO_EXPLICIT_BATCH_SUBMITTER = object()
@@ -119,6 +203,13 @@ def bind_batch_tools(
     return tuple(_bind_batch_tool(tool, provider, app_config) for tool in (batch_task, batch_status, cancel_batch, read_batch_result))
 
 
+def restrict_batch_continuation(tools: list[BaseTool], *, available: bool) -> list[BaseTool]:
+    """Hide the follow-up argument from the model when authority is absent."""
+    if available:
+        return tools
+    return [_BatchTaskWithoutAdvertisedContinuation(**dict(tool)) if tool.name == batch_task.name and tool.args_schema is batch_task.args_schema else tool for tool in tools]
+
+
 def _result(tool_call_id: str, *, content: str, batch: dict[str, Any] | None = None, error: bool = False) -> Command:
     metadata: dict[str, Any] = {"subagent_batch_error": error}
     if batch is not None:
@@ -144,22 +235,22 @@ def _result(tool_call_id: str, *, content: str, batch: dict[str, Any] | None = N
     )
 
 
-def _merge_skill_allowlists(parent: list[str] | None, child: list[str] | None) -> list[str] | None:
-    if parent is None:
-        return child
-    if child is None:
-        return list(parent)
-    allowed = set(parent)
-    return [name for name in child if name in allowed]
+async def _submission_exists(submitter: SubagentBatchSubmitter, *, user_id: str, thread_id: str, submission_key: str) -> bool:
+    """Whether this model call already created a batch, so a lowered limit must not reject its replay."""
+    has_submission = getattr(submitter, "has_submission", None)
+    if not callable(has_submission):
+        return False
+    return bool(await has_submission(user_id=user_id, thread_id=thread_id, submission_key=submission_key))
 
 
 @tool("batch_task", parse_docstring=True)
 async def batch_task(
     runtime: Runtime,
     title: str,
-    items: list[BatchTaskItem],
     subagent_type: str,
     tool_call_id: Annotated[str, InjectedToolCallId],
+    items: list[BatchTaskItem] | None = None,
+    item_template: BatchTaskItemTemplate | None = None,
     max_live_items: int | None = None,
     max_running_items: int | None = None,
     continuation: str | None = None,
@@ -184,9 +275,17 @@ async def batch_task(
     JSON syntax up to 50,000 bytes, rejecting NaN/Infinity. Oversize files or incomplete
     reads return UNVERIFIED. No schema or business validation is performed.
 
+    Give exactly one of ``items`` and ``item_template``. When items differ only
+    by a number, such as chunk files 1..M, use ``item_template``: every ``{n}``
+    in its key, prompt and criteria becomes the item number, so the call stays
+    the same size for any count. Template items have no ``depends_on``, and a
+    template cannot contain a literal ``{n}``. Keep the template prompt short;
+    put long shared instructions in a file the prompt names.
+
     Args:
         title: Short batch name shown to the user.
-        items: Stable item keys, self-contained prompts, and optional per-item acceptance_criteria.
+        items: Stable item keys, self-contained prompts, and optional per-item acceptance_criteria. Omit when item_template is given.
+        item_template: Instead of items: one key, prompt and criteria with {n}, plus count and optional first.
         subagent_type: Native subagent definition used for every item.
         max_live_items: Optional queued-plus-running item window; when set it must be >= 1.
         max_running_items: Optional per-batch real execution concurrency; when set it must be >= 1.
@@ -201,22 +300,35 @@ async def batch_task(
             content="Durable subagent batches are unavailable. Enable subagent_batches with a SQL database and restart Gateway.",
             error=True,
         )
-    if not items:
+    if item_template is not None and items:
+        return _result(tool_call_id, content="Give either items or item_template, not both.", error=True)
+    if item_template is None and not items:
         return _result(tool_call_id, content="A batch must contain at least one item.", error=True)
     if continuation is not None and (not continuation.strip() or len(continuation) > 4000):
         return _result(tool_call_id, content="The follow-up must contain 1 to 4000 characters.", error=True)
-    keys = [item.key for item in items]
+    keys = [item.key for item in items or ()]
     if len(set(keys)) != len(keys):
         return _result(tool_call_id, content="Batch item keys must be unique.", error=True)
 
     context = runtime.context if runtime is not None and isinstance(runtime.context, dict) else {}
     if context.get(THREAD_INCARNATION_METADATA_GUARD_KEY) is True:
         runtime_thread_incarnation(runtime)
+    state = getattr(runtime, "state", None)
+    messages = state.get("messages") if isinstance(state, dict) else getattr(state, "messages", None)
+    dispatch = next((message for message in reversed(messages or ()) if isinstance(message, AIMessage)), None)
+    if dispatch is None or not isinstance(dispatch.id, str) or not dispatch.id.strip():
+        return _result(tool_call_id, content="Batch submission requires an originating model message with an ID.", error=True)
+    calls = [call for call in dispatch.tool_calls if isinstance(call, dict) and call.get("id") == tool_call_id]
+    if not tool_call_id or len(calls) != 1 or calls[0].get("name") != "batch_task":
+        return _result(tool_call_id, content="Batch submission requires a unique tool call in the originating model message.", error=True)
     metadata = runtime.config.get("metadata", {}) if runtime is not None else {}
     app_config = _batch_app_config(runtime)
     allowed_subagents = metadata.get("allowed_subagents")
-    available = get_available_subagent_names(app_config=app_config, allowed_subagents=allowed_subagents)
-    config = get_subagent_config(subagent_type, app_config=app_config)
+    # Registry reads sweep the managed-definition store for its signature
+    # (file stats, or a SQL query) on every TTL miss; resolve them on the
+    # assembly pool so they cannot stall the streaming event loop (issue #5172).
+    available = await run_assembly(get_available_subagent_names, app_config=app_config, allowed_subagents=allowed_subagents)
+    config = await run_assembly(get_subagent_config, subagent_type, app_config=app_config)
     if config is None or subagent_type not in available:
         names = ", ".join(available) if available else "none"
         return _result(
@@ -225,17 +337,38 @@ async def batch_task(
             error=True,
         )
 
-    parent_skills = metadata.get("available_skills")
-    if parent_skills is not None:
-        config = replace(config, skills=_merge_skill_allowlists(list(parent_skills), config.skills))
+    interaction_policy = resolve_run_interaction_policy({"configurable": runtime.config.get("configurable", {}) if runtime is not None else {}, "context": context})
+    config = interaction_policy.apply_to_subagent(config)
+
+    resolved_skills = resolve_subagent_skills(config, metadata.get("available_skills"))
+    if resolved_skills != config.skills:
+        config = replace(config, skills=resolved_skills)
 
     thread_id = context.get("thread_id") or runtime.config.get("configurable", {}).get("thread_id")
     if not thread_id:
         return _result(tool_call_id, content="Durable batches require a thread_id.", error=True)
     user_id = resolve_runtime_user_id(runtime)
+    identity = json.dumps((str(thread_id), context.get(THREAD_INCARNATION_CONTEXT_KEY), dispatch.id, tool_call_id), separators=(",", ":"))
+    submission_key = BATCH_SUBMISSION_KEY_PREFIX + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    if item_template is not None:
+        # Built and serialized after the cheap checks and off the event loop.
+        # The configured limit is checked before any item exists and the size
+        # bound after the largest one, so the bounded work fits the assembly
+        # pool's precedent (the batch service digests submissions there too).
+        limit = getattr(submitter, "max_items_per_batch", None)
+        if isinstance(limit, int) and item_template.count > limit and not await _submission_exists(submitter, user_id=user_id, thread_id=str(thread_id), submission_key=submission_key):
+            # A replay of an accepted call is built anyway (its count is still
+            # bounded by the ceiling and the size limit): the service returns
+            # the original batch once the digest matches, or a conflict.
+            return _result(tool_call_id, content=f"item_template.count is {item_template.count}; this deployment allows at most {limit} items per batch.", error=True)
+        try:
+            payloads = await run_assembly(_template_item_payloads, item_template)
+        except ValueError as exc:
+            return _result(tool_call_id, content=str(exc), error=True)
+    else:
+        payloads = [cast(BatchItemInput, item.model_dump(exclude_none=True)) for item in items or ()]
     continuation_context = None
     if continuation:
-        state = getattr(runtime, "state", None)
         goal = state.get("goal") if isinstance(state, dict) else None
         continuation_context = {
             "goal": {key: goal.get(key) for key in ("created_at", "status", "objective")} if isinstance(goal, dict) else None,
@@ -245,7 +378,6 @@ async def batch_task(
         if metadata.get("model_name"):
             continuation_context["context"]["model_name"] = metadata["model_name"]
     run_id = context.get("run_id")
-    submission_key = f"{run_id or thread_id}:{tool_call_id}"
     execution_spec = {
         "subagent_config": {**asdict(config), "prompt_overlay": config.prompt_overlay.model_dump()},
         "parent_model": metadata.get("model_name"),
@@ -260,8 +392,20 @@ async def batch_task(
     }
     if THREAD_INCARNATION_CONTEXT_KEY in context:
         execution_spec[THREAD_INCARNATION_CONTEXT_KEY] = context[THREAD_INCARNATION_CONTEXT_KEY]
+    # The lead's skill view of the thread sandbox and the projection revision
+    # it was published as, so items with the same skills can share it. The
+    # worker verifies and pins that revision; without one, items stay isolated.
+    shared_skill_view = context.get(SHARED_THREAD_SKILL_VIEW_KEY)
+    shared_view_revision = context.get(SHARED_THREAD_SKILL_VIEW_REVISION_KEY)
+    if isinstance(shared_skill_view, tuple) and isinstance(shared_view_revision, ThreadSkillViewRevision):
+        execution_spec["parent_sandbox_skill_view"] = {"skills": sorted(shared_skill_view), "revision": shared_view_revision.to_json()}
     if KNOWLEDGE_SCOPE_RUNTIME_KEY in context:
         execution_spec["knowledge_scope"] = execution_scope(context[KNOWLEDGE_SCOPE_RUNTIME_KEY])
+    from deerflow.mcp.agent_auth import export_agent_authority, runtime_agent_authority
+
+    agent_authority = export_agent_authority(runtime_agent_authority(runtime))
+    if agent_authority is not None:
+        execution_spec["mcp_agent_auth"] = agent_authority
     try:
         batch = await submitter.submit(
             BatchSubmitRequest(
@@ -272,7 +416,7 @@ async def batch_task(
                 submission_key=submission_key,
                 title=title.strip()[:256] or "Subagent batch",
                 subagent_type=subagent_type,
-                items=[cast(BatchItemInput, item.model_dump(exclude_none=True)) for item in items],
+                items=payloads,
                 max_live_items=max_live_items,
                 max_running_items=max_running_items,
                 execution_spec=execution_spec,
@@ -283,15 +427,33 @@ async def batch_task(
         )
     except Exception as exc:
         return _result(tool_call_id, content=f"Batch submission failed: {exc}", error=True)
+    if batch["status"] not in {"queued", "running"}:
+        return _result(
+            tool_call_id,
+            batch=batch,
+            content=f"Batch {batch['id']} already contains these {batch['total_items']} items. Current status: {batch['status']}. Use batch_status for details.",
+        )
+    followup_scheduled = batch.get("continuation_status") in {"pending", "dispatching"} or (continuation and "continuation_status" not in batch)
     return _result(
         tool_call_id,
         batch=batch,
         content=(
             f"Batch {batch['id']} accepted with {batch['total_items']} items. It is running independently and survives Gateway restarts. "
-            + ("The requested follow-up is scheduled after completion; this turn can finish without polling. " if continuation else "Use batch_status for progress. ")
+            + ("The requested follow-up is scheduled after completion; this turn can finish without polling. " if followup_scheduled else "Use batch_status for progress. ")
             + "Do not launch ordinary task calls for these items."
         ),
     )
+
+
+_BATCH_MODEL_SCHEMA = cast(type[BaseModel], batch_task.tool_call_schema)
+_BATCH_MODEL_FIELDS: dict[str, Any] = {name: (field.annotation, field) for name, field in _BATCH_MODEL_SCHEMA.model_fields.items() if name != "continuation"}
+_BATCH_MODEL_SCHEMA_WITHOUT_CONTINUATION = create_model(batch_task.name, __doc__=batch_task.description, **_BATCH_MODEL_FIELDS)
+
+
+class _BatchTaskWithoutAdvertisedContinuation(StructuredTool):
+    @property
+    def tool_call_schema(self) -> type[BaseModel]:
+        return _BATCH_MODEL_SCHEMA_WITHOUT_CONTINUATION
 
 
 @tool("batch_status", parse_docstring=True)
@@ -421,10 +583,10 @@ async def read_batch_result(runtime: Runtime, batch_id: str, position: StrictInt
         max_chars: Window character limit, between 1 and 8192 (default 4000).
         expected_revision: Previous revision required when offset is nonzero.
     """
-    # 100_000 is SubagentBatchesConfig.max_items_per_batch's schema ceiling.
-    # Keep these bounds in lockstep; use the ceiling rather than today's configured
-    # cap so lowering the submission limit does not hide existing batch items.
-    if any(type(value) is not int for value in (position, offset, max_chars)) or not 0 <= position < 100_000 or offset < 0 or not 1 <= max_chars <= 8192:
+    # Bound positions by the schema ceiling of max_items_per_batch rather than
+    # today's configured cap, so lowering the submission limit does not hide
+    # existing batch items.
+    if any(type(value) is not int for value in (position, offset, max_chars)) or not 0 <= position < MAX_ITEMS_PER_BATCH_CEILING or offset < 0 or not 1 <= max_chars <= 8192:
         return json.dumps({"status": "invalid_request"})
     if expected_revision is not None and (not isinstance(expected_revision, str) or re.fullmatch(r"[a-f0-9]{64}", expected_revision) is None):
         return json.dumps({"status": "invalid_request"})
