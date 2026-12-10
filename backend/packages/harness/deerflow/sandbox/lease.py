@@ -17,7 +17,6 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mutabl
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from copy import copy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from weakref import WeakKeyDictionary
@@ -199,6 +198,22 @@ class _InstanceReturn:
 class _AsyncAcquireGroup:
     callers: int = 0
     capacity_error: SandboxCapacityExceededError | None = None
+
+
+def _snapshot_capacity_error(error: SandboxCapacityExceededError) -> SandboxCapacityExceededError:
+    # A provider may use an exception subclass with a different constructor.
+    snapshot = SandboxCapacityExceededError(
+        error.message,
+        active=error.active,
+        warm=error.warm,
+        reserved=error.reserved,
+        transitioning=error.transitioning,
+        replicas=error.replicas,
+        retry_after_seconds=error.retry_after_seconds,
+        reason=error.reason,
+    )
+    snapshot.details = error.details.copy()
+    return snapshot
 
 
 @dataclass(slots=True)
@@ -610,8 +625,9 @@ class SandboxLeaseManager:
             return await self._provider_acquire_async(owner_id, key)
         except SandboxCapacityExceededError as error:
             if error.reason == "capacity":
+                snapshot = _snapshot_capacity_error(error)
                 with self._metadata_lock:
-                    group.capacity_error = error
+                    group.capacity_error = snapshot
                     # The failure belongs to enrolled callers. A newly arriving
                     # request gets a fresh attempt even as older waiters unwind.
                     del self._async_acquires[key]
@@ -661,9 +677,7 @@ class SandboxLeaseManager:
     ) -> SandboxInstanceRef:
         if group.capacity_error is not None:
             # Each caller raises its own exception so tracebacks stay separate.
-            error = copy(group.capacity_error)
-            error.details = error.details.copy()
-            raise error
+            raise _snapshot_capacity_error(group.capacity_error)
         acquire_task = asyncio.create_task(self._acquire_with_capacity_result(owner_id, key, group))
         try:
             resource = await asyncio.shield(acquire_task)
