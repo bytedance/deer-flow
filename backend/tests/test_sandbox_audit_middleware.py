@@ -540,19 +540,26 @@ class TestClassifyCommand:
     def test_run_sensitive_rules_keep_their_verdicts(self, candidate, expected):
         assert _matches_high_risk(candidate) is expected
 
-    # The audit runs on the event loop for every bash call, and the Gateway
-    # admits commands of up to 10,000 characters.
+    # The audit runs on the event loop for every bash call, over commands of up
+    # to 10,000 characters. Each rule is measured on its own, because the other
+    # rules' linear cost would hide a quadratic one inside the whole audit.
     @pytest.mark.parametrize(
-        "make",
+        "fragment,make",
         [
-            pytest.param(lambda n: "base64 -d " * n, id="base64-decode-repeated"),
-            pytest.param(lambda n: "base64 -d-d-d" * n, id="base64-dense-decode-flags"),
-            pytest.param(lambda n: ">" * 10 * n, id="redirect-run"),
-            pytest.param(lambda n: "rm -" + "r" * 10 * n, id="rm-flag-run"),
+            pytest.param(r"base64\s+", lambda n: "base64 -d " * n, id="base64-decode-repeated"),
+            pytest.param(r"base64\s+", lambda n: "base64 -d-d-d" * n, id="base64-dense-decode-flags"),
+            pytest.param(r">+\s*/etc/", lambda n: ">" * 10 * n, id="etc-redirect-run"),
+            pytest.param(r">+\s*(/usr/bin/", lambda n: ">" * 10 * n, id="binary-redirect-run"),
+            pytest.param(r">+\s*~/?\.", lambda n: ">" * 10 * n, id="startup-file-redirect-run"),
+            pytest.param(r"rm\s+-", lambda n: "rm -" + "r" * 10 * n, id="rm-flag-run"),
         ],
     )
-    def test_classification_is_linear_in_long_runs(self, make):
-        assert growth(lambda n: _classify_command(make(n)), 40) < LINEAR_LIMIT
+    def test_run_sensitive_rules_are_linear_in_long_runs(self, fragment, make):
+        (rule,) = [pattern for pattern in _HIGH_RISK_PATTERNS if fragment in pattern.pattern]
+        assert growth(lambda n: rule.search(make(n)), 40) < LINEAR_LIMIT
+
+    def test_classifying_a_long_decode_run_is_linear(self):
+        assert growth(lambda n: _classify_command("base64 -d-d-d" * n), 40) < LINEAR_LIMIT
 
 
 class TestSplitCompoundCommand:
