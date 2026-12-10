@@ -1203,6 +1203,9 @@ class DingTalkChannel(Channel):
                 },
             )
             response.raise_for_status()
+            rejection = _robot_send_rejection(response.json(), user_id=user_id)
+            if rejection:
+                raise RuntimeError(f"DingTalk P2P text not delivered: {rejection}")
 
     async def _send_text_message_to_group(self, robot_code: str, conversation_id: str, text: str) -> None:
         token = await self._get_access_token()
@@ -1218,6 +1221,9 @@ class DingTalkChannel(Channel):
                 },
             )
             response.raise_for_status()
+            rejection = _robot_send_rejection(response.json())
+            if rejection:
+                raise RuntimeError(f"DingTalk group text not delivered: {rejection}")
 
     async def _send_p2p_message(self, robot_code: str, user_id: str, text: str) -> None:
         text = _adapt_markdown_for_dingtalk(text)

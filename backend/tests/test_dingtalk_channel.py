@@ -3709,3 +3709,34 @@ class TestTextReplyDeliveryVerification:
             with pytest.raises(RuntimeError, match="flowControlledStaffIdList"):
                 _run(channel._send_markdown_fallback("robot_001", _CONVERSATION_TYPE_P2P, self._STAFF_ID, "", "the final answer"))
         assert len(requests) == 1
+
+    @pytest.mark.parametrize(
+        ("group", "payload", "reason"),
+        [
+            pytest.param(False, {"processQueryKey": "key_001", "invalidStaffIdList": [_STAFF_ID]}, "invalidStaffIdList", id="p2p-invalid-recipient"),
+            pytest.param(False, {"code": "Forbidden.AccessDenied"}, "processQueryKey", id="p2p-no-process-key"),
+            pytest.param(True, {"code": "Forbidden.AccessDenied"}, "processQueryKey", id="group-no-process-key"),
+        ],
+    )
+    def test_rejected_text_reply_raises(self, group, payload, reason):
+        """The ``sampleText`` senders behind ``/connect`` notices and the running reply check the body too."""
+        channel = self._make_channel()
+        with self._mock_transport(payload) as requests:
+            with pytest.raises(RuntimeError, match=f"text not delivered: .*{reason}"):
+                if group:
+                    _run(channel._send_text_message_to_group("robot_001", "conv_001", "Connected."))
+                else:
+                    _run(channel._send_text_message_to_user("robot_001", self._STAFF_ID, "Connected."))
+        [request] = requests
+        assert json.loads(request.content)["msgKey"] == "sampleText"
+
+    @pytest.mark.parametrize("group", [False, True], ids=["p2p", "group"])
+    def test_accepted_text_reply_does_not_raise(self, group):
+        channel = self._make_channel()
+        with self._mock_transport({"processQueryKey": "key_001"}) as requests:
+            if group:
+                _run(channel._send_text_message_to_group("robot_001", "conv_001", "Connected."))
+            else:
+                _run(channel._send_text_message_to_user("robot_001", self._STAFF_ID, "Connected."))
+        [request] = requests
+        assert json.loads(json.loads(request.content)["msgParam"]) == {"content": "Connected."}
