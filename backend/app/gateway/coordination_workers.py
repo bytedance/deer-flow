@@ -30,8 +30,10 @@ class CoordinationWorkers:
         self._host = host
         self._connections = connections
         self._drivers = {}
+        self._driver_authorities = {}
         self._wakeups = set()
         self._cancellations = {}
+        self._cancellation_authorities = {}
         self._recovery = None
         self._recovery_wakeup = asyncio.Event()
 
@@ -120,8 +122,42 @@ class CoordinationWorkers:
         )
         return runs, grant["id"]
 
+    async def _refresh_rotated_authority(self, owner, task_id, current_grant_id, *, cancelling=False):
+        if current_grant_id is None:
+            return None
+        try:
+            fresh_runs, fresh_grant_id = await self.authority(owner, task_id, cancelling=cancelling)
+        except AgentRunError as exc:
+            if exc.status_code == 403:
+                return None
+            raise
+        if fresh_grant_id == current_grant_id:
+            return None
+        return fresh_runs, fresh_grant_id
+
     async def authorize(self, runs, owner, task_id):
         await self.repo.set_grant(owner, task_id, await self._new_grant(runs.capture_authority()))
+        key = (owner, task_id)
+        if (driver := self._drivers.get(key)) is not None and not driver.done():
+            try:
+                refreshed = await self.authority(owner, task_id)
+            except AgentRunError as exc:
+                if exc.status_code != 403:
+                    raise
+            else:
+                if self._drivers.get(key) is driver and not driver.done():
+                    self._driver_authorities[key] = refreshed
+                    self._wakeups.add(key)
+        if (cancellation := self._cancellations.get(key)) is not None and not cancellation.done():
+            try:
+                refreshed = await self.authority(owner, task_id, cancelling=True)
+            except AgentRunError as exc:
+                if exc.status_code != 403:
+                    raise
+            else:
+                if self._cancellations.get(key) is cancellation and not cancellation.done():
+                    self._cancellation_authorities[key] = refreshed
+        self._recovery_wakeup.set()
         return await self.view(owner, task_id)
 
     async def submit_input(self, owner, task_id, *, request_id, content):
@@ -169,7 +205,7 @@ class CoordinationWorkers:
                         raise
                     continue
                 if status == TaskStatus.CANCELLING:
-                    self._cancel_job(runs, owner, task_id, epoch)
+                    self._cancel_job(runs, owner, task_id, epoch, grant_id=grant_id)
                 else:
                     self.watch(runs, owner, task_id, grant_id)
             after = page[-1][0]
@@ -202,6 +238,7 @@ class CoordinationWorkers:
 
     def watch(self, runs, owner, task_id, grant_id):
         key = (owner, task_id)
+        self._driver_authorities[key] = (runs, grant_id)
         if (existing := self._drivers.get(key)) is not None and not existing.done():
             self._wakeups.add(key)
             return existing
@@ -210,8 +247,15 @@ class CoordinationWorkers:
             delay = 1
             while True:
                 self._wakeups.discard(key)
+                current_runs, current_grant_id = self._driver_authorities[key]
                 try:
-                    await self._drive(runs, owner, task_id, grant_id)
+                    try:
+                        await self._drive(current_runs, owner, task_id, current_grant_id)
+                    except AgentRunError as exc:
+                        if exc.status_code == 403 and (refreshed := await self._refresh_rotated_authority(owner, task_id, current_grant_id)) is not None:
+                            self._driver_authorities[key] = refreshed
+                            continue
+                        raise
                 except AgentRunError as exc:
                     if exc.status_code < 500:
                         raise
@@ -227,6 +271,7 @@ class CoordinationWorkers:
         def finished(job):
             if self._drivers.get(key) is job:
                 self._drivers.pop(key)
+                self._driver_authorities.pop(key, None)
                 self._wakeups.discard(key)
             if not job.cancelled() and (error := job.exception()) is not None:
                 logger.warning("Coordination worker observation stopped for task %s (%s)", task_id, type(error).__name__)
@@ -268,7 +313,7 @@ class CoordinationWorkers:
                     if execution["frozen_input"].get("collect_result"):
                         result_text = await runs.coordination_result_text(thread_id=thread, run_id=run.run_id)
                 except AgentRunError as exc:
-                    if exc.status_code >= 500:
+                    if exc.status_code >= 500 or exc.status_code == 403:
                         raise
                     status = "delivery_failed"
             elif status == "success":
@@ -287,28 +332,38 @@ class CoordinationWorkers:
         done, _ = await asyncio.wait({job}, timeout=CANCEL_RESPONSE_TIMEOUT)
         return job.result() if done else task
 
-    def _cancel_job(self, runs, owner, task_id, epoch):
+    def _cancel_job(self, runs, owner, task_id, epoch, *, grant_id=None):
         key = (owner, task_id)
+        self._cancellation_authorities[key] = (runs, grant_id)
         job = self._cancellations.get(key)
         if job is None or job.done():
-            job = asyncio.create_task(self._finish_cancellation(runs, owner, task_id, epoch))
+            job = asyncio.create_task(self._finish_cancellation(owner, task_id, epoch))
             self._cancellations[key] = job
 
             def finished(completed):
                 if self._cancellations.get(key) is completed:
                     self._cancellations.pop(key)
+                    self._cancellation_authorities.pop(key, None)
                 if not completed.cancelled() and (error := completed.exception()) is not None:
                     logger.warning("Coordination cancellation stopped for task %s (%s)", task_id, type(error).__name__)
 
             job.add_done_callback(finished)
         return job
 
-    async def _finish_cancellation(self, runs, owner, task_id, epoch):
+    async def _finish_cancellation(self, owner, task_id, epoch):
+        key = (owner, task_id)
         delay = 1
         while True:
+            current_runs, current_grant_id = self._cancellation_authorities[key]
             try:
-                await self._stop_subtree(runs, owner, task_id)
-                return await self.repo.confirm_cancel(owner, task_id, execution_epoch=epoch)
+                try:
+                    await self._stop_subtree(current_runs, owner, task_id)
+                    return await self.repo.confirm_cancel(owner, task_id, execution_epoch=epoch)
+                except AgentRunError as exc:
+                    if exc.status_code == 403 and (refreshed := await self._refresh_rotated_authority(owner, task_id, current_grant_id, cancelling=True)) is not None:
+                        self._cancellation_authorities[key] = refreshed
+                        continue
+                    raise
             except AgentRunError as exc:
                 if exc.status_code < 500:
                     raise
