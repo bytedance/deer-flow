@@ -35,16 +35,11 @@ class UniqueKeySafeLoader(yaml.SafeLoader):
         if state is None:
             node._unique_keys = "checking"
             seen = set()
+            # Check every explicit key first, then recurse into merge sources,
+            # so the key named in the message matches the runtime loader.
             for key_node, value_node in node.value:
                 if key_node.tag == _YAML_MERGE_TAG:
                     key = _YAML_MERGE_KEY
-                    for source in (
-                        value_node.value
-                        if isinstance(value_node, yaml.SequenceNode)
-                        else [value_node]
-                    ):
-                        if isinstance(source, yaml.MappingNode):
-                            self.flatten_mapping(source)
                 else:
                     if key_node.tag == "tag:yaml.org,2002:value":
                         key_node.tag = "tag:yaml.org,2002:str"
@@ -62,6 +57,15 @@ class UniqueKeySafeLoader(yaml.SafeLoader):
                         key_node.start_mark,
                     )
                 seen.add(key)
+            for key_node, value_node in node.value:
+                if key_node.tag == _YAML_MERGE_TAG:
+                    for source in (
+                        value_node.value
+                        if isinstance(value_node, yaml.SequenceNode)
+                        else [value_node]
+                    ):
+                        if isinstance(source, yaml.MappingNode):
+                            self.flatten_mapping(source)
             node._unique_keys = "checked"
         super().flatten_mapping(node)
 

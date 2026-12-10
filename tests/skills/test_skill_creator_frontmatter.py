@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 SKILL_ROOT = Path(__file__).resolve().parents[2] / "skills/public/skill-creator"
 
@@ -158,3 +159,12 @@ def test_scripts_keep_merge_key_overrides(tmp_path):
     (tmp_path / "SKILL.md").write_text("---\nname: example\ndescription: text\n" + metadata + "\n---\n", encoding="utf-8")
     assert load_script("quick_validate").validate_skill(tmp_path)[0]
     assert load_script("utils").parse_skill_md(tmp_path)[:2] == ("example", "text")
+    # Merge expansion must still yield the values, not only a document that parses.
+    for name in ("quick_validate", "utils"):
+        loaded = yaml.load(  # noqa: S506 - SafeLoader subclass
+            "\n".join(metadata.splitlines()), Loader=load_script(name).UniqueKeySafeLoader
+        )["metadata"]
+        assert loaded["inherited"]["owner"] == "local"  # explicit key overrides merged `owner: team`
+        assert loaded["reuse"]["owner"] == "local"
+        assert loaded["base"]["owner"] == "team"
+        assert loaded["="] == "equals"
