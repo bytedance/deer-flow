@@ -31,6 +31,7 @@ from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.model_length_termination_detectors import OllamaLengthDetector, default_detectors
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.middlewares.todo_middleware import TODO_REMINDER_MESSAGE_NAME
+from deerflow.agents.middlewares.tool_call_pairing import pair_tool_call_history
 from deerflow.config.app_config import get_app_config
 from deerflow.config.summarization_config import DEFAULT_KEEP
 from deerflow.config.task_continuity_config import TaskContinuityConfig
@@ -400,10 +401,16 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         return stripped or None
 
     def _summary_source_text(self, messages: list[AnyMessage]) -> str:
+        # Render the slice the way a provider transcript would read it: each call
+        # directly followed by the result that answers it, an interrupted call
+        # marked as such, and no result whose call the slice does not contain. A
+        # slice cut out of a longer history can hold both halves of that problem,
+        # and either one lets the summary invent or misattribute tool work.
+        paired, _, _ = pair_tool_call_history(messages)
         # Redact the complete source before splitting: an identifier spanning a
         # chunk boundary must not bypass PII screening. Input remains plain text,
         # so the chat-message human-anchor filter is neither needed nor safe.
-        return redact_text(get_buffer_string([_summary_message(message) for message in messages]), getattr(self._app_config, "pii_redaction", None))
+        return redact_text(get_buffer_string([_summary_message(message) for message in paired]), getattr(self._app_config, "pii_redaction", None))
 
     def _summarize_with(self, messages_to_summarize: list[AnyMessage], previous_summary: str | None = None, *, runtime: Runtime | None = None) -> str | None:
         """Fold every selected source fragment before committing any removal.

@@ -875,6 +875,152 @@ def test_benign_summary_input_text_preserved() -> None:
     assert "prior recap text" in out
 
 
+def _summary_prompt(middleware: DeerFlowSummarizationMiddleware) -> str:
+    calls = middleware.model.invoke.call_args_list
+    assert calls, "the summary model must receive the source text"
+    return "\n".join(str(call.args[0]) for call in calls)
+
+
+def test_compaction_marks_a_dangling_tool_call_as_interrupted() -> None:
+    """A call whose result never made it into the slice must not read as completed.
+
+    The summarized window can end after an AI message whose tool call was
+    interrupted. Left as-is, the transcript renders the call with no result and
+    the summary can record work the tool never did.
+    """
+    middleware = _middleware()
+    messages = [
+        HumanMessage(content="run the suite", id="request"),
+        AIMessage(content="running it", id="plan", tool_calls=[{"id": "call-1", "name": "bash", "args": {"command": "pytest -q"}}]),
+        HumanMessage(content="follow up", id="follow-up"),
+        AIMessage(content="on it", id="answer"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    result = middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    assert "call-1" in prompt
+    assert "pytest -q" in prompt
+    assert "[Tool call was interrupted and did not return a result.]" in prompt
+    assert result["summary_text"] == "compressed summary"
+    # The repair is a projection: state keeps the raw history for the next turn.
+    assert [message.id for message in messages] == ["request", "plan", "follow-up", "answer", "current", "current-answer"]
+
+
+def test_compaction_drops_a_tool_result_whose_call_is_gone() -> None:
+    """A result left over from an earlier cutoff change must not enter the summary.
+
+    Orphan results can survive in a checkpoint after branching or a previous
+    compaction removed their AIMessage. Summarizing them as a bare ``Tool:`` line
+    invites the summary model to attach the output to the wrong request.
+    """
+    middleware = _middleware()
+    messages = [
+        ToolMessage(content="ORPHAN_TOOL_OUTPUT", tool_call_id="dropped-call", id="orphan"),
+        AIMessage(content="kept answer", id="answer"),
+        HumanMessage(content="second request", id="second"),
+        AIMessage(content="second answer", id="second-answer"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    assert "ORPHAN_TOOL_OUTPUT" not in prompt
+    assert "kept answer" in prompt
+    assert "second request" in prompt
+
+
+def test_compaction_pairs_a_partial_parallel_tool_batch() -> None:
+    """A parallel batch that returned only some results keeps the rest attributable.
+
+    The stored result stays next to the call it answers, and the missing sibling
+    is marked interrupted instead of leaving the model to infer a result.
+    """
+    middleware = _middleware()
+    messages = [
+        HumanMessage(content="read both files", id="request"),
+        AIMessage(
+            content="reading both",
+            id="plan",
+            tool_calls=[
+                {"id": "call-a", "name": "read_file", "args": {"path": "a.py"}},
+                {"id": "call-b", "name": "read_file", "args": {"path": "b.py"}},
+            ],
+        ),
+        ToolMessage(content="FILE_A_BODY", tool_call_id="call-a", id="result-a"),
+        AIMessage(content="next", id="next"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    assert "FILE_A_BODY" in prompt
+    note = "[Tool call was interrupted and did not return a result.]"
+    assert prompt.index("FILE_A_BODY") < prompt.index(note)
+    assert "call-b" in prompt
+    # The batch's single result is rendered once, and the unanswered sibling
+    # gets the interruption note instead of a copy of that output.
+    assert prompt.count("Tool: FILE_A_BODY") == 1
+    assert prompt.index("Tool: FILE_A_BODY") < prompt.index(note)
+
+
+def test_compaction_keeps_reused_tool_call_ids_with_their_own_turns() -> None:
+    """Providers can number every response's calls from ``call_0``, so the same
+    id may appear in two turns. The summary source must keep each result after
+    the AI message that issued its call instead of merging the two turns' work
+    under one id.
+    """
+    middleware = _middleware()
+    messages = [
+        HumanMessage(content="first request", id="first"),
+        AIMessage(content="first plan", id="plan-1", tool_calls=[{"id": "call_0", "name": "bash", "args": {"command": "ls"}}]),
+        ToolMessage(content="OUTPUT_ONE", tool_call_id="call_0", id="result-1"),
+        AIMessage(content="second plan", id="plan-2", tool_calls=[{"id": "call_0", "name": "bash", "args": {"command": "pwd"}}]),
+        ToolMessage(content="OUTPUT_TWO", tool_call_id="call_0", id="result-2"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    assert prompt.count("OUTPUT_ONE") == 1
+    assert prompt.count("OUTPUT_TWO") == 1
+    assert prompt.index("OUTPUT_ONE") < prompt.index("OUTPUT_TWO")
+
+
+def test_cutoff_on_an_untraceable_result_still_summarizes_coherently() -> None:
+    """When the size cutoff lands on a ToolMessage, the base-class search retreats
+    to the issuing AIMessage only if the ids match. A result whose call it cannot
+    find advances the cutoff past the result, so the summarized slice ends up
+    holding a call without a result and a result without a visible call at once.
+    Both halves must read as an interrupted call and no stray result.
+    """
+    middleware = _middleware()
+    messages = [
+        HumanMessage(content="first request", id="first"),
+        AIMessage(content="working", id="plan", tool_calls=[{"id": "call-1", "name": "bash", "args": {"command": "make test"}}]),
+        AIMessage(content="done for now", id="done"),
+        HumanMessage(content="second request", id="second"),
+        ToolMessage(content="GHOST_RESULT_BODY", tool_call_id="ghost-call", id="ghost"),
+        HumanMessage(content="current request", id="current"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    assert "make test" in prompt
+    assert "[Tool call was interrupted and did not return a result.]" in prompt
+    assert "GHOST_RESULT_BODY" not in prompt
+    assert "done for now" in prompt
+
+
 def _app_config(model_names=("default-model",)):
     """Minimal AppConfig-shaped stub: ordered ``models`` + ``get_model_config``."""
     models = [SimpleNamespace(name=name) for name in model_names]
