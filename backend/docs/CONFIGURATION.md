@@ -2467,7 +2467,7 @@ models:
 - `EXA_API_KEY` - [Exa](https://exa.ai) key for `web_search` and `web_fetch`
 - `EXA_BASE_URL` - Optional operator-controlled Exa-compatible base URL for both Exa tools; each tool's `base_url` takes precedence. See [Exa endpoints](#exa-endpoints).
 - `SERPLY_API_KEY` - [Serply](https://serply.io) key for `web_search` (Google Search, plus Google News and Google Scholar via `vertical`)
-- `CLORO_API_KEY` - [cloro](https://cloro.dev/?utm_source=deer-flow&utm_medium=byok) key for `web_search` (Google Search and People also ask, plus the Google AI Overview via `ai_overview: true`)
+- `CLORO_API_KEY` - [cloro](https://cloro.com/?utm_source=deer-flow&utm_medium=byok) key for `web_search` (Google Search and People also ask, plus the Google AI Overview via `ai_overview: true`)
 - `GROUNDROUTE_API_KEY` - GroundRoute meta-search API key for `web_search` and `web_fetch` (routes across Serper, Brave, Exa, Tavily, Firecrawl, Perplexity with gain-share pricing)
 - `SOFYA_API_KEY` - [Sofya](https://sofya.co) key for `web_search` and `web_fetch`
 - `SPECSTREAM_API_KEY` - [SpecStream](https://specstream.ai) key for `web_search` and `web_fetch`

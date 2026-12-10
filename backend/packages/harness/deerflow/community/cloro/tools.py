@@ -4,8 +4,8 @@ Web search tool powered by cloro (Google Search API).
 cloro returns live Google results as JSON: the organic results and the
 "People also ask" questions. Optionally, it also returns the Google AI
 Overview text with its sources. An API key is required. Get one at
-https://dashboard.cloro.dev/api-keys?utm_source=deer-flow&utm_medium=byok and
-see https://cloro.dev/docs/api-reference/endpoint/monitor-google?utm_source=deer-flow&utm_medium=byok
+https://dashboard.cloro.com/api-keys?utm_source=deer-flow&utm_medium=byok and
+see https://cloro.com/docs/api-reference/endpoint/monitor-google?utm_source=deer-flow&utm_medium=byok
 for the endpoint reference.
 """
 
@@ -73,7 +73,7 @@ def _missing_key_error(query: str, tool_name: str) -> str:
     if tool_name not in _api_key_warned:
         _api_key_warned.add(tool_name)
         logger.warning(
-            "cloro API key is not set for '%s'. Set CLORO_API_KEY in your environment or provide api_key in config.yaml. Get a key at https://dashboard.cloro.dev/api-keys?utm_source=deer-flow&utm_medium=byok",
+            "cloro API key is not set for '%s'. Set CLORO_API_KEY in your environment or provide api_key in config.yaml. Get a key at https://dashboard.cloro.com/api-keys?utm_source=deer-flow&utm_medium=byok",
             tool_name,
         )
     return json.dumps({"error": "CLORO_API_KEY is not configured", "query": query}, ensure_ascii=False)

@@ -1029,7 +1029,7 @@ tools:
   # cloro returns live Google organic results and the "People also ask" questions.
   # A call costs 5 credits; ai_overview: true adds the Google AI Overview text and
   # its sources for 2 more credits. Get a key at
-  # https://dashboard.cloro.dev/api-keys?utm_source=deer-flow&utm_medium=byok
+  # https://dashboard.cloro.com/api-keys?utm_source=deer-flow&utm_medium=byok
   # - name: web_search
   #   group: web
   #   use: deerflow.community.cloro.tools:web_search_tool
