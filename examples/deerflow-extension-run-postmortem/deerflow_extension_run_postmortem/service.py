@@ -32,6 +32,7 @@ from deerflow_extension_run_postmortem.postmortem import Postmortem, build_postm
 DEFAULT_MAX_EVENTS = 200
 MAX_EVENTS = 2000
 _STATUS_BY_CODE = {"NOT_GRANTED": 409, "NOT_FOUND": 404, "BAD_REQUEST": 400}
+_UNAVAILABLE_RUN_CODES = {"NOT_FOUND", "NOT_FOUND_OR_FORBIDDEN"}
 
 
 def _run_created_at(run: RunStatusView) -> datetime:
@@ -111,8 +112,10 @@ class PostmortemService:
             page = await evidence.list_changed_runs(cursor=cursor, limit=200)
             scanned += len(page.items)
             matched.extend(item for item in page.items if item.thread_id == thread_id)
-            if not page.has_more or page.next_cursor is None or page.next_cursor in seen:
+            if not page.has_more:
                 complete = True
+                break
+            if page.next_cursor is None or page.next_cursor in seen:
                 break
             seen.add(page.next_cursor)
             cursor = page.next_cursor
@@ -121,7 +124,12 @@ class PostmortemService:
         # Stable sorting preserves the previous change order for tied or missing dates.
         newest_first = sorted(reversed(matched), key=_run_created_at, reverse=True)
         for item in newest_first[:candidate_limit]:
-            snapshot = await evidence.get_snapshot(thread_id=item.thread_id, run_id=item.run_id, limits=EvidenceLimits(max_events=1))
+            try:
+                snapshot = await evidence.get_snapshot(thread_id=item.thread_id, run_id=item.run_id, limits=EvidenceLimits(max_events=1))
+            except HostCapabilityError as exc:
+                if exc.code not in _UNAVAILABLE_RUN_CODES:
+                    raise
+                continue
             if snapshot.owner_id == user_id:
                 return {"run": {"run_id": item.run_id, "status": item.status, "updated_at": item.updated_at}, "complete": True, "scanned": scanned}
         return {"run": None, "complete": True, "scanned": scanned}
@@ -184,7 +192,7 @@ def build_router(service: PostmortemService):
             except PermissionError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
             except HostCapabilityError as exc:
-                status = 404 if exc.code in {"NOT_FOUND", "NOT_FOUND_OR_FORBIDDEN"} else 409
+                status = 404 if exc.code in _UNAVAILABLE_RUN_CODES else 409
                 raise HTTPException(status_code=status, detail=str(exc)) from exc
 
         return run()

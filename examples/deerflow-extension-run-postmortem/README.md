@@ -49,10 +49,11 @@ with the same data. When the host supplies the current thread id to the surface,
 the page prefills it; hosts that mount pages without thread context leave the
 field empty, so it stays editable. The page can load the latest run the caller
 owns on that thread **when the changed-run feed can be read to its end**; a
-bounded scan that stops early says so and asks for a run ID instead of
-presenting an older run as latest. The page ranks runs by creation time even
-when an older run is updated later. It renders the verdict, anomalies, activity
-and a timeline that reveals further events on demand, and downloads the
+scan that reaches its page limit or cannot advance its cursor asks for a run
+ID without presenting an older run as latest. The page ranks runs by creation
+time and skips candidates that become unavailable before the owner check.
+It renders the verdict, anomalies, activity and a timeline that reveals
+further events on demand, and downloads the
 Markdown report. It reaches the host only
 through three declared actions — `latest`, `report`, `markdown` — so the page
 holds no credentials and no network code of its own. A run the caller does not

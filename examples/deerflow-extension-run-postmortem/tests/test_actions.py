@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 import pytest
-from deerflow_extension_api import CompletedRunEvent, CompletedRunEventPage, CompletedRunSnapshot, EvidenceLimits, ExtensionPrincipal, ExtensionRuntimeDeps
+from deerflow_extension_api import CompletedRunEvent, CompletedRunEventPage, CompletedRunSnapshot, EvidenceLimits, ExtensionPrincipal, ExtensionRuntimeDeps, HostCapabilityError
 from deerflow_extension_api.plugins import ActionContext
 from deerflow_extension_api.run_evidence import RunPage, RunStatusView
 
@@ -30,7 +30,10 @@ class FakeEvidence:
         return RunPage(items=self.runs, next_cursor=None, has_more=False)
 
     async def get_snapshot(self, *, thread_id: str, run_id: str, limits: EvidenceLimits = EvidenceLimits()) -> CompletedRunSnapshot:
-        return self.snapshots[run_id]
+        snapshot = self.snapshots.get(run_id)
+        if snapshot is None:
+            raise HostCapabilityError("NOT_FOUND", "run is unavailable in this scope")
+        return snapshot
 
     async def read_events(self, *, snapshot_ref: str, cursor: str | None = None, limits: EvidenceLimits = EvidenceLimits()) -> CompletedRunEventPage:
         if cursor is not None:
@@ -83,9 +86,9 @@ async def test_another_owners_run_answers_not_found(action_name: str):
 async def test_latest_run_skips_runs_the_caller_does_not_own():
     evidence = FakeEvidence(
         runs=(
-            RunStatusView(thread_id="t1", run_id="old", status="success"),
-            RunStatusView(thread_id="t1", run_id="theirs", status="success"),
-            RunStatusView(thread_id="t1", run_id="new", status="error"),
+            RunStatusView(thread_id="t1", run_id="old", status="success", created_at="2026-12-09T08:00:00Z"),
+            RunStatusView(thread_id="t1", run_id="theirs", status="success", created_at="2026-12-09T08:02:00Z"),
+            RunStatusView(thread_id="t1", run_id="new", status="error", created_at="2026-12-09T08:01:00Z"),
             RunStatusView(thread_id="other", run_id="elsewhere", status="success"),
         ),
         snapshots={"old": snapshot(run_id="old"), "theirs": snapshot(run_id="theirs", owner="bob"), "new": snapshot(run_id="new", status="error")},
@@ -141,7 +144,7 @@ async def test_latest_run_follows_the_feed_to_its_end():
     assert evidence.run_calls == [None, "c2"]
 
 
-@pytest.mark.parametrize("new_created_at", ["2026-12-09T08:00:00.5Z", "2026-12-09T16:00:00.5+08:00"])
+@pytest.mark.parametrize("new_created_at", ["2026-12-09T08:00:00.5Z", "2026-12-09T03:00:00.5-05:00", "2026-12-09T08:00:00.5"])
 async def test_latest_run_uses_creation_time_when_an_older_run_changes_later(new_created_at: str):
     evidence = FakeEvidence(
         runs=(
@@ -155,6 +158,67 @@ async def test_latest_run_uses_creation_time_when_an_older_run_changes_later(new
     result = await actions_by_name(actions)["latest"]({"thread_id": "t1"}, user("alice"))
 
     assert result == {"run": {"run_id": "new", "status": "success", "updated_at": "2026-12-09T08:01:00Z"}, "complete": True, "scanned": 2}
+
+
+@pytest.mark.parametrize(("created_at", "expected"), [("invalid", "dated"), ("2026-12-09T08:00:00+00:00", "last-changed")])
+async def test_latest_run_prefers_known_dates_and_uses_change_order_for_ties(created_at: str, expected: str):
+    evidence = FakeEvidence(
+        runs=(
+            RunStatusView(thread_id="t1", run_id="dated", created_at="2026-12-09T08:00:00Z"),
+            RunStatusView(thread_id="t1", run_id="last-changed", created_at=created_at),
+        ),
+        snapshots={run_id: snapshot(run_id=run_id) for run_id in ("dated", "last-changed")},
+    )
+    _, actions = await service_with(evidence)
+
+    result = await actions_by_name(actions)["latest"]({"thread_id": "t1"}, user("alice"))
+
+    assert result["run"]["run_id"] == expected
+
+
+async def test_latest_run_skips_a_candidate_deleted_after_the_feed_read():
+    evidence = FakeEvidence(
+        runs=(
+            RunStatusView(thread_id="t1", run_id="remaining", status="success", created_at="2026-12-09T08:00:00Z"),
+            RunStatusView(thread_id="t1", run_id="removed", status="success", created_at="2026-12-09T08:01:00Z"),
+        ),
+        snapshots={"remaining": snapshot(run_id="remaining")},
+    )
+    _, actions = await service_with(evidence)
+
+    result = await actions_by_name(actions)["latest"]({"thread_id": "t1"}, user("alice"))
+
+    assert result == {"run": {"run_id": "remaining", "status": "success", "updated_at": ""}, "complete": True, "scanned": 2}
+
+
+async def test_latest_run_surfaces_snapshot_errors_other_than_unavailability(monkeypatch: pytest.MonkeyPatch):
+    evidence = FakeEvidence(runs=(RunStatusView(thread_id="t1", run_id="r1", status="success"),))
+
+    async def unavailable_reader(**_):
+        raise HostCapabilityError("UNSUPPORTED", "evidence reader is unavailable")
+
+    monkeypatch.setattr(evidence, "get_snapshot", unavailable_reader)
+    _, actions = await service_with(evidence)
+
+    with pytest.raises(HostCapabilityError, match="UNSUPPORTED"):
+        await actions_by_name(actions)["latest"]({"thread_id": "t1"}, user("alice"))
+
+
+@pytest.mark.parametrize("cursor_at_stop", [None, "c2"], ids=["missing-cursor", "repeated-cursor"])
+async def test_latest_run_reports_incomplete_feed_when_pagination_stalls(cursor_at_stop: str | None):
+    evidence = FakeEvidence(
+        run_pages={
+            None: RunPage(items=(RunStatusView(thread_id="t1", run_id="old", status="success"),), next_cursor="c2", has_more=True),
+            "c2": RunPage(items=(), next_cursor=cursor_at_stop, has_more=True),
+        },
+        snapshots={"old": snapshot(run_id="old")},
+    )
+    _, actions = await service_with(evidence)
+
+    result = await actions_by_name(actions)["latest"]({"thread_id": "t1"}, user("alice"))
+
+    assert result == {"run": None, "complete": False, "scanned": 1}
+    assert evidence.run_calls == [None, "c2"]
 
 
 async def test_an_unscanned_feed_never_reports_an_older_run_as_latest():

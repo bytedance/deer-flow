@@ -6,11 +6,17 @@ import json
 from pathlib import Path
 
 import pytest
-from deerflow_extension_api import CompletedRunEvent, CompletedRunEventPage, CompletedRunSnapshot, EvidenceLimits, ExtensionRuntimeDeps
+from deerflow_extension_api import CompletedRunEvent, CompletedRunEventPage, CompletedRunSnapshot, EvidenceLimits, ExtensionPrincipal, ExtensionRuntimeDeps
+from deerflow_extension_api.plugins import ActionContext
 from deerflow_extension_api.run_evidence import RunPage
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from deerflow.extensions.browser_assets import load_browser_assets
+from deerflow.extensions.completed_run_evidence import HostCompletedRunEvidenceReader
 from deerflow.extensions.loader import ExtensionSpec, load_extensions
+from deerflow.persistence.base import Base
+from deerflow.persistence.run.sql import RunRepository
+from deerflow.runtime.events.store.db import DbRunEventStore
 
 pytestmark = pytest.mark.bundled_extension
 
@@ -73,6 +79,34 @@ async def test_report_is_derived_from_host_evidence(monkeypatch):
     assert {anomaly.code for anomaly in postmortem.anomalies} == {"run_failed", "run_or_model_errors"}
     await service.stop()
     assert service.ready is False
+
+
+@pytest.mark.asyncio
+async def test_latest_action_uses_creation_time_on_the_host_change_feed(monkeypatch):
+    loaded, _ = _load(monkeypatch, {"enabled": True})
+    ((_, service),) = loaded.services
+    ((_, plugin),) = loaded.plugins
+    latest = next(action.handler for action in plugin.backend if action.name == "latest")
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        runs = RunRepository(sessions)
+        await runs.put("old", thread_id="t1", user_id="alice", status="running", created_at="2026-12-09T08:00:00+00:00")
+        await runs.put("new", thread_id="t1", user_id="alice", status="success", created_at="2026-12-09T08:00:01+00:00")
+        assert await runs.update_status("old", "error")
+        reader = HostCompletedRunEvidenceReader(runs, DbRunEventStore(sessions), plugin_id="run-postmortem", owner_ids={"alice"})
+        assert [run.run_id for run in (await reader.list_changed_runs()).items] == ["new", "old"]
+        await service.start(ExtensionRuntimeDeps(completed_run_evidence=reader))
+
+        result = await latest({"thread_id": "t1"}, ActionContext(ExtensionPrincipal("alice"), {}))
+
+        assert result["complete"] is True
+        assert result["run"]["run_id"] == "new"
+    finally:
+        await service.stop()
+        await engine.dispose()
 
 
 def test_disabled_configuration_registers_nothing(monkeypatch):
