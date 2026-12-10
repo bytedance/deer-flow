@@ -10,6 +10,7 @@ import glob
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -572,6 +573,9 @@ def _text_value(value: object) -> object:
             return _json_default(value)
         except ValueError:
             return str(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        # Bare NaN/Infinity are not valid JSON, so nested cells carry them as strings.
+        return "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     # DATE, TIME, TIMESTAMP, INTERVAL, UUID: the text a top-level cell gets.

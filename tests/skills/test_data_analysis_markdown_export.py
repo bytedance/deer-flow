@@ -1,6 +1,7 @@
 """Markdown and other text outputs preserve the shape of real DuckDB query results."""
 
 import csv
+import json
 import runpy
 from pathlib import Path
 
@@ -79,3 +80,39 @@ def test_console_table_writes_nested_values_as_text(capsys):
     # The console table cuts each cell at 40 characters.
     expected = ["NULL", *(text[:40] for text in NESTED_TEXT[1:])]
     assert [cell.strip() for cell in row.split(" | ")] == expected
+
+
+def _only_cell(text, extension):
+    if extension == "csv":
+        return list(csv.reader(text.splitlines()))[1][0]
+    return text.splitlines()[2].strip().strip("|").strip()
+
+
+@pytest.mark.parametrize("extension", ["csv", "md"])
+@pytest.mark.parametrize(
+    "sql, expected",
+    [
+        ("[1.0, 'NaN'::DOUBLE]", [1.0, "NaN"]),
+        ("[1.0, 'Infinity'::DOUBLE, '-Infinity'::DOUBLE]", [1.0, "Infinity", "-Infinity"]),
+        ("{'x': 'NaN'::DOUBLE, 'y': 2.0}", {"x": "NaN", "y": 2.0}),
+    ],
+    ids=["nan", "infinity", "struct"],
+)
+def test_text_exports_write_nested_non_finite_floats_as_json_strings(tmp_path, extension, sql, expected):
+    analysis = runpy.run_path(str(SCRIPT))
+    output = tmp_path / f"result.{extension}"
+    with duckdb.connect() as con:
+        analysis["action_query"](con, f"SELECT {sql} AS v", {}, str(output))
+    # Bare NaN/Infinity are rejected by JSON.parse, so the cell must be strict JSON.
+    cell = _only_cell(output.read_text(encoding="utf-8"), extension)
+    assert json.loads(cell, parse_constant=lambda name: pytest.fail(f"bare {name}")) == expected
+
+
+@pytest.mark.parametrize("extension", ["csv", "md"])
+def test_text_exports_keep_top_level_non_finite_floats_as_plain_text(tmp_path, extension):
+    # A top-level cell is plain text, not JSON, so it keeps DuckDB's own spelling.
+    analysis = runpy.run_path(str(SCRIPT))
+    output = tmp_path / f"result.{extension}"
+    with duckdb.connect() as con:
+        analysis["action_query"](con, "SELECT 'NaN'::DOUBLE AS v", {}, str(output))
+    assert _only_cell(output.read_text(encoding="utf-8"), extension) == "nan"
