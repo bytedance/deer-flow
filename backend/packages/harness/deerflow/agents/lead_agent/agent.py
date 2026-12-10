@@ -501,6 +501,7 @@ def build_middlewares(
     extensions=None,
     subagent_execution_capacity: int | None = None,
     computer_takeover_registered: bool = False,
+    raise_on_llm_error: bool = False,
 ):
     """Build the lead-agent middleware chain based on runtime configuration.
 
@@ -573,6 +574,8 @@ def build_middlewares(
         runtime_middleware_kwargs["user_id"] = user_id
     if authorization_provider is not None and deferred_setup is not None:
         runtime_middleware_kwargs["deferred_setup"] = deferred_setup
+    if raise_on_llm_error:
+        runtime_middleware_kwargs["raise_on_llm_error"] = True
     middlewares = build_lead_runtime_middlewares(**runtime_middleware_kwargs)
 
     # Always inject current date (and optionally memory) as <system-reminder> into the

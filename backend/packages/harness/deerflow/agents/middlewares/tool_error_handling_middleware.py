@@ -422,6 +422,7 @@ def _build_runtime_middlewares(
     skill_authorization=None,
     user_id: str | None = None,
     skill_storage: SkillStorage | None = None,
+    raise_on_llm_error: bool = False,
 ) -> list[AgentMiddleware]:
     """Build shared base middlewares for agent execution."""
     from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
@@ -482,7 +483,10 @@ def _build_runtime_middlewares(
         from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
 
         tail.append(DanglingToolCallMiddleware())
-    tail.append(LLMErrorHandlingMiddleware(app_config=app_config))
+    llm_error_kwargs: dict[str, object] = {"app_config": app_config}
+    if raise_on_llm_error:
+        llm_error_kwargs["raise_on_error"] = True
+    tail.append(LLMErrorHandlingMiddleware(**llm_error_kwargs))
 
     # ToolReceiptMiddleware is the outermost wrap_tool_call layer: Guardrail,
     # SandboxAudit, ReadBeforeWrite, and ToolProgress can all short-circuit a
@@ -626,6 +630,7 @@ def build_lead_runtime_middlewares(
     skill_authorization=None,
     user_id: str | None = None,
     skill_storage: SkillStorage | None = None,
+    raise_on_llm_error: bool = False,
 ) -> list[AgentMiddleware]:
     """Middlewares shared by lead agent runtime before lead-only middlewares."""
     return _build_runtime_middlewares(
@@ -643,6 +648,7 @@ def build_lead_runtime_middlewares(
         skill_authorization=skill_authorization,
         user_id=user_id,
         skill_storage=skill_storage,
+        raise_on_llm_error=raise_on_llm_error,
     )
 
 

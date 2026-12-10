@@ -33,8 +33,16 @@ _EXTENSION_TO_MIME = {
 }
 
 
-def _is_allowed_image_virtual_path(image_path: str) -> bool:
+def _is_user_data_image_virtual_path(image_path: str) -> bool:
     return any(image_path == root or image_path.startswith(f"{root}/") for root in _ALLOWED_IMAGE_VIRTUAL_ROOTS)
+
+
+def _is_allowed_image_virtual_path(image_path: str, *, require_host_exists: bool = True) -> bool:
+    if _is_user_data_image_virtual_path(image_path):
+        return True
+    from deerflow.sandbox.tools import is_custom_mount_virtual_path
+
+    return is_custom_mount_virtual_path(image_path, require_host_exists=require_host_exists)
 
 
 def _detect_image_mime(image_data: bytes) -> str | None:
@@ -50,9 +58,10 @@ def _detect_image_mime(image_data: bytes) -> str | None:
 
 
 def _sanitize_image_error(error: Exception, thread_data: ThreadDataState | None) -> str:
-    from deerflow.sandbox.tools import mask_local_paths_in_output
+    from deerflow.sandbox.tools import mask_custom_mount_paths_in_output, mask_local_paths_in_output
 
-    return mask_local_paths_in_output(f"{type(error).__name__}: {error}", thread_data)
+    masked = mask_local_paths_in_output(f"{type(error).__name__}: {error}", thread_data)
+    return mask_custom_mount_paths_in_output(masked)
 
 
 def _get_thread_id(runtime: Runtime) -> str | None:
@@ -138,7 +147,7 @@ def _view_image(
     - For multiple files at once (use present_files instead)
 
     Args:
-        image_path: Absolute /mnt/user-data virtual path to the image file. Common formats supported: jpg, jpeg, png, webp, gif.
+        image_path: Absolute virtual path to the image file (under /mnt/user-data or a configured custom mount). Common formats supported: jpg, jpeg, png, webp, gif.
     """
     from deerflow.sandbox.tools import sandbox_authorization_scope
 
@@ -155,35 +164,67 @@ def _missing_image_result(image_path: str, tool_call_id: str) -> Command:
 def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str) -> Command:
     """Read image bytes only after the sandbox execution gate has passed."""
     from deerflow.sandbox.exceptions import SandboxRuntimeError
+    from deerflow.sandbox.local.local_sandbox import LocalSandbox
     from deerflow.sandbox.overwrite import unwrap_sandbox
     from deerflow.sandbox.sandbox_provider import get_sandbox_provider
     from deerflow.sandbox.tools import (
+        _reject_path_traversal,
         get_thread_data,
+        is_custom_mount_virtual_path,
+        resolve_and_validate_custom_mount_path,
         resolve_and_validate_user_data_path,
         validate_local_tool_path,
     )
 
     thread_data = get_thread_data(runtime)
-
-    if not _is_allowed_image_virtual_path(image_path):
-        return Command(
-            update={
-                "messages": [
-                    ToolMessage(
-                        f"Error: Only image paths under {_ALLOWED_IMAGE_VIRTUAL_ROOTS_TEXT} are allowed",
-                        tool_call_id=tool_call_id,
-                    )
-                ]
-            },
-        )
+    state = runtime.state or {}
+    sandbox_state, _ = unwrap_sandbox(state.get("sandbox"))
+    sandbox_id = sandbox_state.get("sandbox_id") if isinstance(sandbox_state, dict) else None
+    sandbox = None
+    sandbox_looked_up = False
 
     try:
-        validate_local_tool_path(image_path, thread_data, read_only=True)
-        actual_path = resolve_and_validate_user_data_path(image_path, thread_data)
-    except (PermissionError, SandboxRuntimeError) as e:
+        _reject_path_traversal(image_path)
+    except PermissionError as e:
         return Command(
             update={"messages": [ToolMessage(f"Error: {str(e)}", tool_call_id=tool_call_id)]},
         )
+
+    is_user_data = _is_user_data_image_virtual_path(image_path)
+    if is_user_data:
+        try:
+            validate_local_tool_path(image_path, thread_data, read_only=True)
+            actual_path = resolve_and_validate_user_data_path(image_path, thread_data)
+        except (PermissionError, SandboxRuntimeError) as e:
+            return Command(
+                update={"messages": [ToolMessage(f"Error: {str(e)}", tool_call_id=tool_call_id)]},
+            )
+    elif is_custom_mount_virtual_path(image_path, require_host_exists=True):
+        try:
+            validate_local_tool_path(image_path, thread_data, read_only=True)
+            actual_path = resolve_and_validate_custom_mount_path(image_path)
+        except (PermissionError, SandboxRuntimeError) as e:
+            return Command(
+                update={"messages": [ToolMessage(f"Error: {str(e)}", tool_call_id=tool_call_id)]},
+            )
+    else:
+        allow_remote_mount = False
+        if sandbox_id and is_custom_mount_virtual_path(image_path, require_host_exists=False):
+            sandbox = get_sandbox_provider().get(sandbox_id)
+            sandbox_looked_up = True
+            allow_remote_mount = sandbox is not None and not isinstance(sandbox, LocalSandbox)
+        if not allow_remote_mount:
+            return Command(
+                update={
+                    "messages": [
+                        ToolMessage(
+                            f"Error: Only image paths under {_ALLOWED_IMAGE_VIRTUAL_ROOTS_TEXT}, or configured custom mounts are allowed",
+                            tool_call_id=tool_call_id,
+                        )
+                    ]
+                },
+            )
+        actual_path = ""
 
     image_suffix = Path(image_path).suffix.lower()
     expected_mime_type = _EXTENSION_TO_MIME.get(image_suffix)
@@ -196,10 +237,8 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
     if mime_type is None:
         mime_type = expected_mime_type
 
-    state = runtime.state or {}
-    sandbox_state, _ = unwrap_sandbox(state.get("sandbox"))
-    sandbox_id = sandbox_state.get("sandbox_id") if isinstance(sandbox_state, dict) else None
-    sandbox = get_sandbox_provider().get(sandbox_id) if sandbox_id else None
+    if not sandbox_looked_up:
+        sandbox = get_sandbox_provider().get(sandbox_id) if sandbox_id else None
     viewed_images = state.get("viewed_images")
     previous_view = viewed_images.get(image_path) if isinstance(viewed_images, dict) else None
     previous_source_id = previous_view.get("source_sandbox_id") if isinstance(previous_view, dict) else None
@@ -222,7 +261,7 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
             if _is_file_not_found_error(e) and isinstance(previous_view, dict) and previous_source_id != sandbox_id:
                 previous_size = previous_view.get("size")
                 previous_sha256 = previous_view.get("sha256")
-                if isinstance(previous_size, int) and isinstance(previous_sha256, str):
+                if actual_path and isinstance(previous_size, int) and isinstance(previous_sha256, str):
                     recovered = _read_verified_host_copy(
                         actual_path,
                         expected_size=previous_size,

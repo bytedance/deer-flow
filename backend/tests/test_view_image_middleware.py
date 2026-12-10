@@ -1293,3 +1293,57 @@ def test_reviewing_omitted_image_rescues_it_from_budget(tmp_path):
     payloads = [base64.b64decode(url.split(",", 1)[1]) for url in urls]
     assert payloads[0].startswith(bytes([3]))
     assert payloads[1].startswith(bytes([0]))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_custom_mount_host_copy_reaches_model(tmp_path, monkeypatch, use_async):
+    """Images viewed from a read-only custom mount are injected by ViewImageMiddleware."""
+    from deerflow.authz import sandbox_authz
+    from deerflow.config.sandbox_config import VolumeMountConfig
+    from deerflow.tools.builtins.view_image_tool import _view_image_authorized
+
+    monkeypatch.setattr(sandbox_authz, "authorize_sandbox_execution", lambda **kwargs: None)
+
+    async def _allow_async(**kwargs):
+        return None
+
+    monkeypatch.setattr(sandbox_authz, "authorize_sandbox_execution_async", _allow_async)
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: SimpleNamespace(get=lambda sandbox_id: None))
+    monkeypatch.setattr("deerflow.storage.get_blob_store_if_enabled", lambda: None)
+
+    media_dir = tmp_path / "superagent-media"
+    media_dir.mkdir()
+    image_bytes = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+    (media_dir / "photo.png").write_bytes(image_bytes)
+    mounts = [VolumeMountConfig(host_path=str(media_dir), container_path="/mnt/superagent-media", read_only=True)]
+    monkeypatch.setattr("deerflow.sandbox.tools._get_custom_mounts", lambda: mounts)
+
+    virtual_path = "/mnt/superagent-media/photo.png"
+    thread_data = {
+        "workspace_path": str(tmp_path / "ws"),
+        "uploads_path": str(tmp_path / "up"),
+        "outputs_path": str(tmp_path / "out"),
+    }
+    tool_runtime = SimpleNamespace(state={"thread_data": thread_data}, context={"user_id": "user-test", "thread_id": "thread-test"})
+    result = _view_image_authorized(tool_runtime, virtual_path, "call-custom")
+    metadata = result.update["viewed_images"][virtual_path]
+
+    messages = [
+        AIMessage(content="", tool_calls=[_view_image_call("call-custom", virtual_path)]),
+        ToolMessage(content="Successfully read image", tool_call_id="call-custom"),
+    ]
+    request = _model_request(messages, {virtual_path: metadata})
+    request.state["thread_data"] = thread_data
+    request.runtime.context = tool_runtime.context
+
+    expected = "data:image/png;base64," + base64.b64encode(image_bytes).decode("ascii")
+    assert await _capture_budget_request(request, use_async) == [expected]
+
+    # Tampering actual_path to a different host file must be rejected.
+    other_file = tmp_path / "other.png"
+    other_file.write_bytes(image_bytes)
+    tampered = _model_request(messages, {virtual_path: {**metadata, "actual_path": str(other_file)}})
+    tampered.state["thread_data"] = thread_data
+    tampered.runtime.context = tool_runtime.context
+    assert _image_urls(ViewImageMiddleware()._inject(tampered)) == []

@@ -3666,3 +3666,83 @@ def test_overflow_retry_reserves_the_declared_output_cap() -> None:
 
     assert result.content == "recovered"
     assert count_tokens_approximately(seen[1]) <= 600
+
+
+def test_raise_on_error_re_raises_sync_after_retries_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
+    app_config = AppConfig(
+        sandbox=SandboxConfig(use="test"),
+        llm_call=LlmCallConfig(retry_max_attempts=3, retry_base_delay_ms=1, retry_cap_delay_ms=1),
+    )
+    middleware = LLMErrorHandlingMiddleware(app_config=app_config, raise_on_error=True)
+    monkeypatch.setattr("time.sleep", lambda _delay: None)
+
+    attempts = 0
+    original = FakeError("upstream 503", status_code=503)
+
+    def handler(_request) -> AIMessage:
+        nonlocal attempts
+        attempts += 1
+        raise original
+
+    with pytest.raises(FakeError) as exc_info:
+        middleware.wrap_model_call(SimpleNamespace(), handler)
+
+    assert exc_info.value is original
+    assert attempts == 3
+    assert middleware._circuit_failure_count == 1
+
+
+def test_raise_on_error_re_raises_async_after_retries_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
+    app_config = AppConfig(
+        sandbox=SandboxConfig(use="test"),
+        llm_call=LlmCallConfig(retry_max_attempts=2, retry_base_delay_ms=1, retry_cap_delay_ms=1),
+    )
+    middleware = LLMErrorHandlingMiddleware(app_config=app_config, raise_on_error=True)
+
+    async def _no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("asyncio.sleep", _no_sleep)
+
+    attempts = 0
+    original = FakeError("auth failed", status_code=401)
+
+    async def handler(_request) -> AIMessage:
+        nonlocal attempts
+        attempts += 1
+        raise original
+
+    with pytest.raises(FakeError) as exc_info:
+        asyncio.run(middleware.awrap_model_call(SimpleNamespace(), handler))
+
+    assert exc_info.value is original
+    assert attempts == 1
+
+
+def test_raise_on_error_raises_on_open_circuit_sync_and_async() -> None:
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMCircuitBreakerOpenError
+
+    app_config = AppConfig(sandbox=SandboxConfig(use="test"))
+    middleware = LLMErrorHandlingMiddleware(app_config=app_config, raise_on_error=True)
+    middleware._circuit_state = "open"
+    middleware._circuit_open_until = middleware._circuit_clock() + 60.0
+
+    with pytest.raises(LLMCircuitBreakerOpenError, match="Circuit breaker is engaged"):
+        middleware.wrap_model_call(SimpleNamespace(), lambda _req: AIMessage(content="unreachable"))
+
+    async def async_handler(_req) -> AIMessage:
+        return AIMessage(content="unreachable")
+
+    with pytest.raises(LLMCircuitBreakerOpenError, match="Circuit breaker is engaged"):
+        asyncio.run(middleware.awrap_model_call(SimpleNamespace(), async_handler))
+
+
+def test_raise_on_error_changes_release_policy_parameters() -> None:
+    from deerflow_extension_api import canonical_hash
+
+    default_mw = LLMErrorHandlingMiddleware(app_config=_make_app_config())
+    raising_mw = LLMErrorHandlingMiddleware(app_config=_make_app_config(), raise_on_error=True)
+
+    assert "raise_on_error" not in default_mw.release_policy_parameters()
+    assert raising_mw.release_policy_parameters()["raise_on_error"] is True
+    assert canonical_hash(default_mw.release_policy_parameters()) != canonical_hash(raising_mw.release_policy_parameters())

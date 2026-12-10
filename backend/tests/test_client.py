@@ -2207,6 +2207,7 @@ class TestEnsureAgent:
 
     def test_reuses_agent_same_config(self, client):
         """_ensure_agent does not recreate if config key unchanged."""
+        from deerflow.agents.interaction_policy import RunInteractionMode
         from deerflow.runtime.user_context import get_effective_user_id
 
         mock_agent = MagicMock()
@@ -2228,6 +2229,9 @@ class TestEnsureAgent:
             get_effective_user_id(),
             None,
             None,
+            None,
+            RunInteractionMode.INTERACTIVE,
+            False,
         )
 
         client._agent_cache = _CachedAgent(key, mock_agent, None)
@@ -6032,3 +6036,257 @@ class TestBugAgentInvalidationInconsistency:
                 client.update_skill("s1", enabled=False)
 
         assert client._agent_cache is None
+
+
+# ===========================================================================
+# Fix 1: AppConfig recursion_limit & max_recursion_limit in _get_runnable_config
+# ===========================================================================
+
+
+class TestRunnableConfigRecursionLimit:
+    def test_uses_app_config_recursion_limit_by_default(self, client, mock_app_config):
+        mock_app_config.recursion_limit = 250
+        mock_app_config.max_recursion_limit = 1000
+
+        config = client._get_runnable_config("t1")
+
+        assert config["recursion_limit"] == 250
+
+    def test_clamps_app_config_recursion_limit_to_max(self, client, mock_app_config):
+        mock_app_config.recursion_limit = 2000
+        mock_app_config.max_recursion_limit = 500
+
+        config = client._get_runnable_config("t1")
+
+        assert config["recursion_limit"] == 500
+
+    @pytest.mark.parametrize("bad_default", [None, 0, -10, True, False, "250"])
+    def test_invalid_app_config_recursion_limit_falls_back_to_100(self, client, mock_app_config, bad_default):
+        mock_app_config.recursion_limit = bad_default
+        mock_app_config.max_recursion_limit = 1000
+
+        config = client._get_runnable_config("t1")
+
+        assert config["recursion_limit"] == 100
+
+    def test_explicit_override_respected_and_clamped_to_max(self, client, mock_app_config):
+        mock_app_config.recursion_limit = 250
+        mock_app_config.max_recursion_limit = 500
+
+        assert client._get_runnable_config("t1", recursion_limit=75)["recursion_limit"] == 75
+        assert client._get_runnable_config("t1", recursion_limit=900)["recursion_limit"] == 500
+        assert client._get_runnable_config("t1", recursion_limit=None)["recursion_limit"] == 250
+        assert client._get_runnable_config("t1", recursion_limit=0)["recursion_limit"] == 250
+        assert client._get_runnable_config("t1", recursion_limit=-5)["recursion_limit"] == 250
+        assert client._get_runnable_config("t1", recursion_limit=True)["recursion_limit"] == 250
+
+
+# ===========================================================================
+# Fix 2: ToolMessage status and exit_code in _tool_message_event
+# ===========================================================================
+
+
+class TestToolMessageEventMetadata:
+    def test_normal_tool_message_includes_success_status_without_exit_code(self):
+        msg = ToolMessage(content="ok", id="tm-1", tool_call_id="tc-1", name="read_file")
+
+        event = DeerFlowClient._tool_message_event(msg)
+
+        assert event.type == "messages-tuple"
+        assert event.data["status"] == "success"
+        assert "exit_code" not in event.data
+
+    def test_direct_error_status_exposed(self):
+        msg = ToolMessage(content="Error: boom", id="tm-2", tool_call_id="tc-2", name="bash", status="error")
+
+        event = DeerFlowClient._tool_message_event(msg)
+
+        assert event.data["status"] == "error"
+        assert "exit_code" not in event.data
+
+    def test_tool_meta_error_status_and_exit_code_exposed(self):
+        from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+
+        msg = ToolMessage(
+            content="command failed",
+            id="tm-3",
+            tool_call_id="tc-3",
+            name="bash",
+            status="success",
+            additional_kwargs={TOOL_META_KEY: {"status": "error", "exit_code": 2}},
+        )
+
+        event = DeerFlowClient._tool_message_event(msg)
+
+        assert event.data["status"] == "error"
+        assert event.data["exit_code"] == 2
+
+    def test_zero_exit_code_preserved(self):
+        from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+
+        msg = ToolMessage(
+            content="done",
+            id="tm-4",
+            tool_call_id="tc-4",
+            name="bash",
+            additional_kwargs={TOOL_META_KEY: {"status": "success", "exit_code": 0}},
+        )
+
+        event = DeerFlowClient._tool_message_event(msg)
+
+        assert event.data["status"] == "success"
+        assert event.data["exit_code"] == 0
+
+    @pytest.mark.parametrize("bool_code", [True, False])
+    def test_boolean_exit_code_ignored(self, bool_code):
+        from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+
+        msg = ToolMessage(
+            content="result",
+            id="tm-5",
+            tool_call_id="tc-5",
+            name="bash",
+            additional_kwargs={TOOL_META_KEY: {"status": "error", "exit_code": bool_code}},
+            artifact={"exit_code": bool_code},
+        )
+
+        event = DeerFlowClient._tool_message_event(msg)
+
+        assert event.data["status"] == "error"
+        assert "exit_code" not in event.data
+
+    def test_artifact_exit_code_fallback_and_direct_error_precedence(self):
+        from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+
+        msg = ToolMessage(
+            content="not found",
+            id="tm-6",
+            tool_call_id="tc-6",
+            name="bash",
+            status="error",
+            additional_kwargs={TOOL_META_KEY: {"status": "success"}},
+            artifact={"exit_code": 127},
+        )
+
+        event = DeerFlowClient._tool_message_event(msg)
+
+        assert event.data["status"] == "error"
+        assert event.data["exit_code"] == 127
+
+
+# ===========================================================================
+# Fix 4: Embedded / headless ergonomics on DeerFlowClient
+# ===========================================================================
+
+
+class TestEmbeddedErgonomics:
+    def test_defaults_preserve_existing_behavior(self, client):
+        assert client._system_prompt is None
+        assert client._interaction_mode is None
+        assert client._raise_on_llm_error is False
+        assert "interaction_mode" not in client._get_runnable_config("t1")["configurable"]
+
+    def test_invalid_interaction_mode_rejected(self, mock_app_config):
+        with patch("deerflow.client.get_app_config", return_value=mock_app_config):
+            with pytest.raises(ValueError, match="Invalid interaction_mode"):
+                DeerFlowClient(interaction_mode="not-a-mode")
+
+    def test_system_prompt_bypasses_template_and_invalidates_cache(self, mock_app_config):
+        with patch("deerflow.client.get_app_config", return_value=mock_app_config):
+            client = DeerFlowClient(system_prompt="You are a custom embedded agent.")
+
+        config = client._get_runnable_config("t1")
+        with (
+            patch("deerflow.client.create_chat_model"),
+            patch("deerflow.client.create_agent", side_effect=[MagicMock(), MagicMock()]) as mock_create_agent,
+            patch("deerflow.client.build_middlewares", return_value=[]),
+            patch("deerflow.client.apply_prompt_template", return_value="default prompt") as mock_apply_prompt,
+            patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
+            patch.object(client, "_get_tools", return_value=[]),
+            patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
+        ):
+            client._ensure_agent(config)
+            assert mock_create_agent.call_args.kwargs["system_prompt"] == "You are a custom embedded agent."
+            mock_apply_prompt.assert_not_called()
+
+            # Changing system_prompt invalidates the cached graph.
+            client._system_prompt = "Updated custom prompt."
+            client._ensure_agent(config)
+            assert mock_create_agent.call_count == 2
+            assert mock_create_agent.call_args.kwargs["system_prompt"] == "Updated custom prompt."
+
+    def test_interaction_mode_autonomous_suppresses_clarification_and_propagates_context(self, mock_app_config):
+        from deerflow.agents.interaction_policy import RunInteractionMode, RunInteractionPolicy
+
+        ask_tool = StructuredTool.from_function(lambda: "", name="ask_clarification", description="ask")
+        bash_tool = StructuredTool.from_function(lambda: "", name="bash", description="bash")
+
+        with patch("deerflow.client.get_app_config", return_value=mock_app_config):
+            client = DeerFlowClient(interaction_mode="autonomous")
+
+        assert client._interaction_mode is RunInteractionMode.AUTONOMOUS
+        config = client._get_runnable_config("t1")
+        assert config["configurable"]["interaction_mode"] == "autonomous"
+
+        with (
+            patch("deerflow.client.create_chat_model"),
+            patch("deerflow.client.create_agent", side_effect=[MagicMock(), MagicMock()]) as mock_create_agent,
+            patch("deerflow.client.build_middlewares", return_value=[]),
+            patch("deerflow.client.apply_prompt_template", return_value="prompt") as mock_apply_prompt,
+            patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
+            patch.object(client, "_get_tools", return_value=[ask_tool, bash_tool]),
+            patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
+        ):
+            client._ensure_agent(config)
+            assert [tool.name for tool in mock_create_agent.call_args.kwargs["tools"]] == ["bash"]
+            assert mock_apply_prompt.call_args.kwargs["interaction_policy"] == RunInteractionPolicy(RunInteractionMode.AUTONOMOUS)
+
+            # Per-call override back to interactive invalidates cache and restores ask_clarification.
+            interactive_config = client._get_runnable_config("t1", interaction_mode=RunInteractionMode.INTERACTIVE)
+            client._ensure_agent(interactive_config)
+            assert mock_create_agent.call_count == 2
+            assert [tool.name for tool in mock_create_agent.call_args.kwargs["tools"]] == ["ask_clarification", "bash"]
+            assert mock_apply_prompt.call_args.kwargs["interaction_policy"] == RunInteractionPolicy(RunInteractionMode.INTERACTIVE)
+
+        # Verify stream() propagates interaction_mode into runtime context for ClarificationMiddleware.
+        agent = _make_agent_mock([{"messages": [AIMessage(content="ok", id="ai-1")]}])
+        with patch.object(client, "_ensure_agent", return_value=(agent, None)):
+            list(client.stream("hi", thread_id="t-auto"))
+        assert agent.stream.call_args.kwargs["context"]["interaction_mode"] == "autonomous"
+
+    def test_raise_on_llm_error_wires_middleware_and_invalidates_cache(self, mock_app_config):
+        from deerflow.agents.lead_agent.agent import build_middlewares as real_build_middlewares
+        from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+        from deerflow.config.app_config import AppConfig
+        from deerflow.config.sandbox_config import SandboxConfig
+
+        with patch("deerflow.client.get_app_config", return_value=mock_app_config):
+            client = DeerFlowClient(raise_on_llm_error=True)
+
+        config = client._get_runnable_config("t1")
+        with (
+            patch("deerflow.client.create_chat_model"),
+            patch("deerflow.client.create_agent", side_effect=[MagicMock(), MagicMock()]) as mock_create_agent,
+            patch("deerflow.client.build_middlewares", return_value=[]) as mock_build_middlewares,
+            patch("deerflow.client.apply_prompt_template", return_value="prompt"),
+            patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
+            patch.object(client, "_get_tools", return_value=[]),
+            patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
+        ):
+            client._ensure_agent(config)
+            assert mock_build_middlewares.call_args.kwargs.get("raise_on_llm_error") is True
+
+            client._raise_on_llm_error = False
+            client._ensure_agent(config)
+            assert mock_create_agent.call_count == 2
+            assert mock_build_middlewares.call_args.kwargs.get("raise_on_llm_error") is None
+
+        # Verify real build_middlewares constructs LLMErrorHandlingMiddleware(raise_on_error=True).
+        real_app_config = AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+        middlewares = real_build_middlewares(config, model_name=None, app_config=real_app_config, raise_on_llm_error=True)
+        llm_mw = next(mw for mw in middlewares if isinstance(mw, LLMErrorHandlingMiddleware))
+        assert llm_mw.raise_on_error is True
+
+        default_middlewares = real_build_middlewares(config, model_name=None, app_config=real_app_config)
+        default_llm_mw = next(mw for mw in default_middlewares if isinstance(mw, LLMErrorHandlingMiddleware))
+        assert default_llm_mw.raise_on_error is False

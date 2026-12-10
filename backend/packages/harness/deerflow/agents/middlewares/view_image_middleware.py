@@ -488,10 +488,17 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         """Bind a stored host copy to the authenticated run's user and thread."""
         from deerflow.config.paths import get_paths
         from deerflow.runtime.user_context import resolve_runtime_user_id
-        from deerflow.sandbox.tools import resolve_and_validate_user_data_path, validate_local_tool_path
-        from deerflow.tools.builtins.view_image_tool import _is_allowed_image_virtual_path
+        from deerflow.sandbox.tools import (
+            resolve_and_validate_custom_mount_path,
+            resolve_and_validate_user_data_path,
+            validate_local_tool_path,
+        )
+        from deerflow.tools.builtins.view_image_tool import (
+            _is_allowed_image_virtual_path,
+            _is_user_data_image_virtual_path,
+        )
 
-        if not isinstance(image_path, str) or not isinstance(actual_path, str) or not _is_allowed_image_virtual_path(image_path):
+        if not isinstance(image_path, str) or not isinstance(actual_path, str) or not actual_path or not _is_allowed_image_virtual_path(image_path):
             return False
 
         from langgraph.config import get_config
@@ -509,6 +516,10 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
             return False
 
         try:
+            if not _is_user_data_image_virtual_path(image_path):
+                expected_path = Path(resolve_and_validate_custom_mount_path(image_path))
+                return Path(actual_path).resolve() == expected_path
+
             user_id = resolve_runtime_user_id(request.runtime)
             thread_data = (request.state or {}).get("thread_data")
             if isinstance(thread_data, Mapping):
