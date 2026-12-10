@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "id": "catalog/skillReview",
+  "category": "governance",
+  "icon": "flask-conical",
+  "locales": {
+    "zh-CN": {
+      "title": "后台技能审查",
+      "description": "工具调用多的任务结束后，在后台读取已密封的运行证据，为用到的自定义技能起草一份修订，交给技能所有者确认后发布，并可回滚。",
+      "usage": [
+        {
+          "title": "安装并授权",
+          "description": "通过 make extension-install 安装示例，在 config.yaml 中配置 evidence、model_invocation 与 skill_mutations 授权后重启 Gateway。"
+        },
+        {
+          "title": "正常对话",
+          "description": "一个线程累计的工具调用轮数达到阈值且运行成功结束后，扩展在后台起草修订，前台对话不受影响。"
+        },
+        {
+          "title": "确认、丢弃或回滚",
+          "description": "通过 /api/extension-skill-review/candidates 查看候选和 diff，然后 apply、discard，或在发布后 revert。"
+        }
+      ],
+      "requirements": [
+        "需要支持 skill_mutations 的持久化数据库、run_events.backend: db，以及单实例 POSIX 本地磁盘。",
+        "需要在 config.yaml 中显式授予 evidence、model_invocation 与 skill_mutations 访问权限。"
+      ]
+    },
+    "en-US": {
+      "title": "Background skill review",
+      "description": "After a tool-heavy run, read its sealed evidence in the background, draft a revision of a custom skill the run used, and publish it only after the skill owner approves, with rollback.",
+      "usage": [
+        {
+          "title": "Install and grant access",
+          "description": "Install the example with make extension-install, configure the evidence, model_invocation and skill_mutations grants in config.yaml, then restart Gateway."
+        },
+        {
+          "title": "Chat as usual",
+          "description": "When a thread reaches the tool-call round threshold and a run ends successfully, the extension drafts a revision in the background. The foreground chat is not affected."
+        },
+        {
+          "title": "Approve, discard or roll back",
+          "description": "Inspect candidates and their diff at /api/extension-skill-review/candidates, then apply or discard them, or revert after publication."
+        }
+      ],
+      "requirements": [
+        "Requires a durable database backend, run_events.backend: db, and a single POSIX host with local disk.",
+        "Requires explicit evidence, model_invocation and skill_mutations grants in config.yaml."
+      ]
+    }
+  },
+  "docs_url": "https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-skill-review#readme"
+}
