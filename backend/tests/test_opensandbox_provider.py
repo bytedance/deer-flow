@@ -41,8 +41,8 @@ from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxRun
 from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.middleware import SandboxMiddleware
 from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
-from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
-from deerflow.skills.projection import get_thread_skill_projection_paths
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
+from deerflow.skills.projection import ThreadSkillViewRevision, get_thread_skill_projection_paths
 from deerflow.skills.storage import get_or_new_user_skill_storage
 
 
@@ -84,7 +84,11 @@ def _expected_shared_skill_view_update(runtime: Runtime, update: dict | None = N
     shared_view = runtime.context.get(SHARED_THREAD_SKILL_VIEW_KEY)
     if shared_view is None:
         return update
-    state_update = {SHARED_THREAD_SKILL_VIEW_STATE_KEY: list(shared_view)}
+    state_update: dict[str, Any] = {SHARED_THREAD_SKILL_VIEW_STATE_KEY: list(shared_view)}
+    revision = runtime.context.get(SHARED_THREAD_SKILL_VIEW_REVISION_KEY)
+    if revision is not None:
+        assert isinstance(revision, ThreadSkillViewRevision)
+        state_update[SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY] = revision.to_json()
     if update is None:
         return state_update
     return {**update, **state_update}
