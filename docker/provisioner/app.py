@@ -11,6 +11,7 @@ run in K8s and are accessed by the backend via the configured Service mode.
 Endpoints:
     POST   /api/sandboxes              — Create a sandbox Pod + Service
     DELETE /api/sandboxes/{sandbox_id} — Destroy a sandbox Pod + Service
+    DELETE /api/sandboxes/{sandbox_id}/recovery — Recover a specific Pod generation
     GET    /api/sandboxes/{sandbox_id} — Get sandbox status & URL
     GET    /api/sandboxes/{sandbox_id}/presence — Inspect Pod presence & generation
     GET    /api/sandboxes              — List all sandboxes
@@ -47,7 +48,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit
 
 import urllib3
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
 from kubernetes.client.rest import ApiException
@@ -885,6 +886,7 @@ class SandboxResponse(BaseModel):
     max_bash_sessions: int | None = None
     container_id: str | None = None
     lark_cli_broker: bool | None = None
+    sandbox_crash_looping: bool = False
 
 
 class SandboxPresenceResponse(BaseModel):
@@ -1466,12 +1468,16 @@ def _build_pod(
     )
 
 
-def _build_service(sandbox_id: str) -> k8s_client.V1Service:
+_SERVICE_POD_UID = "deer-flow/pod-uid"
+
+
+def _build_service(sandbox_id: str, *, pod_uid: str | None = None) -> k8s_client.V1Service:
     """Construct a Service manifest for the configured access mode."""
     return k8s_client.V1Service(
         metadata=k8s_client.V1ObjectMeta(
             name=_svc_name(sandbox_id),
             namespace=K8S_NAMESPACE,
+            annotations={_SERVICE_POD_UID: pod_uid} if pod_uid else None,
             labels={
                 "app": "deer-flow-sandbox",
                 "sandbox-id": sandbox_id,
@@ -1799,10 +1805,14 @@ def _sandbox_response(
     # one terminating Pod (HTTPException escapes their narrower catch clause).
     if (required_capacity is not None or required_bash_capacity is not None or required_broker is not None) and status == "Terminating":
         raise HTTPException(status_code=409, detail="Existing sandbox is still terminating")
+    container_statuses = getattr(pod.status, "container_statuses", None) or []
+    sandbox_status = next((item for item in container_statuses if item.name == "sandbox"), None)
+    waiting = getattr(getattr(sandbox_status, "state", None), "waiting", None)
     return SandboxResponse(
         sandbox_id=sandbox_id,
         sandbox_url=sandbox_url,
         status=status,
+        sandbox_crash_looping=getattr(waiting, "reason", None) == "CrashLoopBackOff",
         max_shell_sessions=capacity,
         max_bash_sessions=bash_capacity,
         container_id=getattr(metadata, "uid", None),
@@ -1924,7 +1934,7 @@ def create_sandbox(req: CreateSandboxRequest):
 
     # ── Create Service ───────────────────────────────────────────────
     try:
-        core_v1.create_namespaced_service(K8S_NAMESPACE, _build_service(sandbox_id))
+        core_v1.create_namespaced_service(K8S_NAMESPACE, _build_service(sandbox_id, pod_uid=created_pod_uid))
         logger.info(f"Created Service {_svc_name(sandbox_id)}")
     except ApiException as exc:
         if exc.status != 409:
@@ -2000,6 +2010,54 @@ def destroy_sandbox(sandbox_id: str):
     if errors:
         raise HTTPException(status_code=500, detail=f"Partial cleanup: {', '.join(errors)}")
 
+    return {"ok": True, "sandbox_id": sandbox_id}
+
+
+@app.delete("/api/sandboxes/{sandbox_id}/recovery")
+def destroy_sandbox_generation(sandbox_id: str, pod_uid: str = Query(min_length=1)):
+    """Delete the expected Pod and the Service created for that generation."""
+    try:
+        pod = core_v1.read_namespaced_pod(_pod_name(sandbox_id), K8S_NAMESPACE)
+    except ApiException as exc:
+        if exc.status != 404:
+            raise HTTPException(status_code=500, detail="Could not verify sandbox Pod") from exc
+    else:
+        if pod.metadata.uid != pod_uid:
+            raise HTTPException(status_code=409, detail="Sandbox Pod generation changed")
+
+    try:
+        service = core_v1.read_namespaced_service(_svc_name(sandbox_id), K8S_NAMESPACE)
+    except ApiException as exc:
+        if exc.status != 404:
+            raise HTTPException(status_code=500, detail="Could not verify sandbox Service") from exc
+    else:
+        metadata = service.metadata
+        if (metadata.annotations or {}).get(_SERVICE_POD_UID) == pod_uid:
+            if not metadata.uid:
+                raise HTTPException(status_code=409, detail="Sandbox Service identity is unverified")
+            try:
+                core_v1.delete_namespaced_service(
+                    _svc_name(sandbox_id),
+                    K8S_NAMESPACE,
+                    body=k8s_client.V1DeleteOptions(preconditions=k8s_client.V1Preconditions(uid=metadata.uid, resource_version=metadata.resource_version)),
+                )
+            except ApiException as exc:
+                if exc.status == 409:
+                    raise HTTPException(status_code=409, detail="Sandbox Service generation changed") from exc
+                if exc.status != 404:
+                    raise HTTPException(status_code=500, detail="Could not remove sandbox Service") from exc
+
+    try:
+        core_v1.delete_namespaced_pod(
+            _pod_name(sandbox_id),
+            K8S_NAMESPACE,
+            body=k8s_client.V1DeleteOptions(preconditions=k8s_client.V1Preconditions(uid=pod_uid)),
+        )
+    except ApiException as exc:
+        if exc.status == 409:
+            raise HTTPException(status_code=409, detail="Sandbox Pod generation changed") from exc
+        if exc.status != 404:
+            raise HTTPException(status_code=500, detail="Could not remove sandbox Pod") from exc
     return {"ok": True, "sandbox_id": sandbox_id}
 
 
