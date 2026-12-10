@@ -799,6 +799,17 @@ This section accumulates work toward the **2.3.0** milestone
 
 ### Fixed
 
+- **agents:** A skipped or failed compaction no longer leaves a long thread
+  unable to call the model. Before a model request,
+  `ContextBudgetMiddleware` compares the request's approximate token count with
+  the model entry's declared `context_window` less room for the completion, and
+  trims only the outgoing request copy. It preserves system messages and the
+  current user turn, keeps tool-call/tool-result pairs together, shortens older
+  tool output before dropping old turns, and leaves checkpoints and displayed
+  history unchanged. If a provider still reports a context-overflow
+  400/413/422, `LLMErrorHandlingMiddleware` retries once against the provider's
+  stated limit (or a conservative fraction of the rejected request). ([#9099])
+
 - **knowledge:** A retrieval entry can no longer survive a budget cut without the evidence it
   cites. A provider can declare a hit's required evidence with `RetrievalHit.depends_on` (unique
   one-based positions of earlier hits), and the tool-output budget used to trim entries
@@ -20761,3 +20772,4 @@ with **180 merged pull requests** since the first 2.0 milestone tag.
 [#8867]: https://github.com/bytedance/deer-flow/pull/8867
 [#8870]: https://github.com/bytedance/deer-flow/pull/8870
 [#8884]: https://github.com/bytedance/deer-flow/pull/8884
+[#9099]: https://github.com/bytedance/deer-flow/issues/9099
