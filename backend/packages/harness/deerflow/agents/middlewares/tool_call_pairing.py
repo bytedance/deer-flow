@@ -458,12 +458,19 @@ def _latest_compatible_issuer(
 ) -> int | None:
     """Return the latest turn whose call name can answer ``result_name``.
 
-    A reused id can name different tools in different turns. The result's name
-    then decides the turn; a missing name on either side cannot contradict, so
-    the latest declaration keeps the result.
+    A reused id can name different tools in different turns. A named result can
+    only answer a call that declared that name, so an exact name match beats a
+    later call whose name is unknown (an empty name was never executed). When
+    the names cannot decide, a missing name on either side cannot contradict,
+    and the latest declaration keeps the result.
     """
     if not declarations:
         return None
+    if _valid_tool_name(result_name):
+        wanted = result_name.strip()
+        for index, call_name in reversed(declarations):
+            if _valid_tool_name(call_name) and call_name.strip() == wanted:
+                return index
     for index, call_name in reversed(declarations):
         if _names_can_pair(call_name, result_name):
             return index
@@ -500,11 +507,12 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True) -> 
     earliest call with that id, which is the only replay shape tested against
     strict providers. ``cross_turn_reuse=False`` pairs a result with the turn
     before it that declared the same id. When a reused id names different tools
-    in different turns, the result's tool name decides between them; otherwise
-    the latest declaring turn is the one that produced the result, so the id
-    cannot fill an interrupted call from an earlier turn. An id declared by
-    exactly one turn is unambiguous even when its result arrives after a later
-    turn, and it stays with that call. The summarizer passes ``False`` because
+    in different turns, a result that names a tool goes to the latest turn that
+    declared that name, since a call whose name is unknown never ran. When the
+    names cannot decide, the latest declaring turn is the one that produced the
+    result, so the id cannot fill an interrupted call from an earlier turn. An
+    id declared by exactly one turn is unambiguous even when its result arrives
+    after a later turn, and it stays with that call. The summarizer passes ``False`` because
     moving a reused id's output under an earlier call would misattribute it in
     the summary text.
 
@@ -519,9 +527,8 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True) -> 
     # a later AI turn (call_1 -> user message -> call_2 -> result_1 ->
     # result_2) while still naming exactly one issuing turn. A reused id names
     # several turns; when those turns call different tools, the result's name
-    # decides, and otherwise the latest declaring turn produced it. The request
-    # path only consults this in strict mode; the summary path uses it to
-    # refuse attribution across a reused id.
+    # decides, and otherwise the latest declaring turn produced it. FIFO mode
+    # ignores the owner; the summary path claims results through it.
     tool_messages_by_id: dict[str, deque[tuple[int | None, ToolMessage]]] = defaultdict(deque)
     declarations_by_id: dict[str, list[tuple[int, object]]] = defaultdict(list)
     for index, msg in enumerate(normalized):

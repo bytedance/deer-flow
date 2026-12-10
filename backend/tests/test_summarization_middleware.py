@@ -1094,6 +1094,34 @@ def test_compaction_matches_a_late_result_to_the_turn_with_its_tool_name() -> No
     assert prompt.index("a.txt") < prompt.index("A_FILE_BODY")
 
 
+def test_compaction_prefers_a_named_call_over_a_later_unnamed_one() -> None:
+    """A named result can only answer a call that declared its name.
+
+    Both turns reuse ``call_0``. The first calls ``bash`` and its output is
+    stored late; the second turn's call has no name, so it never produced a
+    result. The name identifies the first call; the unnamed call gets the
+    empty-name note instead of the bash output.
+    """
+    middleware = _middleware()
+    messages = [
+        HumanMessage(content="first request", id="first"),
+        AIMessage(content="running bash", id="plan-1", tool_calls=[{"id": "call_0", "name": "bash", "args": {"command": "ls"}}]),
+        HumanMessage(content="second request", id="second"),
+        AIMessage(content="malformed call", id="plan-2", tool_calls=[{"id": "call_0", "name": "", "args": {}}]),
+        ToolMessage(content="BASH_OUTPUT", tool_call_id="call_0", name="bash", id="result-1"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    assert prompt.count("BASH_OUTPUT") == 1
+    assert prompt.index("ls") < prompt.index("BASH_OUTPUT") < prompt.index("second request")
+    assert prompt.count("Tool call could not be executed because its name was missing or empty.") == 1
+    assert prompt.index("malformed call") < prompt.index("could not be executed")
+
+
 def test_cutoff_on_an_untraceable_result_still_summarizes_coherently() -> None:
     """When the size cutoff lands on a ToolMessage, the base-class search retreats
     to the issuing AIMessage only if the ids match. A result whose call it cannot
