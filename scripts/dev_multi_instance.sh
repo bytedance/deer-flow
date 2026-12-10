@@ -57,6 +57,7 @@ DEER_FLOW_HOME: the topology that deployment.multi_instance: true targets.
 
 Commands:
   up [--skip-install] [--no-nginx]  Start containers, render the config, start A, then B, then nginx
+     [--smoke-model]                Use a deterministic local model for the cancellation check
   down                              Stop everything; delete the containers and harness data (logs are kept)
   status                            Show containers, Gateways and nginx
   logs [a|b|nginx|all] [-f]         Print the last 100 log lines (default a and b; all adds nginx; -f follows)
@@ -288,7 +289,7 @@ start_gateway() {
             DEERFLOW_MI_REDIS_URL="redis://127.0.0.1:$REDIS_PORT/0" \
             DEER_FLOW_CHANNELS_LANGGRAPH_URL="http://127.0.0.1:$port/api" \
             DEER_FLOW_CHANNELS_GATEWAY_URL="http://127.0.0.1:$port" \
-            GATEWAY_WORKERS=1 WEB_CONCURRENCY=1 PYTHONPATH=. \
+            GATEWAY_WORKERS=1 WEB_CONCURRENCY=1 PYTHONPATH=".:$REPO_ROOT" \
             AUTH_JWT_SECRET DEER_FLOW_INTERNAL_AUTH_TOKEN DEER_FLOW_CREDENTIALS_KEY
         exec nohup "$PYTHON_BIN" -m uvicorn app.gateway.app:app --host 127.0.0.1 --port "$port" </dev/null
     ) >>"$log" 2>&1 &
@@ -449,10 +450,12 @@ uv_extra_flags() {
 
 cmd_up() {
     local skip_install=false with_nginx=true arg port extras
+    local smoke_model=""
     for arg in "$@"; do
         case "$arg" in
             --skip-install) skip_install=true ;;
             --no-nginx) with_nginx=false ;;
+            --smoke-model) smoke_model="--smoke-model" ;;
             *) die "Unknown option for up: $arg" ;;
         esac
     done
@@ -504,7 +507,7 @@ cmd_up() {
     # Gateway process exports them (see start_gateway).
     # shellcheck disable=SC2016
     run_helper render-config --base "$BASE_CONFIG" --out "$CONFIG_OUT" --state-dir "$STATE_DIR" \
-        --database-url '$DEERFLOW_MI_DATABASE_URL' --redis-url '$DEERFLOW_MI_REDIS_URL' $keep_channels ||
+        --database-url '$DEERFLOW_MI_DATABASE_URL' --redis-url '$DEERFLOW_MI_REDIS_URL' $keep_channels $smoke_model ||
         die "Could not render the multi-instance config."
     copy_extensions_config
 
@@ -620,7 +623,7 @@ cmd_check() {
         nginx_url="http://127.0.0.1:$NGINX_PORT"
     fi
     run_helper check --gateway "A=http://127.0.0.1:$GATEWAY_A_PORT" --gateway "B=http://127.0.0.1:$GATEWAY_B_PORT" \
-        ${nginx_url:+--nginx "$nginx_url"} --state-dir "$STATE_DIR" "$@"
+        ${nginx_url:+--nginx "$nginx_url"} --redis-url "redis://127.0.0.1:$REDIS_PORT/0" --state-dir "$STATE_DIR" "$@"
 }
 
 cmd_stop() {
