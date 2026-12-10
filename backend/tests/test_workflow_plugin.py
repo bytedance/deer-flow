@@ -1,16 +1,19 @@
 """Script workflows through the public extension loader and an isolated JS worker."""
 
 import asyncio
+import copy
 import json
 import os
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import pytest_asyncio
 from deerflow_extension_api import AgentRun, AgentRunError, ExtensionPrincipal
 from deerflow_extension_api.plugins import ActionContext
+from support.workflow_runs import Runs, context
 from test_extension_agent_runs import host as _host_fixture
 from test_extension_agent_runs import runtime as _runtime_fixture
 
@@ -22,131 +25,6 @@ pytestmark = [
 ]
 
 ROOT = Path(__file__).resolve().parents[2]
-
-
-class Runs:
-    def __init__(self):
-        self.threads = {}
-        self.runs = {}
-        self.starts = []
-        self.active = 0
-        self.peak = 0
-        self.entered = asyncio.Event()
-        self.release = asyncio.Event()
-        self.admission = asyncio.Event()
-        self.return_admission = asyncio.Event()
-        self.hold_admission = False
-        self.jobs = []
-        self.denied = False
-
-    revision = "initial"
-
-    def capture_authority(self):
-        if self.denied:
-            return None
-        return {"token_version": 0, "source": "session", "permissions": ["runs:create", "threads:write"]}
-
-    async def configuration_evidence(self, *, thread_id, run_id):
-        return {"run_id": run_id, "thread_id": thread_id, "source": "host_assembly", "version": "synthetic-assembly", "model": "test-model"}
-
-    async def read_artifact(self, *, thread_id, path):
-        return self.file_content
-
-    file_content = b"original file"
-
-    async def configuration_revision(self, *, assistant_ids, durable=False):
-        if self.denied:
-            raise AgentRunError(403, "revoked")
-        return self.revision
-
-    async def create_thread(self, *, assistant_id, thread_id, metadata):
-        if self.denied:
-            raise AgentRunError(403, "revoked")
-        self.threads.setdefault(
-            thread_id,
-            {
-                "values": {"messages": []},
-                "next": [],
-                "interrupts": [],
-                "assistant": assistant_id,
-            },
-        )
-        return thread_id
-
-    async def start(self, *, thread_id, input, idempotency_key):
-        if self.denied:
-            raise AgentRunError(403, "revoked")
-        if idempotency_key in self.runs:
-            return self.runs[idempotency_key]
-        run = AgentRun(thread_id, idempotency_key, "running", self.threads[thread_id]["assistant"])
-        self.runs[run.run_id] = run
-        self.starts.append((thread_id, input, idempotency_key))
-        self.threads[thread_id]["values"]["messages"].extend(input["messages"])
-        self.jobs.append(asyncio.create_task(self.answer(run, input)))
-        self.admission.set()
-        if self.hold_admission:
-            await self.return_admission.wait()
-        return run
-
-    async def answer(self, run, input):
-        task = json.loads(input["messages"][0]["content"])
-        self.active += 1
-        self.peak = max(self.peak, self.active)
-        self.entered.set()
-        try:
-            if task == "blocked":
-                await self.release.wait()
-            else:
-                await asyncio.sleep(0.02)
-            if self.runs[run.run_id].status != "running":
-                return
-            state = self.threads[run.thread_id]
-            if task == "interrupt":
-                state["next"] = ["tools"]
-                state["interrupts"] = [{"value": "Approve?"}]
-            elif task == "clarification":
-                state["values"]["messages"].append(
-                    {
-                        "type": "tool",
-                        "artifact": {
-                            "human_input": {
-                                "kind": "human_input_request",
-                                "version": 2,
-                                "request_id": "req",
-                                "source": "ask_clarification",
-                                "question": "Confirm?",
-                            }
-                        },
-                    }
-                )
-            else:
-                state["values"]["messages"].append({"type": "ai", "content": json.dumps({"echo": task})})
-            self.runs[run.run_id] = AgentRun(run.thread_id, run.run_id, "error" if task == "fail" else "success")
-        finally:
-            self.active -= 1
-
-    async def get(self, *, thread_id, run_id):
-        if self.denied:
-            raise AgentRunError(403, "revoked")
-        return self.runs[run_id]
-
-    async def wait(self, *, thread_id, run_id, timeout=60):
-        async with asyncio.timeout(timeout):
-            while (await self.get(thread_id=thread_id, run_id=run_id)).status == "running":
-                await asyncio.sleep(0.002)
-        return await self.get(thread_id=thread_id, run_id=run_id)
-
-    async def get_state(self, *, thread_id):
-        return self.threads[thread_id]
-
-    async def cancel(self, *, thread_id, run_id):
-        self.runs[run_id] = AgentRun(thread_id, run_id, "interrupted")
-        self.release.set()
-
-    async def close(self):
-        self.release.set()
-        self.return_admission.set()
-        await asyncio.gather(*self.jobs, return_exceptions=True)
 
 
 @pytest_asyncio.fixture
@@ -179,10 +57,6 @@ async def plugin(tmp_path, monkeypatch):
     await runs.close()
 
 
-def context(runs, owner="alice"):
-    return ActionContext(ExtensionPrincipal(owner), {"enabled": True}, agent_runs=runs)
-
-
 async def launch(plugin, script, **extra):
     _, actions, _, runs = plugin
     return await actions["launch"]({"request_id": "test", "script": script, "args": {}, **extra}, context(runs))
@@ -192,6 +66,411 @@ async def done(plugin, run_id):
     _, actions, service, runs = plugin
     await asyncio.wait_for(service.wait_idle(run_id), 10)
     return await actions["get"]({"run_id": run_id}, context(runs))
+
+
+async def lost_child_receipt(plugin, monkeypatch, *, task="write-once", unattended=False):
+    """The child completes an effect, but the real supervisor loses its receipt."""
+    runs = plugin[3]
+    start = runs.start
+
+    async def lose_receipt(**kwargs):
+        run = await start(**kwargs)
+        await runs.wait(thread_id=run.thread_id, run_id=run.run_id)
+        raise AgentRunError(503, "Connection lost after admission")
+
+    monkeypatch.setattr(runs, "start", lose_receipt)
+    launched = await plugin[1]["launch"](
+        {"request_id": "test", "script": "const a=await agent({stepId:'write',agentRef:'lead_agent',task:args.task}); return a.output;", "args": {"task": task}, "unattended_recovery": unattended},
+        replace(context(runs), interaction="session"),
+    )
+    final = await done(plugin, launched["run_id"])
+    assert final["status"] == "needs_reconciliation", final
+    monkeypatch.setattr(runs, "start", start)
+    record = await asyncio.to_thread(plugin[2].store.get, "alice", launched["run_id"])
+    return {
+        "run_id": launched["run_id"],
+        "step_id": "write",
+        "attempt": 1,
+        "revision": record["revision"],
+        "decision_id": "operator-decision-1",
+        "outcome": "completed",
+        "evidence_ref": "incident://test/child-observed",
+        "child_run_id": runs.starts[0][2],
+    }
+
+
+@pytest.mark.asyncio
+async def test_reconcile_completed_child_is_durable_and_never_repeats_effect(plugin, monkeypatch):
+    _, actions, service, runs = plugin
+    payload = await lost_child_receipt(plugin, monkeypatch)
+    session = replace(context(runs), interaction="session")
+    receipt = await actions["reconcile"](payload, session)
+    assert receipt["status"] == "recoverable"
+    assert receipt == await actions["reconcile"](payload, session)
+    record = await asyncio.to_thread(service.store.get, "alice", payload["run_id"])
+    assert record["resolutions"][0]["actor"] == "alice"
+    assert record["resolutions"][0]["decided_at"] > 0
+    assert record["resolutions"][0]["evidence_ref"] == payload["evidence_ref"]
+    assert record["steps"][0]["output"] == {"echo": "write-once"}
+    await actions["recover"]({"run_id": payload["run_id"]}, session)
+    final = await done(plugin, payload["run_id"])
+    assert final["status"] == "completed", final
+    assert final["result"] == {"echo": "write-once"}
+    assert len(runs.starts) == 1
+
+
+@pytest.mark.asyncio
+async def test_reconcile_requires_session_owner_and_exact_revision(plugin, monkeypatch):
+    _, actions, service, runs = plugin
+    payload = await lost_child_receipt(plugin, monkeypatch)
+    original = await asyncio.to_thread(service.store.get, "alice", payload["run_id"])
+    for invalid_context in (context(runs), replace(context(runs, "bob"), interaction="session"), replace(context(runs), interaction="session", principal=ExtensionPrincipal("alice", is_internal=True))):
+        with pytest.raises((ValueError, AgentRunError)):
+            await actions["reconcile"](payload, invalid_context)
+    session = replace(context(runs), interaction="session")
+    runs.runs["unrelated"] = AgentRun("another-thread", "unrelated", "success")
+    for mutation in ({"revision": payload["revision"] - 1}, {"attempt": 2}, {"child_run_id": "unrelated"}):
+        with pytest.raises((ValueError, AgentRunError)):
+            await actions["reconcile"]({**payload, **mutation}, session)
+    assert original == await asyncio.to_thread(service.store.get, "alice", payload["run_id"])
+    runs.denied = True
+    with pytest.raises(AgentRunError):
+        await actions["reconcile"](payload, session)
+    assert original == await asyncio.to_thread(service.store.get, "alice", payload["run_id"])
+
+
+@pytest.mark.asyncio
+async def test_reconcile_unknown_blocks_and_safe_retry_uses_new_attempt(plugin, monkeypatch):
+    _, actions, service, runs = plugin
+    payload = await lost_child_receipt(plugin, monkeypatch)
+    session = replace(context(runs), interaction="session")
+    unknown = {**payload, "outcome": "unknown"}
+    receipt = await actions["reconcile"](unknown, session)
+    assert receipt["status"] == "needs_reconciliation"
+    with pytest.raises(ValueError):
+        await actions["recover"]({"run_id": payload["run_id"]}, session)
+    with pytest.raises(ValueError):
+        await actions["delete"]({"run_id": payload["run_id"]}, session)
+    with pytest.raises(ValueError):
+        await actions["reconcile"](payload, session)  # same decision ID, changed outcome
+    old = copy.deepcopy(runs.starts[0])
+    retried = await actions["reconcile"]({**payload, "revision": receipt["revision"], "decision_id": "operator-decision-2", "outcome": "compensated"}, session)
+    assert retried["status"] == "recoverable"
+    await actions["recover"]({"run_id": payload["run_id"]}, session)
+    assert (await done(plugin, payload["run_id"]))["status"] == "completed"
+    assert len(runs.starts) == 2
+    assert runs.starts[1][0] != old[0] and runs.starts[1][2] != old[2]
+    assert runs.starts[1][1]["messages"][0]["id"] != old[1]["messages"][0]["id"]
+    record = await asyncio.to_thread(service.store.get, "alice", payload["run_id"])
+    assert record["steps"][0]["attempt"] == 2
+    assert len(record["attempt_history"]) == 1
+
+
+def test_exhausted_workflow_stays_blocked_until_other_attempts_are_resolved(plugin):
+    from deerflow_extension_workflows.reconciliation import apply_decision
+
+    failed = {"step_id": "first", "attempt": 1, "status": "needs_reconciliation"}
+    sibling = {"step_id": "second", "attempt": 1, "status": "running", "run_id": "child"}
+    request = {"id": 1, "type": "agent", "payload": {"stepId": "first"}}
+    record = {
+        "id": "workflow",
+        "status": "needs_reconciliation",
+        "revision": 1,
+        "steps": [failed, sibling],
+        "journal": [{"frame": {"messages": [request], "outcome": None}, "responses": None}],
+    }
+    decision = {"step_id": "first", "attempt": 1, "revision": 1, "decision_id": "first", "outcome": "no_effect", "evidence_ref": "incident://first"}
+    first = apply_decision(record, decision, {"run_id": "first-child", "child_status": "error"}, actor="alice", now=0, max_calls=2)
+    assert first["status"] == "needs_reconciliation"
+    assert sibling["status"] == "running"
+    assert failed["attempt"] == 1
+
+    record["revision"] = first["revision"]
+    second = {**decision, "revision": first["revision"], "step_id": "second", "decision_id": "second", "outcome": "completed"}
+    receipt = apply_decision(record, second, {"status": "completed", "run_id": "child", "output": "verified"}, actor="alice", now=1, max_calls=2)
+    assert receipt["status"] == "failed"
+    assert sibling["output"] == "verified"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["active", "advanced", "missing", "interrupt", "proof", "run_marker_only", "conflicting_stamp", "different_key"])
+async def test_reconcile_never_commits_unverified_result(plugin, monkeypatch, invalid):
+    _, actions, service, runs = plugin
+    payload = await lost_child_receipt(plugin, monkeypatch)
+    original = await asyncio.to_thread(service.store.get, "alice", payload["run_id"])
+    row = original["steps"][0]
+    if invalid == "active":
+        runs.runs[payload["child_run_id"]] = AgentRun(row["thread_id"], payload["child_run_id"], "running")
+    elif invalid == "advanced":
+        runs.threads[row["thread_id"]]["values"]["messages"].append({"role": "user", "content": "later turn"})
+    elif invalid == "missing":
+        runs.threads[row["thread_id"]]["values"]["messages"] = []
+    elif invalid == "interrupt":
+        runs.threads[row["thread_id"]]["interrupts"] = [{"value": "pending input"}]
+    elif invalid == "run_marker_only":
+        message = runs.threads[row["thread_id"]]["values"]["messages"][0]
+        message.update(id="unrelated-input", additional_kwargs={"run_id": payload["child_run_id"]})
+    elif invalid == "conflicting_stamp":
+        runs.threads[row["thread_id"]]["values"]["messages"][0]["additional_kwargs"] = {"run_id": "other-admission"}
+    elif invalid == "different_key":
+        runs.identities[(row["thread_id"], payload["child_run_id"])] = "different-admission"
+    else:
+
+        async def wrong_proof(**kwargs):
+            return {"source": "host_assembly", "thread_id": row["thread_id"], "run_id": "wrong-run", "version": "wrong"}
+
+        monkeypatch.setattr(runs, "configuration_evidence", wrong_proof)
+    with pytest.raises((ValueError, AgentRunError)):
+        await actions["reconcile"](payload, replace(context(runs), interaction="session"))
+    assert original == await asyncio.to_thread(service.store.get, "alice", payload["run_id"])
+    assert len(runs.starts) == 1
+
+
+@pytest.mark.asyncio
+async def test_reconcile_pre_admission_failure_allows_one_explicit_retry(plugin, monkeypatch):
+    _, actions, service, runs = plugin
+    create = runs.create_thread
+    attempted = []
+
+    async def unavailable(**kwargs):
+        attempted.append(kwargs["thread_id"])
+        raise AgentRunError(503, "Thread creation unavailable before admission")
+
+    monkeypatch.setattr(runs, "create_thread", unavailable)
+    run_id = (await launch(plugin, "return (await agent({stepId:'write',agentRef:'lead_agent',task:1})).output;"))["run_id"]
+    assert (await done(plugin, run_id))["status"] == "needs_reconciliation"
+    assert len(attempted) == 1 and not runs.starts
+    monkeypatch.setattr(runs, "create_thread", create)
+    record = await asyncio.to_thread(service.store.get, "alice", run_id)
+    payload = {"run_id": run_id, "step_id": "write", "attempt": 1, "revision": record["revision"], "decision_id": "no-admission", "outcome": "no_effect", "evidence_ref": "incident://no-dispatch"}
+    session = replace(context(runs), interaction="session")
+    assert (await actions["reconcile"](payload, session))["status"] == "recoverable"
+    assert not runs.starts
+    await actions["recover"]({"run_id": run_id}, session)
+    assert (await done(plugin, run_id))["status"] == "completed"
+    assert len(runs.starts) == 1 and runs.starts[0][0] != attempted[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["no_effect", "compensated"])
+async def test_reconcile_safe_retry_of_terminal_interrupted_graph(plugin, monkeypatch, outcome):
+    _, actions, service, runs = plugin
+    payload = await lost_child_receipt(plugin, monkeypatch)
+    row = (await asyncio.to_thread(service.store.get, "alice", payload["run_id"]))["steps"][0]
+    runs.runs[payload["child_run_id"]] = AgentRun(row["thread_id"], payload["child_run_id"], "interrupted")
+    runs.threads[row["thread_id"]]["next"] = ["suspended"]
+    runs.threads[row["thread_id"]]["interrupts"] = [{"value": "old suspended graph"}]
+    session = replace(context(runs), interaction="session")
+    assert (await actions["reconcile"]({**payload, "outcome": outcome}, session))["status"] == "recoverable"
+    await actions["recover"]({"run_id": payload["run_id"]}, session)
+    assert (await done(plugin, payload["run_id"]))["status"] == "completed"
+    assert len(runs.starts) == 2 and runs.starts[0][0] != runs.starts[1][0]
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_requires_manual_recovery_despite_prior_unattended_grant(plugin, monkeypatch):
+    from types import SimpleNamespace
+
+    _, actions, service, runs = plugin
+    payload = await lost_child_receipt(plugin, monkeypatch, unattended=True)
+    session = replace(context(runs), interaction="session")
+    await actions["reconcile"]({**payload, "outcome": "compensated"}, session)
+    restorer = Restorer(runs)
+    await service.stop()
+    await service.start(SimpleNamespace(agent_runs_restore=restorer))
+    await asyncio.wait_for(service.recovery_scan, 5)
+    assert not restorer.calls and len(runs.starts) == 1
+    record = await asyncio.to_thread(service.store.get, "alice", payload["run_id"])
+    assert record["reconciliation_pending_recovery"] is True
+    assert record["grant"]["revoked"] is False
+    assert record["status"] == "recoverable"
+    await actions["recover"]({"run_id": payload["run_id"]}, session)
+    assert (await done(plugin, payload["run_id"]))["status"] == "completed"
+    assert len(runs.starts) == 2
+
+
+@pytest.mark.asyncio
+async def test_reconcile_exhausted_budget_still_requires_identified_child(plugin, monkeypatch):
+    _, actions, service, runs = plugin
+    service.config["max_calls"] = 1
+    payload = await lost_child_receipt(plugin, monkeypatch)
+    session = replace(context(runs), interaction="session")
+    original = await asyncio.to_thread(service.store.get, "alice", payload["run_id"])
+    unidentified = {k: v for k, v in payload.items() if k != "child_run_id"}
+    with pytest.raises(ValueError, match="Identify and observe"):
+        await actions["reconcile"]({**unidentified, "outcome": "no_effect"}, session)
+    assert original == await asyncio.to_thread(service.store.get, "alice", payload["run_id"])
+
+    decision = {**payload, "outcome": "compensated"}
+    receipt = await actions["reconcile"](decision, session)
+    assert receipt["status"] == "failed"
+    assert receipt == await actions["reconcile"](decision, session)
+    resolved = await asyncio.to_thread(service.store.get, "alice", payload["run_id"])
+    assert resolved["steps"][0]["attempt"] == 1
+    assert len(runs.starts) == 1
+
+
+@pytest.mark.asyncio
+async def test_reconciled_parallel_child_reuses_sibling_and_still_requires_output_approval(plugin, monkeypatch):
+    _, actions, service, runs = plugin
+    start = runs.start
+
+    async def lose_second(**kwargs):
+        child = await start(**kwargs)
+        if json.loads(kwargs["input"]["messages"][0]["content"]) == "uncertain":
+            await runs.wait(thread_id=child.thread_id, run_id=child.run_id)
+            async with asyncio.timeout(5):
+                while not any(s["step_id"] == "a" and s["status"] == "completed" for s in next(iter(service.entries.values()))["record"]["steps"]):
+                    await asyncio.sleep(0)
+            raise AgentRunError(503, "Lost second child receipt")
+        return child
+
+    monkeypatch.setattr(runs, "start", lose_second)
+    script = (
+        "const r=await parallel([()=>agent({stepId:'a',agentRef:'lead_agent',task:'retained'}),()=>agent({stepId:'b',agentRef:'reviewer',task:'uncertain'})]); "
+        "await humanCheckpoint({stepId:'review',sourceStepId:'a',artifactVersion:r[0].artifactVersion}); return r.map(x=>x.output);"
+    )
+    run_id = (await launch(plugin, script))["run_id"]
+    assert (await done(plugin, run_id))["status"] == "needs_reconciliation"
+    monkeypatch.setattr(runs, "start", start)
+    record = await asyncio.to_thread(service.store.get, "alice", run_id)
+    sibling = next(s for s in record["steps"] if s["step_id"] == "a")
+    child_id = next(call[2] for call in runs.starts if json.loads(call[1]["messages"][0]["content"]) == "uncertain")
+    payload = {"run_id": run_id, "step_id": "b", "attempt": 1, "revision": record["revision"], "decision_id": "parallel-completed", "outcome": "completed", "evidence_ref": "incident://parallel/verified", "child_run_id": child_id}
+    session = replace(context(runs), interaction="session")
+    receipt = await actions["reconcile"](payload, session)
+    await actions["recover"]({"run_id": run_id}, session)
+    paused = await waiting(plugin, run_id, "waiting_approval")
+    assert len(runs.starts) == 2
+    assert paused["checkpoints"][0]["status"] == "pending"
+    assert paused["checkpoints"][0]["artifact_version"] == sibling["artifact_version"]
+    assert await actions["reconcile"](payload, session) == receipt
+    await actions["decide"]({"run_id": run_id, "step_id": "review", "attempt": 1, "artifact_version": sibling["artifact_version"], "decision": "approve"}, session)
+    assert (await done(plugin, run_id))["status"] == "completed"
+    assert len(runs.starts) == 2
+
+
+@pytest.mark.asyncio
+async def test_disconnected_reconciliation_commits_once_and_survives_restart(plugin, monkeypatch):
+    import threading
+
+    _, actions, service, runs = plugin
+    payload = await lost_child_receipt(plugin, monkeypatch)
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    original = service.store.reconcile
+
+    def delayed_commit(*args):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(10)
+        return original(*args)
+
+    monkeypatch.setattr(service.store, "reconcile", delayed_commit)
+    session = replace(context(runs), interaction="session")
+    caller = asyncio.create_task(actions["reconcile"](payload, session))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert service.write_lock.locked()
+    finally:
+        release.set()
+        await asyncio.gather(caller, *list(service.admissions), return_exceptions=True)
+    await service.stop()
+    await service.start(None)
+    receipt = await actions["reconcile"](payload, session)
+    assert receipt["status"] == "recoverable"
+    record = await asyncio.to_thread(service.store.get, "alice", payload["run_id"])
+    assert len(record["resolutions"]) == 1
+    await actions["recover"]({"run_id": payload["run_id"]}, session)
+    assert (await done(plugin, payload["run_id"]))["status"] == "completed"
+    assert len(runs.starts) == 1
+
+
+@pytest.mark.asyncio
+async def test_reconcile_real_gateway_capability_rechecks_revocation_before_commit(plugin, gateway_runtime, host, tmp_path):
+    """Real host admission, HTTP reconciliation, and live account guards."""
+    from deerflow_extension_api.agent_runs import AGENT_RUNS_RESOLVER_KEY
+    from deerflow_extension_api.auth import EXTENSION_PRINCIPAL_RESOLVER_KEY
+    from httpx import ASGITransport, AsyncClient
+
+    from app.gateway.routers.plugins import router
+
+    loaded, actions, service, _ = plugin
+    bound, state, request, _, _ = gateway_runtime
+    bound = bound.for_plugin("community.workflows")
+    _, _, load_user = host
+    owner = str(request.state.user.id)
+    # Host assembly imports on mounted development volumes are outside the
+    # extension's fast fake-child fixture; this test uses a realistic allowance.
+    service.config.update(timeout_seconds=60, admission_timeout_seconds=30)
+    writes = tmp_path / "gateway-external-write.txt"
+
+    async def external_write(prompt, runtime):
+        await asyncio.to_thread(writes.write_text, "committed", encoding="utf-8")
+
+    state.present_worker_report = external_write
+
+    class LostReceipt:
+        child = None
+        revoke_on_evidence = False
+
+        def __getattr__(self, name):
+            return getattr(bound, name)
+
+        async def start(self, **kwargs):
+            self.child = await bound.start(**kwargs)
+            assert (await bound.wait(thread_id=self.child.thread_id, run_id=self.child.run_id, timeout=25)).status == "success"
+            raise AgentRunError(503, "Lost receipt after real Gateway admission")
+
+        async def configuration_evidence(self, **kwargs):
+            result = await bound.configuration_evidence(**kwargs)
+            if self.revoke_on_evidence:
+                load_user.return_value = request.state.user.model_copy(update={"disabled": True})
+            return result
+
+    capability = LostReceipt()
+    session = ActionContext(ExtensionPrincipal(owner), {"enabled": True}, agent_runs=capability, interaction="session")
+    run_id = (await actions["launch"]({"request_id": "real-reconcile", "script": "return (await agent({stepId:'write',agentRef:'lead_agent',task:'synthetic-external-write'})).output;", "args": {}}, session))["run_id"]
+    await asyncio.wait_for(service.wait_idle(run_id), 40)
+    record = await asyncio.to_thread(service.store.get, owner, run_id)
+    assert record["status"] == "needs_reconciliation", record
+    assert await asyncio.to_thread(writes.read_text, encoding="utf-8") == "committed"
+    payload = {
+        "run_id": run_id,
+        "step_id": "write",
+        "attempt": 1,
+        "revision": record["revision"],
+        "decision_id": "real-host-evidence",
+        "outcome": "completed",
+        "evidence_ref": "incident://gateway/observed",
+        "child_run_id": capability.child.run_id,
+    }
+    capability.revoke_on_evidence = True
+    try:
+        with pytest.raises(AgentRunError, match="revoked"):
+            await actions["reconcile"](payload, session)
+        assert record == await asyncio.to_thread(service.store.get, owner, run_id)
+    finally:
+        load_user.return_value = request.state.user
+        capability.revoke_on_evidence = False
+    app = request.app
+    app.include_router(router)
+    state.extensions = loaded
+    setattr(state, AGENT_RUNS_RESOLVER_KEY, state.agent_runs_host.bind)
+    setattr(state, EXTENSION_PRINCIPAL_RESOLVER_KEY, lambda _: session.principal)
+
+    async def authenticated(scope, receive, send):
+        await app({**scope, "state": dict(request.scope["state"])}, receive, send)
+
+    async with AsyncClient(transport=ASGITransport(app=authenticated), base_url="http://gateway") as client:
+        response = await client.post("/api/plugins/community.workflows/actions/reconcile", json=payload)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "recoverable"
+    await actions["recover"]({"run_id": run_id}, session)
+    await asyncio.wait_for(service.wait_idle(run_id), 15)
+    assert (await actions["get"]({"run_id": run_id}, session))["status"] == "completed"
 
 
 @pytest.mark.asyncio
