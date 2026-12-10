@@ -289,6 +289,10 @@ class DeerFlowClient:
                 retries/recovery are exhausted (and raise
                 ``LLMCircuitBreakerOpenError`` when the circuit breaker is
                 open) instead of returning a synthetic fallback ``AIMessage``.
+                Applies to the lead agent's middleware chain only
+                (``build_middlewares`` -> ``build_lead_runtime_middlewares``);
+                delegated subagents (``build_subagent_runtime_middlewares``)
+                keep the default fallback behavior.
         """
         if config_path is not None:
             reload_app_config(config_path)

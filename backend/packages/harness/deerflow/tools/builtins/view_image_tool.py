@@ -171,6 +171,7 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
         _reject_path_traversal,
         get_thread_data,
         is_custom_mount_virtual_path,
+        is_local_sandbox,
         resolve_and_validate_custom_mount_path,
         resolve_and_validate_user_data_path,
         validate_local_tool_path,
@@ -199,21 +200,24 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
             return Command(
                 update={"messages": [ToolMessage(f"Error: {str(e)}", tool_call_id=tool_call_id)]},
             )
-    elif is_custom_mount_virtual_path(image_path, require_host_exists=True):
-        try:
-            validate_local_tool_path(image_path, thread_data, read_only=True)
-            actual_path = resolve_and_validate_custom_mount_path(image_path)
-        except (PermissionError, SandboxRuntimeError) as e:
-            return Command(
-                update={"messages": [ToolMessage(f"Error: {str(e)}", tool_call_id=tool_call_id)]},
-            )
-    else:
-        allow_remote_mount = False
-        if sandbox_id and is_custom_mount_virtual_path(image_path, require_host_exists=False):
-            sandbox = get_sandbox_provider().get(sandbox_id)
-            sandbox_looked_up = True
-            allow_remote_mount = sandbox is not None and not isinstance(sandbox, LocalSandbox)
-        if not allow_remote_mount:
+    elif is_custom_mount_virtual_path(image_path, require_host_exists=False):
+        sandbox = get_sandbox_provider().get(sandbox_id) if sandbox_id else None
+        sandbox_looked_up = True
+        is_remote_sandbox = (sandbox is not None and not isinstance(sandbox, LocalSandbox)) or (sandbox is None and bool(sandbox_id) and not is_local_sandbox(runtime))
+        if is_remote_sandbox:
+            # Remote/container sandboxes own their own mount table and symlink
+            # namespace; keep custom-mount paths virtual instead of resolving
+            # them against the Gateway filesystem.
+            actual_path = ""
+        elif is_custom_mount_virtual_path(image_path, require_host_exists=True):
+            try:
+                validate_local_tool_path(image_path, thread_data, read_only=True)
+                actual_path = resolve_and_validate_custom_mount_path(image_path)
+            except (PermissionError, SandboxRuntimeError) as e:
+                return Command(
+                    update={"messages": [ToolMessage(f"Error: {str(e)}", tool_call_id=tool_call_id)]},
+                )
+        else:
             return Command(
                 update={
                     "messages": [
@@ -224,7 +228,17 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
                     ]
                 },
             )
-        actual_path = ""
+    else:
+        return Command(
+            update={
+                "messages": [
+                    ToolMessage(
+                        f"Error: Only image paths under {_ALLOWED_IMAGE_VIRTUAL_ROOTS_TEXT}, or configured custom mounts are allowed",
+                        tool_call_id=tool_call_id,
+                    )
+                ]
+            },
+        )
 
     image_suffix = Path(image_path).suffix.lower()
     expected_mime_type = _EXTENSION_TO_MIME.get(image_suffix)
@@ -281,6 +295,8 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
                 )
         image_size = len(image_data)
     else:
+        if not actual_path:
+            return _missing_image_result(image_path, tool_call_id)
         try:
             metadata = Path(actual_path).stat()
         except (FileNotFoundError, NotADirectoryError):

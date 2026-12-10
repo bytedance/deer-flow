@@ -428,6 +428,89 @@ def test_view_image_reads_custom_mount_via_remote_sandbox(tmp_path: Path, monkey
     assert viewed_image["actual_path"] == ""
 
 
+@pytest.mark.skipif(os.name == "nt", reason="symlink semantics differ on Windows")
+def test_view_image_keeps_remote_custom_mount_virtual_when_host_path_exists(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remote sandboxes must resolve custom-mount symlinks in the container namespace, not the Gateway host."""
+    from deerflow.config.sandbox_config import SandboxConfig, VolumeMountConfig
+
+    thread_data = _make_thread_data(tmp_path)
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    # Container-namespace symlink: valid inside the container (/mnt/media/original.png),
+    # but resolves outside media_dir on the Gateway host.
+    link_path = media_dir / "photo.png"
+    try:
+        link_path.symlink_to("/mnt/media/original.png")
+    except OSError as exc:
+        pytest.skip(f"symlink creation failed: {exc}")
+
+    mounts = [VolumeMountConfig(host_path=str(media_dir), container_path="/mnt/media", read_only=True)]
+    monkeypatch.setattr("deerflow.sandbox.tools._get_custom_mounts", lambda: mounts)
+    monkeypatch.setattr(
+        "deerflow.config.get_app_config",
+        lambda: SimpleNamespace(sandbox=SandboxConfig(use="deerflow.community.aio_sandbox:AioSandboxProvider", mounts=mounts)),
+    )
+
+    downloads: list[str] = []
+
+    class _RemoteSandbox:
+        def download_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
+            downloads.append(path)
+            return PNG_BYTES
+
+    remote = _RemoteSandbox()
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: SimpleNamespace(get=lambda sid: remote if sid == "remote-1" else None))
+
+    runtime = SimpleNamespace(
+        state={"thread_data": thread_data, "sandbox": {"sandbox_id": "remote-1"}},
+        context={"thread_id": "thread-1"},
+        config={},
+    )
+    result = view_image_tool.func(
+        runtime=runtime,
+        image_path="/mnt/media/photo.png",
+        tool_call_id="tc-remote-container-symlink",
+    )
+
+    assert _message_content(result) == "Successfully read image"
+    assert downloads == ["/mnt/media/photo.png"]
+    viewed_image = result.update["viewed_images"]["/mnt/media/photo.png"]
+    assert viewed_image["source_sandbox_id"] == "remote-1"
+    assert viewed_image["actual_path"] == ""
+
+
+def test_view_image_fails_closed_for_missing_remote_sandbox_custom_mount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When a remote sandbox handle is missing, custom mounts must not fall back to the Gateway host."""
+    from deerflow.config.sandbox_config import SandboxConfig, VolumeMountConfig
+
+    thread_data = _make_thread_data(tmp_path)
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    (media_dir / "photo.png").write_bytes(PNG_BYTES)
+
+    mounts = [VolumeMountConfig(host_path=str(media_dir), container_path="/mnt/media", read_only=True)]
+    monkeypatch.setattr("deerflow.sandbox.tools._get_custom_mounts", lambda: mounts)
+    monkeypatch.setattr(
+        "deerflow.config.get_app_config",
+        lambda: SimpleNamespace(sandbox=SandboxConfig(use="deerflow.community.aio_sandbox:AioSandboxProvider", mounts=mounts)),
+    )
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: SimpleNamespace(get=lambda sid: None))
+
+    runtime = SimpleNamespace(
+        state={"thread_data": thread_data, "sandbox": {"sandbox_id": "remote-missing"}},
+        context={"thread_id": "thread-1"},
+        config={},
+    )
+    result = view_image_tool.func(
+        runtime=runtime,
+        image_path="/mnt/media/photo.png",
+        tool_call_id="tc-remote-missing",
+    )
+
+    assert "Image file not found" in _message_content(result)
+    assert "viewed_images" not in result.update
+
+
 def test_view_image_rejects_custom_mount_dotdot_traversal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from deerflow.config.sandbox_config import VolumeMountConfig
 
