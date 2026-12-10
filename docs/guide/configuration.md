@@ -83,7 +83,8 @@ paces requests to help stay within provider request-per-minute limits.
 It is disabled by default; see the linked guide to enable it.
 Enabling it disables exposed SDK retries and the Claude and Codex adapters'
 internal retry loops so middleware retries pass through request admission again.
-Middleware retries also cover HTTP 529 overload responses.
+Middleware retries also cover HTTP 529 overload responses, and Anthropic
+`overloaded_error` or `api_error` events that arrive after the stream started.
 A warning identifies `retry_max_attempts` values overridden by admission.
 
 In `make setup`, **Google Gemini** uses the native Gemini SDK. Press Enter at
