@@ -506,6 +506,23 @@ LLM_PROVIDERS: list[LLMProvider] = [
         },
     ),
     LLMProvider(
+        name="vercel_ai_gateway",
+        display_name="Vercel AI Gateway",
+        description="Unified OpenAI-compatible gateway across 100+ models with zero markup",
+        use="langchain_openai:ChatOpenAI",
+        models=["anthropic/claude-sonnet-4.5", "openai/gpt-5", "google/gemini-2.5-pro", "deepseek/deepseek-r1"],
+        default_model="anthropic/claude-sonnet-4.5",
+        env_var="AI_GATEWAY_API_KEY",
+        package="langchain-openai",
+        extra_config={
+            "base_url": "https://ai-gateway.vercel.sh/v1",
+            "request_timeout": 600.0,
+            "max_retries": 2,
+            "max_tokens": 8192,
+            "temperature": 0.7,
+        },
+    ),
+    LLMProvider(
         name="openrouter",
         display_name="OpenRouter",
         description="OpenAI-compatible gateway with broad model catalog",
