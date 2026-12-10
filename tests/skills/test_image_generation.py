@@ -158,6 +158,39 @@ def test_minimax_builds_payload_and_writes(monkeypatch, tmp_path):
     assert "Successfully generated image" in msg
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_prompt_file_with_and_without_bom_sends_clean_prompt(
+    monkeypatch, tmp_path, encoding
+):
+    """A prompt file saved by Windows PowerShell `Set-Content -Encoding UTF8`
+    carries a leading BOM. A plain `utf-8` read hands U+FEFF to the provider as
+    part of the prompt; `utf-8-sig` consumes it and leaves plain UTF-8 identical."""
+    monkeypatch.setenv("MINIMAX_API_KEY", "m")
+    raw = b"PNGBYTES"
+    captured = {}
+
+    def fake_post(url, headers=None, json=None, **kw):
+        captured["json"] = json
+        return FakeResp(
+            {
+                "data": [{"b64_json": base64.b64encode(raw).decode()}],
+                "base_resp": {"status_code": 0, "status_msg": "success"},
+            }
+        )
+
+    monkeypatch.setattr(img.requests, "post", fake_post)
+    prompt_file = tmp_path / "p.json"
+    prompt_file.write_text("a red apple", encoding=encoding)
+    out = tmp_path / "o.jpg"
+
+    msg = img.generate_image(str(prompt_file), [], str(out), "16:9")
+
+    assert out.read_bytes() == raw
+    assert captured["json"]["prompt"] == "a red apple"
+    assert "\ufeff" not in captured["json"]["prompt"]
+    assert "Successfully generated image" in msg
+
+
 def test_minimax_image_01_uses_legacy_endpoint(monkeypatch, tmp_path):
     monkeypatch.setenv("MINIMAX_API_KEY", "m")
     monkeypatch.setenv("MINIMAX_IMAGE_MODEL", "image-01")
