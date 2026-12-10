@@ -452,6 +452,24 @@ def _normalize_tool_call_ids(messages: list) -> list:
     return [rewritten.get(index, msg) for index, msg in enumerate(messages)]
 
 
+def _latest_compatible_issuer(
+    declarations: list[tuple[int, object]] | None,
+    result_name: object,
+) -> int | None:
+    """Return the latest turn whose call name can answer ``result_name``.
+
+    A reused id can name different tools in different turns. The result's name
+    then decides the turn; a missing name on either side cannot contradict, so
+    the latest declaration keeps the result.
+    """
+    if not declarations:
+        return None
+    for index, call_name in reversed(declarations):
+        if _names_can_pair(call_name, result_name):
+            return index
+    return declarations[-1][0]
+
+
 def _claim_result_from_owning_turn(
     queue: deque[tuple[int | None, ToolMessage]] | None,
     owner: int,
@@ -480,10 +498,11 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True) -> 
     name a call in several turns. ``cross_turn_reuse=True`` keeps the request
     path's FIFO contract: the earliest unclaimed result for an id fills the
     earliest call with that id, which is the only replay shape tested against
-    strict providers. ``cross_turn_reuse=False`` pairs a result with the latest
-    AI turn before it that declared the same id. A reused id names several
-    turns, and the latest declaring turn is the one that produced the result, so
-    it cannot fill an interrupted call from an earlier turn. An id declared by
+    strict providers. ``cross_turn_reuse=False`` pairs a result with the turn
+    before it that declared the same id. When a reused id names different tools
+    in different turns, the result's tool name decides between them; otherwise
+    the latest declaring turn is the one that produced the result, so the id
+    cannot fill an interrupted call from an earlier turn. An id declared by
     exactly one turn is unambiguous even when its result arrives after a later
     turn, and it stays with that call. The summarizer passes ``False`` because
     moving a reused id's output under an earlier call would misattribute it in
@@ -499,20 +518,23 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True) -> 
     # before it that declared the same tool-call id. A result can arrive after
     # a later AI turn (call_1 -> user message -> call_2 -> result_1 ->
     # result_2) while still naming exactly one issuing turn. A reused id names
-    # several turns, and the latest declaring turn is the one that produced the
-    # result. The request path only consults this in strict mode; the summary
-    # path uses it to refuse attribution across a reused id.
+    # several turns; when those turns call different tools, the result's name
+    # decides, and otherwise the latest declaring turn produced it. The request
+    # path only consults this in strict mode; the summary path uses it to
+    # refuse attribution across a reused id.
     tool_messages_by_id: dict[str, deque[tuple[int | None, ToolMessage]]] = defaultdict(deque)
-    last_issuer_by_id: dict[str, int] = {}
+    declarations_by_id: dict[str, list[tuple[int, object]]] = defaultdict(list)
     for index, msg in enumerate(normalized):
         if getattr(msg, "type", None) == "ai":
             for tool_call in message_tool_calls(msg):
                 tc_id = tool_call.get("id")
                 if tc_id:
-                    last_issuer_by_id[tc_id] = index
+                    declared_name = None if tool_call.get("invalid_tool_name") else tool_call.get("name")
+                    declarations_by_id[tc_id].append((index, declared_name))
             continue
         if isinstance(msg, ToolMessage):
-            tool_messages_by_id[msg.tool_call_id].append((last_issuer_by_id.get(msg.tool_call_id), msg))
+            owner = _latest_compatible_issuer(declarations_by_id.get(msg.tool_call_id), msg.name)
+            tool_messages_by_id[msg.tool_call_id].append((owner, msg))
 
     tool_call_ids: set[str] = set()
     for msg in normalized:

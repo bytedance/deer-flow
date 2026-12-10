@@ -1065,6 +1065,35 @@ async def test_compaction_keeps_a_result_that_arrived_after_a_later_turn(asynchr
     assert prompt.index("b.txt") < prompt.index("B_FILE_BODY")
 
 
+def test_compaction_matches_a_late_result_to_the_turn_with_its_tool_name() -> None:
+    """A reused id can name different tools in different turns.
+
+    Both turns use ``call_0``, but the late results carry the tool name that
+    issued them: the bash output belongs to the first turn and the read result
+    to the second. The name decides, so neither call is marked interrupted.
+    """
+    middleware = _middleware()
+    messages = [
+        HumanMessage(content="first request", id="first"),
+        AIMessage(content="running bash", id="plan-1", tool_calls=[{"id": "call_0", "name": "bash", "args": {"command": "ls"}}]),
+        HumanMessage(content="second request", id="second"),
+        AIMessage(content="reading a", id="plan-2", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "a.txt"}}]),
+        ToolMessage(content="BASH_OUTPUT", tool_call_id="call_0", name="bash", id="result-1"),
+        ToolMessage(content="A_FILE_BODY", tool_call_id="call_0", name="read_file", id="result-2"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    assert "[Tool call was interrupted and did not return a result.]" not in prompt
+    assert prompt.count("BASH_OUTPUT") == 1
+    assert prompt.count("A_FILE_BODY") == 1
+    assert prompt.index("BASH_OUTPUT") < prompt.index("second request")
+    assert prompt.index("a.txt") < prompt.index("A_FILE_BODY")
+
+
 def test_cutoff_on_an_untraceable_result_still_summarizes_coherently() -> None:
     """When the size cutoff lands on a ToolMessage, the base-class search retreats
     to the issuing AIMessage only if the ids match. A result whose call it cannot
