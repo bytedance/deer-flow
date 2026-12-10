@@ -306,6 +306,67 @@ async def test_redis_run_reconnect_after_cleanup_reports_gap(cleanup_bridge, end
         await manager.shutdown()
 
 
+class _CleanupAfterExistsBridge:
+    """Proxy that deletes the stream right after the Gateway's first existence check."""
+
+    def __init__(self, bridge):
+        self._bridge = bridge
+        self.exists_calls = 0
+
+    def __getattr__(self, name):
+        return getattr(self._bridge, name)
+
+    async def stream_exists(self, run_id):
+        self.exists_calls += 1
+        exists = await self._bridge.stream_exists(run_id)
+        if self.exists_calls == 1:
+            await self._bridge.cleanup(run_id)
+        return exists
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cleanup_bridge", BACKENDS, indirect=True)
+@pytest.mark.parametrize("endpoint", ["join", "stream"])
+@pytest.mark.parametrize("with_cursor", [True, False])
+async def test_cleanup_between_existence_check_and_first_read(cleanup_bridge, endpoint, with_cursor):
+    bridge = cleanup_bridge
+    manager = RunManager()
+    record = await manager.create("cleanup-gap-thread")
+    run_id = record.run_id
+    path = f"/api/threads/{record.thread_id}/runs/{run_id}/{endpoint}"
+    try:
+        await bridge.publish(run_id, "messages", "first")
+        subscription = bridge.subscribe(run_id)
+        try:
+            cursor = (await anext(subscription)).id
+        finally:
+            await subscription.aclose()
+        await bridge.publish(run_id, "messages", "second")
+        await manager.set_status(run_id, RunStatus.success)
+        await bridge.publish_end(run_id)
+
+        racing = _CleanupAfterExistsBridge(bridge)
+        app = make_authed_test_app()
+        app.include_router(thread_runs.router)
+        app.state.run_manager = manager
+        app.state.stream_bridge = racing
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            with anyio.fail_after(2):
+                response = await client.get(path, headers={"Last-Event-ID": cursor} if with_cursor else {})
+        assert response.status_code == 200
+        assert racing.exists_calls >= 2
+        events = [line for line in response.text.splitlines() if line.startswith("event: ")]
+        if with_cursor:
+            assert events == ["event: gap"]
+            data = next(line.removeprefix("data: ") for line in response.text.splitlines() if line.startswith("data: "))
+            assert json.loads(data)["requested_event_id"] == cursor
+        else:
+            assert events == ["event: end"]
+    finally:
+        await bridge.cleanup(run_id)
+        await manager.shutdown()
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("store_only", [False, True])
 async def test_wait_completes_when_gap_has_no_retained_tail(store_only):
