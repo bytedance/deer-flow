@@ -37,6 +37,7 @@ from deerflow.config.paths import Paths
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+from deerflow.sandbox.read_failure import ReadFailureText
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Fakes for the e2b SDK
@@ -4217,7 +4218,10 @@ def test_read_file_returns_error_for_missing_file():
     client = FakeClient(files=FakeFilesAPI())
     sb = _make_sandbox(client, sandbox_id="sb-read-missing")
 
-    assert sb.read_file("/mnt/user-data/workspace/missing.txt").startswith("Error:")
+    content = sb.read_file("/mnt/user-data/workspace/missing.txt")
+
+    assert content.startswith("Error:")
+    assert isinstance(content, ReadFailureText)
 
 
 def _outputs_dir(tmp_path):

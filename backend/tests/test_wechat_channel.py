@@ -687,6 +687,7 @@ class TestWechatAllowedUsers:
                     "message_type": 1,
                     "from_user_id": "wxid-stranger",
                     "context_token": "ctx-connect",
+                    "msg_id": "wx-message",
                     "item_list": [{"type": 1, "text_item": {"text": "/connect one-time-fixture"}}],
                 }
             )
@@ -694,6 +695,7 @@ class TestWechatAllowedUsers:
             channel._bind_connection_from_connect_code.assert_awaited_once_with(
                 chat_id="wxid-stranger",
                 context_token="ctx-connect",
+                message_id="wx-message",
                 code="one-time-fixture",
             )
             channel._extract_inbound_files.assert_not_awaited()

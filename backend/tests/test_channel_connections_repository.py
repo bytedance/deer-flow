@@ -414,17 +414,21 @@ class TestChannelConnectionRepository:
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
-    async def test_failed_confirmation_rolls_back_the_code_and_ownership_transfer(self, repo):
+    @pytest.mark.parametrize(("provider", "workspace_id"), [("slack", "T1"), ("feishu", "oc_group")])
+    async def test_failed_confirmation_rolls_back_the_code_and_ownership_transfer(self, repo, provider, workspace_id):
         from deerflow.persistence.engine import get_engine
 
         now = datetime.now(UTC)
         expires_at = now + timedelta(minutes=5)
-        identity = {"provider": "slack", "external_account_id": "U1", "workspace_id": "T1"}
-        await repo.create_oauth_state(owner_user_id="alice", provider="slack", state="first", expires_at=expires_at)
+        identity = {"provider": provider, "external_account_id": "U1", "workspace_id": workspace_id}
+        await repo.create_oauth_state(owner_user_id="alice", provider=provider, state="first", expires_at=expires_at)
         alice = await repo.confirm_binding(**identity, state="first", platform_event_id="message-1")
         assert alice is not None
         await repo.store_credentials(alice.connection_id, access_token="previous-credential")
-        await repo.create_oauth_state(owner_user_id="bob", provider="slack", state="transfer", expires_at=expires_at)
+        display_metadata = {"notification_group_name": "Release team"} if provider == "feishu" else {}
+        await repo.create_oauth_state(owner_user_id="bob", provider=provider, state="transfer", expires_at=expires_at, metadata=display_metadata)
+        assert await repo.get_pending_binding_metadata(provider=provider, state="transfer") == display_metadata
+        assert await repo.get_pending_binding_metadata(provider="discord", state="transfer") is None
         failure_count = 0
 
         def fail_connection_insert(_conn, _cursor, statement, _parameters, _context, _many):
@@ -441,19 +445,21 @@ class TestChannelConnectionRepository:
         finally:
             event.remove(engine, "before_cursor_execute", fail_connection_insert)
         assert failure_count == 1
-        assert await repo.count_oauth_states(owner_user_id="bob", provider="slack", active_only=True) == 1
+        assert await repo.get_pending_binding_metadata(provider=provider, state="transfer") == display_metadata
+        assert await repo.count_oauth_states(owner_user_id="bob", provider=provider, active_only=True) == 1
         assert await repo.list_connections("bob") == []
         assert (await repo.list_connections("alice"))[0]["status"] == "connected"
         assert (await repo.get_credentials(alice.connection_id))["access_token"] == "previous-credential"
-        assert await repo.get_binding_connection_id(owner_user_id="alice", provider="slack", attempt_id=repo.hash_state("first")) == alice.connection_id
-        assert await repo.get_binding_connection_id(owner_user_id="bob", provider="slack", attempt_id=repo.hash_state("transfer")) is None
+        assert await repo.get_binding_connection_id(owner_user_id="alice", provider=provider, attempt_id=repo.hash_state("first")) == alice.connection_id
+        assert await repo.get_binding_connection_id(owner_user_id="bob", provider=provider, attempt_id=repo.hash_state("transfer")) is None
 
         bob = await repo.confirm_binding(**identity, state="transfer", platform_event_id="message-2")
         assert bob is not None and bob.owner_user_id == "bob" and not bob.replayed
-        assert await repo.count_oauth_states(owner_user_id="bob", provider="slack", active_only=True) == 0
+        assert await repo.get_pending_binding_metadata(provider=provider, state="transfer") is None
+        assert await repo.count_oauth_states(owner_user_id="bob", provider=provider, active_only=True) == 0
         assert (await repo.list_connections("alice"))[0]["status"] == "revoked"
         assert await repo.get_credentials(alice.connection_id) is None
-        assert await repo.get_binding_connection_id(owner_user_id="bob", provider="slack", attempt_id=repo.hash_state("transfer")) == bob.connection_id
+        assert await repo.get_binding_connection_id(owner_user_id="bob", provider=provider, attempt_id=repo.hash_state("transfer")) == bob.connection_id
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
@@ -510,6 +516,21 @@ class TestChannelConnectionRepository:
         await repo.create_oauth_state(owner_user_id="bob", provider="slack", state="unused", expires_at=expires_at)
         for code, event_id in [("first", "reply-1"), ("unused", "reply-4")]:
             assert await peer.confirm_binding(**identity, state=code, platform_event_id=event_id, now=expires_at + timedelta(seconds=1)) is None
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+    async def test_confirmation_reuses_a_legacy_connection_without_workspace(self, repo):
+        identity = {"provider": "discord", "external_account_id": "user-1", "workspace_id": None}
+        existing = await repo.upsert_connection(owner_user_id="alice", **identity)
+        await repo.create_oauth_state(owner_user_id="alice", provider="discord", state="code", expires_at=datetime.now(UTC) + timedelta(minutes=5))
+
+        confirmed = await repo.confirm_binding(**identity, state="code", platform_event_id="message-1")
+        assert confirmed is not None and confirmed.connection_id == existing["id"] and not confirmed.replayed
+        replayed = await repo.confirm_binding(**{**identity, "workspace_id": ""}, state="code", platform_event_id="message-1")
+        assert replayed is not None and replayed.connection_id == existing["id"] and replayed.replayed
+        [row] = await repo.list_connections("alice")
+        assert row["workspace_id"] is None
+        assert await repo.get_binding_connection_id(owner_user_id="alice", provider="discord", attempt_id=repo.hash_state("code")) == existing["id"]
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)

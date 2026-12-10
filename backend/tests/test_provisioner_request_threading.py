@@ -27,6 +27,32 @@ from kubernetes.client.rest import ApiException
 from support.shell import find_script_bash
 
 
+@pytest.mark.parametrize(
+    ("phase", "container", "reason", "alive"),
+    [
+        ("Running", "sandbox", "CrashLoopBackOff", False),
+        ("Running", "sandbox", "ContainerCreating", True),
+        ("Running", "sidecar", "CrashLoopBackOff", True),
+        ("Unknown", "sandbox", "CrashLoopBackOff", None),
+    ],
+)
+def test_provisioner_reports_crash_loop_for_named_sandbox_container(monkeypatch, provisioner_module, phase, container, reason, alive):
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+
+    core = MagicMock()
+    status = SimpleNamespace(name=container, state=SimpleNamespace(waiting=SimpleNamespace(reason=reason)))
+    core.read_namespaced_pod.return_value = SimpleNamespace(
+        metadata=SimpleNamespace(uid="pod-generation"),
+        status=SimpleNamespace(phase=phase, container_statuses=[status]),
+    )
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda _id: "http://sandbox.test")
+    provisioner_result = provisioner_module.get_sandbox("test")
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: SimpleNamespace(status_code=200, ok=True, json=provisioner_result.model_dump))
+
+    assert RemoteSandboxBackend("http://provisioner.test")._provisioner_is_alive("test") is alive
+
+
 def test_presence_checks_pod_without_requiring_service_or_access_url(monkeypatch, provisioner_module):
     core = MagicMock()
     core.read_namespaced_pod.return_value = SimpleNamespace(metadata=SimpleNamespace(uid="pod-generation"), status=SimpleNamespace(phase="Pending"))
@@ -37,6 +63,38 @@ def test_presence_checks_pod_without_requiring_service_or_access_url(monkeypatch
     assert provisioner_module.sandbox_presence("sandbox-id").model_dump() == {"sandbox_id": "sandbox-id", "exists": True, "container_id": "pod-generation"}
     access_url.assert_not_called()
     core.read_namespaced_pod.assert_called_once_with("sandbox-sandbox-id", provisioner_module.K8S_NAMESPACE)
+
+
+@pytest.mark.parametrize("service_owner", ["expected-pod", "another-pod", None])
+def test_recovery_delete_pins_pod_and_matching_service(monkeypatch, provisioner_module, service_owner):
+    core = MagicMock()
+    core.read_namespaced_pod.return_value.metadata.uid = "expected-pod"
+    core.read_namespaced_service.return_value.metadata = SimpleNamespace(
+        uid="service-uid",
+        resource_version="12",
+        annotations={"deer-flow/pod-uid": service_owner},
+    )
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+
+    assert provisioner_module.destroy_sandbox_generation("sandbox-id", "expected-pod")["ok"]
+    assert core.delete_namespaced_pod.call_args.kwargs["body"].preconditions.uid == "expected-pod"
+    if service_owner == "expected-pod":
+        preconditions = core.delete_namespaced_service.call_args.kwargs["body"].preconditions
+        assert (preconditions.uid, preconditions.resource_version) == ("service-uid", "12")
+    else:
+        core.delete_namespaced_service.assert_not_called()
+
+
+def test_recovery_delete_defers_on_a_changed_pod(monkeypatch, provisioner_module):
+    core = MagicMock()
+    core.read_namespaced_pod.return_value.metadata.uid = "another-pod"
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+
+    with pytest.raises(provisioner_module.HTTPException) as error:
+        provisioner_module.destroy_sandbox_generation("sandbox-id", "expected-pod")
+    assert error.value.status_code == 409
+    core.delete_namespaced_pod.assert_not_called()
+    core.delete_namespaced_service.assert_not_called()
 
 
 @pytest.mark.parametrize("status", [404, 403, 503])
@@ -1206,7 +1264,9 @@ async def test_quarantined_pod_cleanup_recovers_after_partial_delete(monkeypatch
     monkeypatch.setattr(provider_mod, "AioSandbox", MagicMock())
     monkeypatch.setattr(remote_mod, "user_should_see_legacy_skills", lambda _uid: False)
     original_read_pod = core.read_namespaced_pod
+    original_read_service = core.read_namespaced_service
     original_delete_pod = core.delete_namespaced_pod
+    original_delete_service = core.delete_namespaced_service
     deleted_under_fence = []
 
     def read_pod(*args):
@@ -1215,8 +1275,22 @@ async def test_quarantined_pod_cleanup_recovers_after_partial_delete(monkeypatch
             pod.metadata.uid = old_info.container_id
         return pod
 
-    def delete_pod(*args):
+    def read_service(*args):
+        service = original_read_service(*args)
+        service.metadata.uid = "service-uid"
+        service.metadata.resource_version = "1"
+        service.metadata.annotations = {"deer-flow/pod-uid": old_info.container_id}
+        return service
+
+    def delete_service(*args, body=None):
+        if body is not None:
+            assert body.preconditions.uid == "service-uid"
+        original_delete_service(*args)
+
+    def delete_pod(*args, body=None):
         deleted_under_fence.append((provider._ownership.owner(sid), sid in provider._local_teardown))
+        if body is not None:
+            assert body.preconditions.uid == old_info.container_id
         if len(deleted_under_fence) == 1:
             raise ApiException(status=503, reason="temporary Kubernetes outage")
         original_delete_pod(*args)
@@ -1246,13 +1320,17 @@ async def test_quarantined_pod_cleanup_recovers_after_partial_delete(monkeypatch
         except provisioner_module.HTTPException as exc:
             return response(exc.status_code, {"detail": exc.detail})
 
-    def delete(_url, **_kwargs):
+    def delete(url, **kwargs):
         try:
+            if url.endswith("/recovery"):
+                return response(200, provisioner_module.destroy_sandbox_generation(sid, **kwargs["params"]))
             return response(200, provisioner_module.destroy_sandbox(sid))
         except provisioner_module.HTTPException as exc:
             return response(exc.status_code, {"detail": exc.detail})
 
     monkeypatch.setattr(core, "read_namespaced_pod", read_pod)
+    monkeypatch.setattr(core, "read_namespaced_service", read_service)
+    monkeypatch.setattr(core, "delete_namespaced_service", delete_service)
     monkeypatch.setattr(core, "delete_namespaced_pod", delete_pod)
     monkeypatch.setattr(core, "list_namespaced_service", lambda *_args, **_kwargs: SimpleNamespace(items=[_node_port_service(item) for item in core.service_sandboxes]))
     monkeypatch.setattr(requests, "get", get)
