@@ -84,12 +84,13 @@ def _feishu_file_channel(*responses):
     return channel
 
 
-# A valid 1x1 JPEG for the receive-file naming cases. The other payloads carry
+# Valid 1x1 images for the receive-file naming cases. The WebP payload carries
 # only the signature that the channel and ``view_image`` check.
 JPEG_BYTES = base64.b64decode(
     "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAKBueIx4ZKCMgoy0qqC+8P//8Nzc8P//////////////////////////////////////////////////////////wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAA//EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AF//Z"
 )
 PNG_BYTES = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+GIF_BYTES = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
 WEBP_BYTES = b"RIFF\x18\x00\x00\x00WEBPVP8L\x06\x00\x00\x00\x00\x00\x00\x00"
 
 
@@ -808,6 +809,7 @@ def test_feishu_receive_file_rejects_oversized_resource(tmp_path, monkeypatch):
         pytest.param("capture.png", JPEG_BYTES, "capture.jpg", id="mislabeled-extension"),
         pytest.param("../shot.png", JPEG_BYTES, "shot.jpg", id="path-stripped-before-correction"),
         pytest.param("shot.jpg", WEBP_BYTES, "shot.webp", id="webp-named-jpeg"),
+        pytest.param("clip.png", GIF_BYTES, "clip.gif", id="gif-mislabeled-as-png"),
         pytest.param("photo", JPEG_BYTES, "photo.jpg", id="missing-extension"),
         pytest.param(None, JPEG_BYTES, "feishu_img-key-1234.jpg", id="missing-name"),
         pytest.param("bad:name.png", JPEG_BYTES, "feishu_img-key-1234.jpg", id="illegal-name"),
