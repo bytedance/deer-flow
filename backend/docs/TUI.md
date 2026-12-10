@@ -49,7 +49,11 @@ parsed as options. An exact existing id is resolved against the checkpointer
 before searching all saved threads for an exact current title. When several
 threads share a title, the most recently active one wins. If the ID check raises an
 error, DeerFlow checks recent threads for that ID and reports an error if it
-still cannot verify it. The leading `threads` word is reserved for this command; use
+still cannot verify it. If the title search fails, DeerFlow checks the 100 most
+recently active threads for a match and asks you to retry if it finds none.
+A completed title search with no match accepts a valid new thread ID.
+
+The leading `threads` word is reserved for this command. Use
 `deerflow chat "threads list"` or `deerflow --print "threads list"` to send
 those words to the model.
 

@@ -444,17 +444,21 @@ def test_main_threads_list_reads_a_real_session_and_checkpointer(monkeypatch, ca
 
 
 @pytest.mark.parametrize(
-    ("exact_exists", "read_fails", "expected_thread"),
+    ("ref", "interrupted_reads", "expected_thread"),
     [
-        pytest.param(True, True, "planning", id="exact-id-in-fallback"),
-        pytest.param(False, True, None, id="unverified-id"),
-        pytest.param(False, False, "weekly-notes", id="verified-id-miss"),
+        pytest.param("planning", ["planning"], "planning", id="exact-id-in-fallback"),
+        pytest.param("Notes", ["Notes"], None, id="unverified-id"),
+        pytest.param("Notes", [], "weekly-notes", id="verified-id-miss"),
+        pytest.param("Notes", ["shadow"], "weekly-notes", id="recent-title-after-scan-error"),
+        pytest.param("Roadmap", ["shadow"], None, id="old-title-after-scan-error"),
+        pytest.param("Notes", ["shadow", "shadow"], None, id="fallback-read-also-fails"),
+        pytest.param("fresh-id", [], "fresh-id", id="new-id-after-complete-scan"),
     ],
 )
-def test_main_resume_does_not_treat_a_failed_exact_lookup_as_a_miss(monkeypatch, capsys, exact_exists, read_fails, expected_thread):
+def test_main_resume_handles_checkpoint_read_errors(monkeypatch, capsys, ref, interrupted_reads, expected_thread):
     from sqlite3 import OperationalError
 
-    from _thread_checkpoint_helpers import make_saver, put_thread
+    from _thread_checkpoint_helpers import make_saver
     from langgraph.checkpoint.base import empty_checkpoint
 
     from deerflow.client import DeerFlowClient
@@ -467,17 +471,22 @@ def test_main_resume_does_not_treat_a_failed_exact_lookup_as_a_miss(monkeypatch,
         yield _ai("m1", "Continued")
 
     with make_saver("sqlite") as saver:
-        if exact_exists:
-            put_thread(saver, "planning", ["2023-01-01T10:00:00Z"], title="Planner")
-        checkpoint = empty_checkpoint()
-        checkpoint["channel_values"] = {"title": "planning"}
-        checkpoint["channel_versions"] = {"title": 1}
-        saver.put({"configurable": {"thread_id": "weekly-notes", "checkpoint_ns": ""}}, checkpoint, {"source": "input", "step": -1, "parents": {}}, {"title": 1})
+        threads = [("t-old", "Roadmap")]
+        threads.extend((f"filler-{i}", "Filler") for i in range(100))
+        # Both the full scan and its recent-thread fallback read "shadow" first.
+        threads.extend([("planning", "Planner"), ("weekly-notes", "Notes"), ("shadow", "planning")])
+        for thread_id, title in threads:
+            checkpoint = empty_checkpoint()
+            checkpoint["channel_values"] = {"title": title}
+            checkpoint["channel_versions"] = {"title": 1}
+            saver.put({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}, checkpoint, {"source": "input", "step": -1, "parents": {}}, {"title": 1})
         original_get = saver.get_tuple
+        pending_interrupts = list(interrupted_reads)
 
         def get_tuple(config):
-            if read_fails and config["configurable"] == {"thread_id": "planning", "checkpoint_ns": ""}:
-                raise OperationalError("Exact checkpoint read failed")
+            if pending_interrupts and config["configurable"]["thread_id"] == pending_interrupts[0]:
+                pending_interrupts.pop(0)
+                raise OperationalError("Checkpoint read interrupted")
             return original_get(config)
 
         monkeypatch.setattr(saver, "get_tuple", get_tuple)
@@ -486,14 +495,16 @@ def test_main_resume_does_not_treat_a_failed_exact_lookup_as_a_miss(monkeypatch,
         monkeypatch.setattr(client, "stream", stream)
         monkeypatch.setattr(cli, "_make_session", lambda: Session(client=client))
 
-        status = cli.main(["--resume=planning", "--print", "Continue"])
+        status = cli.main([f"--resume={ref}", "--print", "Continue"])
 
+    assert not pending_interrupts
     captured = capsys.readouterr()
     if expected_thread is None:
         assert status == 1
         assert streamed_threads == []
         assert captured.out == ""
-        assert "Could not verify saved thread ID" in captured.err
+        lookup = "ID" if ref in interrupted_reads else "title"
+        assert f"Could not verify saved thread {lookup} {ref!r}. Please retry." in captured.err
     else:
         assert status == 0
         assert streamed_threads == [expected_thread]
