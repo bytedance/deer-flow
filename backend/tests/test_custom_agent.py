@@ -1183,6 +1183,10 @@ class TestAgentsAPIErrorDetail:
         config_file.write_text("name: broken\n  bad: [\n", encoding="utf-8")
         return config_file
 
+    def _assert_logged_os_error(self, caplog: pytest.LogCaptureFixture, path: Path) -> None:
+        errors = [record.exc_info[1] for record in caplog.records if record.name == "app.gateway.routers.agents" and record.exc_info is not None]
+        assert str(path) in [error.filename for error in errors if isinstance(error, OSError)]
+
     def test_get_agent_with_unparsable_config_returns_fixed_500(self, agent_client, tmp_path, caplog):
         config_file = self._break_agent_config(agent_client, tmp_path)
 
@@ -1210,18 +1214,19 @@ class TestAgentsAPIErrorDetail:
 
         assert response.status_code == 500
         assert response.json() == {"detail": "Failed to list agents"}
-        assert str(agents_root) in caplog.text
+        self._assert_logged_os_error(caplog, agents_root)
 
     def test_create_agent_os_error_returns_fixed_500(self, agent_client, tmp_path, caplog):
-        agents_root = self._user_dir(tmp_path) / "agents"
-        agents_root.parent.mkdir(parents=True)
-        agents_root.write_text("not a directory", encoding="utf-8")
+        from deerflow.persistence.agents.file import FileAgentStore
 
-        response = agent_client.post("/api/agents", json={"name": "fresh", "soul": "x"})
+        agent_dir = self._user_dir(tmp_path) / "agents" / "fresh"
+        denied = PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(agent_dir))
+        with patch.object(FileAgentStore, "create", side_effect=denied):
+            response = agent_client.post("/api/agents", json={"name": "fresh", "soul": "x"})
 
         assert response.status_code == 500
         assert response.json() == {"detail": "Failed to create agent"}
-        assert str(agents_root) in caplog.text
+        self._assert_logged_os_error(caplog, agent_dir)
 
     def test_delete_agent_os_error_returns_fixed_500(self, agent_client, tmp_path, caplog):
         from deerflow.persistence.agents.file import FileAgentStore
@@ -1235,7 +1240,7 @@ class TestAgentsAPIErrorDetail:
 
         assert response.status_code == 500
         assert response.json() == {"detail": "Failed to delete agent"}
-        assert str(agent_dir) in caplog.text
+        self._assert_logged_os_error(caplog, agent_dir)
 
     @pytest.mark.parametrize(
         ("method", "kwargs", "detail"),
@@ -1252,7 +1257,7 @@ class TestAgentsAPIErrorDetail:
 
         assert response.status_code == 500
         assert response.json() == {"detail": detail}
-        assert str(user_md) in caplog.text
+        self._assert_logged_os_error(caplog, user_md)
 
 
 class TestAgentsApiDisabled:
