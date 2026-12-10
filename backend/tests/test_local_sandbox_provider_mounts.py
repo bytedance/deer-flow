@@ -40,25 +40,97 @@ class TestLocalSandboxPathResolution:
         sandbox = LocalSandbox("test", [PathMapping("/mnt/user-data/workspace", str(workspace))])
         calls = []
 
-        def record(path):
-            calls.append(path)
+        def record(path, *, threshold=local_sandbox._WINDOWS_MAX_PATH):
+            calls.append((str(path), threshold))
             return path
 
         monkeypatch.setattr(local_sandbox, "_path_for_io", record)
 
         sandbox.write_file("/mnt/user-data/workspace/nested/note.txt", "first")
-        assert sandbox.read_file("/mnt/user-data/workspace/nested/note.txt") == "first"
-        assert sandbox.download_file("/mnt/user-data/workspace/nested/note.txt") == b"first"
-        sandbox.update_file("/mnt/user-data/workspace/nested/note.txt", b"second")
-        assert sandbox.read_file("/mnt/user-data/workspace/nested/note.txt") == "second"
-        sandbox.write_file("/mnt/user-data/workspace/nested/note.txt", " third", append=True)
-        sandbox.list_dir("/mnt/user-data/workspace/nested")
-        sandbox.glob("/mnt/user-data/workspace/nested", "*.txt")
-        sandbox.grep("/mnt/user-data/workspace/nested", "second")
+        assert (str(target.parent), local_sandbox._WINDOWS_MAX_DIRECTORY_PATH) in calls
+        assert (str(target), local_sandbox._WINDOWS_MAX_PATH) in calls
 
-        called_paths = {str(path) for path in calls}
-        assert str(target.parent) in called_paths
-        assert str(target) in called_paths
+        calls.clear()
+        assert sandbox.read_file("/mnt/user-data/workspace/nested/note.txt") == "first"
+        assert (str(target), local_sandbox._WINDOWS_MAX_PATH) in calls
+
+        calls.clear()
+        assert sandbox.download_file("/mnt/user-data/workspace/nested/note.txt") == b"first"
+        assert (str(target), local_sandbox._WINDOWS_MAX_PATH) in calls
+
+        calls.clear()
+        sandbox.update_file("/mnt/user-data/workspace/nested/note.txt", b"second")
+        assert (str(target.parent), local_sandbox._WINDOWS_MAX_DIRECTORY_PATH) in calls
+        assert (str(target), local_sandbox._WINDOWS_MAX_PATH) in calls
+
+        calls.clear()
+        assert sandbox.read_file("/mnt/user-data/workspace/nested/note.txt") == "second"
+
+        calls.clear()
+        sandbox.write_file("/mnt/user-data/workspace/nested/note.txt", " third", append=True)
+        assert (str(target.parent), local_sandbox._WINDOWS_MAX_DIRECTORY_PATH) in calls
+        assert (str(target), local_sandbox._WINDOWS_MAX_PATH) in calls
+
+        calls.clear()
+        entries = sandbox.list_dir("/mnt/user-data/workspace/nested")
+        assert "/mnt/user-data/workspace/nested/note.txt" in entries
+        assert any(path == str(target.parent) and threshold == 0 for path, threshold in calls)
+
+        calls.clear()
+        matches, truncated = sandbox.glob("/mnt/user-data/workspace/nested", "*.txt")
+        assert matches == ["/mnt/user-data/workspace/nested/note.txt"]
+        assert not truncated
+        assert any(path == str(target.parent) and threshold == 0 for path, threshold in calls)
+
+        calls.clear()
+        matches, truncated = sandbox.grep("/mnt/user-data/workspace/nested", "second")
+        assert [(match.path, match.line) for match in matches] == [("/mnt/user-data/workspace/nested/note.txt", "second third")]
+        assert not truncated
+        assert any(path == str(target.parent) and threshold == 0 for path, threshold in calls)
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows directory creation limit")
+    @pytest.mark.parametrize("parent_length", [247, 248, 249, 259, 260])
+    def test_write_and_update_create_near_limit_parent_directories(self, tmp_path, parent_length):
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        sandbox = LocalSandbox("test", [PathMapping("/mnt/user-data/workspace", str(workspace))])
+        component_length = parent_length - len(str(workspace)) - 1
+        assert 1 <= component_length <= 255
+
+        write_parent = "w" * component_length
+        update_parent = "u" * component_length
+        write_path = f"/mnt/user-data/workspace/{write_parent}/write.txt"
+        update_path = f"/mnt/user-data/workspace/{update_parent}/update.txt"
+        assert len(str(workspace / write_parent)) == parent_length
+        assert len(str(workspace / update_parent)) == parent_length
+
+        sandbox.write_file(write_path, "written")
+        sandbox.update_file(update_path, b"updated")
+
+        assert sandbox.read_file(write_path) == "written"
+        assert sandbox.read_file(update_path) == "updated"
+
+    def test_recursive_search_finds_files_beyond_max_path_from_short_root(self, tmp_path):
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        sandbox = LocalSandbox("test", [PathMapping("/mnt/user-data/workspace", str(workspace))])
+        deep_directories = [f"directory-{index:02d}-{'x' * 20}" for index in range(12)]
+        target = f"/mnt/user-data/workspace/{'/'.join(deep_directories)}/needle.txt"
+        target_host_path = sandbox._resolve_path(target)
+        assert len(target_host_path) > local_sandbox._WINDOWS_MAX_PATH
+
+        sandbox.write_file(target, "deep needle content\n")
+
+        listed = sandbox.list_dir("/mnt/user-data/workspace", max_depth=20)
+        globbed, glob_truncated = sandbox.glob("/mnt/user-data/workspace", "*.txt")
+        grepped, grep_truncated = sandbox.grep("/mnt/user-data/workspace", "deep needle content", literal=True)
+
+        assert target in listed
+        assert globbed == [target]
+        assert not glob_truncated
+        assert [(match.path, match.line) for match in grepped] == [(target, "deep needle content")]
+        assert not grep_truncated
+        assert sandbox.read_file(target) == "deep needle content\n"
 
     def test_resolve_path_exact_match(self):
         sandbox = LocalSandbox(

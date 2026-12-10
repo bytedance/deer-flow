@@ -32,14 +32,16 @@ from deerflow.utils.host_paths import extended_length_path
 logger = logging.getLogger(__name__)
 
 _WINDOWS_MAX_PATH = 260
+_WINDOWS_MAX_DIRECTORY_PATH = _WINDOWS_MAX_PATH - 12
 
 
-def _path_for_io(path: str | Path) -> str | Path:
+def _path_for_io(path: str | Path, *, threshold: int = _WINDOWS_MAX_PATH) -> str | Path:
     """Return a host path spelling suitable for filesystem I/O.
 
     Keep ordinary spellings for short paths so diagnostics, mocks and the
-    normal Win32 path behavior remain unchanged. Extended-length syntax is
-    needed only once the path reaches the legacy Windows limit.
+    normal Win32 path behavior remain unchanged. Callers may lower ``threshold``
+    for APIs such as directory creation or set it to zero for recursive walks
+    whose descendants can exceed the limit even when the root is short.
     """
     candidate = Path(path)
     if os.name == "nt":
@@ -47,7 +49,7 @@ def _path_for_io(path: str | Path) -> str | Path:
         # ``len`` counts astral Unicode characters as one code point, while
         # Windows counts each surrogate in the pair.
         path_length = len(os.fspath(candidate).encode("utf-16-le", "surrogatepass")) // 2
-        if path_length >= _WINDOWS_MAX_PATH:
+        if path_length >= threshold:
             return extended_length_path(candidate)
     return path
 
@@ -1313,7 +1315,9 @@ class LocalSandbox(Sandbox):
 
     def list_dir(self, path: str, max_depth=2) -> list[str]:
         resolved_path = self._resolve_path(path)
-        io_path = Path(_path_for_io(resolved_path))
+        # Keep the extended prefix on the traversal root so descendant paths
+        # remain usable after they grow beyond MAX_PATH during recursion.
+        io_path = Path(_path_for_io(resolved_path, threshold=0))
         container_path = path.rstrip("/")
         virtual_children: list[PathMapping] = []
         for mapping in self.path_mappings:
@@ -1466,7 +1470,7 @@ class LocalSandbox(Sandbox):
         try:
             dir_path = os.path.dirname(resolved_path)
             if dir_path:
-                os.makedirs(_path_for_io(dir_path), exist_ok=True)
+                os.makedirs(_path_for_io(dir_path, threshold=_WINDOWS_MAX_DIRECTORY_PATH), exist_ok=True)
             # Resolve container paths in content to local paths, but only for
             # executable content: a script needs host-resolvable paths when
             # bash runs it, while a document's bytes must survive the write.
@@ -1506,7 +1510,7 @@ class LocalSandbox(Sandbox):
             if mounts is None:
                 mounts = []
             # Explicit mounts stay visible; ignore rules apply within each mount.
-            root = Path(_path_for_io(self._resolved_local_paths[mapping]))
+            root = Path(_path_for_io(self._resolved_local_paths[mapping], threshold=0))
             # A broken mount is an error, not permission to walk the host parent.
             try:
                 if not stat.S_ISDIR(root.stat().st_mode):
@@ -1553,7 +1557,7 @@ class LocalSandbox(Sandbox):
                     if len(results) > max_results:
                         return results[:max_results], True
                 return results, False
-            resolved_path = Path(_path_for_io(self._resolve_path(path)))
+            resolved_path = Path(_path_for_io(self._resolve_path(path), threshold=0))
             matches, truncated = find_glob_matches(resolved_path, pattern, include_dirs=include_dirs, max_results=max_results, user_data=user_data)
         except OSError as e:
             if e.filename is None:
@@ -1610,7 +1614,7 @@ class LocalSandbox(Sandbox):
                     if len(results) > max_results:
                         return results[:max_results], True
                 return results, False
-            resolved_path = Path(_path_for_io(self._resolve_path(path)))
+            resolved_path = Path(_path_for_io(self._resolve_path(path), threshold=0))
             matches, truncated = find_grep_matches(
                 resolved_path,
                 pattern,
@@ -1645,7 +1649,7 @@ class LocalSandbox(Sandbox):
         try:
             dir_path = os.path.dirname(resolved_path)
             if dir_path:
-                os.makedirs(_path_for_io(dir_path), exist_ok=True)
+                os.makedirs(_path_for_io(dir_path, threshold=_WINDOWS_MAX_DIRECTORY_PATH), exist_ok=True)
             with open(_path_for_io(resolved_path), "wb") as f:
                 f.write(content)
         except OSError as e:
