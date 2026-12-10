@@ -2660,6 +2660,8 @@ class TestThreadQueries:
         assert session.resolve_ref("Weekly notes") == "t-notes"
         assert session.resolve_ref("t-old") == "t-old"
         assert session.resolve_ref("Shared title #0") == "new-99"
+        put_goal_write(saver, "new-0")
+        assert session.resolve_ref("Shared title #0") == "new-0"
         assert len(session.recent_threads()) == 20
 
     def test_list_threads_fallback_checkpointer(self, client):

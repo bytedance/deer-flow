@@ -377,6 +377,23 @@ and values such as `null` are allowed. Missing keys and non-object roots return
 strings. An invalid list is `UNVERIFIED`. The same complete-read, authorization,
 and size limits apply. The verdict does not validate values or change execution status.
 
+Use `file:../outputs/report.md markdown-headings:["Executive Summary","Risks"]`
+with `task` or `batch_task` to require headings in a Markdown deliverable. Supply a
+nonempty JSON array of unique, nonempty strings. The check matches ATX headings
+with one to six `#` markers, up to three leading spaces, and a space or tab
+after the markers. It trims surrounding spaces, tabs, and optional closing
+markers. Matching is case-sensitive and includes literal inline
+Markdown. Headings can appear in any order and use levels one through six.
+The scan skips opening YAML frontmatter, fenced code blocks (including fences
+inside lists), and HTML blocks such as comments. Setext headings and section
+body text are outside the check's scope.
+
+The file must be valid UTF-8, may include a BOM, and must be read completely
+within 50,000 bytes. Missing files, invalid UTF-8, or missing headings return
+`does not hold`. Invalid lists, unauthorized paths, oversize files, and
+incomplete reads return `UNVERIFIED`. Reaching the Markdown parser's nesting
+limit also leaves headings `UNVERIFIED`. The verdict leaves the execution status intact.
+
 Content-less sub-agent final messages report `No response generated` instead of the literal text `None`. A content-less provider-error fallback reports its structured error detail when available.
 
 An ordinary `task` also receives a defensive snapshot of the dispatching run's current uploads. This lets eligible sub-agents use `list_uploaded_files` to find earlier-turn files without returning same-turn attachments as historical. Delayed or recovered `batch_task` workers leave this tool disabled because they have no valid turn-local upload boundary.
@@ -409,6 +426,8 @@ cancellation is attempted independently. Use the batch panel to stop batches
 submitted without a follow-up.
 
 Ordinary `task` delegation and explicit durable `batch_task` execution share the startup-scoped `subagent_runtime` process capacity. Batch mode keeps large independent item sets in SQL with separate total, live, and running limits, restart recovery, bounded results, and a thread-scoped Web UI panel. The panel pages through bounded previews on demand and opens a selected item’s stored report and captured evidence for review. Citations open the matching saved excerpt without contacting the provider, and an open result refreshes until the item finishes and when the item list observes a later retry. Closed result dialogs do not fetch full details. Bulk stored results remain available through the owner-scoped JSONL export, while internal execution and authorization context never enters owner-facing responses. If the batch worker is later stopped or disabled, threads with persisted batches retain read-only item inspection and JSONL export; execution controls remain disabled until the worker is running again. See `config.example.yaml` and [the implementation contract](../../docs/plans/2026-08-24-subagent-batch-capacity-implementation.md) for limits and recovery semantics.
+
+When the items of a batch differ only by a number, such as chunk files `chunk-1.csv` to `chunk-M.csv`, the lead passes `item_template` instead of `items`: one `prompt`, an optional `key` (default `item-{n}`) and optional `acceptance_criteria`, each with `{n}` where the item number goes, plus `count` and an optional `first` (default 1). `batch_task` builds the items in code before submission, so the tool call has the same size for any count and the model does not write out a long list, which its output limit would cut short. The built items are submitted, stored and shown exactly like listed ones. Before any item is built, `count` is checked against `max_items_per_batch`; the item with the highest number is built first, and `count` times its size (key, prompt and criteria) must stay within 10,000,000 characters, about 100 characters per item at the 100,000-item ceiling. Longer shared instructions go in a file the prompt names, or the work is split into several batches. `first` is at most 1,000,000,000, and the template's criteria have the same 20 × 500 character bound as `task`, checked again after `{n}` is replaced. The build runs off the event loop. Only the literal `{n}` is replaced, template items carry no `depends_on`, and a call gives either `items` or `item_template` (an empty `items` list counts as absent).
 
 Each model response can create a batch even when the provider reuses a tool-call
 ID. A new batch's submission receipt counts its items as pending.

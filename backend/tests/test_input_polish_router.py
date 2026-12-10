@@ -281,6 +281,84 @@ def test_polish_input_ignores_invalid_block_types(monkeypatch, block_type: objec
     assert result.changed is True
 
 
+@pytest.mark.parametrize(
+    "response_metadata",
+    [
+        {"finish_reason": "length"},
+        {"stop_reason": "max_tokens"},
+        {"finish_reason": "MAX_TOKENS"},
+        {"done_reason": "length"},
+    ],
+)
+def test_polish_input_returns_503_when_response_is_length_capped(
+    monkeypatch,
+    response_metadata: dict[str, str],
+) -> None:
+    response = AIMessage(content="Partial cut-off rewrite", response_metadata=response_metadata)
+    model = FakeMessagesListChatModel(responses=[response])
+    monkeypatch.setattr(oneshot_llm, "create_chat_model", lambda **kwargs: model)
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(
+            input_polish.polish_input.__wrapped__(
+                input_polish.InputPolishRequest(text="Please rewrite this draft completely."),
+                request=None,
+                config=_config(),
+            ),
+        )
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == "Failed to polish input"
+
+
+def test_polish_input_rejects_length_capped_http_response() -> None:
+    def respond(_request):
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-polish-truncated",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "offline-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Cut-off rewrite"},
+                        "finish_reason": "length",
+                    }
+                ],
+            },
+        )
+
+    async def polish():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            config = AppConfig(
+                models=[
+                    ModelConfig(
+                        name="offline-model",
+                        use="langchain_openai:ChatOpenAI",
+                        model="offline-model",
+                        base_url="https://model.invalid/v1",
+                        api_key="test-key",
+                        http_async_client=client,
+                        use_responses_api=False,
+                    )
+                ],
+                sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+            )
+            return await input_polish.polish_input.__wrapped__(
+                input_polish.InputPolishRequest(text="Please polish this long draft."),
+                request=None,
+                config=config,
+            )
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(polish())
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == "Failed to polish input"
+
+
 class TestInputPolishModelAuthorization:
     """POST /api/input-polish must enforce the shared model:use authorization policy."""
 

@@ -1135,37 +1135,34 @@ class DiscordChannel(Channel):
 
     async def _bind_connection_from_connect_code_on_main(self, message, code: str) -> bool:
         """Run the bind flow on the Gateway loop; replies go back through the Discord loop."""
-        state = await self._connection_repo.consume_oauth_state(provider="discord", state=code)
-        if state is None:
-            text = await self._connect_reply_text("invalid_code")
-            await self._run_on_discord_loop(self._send_connection_reply(message, text))
-            return True
-
         guild = getattr(message, "guild", None)
         channel = getattr(message, "channel", None)
         author = getattr(message, "author", None)
         user_id = str(getattr(author, "id", "") or "")
         if not user_id:
-            text = await self._connect_reply_text("incomplete", owner_user_id=state["owner_user_id"])
+            text = await self._connect_reply_text("incomplete")
             await self._run_on_discord_loop(self._send_connection_reply(message, text))
             return True
 
         guild_id = str(getattr(guild, "id", "") or "") or None
-        await self._connection_repo.upsert_connection(
-            owner_user_id=state["owner_user_id"],
-            binding_attempt_id=state.get("attempt_id"),
+        message_id = getattr(message, "id", None)
+        confirmation = await self._connection_repo.confirm_binding(
             provider="discord",
+            state=code,
             external_account_id=user_id,
             external_account_name=getattr(author, "display_name", None) or getattr(author, "name", None),
             workspace_id=guild_id,
+            platform_event_id=str(message_id) if isinstance(message_id, int) and message_id > 0 else None,
             workspace_name=getattr(guild, "name", None) if guild is not None else None,
             metadata={
                 "guild_id": guild_id,
                 "channel_id": str(getattr(channel, "id", "") or ""),
             },
-            status="connected",
         )
-        text = await self._connect_reply_text("connected", owner_user_id=state["owner_user_id"])
+        if confirmation is None:
+            text = await self._connect_reply_text("invalid_code")
+        else:
+            text = await self._connect_reply_text("already_processed" if confirmation.replayed else "connected", owner_user_id=confirmation.owner_user_id)
         await self._run_on_discord_loop(self._send_connection_reply(message, text))
         return True
 

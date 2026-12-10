@@ -35,7 +35,7 @@ class Session:
         return None
 
     def resolve_ref(self, ref: str) -> str:
-        """Prefer an existing ID, then the newest-created exact title, then a valid literal ID."""
+        """Prefer an existing ID, then the most recently active exact title match, then a valid literal ID."""
         try:
             if self._thread_exists(ref):
                 return ref
@@ -53,7 +53,7 @@ class Session:
 
     def _resolve_recent_ref(self, ref: str, *, lookup_error: Exception | None = None) -> str:
         try:
-            threads = self.client.list_threads(limit=100).get("thread_list", [])
+            threads = self.recent_threads(limit=100)
         except Exception:  # noqa: BLE001 - resolution is best-effort
             threads = []
         if any(thread.get("thread_id") == ref for thread in threads):
@@ -91,7 +91,7 @@ class Session:
             raise ValueError(f"Thread reference {ref!r} matches no existing thread and is not a valid thread id (expected 1-64 ASCII letters, digits, hyphens, or underscores).") from exc
 
     def recent_threads(self, limit: int = 20) -> list[dict]:
-        return self.client.list_threads(limit=limit).get("thread_list", [])
+        return self.client.list_threads(limit=limit, sort_by="updated_at").get("thread_list", [])
 
     def list_threads(self, limit: int = 20, *, sort_by: str = "updated_at") -> dict:
         """Return the client's thread listing, newest activity first by default."""

@@ -20,6 +20,7 @@ from deerflow.subagents.acceptance_checks import AcceptanceVerdict, validate_acc
 from deerflow.subagents.batch_dependencies import batch_dependencies
 from deerflow.subagents.batch_runtime import BATCH_CONTINUATION_NAMESPACE, BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchItemInput, batch_continuation_key
 from deerflow.subagents.report_contract import normalize_acceptance_criteria
+from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.time import coerce_iso
 
 BATCH_ACTIVE_STATUSES = ("queued", "running", "paused")
@@ -68,6 +69,38 @@ _ITEM_TIMESTAMP_FIELDS = ("started_at", "completed_at", "created_at", "updated_a
 
 
 _USAGE_COUNTERS = ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens")
+# A batch holds up to 100,000 items. Their rows are inserted in chunks of this
+# many: each chunk is one awaited statement, so other streams and timers run
+# between chunks instead of waiting for the whole batch.
+_ITEM_INSERT_CHUNK = 1000
+
+
+def _item_insert_values(batch_id: str, items: list[BatchItemInput], now: datetime) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return the item rows and dependency edges of a new batch as insert values.
+
+    Linear in the item count, so ``create_batch`` runs it on the assembly pool
+    rather than on the event loop. Raises ``ValueError`` for invalid dependencies.
+    """
+    dependencies = batch_dependencies(items)
+    rows = [
+        {
+            "id": f"batch-item-{uuid.uuid4().hex}",
+            "batch_id": batch_id,
+            "item_key": item["key"],
+            "position": position,
+            "prompt": item["prompt"],
+            "acceptance_criteria": normalize_acceptance_criteria(item.get("acceptance_criteria")) or None,
+            "status": "pending",
+            "attempt": 0,
+            "result_truncated": False,
+            "created_at": now,
+            "updated_at": now,
+        }
+        for position, item in enumerate(items)
+    ]
+    identities = {row["item_key"]: row["id"] for row in rows} if dependencies else {}
+    edges = [{"item_id": identities[key], "prerequisite_id": identities[dependency]} for key, required in dependencies.items() for dependency in required]
+    return rows, edges
 
 
 def _usage_count(value: Any) -> int:
@@ -183,6 +216,12 @@ class SubagentBatchRepository:
                 data[key] = coerce_iso(data[key])
         return data
 
+    async def has_submission(self, *, user_id: str, thread_id: str, submission_key: str) -> bool:
+        """Whether a batch exists for this submission key, without loading or verifying it."""
+        async with self._sf() as session:
+            query = select(SubagentBatchRow.id).filter_by(user_id=user_id, thread_id=thread_id, submission_key=submission_key)
+            return await session.scalar(query.limit(1)) is not None
+
     async def find_submission(self, *, user_id: str, thread_id: str, submission_key: str, digest: str) -> dict[str, Any] | None:
         """Return the receipt for an exact replay before applying new-batch limits."""
         async with self._sf() as session:
@@ -231,8 +270,8 @@ class SubagentBatchRepository:
             if not tool_call_id or not isinstance(digest, str) or not digest:
                 raise ValueError("A dispatch-scoped batch requires a tool call ID and a submission digest.")
             await self._check_legacy_submission(user_id=user_id, thread_id=thread_id, tool_call_id=tool_call_id, incarnation=execution_spec.get(THREAD_INCARNATION_CONTEXT_KEY))
-        dependencies = batch_dependencies(items)
         now = datetime.now(UTC)
+        rows, edges = await run_assembly(_item_insert_values, batch_id, items, now)
         values = dict(
             id=batch_id,
             user_id=user_id,
@@ -253,22 +292,6 @@ class SubagentBatchRepository:
             created_at=now,
             updated_at=now,
         )
-        rows = [
-            SubagentBatchItemRow(
-                id=f"batch-item-{uuid.uuid4().hex}",
-                batch_id=batch_id,
-                item_key=item["key"],
-                position=position,
-                prompt=item["prompt"],
-                acceptance_criteria=normalize_acceptance_criteria(item.get("acceptance_criteria")) or None,
-                status="pending",
-                attempt=0,
-                result_truncated=False,
-                created_at=now,
-                updated_at=now,
-            )
-            for position, item in enumerate(items)
-        ]
         async with self._sf() as session, session.begin():
             insert = postgres_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
             statement = insert(SubagentBatchRow).values(**values).on_conflict_do_nothing(index_elements=["user_id", "submission_key"]).returning(SubagentBatchRow)
@@ -280,13 +303,12 @@ class SubagentBatchRepository:
                     raise RuntimeError("Conflicting batch submission disappeared before it could be read")
                 return await self._submission_receipt(session, existing, thread_id=thread_id, digest=digest)
 
-            session.add_all(rows)
-            # Both dependency edges and receipt counts need the item rows in the database.
-            await session.flush()
-            if dependencies:
-                identities = {row.item_key: row.id for row in rows}
-                session.add_all(SubagentBatchDependencyRow(item_id=identities[key], prerequisite_id=identities[dependency]) for key, required in dependencies.items() for dependency in required)
-                await session.flush()
+            # Core inserts in bounded chunks: building and flushing one ORM
+            # object per item would hold the event loop for the whole batch.
+            # Items go first, since the dependency edges reference them.
+            for table, values in ((SubagentBatchItemRow.__table__, rows), (SubagentBatchDependencyRow.__table__, edges)):
+                for start in range(0, len(values), _ITEM_INSERT_CHUNK):
+                    await session.execute(table.insert(), values[start : start + _ITEM_INSERT_CHUNK])
             return await self._with_counts(session, batch)
 
     async def _counts(self, session: AsyncSession, batch_id: str) -> Counter[str]:

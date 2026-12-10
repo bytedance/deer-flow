@@ -4,11 +4,15 @@ import os
 import posixpath
 import re
 import stat
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+import regex
+
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
+from deerflow.sandbox.exceptions import RegexSearchTimeoutError
 
 # Repository noise: version-control metadata, dependency trees, build output
 # and editor scratch. These names are machinery, never user content.
@@ -75,6 +79,21 @@ IGNORE_PATTERNS = [*REPO_IGNORE_PATTERNS, *USER_DATA_PATTERNS, *STAGING_PATTERNS
 DEFAULT_MAX_FILE_SIZE_BYTES = 1_000_000
 DEFAULT_LINE_SUMMARY_LENGTH = 200
 _GREP_RACE_ERRNOS = {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR, getattr(errno, "ESTALE", errno.ENOENT)}
+
+# A model-supplied pattern such as ``(a|aa)+$`` backtracks exponentially, even on
+# a short line. ``re`` cannot be stopped and holds the GIL while it matches, so
+# such a search would stall every request in the process. Regex searches
+# therefore match with the ``regex`` engine, which can stop at a timeout and
+# releases the GIL. One search call gets this much matching time in total.
+# The engines still differ on some Unicode details: ``\w`` in ``regex`` covers
+# combining marks but not ``²`` or ``①``, which ``re`` counts as word characters.
+REGEX_SEARCH_BUDGET_SECONDS = 10.0
+_REPEAT_BRACE = re.compile(r"\{\d*(?:,\d*)?\}")
+# ``(?flags)`` or ``(?flags-flags:``. Group 1 holds the flags turned on, group 2
+# the flags turned off and group 3 says whether a scoped group starts.
+_FLAG_GROUP = re.compile(r"\(\?([aiLmsux]*)(?:-([imsx]*))?([:)])")
+# Under the verbose flag ``re`` skips only these; ``regex`` skips any Unicode space.
+_RE_VERBOSE_SPACE = frozenset(" \t\n\r\v\f")
 
 
 @dataclass(frozen=True)
@@ -367,6 +386,134 @@ def _make_literal_matcher(pattern: str, *, case_sensitive: bool) -> Callable[[st
     return matches_line
 
 
+def _pin_re_literals(pattern: str) -> str:
+    """Escape the ``{`` and ``[`` that ``re`` reads as literals.
+
+    ``regex`` reads some of them as syntax that ``re`` does not have. For
+    example, ``Error: {e}`` would become a fuzzy match and ``[[:space:]]`` a
+    POSIX class. Escaping them keeps the match that ``re`` would give. The scan
+    follows ``re``'s rules for escapes, sets, ``(?#...)`` comments and ``#``
+    comments under the verbose flag, so a ``[`` that ``re`` ignores is not
+    mistaken for the start of a set.
+
+    Under the verbose flag, a Unicode space that ``re`` keeps as a literal is
+    escaped, because ``regex`` would skip it.
+    """
+    out: list[str] = []
+    index, length = 0, len(pattern)
+    in_set = False
+    verbose = [False]
+    while index < length:
+        char = pattern[index]
+        if char == "\\":
+            end = index + 2
+            if pattern.startswith("N{", index + 1):
+                close = pattern.find("}", index + 3)
+                end = length if close < 0 else close + 1
+            out.append(pattern[index:end])
+            index = end
+            continue
+        if in_set:
+            if char == "]":
+                in_set = False
+            out.append("\\[" if char == "[" else char)
+            index += 1
+            continue
+        end = index + 1
+        if char == "[":
+            # A ``]`` right after ``[`` or ``[^`` is a member, not the end.
+            if pattern.startswith("^", end):
+                end += 1
+            if pattern.startswith("]", end):
+                end += 1
+            in_set = True
+        elif char == "(":
+            flags = _FLAG_GROUP.match(pattern, index)
+            if pattern.startswith("(?#", index):
+                end = _skip_comment(pattern, index + 3, ")")
+            elif flags is not None:
+                end = flags.end()
+                on = "x" in flags.group(1) or (verbose[-1] and "x" not in (flags.group(2) or ""))
+                if flags.group(3) == ":":
+                    verbose.append(on)
+                else:
+                    verbose[-1] = on
+            else:
+                if pattern.startswith("(?(", index):
+                    # The condition of ``(?(name)yes|no)`` closes before the group does.
+                    close = pattern.find(")", index + 3)
+                    end = length if close < 0 else close + 1
+                verbose.append(verbose[-1])
+        elif char == ")":
+            if len(verbose) > 1:
+                verbose.pop()
+        elif char == "#" and verbose[-1]:
+            # ``regex`` would end the comment at an escaped newline, so its text is left out.
+            index = _skip_comment(pattern, index + 1, "\n")
+            out.append("#\n")
+            continue
+        elif verbose[-1] and char.isspace() and char not in _RE_VERBOSE_SPACE:
+            out.append(f"\\u{ord(char):04x}")
+            index += 1
+            continue
+        elif char == "{":
+            brace = _REPEAT_BRACE.match(pattern, index)
+            if brace is not None and brace.group() != "{}":
+                end = brace.end()
+            else:
+                out.append("\\{")
+                index += 1
+                continue
+        out.append(pattern[index:end])
+        index = end
+    return "".join(out)
+
+
+def _skip_comment(pattern: str, index: int, terminator: str) -> int:
+    """Return the index after the comment that runs from ``index``.
+
+    Like ``re``, an escaped character never ends the comment.
+    """
+    length = len(pattern)
+    while index < length:
+        if pattern[index] == "\\":
+            index += 2
+        elif pattern[index] == terminator:
+            return index + 1
+        else:
+            index += 1
+    return length
+
+
+def _make_regex_matcher(pattern: str, *, case_sensitive: bool) -> Callable[[str], bool]:
+    # ``re`` still decides which patterns are valid, and its error reaches the caller.
+    re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
+    compiled = regex.compile(_pin_re_literals(pattern), regex.VERSION0 | (0 if case_sensitive else regex.IGNORECASE))
+    remaining = REGEX_SEARCH_BUDGET_SECONDS
+
+    def matches_line(line: str) -> bool:
+        nonlocal remaining
+        if remaining <= 0:
+            raise _regex_budget_error()
+        started = time.perf_counter()
+        try:
+            return compiled.search(line, timeout=remaining, concurrent=True) is not None
+        except TimeoutError:
+            # The builtin TimeoutError is an OSError, which the file loop
+            # would treat as a read failure.
+            raise _regex_budget_error() from None
+        finally:
+            remaining -= time.perf_counter() - started
+
+    return matches_line
+
+
+def _regex_budget_error() -> RegexSearchTimeoutError:
+    return RegexSearchTimeoutError(
+        f"Regex search stopped after {REGEX_SEARCH_BUDGET_SECONDS:g} seconds of matching. Nested or overlapping repetition such as (a|aa)+ can take exponential time. Simplify the pattern, narrow the path or glob, or set literal=true."
+    )
+
+
 def find_grep_matches(
     root: Path,
     pattern: str,
@@ -403,8 +550,7 @@ def find_grep_matches(
     if literal:
         matches_line = _make_literal_matcher(pattern, case_sensitive=case_sensitive)
     else:
-        regex = re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
-        matches_line = regex.search
+        matches_line = _make_regex_matcher(pattern, case_sensitive=case_sensitive)
 
     # Only regex searches need the long-line work guard. Literal matching
     # avoids repeated-prefix rescans, including case-insensitive searches.

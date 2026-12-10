@@ -47,7 +47,7 @@ thread's full id, latest checkpoint time, and title. Pass a returned id with
 `--resume=THREAD`; the `=` form also keeps ids that begin with `-` from being
 parsed as options. An exact existing id is resolved against the checkpointer
 before searching all saved threads for an exact current title. When several
-threads share a title, the newest-created one wins. If the ID check raises an
+threads share a title, the most recently active one wins. If the ID check raises an
 error, DeerFlow checks recent threads for that ID and reports an error if it
 still cannot verify it. The leading `threads` word is reserved for this command; use
 `deerflow chat "threads list"` or `deerflow --print "threads list"` to send
@@ -134,7 +134,7 @@ show thread titles and model names exactly as written, square brackets included.
 `/clear` removes the current transcript rows from the terminal display only; it keeps the active thread and persisted conversation intact. During an active run, `/new` and `/clear` ask you to wait for the run to finish instead of resetting in-flight display state.
 
 `/resume <id-or-title>` checks for an exact ID first, then searches current titles
-across all saved threads. If titles repeat, the newest-created match wins.
+across all saved threads. If titles repeat, the most recently active match wins.
 You can keep typing during the search. Starting a run, creating a new thread,
 opening the thread picker, or submitting another resume request supersedes the pending lookup.
 `/resume` without an argument opens the recent-thread picker. During an active run, `/resume`, `/threads`, and `/switch`
