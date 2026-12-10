@@ -34,10 +34,27 @@ Screen readers announce the main chat button as **Send** when composing a
 message and **Stop current task** while a response is streaming, in the
 workspace language. Use the separate **Send update** button to queue or steer
 a running task when those controls are available.
+A steer pending at the final check before tool dispatch sends the agent back
+to the model with the new input so it can reconsider the planned actions.
 
 If a chat cannot reconnect to a running task's live output, it keeps checking
 the task's status. When the task ends, the chat stops showing it as running and
 loads its final messages without a page reload.
+
+Fill in selected template fields before sending, appending a follow-up, or
+using **Send update**. You can send bracketed text you type yourself, including
+a replacement of an entire field with the same spelling. An edit that covers
+only part of the field and preserves its text keeps the field unfinished.
+A partially changed field becomes unfinished again if consecutive edits in
+the same spot restore its original text. For example, delete the closing bracket
+and the following comma, then retype the bracket in place. Dragging the field
+to another position within the same draft keeps it unfinished.
+
+Drafts keep unfinished fields across reloads and reference edits. Undo and
+redo restore the corresponding send check, including after pasting into a draft
+with references. A draft restored by undo survives an older send of identical
+text. Polishing preserves the field or keeps the original draft if the rewrite
+cannot identify it. Choosing a new template cancels the current polish request.
 
 ## Search conversations and messages
 
@@ -47,7 +64,14 @@ messages and include archived chats. Results show matching excerpts; selecting a
 message opens its historical context, with earlier/later navigation and a **Return
 to latest messages** button. Type `>` for new chat, settings and keyboard commands.
 Title search is built in. Enable message search with the packaged
-[workspace search extension](../../examples/deerflow-extension-workspace-search/README.md).
+[workspace search extension](https://github.com/deer-flow/deerflow-extension-workspace-search#readme).
+Install from the DeerFlow checkout root, then follow the extension's configuration
+instructions and restart Gateway.
+
+```bash
+make extension-install SOURCE="deerflow-extension-workspace-search==0.1.0"
+```
+
 Its first search backfills existing history and shows progress while indexing.
 
 ### PostgreSQL upgrade

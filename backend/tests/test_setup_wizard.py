@@ -58,6 +58,8 @@ class TestProviders:
         assert providers["gemini_openai_gateway"].use == "deerflow.models.patched_openai:PatchedChatOpenAI"
         assert providers["mimo"].use == "deerflow.models.patched_mimo:PatchedChatMiMo"
         assert providers["deepseek"].use == "deerflow.models.patched_deepseek:PatchedChatDeepSeek"
+        assert providers["minimax"].use == "deerflow.models.patched_minimax:PatchedChatMiniMax"
+        assert providers["minimax_cn"].use == "deerflow.models.patched_minimax:PatchedChatMiniMax"
         assert providers["volcengine"].extra_config["api_base"] == "https://ark.cn-beijing.volces.com/api/v3"
         assert providers["byteplus_agentplan"].extra_config["api_base"] == "https://ark.ap-southeast.bytepluses.com/api/plan/v3"
         assert providers["byteplus_agentplan"].sandbox_env_vars == ("BYTEPLUS_AGENTPLAN_API_KEY",)
@@ -189,6 +191,136 @@ class TestProviders:
             assert provider.extra_config_for("MiniMax-M2.7-highspeed")["supports_vision"] is False
             # Override must not mutate the shared provider-level config.
             assert provider.extra_config["supports_vision"] is True
+
+    @pytest.mark.parametrize(
+        ("provider_name", "expected_host"),
+        [
+            ("minimax", "api.minimax.io"),
+            ("minimax_cn", "api.minimaxi.com"),
+        ],
+    )
+    def test_minimax_wizard_generated_config_uses_patched_minimax_wire_contract(
+        self,
+        provider_name: str,
+        expected_host: str,
+        tmp_path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Wizard-generated MiniMax configs must route through PatchedChatMiniMax via AppConfig and create_chat_model."""
+        import json
+
+        import httpx
+        import langsmith
+        from langchain_core.messages import HumanMessage, ToolMessage
+
+        from deerflow.config.app_config import AppConfig
+        from deerflow.models.factory import create_chat_model
+        from deerflow.models.patched_minimax import PatchedChatMiniMax
+
+        monkeypatch.setenv("MINIMAX_API_KEY", "test-minimax-key")
+        monkeypatch.delenv("OPENAI_PROXY", raising=False)
+
+        provider = next(p for p in LLM_PROVIDERS if p.name == provider_name)
+        content = build_minimal_config(
+            provider_use=provider.use,
+            model_name=provider.default_model,
+            display_name=provider.display_name,
+            api_key_field=provider.api_key_field,
+            env_var=provider.env_var,
+            extra_model_config=provider.extra_config_for(provider.default_model),
+        )
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text(content, encoding="utf-8")
+        model_cfg = yaml.safe_load(content)["models"][0]
+        assert model_cfg["use"] == "deerflow.models.patched_minimax:PatchedChatMiniMax"
+
+        captured: list[tuple[httpx.Request, dict]] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            captured.append((request, json.loads(request.content.decode("utf-8"))))
+            if len(captured) == 1:
+                message = {
+                    "role": "assistant",
+                    "content": None,
+                    "reasoning_details": [{"text": "step 1"}],
+                    "tool_calls": [
+                        {
+                            "id": "call_weather_1",
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "arguments": '{"city": "Tokyo"}',
+                            },
+                        }
+                    ],
+                }
+                finish_reason = "tool_calls"
+            else:
+                message = {
+                    "role": "assistant",
+                    "content": "    example()\n",
+                }
+                finish_reason = "stop"
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"chatcmpl-minimax-test-{len(captured)}",
+                    "object": "chat.completion",
+                    "created": 1700000000,
+                    "model": model_cfg["model"],
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": message,
+                            "finish_reason": finish_reason,
+                        }
+                    ],
+                },
+            )
+
+        app_config = AppConfig.from_file(str(config_path))
+        http_client = httpx.Client(transport=httpx.MockTransport(_handler))
+        try:
+            chat_model = create_chat_model(
+                app_config=app_config,
+                attach_tracing=False,
+                http_client=http_client,
+            )
+            assert isinstance(chat_model, PatchedChatMiniMax)
+            history = [
+                HumanMessage(content="hello", name="user-input"),
+                HumanMessage(content="summary", name="summary"),
+            ]
+            with langsmith.tracing_context(enabled=False):
+                first_result = chat_model.invoke(history)
+                second_result = chat_model.invoke(
+                    [
+                        *history,
+                        first_result,
+                        ToolMessage(content="Sunny 22C", tool_call_id="call_weather_1"),
+                    ]
+                )
+        finally:
+            http_client.close()
+
+        assert len(captured) == 2
+        request, wire = captured[0]
+        assert request.url.host == expected_host
+        assert request.headers.get("authorization") == "Bearer test-minimax-key"
+        assert all("name" not in msg for msg in wire["messages"] if msg.get("role") == "user")
+        assert wire.get("max_tokens") == 4096
+        assert "max_completion_tokens" not in wire
+        assert wire.get("reasoning_split") is True
+        assert first_result.additional_kwargs.get("reasoning_content") == "step 1"
+        assert [tc["id"] for tc in first_result.tool_calls] == ["call_weather_1"]
+
+        second_request, second_wire = captured[1]
+        assert second_request.url.host == expected_host
+        assistant_messages = [msg for msg in second_wire["messages"] if msg.get("role") == "assistant"]
+        assert len(assistant_messages) == 1
+        assert assistant_messages[0].get("reasoning_content") == "step 1"
+        assert [tc["id"] for tc in assistant_messages[0].get("tool_calls", [])] == ["call_weather_1"]
+        assert second_result.content == "    example()\n"
 
     def test_anthropic_preset_excludes_retired_sonnet_4_5(self):
         anthropic = next(provider for provider in LLM_PROVIDERS if provider.name == "anthropic")

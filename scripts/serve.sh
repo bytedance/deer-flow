@@ -413,7 +413,17 @@ if ! $ALREADY_STOPPED; then
     sleep 1
 fi
 
-bash "$REPO_ROOT/scripts/config-upgrade.sh"
+CONFIG_UPGRADED=false
+# A successful early upgrade lets extras detection use the upgraded config.
+if $SKIP_INSTALL; then
+    bash "$REPO_ROOT/scripts/config-upgrade.sh"
+    CONFIG_UPGRADED=true
+elif (cd "$REPO_ROOT/backend" && uv run --no-sync python -c "import deerflow" >/dev/null 2>&1) &&
+    bash "$REPO_ROOT/scripts/config-upgrade.sh"; then
+    CONFIG_UPGRADED=true
+else
+    echo "[serve.sh] Deferring config upgrade until after backend dependency sync"
+fi
 
 # ── Install dependencies ────────────────────────────────────────────────────
 
@@ -456,6 +466,12 @@ if ! $SKIP_INSTALL; then
     echo "✓ Dependencies synced"
 else
     echo "⏩ Skipping dependency install (--skip-install)"
+fi
+
+if ! $CONFIG_UPGRADED; then
+    # Extras were selected from the pre-upgrade config. Any extras newly required
+    # by this upgrade will be installed on the next dependency sync.
+    bash "$REPO_ROOT/scripts/config-upgrade.sh"
 fi
 
 # ── Banner ───────────────────────────────────────────────────────────────────

@@ -60,11 +60,12 @@ from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normaliz
 from deerflow.config.read_before_write_config import ReadBeforeWriteConfig
 from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
-from deerflow.sandbox.read_file_contract import READ_FILE_EMPTY, READ_FILE_NO_CONTENT_RESULTS, count_file_lines, is_read_error_text
+from deerflow.sandbox.read_file_contract import READ_FILE_EMPTY, READ_FILE_NO_CONTENT_RESULTS, count_file_lines
 from deerflow.sandbox.read_snapshot import ReadSnapshotCapture, capture_read_snapshot
 from deerflow.sandbox.tools import (
     elision_placeholder_error,
     read_current_file_content,
+    read_result_reports_failure,
     sandbox_authorization_scope,
     sandbox_authorization_scope_async,
 )
@@ -86,6 +87,7 @@ _PAYLOAD_FIELDS: dict[str, tuple[str, ...]] = {
 # Deterministic for a given payload so repeated model calls keep the same
 # request prefix (prompt caching) instead of drifting.
 _ELIDED_PAYLOAD_TEMPLATE = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
+
 
 _BLOCK_MESSAGE = "Error: {tool_name} blocked — {path} already exists ({line_desc}) and you have not read its current version. Any write invalidates earlier reads, so re-read before every modification. {read_hint}"
 _TOO_LARGE_MESSAGE = "Error: {tool_name} blocked — {path} already exists and is too large to read, so its current version cannot be checked ({detail}). Inspect or change it with bash instead."
@@ -390,11 +392,11 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
                     return self._blocked_result(tool_call, path, _UNREADABLE_IO_MESSAGE.format(tool_name=tool_name, path=path, detail=detail))
             logger.warning("read-before-write gate could not inspect %r; allowing the write (fail-open)", path, exc_info=True)
             return None
-        if is_read_error_text(current):
-            # Error-string sandbox read channel (AIO/E2B): "missing" and
+        if read_result_reports_failure(request.runtime, current):
+            # The read reported a failure instead of content. "Missing" and
             # "unreadable" are indistinguishable here, so fail open — creation
             # proceeds and genuine failures surface from the tool itself.
-            logger.debug("read-before-write gate got an error-string read for %r; allowing the write (fail-open)", path)
+            logger.debug("read-before-write gate got a failed read for %r; allowing the write (fail-open)", path)
             return None
         norm_path = _normalize_mark_path(path)
         if self._latest_mark_hash(request.state, norm_path) == _content_hash(current):
@@ -534,8 +536,8 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
         except Exception:
             logger.debug("read-before-write mark skipped for %r: file not hashable", path, exc_info=True)
             return
-        if is_read_error_text(content):
-            logger.debug("read-before-write mark skipped for %r: error-string read channel", path)
+        if read_result_reports_failure(request.runtime, content):
+            logger.debug("read-before-write mark skipped for %r: failed read channel", path)
             return
         # A custom tool without source evidence can prove a complete read by
         # returning the exact complete content. A range/truncated view cannot

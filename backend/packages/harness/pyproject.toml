@@ -35,6 +35,7 @@ dependencies = [
     # Standalone Studio's pre-runtime persistence repair is validated against
     # the 0.30.0 store lifecycle and must not resolve an older implementation.
     "langgraph-runtime-inmem>=0.30.0",
+    "markdown-it-py>=4.2.0",
     "markdownify>=1.2.2",
     "markitdown[all,xlsx]>=0.0.1a2",
     "packaging>=24.2",

@@ -616,6 +616,9 @@ count and never emulate it by repeatedly calling `task`.
 - Keep simultaneously runnable items independent. Declare prerequisite item keys
   in `depends_on` and name the result paths needed by dependent items.
 - Give every item a stable unique key; retries reuse that key as idempotency identity.
+- When items differ only by a number (chunk files 1..M), pass `item_template`
+  with `{n}` and `count` instead of listing every item in `items`. Its prompt
+  stays self-contained and short, and its items have no `depends_on`.
 - Set total, live-window, and running concurrency separately. A high total never
   implies that all items become live or run at once.
 - Use `batch_status` for compact progress and `cancel_batch` for cancellation.

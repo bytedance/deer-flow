@@ -45,6 +45,8 @@ from deerflow.sandbox.exceptions import (
 from deerflow.sandbox.file_operation_lock import get_file_operation_lock
 from deerflow.sandbox.identity import sandbox_thread_id
 from deerflow.sandbox.lease import (
+    can_reuse_cached_sandbox,
+    can_reuse_cached_sandbox_async,
     get_sandbox_lease_manager,
     graph_instance_lease_owner,
     instance_lease_owner,
@@ -57,6 +59,7 @@ from deerflow.sandbox.local.local_sandbox import LocalSandbox, escape_powershell
 from deerflow.sandbox.overwrite import unwrap_sandbox
 from deerflow.sandbox.path_patterns import PATH_START_BOUNDARY, build_output_mask_pattern, normalize_mask_tail, replace_output_path_matches
 from deerflow.sandbox.prewarm import claim_sandbox_prewarm
+from deerflow.sandbox.read_failure import ReadFailureText
 from deerflow.sandbox.read_file_contract import (
     READ_FILE_EMPTY,
     READ_FILE_INVALID_END_LINE,
@@ -67,7 +70,6 @@ from deerflow.sandbox.read_file_contract import (
     READ_FILE_START_LINE_EXCEEDS,
     READ_FILE_TRUNCATION_PREFIX,
     count_file_lines,
-    is_read_error_text,
     slice_file_lines,
 )
 from deerflow.sandbox.read_snapshot import read_snapshot_requested, record_read_snapshot
@@ -145,6 +147,13 @@ _MAX_GLOB_MAX_RESULTS = 1000
 _DEFAULT_GREP_MAX_RESULTS = 100
 _MAX_GREP_MAX_RESULTS = 500
 _DEFAULT_WRITE_FILE_ERROR_MAX_CHARS = 2000
+
+# A provider that does not mark failed reads (an out-of-tree provider or a test
+# double) keeps the older check: a remote ``read_file`` result starting with
+# this text is treated as a failed read, reported as an error result and refused
+# instead of written back. Shipped providers that report failures as text wrap
+# them in ReadFailureText and set ``marks_read_failures``.
+_READ_ERROR_PREFIX = "Error:"
 
 # Maximum bytes accepted in a single non-append write_file call (issue #3189).
 # Oversized single-shot writes correlate with LLM streaming chunk-gap timeouts
@@ -2290,7 +2299,7 @@ def _initialize_runtime_instance(runtime: Runtime, provider: SandboxProvider, th
     user_id = resolve_runtime_user_id(runtime)
     if owner is None:
         ref = _unowned_instance_lookup(provider, sandbox_id, thread_id=thread_id, user_id=user_id, borrowed=borrowed)
-        if ref is None:
+        if ref is None or not can_reuse_cached_sandbox(provider, ref):
             ref = provider.acquire_instance(thread_id, user_id=user_id)
     else:
         manager = get_sandbox_lease_manager(provider)
@@ -2309,7 +2318,7 @@ async def _initialize_runtime_instance_async(runtime: Runtime, provider: Sandbox
     user_id = resolve_runtime_user_id(runtime)
     if owner is None:
         ref = _unowned_instance_lookup(provider, sandbox_id, thread_id=thread_id, user_id=user_id, borrowed=borrowed)
-        if ref is None:
+        if ref is None or not await can_reuse_cached_sandbox_async(provider, ref):
             ref = await provider.acquire_instance_async(thread_id, user_id=user_id)
     else:
         manager = get_sandbox_lease_manager(provider)
@@ -3433,6 +3442,50 @@ def read_current_file_content(runtime: Runtime | None, path: str) -> str:
     return _read_file_from_sandbox(runtime, path)
 
 
+def _lookup_runtime_sandbox(runtime: Runtime | None) -> Sandbox | None:
+    """Return the runtime's sandbox without acquiring one, or None.
+
+    The read-before-write gate already ran a read through the sandbox, so the
+    instance is registered; the lookup performs no I/O. A runtime without a
+    concrete sandbox id, or an older provider without the class, yields None
+    and the caller keeps the conservative prefix check.
+    """
+    if runtime is None or runtime.state is None:
+        return None
+    sandbox_state, _ = unwrap_sandbox(runtime.state.get("sandbox"))
+    if not isinstance(sandbox_state, dict):
+        return None
+    sandbox_id = sandbox_state.get("sandbox_id")
+    if not isinstance(sandbox_id, str):
+        return None
+    try:
+        return get_sandbox_provider().get(sandbox_id)
+    except Exception:
+        return None
+
+
+def read_result_reports_failure(runtime: Runtime | None, content: str, *, sandbox: Sandbox | None = None) -> bool:
+    """Whether a ``read_file`` result reports a failed read instead of file content.
+
+    A provider that declares ``marks_read_failures`` wraps failures in
+    ``ReadFailureText``, so a genuine file whose content starts with ``Error:``
+    is content. A provider that does not declare it — an out-of-tree provider
+    or a test double — keeps the older conservative prefix check, so its error
+    strings are still reported as failures.
+    """
+    if isinstance(content, ReadFailureText):
+        return True
+    if getattr(runtime, "state", None) is None:
+        # No sandbox state to classify: keep the conservative prefix check.
+        return content.startswith(_READ_ERROR_PREFIX)
+    if is_local_sandbox(runtime):
+        return False
+    if not content.startswith(_READ_ERROR_PREFIX):
+        return False
+    target = sandbox if sandbox is not None else _lookup_runtime_sandbox(runtime)
+    return target is None or not getattr(target, "marks_read_failures", False)
+
+
 def _ranged_read_hits_a_line(runtime: Runtime | None, path: str, line: int) -> bool:
     """Whether ``line`` exists, given that a ranged read of it came back empty.
 
@@ -3484,7 +3537,6 @@ def _label_read_file_range(runtime: Runtime, requested_path: str, content: str, 
         and call_id
         and requested_path.startswith((f"{VIRTUAL_PATH_PREFIX}/uploads/", f"{VIRTUAL_PATH_PREFIX}/workspace/"))
         and output == content
-        and not content.startswith("Error:")
         and content.strip() not in READ_FILE_NO_CONTENT_RESULTS
     ):
         # A provider's ranged result joins source lines, including a trailing empty line.
@@ -3589,7 +3641,7 @@ def read_file_tool(
                 # The provider may still serve the requested range. Fall
                 # through without recording a full-file snapshot.
             else:
-                if is_read_error_text(source):
+                if read_result_reports_failure(runtime, source, sandbox=sandbox):
                     return _read_file_failure(runtime, _truncate_read_file_output(source, _read_file_output_max_chars()))
                 displayed, status = _format_read_file_snapshot(source, start_line=start_line, end_line=end_line)
                 if status == "error":
@@ -3600,8 +3652,6 @@ def read_file_tool(
                 return _read_file_result(runtime, displayed, status=status)
         if use_line_range:
             content = _read_file_from_sandbox(runtime, path, start_line=start_line, end_line=end_line, sandbox=sandbox)
-            if sandbox is not None and is_read_error_text(content):
-                return _read_file_failure(runtime, _truncate_read_file_output(content, _read_file_output_max_chars()))
         else:
             content = read_current_file_content(runtime, path)
         if not content:
@@ -3613,6 +3663,11 @@ def read_file_tool(
                     return _read_file_result(runtime, READ_FILE_EMPTY)
                 return _read_file_failure(runtime, READ_FILE_START_LINE_EXCEEDS)
             return _read_file_result(runtime, READ_FILE_EMPTY)
+        if read_result_reports_failure(runtime, content, sandbox=sandbox):
+            # The provider reported a failed read as text. Returning it as a
+            # success would let the read-before-write mark be stamped from a
+            # follow-up read the model never saw.
+            return _read_file_failure(runtime, content)
         try:
             from deerflow.config.app_config import get_app_config
 
@@ -4040,7 +4095,8 @@ def str_replace_tool(
         _reject_readonly_virtual_write_path(path)
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
-        if is_local_sandbox(runtime):
+        is_local = is_local_sandbox(runtime)
+        if is_local:
             thread_data = get_thread_data(runtime)
             validate_local_tool_path(path, thread_data)
             if not _is_custom_mount_path(path):
@@ -4048,6 +4104,13 @@ def str_replace_tool(
             # Custom mount paths are resolved by LocalSandbox._resolve_path()
         with get_file_operation_lock(sandbox, path):
             content = sandbox.read_file(path)
+            if read_result_reports_failure(runtime, content, sandbox=sandbox):
+                # read_file reported a failed read as text. Writing it back
+                # would replace text inside the message and either create the
+                # file or overwrite the file it describes. A provider that
+                # does not mark its failures is judged by the older prefix
+                # check, so an unmarked error string cannot be written back.
+                return content
             if not old_str:
                 # A no-op edit. str.replace("", new_str) would insert new_str at
                 # every character boundary, so this cannot fall through.

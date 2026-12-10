@@ -1,4 +1,4 @@
-from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage, ToolMessage
 
 from deerflow.models.patched_minimax import PatchedChatMiniMax
 
@@ -43,6 +43,28 @@ def test_get_request_payload_strips_inconsistent_user_message_names():
     user_messages = [m for m in payload["messages"] if m["role"] == "user"]
     assert len(user_messages) == 2
     assert all(m.get("name") is None for m in user_messages)
+
+
+def test_get_request_payload_restores_assistant_reasoning_content_across_tool_calls():
+    model = _make_model()
+    assistant_turn = AIMessage(
+        content="",
+        tool_calls=[{"name": "get_weather", "args": {"city": "Tokyo"}, "id": "call_1", "type": "tool_call"}],
+        additional_kwargs={"reasoning_content": "Need to check the weather first."},
+    )
+
+    payload = model._get_request_payload(
+        [
+            HumanMessage(content="What is the weather in Tokyo?"),
+            assistant_turn,
+            ToolMessage(content="Sunny 22C", tool_call_id="call_1"),
+        ]
+    )
+
+    assistant_messages = [m for m in payload["messages"] if m["role"] == "assistant"]
+    assert len(assistant_messages) == 1
+    assert assistant_messages[0]["reasoning_content"] == "Need to check the weather first."
+    assert assistant_messages[0]["tool_calls"][0]["id"] == "call_1"
 
 
 def test_create_chat_result_maps_reasoning_details_to_reasoning_content():
@@ -166,6 +188,95 @@ def test_create_chat_result_strips_inline_think_tags():
     assert message.content == "真正回答。"
     assert message.additional_kwargs["reasoning_content"] == "这是思考过程。"
     assert result.generations[0].text == "真正回答。"
+
+
+def test_create_chat_result_preserves_whitespace_without_inline_think_tags():
+    model = _make_model()
+    indented = "    example()\n"
+    response = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": indented,
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "model": "MiniMax-M3",
+    }
+
+    result = model._create_chat_result(response)
+    message = result.generations[0].message
+
+    assert message.content == indented
+    assert "reasoning_content" not in message.additional_kwargs
+    assert result.generations[0].text == indented
+
+
+def test_create_chat_result_preserves_literal_think_tags_with_split_reasoning():
+    model = _make_model()
+    answer = "```xml\n<think>example</think>\n```"
+    response = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": answer,
+                    "reasoning_content": "Internal reasoning.",
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "model": "MiniMax-M3",
+    }
+
+    result = model._create_chat_result(response)
+    message = result.generations[0].message
+
+    assert message.content == answer
+    assert message.additional_kwargs["reasoning_content"] == "Internal reasoning."
+    assert result.generations[0].text == answer
+
+
+def test_create_chat_result_only_strips_leading_inline_think_block():
+    model = _make_model()
+    body_only = "Use `<think>example</think>` inside code."
+    response_body_only = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": body_only,
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "model": "MiniMax-M3",
+    }
+
+    result_body_only = model._create_chat_result(response_body_only)
+    msg_body_only = result_body_only.generations[0].message
+    assert msg_body_only.content == body_only
+    assert "reasoning_content" not in msg_body_only.additional_kwargs
+
+    response_leading_and_body = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "<think>plan</think>\n\nUse `<think>example</think>` inside code.",
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "model": "MiniMax-M3",
+    }
+
+    result_leading = model._create_chat_result(response_leading_and_body)
+    msg_leading = result_leading.generations[0].message
+    assert msg_leading.content == body_only
+    assert msg_leading.additional_kwargs["reasoning_content"] == "plan"
 
 
 def test_convert_chunk_to_generation_chunk_preserves_reasoning_deltas():

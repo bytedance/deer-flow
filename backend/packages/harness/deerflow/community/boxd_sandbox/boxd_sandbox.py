@@ -30,7 +30,8 @@ from typing import TYPE_CHECKING, Any
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.sandbox.download import DEFAULT_DOWNLOAD_LIMIT as _MAX_DOWNLOAD_SIZE
 from deerflow.sandbox.download import download_limit
-from deerflow.sandbox.read_file_contract import confirmed_file_text, split_file_lines
+from deerflow.sandbox.read_failure import ReadFailureText
+from deerflow.sandbox.read_file_contract import split_file_lines
 from deerflow.sandbox.remote_list_dir import parse_remote_list_dir_output, remote_list_dir_command
 from deerflow.sandbox.remote_search import parse_remote_search_output, remote_search_command
 from deerflow.sandbox.sandbox import Sandbox, _validate_extra_env
@@ -102,6 +103,7 @@ class BoxdSandbox(Sandbox):
     #: Every call is a fresh ``bash -lc`` exec; no shell state survives.
     persistent_shell_sessions = False
     artifact_root = VIRTUAL_PATH_PREFIX
+    marks_read_failures = True
 
     def __init__(
         self,
@@ -363,18 +365,19 @@ class BoxdSandbox(Sandbox):
             raise
         except Exception as e:
             if isinstance(e, OSError) and e.errno == errno.EFBIG:
-                # Raise instead of returning an error string: str_replace
-                # would replace text inside the string and write it over the
-                # file whenever old_str happens to occur in it.
+                # Raise instead of returning an error string: only a raised
+                # error makes the read-before-write gate block writes to this
+                # file. An "Error: ..." string is treated as uninspectable and
+                # fails open, so a write could replace the file unread.
                 raise OSError(
                     errno.EFBIG,
                     f"File is larger than {_MAX_READ_FILE_SIZE // (1024 * 1024)} MB; read part of it with bash (head, tail or sed -n)",
                     path,
                 ) from None
             logger.error("read_file %s failed: %s", path, e)
-            return f"Error: {e}"
+            return ReadFailureText(f"Error: {e}")
         if start_line is None and end_line is None:
-            return confirmed_file_text(content)
+            return content
         lines = split_file_lines(content)
         # Clamp like LocalSandbox.read_file: a negative start must not wrap
         # around through negative-index slicing.
