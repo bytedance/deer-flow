@@ -538,7 +538,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         self._history: OrderedDict[_RunScopeKey, list[_CallObservation]] = OrderedDict()
         self._warned: dict[_RunScopeKey, set[_ObservationKey]] = defaultdict(set)
         # Tools currently blocked by ToolProgressMiddleware in each run scope.
-        self._blocked_tools: dict[_RunScopeKey, set[str]] = defaultdict(set)
+        self._blocked_tools: dict[_RunScopeKey, frozenset[str]] = {}
         # Windowed per-tool-type frequency: recent tool names per run scope,
         # trimmed to ``window_size`` so the count decays instead of growing
         # monotonically (replaces the old monotonic ``_tool_freq`` integer).
@@ -573,7 +573,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
     def release_policy_parameters(self) -> dict[str, object]:
         return {
-            "repetition_key": "call_and_result_v1",
+            "repetition_key": "call_and_result_v2",
             "read_prediction": "refresh_after_successful_write",
             "warn_threshold": self.warn_threshold,
             "hard_limit": self.hard_limit,
@@ -772,24 +772,21 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
         scope_key = self._run_scope_key(runtime)
         thread_id, run_id = scope_key
-        with self._lock:
-            prior_blocked = frozenset(self._blocked_tools.get(scope_key, ()))
-        previous_outcome = _previous_observation(messages, blocked_tools=prior_blocked)
         tool_calls = getattr(last_msg, "tool_calls", None)
         read_paths = {path for call in tool_calls or () if call.get("name") == "read_file" and (path := _tool_file_path(call)) is not None}
 
         with self._lock:
-            if previous_outcome is not None and (previous_outcome.blocked_tools or previous_outcome.unblocked_tools):
-                scope_blocked = self._blocked_tools[scope_key]
-                scope_blocked.difference_update(previous_outcome.unblocked_tools)
-                scope_blocked.update(previous_outcome.blocked_tools)
-                if not scope_blocked:
-                    self._blocked_tools.pop(scope_key, None)
-            current_blocked = frozenset(self._blocked_tools.get(scope_key, ()))
-
+            current_blocked = self._blocked_tools.get(scope_key, frozenset())
             history = self._history.get(scope_key)
-            if history and previous_outcome is not None and _same_observation_message(history[-1], previous_outcome.observation) and history[-1].call_hash == previous_outcome.prior_call_hash:
-                history[-1] = previous_outcome.observation
+            if history:
+                previous_outcome = _previous_observation(messages, blocked_tools=current_blocked)
+                if previous_outcome is not None and _same_observation_message(history[-1], previous_outcome.observation) and history[-1].call_hash == previous_outcome.prior_call_hash:
+                    history[-1] = previous_outcome.observation
+                    current_blocked = (current_blocked - previous_outcome.unblocked_tools) | previous_outcome.blocked_tools
+                    if current_blocked:
+                        self._blocked_tools[scope_key] = current_blocked
+                    else:
+                        self._blocked_tools.pop(scope_key, None)
             if not tool_calls:
                 return None
 

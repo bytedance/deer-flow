@@ -16,14 +16,15 @@ import json
 import logging
 import re
 import threading
-import uuid
-from collections import OrderedDict, deque
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, override
+from typing import Annotated, Any, NotRequired, Self, override
 
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, AgentState
+from langchain.agents.middleware.types import OmitFromSchema
 from langchain_core.messages import ToolMessage
+from langgraph.channels import UntrackedValue
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
@@ -42,7 +43,7 @@ logger = logging.getLogger(__name__)
 HARNESS_GUARD_KEY = "deerflow_harness_guard"
 _WRITE_TOOLS = frozenset({"str_replace"})
 
-type _ScopeKey = tuple[str, str | None]
+type _ScopeKey = tuple[str, str]
 
 
 @dataclass(frozen=True)
@@ -207,21 +208,34 @@ class _ToolRecord:
     error_signature: str | None
 
 
+class _InvocationHistory(UntrackedValue[deque[_ToolRecord]]):
+    @override
+    def from_checkpoint(self, checkpoint: Any) -> Self:
+        # Every invocation gets its own history, including a resumed graph.
+        channel = super().from_checkpoint(checkpoint)
+        channel.update([deque()])
+        return channel
+
+
+class _HarnessGuardState(AgentState):
+    harness_guard_history: NotRequired[Annotated[deque[_ToolRecord], _InvocationHistory, OmitFromSchema(input=True, output=True)]]
+
+
 class HarnessGuardMiddleware(AgentMiddleware):
     """Tool-loop interceptor for write syntax verification, error hints, and anti-doom-loop."""
+
+    state_schema = _HarnessGuardState
 
     def __init__(self, config: HarnessGuardConfig | None = None) -> None:
         self.config = config if config is not None else HarnessGuardConfig()
         self._lock = threading.Lock()
-        self._fallback_run_ids: OrderedDict[int, tuple[object, str]] = OrderedDict()
-        self._max_fallback_run_ids = max(1, self.config.max_tracked_scopes * 2)
         # Bounded LRU history: _ScopeKey -> deque of _ToolRecord
         self._history: BoundedDict[_ScopeKey, deque[_ToolRecord]] = BoundedDict(maxsize=self.config.max_tracked_scopes)
 
     def _get_history(self, scope_key: _ScopeKey) -> deque[_ToolRecord]:
         with self._lock:
             if scope_key not in self._history:
-                self._history[scope_key] = deque(maxlen=self.config.max_loop_history)
+                self._history[scope_key] = deque()
             return self._history[scope_key]
 
     def _get_thread_id(self, runtime: Any) -> str:
@@ -233,80 +247,25 @@ class HarnessGuardMiddleware(AgentMiddleware):
         return "default"
 
     @staticmethod
-    def _fallback_anchor(runtime: Any) -> object:
-        """Resolve a stable per-invocation anchor shared across tool calls and after_agent."""
-        control = getattr(runtime, "control", None)
-        if control is not None:
-            return control
+    def _get_run_id(runtime: Any) -> str | None:
+        context = getattr(runtime, "context", None)
+        if isinstance(context, dict):
+            run_id = context.get("run_id")
+            if isinstance(run_id, str) and run_id:
+                return run_id
 
-        # ToolRuntime in wrap_tool_call has no direct .control attribute, but carries
-        # the parent Pregel Runtime under config["configurable"]["__pregel_runtime"].
-        config = getattr(runtime, "config", None)
-        if isinstance(config, dict):
-            configurable = config.get("configurable")
-            if isinstance(configurable, dict):
-                pregel_runtime = configurable.get("__pregel_runtime")
-                if pregel_runtime is not None:
-                    pregel_control = getattr(pregel_runtime, "control", None)
-                    return pregel_control if pregel_control is not None else pregel_runtime
+        execution_run_id = getattr(getattr(runtime, "execution_info", None), "run_id", None)
+        return str(execution_run_id) if execution_run_id is not None else None
 
-        return runtime
+    def _tool_history(self, request: ToolCallRequest) -> deque[_ToolRecord]:
+        run_id = self._get_run_id(request.runtime)
+        if run_id is not None:
+            return self._get_history((self._get_thread_id(request.runtime), run_id))
 
-    def _get_run_id(self, runtime: Any) -> str | None:
-        ctx = getattr(runtime, "context", None)
-        if isinstance(ctx, dict) and "run_id" in ctx:
-            return ctx["run_id"]
-
-        execution_info = getattr(runtime, "execution_info", None)
-        execution_run_id = getattr(execution_info, "run_id", None)
-        if execution_run_id is not None:
-            return str(execution_run_id)
-
-        # Standalone context-less run: anchor to the invocation's RunControl
-        anchor = self._fallback_anchor(runtime)
-        anchor_id = id(anchor)
-        with self._lock:
-            existing = self._fallback_run_ids.get(anchor_id)
-            if existing is not None and existing[0] is anchor:
-                self._fallback_run_ids.move_to_end(anchor_id)
-                return existing[1]
-
-            fallback_run_id = f"__invocation__:{uuid.uuid4().hex}"
-            self._fallback_run_ids[anchor_id] = (anchor, fallback_run_id)
-            self._fallback_run_ids.move_to_end(anchor_id)
-            while len(self._fallback_run_ids) > self._max_fallback_run_ids:
-                self._fallback_run_ids.popitem(last=False)
-            return fallback_run_id
-
-    def _release_fallback_run_id(self, runtime: Any) -> None:
-        """Release a completed invocation's fallback anchor, if it used one."""
-        ctx = getattr(runtime, "context", None)
-        if isinstance(ctx, dict) and "run_id" in ctx:
-            return
-
-        execution_info = getattr(runtime, "execution_info", None)
-        if getattr(execution_info, "run_id", None) is not None:
-            return
-
-        anchor = self._fallback_anchor(runtime)
-        anchor_id = id(anchor)
-        with self._lock:
-            existing = self._fallback_run_ids.get(anchor_id)
-            if existing is not None and existing[0] is anchor:
-                self._fallback_run_ids.pop(anchor_id, None)
-
-    @override
-    def after_agent(self, state: Any, runtime: Any) -> dict | None:
-        self._release_fallback_run_id(runtime)
-        return None
-
-    @override
-    async def aafter_agent(self, state: Any, runtime: Any) -> dict | None:
-        self._release_fallback_run_id(runtime)
-        return None
-
-    def _scope_key(self, request: ToolCallRequest) -> _ScopeKey:
-        return self._get_thread_id(request.runtime), self._get_run_id(request.runtime)
+        if isinstance(request.state, dict) and isinstance(history := request.state.get("harness_guard_history"), deque):
+            return history
+        # Direct calls outside an agent graph have no invocation channel.
+        return deque()
 
     def _check_write_syntax_block(self, request: ToolCallRequest) -> ToolMessage | None:
         """Perform pre-execution syntax validation on write operations."""
@@ -384,8 +343,7 @@ class HarnessGuardMiddleware(AgentMiddleware):
             error_sig = classify_tool_error(raw_text)
 
         # Update sliding history
-        scope = self._scope_key(request)
-        history = self._get_history(scope)
+        history = self._tool_history(request)
 
         sig_str = error_sig.signature if error_sig else None
         record = _ToolRecord(tool_name=tool_name, is_error=is_error, error_signature=sig_str)
@@ -416,6 +374,8 @@ class HarnessGuardMiddleware(AgentMiddleware):
                     oscillation_warning = f"[HARNESS GUARD: OSCILLATION DETECTED] Alternating failing tool loop detected between '{r0.tool_name}' and '{r1.tool_name}'. Pause and re-evaluate your strategy."
 
             history.append(record)
+            if len(history) > self.config.max_loop_history:
+                history.popleft()
 
         # Inject hints into ToolMessage content while preserving structured content blocks
         injected_parts: list[str] = []
