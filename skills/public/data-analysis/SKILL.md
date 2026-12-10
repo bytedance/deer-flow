@@ -139,6 +139,20 @@ hold exactly (typically more than 15 significant digits) stops the export before
 the output file is opened. CAST it to `DOUBLE` to accept rounding, or to
 `VARCHAR` to keep every digit as text.
 
+JSON exports write DATE, TIME and TIMESTAMP values as ISO 8601 text and BLOB
+values as hex text, also inside lists, structs and maps. JSON object keys are
+text, so a MAP key that is a date, timestamp, decimal, or blob is written as its
+text form, for example `{"2024-01-02": 1}`.
+
+A result column whose MAP keys have a UNION or TIMESTAMP_NS type, at any depth,
+stops the JSON export before the output file is opened. The DuckDB Python client
+can merge keys that DuckDB keeps apart, such as a DECIMAL key `1.50` and a DOUBLE
+key `1.5` in one UNION, or timestamps a nanosecond apart, and the merged entry
+would be lost without an error. Use `map_entries(<column>)` to export the
+key-value pairs as a list, or CAST the keys to one plain type, such as
+`VARCHAR`. Two keys that would be written as the same JSON text also stop the
+export.
+
 ### Parameters
 
 | Parameter | Required | Description |
