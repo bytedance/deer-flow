@@ -425,11 +425,11 @@ class TestChannelBase:
 
     def test_channel_capabilities_match_channel_defaults(self):
         from app.channels.buzz import BuzzChannel
+        from app.channels.catalog import CHANNEL_DEFINITIONS
         from app.channels.dingtalk import DingTalkChannel
         from app.channels.discord import DiscordChannel
         from app.channels.feishu import FeishuChannel
         from app.channels.github import GitHubChannel
-        from app.channels.manager import CHANNEL_CAPABILITIES
         from app.channels.qq import QQChannel
         from app.channels.slack import SlackChannel
         from app.channels.telegram import TelegramChannel
@@ -450,7 +450,7 @@ class TestChannelBase:
             "wecom": WeComChannel(bus=bus, config={}).supports_streaming,
         }
 
-        assert {name: caps["supports_streaming"] for name, caps in CHANNEL_CAPABILITIES.items()} == defaults
+        assert {name: definition.supports_streaming for name, definition in CHANNEL_DEFINITIONS.items()} == defaults
 
 
 # ---------------------------------------------------------------------------
@@ -13765,13 +13765,13 @@ class TestTelegramStreaming:
         _run(go())
 
     def test_telegram_reports_streaming_support(self):
-        from app.channels.manager import CHANNEL_CAPABILITIES
+        from app.channels.catalog import CHANNEL_DEFINITIONS
         from app.channels.telegram import TelegramChannel
 
         bus = MessageBus()
         ch = TelegramChannel(bus=bus, config={"bot_token": "test-token"})
         assert ch.supports_streaming is True
-        assert CHANNEL_CAPABILITIES["telegram"]["supports_streaming"] is True
+        assert CHANNEL_DEFINITIONS["telegram"].supports_streaming is True
 
     def test_running_reply_registers_stream_placeholder(self):
         from app.channels.telegram import TelegramChannel

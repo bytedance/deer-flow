@@ -3,6 +3,7 @@ import logging
 
 from langchain.tools import tool
 
+from deerflow.community.fetch_signals import coerce_max_chars, truncate_markdown
 from deerflow.community.provider_credentials import resolve_api_key
 from deerflow.community.url_safety import validate_delegated_backend_url, validate_public_http_url
 from deerflow.config import get_app_config
@@ -14,7 +15,6 @@ logger = logging.getLogger(__name__)
 DEFAULT_BASE_URL = "http://localhost:11235"
 DEFAULT_TIMEOUT_S = 30
 DEFAULT_FILTER = "fit"
-DEFAULT_MAX_CHARS = 4096
 VALID_FILTERS = ("fit", "raw", "bm25", "llm")
 
 
@@ -47,28 +47,11 @@ def _coerce_timeout(value: object, default: int) -> float:
 
 
 def _coerce_max_chars(value: object) -> int:
-    """Coerce the ``max_chars`` output cap; anything but a positive integer keeps the default."""
-    if value is None:
-        return DEFAULT_MAX_CHARS
-
-    max_chars = value
-    if isinstance(value, str) and (digits := value.strip()).isdecimal():
-        try:
-            max_chars = int(digits)
-        except ValueError:
-            max_chars = None  # Python can reject an integer string that exceeds its digit limit.
-    if isinstance(max_chars, int) and not isinstance(max_chars, bool) and max_chars > 0:
-        return max_chars
-
-    logger.warning("Crawl4AI web_fetch: invalid max_chars %r in config; using %s", value, DEFAULT_MAX_CHARS)
-    return DEFAULT_MAX_CHARS
+    return coerce_max_chars(value, provider_name="Crawl4AI", log=logger)
 
 
 def _truncate(markdown: str, max_chars: int) -> str:
-    """Cut to ``max_chars`` and say so, so the model knows the page goes on."""
-    if len(markdown) <= max_chars:
-        return markdown
-    return f"{markdown[:max_chars]}\n\n[web_fetch: truncated to the first {max_chars} of {len(markdown)} characters]"
+    return truncate_markdown(markdown, max_chars)
 
 
 def _coerce_bool(value: object, default: bool) -> bool:

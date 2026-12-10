@@ -17,6 +17,7 @@ dependencies = [
     "dotenv>=0.9.9",
     "exa-py>=1.0.0",
     "httpx>=0.28.0",
+    "idna>=3.0",
     "jsonschema>=4.26.0",
     "kubernetes>=30.0.0",
     # Lower bound reflects what the lockfile resolves and tests run against
@@ -34,6 +35,7 @@ dependencies = [
     # Standalone Studio's pre-runtime persistence repair is validated against
     # the 0.30.0 store lifecycle and must not resolve an older implementation.
     "langgraph-runtime-inmem>=0.30.0",
+    "markdown-it-py>=4.2.0",
     "markdownify>=1.2.2",
     "markitdown[all,xlsx]>=0.0.1a2",
     "packaging>=24.2",

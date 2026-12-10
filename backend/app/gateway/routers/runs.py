@@ -7,8 +7,6 @@ is reused so that conversation history is preserved across calls.
 
 from __future__ import annotations
 
-import logging
-
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
@@ -17,18 +15,14 @@ from app.gateway.deps import get_feedback_repo, get_run_event_store, get_run_man
 from app.gateway.pagination import trim_run_message_page
 from app.gateway.run_models import RunCreateRequest
 from app.gateway.services import (
-    abuild_checkpoint_state_accessor,
-    serialize_wait_run_status,
+    read_wait_run_result,
     sse_consumer,
-    start_run,
     start_run_reporting_reuse,
     wait_for_run_completion,
 )
 from app.gateway.sse_headers import sse_response_headers
-from deerflow.runtime import RunStatus, serialize_channel_values_for_api
 from deerflow.utils.thread_id import resolve_thread_id
 
-logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/runs", tags=["runs"])
 
 
@@ -50,10 +44,11 @@ async def stateless_stream(body: RunCreateRequest, request: Request) -> Streamin
     thread_id = _resolve_thread_id(body)
     bridge = get_stream_bridge(request)
     run_mgr = get_run_manager(request)
-    record = await start_run(body, thread_id, request)
+    started = await start_run_reporting_reuse(body, thread_id, request)
+    record = started.record
 
     return StreamingResponse(
-        sse_consumer(bridge, record, request, run_mgr),
+        sse_consumer(bridge, record, request, run_mgr, apply_on_disconnect=started.created),
         media_type="text/event-stream",
         headers=sse_response_headers(content_location=f"/api/threads/{thread_id}/runs/{record.run_id}"),
     )
@@ -78,22 +73,8 @@ async def stateless_wait(body: RunCreateRequest, request: Request) -> dict:
     if record.task is not None:
         completed = await wait_for_run_completion(bridge, record, request, run_mgr, apply_on_disconnect=started.created)
 
-    if completed and record.status == RunStatus.error:
-        return serialize_wait_run_status(record)
-
     if completed:
-        try:
-            accessor, config = await abuild_checkpoint_state_accessor(
-                request,
-                thread_id=thread_id,
-                assistant_id=body.assistant_id,
-            )
-            snapshot = await accessor.aget(config)
-            snapshot_config = snapshot.config or {}
-            if snapshot_config.get("configurable", {}).get("checkpoint_id"):
-                return serialize_channel_values_for_api(snapshot.values)
-        except Exception:
-            logger.exception("Failed to fetch final state for run %s", record.run_id)
+        return await read_wait_run_result(request, record)
 
     return {"status": record.status.value, "error": record.error}
 

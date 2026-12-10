@@ -17,8 +17,9 @@ import sys
 import tempfile
 import uuid
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -40,6 +41,10 @@ except ImportError:
 
 # Cache directory for persistent DuckDB databases
 CACHE_DIR = os.path.join(tempfile.gettempdir(), ".data-analysis-cache")
+
+
+class ExportOverInputError(ValueError):
+    """The export destination refers to one of the source files."""
 
 
 def compute_files_hash(files: list[str]) -> str:
@@ -477,6 +482,8 @@ def action_query(
     sql: str,
     table_map: dict[str, str],
     output_file: str | None = None,
+    *,
+    input_files: Sequence[str] = (),
 ) -> str:
     """Execute a SQL query and return/export results."""
     try:
@@ -490,6 +497,7 @@ def action_query(
                 )
         result = con.execute(sql)
         columns = [desc[0] for desc in result.description]
+        column_types = [desc[1] for desc in result.description]
         rows = result.fetchall()
     except Exception as e:
         error_msg = f"SQL Error: {e}\n\nAvailable tables:\n"
@@ -502,7 +510,13 @@ def action_query(
 
     # Format output
     if output_file:
-        return _export_results(columns, rows, output_file)
+        return _export_results(
+            columns,
+            rows,
+            output_file,
+            input_files=input_files,
+            column_types=column_types,
+        )
 
     # Print as table
     return _format_table(columns, rows)
@@ -543,21 +557,121 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
     return result
 
 
+# Keep table escapes and encode inline markup as text. Character references
+# avoid producing backslash-bracket pairs that the preview treats as LaTeX.
+_MARKDOWN_CELL_ESCAPES = str.maketrans(
+    {
+        **{char: f"&#{ord(char)};" for char in "*_[]`~$@"},
+        "\\": r"\\",
+        "|": r"\|",
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+    }
+)
+_MARKDOWN_AUTOLINK_PREFIX = re.compile(r"https?:(?=//)|www\.", re.IGNORECASE)
+
+
 def _markdown_cell(value: object) -> str:
-    """Keep table delimiters and line breaks inside a single Markdown cell."""
-    return (
-        str(value)
-        .replace("\\", "\\\\")
-        .replace("|", "\\|")
-        .replace("\r\n", "\n")
-        .replace("\r", "\n")
-        .replace("\n", "<br>")
+    """Preserve cell text and render only source line breaks as ``<br>``."""
+    escaped = str(value).translate(_MARKDOWN_CELL_ESCAPES)
+    # GFM can consume entities verbatim inside a bare autolink. Defer link
+    # detection until after entity decoding by escaping the prefix punctuation.
+    escaped = _MARKDOWN_AUTOLINK_PREFIX.sub(
+        lambda match: f"{match[0][:-1]}&#{ord(match[0][-1])};", escaped
     )
+    return escaped.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>")
 
 
-def _export_results(columns: list[str], rows: list[tuple], output_file: str) -> str:
+def _json_default(value: object) -> object:
+    """Write DECIMAL results as JSON numbers only when no digits are lost."""
+    if isinstance(value, Decimal):
+        number = float(value)
+        # The shortest float text must still compare equal to the original.
+        if Decimal(repr(number)) == value:
+            return number
+        # Large integers such as -2**63 are exact doubles whose repr is shortened.
+        if value == value.to_integral_value() and Decimal(number) == value:
+            return int(value)
+        raise ValueError(
+            f"DECIMAL value {value} cannot be exported as an exact JSON number. "
+            "CAST it to DOUBLE to accept rounding, or to VARCHAR to keep every digit."
+        )
+    return str(value)
+
+
+def _lossy_map_key_type(column_type: object) -> str | None:
+    """Return a MAP key type, at any depth, whose entries fetchall() can merge."""
+    type_id = getattr(column_type, "id", None)
+    if type_id not in ("map", "list", "array", "struct", "union"):
+        return None
+    children = list(column_type.children)
+    # UNION keys that DuckDB keeps apart (1.50 and 1.5) become one equal Python
+    # key, and so do TIMESTAMP_NS keys within a microsecond.
+    if type_id == "map" and children[0][1].id in ("union", "timestamp_ns"):
+        return str(children[0][1])
+    for _, child in children:
+        found = _lossy_map_key_type(child)
+        if found:
+            return found
+    return None
+
+
+def _json_key(key: object, column: str) -> str:
+    """Return the text a JSON object key is written as."""
+    if isinstance(key, str):
+        return key
+    if key is None or isinstance(key, (bool, int, float)):
+        # NaN and Infinity raise ValueError here, as they do for values.
+        return json.dumps(key, allow_nan=False)
+    return str(_json_value(key, column))
+
+
+def _json_value(value: object, column: str) -> object:
+    """Convert a DuckDB value to JSON form at any depth, including MAP keys."""
+    if isinstance(value, dict):
+        converted: dict[str, object] = {}
+        for key, item in value.items():
+            name = _json_key(key, column)
+            if name in converted:
+                raise ValueError(
+                    "JSON export requires MAP keys that stay distinct as JSON text; "
+                    f"column {column!r} has duplicate key {name!r}. "
+                    "CAST the MAP keys to one type, such as VARCHAR, in SQL."
+                )
+            converted[name] = _json_value(item, column)
+        return converted
+    if isinstance(value, (list, tuple)):
+        return [_json_value(item, column) for item in value]
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    return value
+
+
+def _validate_export_target(output_file: str, input_files: Sequence[str]) -> None:
+    if not input_files or not os.path.exists(output_file):
+        return
+    for file_path in input_files:
+        if os.path.exists(file_path) and os.path.samefile(output_file, file_path):
+            raise ExportOverInputError(
+                f"--output-file {output_file} refers to input file {file_path}"
+            )
+
+
+def _export_results(
+    columns: list[str],
+    rows: list[tuple],
+    output_file: str,
+    *,
+    input_files: Sequence[str] = (),
+    column_types: Sequence[object] = (),
+) -> str:
     """Export query results to a file (CSV, JSON, or Markdown)."""
     os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
+    # Preparing the parent can make a previously unresolved target reachable.
+    _validate_export_target(output_file, input_files)
     ext = os.path.splitext(output_file)[1].lower()
 
     if ext == ".csv":
@@ -576,22 +690,30 @@ def _export_results(columns: list[str], rows: list[tuple], output_file: str) -> 
                 + ", ".join(repr(name) for name in duplicates)
                 + ". Use SQL aliases (AS) to give each result column a distinct name."
             )
-        records = []
-        for row in rows:
-            record = {}
-            for i, col in enumerate(columns):
-                val = row[i]
-                # Handle non-JSON-serializable types
-                if hasattr(val, "isoformat"):
-                    val = val.isoformat()
-                elif isinstance(val, (bytes, bytearray)):
-                    val = val.hex()
-                record[col] = val
-            records.append(record)
+        for col, column_type in zip(columns, column_types):
+            key_type = _lossy_map_key_type(column_type)
+            if key_type:
+                hint = f"map_entries({_quote_identifier(col)})"
+                raise ValueError(
+                    "JSON export requires MAP keys that Python keeps apart; "
+                    f"column {col!r} has keys of type {key_type}, where keys such "
+                    "as 1.50 and 1.5 in a UNION, or timestamps a nanosecond apart, "
+                    f"merge and lose entries. Use {hint} in SQL to export "
+                    "key-value pairs as a list, or CAST the keys to one plain "
+                    "type, such as VARCHAR."
+                )
+        records = [
+            {col: _json_value(val, col) for col, val in zip(columns, row)}
+            for row in rows
+        ]
         # Reject non-JSON numbers, including nested values, before touching the
         # destination so a failed export cannot overwrite an existing result.
         serialized = json.dumps(
-            records, indent=2, ensure_ascii=False, default=str, allow_nan=False
+            records,
+            indent=2,
+            ensure_ascii=False,
+            default=_json_default,
+            allow_nan=False,
         )
         with open(output_file, "w", encoding="utf-8") as f:
             f.write(serialized)
@@ -770,13 +892,20 @@ def main():
         parser.error("--table is required for 'summary' action")
 
     try:
+        if args.action == "query" and args.output_file:
+            _validate_export_target(args.output_file, args.files)
+
         with open_analysis_cache(args.files) as (con, table_map):
             if args.action == "inspect":
                 action_inspect(con, table_map)
             elif args.action == "query":
-                action_query(con, args.sql, table_map, args.output_file)
+                action_query(
+                    con, args.sql, table_map, args.output_file, input_files=args.files
+                )
             elif args.action == "summary":
                 action_summary(con, args.table, table_map)
+    except ExportOverInputError as exc:
+        parser.error(str(exc))
     except ValueError as exc:
         logger.error("Error: %s", exc)
         sys.exit(1)

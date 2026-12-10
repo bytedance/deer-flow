@@ -10,6 +10,7 @@ from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased, defer
+from sqlalchemy.sql.expression import ColumnElement
 
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.persistence.extension_leases.model import ExtensionExecutionLeaseRow
@@ -19,6 +20,7 @@ from deerflow.subagents.acceptance_checks import AcceptanceVerdict, validate_acc
 from deerflow.subagents.batch_dependencies import batch_dependencies
 from deerflow.subagents.batch_runtime import BATCH_CONTINUATION_NAMESPACE, BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchItemInput, batch_continuation_key
 from deerflow.subagents.report_contract import normalize_acceptance_criteria
+from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.time import coerce_iso
 
 BATCH_ACTIVE_STATUSES = ("queued", "running", "paused")
@@ -40,6 +42,10 @@ _BATCH_PUBLIC_FIELDS = (
     "completed_at",
 )
 _BATCH_TIMESTAMP_FIELDS = ("created_at", "updated_at", "completed_at")
+_PROVIDER_UNAVAILABLE_STREAK_KEY = "_provider_unavailable_streak"
+_PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY = "_provider_unavailable_pause_reason"
+_PROVIDER_UNAVAILABLE_PAUSE_THRESHOLD = 3
+_PROVIDER_UNAVAILABLE_PAUSE_REASON = f"Provider unavailable after {_PROVIDER_UNAVAILABLE_PAUSE_THRESHOLD} consecutive subagent item failures. Resume after the model endpoint recovers."
 _ITEM_PUBLIC_FIELDS = (
     "id",
     "batch_id",
@@ -63,6 +69,38 @@ _ITEM_TIMESTAMP_FIELDS = ("started_at", "completed_at", "created_at", "updated_a
 
 
 _USAGE_COUNTERS = ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens")
+# A batch holds up to 100,000 items. Their rows are inserted in chunks of this
+# many: each chunk is one awaited statement, so other streams and timers run
+# between chunks instead of waiting for the whole batch.
+_ITEM_INSERT_CHUNK = 1000
+
+
+def _item_insert_values(batch_id: str, items: list[BatchItemInput], now: datetime) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return the item rows and dependency edges of a new batch as insert values.
+
+    Linear in the item count, so ``create_batch`` runs it on the assembly pool
+    rather than on the event loop. Raises ``ValueError`` for invalid dependencies.
+    """
+    dependencies = batch_dependencies(items)
+    rows = [
+        {
+            "id": f"batch-item-{uuid.uuid4().hex}",
+            "batch_id": batch_id,
+            "item_key": item["key"],
+            "position": position,
+            "prompt": item["prompt"],
+            "acceptance_criteria": normalize_acceptance_criteria(item.get("acceptance_criteria")) or None,
+            "status": "pending",
+            "attempt": 0,
+            "result_truncated": False,
+            "created_at": now,
+            "updated_at": now,
+        }
+        for position, item in enumerate(items)
+    ]
+    identities = {row["item_key"]: row["id"] for row in rows} if dependencies else {}
+    edges = [{"item_id": identities[key], "prerequisite_id": identities[dependency]} for key, required in dependencies.items() for dependency in required]
+    return rows, edges
 
 
 def _usage_count(value: Any) -> int:
@@ -149,6 +187,10 @@ class SubagentBatchRepository:
                 data[key] = coerce_iso(data[key])
         if row.continuation_status is not None:
             data.update(continuation_status=row.continuation_status, continuation_run_id=row.continuation_run_id)
+        spec = row.execution_spec if isinstance(row.execution_spec, dict) else {}
+        pause_reason = spec.get(_PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY)
+        if row.status == "paused" and isinstance(pause_reason, str):
+            data["pause_reason"] = pause_reason
         return data
 
     @staticmethod
@@ -173,6 +215,12 @@ class SubagentBatchRepository:
             if data.get(key) is not None:
                 data[key] = coerce_iso(data[key])
         return data
+
+    async def has_submission(self, *, user_id: str, thread_id: str, submission_key: str) -> bool:
+        """Whether a batch exists for this submission key, without loading or verifying it."""
+        async with self._sf() as session:
+            query = select(SubagentBatchRow.id).filter_by(user_id=user_id, thread_id=thread_id, submission_key=submission_key)
+            return await session.scalar(query.limit(1)) is not None
 
     async def find_submission(self, *, user_id: str, thread_id: str, submission_key: str, digest: str) -> dict[str, Any] | None:
         """Return the receipt for an exact replay before applying new-batch limits."""
@@ -222,8 +270,8 @@ class SubagentBatchRepository:
             if not tool_call_id or not isinstance(digest, str) or not digest:
                 raise ValueError("A dispatch-scoped batch requires a tool call ID and a submission digest.")
             await self._check_legacy_submission(user_id=user_id, thread_id=thread_id, tool_call_id=tool_call_id, incarnation=execution_spec.get(THREAD_INCARNATION_CONTEXT_KEY))
-        dependencies = batch_dependencies(items)
         now = datetime.now(UTC)
+        rows, edges = await run_assembly(_item_insert_values, batch_id, items, now)
         values = dict(
             id=batch_id,
             user_id=user_id,
@@ -244,22 +292,6 @@ class SubagentBatchRepository:
             created_at=now,
             updated_at=now,
         )
-        rows = [
-            SubagentBatchItemRow(
-                id=f"batch-item-{uuid.uuid4().hex}",
-                batch_id=batch_id,
-                item_key=item["key"],
-                position=position,
-                prompt=item["prompt"],
-                acceptance_criteria=normalize_acceptance_criteria(item.get("acceptance_criteria")) or None,
-                status="pending",
-                attempt=0,
-                result_truncated=False,
-                created_at=now,
-                updated_at=now,
-            )
-            for position, item in enumerate(items)
-        ]
         async with self._sf() as session, session.begin():
             insert = postgres_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
             statement = insert(SubagentBatchRow).values(**values).on_conflict_do_nothing(index_elements=["user_id", "submission_key"]).returning(SubagentBatchRow)
@@ -271,13 +303,12 @@ class SubagentBatchRepository:
                     raise RuntimeError("Conflicting batch submission disappeared before it could be read")
                 return await self._submission_receipt(session, existing, thread_id=thread_id, digest=digest)
 
-            session.add_all(rows)
-            # Both dependency edges and receipt counts need the item rows in the database.
-            await session.flush()
-            if dependencies:
-                identities = {row.item_key: row.id for row in rows}
-                session.add_all(SubagentBatchDependencyRow(item_id=identities[key], prerequisite_id=identities[dependency]) for key, required in dependencies.items() for dependency in required)
-                await session.flush()
+            # Core inserts in bounded chunks: building and flushing one ORM
+            # object per item would hold the event loop for the whole batch.
+            # Items go first, since the dependency edges reference them.
+            for table, values in ((SubagentBatchItemRow.__table__, rows), (SubagentBatchDependencyRow.__table__, edges)):
+                for start in range(0, len(values), _ITEM_INSERT_CHUNK):
+                    await session.execute(table.insert(), values[start : start + _ITEM_INSERT_CHUNK])
             return await self._with_counts(session, batch)
 
     async def _counts(self, session: AsyncSession, batch_id: str) -> Counter[str]:
@@ -526,25 +557,36 @@ class SubagentBatchRepository:
 
     async def suppress_thread_continuations(self, thread_id: str, *, goal_created_at: str | None = None) -> None:
         """Called while the host owns the thread's Goal/deletion operation."""
+        scope = SubagentBatchRow.thread_id == thread_id
+        if goal_created_at is not None:
+            scope = scope & (SubagentBatchRow.continuation_json["goal"]["created_at"].as_string() == goal_created_at) & (SubagentBatchRow.continuation_json["goal"]["status"].as_string() == "active")
+        await self._suppress_continuations(scope)
+
+    async def suppress_run_continuations(self, run_id: str) -> list[tuple[str, str]]:
+        """Revoke follow-up leases and return the affected batch and owner IDs for reconciliation."""
+        return await self._suppress_continuations(SubagentBatchRow.run_id == run_id)
+
+    async def _suppress_continuations(self, scope: ColumnElement[bool]) -> list[tuple[str, str]]:
         async with self._sf() as session:
-            batches = select(SubagentBatchRow.id).where(SubagentBatchRow.thread_id == thread_id, SubagentBatchRow.continuation_status.in_(("pending", "dispatching")))
-            if goal_created_at is not None:
-                batches = batches.where(SubagentBatchRow.continuation_json["goal"]["created_at"].as_string() == goal_created_at, SubagentBatchRow.continuation_json["goal"]["status"].as_string() == "active")
+            batches = select(SubagentBatchRow.id).where(scope, SubagentBatchRow.continuation_status.in_(("pending", "dispatching")))
             # Match claim/cancel lock order: batch first, then execution fence.
             ids = list((await session.scalars(batches.order_by(SubagentBatchRow.completed_at, SubagentBatchRow.id).with_for_update())).all())
             if not ids:
-                return
-            ids = list(
-                (
-                    await session.scalars(
-                        update(SubagentBatchRow).where(SubagentBatchRow.id.in_(ids), SubagentBatchRow.continuation_status.in_(("pending", "dispatching"))).values(continuation_status="suppressed").returning(SubagentBatchRow.id)
-                    )
-                ).all()
+                return []
+            suppressed = await session.execute(
+                update(SubagentBatchRow)
+                .where(SubagentBatchRow.id.in_(ids), SubagentBatchRow.continuation_status.in_(("pending", "dispatching")))
+                .values(continuation_status="suppressed")
+                .returning(SubagentBatchRow.id, SubagentBatchRow.user_id)
             )
+            affected = [(batch_id, user_id) for batch_id, user_id in suppressed.tuples()]
             await session.execute(
-                update(ExtensionExecutionLeaseRow).where(ExtensionExecutionLeaseRow.namespace == BATCH_CONTINUATION_NAMESPACE, ExtensionExecutionLeaseRow.resource_id.in_(ids)).values(expires_at=0, epoch=ExtensionExecutionLeaseRow.epoch + 1)
+                update(ExtensionExecutionLeaseRow)
+                .where(ExtensionExecutionLeaseRow.namespace == BATCH_CONTINUATION_NAMESPACE, ExtensionExecutionLeaseRow.resource_id.in_([batch_id for batch_id, _ in affected]))
+                .values(expires_at=0, epoch=ExtensionExecutionLeaseRow.epoch + 1)
             )
             await session.commit()
+            return affected
 
     async def latest_run_state(self, thread_id: str, *, user_id: str) -> dict | None:
         async with self._sf() as session:
@@ -811,6 +853,7 @@ class SubagentBatchRepository:
         completed_at: datetime,
         acceptance_verdict: AcceptanceVerdict | None = None,
         result_artifact: dict[str, Any] | None = None,
+        provider_unavailable: bool = False,
     ) -> bool:
         async with self._sf() as session:
             item, batch = await self._owned_item_for_update(session, item_id, lease_owner)
@@ -847,9 +890,26 @@ class SubagentBatchRepository:
             if not await self._write_owned_item(session, item_id, lease_owner, values):
                 return False
             if batch is not None:
-                # A SQLite parent read has no row lock: preserve a concurrent
-                # pause before deriving the batch projection under our write lock.
+                # SQLite ignores FOR UPDATE. The item write serializes writers;
+                # refresh the parent before reading a peer's committed streak.
                 await session.refresh(batch)
+                if not cancelled:
+                    spec = dict(batch.execution_spec or {})
+                    previous_streak = spec.get(_PROVIDER_UNAVAILABLE_STREAK_KEY, 0)
+                    if not isinstance(previous_streak, int) or isinstance(previous_streak, bool) or previous_streak < 0:
+                        previous_streak = 0
+                    provider_streak = previous_streak + 1 if provider_unavailable and not succeeded else 0
+                    if provider_streak:
+                        spec[_PROVIDER_UNAVAILABLE_STREAK_KEY] = provider_streak
+                    else:
+                        spec.pop(_PROVIDER_UNAVAILABLE_STREAK_KEY, None)
+                    if provider_streak >= _PROVIDER_UNAVAILABLE_PAUSE_THRESHOLD and batch.status in ("queued", "running"):
+                        spec[_PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY] = _PROVIDER_UNAVAILABLE_PAUSE_REASON
+                        batch.status = "paused"
+                    elif batch.status != "paused":
+                        spec.pop(_PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY, None)
+                    batch.execution_spec = spec
+                await session.flush()
                 await self._refresh_batch_status(session, batch, now=completed_at)
             await session.commit()
             return True
@@ -877,10 +937,12 @@ class SubagentBatchRepository:
     async def _refresh_batch_status(self, session: AsyncSession, batch: SubagentBatchRow, *, now: datetime) -> None:
         counts = await self._counts(session, batch.id)
         terminal = sum(counts[state] for state in ITEM_TERMINAL_STATUSES)
+        spec = batch.execution_spec if isinstance(batch.execution_spec, dict) else {}
+        outage_pause = batch.status == "paused" and isinstance(spec.get(_PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY), str)
         if terminal >= batch.total_items:
-            if batch.status != "cancelled":
+            if batch.status != "cancelled" and not outage_pause:
                 batch.status = "failed" if counts["failed"] > 0 and counts["succeeded"] == 0 else "completed"
-            batch.completed_at = now
+                batch.completed_at = now
         elif batch.status not in ("paused", "cancelled"):
             batch.status = "running"
         batch.updated_at = now
@@ -908,10 +970,16 @@ class SubagentBatchRepository:
                     .where(ExtensionExecutionLeaseRow.namespace == BATCH_CONTINUATION_NAMESPACE, ExtensionExecutionLeaseRow.resource_id == batch.id)
                     .values(expires_at=0, epoch=ExtensionExecutionLeaseRow.epoch + 1)
                 )
+            outage_pause = False
             if action == "pause" and batch.status in ("queued", "running"):
                 batch.status = "paused"
             elif action == "resume" and batch.status == "paused":
                 batch.status = "queued"
+                spec = dict(batch.execution_spec or {})
+                outage_pause = isinstance(spec.get(_PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY), str)
+                spec.pop(_PROVIDER_UNAVAILABLE_STREAK_KEY, None)
+                spec.pop(_PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY, None)
+                batch.execution_spec = spec
             elif action == "cancel" and batch.status not in BATCH_TERMINAL_STATUSES:
                 batch.status = "cancelled"
                 batch.completed_at = now
@@ -932,6 +1000,11 @@ class SubagentBatchRepository:
                     )
                     .execution_options(synchronize_session=False)
                 )
+            if action == "resume" and outage_pause:
+                counts = await self._counts(session, batch.id)
+                terminal = sum(counts[state] for state in ITEM_TERMINAL_STATUSES)
+                if terminal >= batch.total_items:
+                    await self._refresh_batch_status(session, batch, now=now)
             batch.updated_at = now
             await session.commit()
             return await self._with_counts(session, batch)
@@ -945,20 +1018,37 @@ class SubagentBatchRepository:
             item = await session.get(SubagentBatchItemRow, item_id, with_for_update=True)
             if item is None or item.batch_id != batch_id or item.status != "failed":
                 return None
-            item.status = "pending"
-            item.attempt = 0
-            item.error = None
-            item.result = None
-            item.result_artifact = None
-            item.result_preview = None
-            item.result_truncated = False
-            item.acceptance_verdict = None
-            item.completed_at = None
-            item.cancel_requested_at = None
-            item.updated_at = now
-            # SQLite ignores FOR UPDATE: flush first so this transaction holds the
-            # write lock, then re-read the batch a cancel may have committed since.
-            await session.flush()
+            # SQLite ignores FOR UPDATE. Advance the generation with the reset
+            # so a stale read stays stale even if the next attempt fails again.
+            generation = item.retry_generation
+            changed = await session.execute(
+                update(SubagentBatchItemRow)
+                .where(
+                    SubagentBatchItemRow.id == item_id,
+                    SubagentBatchItemRow.batch_id == batch_id,
+                    SubagentBatchItemRow.status == "failed",
+                    SubagentBatchItemRow.retry_generation == generation,
+                )
+                .values(
+                    status="pending",
+                    attempt=0,
+                    retry_generation=(generation or 0) + 1,
+                    error=None,
+                    result=None,
+                    result_artifact=None,
+                    result_preview=None,
+                    result_truncated=False,
+                    acceptance_verdict=None,
+                    completed_at=None,
+                    cancel_requested_at=None,
+                    updated_at=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if changed.rowcount != 1:
+                return None
+            await session.refresh(item)
+            # The write lock now protects the parent cancellation recheck.
             await session.refresh(batch)
             # Cancellation is final; reopening the batch would run work the user
             # stopped. Returning without commit discards the item reset.

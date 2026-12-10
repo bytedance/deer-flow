@@ -14,6 +14,7 @@ from langgraph.store.memory import InMemoryStore
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from support.postgres import asyncpg_test_url
+from support.scaling import LINEAR_LIMIT, growth
 
 from deerflow.persistence.thread_meta.memory import MemoryThreadMetaStore
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
@@ -43,6 +44,26 @@ async def test_title_query_is_literal_unicode_and_precedes_pagination(threads):
     assert [r["thread_id"] for r in await threads.search(query="STRASSE_100%", user_id="alice")] == ["d"]
     assert [r["thread_id"] for r in await threads.search(query="%", user_id="alice")] == ["d"]
     assert len(await threads.search(query="  ", user_id="alice")) == 4
+
+
+@pytest.mark.anyio
+async def test_search_routes_legacy_tui_threads_to_the_default_agent(threads):
+    from app.gateway.search_corpus import GatewaySearchCorpus
+
+    for thread_id, metadata in [
+        ("legacy", {"source": "tui"}),
+        ("custom", {}),
+        ("explicit-custom", {"source": "tui", "agent_name": "lead-agent"}),
+    ]:
+        await threads.create(thread_id, user_id="default", assistant_id="lead-agent", metadata=metadata)
+    await threads.create("other-owner", user_id="alice", assistant_id="lead-agent", metadata={"source": "tui"})
+
+    async def routes(owner):
+        corpus = GatewaySearchCorpus(threads, None, None, owner)
+        return {thread.thread_id: thread.agent_name for thread in await corpus.threads()}
+
+    assert await routes("default") == {"legacy": None, "custom": "lead-agent", "explicit-custom": "lead-agent"}
+    assert await routes("alice") == {"other-owner": "lead-agent"}
 
 
 @pytest.mark.anyio
@@ -358,6 +379,41 @@ async def test_search_projection_matches_chat_control_message_exclusions(index):
     scope = await corpus.threads()
     assert not (await index.search(corpus, query="hidden marker", threads=scope, limit=20)).items
     assert (await index.search(corpus, query="user text", threads=scope, limit=20)).items[0].text == "user text"
+
+
+def _user_row(text: str) -> dict:
+    return {"event_type": "llm.human.input", "category": "message", "content": {"type": "human", "id": "u", "content": text}}
+
+
+# Each pair pins what the former ``re.sub`` with a ``</\1>`` backreference left.
+# A block ends only at the closing tag of its own name, and an opening whose
+# closing never comes stays in the text.
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ("<uploaded_files>a<current_uploads>b</uploaded_files>c</current_uploads>d", "c</current_uploads>d"),
+        ("<current_uploads>open <slash_skill_activation>s</slash_skill_activation>text", "<current_uploads>open text"),
+        ("x<uploaded_files>never<current_uploads>u</current_uploads>y", "x<uploaded_files>nevery"),
+        ("a<current_uploads>u</current_uploads>b<current_uploads>open", "ab<current_uploads>open"),
+    ],
+)
+def test_search_text_strips_hidden_blocks_like_the_former_regex(text, kept):
+    from app.gateway.search_corpus import visible_search_text
+
+    assert visible_search_text(_user_row(text), thread_id="t") == ("user", kept)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda n: "text " + "<current_uploads>" * n,
+        lambda n: "text " + "<uploaded_files><slash_skill_activation>" * n + "<current_uploads>u</current_uploads>",
+    ],
+)
+def test_search_text_strip_is_linear_in_unclosed_openings(make):
+    from app.gateway.search_corpus import visible_search_text
+
+    assert growth(lambda n: visible_search_text(_user_row(make(n)), thread_id="t"), 100) < LINEAR_LIMIT
 
 
 @pytest.mark.anyio
