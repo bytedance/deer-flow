@@ -995,6 +995,36 @@ def test_compaction_keeps_reused_tool_call_ids_with_their_own_turns() -> None:
     assert prompt.index("OUTPUT_ONE") < prompt.index("OUTPUT_TWO")
 
 
+def test_compaction_does_not_move_a_result_across_a_reused_id_turn() -> None:
+    """A reused id must not let a later result fill an earlier interrupted call.
+
+    The first ``call_0`` returned nothing and the second ``call_0`` returned
+    ``b.txt``. The summary source must mark the first call interrupted and keep
+    the stored result after the second call, even though both calls share an id.
+    """
+    middleware = _middleware()
+    messages = [
+        HumanMessage(content="first request", id="first"),
+        AIMessage(content="reading a", id="plan-1", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "a.txt"}}]),
+        HumanMessage(content="second request", id="second"),
+        AIMessage(content="reading b", id="plan-2", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "b.txt"}}]),
+        ToolMessage(content="B_FILE_BODY", tool_call_id="call_0", id="result-2"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    note = "[Tool call was interrupted and did not return a result.]"
+    assert prompt.count(note) == 1
+    assert prompt.count("B_FILE_BODY") == 1
+    # The interruption belongs to the first turn; the stored result stays after
+    # the second call instead of moving under the first one.
+    assert prompt.index(note) < prompt.index("second request")
+    assert prompt.index("b.txt") < prompt.index("B_FILE_BODY")
+
+
 def test_cutoff_on_an_untraceable_result_still_summarizes_coherently() -> None:
     """When the size cutoff lands on a ToolMessage, the base-class search retreats
     to the issuing AIMessage only if the ids match. A result whose call it cannot

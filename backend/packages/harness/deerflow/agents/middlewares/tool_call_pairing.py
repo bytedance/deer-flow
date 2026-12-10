@@ -452,7 +452,21 @@ def _normalize_tool_call_ids(messages: list) -> list:
     return [rewritten.get(index, msg) for index, msg in enumerate(messages)]
 
 
-def pair_tool_call_history(messages: list) -> tuple[list, int, int]:
+def _claim_result_from_owning_turn(
+    queue: deque[tuple[int | None, ToolMessage]] | None,
+    owner: int,
+) -> ToolMessage | None:
+    """Return the earliest result issued by ``owner``'s turn, leaving others queued."""
+    if not queue:
+        return None
+    for entry in queue:
+        if entry[0] == owner:
+            queue.remove(entry)
+            return entry[1]
+    return None
+
+
+def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True) -> tuple[list, int, int]:
     """Return messages repaired into one request-shaped AI/tool transcript.
 
     Results are emitted directly after the AIMessage that issued their call, in
@@ -462,16 +476,32 @@ def pair_tool_call_history(messages: list) -> tuple[list, int, int]:
     this history is dropped: with its issuer gone it can only be attributed to
     the wrong request.
 
+    Providers can number every response's calls from ``call_0``, so one id may
+    name a call in several turns. ``cross_turn_reuse=True`` keeps the request
+    path's FIFO contract: the earliest unclaimed result for an id fills the
+    earliest call with that id, which is the only replay shape tested against
+    strict providers. ``cross_turn_reuse=False`` keeps a result with the turn
+    that produced it, so a reused id cannot fill an interrupted call from an
+    earlier turn. The summarizer passes ``False`` because moving a later turn's
+    output under an earlier call would misattribute it in the summary text.
+
     The input list and its messages are not modified; changed messages are
     copies. Returns the repaired list, the number of placeholders injected and
     the number of orphan results dropped.
     """
     normalized = _normalize_tool_call_ids(messages)
 
-    tool_messages_by_id: dict[str, deque[ToolMessage]] = defaultdict(deque)
-    for msg in normalized:
+    # Track which AI turn issued each stored result: the nearest preceding AI
+    # message. The request path only consults this in strict mode; the summary
+    # path uses it to refuse attribution across a reused id.
+    tool_messages_by_id: dict[str, deque[tuple[int | None, ToolMessage]]] = defaultdict(deque)
+    owning_ai: int | None = None
+    for index, msg in enumerate(normalized):
+        if getattr(msg, "type", None) == "ai":
+            owning_ai = index
+            continue
         if isinstance(msg, ToolMessage):
-            tool_messages_by_id[msg.tool_call_id].append(msg)
+            tool_messages_by_id[msg.tool_call_id].append((owning_ai, msg))
 
     tool_call_ids: set[str] = set()
     for msg in normalized:
@@ -485,7 +515,7 @@ def pair_tool_call_history(messages: list) -> tuple[list, int, int]:
     patched: list = []
     patch_count = 0
     drop_count = 0
-    for msg in normalized:
+    for index, msg in enumerate(normalized):
         if isinstance(msg, ToolMessage):
             if msg.tool_call_id in tool_call_ids:
                 continue  # Re-emitted after its AIMessage
@@ -508,7 +538,10 @@ def pair_tool_call_history(messages: list) -> tuple[list, int, int]:
                 continue
 
             tool_msg_queue = tool_messages_by_id.get(tc_id)
-            existing_tool_msg = tool_msg_queue.popleft() if tool_msg_queue else None
+            if cross_turn_reuse:
+                existing_tool_msg = tool_msg_queue.popleft()[1] if tool_msg_queue else None
+            else:
+                existing_tool_msg = _claim_result_from_owning_turn(tool_msg_queue, index)
             if existing_tool_msg is not None:
                 if tc.get("invalid_tool_name") and _has_invalid_tool_name(existing_tool_msg.name):
                     existing_tool_msg = existing_tool_msg.model_copy(update={"name": tc["name"]})

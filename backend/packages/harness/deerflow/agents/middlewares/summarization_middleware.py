@@ -405,8 +405,11 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         # directly followed by the result that answers it, an interrupted call
         # marked as such, and no result whose call the slice does not contain. A
         # slice cut out of a longer history can hold both halves of that problem,
-        # and either one lets the summary invent or misattribute tool work.
-        paired, _, _ = pair_tool_call_history(messages)
+        # and either one lets the summary invent or misattribute tool work. When
+        # a provider reuses ids across turns, the result stays with the turn that
+        # produced it; the request path's FIFO repair would move it to the
+        # earlier call and describe a file read that never happened.
+        paired, _, _ = pair_tool_call_history(messages, cross_turn_reuse=False)
         # Redact the complete source before splitting: an identifier spanning a
         # chunk boundary must not bypass PII screening. Input remains plain text,
         # so the chat-message human-anchor filter is neither needed nor safe.
