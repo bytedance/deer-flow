@@ -1145,7 +1145,7 @@ class TestFormatConversationForUpdate:
             ("before <current_uploads>a</current_uploads>\n\nafter", "User: before after"),
             ("<current_uploads>a</current_uploads>\nask <current_uploads>tail", "User: ask &lt;current_uploads&gt;tail"),
             # This copy matches case-sensitively, unlike the message filter.
-            ("<CURRENT_UPLOADS>a</CURRENT_UPLOADS>\nquestion", "User: &lt;CURRENT_UPLOADS&gt;a&lt;/CURRENT_UPLOADS&gt;\nquestion"),
+            ("<CURRENT_UPLOADS>a</current_uploads>\nquestion", "User: &lt;CURRENT_UPLOADS&gt;a&lt;/current_uploads&gt;\nquestion"),
         ],
     )
     def test_upload_blocks_are_stripped_like_the_former_regex(self, text, rendered):
