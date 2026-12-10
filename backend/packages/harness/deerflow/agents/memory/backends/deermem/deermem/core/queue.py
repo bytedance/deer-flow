@@ -450,9 +450,14 @@ class MemoryUpdateQueue:
                 requeued.append(context)
             else:
                 # A normal update that arrived meanwhile carries the cumulative
-                # history, so it replaces the held one as coalescing would.
+                # history, so it replaces the held one as coalescing would,
+                # including the host's message merge: the held update was
+                # outside ``_items`` when the newer one arrived, so ``add``
+                # could not merge them.
                 newer.signals |= context.signals
                 newer.first_at = min(newer.first_at, context.first_at)
+                if callable(self._config.merge_queue_messages):
+                    newer.messages = self._config.merge_queue_messages(context.messages, newer.messages)
         self._items = requeued + self._items
         for context in self._items:
             hold_until = retry_at.get(queue_key(context.thread_id, context.user_id, context.agent_name))

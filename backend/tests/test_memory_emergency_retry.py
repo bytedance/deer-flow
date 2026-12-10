@@ -258,6 +258,33 @@ def test_newer_normal_update_replaces_one_held_behind_a_retry(fake) -> None:
     ]
 
 
+def test_replacing_a_held_normal_update_runs_the_host_message_merge(fake) -> None:
+    queue: MemoryUpdateQueue
+    calls: list[list[str]] = []
+
+    def update(**kwargs) -> bool:
+        calls.append(list(kwargs["messages"]))
+        if len(calls) == 1:
+            # The newer update arrives while the held one is outside ``_items``,
+            # so ``add`` finds nothing to merge it with.
+            queue.add("thread", ["newer transcript"], user_id="alice")
+        return len(calls) > 1
+
+    # Stands in for a host hook such as the project-capture merge: it carries
+    # something from the older copy into the newer one.
+    merge = MagicMock(side_effect=lambda previous, incoming: [*incoming, f"kept from {previous[0]}"])
+    queue = MemoryUpdateQueue(DeerMemConfig(merge_queue_messages=merge), MagicMock(update_memory=MagicMock(side_effect=update)))
+    queue.add_nowait("thread", ["compacted"], user_id="alice")
+    queue.add("thread", ["older transcript"], user_id="alice")
+
+    queue.flush()
+    while queue.pending_count and len(calls) < 10:
+        _wake_at_armed_deadline(queue, fake)
+
+    merge.assert_called_once_with(["older transcript"], ["newer transcript"])
+    assert calls == [["compacted"], ["compacted"], ["newer transcript", "kept from older transcript"]]
+
+
 def test_cancellation_during_a_failing_attempt_also_cancels_its_retry(fake) -> None:
     queue: MemoryUpdateQueue
     clear_alice = True
