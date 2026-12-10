@@ -293,9 +293,10 @@ LightRAG consumes `/query/data` document chunks, joining missing `file_path`
 through `chunks[].reference_id` and `references[].reference_id`. Entities and
 relationships alone cannot produce document citations. Missing attribution and
 `unknown_source` remain unattributed. LightRAG reports an empty retrieval as
-`status: "failure"` with `metadata.failure_reason: "no_results"`; both the
-built-in tool and the extension return it as no relevant content, not an
-error. The response fields were checked against
+`status: "failure"` with `metadata.failure_reason: "no_results"` and
+`data: {}`; both the built-in tool and the extension return it as no relevant
+content, not an error. The same tag with any other `data` is still an invalid
+response. The response fields were checked against
 LightRAG v1.5.7, commit `28ff1b05f2ac3f3e6fa14dd2cd33656579bd0c9c`, in
 [`convert_to_user_format` and `generate_reference_list_from_chunks`](https://github.com/HKUDS/LightRAG/blob/28ff1b05f2ac3f3e6fa14dd2cd33656579bd0c9c/lightrag/utils.py).
 Neither adapter fabricates page numbers or public document URLs.

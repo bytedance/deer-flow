@@ -568,6 +568,28 @@ async def test_no_results_envelope_is_an_empty_retrieval_not_an_error(monkeypatc
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("with_sources", [False, True], ids=["text", "sources"])
+@pytest.mark.parametrize(
+    "data",
+    [pytest.param(..., id="missing"), pytest.param(None, id="null"), pytest.param([], id="list"), pytest.param(_data(chunks=[_KESTREL_CHUNK]), id="chunks")],
+)
+async def test_no_results_envelope_with_other_data_is_an_error(monkeypatch: pytest.MonkeyPatch, with_sources: bool, data: object) -> None:
+    # Only data: {} matches LightRAG's empty retrieval; anything else must not read as zero hits.
+    envelope: dict[str, Any] = {"status": "failure", "message": "Query returned no results", "metadata": {"failure_reason": "no_results", "mode": "mix"}}
+    if data is not ...:
+        envelope["data"] = data
+    requests = _install_transport(monkeypatch, [], envelope=envelope)
+
+    result = await (lightrag_tools._knowledge_search_entrypoint(_KESTREL_QUERY) if with_sources else lightrag_tools.knowledge_search(_KESTREL_QUERY))
+
+    _assert_one_query_data_request(requests, _KESTREL_QUERY)
+    if with_sources:
+        result, artifact = result
+        assert artifact["knowledge_sources"] == []
+    assert result == "Error: LightRAG request failed: LightRAG returned an invalid retrieval result."
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("max_chars", "query"),
     [(1, _KESTREL_QUERY), (2, _KESTREL_QUERY), (3, _KESTREL_QUERY), (1, "Which seal fits pump 7?"), (2, "Which seal fits pump 7?")],

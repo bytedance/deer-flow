@@ -179,6 +179,11 @@ async def test_graph_no_results_envelope_is_an_empty_retrieval(graph, search):
         {**_NO_RESULTS, "metadata": {"failure_reason": "query_error"}},
         {**_NO_RESULTS, "metadata": None},
         {"status": "error", "message": "boom", "data": {}, "metadata": {"failure_reason": "no_results"}},
+        # LightRAG pairs no_results with data: {}; other data must not read as zero hits.
+        pytest.param({key: value for key, value in _NO_RESULTS.items() if key != "data"}, id="data-missing"),
+        pytest.param({**_NO_RESULTS, "data": None}, id="data-null"),
+        pytest.param({**_NO_RESULTS, "data": []}, id="data-list"),
+        pytest.param({**_NO_RESULTS, "data": {"chunks": [{"chunk_id": "c1", "content": "Cedar evidence", "file_path": "cedar.md"}]}}, id="data-chunks"),
     ],
 )
 async def test_graph_other_failure_envelopes_still_fail(graph, envelope):
