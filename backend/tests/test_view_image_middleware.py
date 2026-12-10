@@ -1293,3 +1293,73 @@ def test_reviewing_omitted_image_rescues_it_from_budget(tmp_path):
     payloads = [base64.b64decode(url.split(",", 1)[1]) for url in urls]
     assert payloads[0].startswith(bytes([3]))
     assert payloads[1].startswith(bytes([0]))
+
+
+def test_branch_inherits_viewed_image_from_parent_thread_copy(tmp_path, monkeypatch):
+    """A branch keeps the parent actual_path, but the copied branch file should be injected (#9134)."""
+    from deerflow.authz import sandbox_authz
+    from deerflow.config.paths import Paths
+
+    monkeypatch.setattr(sandbox_authz, "authorize_sandbox_execution", lambda **kwargs: None)
+    paths = Paths(tmp_path)
+    monkeypatch.setattr("deerflow.config.paths.get_paths", lambda: paths)
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: SimpleNamespace(get=lambda sandbox_id: None))
+
+    image_bytes = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+    virtual_path = "/mnt/user-data/uploads/sample.png"
+    parent_path = paths.sandbox_uploads_dir("parent-thread", user_id="worker-1") / "sample.png"
+    branch_path = paths.sandbox_uploads_dir("branch-thread", user_id="worker-1") / "sample.png"
+    parent_path.parent.mkdir(parents=True)
+    branch_path.parent.mkdir(parents=True)
+    parent_path.write_bytes(image_bytes)
+    branch_path.write_bytes(image_bytes)
+    metadata = {
+        "mime_type": "image/png",
+        "size": len(image_bytes),
+        "actual_path": str(parent_path),
+        "sha256": hashlib.sha256(image_bytes).hexdigest(),
+    }
+    messages = [
+        AIMessage(content="", tool_calls=[_view_image_call("call-image", virtual_path)]),
+        ToolMessage(content="Successfully read image", tool_call_id="call-image"),
+    ]
+    request = _model_request(messages, {virtual_path: metadata})
+    request.runtime.context = {"user_id": "worker-1", "thread_id": "branch-thread"}
+
+    expected = "data:image/png;base64," + base64.b64encode(image_bytes).decode("ascii")
+    assert _image_urls(ViewImageMiddleware()._inject(request)) == [expected]
+
+
+def test_branch_does_not_inject_other_thread_image_when_branch_copy_differs(tmp_path, monkeypatch):
+    """Do not substitute a different file that only shares the relative path."""
+    from deerflow.authz import sandbox_authz
+    from deerflow.config.paths import Paths
+
+    monkeypatch.setattr(sandbox_authz, "authorize_sandbox_execution", lambda **kwargs: None)
+    paths = Paths(tmp_path)
+    monkeypatch.setattr("deerflow.config.paths.get_paths", lambda: paths)
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: SimpleNamespace(get=lambda sandbox_id: None))
+
+    parent_bytes = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+    branch_bytes = parent_bytes + b"different"
+    virtual_path = "/mnt/user-data/uploads/sample.png"
+    parent_path = paths.sandbox_uploads_dir("parent-thread", user_id="worker-1") / "sample.png"
+    branch_path = paths.sandbox_uploads_dir("branch-thread", user_id="worker-1") / "sample.png"
+    parent_path.parent.mkdir(parents=True)
+    branch_path.parent.mkdir(parents=True)
+    parent_path.write_bytes(parent_bytes)
+    branch_path.write_bytes(branch_bytes)
+    metadata = {
+        "mime_type": "image/png",
+        "size": len(parent_bytes),
+        "actual_path": str(parent_path),
+        "sha256": hashlib.sha256(parent_bytes).hexdigest(),
+    }
+    messages = [
+        AIMessage(content="", tool_calls=[_view_image_call("call-image", virtual_path)]),
+        ToolMessage(content="Successfully read image", tool_call_id="call-image"),
+    ]
+    request = _model_request(messages, {virtual_path: metadata})
+    request.runtime.context = {"user_id": "worker-1", "thread_id": "branch-thread"}
+
+    assert _image_urls(ViewImageMiddleware()._inject(request)) == []

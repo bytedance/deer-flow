@@ -338,6 +338,7 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         state: ViewImageMiddlewareState,
         *,
         host_path_allowed: Callable[[str, str], bool] | None = None,
+        host_path_rebind: Callable[[str, str], str] | None = None,
     ) -> list[str | dict]:
         """Create bounded image context, prioritizing the most recently viewed paths.
 
@@ -377,6 +378,8 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
             actual_path = image_data.get("actual_path", "")
             if isinstance(actual_path, str) and isinstance(image_path, str) and image_path.startswith(VIRTUAL_PATH_PREFIX + "/"):
                 actual_path = current_thread_file_path(actual_path, image_path[len(VIRTUAL_PATH_PREFIX) + 1 :])
+            if isinstance(actual_path, str) and host_path_rebind is not None:
+                actual_path = host_path_rebind(image_path, actual_path)
             expected_size = image_data.get("size", 0)
             expected_sha256 = image_data.get("sha256")
             source_sandbox_id = image_data.get("source_sandbox_id")
@@ -529,6 +532,114 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         except (OSError, PermissionError, TypeError, ValueError):
             return False
 
+    @staticmethod
+    def _thread_layout(path: Path) -> tuple[tuple[str, ...], str, str, tuple[str, ...]] | None:
+        """Split `.../users/<user>/threads/<thread>/user-data/<rest>`."""
+        parts = path.parts
+        for i in range(len(parts) - 5):
+            if parts[i] == "users" and parts[i + 2] == "threads" and parts[i + 4] == "user-data":
+                return parts[:i], parts[i + 1], parts[i + 3], parts[i + 5 :]
+        return None
+
+    @classmethod
+    def _inherited_branch_copy_matches(cls, stored_path: str, expected_path: Path) -> bool:
+        """True when stored_path is the same user's other thread and the current copy exists.
+
+        A conversation branch copies `user-data` but keeps the parent thread's
+        `actual_path` in `viewed_images`. Read the current thread's file only
+        when it is a regular file. Digest checks still happen when the bytes are
+        encoded, so a same-name file with different content is not injected.
+        """
+        stored_layout = cls._thread_layout(Path(stored_path))
+        expected_layout = cls._thread_layout(expected_path)
+        if stored_layout is None or expected_layout is None:
+            return False
+        stored_prefix, stored_user, stored_thread, stored_rest = stored_layout
+        expected_prefix, expected_user, expected_thread, expected_rest = expected_layout
+        if stored_prefix != expected_prefix or stored_user != expected_user:
+            return False
+        if stored_thread == expected_thread or stored_rest != expected_rest:
+            return False
+        try:
+            if expected_path.is_symlink() or not expected_path.is_file():
+                return False
+        except OSError:
+            return False
+        return True
+
+    def _rebind_inherited_host_path(self, request: ModelRequest, image_path: str, actual_path: str) -> str:
+        """Point an inherited parent-thread host copy at this branch's copied file.
+
+        Branching copies `user-data` into the new thread but leaves the parent
+        `actual_path` in `viewed_images` (#9134). Only rebind when the stored
+        path is the same user's other thread, the current thread has a regular
+        file at the same relative path, and that file's SHA-256 matches the
+        digest recorded when the image was viewed.
+        """
+        expected = self._expected_host_image_path(request, image_path)
+        if expected is None or not isinstance(actual_path, str) or not actual_path:
+            return actual_path
+        try:
+            if Path(actual_path).resolve() == expected.resolve():
+                return actual_path
+        except OSError:
+            return actual_path
+        if not self._inherited_branch_copy_matches(actual_path, expected):
+            return actual_path
+        viewed = (request.state or {}).get("viewed_images") or {}
+        metadata = viewed.get(image_path) if isinstance(viewed, dict) else None
+        expected_sha256 = metadata.get("sha256") if isinstance(metadata, dict) else None
+        if not isinstance(expected_sha256, str) or not expected_sha256:
+            return actual_path
+        try:
+            digest = hashlib.sha256(expected.read_bytes()).hexdigest()
+        except OSError:
+            return actual_path
+        if digest != expected_sha256:
+            return actual_path
+        return str(expected)
+
+    def _expected_host_image_path(self, request: ModelRequest, image_path: str) -> Path | None:
+        """Return the host path this run is allowed to read for `image_path`."""
+        from deerflow.config.paths import get_paths
+        from deerflow.runtime.user_context import resolve_runtime_user_id
+        from deerflow.sandbox.tools import resolve_and_validate_user_data_path, validate_local_tool_path
+        from deerflow.tools.builtins.view_image_tool import _is_allowed_image_virtual_path
+
+        if not isinstance(image_path, str) or not _is_allowed_image_virtual_path(image_path):
+            return None
+
+        from langgraph.config import get_config
+
+        context_thread_id = self._authorization_context(request).get("thread_id")
+        try:
+            configurable = get_config().get("configurable")
+            configured_thread_id = configurable.get("thread_id") if isinstance(configurable, Mapping) else None
+        except RuntimeError:
+            configured_thread_id = None
+        if configured_thread_id and context_thread_id and configured_thread_id != context_thread_id:
+            return None
+        thread_id = configured_thread_id or context_thread_id
+        if not isinstance(thread_id, str) or not thread_id:
+            return None
+
+        try:
+            user_id = resolve_runtime_user_id(request.runtime)
+            thread_data = (request.state or {}).get("thread_data")
+            if isinstance(thread_data, Mapping):
+                root_name = image_path.removeprefix(f"{VIRTUAL_PATH_PREFIX}/").split("/", 1)[0]
+                root_path = thread_data.get(f"{root_name}_path")
+                if not isinstance(root_path, str) or not root_path:
+                    return None
+                root = Path(root_path).resolve()
+                if root.parts[-6:] != ("users", user_id, "threads", thread_directory_name(thread_id), "user-data", root_name):
+                    return None
+                validate_local_tool_path(image_path, thread_data, read_only=True)
+                return Path(resolve_and_validate_user_data_path(image_path, thread_data))
+            return get_paths().resolve_virtual_path(thread_id, image_path, user_id=user_id)
+        except (OSError, PermissionError, TypeError, ValueError):
+            return None
+
     def _image_injection_plan(self, request: ModelRequest) -> tuple[list[AnyMessage], bool, bool]:
         """Share message cleanup and read eligibility across sync/async paths."""
         messages = [message for message in request.messages if not self._is_image_context_message(message)]
@@ -583,6 +694,7 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         image_content = self._create_image_details_message(
             request.state or {},
             host_path_allowed=lambda image_path, actual_path: self._host_path_matches_request(request, image_path, actual_path),
+            host_path_rebind=lambda image_path, actual_path: self._rebind_inherited_host_path(request, image_path, actual_path),
         )
         logger.debug("Injecting image details message with images into the model request")
 
