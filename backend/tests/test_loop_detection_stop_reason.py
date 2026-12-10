@@ -331,3 +331,71 @@ async def test_worker_surfaces_stop_reason_from_subagent_limit():
     assert fetched is not None
     assert fetched.status == RunStatus.success
     assert fetched.stop_reason == "subagent_limit_capped"
+
+
+def test_stop_reason_precedence_prevents_lower_or_equal_tier_overwrite():
+    """Higher-severity guard caps outrank lower-severity ones; equal-tier caps
+    keep the first write."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
+    from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
+    from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+    from deerflow.agents.middlewares.safety_termination_detectors import SafetyTermination
+    from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
+    from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
+    from deerflow.config.token_budget_config import TokenBudgetConfig
+
+    # 1. Non-terminal subagent_limit_capped -> upgraded by safety_capped -> upgraded by token_capped.
+    ctx: dict[str, Any] = {"thread_id": "t-1", "run_id": "r-1"}
+    runtime = SimpleNamespace(context=ctx)
+
+    subagent_mw = SubagentLimitMiddleware(max_concurrent=3, max_total=1)
+    subagent_mw._truncate_task_calls(
+        {
+            "messages": [AIMessage(content="", tool_calls=[{"name": "task", "args": {}, "id": "c1", "type": "tool_call"}])],
+            "delegations": [{"id": "prior", "run_id": "r-1"}],
+        },
+        runtime,
+    )
+    assert ctx["stop_reason"] == "subagent_limit_capped"
+
+    always_detector = MagicMock()
+    always_detector.name = "test-safety"
+    always_detector.detect.return_value = SafetyTermination(detector="test-safety", reason_field="finish_reason", reason_value="content_filter")
+    safety_mw = SafetyFinishReasonMiddleware(detectors=[always_detector])
+    safety_mw._apply({"messages": [AIMessage(content="", response_metadata={"finish_reason": "content_filter"})]}, runtime)
+    assert ctx["stop_reason"] == "safety_capped"
+
+    # Equal-tier provider cap (model_length_capped) preserves earlier safety_capped.
+    length_mw = ModelLengthFinishReasonMiddleware()
+    length_mw._apply({"messages": [AIMessage(content="partial", response_metadata={"finish_reason": "length"})]}, runtime)
+    assert ctx["stop_reason"] == "safety_capped"
+
+    # Run-level hard stop (token_capped) upgrades provider cap.
+    token_mw = TokenBudgetMiddleware(TokenBudgetConfig(enabled=True, max_tokens=1000, hard_stop_threshold=0.0, warn_threshold=0.0))
+    token_mw._apply(
+        {"messages": [AIMessage(id="m1", content="hi", usage_metadata={"input_tokens": 100, "output_tokens": 10, "total_tokens": 110})]},
+        runtime,
+    )
+    assert ctx["stop_reason"] == "token_capped"
+
+    # Lower-tier and equal-tier guards must not overwrite token_capped.
+    subagent_mw._truncate_task_calls(
+        {
+            "messages": [AIMessage(content="", tool_calls=[{"name": "task", "args": {}, "id": "c2", "type": "tool_call"}])],
+            "delegations": [{"id": "prior", "run_id": "r-1"}],
+        },
+        runtime,
+    )
+    assert ctx["stop_reason"] == "token_capped"
+
+    safety_mw._apply({"messages": [AIMessage(content="", response_metadata={"finish_reason": "content_filter"})]}, runtime)
+    assert ctx["stop_reason"] == "token_capped"
+
+    loop_mw = LoopDetectionMiddleware(warn_threshold=1, hard_limit=2, window_size=5)
+    tool_calls = [{"name": "bash", "args": {"command": "ls"}, "id": "c3", "type": "tool_call"}]
+    loop_mw._apply({"messages": [AIMessage(content="", tool_calls=tool_calls)]}, runtime)
+    loop_mw._apply({"messages": [AIMessage(content="", tool_calls=tool_calls)]}, runtime)
+    assert ctx["stop_reason"] == "token_capped"

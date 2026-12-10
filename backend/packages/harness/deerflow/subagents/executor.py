@@ -40,6 +40,7 @@ from deerflow.config.app_config import AppConfig
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.models import create_chat_model
+from deerflow.runtime.runs.schemas import stop_reason_priority
 from deerflow.runtime.runs.stream_cleanup import close_agent_stream
 from deerflow.runtime.user_context import DEFAULT_USER_ID
 from deerflow.skills.types import Skill
@@ -1533,11 +1534,17 @@ class SubagentExecutor:
         capped. Typically at most one guard fires per run, but checking all of
         them keeps the contract's full cap vocabulary reachable.
         """
+        selected: str | None = None
+        selected_priority = 0
         for mw in self._stop_reason_middlewares:
             reason = mw.consume_stop_reason(self.run_id)
-            if reason is not None:
-                return reason
-        return None
+            if reason is None:
+                continue
+            priority = stop_reason_priority(reason)
+            if selected is None or priority > selected_priority:
+                selected = reason
+                selected_priority = priority
+        return selected
 
     async def _load_skills(self) -> list[Skill]:
         """Load enabled skill metadata based on config.skills."""

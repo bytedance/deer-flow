@@ -6,6 +6,41 @@ from enum import StrEnum
 EVIDENCE_ORIGINS = frozenset({"interactive", "scheduled", "extension_evaluation", "unknown"})
 GOAL_RUN_HARD_STOP_REASONS = frozenset({"token_capped", "loop_capped"})
 
+# Severity tiers for guard ``stop_reason`` stamps on ``runtime.context``.
+# Higher tiers outrank lower tiers; within the same tier, the first recorded
+# reason is preserved.
+_STOP_REASON_PRIORITY: dict[str, int] = {
+    "subagent_limit_capped": 1,
+    "safety_capped": 2,
+    "model_length_capped": 2,
+    "model_stream_interrupted": 2,
+    "token_capped": 3,
+    "loop_capped": 3,
+}
+
+
+def stop_reason_priority(reason: str | None) -> int:
+    """Return the severity tier of a guard ``stop_reason`` (higher wins)."""
+    if not isinstance(reason, str) or not reason:
+        return 0
+    return _STOP_REASON_PRIORITY.get(reason, 1)
+
+
+def should_stamp_stop_reason(ctx: object, candidate: str) -> bool:
+    """Return whether *candidate* should replace ``ctx['stop_reason']``.
+
+    Run-level hard stops (``token_capped``, ``loop_capped``) outrank
+    per-response provider stops (``safety_capped``, ``model_length_capped``,
+    ``model_stream_interrupted``), which outrank non-terminal caps
+    (``subagent_limit_capped``). Equal-tier reasons preserve the first write.
+    """
+    if not isinstance(ctx, dict):
+        return False
+    existing = ctx.get("stop_reason")
+    if existing is None:
+        return True
+    return stop_reason_priority(candidate) > stop_reason_priority(existing)
+
 
 class ThreadOperationKind(StrEnum):
     """Kind of operation holding exclusive admission for a thread."""

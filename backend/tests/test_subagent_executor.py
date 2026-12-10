@@ -2822,6 +2822,39 @@ class TestAsyncExecutionPath:
         assert result.stop_reason == "loop_capped"
 
     @pytest.mark.anyio
+    async def test_aexecute_consumes_all_guards_and_prefers_higher_priority_stop_reason(self, classes, base_config, mock_agent, msg):
+        """When multiple guards fire in one run, every guard is drained and the
+        higher-severity cap (e.g. token_capped over model_length_capped) wins."""
+        SubagentExecutor = classes["SubagentExecutor"]
+        SubagentStatus = classes["SubagentStatus"]
+
+        final_state = {"messages": [msg.human("Task"), msg.ai("partial final answer", "msg-1")]}
+        mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
+
+        consumed: list[str] = []
+
+        def _make_guard(name: str, reason: str | None):
+            def _consume(_run_id):
+                consumed.append(name)
+                return reason
+
+            return SimpleNamespace(consume_stop_reason=_consume)
+
+        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor._stop_reason_middlewares = [
+            _make_guard("length", "model_length_capped"),
+            _make_guard("token", "token_capped"),
+            _make_guard("loop", "loop_capped"),
+        ]
+
+        with patch.object(executor, "_create_agent", return_value=mock_agent):
+            result = await executor._aexecute("Task")
+
+        assert result.status == SubagentStatus.COMPLETED
+        assert result.stop_reason == "token_capped"
+        assert consumed == ["length", "token", "loop"]
+
+    @pytest.mark.anyio
     async def test_aexecute_no_final_state(self, classes, base_config, mock_agent):
         """Test handling when no final state is returned."""
         SubagentExecutor = classes["SubagentExecutor"]
