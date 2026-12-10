@@ -208,7 +208,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                 pass
         project_unrestricted = getattr(getattr(app_config, "sandbox", None), "thread_skill_views", False)
         requires_view = project_unrestricted or self._has_explicit_skill_policy
-        # An unrestricted run also refreshes a mount root left by a scoped Agent.
+        # Keep refreshing existing thread views even after the flag is disabled.
         if not requires_view and not get_paths().thread_skills_view_dir(thread_id, user_id=user_id).exists():
             return None
 
@@ -216,11 +216,12 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         if isinstance(thread_id, SkillSandboxScope) and not self._lazy_init:
             provider.require_isolated_skill_scope()
         if not provider.supports_agent_skill_isolation:
-            if requires_view:
+            if self._has_explicit_skill_policy:
                 raise SandboxRuntimeError(f"Sandbox provider {provider.__class__.__name__} cannot enforce per-Agent skill filesystem isolation")
-            # The thread projection may have been created under a different
-            # provider. An unrestricted run does not need that policy view and
-            # may safely use this provider's ordinary shared skill behavior.
+            if project_unrestricted:
+                raise SandboxRuntimeError(f"Sandbox provider {provider.__class__.__name__} cannot mount thread skill views required by sandbox.thread_skill_views")
+            # With the flag off, an unrestricted run can use this provider's
+            # default mounts even if a previous provider created a thread view.
             return None
 
         from deerflow.skills.projection import SkillViewPinnedError, ensure_thread_skill_projection

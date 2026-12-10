@@ -269,6 +269,32 @@ async def test_unrestricted_aio_thread_projects_skills_for_userdata_pvc(lazy_aio
         assert mount.read_only is True
 
 
+def test_unrestricted_aio_thread_refreshes_existing_view_after_flag_disabled(lazy_aio_env):
+    env = lazy_aio_env
+    config = aio_mod.get_app_config()
+    config.sandbox.thread_skill_views = True
+    thread_id = "pvc-existing-view"
+    user_id = "alice"
+    state = {"messages": [HumanMessage(content="Hello")]}
+    middleware = SandboxMiddleware(lazy_init=True, app_config=config)
+
+    middleware.before_agent(state, Runtime(context={"thread_id": thread_id, "user_id": user_id}))
+    view = env.paths.thread_skills_view_dir(thread_id, user_id=user_id)
+    assert (view / "custom/custom-allowed/SKILL.md").is_file()
+
+    config.sandbox.thread_skill_views = False
+    _write_skill(env.paths.user_custom_skills_dir(user_id), "custom-added")
+    context = {"thread_id": thread_id, "user_id": user_id}
+    middleware.before_agent(state, Runtime(context=context))
+    assert (view / "custom/custom-added/SKILL.md").is_file()
+
+    ensure_sandbox_initialized(_tool_runtime(state, context))
+    [(created_thread, _, options)] = env.backend.created
+    assert created_thread == thread_id
+    skill_mounts = {destination: (Path(source), read_only) for source, destination, read_only in options["extra_mounts"] if destination.startswith("/mnt/skills/")}
+    assert skill_mounts == {f"/mnt/skills/{category}": (view / category, True) for category in ("public", "custom", "legacy", "integrations")}
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("async_init", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("context_type", [dict, UserDict], ids=["dict", "mutable-mapping"])

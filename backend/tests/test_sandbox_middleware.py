@@ -265,6 +265,22 @@ def test_explicit_skill_policy_eagerly_acquires_and_syncs_existing_thread(
     assert provider.skill_syncs == [("sync-sandbox", "thread-policy", "owner-policy", projection)]
 
 
+def test_unrestricted_thread_skill_view_fails_closed_for_unsupported_provider() -> None:
+    provider = _SyncProvider()
+    config = SimpleNamespace(sandbox=SimpleNamespace(thread_skill_views=True))
+    middleware = SandboxMiddleware(lazy_init=True, app_config=config)
+    runtime = Runtime(context={"thread_id": "thread-view", "user_id": "owner-view"})
+
+    set_sandbox_provider(provider)
+    try:
+        with pytest.raises(SandboxRuntimeError, match="cannot mount thread skill views"):
+            middleware.before_agent({}, runtime)
+    finally:
+        reset_sandbox_provider()
+
+    assert provider.thread_ids == []
+
+
 @pytest.mark.parametrize("lazy_projection", [False, True])
 def test_explicit_skill_policy_fails_closed_for_unsupported_provider(
     monkeypatch: pytest.MonkeyPatch,

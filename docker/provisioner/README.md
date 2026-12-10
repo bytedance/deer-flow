@@ -296,8 +296,12 @@ the start of a run when the catalog has changed.
 
 By default an unrestricted thread without a thread view uses the configured
 `SKILLS_PVC_NAME` fallback. `SKILLS_PVC_SUBPATH_TEMPLATE` optionally selects an
-operator-populated directory in that claim. Once a thread uses a thread view,
-later runs refresh that same mount even if `sandbox.thread_skill_views` is disabled.
+operator-populated directory in that claim. Disabling `sandbox.thread_skill_views`
+prevents ordinary chats from creating new views. Later runs still refresh and
+mount any existing view. To return an existing unrestricted thread to the
+fallback on its next sandbox creation, disable the setting and remove
+`deer-flow/users/{user_id}/threads/{thread_id}/skills_view` from the user-data
+claim. Explicit Agent skills policies continue to create thread views as needed.
 
 **hostPath skills volumes require the gateway and the K8s node to see the same `DEER_FLOW_HOST_BASE_DIR`** (single-node deployment, or NFS/shared storage mounted at that path on every node). The gateway writes the projection there before every sandbox acquire, so as long as that path is shared, the directory the provisioner mounts always exists by the time the Pod is scheduled — even a boot-time rebuild failure for one user self-heals on their next acquire, before the provisioner is called. `skills-custom` and `skills-legacy` use hostPath type `Directory` (not `DirectoryOrCreate`): if the shared-storage assumption is violated — the gateway wrote to a different node than the one the Pod lands on — Pod creation now fails visibly instead of silently mounting an empty directory. Use `SKILLS_PVC_NAME` instead of hostPath for genuinely multi-node clusters without shared storage.
 
