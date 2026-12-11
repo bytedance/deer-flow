@@ -70,7 +70,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Passing shards can spend over 14 minutes in pytest alone. Leave room for
+    # service/dependency setup, process exit and cleanup within a bounded job.
+    timeout-minutes: 20
     strategy:
       # Duration-aware split: `make test-shard` balances the shards by real
       # wall-clock cost from backend/.test_durations (read-only for shards, so
