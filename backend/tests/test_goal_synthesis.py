@@ -328,6 +328,13 @@ def test_parse_goal_synthesis_rejects_objective_nested_in_array():
         goal_synthesis._parse_synthesis_response('[{"objective":"Ship it."},{"objective":"Wait."}]\nKeep the {version} placeholder.')
 
 
+def test_parse_goal_synthesis_rejects_deeply_nested_json():
+    # Deep nesting raises RecursionError, not ValueError. It must stay inside
+    # GoalSynthesisError so the route returns its documented 502.
+    with pytest.raises(GoalSynthesisError, match="not valid JSON"):
+        goal_synthesis._parse_synthesis_response("[" * 10_000 + "]" * 10_000)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("literal", ["<think>literal content</think>", "<think>"])
 async def test_synthesize_preserves_reasoning_tags_in_objective(monkeypatch, literal):
