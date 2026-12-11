@@ -441,10 +441,11 @@ is still required. This integration does not claim at-least-once delivery.
 
 ## DeerFlow as an OpenViking SuperAgent Runtime
 
-OpenViking SuperAgent (0.6.0+) supports `deerflow` (alias `deer-flow`) as a
-first-class local agent runtime. Instead of running DeerFlow's full HTTP
-Gateway, frontend, and nginx stack, SuperAgent drives DeerFlow's embedded
-`DeerFlowClient` directly through a long-lived Python stdio bridge.
+The `deerflow` runtime (alias `deer-flow`) is available from source on
+OpenViking's `feat/vika` branch. The published SuperAgent preview
+`0.5.8-final-preview.1` predates the driver. SuperAgent runs the embedded
+`DeerFlowClient` through a long-lived Python stdio bridge without starting
+DeerFlow's Gateway, frontend, or nginx. [Upstream driver PR](https://github.com/volcengine/OpenViking/pull/9129)
 
 ### Overview and architecture
 
@@ -478,7 +479,8 @@ Python Bridge (`packages/daemon/src/deerflow-bridge.py`)
 ### Prerequisites and installation
 
 You need **Python 3.12+**, [`uv`](https://docs.astral.sh/uv/) (recommended),
-and OpenViking SuperAgent (`ovsa`).
+and an `ovsa` built from OpenViking's `feat/vika` branch. Check out that
+branch before following the [SuperAgent source setup](https://github.com/volcengine/OpenViking/blob/feat/vika/superagent/docs/installation-reference.md#running-from-source).
 
 `deerflow-harness` and its workspace dependency `deerflow-extension-api` are
 not yet published on PyPI, so install DeerFlow from source using one of the
@@ -609,7 +611,7 @@ variables for the bridge subprocess — `DEER_FLOW_HOME`
   rewrites `get_message_media` attachment paths (plain-text and JSON) and host
   file paths to those mount prefixes. When `LocalSandboxProvider` disables
   DeerFlow's host `bash` tool, `SuperAgentBridgeMiddleware` exposes a
-  cancellable workspace-scoped `bash` tool that translates mount prefixes and
+  cancellable `bash` tool that starts in the workspace, translates mount prefixes, and
   surfaces non-zero exit codes (`failed: true`, `exitCode`). When an isolated
   container or cloud sandbox (such as Docker or veFaaS) is configured,
   DeerFlow's own sandbox `bash` tool is left untouched.
@@ -639,6 +641,15 @@ variables for the bridge subprocess — `DEER_FLOW_HOME`
 
 ### Known limitations
 
+- With `LocalSandboxProvider`, the bridge's workspace `bash` runs as the daemon
+  user and inherits its environment by default. Anyone who can message the agent
+  can ask it to read files accessible to that user, including files outside the
+  workspace, or to read model API keys from the environment.
+  To isolate commands on Linux, install bubblewrap and set `DF_BASH_SANDBOX=1`
+  in the shell that starts `ovsa` or under `env` in `~/.ov-superagent/config.json`.
+  This keeps the daemon's environment out of the shell. The workspace remains
+  readable, so keep credentials outside it. With this setting enabled, `bash`
+  returns an error if bubblewrap cannot run, including on macOS.
 - Dedicated worker execution (`capabilities.worker`) is currently `false`;
   subagent delegation inside a DeerFlow turn can optionally be enabled with
   `OV_SUPERAGENT_DEERFLOW_SUBAGENTS=true`.
