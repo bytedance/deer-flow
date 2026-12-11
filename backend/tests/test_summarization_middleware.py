@@ -1218,6 +1218,23 @@ def test_compaction_preserves_an_existing_summary_for_an_orphan_only_partition()
     assert middleware.model.invoke.call_count == 0
 
 
+def test_compaction_replaces_a_blank_previous_summary_for_an_orphan_only_partition() -> None:
+    """A blank carry is not a summary; the no-op text replaces it."""
+    middleware = _middleware(trigger=("messages", 4), keep=("messages", 2))
+    messages = [
+        ToolMessage(content="ORPHAN_ONE", tool_call_id="gone-1", id="orphan-1"),
+        ToolMessage(content="ORPHAN_TWO", tool_call_id="gone-2", id="orphan-2"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    result = middleware.before_model({"messages": messages, "summary_text": ""}, _runtime())
+
+    assert result is not None
+    assert result["summary_text"] == "No previous conversation history."
+    assert middleware.model.invoke.call_count == 0
+
+
 def test_compaction_recognizes_the_sandbox_audit_missing_id_result() -> None:
     """The audit middleware's missing_id spelling answers its own blank-id call."""
     from types import SimpleNamespace

@@ -426,7 +426,11 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             return "No previous conversation history."
         source = self._summary_source_text(messages_to_summarize)
         if not source.strip():
-            return previous_summary if previous_summary is not None else "No previous conversation history."
+            # A blank carry carries no history either. Keeping it would write an
+            # empty summary_text where the no-op text states the same thing.
+            if isinstance(previous_summary, str) and previous_summary.strip():
+                return previous_summary
+            return "No previous conversation history."
         retry_key = self._summary_retry_key(runtime, messages_to_summarize, previous_summary)
         if self._summary_retry_blocked(retry_key, len(source)):
             return None
@@ -458,7 +462,11 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             return "No previous conversation history."
         source = self._summary_source_text(messages_to_summarize)
         if not source.strip():
-            return previous_summary if previous_summary is not None else "No previous conversation history."
+            # A blank carry carries no history either. Keeping it would write an
+            # empty summary_text where the no-op text states the same thing.
+            if isinstance(previous_summary, str) and previous_summary.strip():
+                return previous_summary
+            return "No previous conversation history."
         retry_key = self._summary_retry_key(runtime, messages_to_summarize, previous_summary)
         if self._summary_retry_blocked(retry_key, len(source)):
             return None
