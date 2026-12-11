@@ -534,6 +534,38 @@ def _assign_result_owners(
     return owners
 
 
+def tool_call_result_spans(messages: list) -> list[tuple[int, int]]:
+    """Return (issuer, result) index spans for stored results that answer a call.
+
+    The same normalization and owner assignment as ``pair_tool_call_history``
+    decide which turn each result answers, so a caller that cuts the transcript
+    at an arbitrary index can keep a call and its stored result on the same
+    side. That holds when a provider reuses one id across turns: the unique-id
+    case is only the simplest shape of the problem.
+    """
+    normalized = _normalize_tool_call_ids(messages)
+    declarations_by_id: dict[str, list[tuple[int, object]]] = defaultdict(list)
+    results_by_id: dict[str, list[tuple[int, ToolMessage]]] = defaultdict(list)
+    for index, msg in enumerate(normalized):
+        if getattr(msg, "type", None) == "ai":
+            for tool_call in message_tool_calls(msg):
+                tc_id = tool_call.get("id")
+                if tc_id:
+                    declared_name = None if tool_call.get("invalid_tool_name") else tool_call.get("name")
+                    declarations_by_id[tc_id].append((index, declared_name))
+            continue
+        if isinstance(msg, ToolMessage):
+            results_by_id[msg.tool_call_id].append((index, msg))
+
+    spans: list[tuple[int, int]] = []
+    for tc_id, results in results_by_id.items():
+        owners = _assign_result_owners(declarations_by_id.get(tc_id) or [], results)
+        for owner, (result_index, _) in zip(owners, results, strict=True):
+            if owner is not None:
+                spans.append((owner, result_index))
+    return spans
+
+
 def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True) -> tuple[list, int, int]:
     """Return messages repaired into one request-shaped AI/tool transcript.
 

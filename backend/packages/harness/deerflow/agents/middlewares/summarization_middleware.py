@@ -31,7 +31,7 @@ from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.model_length_termination_detectors import OllamaLengthDetector, default_detectors
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.middlewares.todo_middleware import TODO_REMINDER_MESSAGE_NAME
-from deerflow.agents.middlewares.tool_call_pairing import message_tool_calls, pair_tool_call_history
+from deerflow.agents.middlewares.tool_call_pairing import pair_tool_call_history, tool_call_result_spans
 from deerflow.config.app_config import get_app_config
 from deerflow.config.summarization_config import DEFAULT_KEEP
 from deerflow.config.task_continuity_config import TaskContinuityConfig
@@ -910,38 +910,18 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         return max(safe, start)
 
     @staticmethod
-    def _unique_tool_call_spans(messages: list[AnyMessage]) -> list[tuple[int, int]]:
-        """Return call-to-last-result spans for ids declared by exactly one AI turn."""
-        declarations: dict[str, int] = {}
-        duplicates: set[str] = set()
-        result_ends: dict[str, int] = {}
-        for index, msg in enumerate(messages):
-            if getattr(msg, "type", None) == "ai":
-                for tool_call in message_tool_calls(msg):
-                    tc_id = tool_call.get("id")
-                    if not isinstance(tc_id, str) or not tc_id.strip():
-                        continue
-                    if tc_id in declarations:
-                        duplicates.add(tc_id)
-                    else:
-                        declarations[tc_id] = index
-            elif isinstance(msg, ToolMessage):
-                tc_id = msg.tool_call_id
-                if isinstance(tc_id, str) and tc_id.strip():
-                    result_ends[tc_id] = index
-        return [(declarations[tc_id], result_ends[tc_id]) for tc_id in declarations if tc_id not in duplicates and tc_id in result_ends]
-
-    def _avoid_splitting_unique_tool_pairs(self, messages: list[AnyMessage], cutoff_index: int) -> int:
-        """Advance the cutoff past a uniquely matched result instead of orphaning it.
+    def _avoid_splitting_tool_pairs(messages: list[AnyMessage], cutoff_index: int) -> int:
+        """Advance the cutoff past a stored result instead of orphaning it.
 
         A stored result can arrive after a later turn. If the cutoff falls
-        between that call and its result, the summary source sees an interrupted
-        call while the retained tail holds a result whose issuer is gone, and the
-        next request drops that result as an orphan. Only ids declared by exactly
-        one AI turn are adjusted, so reused ids keep the ownership behavior
-        handled by ``pair_tool_call_history``.
+        between a call and its result, the summary source sees an interrupted
+        call while the retained tail holds a result whose issuer is gone, and
+        the next request drops that result as an orphan. The owner rules that
+        pair the summary source decide which turn each result answers; a reused
+        id names more than one turn, and the cutoff must not separate any of
+        those pairs either.
         """
-        spans = self._unique_tool_call_spans(messages)
+        spans = tool_call_result_spans(messages)
         while True:
             end = max((span_end for span_start, span_end in spans if span_start < cutoff_index <= span_end), default=None)
             if end is None:
@@ -980,7 +960,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         cutoff_index = self._determine_cutoff_index(messages)
         if replayed:
             cutoff_index = self._reserve_cutoff_for_replay(messages, cutoff_index, self.token_counter(replayed))
-        cutoff_index = self._avoid_splitting_unique_tool_pairs(messages, cutoff_index)
+        cutoff_index = self._avoid_splitting_tool_pairs(messages, cutoff_index)
         if cutoff_index <= 0:
             return None
 

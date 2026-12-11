@@ -811,7 +811,10 @@ This section accumulates work toward the **2.3.0** milestone
   names cannot select one call, matching result and declaration counts keep
   storage order, and a slice left with only orphan results compacts without a
   model call; `missing_id` results from the sandbox audit middleware are
-  recognized too. State and checkpoints still keep the raw messages; the repair
+  recognized too. A stored result that arrives after a later turn no longer
+  falls on the other side of the compaction cutoff from the call it answers,
+  including when that id is reused, so the summary does not mark a completed
+  call interrupted while its output waits in the retained tail. State and checkpoints still keep the raw messages; the repair
   shapes the summary input only. `DanglingToolCallMiddleware` and the summarizer
   share those pairing rules in `tool_call_pairing`. ([#9104])
 

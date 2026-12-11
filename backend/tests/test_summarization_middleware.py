@@ -2582,3 +2582,32 @@ def test_first_turn_long_analysis_preserves_current_request() -> None:
     summarized_ids = [m.id for m in ev.messages_to_summarize]
     assert len(summarized_ids) > 0
     assert "ai1" in summarized_ids
+
+
+def test_compaction_keeps_a_reused_id_and_late_result_on_one_side() -> None:
+    """A reused id whose late result crosses the cutoff stays with its call.
+
+    The unique-id guard advances the cutoff past a call whose stored result
+    arrives after a later turn. A provider that restarts numbering every turn
+    reuses the id, so the same split can name the first call interrupted while
+    its output sits in the retained tail. The owner assignment already decides
+    which turn each result answers; the cutoff must honor that decision too.
+    """
+    middleware = _middleware(trigger=("messages", 8), keep=("messages", 4))
+    messages = [
+        HumanMessage(content="first request", id="first"),
+        AIMessage(content="listing", id="plan-1", tool_calls=[{"id": "call_0", "name": "ls", "args": {}}]),
+        HumanMessage(content="second request", id="second"),
+        AIMessage(content="printing cwd", id="plan-2", tool_calls=[{"id": "call_0", "name": "pwd", "args": {}}]),
+        ToolMessage(content="OUT_LS", tool_call_id="call_0", name="ls", id="result-1"),
+        ToolMessage(content="OUT_PWD", tool_call_id="call_0", name="pwd", id="result-2"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    assert "[Tool call was interrupted and did not return a result.]" not in prompt
+    assert prompt.count("OUT_LS") == 1
+    assert prompt.count("OUT_PWD") == 1
