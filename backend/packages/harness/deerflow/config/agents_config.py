@@ -13,8 +13,9 @@ import unicodedata
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, ValidationInfo, field_validator, model_validator
 
+from deerflow.config._boolean_guards import reject_boolean
 from deerflow.config.paths import get_paths
 from deerflow.knowledge_scope import KnowledgeScope
 from deerflow.runtime.user_context import get_effective_user_id
@@ -293,6 +294,11 @@ class AgentConfig(BaseModel):
     # Optional per-agent turn budget translated via ``turn_budget.py`` from the
     # assembled lead-agent middleware chain.
     max_turns: int | None = Field(default=None, ge=1)
+
+    @field_validator("max_turns", mode="before")
+    @classmethod
+    def _reject_boolean_max_turns(cls, value: object, info: ValidationInfo) -> object:
+        return reject_boolean(value, info, kind="an integer")
 
 
 # Fields explicitly managed by agent-update surfaces. Anything else declared

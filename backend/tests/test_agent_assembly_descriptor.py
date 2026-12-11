@@ -8,6 +8,7 @@ observation point.
 
 from pathlib import Path
 
+import pytest
 from deerflow_extension_api import AgentAssemblyDescriptor, MiddlewareDescriptor, ToolDescriptor
 
 
@@ -331,31 +332,49 @@ class TestLeadAgentAssembly:
         from deerflow.agents.lead_agent import agent as lead_agent_module
         from deerflow.agents.lead_agent.agent import assemble_lead_agent
         from deerflow.config.agents_config import AgentConfig
-        from deerflow.config.app_config import AppConfig
         from deerflow.subagents.turn_budget import resolve_recursion_limit
 
-        self._isolate_from_the_ambient_config(monkeypatch)
-        app_config = AppConfig.model_validate(
-            {
-                "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
-                "models": [{"name": "gpt-4o", "display_name": "GPT-4o", "use": "langchain_openai:ChatOpenAI", "model": "gpt-4o"}],
-                "max_turns": 15,
-            }
-        )
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        app_config.max_turns = 15
 
-        # Explicit non-default recursion_limit wins over app-level max_turns.
-        explicit = assemble_lead_agent({"configurable": {"thread_id": "t-explicit"}, "recursion_limit": 250}, app_config=app_config)
+        # An explicit limit equal to the configured default still takes priority.
+        explicit = assemble_lead_agent({"configurable": {"thread_id": "t-explicit"}, "recursion_limit": 100}, app_config=app_config)
         assert explicit.recursion_limit is None
 
-        # Default recursion_limit allows app-level max_turns to translate.
-        defaulted = assemble_lead_agent({"configurable": {"thread_id": "t-default"}, "recursion_limit": 100}, app_config=app_config)
+        defaulted = assemble_lead_agent({"configurable": {"thread_id": "t-default"}}, app_config=app_config)
         assert defaulted.recursion_limit == resolve_recursion_limit(15, defaulted.graph["middleware"])
 
-        # Agent-level max_turns overrides app-level max_turns.
         agent_config = AgentConfig(name="custom", max_turns=20)
         monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda name, *, user_id=None: agent_config)
-        by_agent = assemble_lead_agent({"configurable": {"thread_id": "t-agent", "agent_name": "custom"}, "recursion_limit": 100}, app_config=app_config)
+        by_agent = assemble_lead_agent({"configurable": {"thread_id": "t-agent", "agent_name": "custom"}}, app_config=app_config)
         assert by_agent.recursion_limit == resolve_recursion_limit(20, by_agent.graph["middleware"])
+
+    @pytest.mark.parametrize("requested_turns", [None, 6], ids=["global-default", "request"])
+    def test_bootstrap_translates_max_turns_from_its_middleware_chain(self, monkeypatch, requested_turns):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.extensions import bind_agent_build_extensions
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        app_config.max_turns = 4
+        config = {"configurable": {"thread_id": "t-bootstrap-turns", "is_bootstrap": True}}
+        if requested_turns is not None:
+            config["context"] = {"max_turns": requested_turns}
+        with bind_agent_build_extensions(self._extensions_with_an_agent_assembly_observer()):
+            assembly = assemble_lead_agent(config, app_config=app_config)
+
+        expected = resolve_recursion_limit(requested_turns or 4, assembly.graph["middleware"])
+        assert assembly.recursion_limit == expected
+        assert assembly.descriptor.effective_policies["recursion_limit"] == expected
+
+    def test_plan_mode_turn_budget_reports_jumping_middleware(self, monkeypatch, caplog):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        assembly = assemble_lead_agent({"configurable": {"thread_id": "t-plan-turns", "is_plan_mode": True, "max_turns": 4}}, app_config=app_config)
+
+        assert assembly.recursion_limit is not None
+        assert any("turn budget is approximate" in record.message and "TodoMiddleware.after_model" in record.message for record in caplog.records)
 
     def test_observers_receive_the_descriptor(self, monkeypatch):
         from deerflow.agents.lead_agent.agent import assemble_lead_agent

@@ -70,6 +70,7 @@ from deerflow.runtime.context_keys import (
     DEFAULT_AGENT_NAME_METADATA_VALUE,
     MCP_BROWSER_USER_CONTEXT_KEY,
     PROJECT_CONTEXT_KEY,
+    RECURSION_LIMIT_FALLBACK_KEY,
     checkpoint_agent_binding_metadata,
 )
 from deerflow.runtime.events.message_identity import attach_message_seq, message_identity
@@ -1662,11 +1663,12 @@ async def run_agent(
             agent = _agent_graph(agent_result)
         from deerflow.agents.lead_agent.agent import LeadAgentAssembly
 
+        config.pop(RECURSION_LIMIT_FALLBACK_KEY, None)
+        initial_runnable_config.pop(RECURSION_LIMIT_FALLBACK_KEY, None)
         if isinstance(agent_result, LeadAgentAssembly):
             if agent_result.recursion_limit is not None:
                 config["recursion_limit"] = agent_result.recursion_limit
-                initial_runnable_config = RunnableConfig(**config)
-                runnable_configs.append(initial_runnable_config)
+                initial_runnable_config["recursion_limit"] = agent_result.recursion_limit
             evidence = project_assembly_evidence(agent_result.descriptor, thread_id=thread_id, run_id=run_id)
             if evidence is not None:
                 await run_manager.record_assembly_evidence(run_id, evidence)

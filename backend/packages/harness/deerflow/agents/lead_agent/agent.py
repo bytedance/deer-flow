@@ -77,7 +77,7 @@ from deerflow.runtime.checkpoint_mode import (
     frozen_checkpoint_channel_mode,
     inject_checkpoint_mode,
 )
-from deerflow.runtime.context_keys import MCP_BROWSER_USER_CONTEXT_KEY
+from deerflow.runtime.context_keys import MCP_BROWSER_USER_CONTEXT_KEY, RECURSION_LIMIT_FALLBACK_KEY
 from deerflow.scheduler.runtime import SCHEDULER_CAPABILITY_CONTEXT_KEY, is_scheduler_capability
 from deerflow.skills.storage.skill_storage import SkillStorage, validate_injected_skill_storage
 from deerflow.skills.types import Skill
@@ -989,34 +989,23 @@ def _resolve_lead_recursion_limit(
     app_config: AppConfig,
     middlewares: list[Any],
 ) -> int | None:
-    """Translate a configured ``max_turns`` budget through the assembled middleware chain.
+    """Translate the request or default turn budget from the bound middleware chain.
 
-    Precedence:
-    1. Per-request ``max_turns`` in ``configurable``/``context`` (always wins).
-    2. Explicit non-default ``config['recursion_limit']`` from the caller.
-    3. ``agent_config.max_turns`` or ``app_config.max_turns``.
-
-    Returns ``None`` when no ``max_turns`` applies so callers keep their
-    existing ``recursion_limit`` unchanged.
+    A valid request turn budget has first priority. A request step limit then
+    takes precedence over the agent and application turn defaults. Gateway
+    fallback limits apply when no turn budget wins.
     """
-    from deerflow.subagents.turn_budget import resolve_recursion_limit
+    from deerflow.subagents.turn_budget import find_jumping_hooks, resolve_recursion_limit
 
-    requested_turns = cfg.get("max_turns")
-    if isinstance(requested_turns, bool) or not isinstance(requested_turns, int) or requested_turns < 1:
-        requested_turns = None
-
-    if requested_turns is None:
+    effective_turns = cfg.get("max_turns")
+    if not isinstance(effective_turns, int) or isinstance(effective_turns, bool) or effective_turns < 1:
         configured_limit = config.get("recursion_limit")
-        default_limit = min(app_config.recursion_limit, app_config.max_recursion_limit)
-        if isinstance(configured_limit, int) and not isinstance(configured_limit, bool) and configured_limit != default_limit:
+        if isinstance(configured_limit, int) and not isinstance(configured_limit, bool) and configured_limit > 0 and config.get(RECURSION_LIMIT_FALLBACK_KEY) is not True:
             return None
         agent_turns = getattr(agent_config, "max_turns", None)
-        configured_turns = agent_turns if agent_turns is not None else app_config.max_turns
-        if isinstance(configured_turns, bool) or not isinstance(configured_turns, int) or configured_turns < 1:
+        effective_turns = agent_turns if agent_turns is not None else getattr(app_config, "max_turns", None)
+        if not isinstance(effective_turns, int) or isinstance(effective_turns, bool) or effective_turns < 1:
             return None
-        effective_turns = configured_turns
-    else:
-        effective_turns = requested_turns
 
     raw_limit = resolve_recursion_limit(effective_turns, middlewares)
     max_limit = app_config.max_recursion_limit
@@ -1028,8 +1017,14 @@ def _resolve_lead_recursion_limit(
             max_limit,
             max_limit,
         )
-        return max_limit
-    return raw_limit
+    jumping_hooks = find_jumping_hooks(middlewares)
+    if jumping_hooks:
+        logger.warning(
+            "Lead agent turn budget is approximate for max_turns=%d; middleware can jump (%s)",
+            effective_turns,
+            ", ".join(f"{name}.{hook}" for name, hook in jumping_hooks),
+        )
+    return min(raw_limit, max_limit)
 
 
 def _complete_assembly(
@@ -1444,6 +1439,13 @@ def _assemble_lead_agent(
             middlewares=middlewares,
             deferred_names=setup.deferred_names,
             enabled_skills=bootstrap_skills,
+            recursion_limit=_resolve_lead_recursion_limit(
+                cfg,
+                config=config,
+                agent_config=None,
+                app_config=resolved_app_config,
+                middlewares=bound_middlewares,
+            ),
             effective_policies={
                 "bootstrap": True,
                 "non_interactive": non_interactive,
@@ -1602,7 +1604,7 @@ def _assemble_lead_agent(
         config=config,
         agent_config=agent_config,
         app_config=resolved_app_config,
-        middlewares=middlewares,
+        middlewares=bound_middlewares,
     )
     return _complete_assembly(
         config=config,

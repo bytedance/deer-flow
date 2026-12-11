@@ -1642,6 +1642,35 @@ def test_build_run_config_client_recursion_limit_overrides_configured_default(_s
         reset_app_config()
 
 
+@pytest.mark.parametrize(
+    ("request_config", "request_context", "ceiling", "global_turns", "agent_turns", "expected"),
+    [
+        (None, {"max_turns": 7}, 1000, 4, None, 14),
+        ({"configurable": {"max_turns": 6}}, None, 1000, 4, None, 12),
+        ({"recursion_limit": 100}, None, 1000, 4, None, 100),
+        ({"recursion_limit": 500}, None, 100, 4, None, 100),
+        ({"recursion_limit": True}, None, 1000, 4, None, 8),
+        ({"recursion_limit": 1000}, {"recursion_limit_is_fallback": True}, 1000, 4, None, 8),
+        ({"recursion_limit": 1000}, {"recursion_limit_is_fallback": True}, 1000, 4, 5, 10),
+        ({"recursion_limit": 1000}, {"recursion_limit_is_fallback": True}, 1000, None, None, 1000),
+    ],
+    ids=["request-context", "legacy-configurable", "explicit-default", "clamped-explicit", "invalid-explicit", "web-global", "web-agent", "web-no-turn-budget"],
+)
+def test_gateway_resolves_lead_turn_budget(request_config, request_context, ceiling, global_turns, agent_turns, expected):
+    from app.gateway.services import build_run_config, merge_run_context_overrides
+    from deerflow.agents.lead_agent.agent import _get_runtime_config, _resolve_lead_recursion_limit
+    from deerflow.config.agents_config import AgentConfig
+    from deerflow.config.app_config import AppConfig
+
+    app_config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}, "max_recursion_limit": ceiling, "max_turns": global_turns})
+    config = build_run_config("thread-1", request_config, None, app_config=app_config)
+    merge_run_context_overrides(config, request_context)
+    agent_config = AgentConfig(name="custom", max_turns=agent_turns) if agent_turns is not None else None
+    translated = _resolve_lead_recursion_limit(_get_runtime_config(config), config=config, agent_config=agent_config, app_config=app_config, middlewares=[])
+
+    assert (config["recursion_limit"] if translated is None else translated) == expected
+
+
 def test_build_run_config_rejects_invalid_recursion_limit(_stub_app_config):
     """Non-positive / non-int / bool values fall back to the configured default."""
     from app.gateway.services import build_run_config
@@ -6879,3 +6908,34 @@ async def test_start_run_forwards_sanitized_client_context_to_runtime_context_on
     assert stored["kwargs"]["config"] == expected_stored_config
     assert record.kwargs["config"] == expected_stored_config
     assert body.config == original_config
+
+
+@pytest.mark.asyncio
+async def test_start_run_forwards_request_max_turns_with_web_step_fallback(_stub_app_config):
+    from unittest.mock import AsyncMock, patch
+
+    from app.gateway.routers.thread_runs import RunCreateRequest
+    from app.gateway.services import start_run
+    from deerflow.runtime import RunManager
+    from deerflow.runtime.context_keys import RECURSION_LIMIT_FALLBACK_KEY
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    request = _make_start_run_request(RunManager(store=MemoryRunStore()))
+    body = RunCreateRequest(
+        input={"messages": [{"role": "user", "content": "Prepare a report"}]},
+        config={"recursion_limit": 1000},
+        context={"max_turns": 7, "recursion_limit_is_fallback": True},
+    )
+
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+        patch("app.gateway.services.run_agent", new_callable=AsyncMock) as run_agent,
+    ):
+        record = await start_run(body, "turn-budget-thread", request)
+        await record.task
+
+    config = run_agent.await_args.kwargs["config"]
+    assert config["context"]["max_turns"] == config["configurable"]["max_turns"] == 7
+    assert config["recursion_limit"] == 1000
+    assert config[RECURSION_LIMIT_FALLBACK_KEY] is True
+    assert "recursion_limit_is_fallback" not in config["context"]

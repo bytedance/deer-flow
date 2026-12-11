@@ -118,6 +118,8 @@ token_budget:
 # least one LLM call). Clients may override the default per request; invalid or
 # non-positive client values fall back to this configured default.
 recursion_limit: 100
+# Optional model-turn budget for lead agents with no explicit request step limit.
+# max_turns: 12
 
 # The Gateway never trusts a configured or client-supplied value above this
 # ceiling, preventing runaway API cost / DoS. Raise it only if you legitimately
