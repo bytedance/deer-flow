@@ -559,6 +559,33 @@ LLM_PROVIDERS: list[LLMProvider] = [
         },
     ),
     LLMProvider(
+        name="morse",
+        display_name="Morse",
+        description="Private OpenAI-compatible gateway for open-weight models, stores no prompt and no reply",
+        use="langchain_openai:ChatOpenAI",
+        models=[
+            "deepseek/deepseek-v4.1-flash",
+            "z-ai/glm-5.3",
+            "qwen/qwen3.6-35b-a3b",
+            "deepseek-ai/deepseek-v4.1-flash-uncensored",
+        ],
+        default_model="deepseek/deepseek-v4.1-flash",
+        env_var="MORSE_API_KEY",
+        package="langchain-openai",
+        extra_config={
+            "base_url": "https://inference.trymorse.ai/v1",
+            "request_timeout": 600.0,
+            "max_retries": 2,
+            "max_tokens": 8192,
+            "temperature": 0.7,
+            "supports_vision": False,
+        },
+        model_vision_overrides={
+            "deepseek/deepseek-v4.1-flash": True,
+            "deepseek-ai/deepseek-v4.1-flash-uncensored": True,
+        },
+    ),
+    LLMProvider(
         name="nvidia",
         display_name="NVIDIA NIM",
         description="OpenAI-compatible NVIDIA-hosted and self-hosted NIM endpoints",
