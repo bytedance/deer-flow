@@ -39,12 +39,17 @@ import type { exportThread } from "@/core/threads/export";
 
 const earliest = { id: "first", type: "human", content: "Original question" };
 const latest = { id: "last", type: "ai", content: "Final answer" };
-function page(messages: (typeof latest)[], start: number, next: number | null) {
+function page(
+  messages: (typeof latest)[],
+  start: number,
+  next: number | null,
+  runId = "run-1",
+) {
   return Response.json({
     data: messages.map((content, i) => ({
       content,
       seq: start + i,
-      run_id: `run-${start}`,
+      run_id: runId,
     })),
     has_more: next !== null,
     next_before_seq: next,
@@ -67,12 +72,22 @@ afterEach(() => {
   rs.restoreAllMocks();
 });
 
-test.each([enUS.common.exportAsJSON, enUS.common.exportAsMarkdown])(
-  "keeps a repeated human identity before both runs' answers for %s",
-  async (format) => {
+test.each([
+  [enUS.common.exportAsJSON, "run-1"],
+  [enUS.common.exportAsMarkdown, "run-1"],
+  [enUS.common.exportAsJSON, "run-2"],
+  [enUS.common.exportAsMarkdown, "run-2"],
+] as const)(
+  "%s keeps the question from run-1 before its answers after an update in %s",
+  async (format, updateRunId) => {
     mocks.fetch
       .mockResolvedValueOnce(
-        page([{ ...earliest, content: "Updated question" }, latest], 100, 100),
+        page(
+          [{ ...earliest, content: "Updated question" }, latest],
+          100,
+          100,
+          updateRunId,
+        ),
       )
       .mockResolvedValueOnce(
         page([earliest, { ...latest, id: "answer-1" }], 1, null),
