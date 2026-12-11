@@ -1238,6 +1238,18 @@ class TestAdaptMarkdownForDingtalk:
         assert "> plain code" in result
 
     @pytest.mark.parametrize(
+        ("lang", "code"),
+        [
+            ("js", "const greeting = `Hello, ${name}`;"),
+            ("bash", "echo `date`"),
+            ("markdown", "Run `make test` first"),
+        ],
+    )
+    def test_backticks_inside_fenced_code_block_stay_literal(self, lang, code):
+        text = f"Use `{lang}`:\n```{lang}\n{code}\n```\nDone"
+        assert _adapt_markdown_for_dingtalk(text) == f"Use **{lang}**:\n> **{lang}**\n> {code}\n\nDone"
+
+    @pytest.mark.parametrize(
         ("text", "expected"),
         [
             ("Use `pip install` to install", "Use **pip install** to install"),
