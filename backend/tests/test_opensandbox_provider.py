@@ -42,7 +42,8 @@ from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.middleware import SandboxMiddleware
 from deerflow.sandbox.read_failure import ReadFailureText
 from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
-from deerflow.skills.projection import get_thread_skill_projection_paths
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
+from deerflow.skills.projection import ThreadSkillViewRevision, get_thread_skill_projection_paths
 from deerflow.skills.storage import get_or_new_user_skill_storage
 
 
@@ -78,6 +79,20 @@ def _execution(*, stdout: tuple[str, ...] = (), stderr: tuple[str, ...] = (), re
         ),
         result=[_Result(text) for text in result],
     )
+
+
+def _expected_shared_skill_view_update(runtime: Runtime, update: dict | None = None) -> dict | None:
+    shared_view = runtime.context.get(SHARED_THREAD_SKILL_VIEW_KEY)
+    if shared_view is None:
+        return update
+    state_update: dict[str, Any] = {SHARED_THREAD_SKILL_VIEW_STATE_KEY: list(shared_view)}
+    revision = runtime.context.get(SHARED_THREAD_SKILL_VIEW_REVISION_KEY)
+    if revision is not None:
+        assert isinstance(revision, ThreadSkillViewRevision)
+        state_update[SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY] = revision.to_json()
+    if update is None:
+        return state_update
+    return {**update, **state_update}
 
 
 @dataclass
@@ -1646,7 +1661,8 @@ def test_opensandbox_skill_views_replace_on_warm_reuse(opensandbox_skill_view):
         runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
         # A fresh run defers acquisition; the first sandbox tool's acquire
         # reclaims the warm remote with the run's scoped view.
-        assert SandboxMiddleware(lazy_init=True, available_skills=allowlist).before_agent({}, runtime) is None
+        update = SandboxMiddleware(lazy_init=True, available_skills=allowlist).before_agent({}, runtime)
+        assert update == _expected_shared_skill_view_update(runtime)
         assert "sandbox_id" not in runtime.context
         assert env.provider.acquire("thread", user_id="alice") == alice_id
         assert _remote_skills(alice) == expected
@@ -1684,7 +1700,8 @@ def test_opensandbox_policy_run_without_sandbox_tool_creates_no_remote(opensandb
     env.skill("alpha")
     runtime = Runtime(context={"thread_id": "fresh", "user_id": "alice"})
 
-    assert SandboxMiddleware(lazy_init=True, available_skills=set()).before_agent({}, runtime) is None
+    update = SandboxMiddleware(lazy_init=True, available_skills=set()).before_agent({}, runtime)
+    assert update == _expected_shared_skill_view_update(runtime)
     assert env.sdk.remotes == []
     assert "sandbox_id" not in runtime.context
 
@@ -1708,7 +1725,7 @@ def test_opensandbox_policy_run_syncs_a_remote_an_upload_holds(opensandbox_skill
 
     # The active remote would be reused without the run's view: stay eager.
     update = SandboxMiddleware(lazy_init=True, available_skills={"alpha", "beta"}).before_agent({}, runtime)
-    assert update == {"sandbox": {"sandbox_id": sandbox_id}}
+    assert update == _expected_shared_skill_view_update(runtime, {"sandbox": {"sandbox_id": sandbox_id}})
     assert env.sdk.remotes == [remote]
     assert _remote_skills(remote) == {"alpha", "beta"}
     assert env.provider.acquire("thread", user_id="alice") == sandbox_id
@@ -1756,7 +1773,8 @@ def test_opensandbox_policy_run_syncs_a_remote_an_upload_is_initializing(opensan
             env.skill("beta")
             # Another user's run on the same thread ID can still stay lazy.
             other_user = Runtime(context={"thread_id": "thread", "user_id": "bob"})
-            assert SandboxMiddleware(lazy_init=True, available_skills={"alpha"}).before_agent({}, other_user) is None
+            other_update = SandboxMiddleware(lazy_init=True, available_skills={"alpha"}).before_agent({}, other_user)
+            assert other_update == _expected_shared_skill_view_update(other_user)
             run = executor.submit(middleware.before_agent, {}, runtime)
             assert decision_made.wait(10)
         finally:
@@ -1768,7 +1786,7 @@ def test_opensandbox_policy_run_syncs_a_remote_an_upload_is_initializing(opensan
     assert env.provider.acquire("thread", user_id="alice") == sandbox_id
     assert env.sdk.remotes == [remote]
     assert _remote_skills(remote) == {"alpha", "beta"}
-    assert update == {"sandbox": {"sandbox_id": sandbox_id}}
+    assert update == _expected_shared_skill_view_update(runtime, {"sandbox": {"sandbox_id": sandbox_id}})
 
 
 @pytest.mark.parametrize("restricted", [False, True])
@@ -1803,7 +1821,7 @@ def test_opensandbox_skill_partial_upload_preserves_warm_workspace(opensandbox_s
     assert remote.destroy_calls == 0
     assert (remote.skill_root / "custom" / "allowed").exists() is not restricted
 
-    assert middleware.before_agent({}, runtime) == {"sandbox": {"sandbox_id": sandbox_id}}
+    assert middleware.before_agent({}, runtime) == _expected_shared_skill_view_update(runtime, {"sandbox": {"sandbox_id": sandbox_id}})
     assert len(env.sdk.remotes) == 1
     assert env.provider.get(sandbox_id).read_file(draft) == "unsaved work"
     assert _remote_skills(remote) == ({"allowed"} if restricted else {"alpha", "beta", "allowed"})
@@ -1828,7 +1846,8 @@ def test_opensandbox_skill_upload_preserves_package_links(opensandbox_skill_view
     (package / "empty link").symlink_to("assets/empty", target_is_directory=True)
 
     runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
-    assert SandboxMiddleware(lazy_init=True, available_skills={"allowed"}).before_agent({}, runtime) is None
+    update = SandboxMiddleware(lazy_init=True, available_skills={"allowed"}).before_agent({}, runtime)
+    assert update == _expected_shared_skill_view_update(runtime)
     env.provider.acquire("thread", user_id="alice")
     uploaded = env.sdk.remotes[0].skill_root / "custom" / "allowed"
     assert (uploaded / "file link").is_symlink()

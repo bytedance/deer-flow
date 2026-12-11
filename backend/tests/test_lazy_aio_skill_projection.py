@@ -43,6 +43,7 @@ from deerflow.sandbox.lease import SANDBOX_LEASE_OWNER_CONTEXT_KEY, get_sandbox_
 from deerflow.sandbox.middleware import SandboxMiddleware
 from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef
 from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
 from deerflow.sandbox.tools import bash_tool, ensure_sandbox_initialized, ensure_sandbox_initialized_async
 
 
@@ -212,7 +213,7 @@ async def test_lazy_aio_projects_before_first_tool_and_reuses_filtered_mounts(la
         update = middleware.before_agent(state, runtime)
 
     projection = env.paths.thread_skills_view_dir(thread_id, user_id="alice")
-    assert update is None
+    assert update == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: list(context[SHARED_THREAD_SKILL_VIEW_KEY])}
     assert "sandbox" not in state
     assert "sandbox_id" not in context
     assert env.backend.created == []
@@ -252,10 +253,12 @@ async def test_lazy_aio_projects_before_first_tool_and_reuses_filtered_mounts(la
     next_state = {"messages": [HumanMessage(content="Hello again")]}
     next_runtime = Runtime(context=next_context)
     if async_init:
-        assert await narrowed.abefore_agent(next_state, next_runtime) is None
+        update = await narrowed.abefore_agent(next_state, next_runtime)
+        assert update == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: list(next_context[SHARED_THREAD_SKILL_VIEW_KEY])}
         reused = await ensure_sandbox_initialized_async(_tool_runtime(next_state, next_context))
     else:
-        assert narrowed.before_agent(next_state, next_runtime) is None
+        update = narrowed.before_agent(next_state, next_runtime)
+        assert update == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: list(next_context[SHARED_THREAD_SKILL_VIEW_KEY])}
         reused = ensure_sandbox_initialized(_tool_runtime(next_state, next_context))
     assert reused.id == policy_id
     assert len(env.backend.created) == 1

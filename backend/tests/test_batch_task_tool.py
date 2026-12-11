@@ -849,3 +849,40 @@ async def test_batch_task_records_the_lead_shared_skill_view(monkeypatch, shared
     else:
         assert recorded == {"skills": expected_skills, "revision": _revision().to_json()}
     json.dumps(spec)
+
+
+@pytest.mark.anyio
+async def test_batch_task_restores_shared_skill_view_and_revision_from_state_on_resume(monkeypatch) -> None:
+    from deerflow.sandbox.skill_view import (
+        SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY,
+        SHARED_THREAD_SKILL_VIEW_STATE_KEY,
+    )
+
+    submitter = AsyncMock()
+    submitter.submit.return_value = {"id": "subagent-batch-2", "status": "queued", "total_items": 1}
+    monkeypatch.setattr(tool_module, "get_subagent_batch_submitter", lambda: submitter)
+    monkeypatch.setattr(tool_module, "get_available_subagent_names", lambda **_kwargs: ["general-purpose"])
+    monkeypatch.setattr(
+        tool_module,
+        "get_subagent_config",
+        lambda *_args, **_kwargs: SubagentConfig(name="general-purpose", description="General purpose"),
+    )
+
+    runtime = _runtime(call_id="call-resume-view")
+    runtime.state[SHARED_THREAD_SKILL_VIEW_STATE_KEY] = ["b-skill", "a-skill"]
+    runtime.state[SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY] = _revision().to_json()
+
+    command = await tool_module.batch_task.coroutine(
+        runtime=runtime,
+        title="Resumed view",
+        items=[BatchTaskItem(key="record-1", prompt="Process one")],
+        subagent_type="general-purpose",
+        tool_call_id="call-resume-view",
+    )
+
+    assert _message(command).status == "success"
+    spec = submitter.submit.await_args.args[0].execution_spec
+    assert spec["parent_sandbox_skill_view"] == {
+        "skills": ["a-skill", "b-skill"],
+        "revision": _revision().to_json(),
+    }
