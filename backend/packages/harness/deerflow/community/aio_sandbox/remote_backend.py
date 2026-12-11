@@ -496,7 +496,37 @@ class RemoteSandboxBackend(SandboxBackend):
                 timeout=30,
             )
             resp.raise_for_status()
-            data = resp.json()
+            # A successful response means the provisioner may already have
+            # created the Pod. If the body is read completely but its JSON or
+            # shape is unusable, roll back through SandboxCreationError
+            # (ownership-fenced cleanup by sandbox_id) instead of letting it
+            # escape as an ordinary error that skips rollback or waits out the
+            # readiness timeout before rolling back. Body-read failures
+            # surface inside requests.post() and keep the existing transport
+            # and HTTP-status failure path, which deliberately does not roll
+            # back: the outcome is unknown there, so the provisioner-side
+            # idempotent create and orphan sweep own the cleanup.
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                # requests raises JSONDecodeError, which is also a
+                # RequestException; catch it before the outer handler below
+                # turns a possibly-created sandbox into a plain RuntimeError.
+                raise SandboxCreationError(
+                    f"Provisioner returned HTTP {resp.status_code} for sandbox {sandbox_id} with invalid JSON: {self._safe_error_text(exc)}",
+                    info=SandboxInfo(sandbox_id, ""),
+                ) from None
+            if not isinstance(data, dict):
+                raise SandboxCreationError(
+                    f"Provisioner returned HTTP {resp.status_code} for sandbox {sandbox_id} with a non-object payload ({type(data).__name__})",
+                    info=SandboxInfo(sandbox_id, ""),
+                )
+            sandbox_url = data.get("sandbox_url")
+            if not isinstance(sandbox_url, str) or not sandbox_url or sandbox_url != sandbox_url.strip():
+                raise SandboxCreationError(
+                    f"Provisioner returned HTTP {resp.status_code} for sandbox {sandbox_id} without a usable sandbox_url",
+                    info=SandboxInfo(sandbox_id, ""),
+                )
             info = self._sandbox_info(data, sandbox_id, check_bash_capacity=False)
             try:
                 insufficient_bash = self._requires_bash_capacity_replacement(data)

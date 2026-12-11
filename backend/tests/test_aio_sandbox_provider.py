@@ -2496,7 +2496,7 @@ def test_quarantined_runtime_retry_fails_closed_before_destroy(failure_recovery_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_acquire", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("blocked_by", ["unowned", "peer-owned", "local-reservation"])
-@pytest.mark.parametrize("rejection", ["broker-mode", "missing-capacity", "insufficient-capacity"])
+@pytest.mark.parametrize("rejection", ["broker-mode", "missing-capacity", "insufficient-capacity", "malformed-body"])
 async def test_remote_creation_metadata_rejection_uses_fenced_cleanup(failure_recovery_lifecycle, monkeypatch, async_acquire, blocked_by, rejection):
     import json
 
@@ -2529,6 +2529,11 @@ async def test_remote_creation_metadata_rejection_uses_fenced_cleanup(failure_re
     def post(*_args, **_kwargs):
         if blocked_by == "local-reservation":
             provider._local_teardown.add(sid)
+        if rejection == "malformed-body":
+            malformed = requests.Response()
+            malformed.status_code = 200
+            malformed._content = b"<html>gateway error</html>"
+            return malformed
         return response(200, payload)
 
     monkeypatch.setattr(requests, "post", post)
@@ -2540,7 +2545,12 @@ async def test_remote_creation_metadata_rejection_uses_fenced_cleanup(failure_re
 
     monkeypatch.setattr(requests, "delete", delete)
 
-    message = {"broker-mode": "broker mode", "missing-capacity": "version skew", "insufficient-capacity": "insufficient shell-session capacity"}[rejection]
+    message = {
+        "broker-mode": "broker mode",
+        "missing-capacity": "version skew",
+        "insufficient-capacity": "insufficient shell-session capacity",
+        "malformed-body": "invalid JSON",
+    }[rejection]
     with pytest.raises(RuntimeError, match=message):
         if async_acquire:
             await provider.acquire_async("new-thread", user_id="alice")
@@ -4957,11 +4967,11 @@ def test_aio_forced_collision_never_overwrites_active_tenant(
 
 
 def _make_unready_destroy_provider(tmp_path, *, sandbox_id, base_url, monkeypatch, aio_mod):
-    """Provider wired so ``_create_sandbox`` reaches the readiness-timeout branch.
+    """Provider wired with an empty warm pool and a mock backend.
 
-    ``wait_for_sandbox_ready`` always returns False; the backend records what the
-    destroy path did. Mirrors the fixtures used by the warm-replica eviction
-    test, minus the warm pool.
+    Most callers drive ``_create_sandbox`` into the readiness-timeout branch;
+    the reconcile tests use the same wiring directly. Mirrors the fixtures used
+    by the warm-replica eviction test, minus the warm pool.
     """
     provider = _make_provider(tmp_path)
     provider._lock = aio_mod.threading.Lock()
