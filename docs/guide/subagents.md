@@ -236,6 +236,12 @@ lead Agent's `skills` to `["data-analysis"]` too. The default unrestricted lead
 leaves its skill view unverified for reuse, even when the installed files happen
 to match.
 
+A `task` resumed from a checkpoint can share the lead's sandbox when the
+provider confirms that it still has the recorded skill projection revision.
+The task pins that revision through execution and sandbox cleanup. If the
+revision is missing or cannot be verified, the sub-agent needs a separate
+skill view.
+
 Durable `batch_task` items follow the same matching-view rule on OpenSandbox,
 although they run after the lead's run has ended. `batch_task` records the
 lead's view and the thread skill projection revision it was published as.
