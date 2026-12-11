@@ -37,6 +37,9 @@ _TEST_CONFIG = {
     "summarization": {"enabled": True},
     "memory": {"enabled": False},
 }
+# On the 60-turn synthetic transcript, an 8,000-token tail starts at step 47: the deploy codes of
+# regions 0-4 come before it and region 5's code is in it, so six questions fill 5 + 1.
+_TEST_EXAM = {"tail_tokens": 8000, "n_tail": 1, "n_brief": 1}
 
 
 class _Endpoint:
@@ -94,8 +97,8 @@ class _Endpoint:
         if system.startswith("You are building a factual recall exam"):
             return json.dumps([{"q": f"What is the deploy code for region {r}?", "gold": c, "where": f"region {r} is {c}"} for r, c in _CODE.findall(user)])
         if system.startswith("You are an AI agent resuming"):
-            region = re.search(r"region (\d+)\?", user).group(1)
-            found = re.search(rf"region {region} is (Z\d+)", system)
+            asked = re.search(r"region (\d+)\?", user)
+            found = asked and re.search(rf"region {asked.group(1)} is (Z\d+)", system)
             return found.group(1) if found else "NOT IN CONTEXT; unknown"
         if system.startswith("Score this answer"):
             gold = re.search(r"^GOLD: (\S+)", system, re.M).group(1)
@@ -144,7 +147,15 @@ def llm(monkeypatch):
         asyncio.run(async_client.aclose())
 
 
+def _write_config(path: Path, **overrides) -> Path:
+    config = {"protocol": "test-v2", "repetitions": 1, "evaluator": {"temperature": 0, "seed": None, "max_retries": 2}, "exam": dict(_TEST_EXAM), **overrides}
+    path.write_text(json.dumps(config), encoding="utf-8")
+    return path
+
+
 def _run_main(runner, monkeypatch, transcript: Path, out: Path, *extra: str) -> list[dict]:
+    if "--config" not in extra:
+        extra = (*extra, "--config", str(_write_config(transcript.with_name("config.json"))))
     argv = ["runner.py", "--transcript", str(transcript), "--out", str(out), "--questions", "6", "--also-uncompacted", "--policies", "msgs10", *extra]
     monkeypatch.setattr(sys, "argv", argv)
     runner.main()
@@ -165,8 +176,22 @@ def test_main_scores_every_policy_on_one_question_set(bench, llm, monkeypatch, t
     assert by_policy["msgs10"]["after_tokens"] < by_policy["msgs10"]["before_tokens"]
     assert llm.prompts  # the production middleware called the summary model
     (questions,) = (tmp_path / "out").glob("questions-*.json")
-    assert len(json.loads(questions.read_text(encoding="utf-8"))) == 6
-    assert len(list((tmp_path / "out").glob("scorecard-*.md"))) == 1
+    exam = json.loads(questions.read_text(encoding="utf-8"))
+    assert [q["id"] for q in exam] == [f"q0{i}" for i in range(1, 7)]
+    assert [q["region"] for q in exam] == ["before"] * 5 + ["tail"]  # regions 0-4, then region 5 after step 47
+    assert all(q["msg_id"] == f"msg-{q['msg']}" for q in exam)
+    for row in card:
+        assert row["recall_pct_before"] == row["recall_pct_tail"] == 100.0
+    assert by_policy["msgs10"]["before_kept_verbatim"] == 0
+    (md,) = (tmp_path / "out").glob("scorecard-*.md")
+    assert "| before tail | tail |" in md.read_text(encoding="utf-8")
+    # Only the question writer sees the kept-tail marker, once, before step 47.
+    writer = [r for r in llm.requests if r["messages"][0]["content"].startswith("You are building a factual recall exam")]
+    (writer_text,) = [r["messages"][-1]["content"] for r in writer]
+    assert writer_text.count(runner.TAIL_MARKER) == 1
+    assert f"{runner.TAIL_MARKER}\n\n[assistant] Working on step 47." in writer_text
+    assert "5 questions whose answer is before" in writer[0]["messages"][0]["content"]
+    assert not any(runner.TAIL_MARKER in m["content"] for r in llm.requests if r not in writer for m in r["messages"])
 
     (run,) = (tmp_path / "out").glob("run-*.json")
     metadata = json.loads(run.read_text(encoding="utf-8"))
@@ -178,6 +203,10 @@ def test_main_scores_every_policy_on_one_question_set(bench, llm, monkeypatch, t
     assert re.fullmatch(r"[0-9a-f]{40}", metadata["git"]["revision"])
     assert metadata["policies"] == {"uncompacted": {}, "msgs10": {"keep": ["messages", 10]}}
     assert metadata["questions_written"] == 6
+    assert metadata["questions_by_region"] == {"before": 5, "tail": 1}
+    assert metadata["questions_sha256"] == hashlib.sha256(json.dumps(exam, sort_keys=True).encode("utf-8")).hexdigest()
+    assert metadata["exam"] == _TEST_EXAM
+    assert metadata["kept_tail"]["start"] == 96 and metadata["kept_tail"]["tokens"] >= _TEST_EXAM["tail_tokens"]
     assert set(metadata["prompt_sha256"]) == {"question", "answer", "judge"}
 
     tracing = get_tracing_config()  # rebuilt by main() from the flags it set
@@ -233,7 +262,7 @@ def test_repetitions_and_evaluator_sampling_come_from_the_config(bench, llm, mon
     runner, _fixtures, synthetic = bench
     transcript = synthetic.write_synthetic_transcript(tmp_path / "t.json", n_turns=60)
     config = tmp_path / "config.json"
-    config.write_text(json.dumps({"protocol": "test-v1", "repetitions": 2, "evaluator": {"temperature": 0, "seed": 7, "max_retries": 1}}), encoding="utf-8")
+    _write_config(config, protocol="test-v1", repetitions=2, evaluator={"temperature": 0, "seed": 7, "max_retries": 1})
 
     card = _run_main(runner, monkeypatch, transcript, tmp_path / "out", "--config", str(config))
 
@@ -256,7 +285,7 @@ def test_evaluator_max_retries_reaches_the_client(bench, llm, monkeypatch, tmp_p
     runner, _fixtures, synthetic = bench
     transcript = synthetic.write_synthetic_transcript(tmp_path / "t.json", n_turns=60)
     config = tmp_path / "config.json"
-    config.write_text(json.dumps({"protocol": "test-v1", "repetitions": 1, "evaluator": {"max_retries": 1}}), encoding="utf-8")
+    _write_config(config, evaluator={"max_retries": 1})
     llm.fail_status = 500
 
     with pytest.raises(openai.InternalServerError):
@@ -312,6 +341,9 @@ def _break_first(item: dict) -> object:
         lambda item: {**item, "q": "  "},  # blank question
         lambda item: {**item, "gold": None},
         lambda item: item["q"],  # a bare string, not an object
+        lambda item: {**item, "where": "a quote that is nowhere in the transcript"},
+        lambda item: {**item, "gold": "Z0000"},  # the quote does not contain the gold answer
+        lambda item: {k: v for k, v in item.items() if k != "where"},
     ],
 )
 def test_malformed_questions_are_dropped_before_caching(bench, llm, monkeypatch, tmp_path, capsys, broken):
@@ -327,7 +359,8 @@ def test_malformed_questions_are_dropped_before_caching(bench, llm, monkeypatch,
     assert all(len(run) == 5 for row in card for run in row["scores"])
     (run,) = (tmp_path / "out").glob("run-*.json")
     assert json.loads(run.read_text(encoding="utf-8"))["questions_written"] == 5
-    assert "5 of 6 questions" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "5 of 6 questions" in err and "warning: dropped questions: 1 " in err
 
 
 @pytest.mark.parametrize(
@@ -382,6 +415,82 @@ def test_unlabelled_transcript_is_recorded_as_not_synthetic_without_its_text(ben
     text = run.read_text(encoding="utf-8")
     assert json.loads(text)["transcript_source"] == {"synthetic": False, "thread_id": "t-1", "checkpoint_count": 3, "first_checkpoint_id": "c-1", "last_checkpoint_id": "c-3"}
     assert "secret summary" not in text
+
+
+def test_questions_on_the_first_user_message_are_capped(bench, llm, monkeypatch, tmp_path, capsys):
+    runner, _fixtures, synthetic = bench
+    brief = [{"q": f"What did the user ask ({i})?", "gold": "checklist", "where": "Work through the checklist"} for i in range(2)]
+    llm.edit_questions = lambda qs: [*brief, *qs]
+    transcript = synthetic.write_synthetic_transcript(tmp_path / "t.json", n_turns=60)
+
+    _run_main(runner, monkeypatch, transcript, tmp_path / "out")
+
+    (questions,) = (tmp_path / "out").glob("questions-*.json")
+    exam = json.loads(questions.read_text(encoding="utf-8"))
+    assert sum(q["gold"] == "checklist" for q in exam) == 1  # n_brief
+    assert len(exam) == 6 and [q["region"] for q in exam] == ["before"] * 5 + ["tail"]
+    assert "1 over the first-message cap" in capsys.readouterr().err
+
+
+def test_a_policy_tail_longer_than_the_exam_tail_is_reported(bench, llm, monkeypatch, tmp_path, capsys):
+    runner, _fixtures, synthetic = bench
+    transcript = synthetic.write_synthetic_transcript(tmp_path / "t.json", n_turns=60)
+    # A 1,500-token tail holds no deploy code, so the exam fills its tail slot from before it.
+    config = _write_config(tmp_path / "config.json", exam={**_TEST_EXAM, "tail_tokens": 1500})
+
+    card = _run_main(runner, monkeypatch, transcript, tmp_path / "out", "--config", str(config), "--policies", "msgs20")
+
+    by_policy = {row["policy"]: row for row in card}
+    assert by_policy["uncompacted"]["recall_pct_tail"] is None
+    # msgs20 keeps steps 50-59 word for word, region 5's code among them.
+    assert by_policy["msgs20"]["before_kept_verbatim"] == 1
+    (policy_run,) = (tmp_path / "out").glob("policy-msgs20-*-r0.json")
+    kept = [r["gold"] for r in json.loads(policy_run.read_text(encoding="utf-8"))["results"] if r["kept_verbatim"]]
+    assert len(kept) == 1
+    err = capsys.readouterr().err
+    assert "6 questions before the kept tail and 0 in it" in err
+    assert "policy msgs20 kept 1 question(s) before the exam's kept tail word for word" in err
+
+
+@pytest.mark.parametrize(
+    ("exam", "message"),
+    [
+        ({**_TEST_EXAM, "n_tail": 6}, "exam.n_tail"),  # no question left to test the summary
+        ({**_TEST_EXAM, "tail_tokens": 0}, "exam.tail_tokens"),
+        ({**_TEST_EXAM, "n_brief": True}, "exam.n_brief"),
+        ({**_TEST_EXAM, "tail_tokens": 10**7}, "covers the whole transcript"),
+    ],
+)
+def test_unusable_exam_settings_stop_the_run_before_any_model_call(bench, llm, monkeypatch, tmp_path, exam, message):
+    runner, _fixtures, synthetic = bench
+    transcript = synthetic.write_synthetic_transcript(tmp_path / "t.json", n_turns=60)
+    config = _write_config(tmp_path / "config.json", exam=exam)
+
+    with pytest.raises(ValueError, match=message):
+        _run_main(runner, monkeypatch, transcript, tmp_path / "out", "--config", str(config))
+
+    assert not llm.requests and not llm.prompts
+
+
+@pytest.mark.parametrize("tail_tokens", [300, 1200, 2500, 5000, 8000, 13000])
+def test_kept_tail_starts_at_a_whole_turn_and_reaches_the_limit(bench, tmp_path, tail_tokens):
+    runner, fixtures, synthetic = bench
+    messages = fixtures.load_transcript(synthetic.write_synthetic_transcript(tmp_path / "t.json", n_turns=60))
+
+    start = runner.kept_tail_start(messages, tail_tokens)
+
+    assert messages[start].type == "ai"  # never splits a tool call from its result
+    assert runner.count_tokens_approximately(messages[start:]) >= tail_tokens
+    assert runner.count_tokens_approximately(messages[start + 2 :]) < tail_tokens  # no more than one turn past the limit
+
+
+def test_eliding_the_kept_tail_marker_stops_question_writing(bench, tmp_path):
+    runner, fixtures, synthetic = bench
+    messages = fixtures.load_transcript(synthetic.write_synthetic_transcript(tmp_path / "t.json", n_turns=60))
+
+    with pytest.raises(ValueError, match="removed the kept-tail marker"):
+        runner.serialize_for_exam(messages, char_cap=2000, tail_start=60)  # the marker sits in the elided middle
+    assert runner.TAIL_MARKER not in runner.serialize_for_exam(messages, char_cap=2000)
 
 
 def test_default_synthetic_transcript_plants_one_fact_per_default_question(bench):

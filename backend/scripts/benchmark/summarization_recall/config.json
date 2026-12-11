@@ -1,9 +1,14 @@
 {
-  "protocol": "summarization-recall-v1",
+  "protocol": "summarization-recall-v2",
   "repetitions": 1,
   "evaluator": {
     "temperature": 0,
     "seed": null,
     "max_retries": 2
+  },
+  "exam": {
+    "tail_tokens": 20000,
+    "n_tail": 2,
+    "n_brief": 1
   }
 }

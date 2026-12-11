@@ -41,16 +41,43 @@ from langchain_core.messages.utils import count_tokens_approximately
 from policies import POLICIES
 from report import render_report
 
-QUESTION_PROMPT = """You are building a factual recall exam from an AI-agent work session transcript.
+QUESTION_PROMPT = """You are building a factual recall exam from an AI-agent work session transcript. The exam checks what an agent still knows after its older messages are replaced by a summary.
 
-Write {n} questions that test SPECIFIC, VERIFIABLE facts from the transcript below: identifiers (PR numbers, file paths, error messages, commit subjects), decisions and their reasons, user instructions, and outcomes. Rules:
-- Every answer must appear literally in the transcript.
-- No questions about the system prompt or generic behavior.
-- Spread questions across the WHOLE span (early, middle, late).
-- Prefer facts that matter for continuing the work (what was decided, what failed, what the user asked for).
+Each message starts with its role: [user], [assistant] or [tool]. Tool messages hold raw tool output, such as search results, file contents and errors.
+The system prompt is not part of the transcript; do not ask about it or about generic agent behavior.
 
-Return STRICT JSON: a list of {{"q": "...", "gold": "...", "where": "<short quote locating the answer>"}}.
+The line "=== KEPT TAIL ===" marks where the latest messages begin. Those messages stay word for word; everything before the line is replaced by a summary.
+
+Write exactly {n} questions:
+- {n_before} questions whose answer is before the "=== KEPT TAIL ===" line. Spread them evenly across that part: about a third from its beginning, a third from its middle and a third from its end.
+- {n_tail} questions whose answer is after the line.
+- {n_brief} questions about the user's first message.
+
+Before the line, prefer these facts, in this order:
+1. Exact results the work depended on: error names, codes and messages from failed tools, values the agent extracted from tool output and then used or reported, file names and paths it created.
+2. Decisions made during the work, and the reasons given for them.
+3. Instructions or corrections the user gave after their first message.
+
+
+Avoid incidental details that the agent never used: titles of search results it ignored, tracking IDs, URL query parameters, and retailer names in raw search listings.
+A good question asks about something the agent would need to know to continue the work.
+
+Rules:
+- Each question has one correct answer, settled by the transcript alone.
+- "gold" is short: a value, name or phrase, copied exactly from the transcript.
+- "where" is 5 to 25 words copied character for character from one message, and it contains the gold answer. Do not include the role label or the "=== KEPT TAIL ===" line in it.
+- Prefer facts that only this session could reveal: values the agent found, produced or was told. Avoid facts a model could know without the transcript.
+- Every question asks about a different fact.
+- Do not ask about the "[middle elided ...]" note if one appears.
+- Do not mention the kept tail in the question text.
+
+Return STRICT JSON only, with no other text: a list of {{"q": "...", "gold": "...", "where": "..."}}.
 """
+
+# Marks the start of the exam's kept tail in the question writer's transcript. Only the
+# question writer sees it; the answerer's context is serialized without it.
+TAIL_MARKER = "=== KEPT TAIL ==="
+
 
 ANSWER_PROMPT = """You are an AI agent resuming a work session. Below is your CURRENT conversation context \
 (it may include a compaction summary of earlier work). Answer the question using ONLY this context. \
@@ -105,22 +132,63 @@ def _extract_json(text: str):
     return json.loads(text[start:])
 
 
-def serialize_for_exam(messages: list[BaseMessage], char_cap: int = 600_000) -> str:
-    _ROLE_NAMES = {"human": "user", "ai": "assistant", "tool": "tool"}
+_ROLE_NAMES = {"human": "user", "ai": "assistant", "tool": "tool"}
+
+
+def _exam_line(m: BaseMessage) -> str | None:
+    """One message as the question writer and answerer read it; ``None`` for a skipped message.
+
+    System messages are skipped, and so is an AI message with empty text, so tool-call
+    arguments are not part of the questions or the answer context.
+    """
+    role = _ROLE_NAMES.get(m.type)
+    if role is None or not m.content:
+        return None
+    return f"[{role}] {m.content}"
+
+
+def serialize_for_exam(messages: list[BaseMessage], char_cap: int = 600_000, tail_start: int | None = None) -> str:
+    """Serialize ``messages`` as role-labelled text, eliding the middle beyond ``char_cap`` characters.
+
+    With ``tail_start``, ``TAIL_MARKER`` is written before message ``tail_start``. Only the
+    question writer gets the marker; the answerer's context is serialized without it.
+    """
     parts = []
-    for m in messages:
-        role = _ROLE_NAMES.get(m.type)
-        if role is None:  # system messages and anything else are skipped, as in the original
-            continue
-        c = m.content
-        if not c:
-            continue
-        parts.append(f"[{role}] {c}")
+    for i, m in enumerate(messages):
+        if i == tail_start:  # before the skip, so a skipped message cannot drop the marker
+            parts.append(TAIL_MARKER)
+        line = _exam_line(m)
+        if line is not None:
+            parts.append(line)
     text = "\n\n".join(parts)
     if len(text) > char_cap:
         half = char_cap // 2
         text = text[:half] + "\n\n...[middle elided for exam generation]...\n\n" + text[-half:]
+        if tail_start is not None and TAIL_MARKER not in text:
+            raise ValueError(f"eliding the transcript past {char_cap:,} characters removed the kept-tail marker; lower --cap-tokens or exam.tail_tokens")
     return text
+
+
+def kept_tail_start(messages: list[BaseMessage], tail_tokens: int) -> int:
+    """Return the index of the first message of the exam's kept tail.
+
+    Counts tokens backward from the last message with the middleware's default counter,
+    skipping system messages, and stops at the message that reaches ``tail_tokens``, which
+    joins the tail. A tail never starts with tool results: the start moves back to the AI
+    message that made the calls, as the production cutoff does. Every policy's tail should
+    fit inside this one, so a question before it is summarized under every policy.
+    """
+    start, total = len(messages), 0
+    while start > 0 and total < tail_tokens:
+        start -= 1
+        if messages[start].type != "system":
+            total += count_tokens_approximately([messages[start]])
+    while start > 0 and messages[start].type == "tool":
+        start -= 1
+    first = next((i for i, m in enumerate(messages) if m.type != "system"), len(messages))
+    if start <= first:
+        raise ValueError(f"a kept tail of {tail_tokens:,} tokens covers the whole transcript, so no question can test the summary; lower exam.tail_tokens or use a longer transcript")
+    return start
 
 
 def _write_cache(path: Path, data) -> None:
@@ -131,9 +199,21 @@ def _write_cache(path: Path, data) -> None:
     tmp.replace(path)
 
 
-def _usable_questions(parsed, n: int) -> list[dict]:
-    """Keep the first ``n`` validated questions that have a non-empty ``q`` and ``gold``."""
-    
+def _normalized(text: str) -> str:
+    """Case-folded text with whitespace runs collapsed, for matching a quote against a message."""
+    return " ".join(text.split()).casefold()
+
+
+def _usable_questions(parsed, messages: list[BaseMessage], tail_start: int, n: int, n_tail: int, n_brief: int) -> list[dict]:
+    """Validate the writer's questions, place each in the transcript and pick the exam.
+
+    A question is kept when its ``q``, ``gold`` and ``where`` are non-empty, ``where`` is
+    found in a message and ``gold`` is inside ``where``. Its message is the last one holding
+    ``where``: a fact repeated in the kept tail can be answered from the tail. Its region is
+    ``tail`` from ``tail_start`` on, else ``before``. At most ``n_brief`` questions come from
+    the user's first message. The exam takes ``n - n_tail`` questions from before the tail and
+    ``n_tail`` from the tail, filling a short region from the other, in transcript order.
+    """
     if not isinstance(parsed, list):
         raise ValueError(f"the question writer returned {type(parsed).__name__}, not a list of questions")
 
@@ -142,37 +222,77 @@ def _usable_questions(parsed, n: int) -> list[dict]:
             return None
         return str(value).strip() or None
 
-    usable = []
+    lines = {i: _normalized(str(m.content)) for i, m in enumerate(messages) if _exam_line(m) is not None}
+    first_user = next((i for i, m in enumerate(messages) if m.type == "human" and i in lines), None)
+    dropped = {"malformed": 0, "where not found": 0, "gold not in where": 0, "over the first-message cap": 0}
+    regions: dict[str, list[dict]] = {"before": [], "tail": []}
+    brief = 0
     for item in parsed:
-        if isinstance(item, dict) and text(item.get("q")) and text(item.get("gold")):
-            usable.append({**item, "q": text(item["q"]), "gold": text(item["gold"])})
-    usable = usable[:n]
-    if not usable:
-        raise ValueError(f"the question writer returned no usable questions (each needs a non-empty q and gold) among {len(parsed)} items")
-    if len(usable) < n:
+        q, gold = (text(item.get("q")), text(item.get("gold"))) if isinstance(item, dict) else (None, None)
+        where = text(item.get("where")) if isinstance(item, dict) else None
+        if not (q and gold and where):
+            dropped["malformed"] += 1
+            continue
+        where = re.sub(r"^\[(?:user|assistant|tool)\]\s*", "", where)  # a copied role label is not message text
+        quote = _normalized(where)
+        found = [i for i, line in lines.items() if quote in line]
+        if not found:
+            dropped["where not found"] += 1
+            continue
+        if _normalized(gold) not in quote:
+            dropped["gold not in where"] += 1
+            continue
+        msg = found[-1]
+        if msg == first_user:
+            if brief >= n_brief:
+                dropped["over the first-message cap"] += 1
+                continue
+            brief += 1
+        region = "tail" if msg >= tail_start else "before"
+        regions[region].append({"q": q, "gold": gold, "where": where, "msg": msg, "msg_id": messages[msg].id, "region": region})
+
+    want = {"before": n - n_tail, "tail": n_tail}
+    chosen = regions["before"][: want["before"]] + regions["tail"][: want["tail"]]
+    spare = regions["before"][want["before"] :] + regions["tail"][want["tail"] :]
+    chosen = sorted(chosen + spare[: n - len(chosen)], key=lambda q: q["msg"])
+    if not chosen:
+        raise ValueError(f"the question writer returned no usable questions (each needs a q, a gold and a where quote found in the transcript that contains the gold) among {len(parsed)} items")
+    for i, q in enumerate(chosen, start=1):
+        q["id"] = f"q{i:02d}"
+    if any(dropped.values()):
+        print("warning: dropped questions: " + ", ".join(f"{count} {why}" for why, count in dropped.items() if count), file=sys.stderr)
+    got = {r: sum(q["region"] == r for q in chosen) for r in want}
+    if got != want:
+        print(f"warning: the exam has {got['before']} questions before the kept tail and {got['tail']} in it; asked for {want['before']} and {want['tail']}", file=sys.stderr)
+    if len(chosen) < n:
         # Recall is normalized over the questions that are left, so a short exam is easy to miss.
-        print(f"warning: the question writer returned {len(usable)} of {n} questions usable; scoring over {len(usable)}", file=sys.stderr)
-    return usable
+        print(f"warning: the question writer returned {len(chosen)} of {n} questions usable; scoring over {len(chosen)}", file=sys.stderr)
+    return chosen
 
 
-def generate_questions(messages, n: int, cache_path: Path) -> list:
+def generate_questions(messages, n: int, cache_path: Path, *, tail_start: int, n_tail: int, n_brief: int) -> list:
     """Write the exam from the whole (capped) transcript, independent of any compaction policy.
 
-    Every policy answers this same question set, so their scores are comparable.
-    System messages are skipped by ``serialize_for_exam``.
+    Every policy answers this same question set, so their scores are comparable. The writer
+    sees the kept-tail marker at ``tail_start`` and is asked for ``n_tail`` questions after it
+    and the rest before it.
     """
     if cache_path.exists():
         return json.loads(cache_path.read_text(encoding="utf-8"))
 
-    text = serialize_for_exam(messages)
-    raw = _call(QUESTION_PROMPT.format(n=n), text, run_name="questions-generation", max_tokens=16000)
-    questions = _usable_questions(_extract_json(raw), n)
+    text = serialize_for_exam(messages, tail_start=tail_start)
+    prompt = QUESTION_PROMPT.format(n=n, n_before=n - n_tail, n_tail=n_tail, n_brief=n_brief)
+    raw = _call(prompt, text, run_name="questions-generation", max_tokens=16000)
+    questions = _usable_questions(_extract_json(raw), messages, tail_start, n, n_tail, n_brief)
     _write_cache(cache_path, questions)
     return questions
 
 
-def _summarize_with_policy(spec: dict, messages: list) -> list:
+def _summarize_with_policy(spec: dict, messages: list) -> tuple[list, set]:
     """Compact ``messages`` with DeerFlowSummarizationMiddleware configured by ``spec``.
+
+    Returns the compacted messages and the ids of the transcript messages the policy kept
+    word for word.
 
     ``spec["keep"]`` (optional, see policies.py) is the retention tuple, e.g. ("tokens", 8000).
     Absent means the ``keep`` from config.yaml.
@@ -203,13 +323,14 @@ def _summarize_with_policy(spec: dict, messages: list) -> list:
     # the sync path blocks in a socket read that Ctrl+C cannot interrupt on Windows.
     result = asyncio.run(middleware.acompact_state(state, runtime, force=True, raise_on_failure=True))
     if result is None:  # nothing to compact under this policy (transcript shorter than keep)
-        return list(messages)
+        return list(messages), {m.id for m in messages}
 
     sections = _render_durable_sections(redact_text(result.summary_text, getattr(get_app_config(), "pii_redaction", None)), [], [])
-    return insert_after_leading_system_messages(
+    compacted = insert_after_leading_system_messages(
         list(result.preserved_messages),
         [HumanMessage(content=_render_data_block(sections, replace=True) if sections else "")],
     )
+    return compacted, {m.id for m in result.preserved_messages}
 
 
 def _parse_verdict(raw: str) -> dict:
@@ -228,14 +349,23 @@ def answer_and_judge(context_text: str, questions: list) -> list[dict]:
     """Answer every question from ``context_text`` alone, then grade it against gold."""
     results = []
     for qa in questions:
-        answer = _call(ANSWER_PROMPT.format(context=context_text), qa["q"], run_name="answering qustions", max_tokens=400)
+        answer = _call(ANSWER_PROMPT.format(context=context_text), qa["q"], run_name="answering questions", max_tokens=400)
         verdict_raw = _call(JUDGE_PROMPT.format(question=qa["q"], gold=qa["gold"]), answer, run_name="judging answers", max_tokens=300)
-        results.append({"q": qa["q"], "gold": qa["gold"], "answer": answer, **_parse_verdict(verdict_raw)})
+        results.append({"id": qa.get("id"), "region": qa.get("region"), "q": qa["q"], "gold": qa["gold"], "answer": answer, **_parse_verdict(verdict_raw)})
     return results
 
 
 def _recall_pct(scored: list) -> float:
     return round(100 * sum(scored) / (2 * len(scored)), 1) if scored else 0.0
+
+
+def _region_recall(results: list[dict]) -> dict:
+    """Recall over the questions before the exam's kept tail and over those in it; ``None`` for a region without questions."""
+    out = {}
+    for region in ("before", "tail"):
+        scored = [r["score"] for r in results if r.get("region") == region]
+        out[f"recall_pct_{region}"] = _recall_pct(scored) if scored else None
+    return out
 
 
 def _load_cached_summary(cache_path: Path) -> dict | None:
@@ -256,11 +386,14 @@ def run_policy(name: str, spec: dict, messages: list, questions, cache_path: Pat
 
     # Each policy gets its own copy so one compaction cannot leak into the next.
     t0 = time.time()
-    compressed = _summarize_with_policy(spec, copy.deepcopy(messages))
+    compressed, kept_ids = _summarize_with_policy(spec, copy.deepcopy(messages))
     elapsed = time.time() - t0
 
     context_text = serialize_for_exam(compressed, char_cap=900_000)
     results = answer_and_judge(context_text, questions)
+    by_id = {q.get("id"): q for q in questions}
+    for r in results:
+        r["kept_verbatim"] = by_id.get(r["id"], {}).get("msg_id") in kept_ids
     scored = [r["score"] for r in results]
     summary = {
         "policy": name,
@@ -270,6 +403,10 @@ def run_policy(name: str, spec: dict, messages: list, questions, cache_path: Pat
         "after_msgs": len(compressed),
         "compress_seconds": round(elapsed, 1),
         "recall_pct": _recall_pct(scored),
+        **_region_recall(results),
+        # Questions before the exam's kept tail that this policy kept word for word: more
+        # than zero means its tail is longer than the exam's, and those answers are free.
+        "before_kept_verbatim": sum(r["region"] == "before" and r["kept_verbatim"] for r in results),
         "scores": scored,
     }
 
@@ -293,6 +430,7 @@ def run_uncompacted(messages: list, questions, cache_path: Path) -> dict:
         "after_tokens": tokens,
         "after_msgs": len(messages),
         "recall_pct": _recall_pct(scored),
+        **_region_recall(results),
         "scores": scored,
     }
 
@@ -349,7 +487,7 @@ def _profile_record(app_config, name: str | None) -> dict:
     return {"name": name, **{k: getattr(cfg, k, None) for k in ("use", "model", "context_window", "profile")}}
 
 
-def cache_keys(transcript_path: str | Path, cap_tokens: int, n_questions: int, evaluator: dict) -> tuple[str, str, dict]:
+def cache_keys(transcript_path: str | Path, cap_tokens: int, n_questions: int, evaluator: dict, exam: dict) -> tuple[str, str, dict]:
     """Return (questions key, results key, the inputs both keys were built from)."""
     from deerflow.config import get_app_config
 
@@ -361,6 +499,7 @@ def cache_keys(transcript_path: str | Path, cap_tokens: int, n_questions: int, e
         "n_questions": n_questions,
         "default_model": _model_record(app_config, default_name),
         "evaluator": evaluator,
+        "exam": exam,
     }
     summarization = app_config.summarization.model_dump(mode="json")
     summary_model = _model_record(app_config, app_config.summarization.model_name or default_name)
@@ -387,7 +526,24 @@ def _aggregate(runs: list[dict]) -> dict:
         row[key] = round(statistics.mean(r[key] for r in runs))
     if "compress_seconds" in row:
         row["compress_seconds"] = round(statistics.mean(r["compress_seconds"] for r in runs), 1)
+    for key in ("recall_pct_before", "recall_pct_tail"):
+        values = [r[key] for r in runs if r.get(key) is not None]
+        row[key] = round(statistics.mean(values), 1) if values else None
+    if "before_kept_verbatim" in row:
+        row["before_kept_verbatim"] = max(r.get("before_kept_verbatim", 0) for r in runs)
     return row
+
+
+def _exam_settings(config: dict, n_questions: int) -> dict:
+    """Validate ``exam`` in config.json: the kept-tail size and the question counts per region."""
+    exam = config["exam"]
+    for key, low in (("tail_tokens", 1), ("n_tail", 0), ("n_brief", 0)):
+        value = exam.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < low:
+            raise ValueError(f"exam.{key} must be an integer of at least {low}, got {value!r}")
+    if exam["n_tail"] >= n_questions:
+        raise ValueError(f"exam.n_tail ({exam['n_tail']}) must be smaller than --questions ({n_questions}), so most questions test the summary")
+    return {k: exam[k] for k in ("tail_tokens", "n_tail", "n_brief")}
 
 
 def main():
@@ -402,7 +558,7 @@ def main():
         "--policies",
         default="current",
     )
-    ap.add_argument("--config", default=str(Path(__file__).with_name("config.json")), help="evaluation config: protocol, repetitions, evaluator sampling")
+    ap.add_argument("--config", default=str(Path(__file__).with_name("config.json")), help="evaluation config: protocol, repetitions, evaluator sampling, exam")
     args = ap.parse_args()
     out_dir = Path(args.out)
     if out_dir.exists() and not args.resume:
@@ -421,60 +577,70 @@ def main():
         raise ValueError(f"repetitions must be a positive integer, got {repetitions!r}")
     _EVALUATOR.clear()
     _EVALUATOR.update(config["evaluator"])
+    exam = _exam_settings(config, args.questions)
 
     # LangChain messages, capped with the middleware's default token counter.
     messages = load_transcript(args.transcript, cap_tokens=args.cap_tokens)
-    qkey, rkey, key_inputs = cache_keys(args.transcript, args.cap_tokens, args.questions, config["evaluator"])
-    questions = generate_questions(messages, args.questions, out_dir / f"questions-{qkey}.json")
-    before_tokens = count_tokens_approximately(messages)
-    print(f"loaded {len(messages)} messages ({before_tokens} tokens) from {args.transcript}; {len(questions)} questions")
+    tail_start = kept_tail_start(messages, exam["tail_tokens"])
+    qkey, rkey, key_inputs = cache_keys(args.transcript, args.cap_tokens, args.questions, config["evaluator"], exam)
+    questions = generate_questions(messages, args.questions, out_dir / f"questions-{qkey}.json", tail_start=tail_start, n_tail=exam["n_tail"], n_brief=exam["n_brief"])
 
-    # Every arm runs ``repetitions`` times on the same questions; each repetition has its own cache file.
-    summaries = []
-    if args.also_uncompacted:
-        s = _aggregate([run_uncompacted(messages, questions, out_dir / f"uncompacted-{rkey}-r{r}.json") for r in range(repetitions)])
-        summaries.append(s)
-        print(json.dumps(s, indent=1))
+    
+    # before_tokens = count_tokens_approximately(messages)
+    # tail = {"start": tail_start, "messages": len(messages) - tail_start, "tokens": count_tokens_approximately(messages[tail_start:])}
+    # print(f"loaded {len(messages)} messages ({before_tokens} tokens) from {args.transcript}; kept tail: last {tail['messages']} messages ({tail['tokens']} tokens); {len(questions)} questions")
 
-    for name in (n.strip() for n in args.policies.split(",")):
-        if not name:
-            continue
-        if name not in POLICIES:
-            print(f"unknown policy {name}, skipping")
-            continue
-        spec = POLICIES[name]
-        # The policy spec changes what is kept and summarized, so it is part of the cache key.
-        pkey = _fingerprint(rkey, name, spec)
-        s = _aggregate([run_policy(name, spec, messages, questions, out_dir / f"policy-{name}-{pkey}-r{r}.json") for r in range(repetitions)])
-        summaries.append(s)
-        print(json.dumps(s, indent=1))
+    # # Every arm runs ``repetitions`` times on the same questions; each repetition has its own cache file.
+    # summaries = []
+    # if args.also_uncompacted:
+    #     s = _aggregate([run_uncompacted(messages, questions, out_dir / f"uncompacted-{rkey}-r{r}.json") for r in range(repetitions)])
+    #     summaries.append(s)
+    #     print(json.dumps(s, indent=1))
 
-    # A bare message list, or a file without the label, counts as not synthetic.
-    header = json.loads(Path(args.transcript).read_text(encoding="utf-8"))
-    header = header if isinstance(header, dict) else {}
-    source = {"synthetic": header.get("synthetic") is True, **{k: header[k] for k in _SOURCE_FIELDS if k in header}}
+    # for name in (n.strip() for n in args.policies.split(",")):
+    #     if not name:
+    #         continue
+    #     if name not in POLICIES:
+    #         print(f"unknown policy {name}, skipping")
+    #         continue
+    #     spec = POLICIES[name]
+    #     # The policy spec changes what is kept and summarized, so it is part of the cache key.
+    #     pkey = _fingerprint(rkey, name, spec)
+    #     s = _aggregate([run_policy(name, spec, messages, questions, out_dir / f"policy-{name}-{pkey}-r{r}.json") for r in range(repetitions)])
+    #     summaries.append(s)
+    #     print(json.dumps(s, indent=1))
+    #     if s.get("before_kept_verbatim"):
+    #         print(f"warning: policy {name} kept {s['before_kept_verbatim']} question(s) before the exam's kept tail word for word; raise exam.tail_tokens past its tail", file=sys.stderr)
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / f"scorecard-{rkey}.json").write_text(json.dumps(summaries, indent=1), encoding="utf-8")
-    # Provenance of this scorecard: no dataset text, no credentials or endpoints.
-    metadata = {
-        **key_inputs,
-        "protocol": config["protocol"],
-        "repetitions": repetitions,
-        "transcript": Path(args.transcript).name,
-        "transcript_source": source,
-        "questions_key": qkey,
-        "questions_written": len(questions),
-        "results_key": rkey,
-        "policies": {s["policy"]: s.get("spec", {}) for s in summaries},
-        "prompt_sha256": {name: hashlib.sha256(p.encode("utf-8")).hexdigest() for name, p in (("question", QUESTION_PROMPT), ("answer", ANSWER_PROMPT), ("judge", JUDGE_PROMPT))},
-    }
-    (out_dir / f"run-{rkey}.json").write_text(json.dumps(metadata, indent=1), encoding="utf-8")
+    # # A bare message list, or a file without the label, counts as not synthetic.
+    # header = json.loads(Path(args.transcript).read_text(encoding="utf-8"))
+    # header = header if isinstance(header, dict) else {}
+    # source = {"synthetic": header.get("synthetic") is True, **{k: header[k] for k in _SOURCE_FIELDS if k in header}}
 
-    # Side-by-side comparison of every policy, next to the scorecard JSON.
-    if summaries:
-        print()
-        render_report(summaries, out_dir / f"scorecard-{rkey}.md")
+    # out_dir.mkdir(parents=True, exist_ok=True)
+    # (out_dir / f"scorecard-{rkey}.json").write_text(json.dumps(summaries, indent=1), encoding="utf-8")
+    # # Provenance of this scorecard: no dataset text, no credentials or endpoints.
+    # metadata = {
+    #     **key_inputs,
+    #     "protocol": config["protocol"],
+    #     "repetitions": repetitions,
+    #     "transcript": Path(args.transcript).name,
+    #     "transcript_source": source,
+    #     "kept_tail": tail,
+    #     "questions_key": qkey,
+    #     "questions_written": len(questions),
+    #     "questions_by_region": {region: sum(q.get("region") == region for q in questions) for region in ("before", "tail")},
+    #     "questions_sha256": hashlib.sha256(json.dumps(questions, sort_keys=True).encode("utf-8")).hexdigest(),
+    #     "results_key": rkey,
+    #     "policies": {s["policy"]: s.get("spec", {}) for s in summaries},
+    #     "prompt_sha256": {name: hashlib.sha256(p.encode("utf-8")).hexdigest() for name, p in (("question", QUESTION_PROMPT), ("answer", ANSWER_PROMPT), ("judge", JUDGE_PROMPT))},
+    # }
+    # (out_dir / f"run-{rkey}.json").write_text(json.dumps(metadata, indent=1), encoding="utf-8")
+
+    # # Side-by-side comparison of every policy, next to the scorecard JSON.
+    # if summaries:
+    #     print()
+    #     render_report(summaries, out_dir / f"scorecard-{rkey}.md")
 
 
 if __name__ == "__main__":

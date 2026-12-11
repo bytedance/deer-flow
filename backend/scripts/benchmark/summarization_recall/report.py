@@ -6,7 +6,13 @@ import json
 import sys
 from pathlib import Path
 
-HEADERS = ("policy", "recall", "tokens before", "tokens after", "kept", "sec")
+# "before tail" is recall on the questions every policy answers from its summary: the
+# comparison of summary quality. "tail" is recall on the exam's kept tail, a sanity check.
+HEADERS = ("policy", "recall", "before tail", "tail", "tokens before", "tokens after", "kept", "sec")
+
+
+def _pct(value) -> str:
+    return "-" if value is None else f"{value}%"
 
 
 def _rows(summaries: list[dict]) -> list[tuple[str, ...]]:
@@ -22,6 +28,8 @@ def _rows(summaries: list[dict]) -> list[tuple[str, ...]]:
             (
                 s["policy"],
                 recall,
+                _pct(s.get("recall_pct_before")),
+                _pct(s.get("recall_pct_tail")),
                 f"{before:,}",
                 f"{after:,}",
                 kept,
