@@ -450,11 +450,12 @@ models:
   # max_tokens covers both thinking and the answer.
   # - name: claude-sonnet-5-5
   #   display_name: Claude Sonnet 5.5
-  #   use: langchain_anthropic:ChatAnthropic
+  #   use: deerflow.models.claude_provider:ClaudeChatModel
   #   model: claude-sonnet-5-5
   #   api_key: $ANTHROPIC_API_KEY
   #   default_request_timeout: 600.0
   #   max_retries: 2
+  #   retry_max_attempts: 1     # The SDK already retries; do not multiply attempts
   #   max_tokens: 16000         # Per-call output cap (thinking + answer)
   #   context_window: 200000    # Total prompt + completion capacity
   #   supports_vision: true
