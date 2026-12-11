@@ -17,6 +17,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mutabl
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from weakref import WeakKeyDictionary
@@ -200,7 +201,13 @@ class _AsyncAcquireGroup:
     capacity_error: SandboxCapacityExceededError | None = None
 
 
-def _snapshot_capacity_error(error: SandboxCapacityExceededError) -> SandboxCapacityExceededError:
+def _snapshot_capacity_error(error: SandboxCapacityExceededError) -> SandboxCapacityExceededError | None:
+    try:
+        details = deepcopy(error.details)
+    except Exception:
+        # A custom provider may attach diagnostics that cannot be copied.
+        logger.debug("Could not copy sandbox capacity error details", exc_info=True)
+        return None
     # A provider may use an exception subclass with a different constructor.
     snapshot = SandboxCapacityExceededError(
         error.message,
@@ -212,7 +219,7 @@ def _snapshot_capacity_error(error: SandboxCapacityExceededError) -> SandboxCapa
         retry_after_seconds=error.retry_after_seconds,
         reason=error.reason,
     )
-    snapshot.details = error.details.copy()
+    snapshot.details = details
     return snapshot
 
 
@@ -624,13 +631,15 @@ class SandboxLeaseManager:
         try:
             return await self._provider_acquire_async(owner_id, key)
         except SandboxCapacityExceededError as error:
-            if error.reason == "capacity":
+            if error.reason in ("capacity", "capacity_backend", "capacity_initializing"):
                 snapshot = _snapshot_capacity_error(error)
-                with self._metadata_lock:
-                    group.capacity_error = snapshot
-                    # The failure belongs to enrolled callers. A newly arriving
-                    # request gets a fresh attempt even as older waiters unwind.
-                    del self._async_acquires[key]
+                if snapshot is not None:
+                    with self._metadata_lock:
+                        # A waiter retrying after a failed snapshot can belong
+                        # to an older group that has already been removed.
+                        if self._async_acquires.get(key) is group:
+                            group.capacity_error = snapshot
+                            del self._async_acquires[key]
             raise
 
     def _acquire_and_bind(
@@ -675,9 +684,9 @@ class SandboxLeaseManager:
         *,
         release_on_last: bool,
     ) -> SandboxInstanceRef:
-        if group.capacity_error is not None:
+        if group.capacity_error is not None and (snapshot := _snapshot_capacity_error(group.capacity_error)) is not None:
             # Each caller raises its own exception so tracebacks stay separate.
-            raise _snapshot_capacity_error(group.capacity_error)
+            raise snapshot
         acquire_task = asyncio.create_task(self._acquire_with_capacity_result(owner_id, key, group))
         try:
             resource = await asyncio.shield(acquire_task)

@@ -671,19 +671,44 @@ async def test_overlapping_async_acquires_share_capacity_failure_and_allow_retry
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("reason", ["capacity", "shutdown"])
-async def test_async_capacity_failure_only_applies_to_already_waiting_acquires(reason) -> None:
+@pytest.mark.parametrize(
+    ("reason", "shares_failure", "opaque_details"),
+    [
+        ("capacity", True, False),
+        ("capacity_backend", True, False),
+        ("capacity_initializing", True, False),
+        ("shutdown", False, False),
+        ("provider_specific", False, False),
+        pytest.param(None, False, False, id="runtime-error"),
+        pytest.param("capacity", False, True, id="opaque-diagnostics"),
+    ],
+)
+async def test_async_capacity_failure_only_applies_to_already_waiting_acquires(reason, shares_failure, opaque_details) -> None:
     acquire_started = asyncio.Event()
     allow_failure = asyncio.Event()
     reuse_started = asyncio.Event()
     allow_reuse_check = asyncio.Event()
     older_entered = asyncio.Event()
+    peer_entered = asyncio.Event()
     later_entered = asyncio.Event()
 
     class ProviderCapacityError(SandboxCapacityExceededError):
         def __init__(self, *, pool):
-            super().__init__(f"{pool} unavailable", reason=reason, retry_after_seconds=7)
-            self.details["pool"] = pool
+            super().__init__(
+                f"{pool} unavailable",
+                active=2,
+                warm=1,
+                reserved=3,
+                transitioning=4,
+                replicas=10,
+                reason=reason,
+                retry_after_seconds=7,
+            )
+            self.details["pool"] = {"labels": [pool]}
+            if opaque_details:
+                self.details["diagnostic"] = threading.Lock()
+
+    failure = RuntimeError("test-pool unavailable") if reason is None else ProviderCapacityError(pool="test-pool")
 
     class CapacityProvider(_InstanceProvider):
         async def acquire_instance_async(self, thread_id=None, *, user_id=None):
@@ -691,7 +716,7 @@ async def test_async_capacity_failure_only_applies_to_already_waiting_acquires(r
             if len(self.acquire_calls) == 1:
                 acquire_started.set()
                 await allow_failure.wait()
-                raise ProviderCapacityError(pool="test-pool")
+                raise failure
             return ref
 
         async def check_cached_sandbox_async(self, ref):
@@ -706,9 +731,9 @@ async def test_async_capacity_failure_only_applies_to_already_waiting_acquires(r
         older_entered.set()
         return await manager.reuse_or_acquire_ref_async("older", "shared", thread_id="thread-1", user_id="user-1")
 
-    async def later_acquire():
-        later_entered.set()
-        return await manager.acquire_ref_async("later", "thread-1", user_id="user-1")
+    async def acquire_owner(owner, entered):
+        entered.set()
+        return await manager.acquire_ref_async(owner, "thread-1", user_id="user-1")
 
     first = asyncio.create_task(manager.acquire_ref_async("first", "thread-1", user_id="user-1"))
     tasks = [first]
@@ -717,34 +742,162 @@ async def test_async_capacity_failure_only_applies_to_already_waiting_acquires(r
         older = asyncio.create_task(older_acquire())
         tasks.append(older)
         await older_entered.wait()
+        peer = asyncio.create_task(acquire_owner("peer", peer_entered))
+        tasks.append(peer)
+        await peer_entered.wait()
         allow_failure.set()
-        with pytest.raises(ProviderCapacityError) as caught:
+
+        with pytest.raises(type(failure), match="test-pool unavailable") as caught:
             await first
-        caught.value.details.pop("retry_after_seconds")
+        assert caught.value is failure
+        assert manager.binding_for("first") is None
+        if reason is not None:
+            caught.value.details.pop("retry_after_seconds")
+            caught.value.details["pool"]["labels"].append("changed by first caller")
 
         await reuse_started.wait()
-        later = asyncio.create_task(later_acquire())
+        later = asyncio.create_task(acquire_owner("later", later_entered))
         tasks.append(later)
         await later_entered.wait()
         allow_reuse_check.set()
-        if reason == "capacity":
-            with pytest.raises(SandboxCapacityExceededError, match="test-pool unavailable") as sibling:
-                await older
-            assert sibling.value.details["retry_after_seconds"] == 7
-            assert sibling.value.details["pool"] == "test-pool"
-        else:
-            assert (await older).sandbox is provider.sandbox
+
+        previous_error = failure
+        for waiter, owner in ((older, "older"), (peer, "peer")):
+            if shares_failure:
+                with pytest.raises(SandboxCapacityExceededError, match="test-pool unavailable") as sibling:
+                    await waiter
+                error = sibling.value
+                assert type(error) is SandboxCapacityExceededError
+                assert error is not previous_error
+                previous_error = error
+                assert error.message == "test-pool unavailable"
+                assert error.reason == reason
+                assert error.retry_after_seconds == 7
+                assert (error.active, error.warm, error.reserved, error.transitioning, error.replicas) == (2, 1, 3, 4, 10)
+                assert error.details == {
+                    "code": "SANDBOX_CAPACITY_EXCEEDED",
+                    "reason": reason,
+                    "retryable": True,
+                    "retry_after_seconds": 7,
+                    "active": 2,
+                    "warm": 1,
+                    "reserved": 3,
+                    "transitioning": 4,
+                    "replicas": 10,
+                    "pool": {"labels": ["test-pool"]},
+                }
+                error.details["pool"]["labels"].append("changed by waiter")
+                assert manager.binding_for(owner) is None
+            else:
+                assert (await waiter).sandbox is provider.sandbox
+                assert manager.binding_for(owner) == "shared"
 
         ref = await later
         assert ref.sandbox is provider.sandbox
-        assert provider.acquire_calls == [("thread-1", "user-1")] * (2 if reason == "capacity" else 3)
+        assert provider.acquire_calls == [("thread-1", "user-1")] * (2 if shares_failure else 4)
         await manager.release_async("older")
+        await manager.release_async("peer")
         assert provider.released_refs == []
         await manager.release_async("later")
         assert provider.released_refs == [ref]
     finally:
         allow_failure.set()
         allow_reuse_check.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        manager.close()
+
+
+@pytest.mark.anyio
+async def test_snapshot_replay_failure_does_not_detach_later_group() -> None:
+    first_started = asyncio.Event()
+    fail_first = asyncio.Event()
+    older_entered = asyncio.Event()
+    reuse_started = asyncio.Event()
+    finish_reuse = asyncio.Event()
+    later_entered = asyncio.Event()
+    later_started = asyncio.Event()
+    fail_later = asyncio.Event()
+    peer_entered = asyncio.Event()
+
+    class DiagnosticWithOpaqueCopy:
+        def __deepcopy__(self, memo):
+            return threading.Lock()
+
+    class CapacityProvider(_InstanceProvider):
+        async def acquire_instance_async(self, thread_id=None, *, user_id=None):
+            ref = self.acquire_instance(thread_id, user_id=user_id)
+            attempt = len(self.acquire_calls)
+            if attempt == 1:
+                first_started.set()
+                await fail_first.wait()
+                error = SandboxCapacityExceededError("initial capacity failure")
+                error.details["diagnostic"] = DiagnosticWithOpaqueCopy()
+                raise error
+            if attempt == 2:
+                raise SandboxCapacityExceededError("older caller's independent retry failed")
+            if attempt == 3:
+                later_started.set()
+                await fail_later.wait()
+                raise SandboxCapacityExceededError("later group capacity failure")
+            return ref
+
+        async def check_cached_sandbox_async(self, ref):
+            reuse_started.set()
+            await finish_reuse.wait()
+            return False
+
+    provider = CapacityProvider()
+    manager = SandboxLeaseManager(provider)
+
+    async def acquire(owner, entered):
+        entered.set()
+        return await manager.acquire_ref_async(owner, "thread-1", user_id="user-1")
+
+    async def reuse():
+        older_entered.set()
+        return await manager.reuse_or_acquire_ref_async("older", "shared", thread_id="thread-1", user_id="user-1")
+
+    first = asyncio.create_task(manager.acquire_ref_async("first", "thread-1", user_id="user-1"))
+    tasks = [first]
+    try:
+        await first_started.wait()
+        older = asyncio.create_task(reuse())
+        tasks.append(older)
+        await older_entered.wait()
+        fail_first.set()
+        with pytest.raises(SandboxCapacityExceededError, match="initial capacity failure"):
+            await first
+
+        await reuse_started.wait()
+        later = asyncio.create_task(acquire("later", later_entered))
+        tasks.append(later)
+        await later_entered.wait()
+        finish_reuse.set()
+        with pytest.raises(SandboxCapacityExceededError, match="independent retry failed"):
+            await older
+
+        await later_started.wait()
+        peer = asyncio.create_task(acquire("peer", peer_entered))
+        tasks.append(peer)
+        await peer_entered.wait()
+        fail_later.set()
+        with pytest.raises(SandboxCapacityExceededError, match="later group capacity failure") as lead:
+            await later
+        with pytest.raises(SandboxCapacityExceededError, match="later group capacity failure") as waiting:
+            await peer
+        assert waiting.value is not lead.value
+        assert provider.acquire_calls == [("thread-1", "user-1")] * 3
+        assert all(manager.binding_for(owner) is None for owner in ("first", "older", "later", "peer"))
+
+        ref = await manager.acquire_ref_async("retry", "thread-1", user_id="user-1")
+        assert ref.sandbox is provider.sandbox
+        assert provider.acquire_calls == [("thread-1", "user-1")] * 4
+        await manager.release_async("retry")
+        assert provider.released_refs == [ref]
+    finally:
+        fail_first.set()
+        finish_reuse.set()
+        fail_later.set()
         await asyncio.gather(*tasks, return_exceptions=True)
         manager.close()
 
