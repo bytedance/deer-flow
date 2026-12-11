@@ -781,7 +781,7 @@ def build_middlewares(
     # after every built-in content transform so it sanitizes the near-final
     # message list, and outer of the MODEL_PHYSICAL extension anchor so
     # extensions placed there keep their final-request guarantee.
-    middlewares.append(ModelContentCompatibilityMiddleware(supports_vision=model_config.supports_vision if model_config is not None else True))
+    middlewares.append(ModelContentCompatibilityMiddleware(supports_vision=model_config.supports_vision if model_config is not None else None))
 
     # Backstop for turns where compaction was skipped or failed: keep the
     # outbound request inside the declared context window by trimming the

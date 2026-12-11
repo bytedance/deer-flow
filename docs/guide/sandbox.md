@@ -397,6 +397,13 @@ multi-process quota: use it only when one Gateway process owns the provider and
 `acquire_timeout`, then fails the agent turn. DeerFlow does not retry the turn
 automatically. Clients can use the structured error to schedule a retry.
 
+Within one Gateway process, overlapping asynchronous lease requests for the
+same user and thread that need a provider acquisition share capacity exhaustion,
+capacity service unavailability, and capacity service initialization failures.
+Shutdown, unrecognized capacity errors, and failures whose diagnostic details
+cannot be copied are handled per request. A request made after a shared
+failure can start a fresh acquisition.
+
 Use `burst` with `burst_limit` to permit bounded extra VMs. The `wait` and
 `reject` policies use only `replicas`. The `reject` policy can remove one warm
 VM before it returns an error.
