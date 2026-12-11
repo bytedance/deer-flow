@@ -1,4 +1,5 @@
 import errno
+import ntpath
 import os
 import subprocess
 import sys
@@ -204,6 +205,32 @@ class TestLocalSandboxPathResolution:
         )
         resolved = sandbox._reverse_resolve_path(str(file_path))
         assert resolved == "/mnt/skills/agent/prompt.py"
+
+    @pytest.mark.parametrize(
+        ("path", "host_root"),
+        [
+            pytest.param(r"\\?\C:\skills\draft\..\agent\prompt.py", "C:/skills", id="extended-drive-backslashes"),
+            pytest.param(r"\\?\UNC\server\share\skills\draft\..\agent\prompt.py", "//server/share/skills", id="extended-unc-backslashes"),
+            pytest.param("//?/C:/skills/draft/../agent/prompt.py", "C:/skills", id="extended-drive-slashes"),
+            pytest.param("//?/UNC/server/share/skills/draft/../agent/prompt.py", "//server/share/skills", id="extended-unc-slashes"),
+            pytest.param(r"C:\skills\draft\..\agent\prompt.py", "C:/skills", id="ordinary-drive"),
+            pytest.param(r"\\server\share\skills\draft\..\agent\prompt.py", "//server/share/skills", id="ordinary-unc"),
+        ],
+    )
+    def test_reverse_resolve_path_strips_extended_prefix_before_normalizing(self, monkeypatch, path, host_root):
+        sandbox = LocalSandbox("test", [PathMapping("/mnt/skills", host_root)])
+        realpath_inputs = []
+
+        def realpath(path):
+            realpath_inputs.append(path)
+            return ntpath.normpath(path)
+
+        # Apply Windows path rules without filesystem lookups or a UNC share.
+        path_api = SimpleNamespace(realpath=realpath, normpath=ntpath.normpath)
+        monkeypatch.setattr(local_sandbox, "os", SimpleNamespace(path=path_api, sep=ntpath.sep))
+
+        assert sandbox._reverse_resolve_path(path) == "/mnt/skills/agent/prompt.py"
+        assert realpath_inputs[0] == f"{host_root}/draft/../agent/prompt.py"
 
 
 class TestReadOnlyPath:
