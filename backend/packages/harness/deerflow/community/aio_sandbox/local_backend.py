@@ -342,14 +342,18 @@ def _docker_bridge_gateway_ip() -> str | None:
     return candidate
 
 
-_DOCKER_SERVER_IS_DESKTOP: bool | None = None
+_DOCKER_SERVER_OS_UNSET = object()
+_DOCKER_SERVER_OS: object = _DOCKER_SERVER_OS_UNSET
 
 
-def _docker_server_is_desktop() -> bool:
-    """Detect Desktop from the daemon, including a Linux DooD Gateway."""
-    global _DOCKER_SERVER_IS_DESKTOP
-    if _DOCKER_SERVER_IS_DESKTOP is not None:
-        return _DOCKER_SERVER_IS_DESKTOP
+def _docker_server_operating_system() -> str | None:
+    """Query and cache the Docker daemon's OperatingSystem string.
+
+    Transient probe failures are not cached so subsequent calls can retry.
+    """
+    global _DOCKER_SERVER_OS
+    if _DOCKER_SERVER_OS is not _DOCKER_SERVER_OS_UNSET:
+        return _DOCKER_SERVER_OS if isinstance(_DOCKER_SERVER_OS, str) else None
     try:
         result = subprocess.run(
             ["docker", "info", "--format", "{{json .OperatingSystem}}"],
@@ -361,26 +365,41 @@ def _docker_server_is_desktop() -> bool:
         )
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
         logger.warning("Could not identify the Docker server platform; assuming non-Desktop: %s", exc)
-        return False
+        return None
     if result.returncode != 0:
         logger.warning("Could not identify the Docker server platform; assuming non-Desktop: %s", (result.stderr or "").strip())
-        return False
+        return None
     raw = (result.stdout or "").strip()
     try:
         operating_system = json.loads(raw)
     except json.JSONDecodeError:
         operating_system = raw
-    is_desktop = isinstance(operating_system, str) and "docker desktop" in operating_system.lower()
-    _DOCKER_SERVER_IS_DESKTOP = is_desktop
-    return is_desktop
+    normalized = operating_system if isinstance(operating_system, str) else None
+    _DOCKER_SERVER_OS = normalized
+    return normalized
+
+
+def _docker_server_is_desktop() -> bool:
+    """Detect Desktop from the daemon, including a Linux DooD Gateway."""
+    operating_system = _docker_server_operating_system()
+    return isinstance(operating_system, str) and "docker desktop" in operating_system.lower()
+
+
+def _docker_server_uses_loopback_bind() -> bool:
+    """Detect Docker daemons (Docker Desktop, OrbStack) that forward host.docker.internal to host loopback."""
+    if _docker_server_is_desktop():
+        return True
+    operating_system = _docker_server_operating_system()
+    return isinstance(operating_system, str) and "orbstack" in operating_system.lower()
 
 
 def _clear_docker_desktop_cache() -> None:
-    global _DOCKER_SERVER_IS_DESKTOP
-    _DOCKER_SERVER_IS_DESKTOP = None
+    global _DOCKER_SERVER_OS
+    _DOCKER_SERVER_OS = _DOCKER_SERVER_OS_UNSET
 
 
 _docker_server_is_desktop.cache_clear = _clear_docker_desktop_cache  # type: ignore[attr-defined]
+_docker_server_uses_loopback_bind.cache_clear = _clear_docker_desktop_cache  # type: ignore[attr-defined]
 
 
 def _resolve_docker_bind_host(sandbox_host: str | None = None, bind_host: str | None = None) -> str:
@@ -398,10 +417,10 @@ def _resolve_docker_bind_host(sandbox_host: str | None = None, bind_host: str | 
     follows the daemon's ``host-gateway-ip`` mapping (customizable, possibly
     IPv6), so resolving it yields exactly where the gateway will connect —
     the published port and the advertised sandbox URL always match. On
-    Docker Desktop, resolving ``host.docker.internal`` yields an internal VM
-    gateway address that the host OS cannot bind, so Desktop daemons default
-    to host loopback (127.0.0.1) for ``host.docker.internal``; Desktop forwards
-    ``host.docker.internal`` to host loopback automatically. Custom non-loopback
+    Docker Desktop and OrbStack, resolving ``host.docker.internal`` yields an
+    internal VM gateway address that the host OS cannot bind, so Desktop
+    daemons default to host loopback (127.0.0.1) for ``host.docker.internal``;
+    they forward ``host.docker.internal`` to host loopback automatically. Custom non-loopback
     sandbox hosts on Desktop daemons continue to bind their resolved address.
     Only when resolution fails does the
     default bridge gateway serve as a best-effort fallback (with a warning).
@@ -441,7 +460,7 @@ def _resolve_docker_bind_host(sandbox_host: str | None = None, bind_host: str | 
         logger.debug("Docker sandbox bind: 127.0.0.1 (loopback default)")
         return "127.0.0.1"
 
-    if _docker_server_is_desktop() and host.strip().rstrip(".").lower() in (
+    if _docker_server_uses_loopback_bind() and host.strip().rstrip(".").lower() in (
         "host.docker.internal",
         "gateway.docker.internal",
         "docker.for.mac.host.internal",
@@ -449,7 +468,7 @@ def _resolve_docker_bind_host(sandbox_host: str | None = None, bind_host: str | 
         "docker.for.win.host.internal",
         "docker.for.win.localhost",
     ):
-        logger.debug("Docker sandbox bind: 127.0.0.1 (Docker Desktop host loopback)")
+        logger.debug("Docker sandbox bind: 127.0.0.1 (Desktop daemon host loopback)")
         return "127.0.0.1"
 
     resolved = _resolve_sandbox_host_address(host)
