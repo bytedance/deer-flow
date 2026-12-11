@@ -52,6 +52,11 @@ def test_generate_handle_format():
         "https://files.example/report.pdf?token=abc",
         "https://files.example/report.pdf#page=2",
         "https://files.example/report.pdf?token=part%EF%BC%89#section%EF%BC%8C",
+        "https://gateway.example/api/threads/source-thread/artifacts/mnt/user-data/outputs/report.pdf",
+        "http://files.example/mnt/user-data/outputs/report.pdf",
+        "https://files.example/report.pdf?source=/mnt/user-data/outputs/report.csv",
+        "https://files.example/report.pdf#/mnt/user-data/outputs/report.csv",
+        "https://files.example/report.pdf?source=(/mnt/user-data/outputs/report.csv)",
     ],
 )
 @pytest.mark.parametrize("content_block", [False, True])
@@ -62,6 +67,43 @@ def test_text_file_urls_preserve_complete_query_and_fragment(url, content_block)
     entries = extract_artifacts_from_result(result, thread_id="thread-url")
 
     assert [entry["real_ref"] for entry in entries] == [url]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{url} "{path}"',
+        '"{path}" {url}',
+        "[remote]({url})[local]({path})",
+        "[remote]( {url})[local]({path})",
+        "[remote](\t{url})[local]({path})",
+        "[remote](\n  {url})[local]({path})",
+        "[remote]({url})\n[local]({path})",
+        "「{url}」「{path}」",
+    ],
+)
+def test_remote_urls_keep_separately_reported_sandbox_paths(text):
+    path = "/mnt/user-data/outputs/report.pdf"
+    url = f"https://files.example{path}?label=(old)"
+    result = ToolMessage(content=text.format(url=url, path=path), tool_call_id="call_mixed")
+
+    entries = extract_artifacts_from_result(result, thread_id="thread-mixed")
+
+    assert [entry["real_ref"] for entry in entries] == [path, url]
+
+
+@pytest.mark.parametrize("origin", ["HTTPS://FILES.EXAMPLE", "ftp://files.example", "git+ssh://files.example", "x://files.example", "//files.example"])
+def test_unsupported_remote_urls_hide_embedded_paths_but_keep_separate_paths(origin):
+    remote = f"{origin}/mnt/user-data/outputs/remote.pdf"
+    local = "/mnt/user-data/outputs/local.csv"
+
+    assert _detect_refs_in_text(remote) == []
+    assert [entry["ref"] for entry in _detect_refs_in_text(f"[remote]( {remote})[local]({local})")] == [local]
+
+
+def test_local_file_uri_keeps_its_sandbox_path():
+    path = "/mnt/user-data/outputs/report.pdf"
+    assert [entry["ref"] for entry in _detect_refs_in_text(f"Report: file://{path}")] == [path]
 
 
 @pytest.mark.parametrize(
@@ -144,6 +186,8 @@ def test_structured_url_keeps_literal_cjk_punctuation():
         "https://files.example/report.pdfx",
         "https://files.example/download?name=report.pdf",
         "https://files.example/download#report.pdf",
+        "https://files.example/download?path=/mnt/user-data/outputs/report.pdf",
+        "https://files.example/download#/mnt/user-data/outputs/report.pdf",
         "https://reports.pdf",
         "https://files.example/report.PDF/download",
         "https://files.example/report.PDFx",

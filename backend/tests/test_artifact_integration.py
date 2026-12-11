@@ -238,6 +238,9 @@ async def test_image_lookup_failure_creates_no_artifact_before_or_after_compacti
         pytest.param("https://files.example/report.PdF?token=part.csvX#page=2", "]", id="mixed-case-extension"),
         pytest.param("https://files.example/report.pdf?label=(old)", "]", id="ascii-query-parentheses"),
         pytest.param("https://files.example/report.pdf#section[1]", "]", id="ascii-fragment-brackets"),
+        pytest.param("https://gateway.example/api/threads/source-thread/artifacts/mnt/user-data/outputs/report.pdf", "]", id="sandbox-path-in-url"),
+        pytest.param("https://files.example/report.pdf?source=/mnt/user-data/outputs/report.csv", "]", id="sandbox-path-in-query"),
+        pytest.param("https://files.example/report.pdf#/mnt/user-data/outputs/report.csv", "]", id="sandbox-path-in-fragment"),
     ],
 )
 def test_remote_url_survives_capture_checkpoint_and_resolved_download(url, closing_punctuation):
@@ -274,11 +277,24 @@ def test_remote_url_survives_capture_checkpoint_and_resolved_download(url, closi
     result = agent.invoke({"messages": [HumanMessage(content="make then download")]}, config, context={"thread_id": THREAD_ID})
 
     assert downloaded == [httpx.URL(url)]
-    made = next(entry for entry in result["tool_artifacts"] if entry["tool_call_id"] == "call_make")
+    [made] = [entry for entry in result["tool_artifacts"] if entry["tool_call_id"] == "call_make"]
     assert made["real_ref"] == url
     assert made["consumed_by"] == ["call_read"]
-    persisted = next(entry for entry in agent.get_state(config).values["tool_artifacts"] if entry["tool_call_id"] == "call_make")
+    registry = json.loads(json.dumps(agent.get_state(config).values["tool_artifacts"]))
+    [persisted] = [entry for entry in registry if entry["tool_call_id"] == "call_make"]
     assert persisted["real_ref"] == url
+
+    # The original result may be compacted away; only the remote reference survives.
+    request = ToolCallRequest(
+        tool_call={"name": "read_file", "args": {"path": persisted["handle"]}, "id": "call_restored", "type": "tool_call"},
+        tool=download_report,
+        state={"messages": [], "tool_artifacts": registry},
+        runtime=SimpleNamespace(context={"thread_id": THREAD_ID}),
+    )
+    restored_result = ArtifactResolutionMiddleware().wrap_tool_call(request, lambda resolved: download_report.invoke(resolved.tool_call))
+
+    assert restored_result.content == "report"
+    assert downloaded == [httpx.URL(url), httpx.URL(url)]
 
 
 @pytest.mark.parametrize("directory_name", ["项目（归档）", "archive(old)", "archive[old]", "archive{old}", "archive(old[1])"])
