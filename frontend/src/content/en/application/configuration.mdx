@@ -49,11 +49,12 @@ models:
 ```yaml
 models:
   - name: claude-sonnet-5-5
-    use: langchain_anthropic:ChatAnthropic
+    use: deerflow.models.claude_provider:ClaudeChatModel
     model: claude-sonnet-5-5
     api_key: $ANTHROPIC_API_KEY
     default_request_timeout: 600.0
     max_retries: 2
+    retry_max_attempts: 1
     max_tokens: 8192
     supports_vision: true
 ```

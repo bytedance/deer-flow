@@ -175,6 +175,30 @@ def _convert_markdown_table(text: str) -> str:
     return "\n".join(result)
 
 
+def _robot_send_rejection(data: object, *, user_id: str | None = None) -> str | None:
+    """Return why an HTTP 200 robot send response means "not delivered", else ``None``.
+
+    DingTalk answers 200 for app-level errors (no ``processQueryKey``) and, on
+    P2P ``batchSend``, for a recipient it rejected or flow-controlled. Pass
+    ``user_id`` for P2P sends. An absent or ``null`` recipient list means no
+    rejected recipients. The reason names the field only, never the body.
+    """
+    process_key = data.get("processQueryKey") if isinstance(data, dict) else None
+    if not isinstance(process_key, str) or not process_key.strip():
+        return "response has no processQueryKey"
+    if user_id is None:
+        return None
+    for field in ("invalidStaffIdList", "flowControlledStaffIdList"):
+        failed = data.get(field)
+        if failed is None:
+            continue
+        if not isinstance(failed, list):
+            return f"response has a malformed {field}"
+        if user_id in failed:
+            return f"recipient is in {field}"
+    return None
+
+
 def _adapt_markdown_for_dingtalk(text: str) -> str:
     """Adapt markdown for DingTalk's limited sampleMarkdown renderer."""
 
@@ -457,24 +481,13 @@ class DingTalkChannel(Channel):
                         },
                     )
                 response.raise_for_status()
-                data = response.json()
-                process_key = data.get("processQueryKey") if isinstance(data, dict) else None
-                if not isinstance(process_key, str) or not process_key.strip():
-                    logger.warning(
-                        "[DingTalk] file send response missing processQueryKey for %s; treating as not delivered",
-                        attachment.filename,
-                    )
+                rejection = _robot_send_rejection(
+                    response.json(),
+                    user_id=None if conversation_type == _CONVERSATION_TYPE_GROUP else sender_staff_id,
+                )
+                if rejection:
+                    logger.warning("[DingTalk] file not delivered for %s: %s", attachment.filename, rejection)
                     return False
-                if conversation_type != _CONVERSATION_TYPE_GROUP:
-                    target = sender_staff_id
-                    for field in ("invalidStaffIdList", "flowControlledStaffIdList"):
-                        failed = data.get(field, [])
-                        if not isinstance(failed, list):
-                            logger.warning("[DingTalk] unexpected %s in file send response for %s", field, attachment.filename)
-                            return False
-                        if target in failed:
-                            logger.warning("[DingTalk] file not delivered for %s (%s)", attachment.filename, field)
-                            return False
 
             logger.info("[DingTalk] file sent: %s", attachment.filename)
             return True
@@ -643,6 +656,7 @@ class DingTalkChannel(Channel):
                             sender_staff_id=sender_staff_id,
                             sender_nick=sender_nick,
                             conversation_id=conversation_id,
+                            message_id=msg_id,
                             code=connect_code,
                         ),
                         self._main_loop,
@@ -1040,49 +1054,38 @@ class DingTalkChannel(Channel):
         sender_staff_id: str,
         sender_nick: str,
         conversation_id: str,
+        message_id: str,
         code: str,
     ) -> bool:
         if self._connection_repo is None or not code:
             return False
-
-        state = await self._connection_repo.consume_oauth_state(provider="dingtalk", state=code)
-        if state is None:
-            await self._send_connection_reply(
-                conversation_type,
-                sender_staff_id,
-                conversation_id,
-                await self._connect_reply_text("invalid_code"),
-            )
-            return True
 
         if not sender_staff_id:
             await self._send_connection_reply(
                 conversation_type,
                 sender_staff_id,
                 conversation_id,
-                await self._connect_reply_text("incomplete", owner_user_id=state["owner_user_id"]),
+                await self._connect_reply_text("incomplete"),
             )
             return True
 
-        await self._connection_repo.upsert_connection(
-            owner_user_id=state["owner_user_id"],
-            binding_attempt_id=state.get("attempt_id"),
+        confirmation = await self._connection_repo.confirm_binding(
             provider="dingtalk",
+            state=code,
             external_account_id=sender_staff_id,
             external_account_name=sender_nick or None,
             workspace_id=self._connection_workspace_id(conversation_type, conversation_id),
+            platform_event_id=f"{conversation_id}:{message_id}" if message_id else None,
             metadata={
                 "conversation_type": conversation_type,
                 "conversation_id": conversation_id,
             },
-            status="connected",
         )
-        await self._send_connection_reply(
-            conversation_type,
-            sender_staff_id,
-            conversation_id,
-            await self._connect_reply_text("connected", owner_user_id=state["owner_user_id"]),
-        )
+        if confirmation is None:
+            text = await self._connect_reply_text("invalid_code")
+        else:
+            text = await self._connect_reply_text("already_processed" if confirmation.replayed else "connected", owner_user_id=confirmation.owner_user_id)
+        await self._send_connection_reply(conversation_type, sender_staff_id, conversation_id, text)
         return True
 
     async def _send_connection_reply(
@@ -1190,6 +1193,9 @@ class DingTalkChannel(Channel):
                 },
             )
             response.raise_for_status()
+            rejection = _robot_send_rejection(response.json(), user_id=user_id)
+            if rejection:
+                raise RuntimeError(f"DingTalk P2P text not delivered: {rejection}")
 
     async def _send_text_message_to_group(self, robot_code: str, conversation_id: str, text: str) -> None:
         token = await self._get_access_token()
@@ -1205,6 +1211,9 @@ class DingTalkChannel(Channel):
                 },
             )
             response.raise_for_status()
+            rejection = _robot_send_rejection(response.json())
+            if rejection:
+                raise RuntimeError(f"DingTalk group text not delivered: {rejection}")
 
     async def _send_p2p_message(self, robot_code: str, user_id: str, text: str) -> None:
         text = _adapt_markdown_for_dingtalk(text)
@@ -1221,11 +1230,10 @@ class DingTalkChannel(Channel):
                 },
             )
             response.raise_for_status()
-            data = response.json()
-            if data.get("processQueryKey"):
-                logger.info("[DingTalk] P2P message sent to user=%s", user_id)
-            else:
-                logger.warning("[DingTalk] P2P send response: %s", data)
+            rejection = _robot_send_rejection(response.json(), user_id=user_id)
+            if rejection:
+                raise RuntimeError(f"DingTalk P2P reply not delivered: {rejection}")
+            logger.info("[DingTalk] P2P message sent to user=%s", user_id)
 
     async def _send_group_message(
         self,
@@ -1252,11 +1260,10 @@ class DingTalkChannel(Channel):
                 },
             )
             response.raise_for_status()
-            data = response.json()
-            if data.get("processQueryKey"):
-                logger.info("[DingTalk] group message sent to conversation=%s", conversation_id)
-            else:
-                logger.warning("[DingTalk] group send response: %s", data)
+            rejection = _robot_send_rejection(response.json())
+            if rejection:
+                raise RuntimeError(f"DingTalk group reply not delivered: {rejection}")
+            logger.info("[DingTalk] group message sent to conversation=%s", conversation_id)
 
     # -- AI Card streaming helpers -------------------------------------------
 

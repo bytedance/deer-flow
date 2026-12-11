@@ -303,6 +303,18 @@ class TestFileLeaves:
         assert (leaf["checked"], leaf["holds"]) == (True, True)
         assert "exists" in leaf["detail"]
 
+    def test_error_prefixed_content_is_valid_on_a_provider_that_marks_failures(self, monkeypatch):
+        """A provider that marks failed reads returns genuine ``Error:``-
+        prefixed content as plain text, so a real report heading is verified
+        instead of being refused as a provider error."""
+        runtime = SimpleNamespace(state={"sandbox": {"sandbox_id": "sb-remote"}})
+        provider = SimpleNamespace(get=lambda _sandbox_id: SimpleNamespace(marks_read_failures=True))
+        monkeypatch.setattr("deerflow.sandbox.tools.get_sandbox_provider", lambda: provider)
+        files = {"/mnt/user-data/outputs/error.log": "Error: summary of yesterday's incidents\n..."}
+        for criterion in ("file:../outputs/error.log exists", "file:../outputs/error.log non-empty", "file_written:../outputs/error.log"):
+            verdict = check_acceptance_criteria([criterion], runtime=runtime, thread_data=THREAD_DATA, content_reader=_reader(files), size_prober=_prober(files))
+            assert verdict["leaves"][0]["holds"] is True, criterion
+
     def test_binary_deliverable_holds_file_leaves(self):
         """PR review: a valid binary deliverable raises UnicodeDecodeError on
         a text read — that proves existence and non-emptiness, not failure,

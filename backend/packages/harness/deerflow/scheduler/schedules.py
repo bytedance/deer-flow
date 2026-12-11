@@ -17,9 +17,11 @@ def should_advance_schedule_cursor(schedule_type: str, *, trigger: str) -> bool:
 def validate_timezone(timezone_name: str) -> str:
     try:
         ZoneInfo(timezone_name)
-    except (ZoneInfoNotFoundError, OSError, ValueError):
+    except (ZoneInfoNotFoundError, OSError, ValueError, TypeError):
         # A tzdata directory name such as "Europe" raises IsADirectoryError
-        # (an OSError) and malformed keys raise ValueError; all are an unknown zone.
+        # (an OSError), malformed keys raise ValueError, and a non-string
+        # stored value (e.g. a SQLite BLOB left by a manual edit) raises
+        # TypeError; all mean the stored zone cannot be used.
         raise ValueError(f"Unknown timezone: {timezone_name}") from None
     return timezone_name
 

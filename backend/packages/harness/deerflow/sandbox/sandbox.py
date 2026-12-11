@@ -100,6 +100,17 @@ class Sandbox(ABC):
     #: silently mounting credentials.
     lark_cli_broker: bool | None = False
 
+    #: Whether a string ``read_file`` returns is always file content: the
+    #: provider reports a failed read as
+    #: :class:`deerflow.sandbox.read_failure.ReadFailureText`, or raises.
+    #: When true, ``str_replace`` trusts the marker, so a successful read whose
+    #: content starts with ``"Error:"`` is edited normally. When false — the
+    #: default, which keeps an out-of-tree provider that returns a bare
+    #: ``"Error: ..."`` string safe — ``str_replace`` refuses an unmarked remote
+    #: result that starts with ``"Error:"`` instead of writing the message back
+    #: into the file. Every shipped remote provider declares this explicitly.
+    marks_read_failures = False
+
     supports_command_cancellation = False
 
     def __init__(self, id: str):
@@ -206,7 +217,9 @@ class Sandbox(ABC):
             end_line: Optional ending line number (1-indexed, inclusive).
 
         Returns:
-            The content of the file.
+            The content of the file. A provider that reports a failed read as
+            text returns ``ReadFailureText`` and sets ``marks_read_failures``;
+            a bare ``"Error: ..."`` string cannot be told apart from content.
         """
         pass
 
