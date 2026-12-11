@@ -1060,6 +1060,8 @@ def test_build_middlewares_uses_loop_detection_config(monkeypatch):
             max_tracked_threads=40,
             tool_freq_warn=50,
             tool_freq_hard_limit=60,
+            cycle_warn_calls=100,
+            cycle_hard_calls=200,
         ),
     )
 
@@ -1081,6 +1083,11 @@ def test_build_middlewares_uses_loop_detection_config(monkeypatch):
     assert loop_detection.max_tracked_threads == 40
     assert loop_detection.tool_freq_warn == 50
     assert loop_detection.tool_freq_hard_limit == 60
+    assert loop_detection.cycle_warn_calls == 100
+    assert loop_detection.cycle_hard_calls == 200
+    policy_parameters = loop_detection.release_policy_parameters()
+    assert policy_parameters["cycle_warn_calls"] == 100
+    assert policy_parameters["cycle_hard_calls"] == 200
 
 
 def test_build_middlewares_omits_loop_detection_when_disabled(monkeypatch):

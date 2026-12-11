@@ -1634,6 +1634,11 @@ loop_detection:
   #   bash:
   #     warn: 150
   #     hard_limit: 300
+  # Cycle lengths and warning/stop budgets count consecutive tool-requesting model responses.
+  cycle_min_len: 2
+  cycle_max_len: 4
+  cycle_warn_calls: 30
+  cycle_hard_calls: 50
 
 # ============================================================================
 # PII Redaction Middleware Configuration (issue #3190)

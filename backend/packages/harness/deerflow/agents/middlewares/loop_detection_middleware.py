@@ -112,6 +112,11 @@ _DEFAULT_WINDOW_SIZE = 20  # track last N tool calls
 _DEFAULT_MAX_TRACKED_THREADS = 100  # LRU limit for tracked thread/run scopes
 _DEFAULT_TOOL_FREQ_WARN = 30  # record a metric after 30 calls to one tool type
 _DEFAULT_TOOL_FREQ_HARD_LIMIT = 50  # record a second metric after 50 calls
+_DEFAULT_CYCLE_MIN_LEN = 2
+_DEFAULT_CYCLE_MAX_LEN = 4
+# A repeating cycle gets the same call budget as the per-tool frequency metric.
+_DEFAULT_CYCLE_WARN_CALLS = _DEFAULT_TOOL_FREQ_WARN
+_DEFAULT_CYCLE_HARD_CALLS = _DEFAULT_TOOL_FREQ_HARD_LIMIT
 _MAX_PENDING_WARNINGS_PER_RUN = 4
 # Stands in for ``read_file``'s omitted ``end_line`` in a call key: the read
 # runs to the last line, which is not the same window as any numbered bound.
@@ -125,6 +130,9 @@ _FILE_WRITE_TOOLS = frozenset({"write_file", "str_replace"})
 _ERROR_RESULT_HASH = "error"
 
 type _RunScopeKey = tuple[str, str | None]
+# Sorted multiset of tool names from one model response (order-insensitive within a batch, duplicates preserved).
+type _ToolBatch = tuple[str, ...]
+type _ToolCycle = tuple[_ToolBatch, ...]
 type _ObservationKey = tuple[str, str | None]
 
 # Deeply nested args cannot be serialized for a key; they collapse to one opaque key.
@@ -380,6 +388,8 @@ _WRAP_UP_INSTRUCTIONS = (
 
 _WARNING_MSG = "[LOOP DETECTED] You are repeating the same tool calls. Stop repeating them and wrap up now. " + _WRAP_UP_INSTRUCTIONS
 
+_TOOL_CYCLE_WARNING_MSG = "[LOOP DETECTED] The tool requests in your last {count} model responses repeat the cycle {cycle} without producing a final answer. Stop alternating between these tools and wrap up now. " + _WRAP_UP_INSTRUCTIONS
+
 _HARD_STOP_MSG = "[FORCED STOP] Repeated tool calls exceeded the safety limit. Producing final answer with results collected so far."
 
 
@@ -389,7 +399,7 @@ class _LoopDecision:
 
     message: str
     action: Literal["warn", "hard_stop"]
-    detection_layer: Literal["identical_call_set"]
+    detection_layer: Literal["identical_call_set", "tool_cycle"]
     tool_names: tuple[str, ...]
     count: int
     threshold: int
@@ -427,6 +437,12 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             that specific tool. Tools not listed here fall back to the global
             thresholds. Overrides tune metric reporting for tools with
             different normal workloads. Default: ``None`` (no overrides).
+        cycle_min_len: Minimum cycle length in model responses. Default: 2.
+        cycle_max_len: Maximum cycle length in model responses. Default: 4.
+        cycle_warn_calls: Minimum number of consecutive tool-requesting model
+            responses in a repeating cycle before injecting a warning. Default: 30.
+        cycle_hard_calls: Minimum number of consecutive tool-requesting model
+            responses in a repeating cycle before forcing a stop. Default: 50.
     """
 
     def __init__(
@@ -438,6 +454,10 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         tool_freq_warn: int = _DEFAULT_TOOL_FREQ_WARN,
         tool_freq_hard_limit: int = _DEFAULT_TOOL_FREQ_HARD_LIMIT,
         tool_freq_overrides: dict[str, tuple[int, int]] | None = None,
+        cycle_min_len: int = _DEFAULT_CYCLE_MIN_LEN,
+        cycle_max_len: int = _DEFAULT_CYCLE_MAX_LEN,
+        cycle_warn_calls: int = _DEFAULT_CYCLE_WARN_CALLS,
+        cycle_hard_calls: int = _DEFAULT_CYCLE_HARD_CALLS,
     ):
         super().__init__()
         self.warn_threshold = warn_threshold
@@ -448,6 +468,13 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         self.tool_freq_hard_limit = tool_freq_hard_limit
         self._default_tool_freq_thresholds = (tool_freq_warn, tool_freq_hard_limit)
         self._tool_freq_overrides: dict[str, tuple[int, int]] = tool_freq_overrides or {}
+        self.cycle_min_len = cycle_min_len
+        self.cycle_max_len = cycle_max_len
+        self.cycle_warn_calls = cycle_warn_calls
+        self.cycle_hard_calls = cycle_hard_calls
+        # Layer 3 only inspects the tail, so the name history needs to hold the
+        # longest run it compares (whole cycles, rounded up) and no more.
+        self._cycle_window = max(max(self.cycle_warn_calls, self.cycle_hard_calls) + self.cycle_max_len, 2 * self.cycle_max_len)
         # Layer 2's windowed frequency metrics must be able to reach their
         # configured thresholds. Do not reuse Layer 1's ``window_size`` when it
         # is smaller than a frequency threshold; the metric would otherwise be
@@ -481,6 +508,11 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         # A metric is reported once per burst and re-armed when the windowed
         # count decays below its threshold.
         self._tool_freq_reported: dict[_RunScopeKey, set[tuple[str, str]]] = defaultdict(set)
+        # Layer 3: recent tool-name batches per run scope (bounded to the cycle
+        # window) and the cycles already warned about, so a cycle warning is
+        # enqueued once. Cleared when the tail stops repeating a cycle.
+        self._cycle_name_history: defaultdict[_RunScopeKey, deque[_ToolBatch]] = defaultdict(lambda: deque(maxlen=self._cycle_window))
+        self._cycle_warned: dict[_RunScopeKey, set[_ToolCycle]] = defaultdict(set)
         # Per-thread/run queue of warnings to inject at the next model call.
         # Populated by ``after_model`` (detection) and drained by
         # ``wrap_model_call`` (injection); see module docstring.
@@ -511,6 +543,10 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             "tool_freq_hard_limit": self.tool_freq_hard_limit,
             "tool_freq_overrides": self._tool_freq_overrides,
             "frequency_action": "observe_only",
+            "cycle_min_len": self.cycle_min_len,
+            "cycle_max_len": self.cycle_max_len,
+            "cycle_warn_calls": self.cycle_warn_calls,
+            "cycle_hard_calls": self.cycle_hard_calls,
         }
 
     @classmethod
@@ -524,6 +560,10 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             tool_freq_warn=config.tool_freq_warn,
             tool_freq_hard_limit=config.tool_freq_hard_limit,
             tool_freq_overrides={name: (o.warn, o.hard_limit) for name, o in config.tool_freq_overrides.items()},
+            cycle_min_len=config.cycle_min_len,
+            cycle_max_len=config.cycle_max_len,
+            cycle_warn_calls=config.cycle_warn_calls,
+            cycle_hard_calls=config.cycle_hard_calls,
         )
 
     def _get_thread_id(self, runtime: Runtime) -> str:
@@ -628,6 +668,8 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             self._tool_name_history.pop(evicted_key, None)
             self._tool_name_counter.pop(evicted_key, None)
             self._tool_freq_reported.pop(evicted_key, None)
+            self._cycle_name_history.pop(evicted_key, None)
+            self._cycle_warned.pop(evicted_key, None)
             self._drop_pending_warning_key_locked(evicted_key)
             logger.debug(
                 "Evicted loop tracking for thread/run scope (LRU)",
@@ -675,6 +717,36 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             self._touch_pending_warning_key_locked(pending_key)
             self._prune_pending_warning_state_locked(protected_key=pending_key)
 
+    @staticmethod
+    def _detect_cycle(batches: list[_ToolBatch], min_len: int, max_len: int, min_responses: int) -> tuple[_ToolCycle, int] | None:
+        """Return the cycle and matched response count for a repeating tail.
+
+        Round the response budget up to whole cycles, requiring at least
+        two repetitions, two distinct batches and two distinct tool names per
+        cycle. Batches keep their multiplicity, but a cycle that only varies
+        the batch size of one tool is not a transition between tools.
+        """
+        for cycle_len in range(min_len, max_len + 1):
+            need = max(2, -(-min_responses // cycle_len)) * cycle_len
+            if len(batches) < need:
+                continue
+            tail = batches[-need:]
+            cycle = tail[:cycle_len]
+            if len(set(cycle)) < 2 or len({name for batch in cycle for name in batch}) < 2:
+                continue
+            if all(tail[i : i + cycle_len] == cycle for i in range(0, need, cycle_len)):
+                return tuple(cycle), need
+        return None
+
+    @staticmethod
+    def _cycle_key(cycle: _ToolCycle) -> _ToolCycle:
+        """Return the same key for all rotations of a response cycle."""
+        return min(cycle[i:] + cycle[:i] for i in range(len(cycle)))
+
+    @staticmethod
+    def _format_cycle(cycle: _ToolCycle) -> str:
+        return "→".join(batch[0] if len(batch) == 1 else f"[{', '.join(batch)}]" for batch in cycle)
+
     def _track_and_check(
         self,
         state: AgentState,
@@ -684,10 +756,13 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
         The hash-based layer catches repeated call sets with unchanged results.
         Tool-name frequency is tracked alongside it as an observation metric;
-        it cannot create a warning or hard-stop decision.
+        it cannot create a warning or hard-stop decision. The cycle layer
+        catches short repeating cycles of tool-name batches across model
+        responses (order-insensitive within each response, preserving
+        duplicates), even when call arguments change on every response.
 
         Returns:
-            A structured decision when the hash-based detector triggers.
+            A structured decision when the hash-based or cycle detector triggers.
         """
         messages = state.get("messages", [])
         if not messages:
@@ -709,6 +784,8 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             if history and previous is not None and history[-1].message_id == previous.message_id and history[-1].call_hash == previous.call_hash:
                 history[-1] = previous
             if not tool_calls:
+                self._cycle_name_history.pop(scope_key, None)
+                self._cycle_warned.pop(scope_key, None)
                 return None
 
             # Touch / create entry (move to end for LRU)
@@ -820,7 +897,59 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                         )
                         reported_metrics.add(metric_key)
 
-            if warning is not None:
+            # --- Layer 3: short repeating cycles across model responses ---
+            batch_history = self._cycle_name_history[scope_key]
+            batch_history.append(tuple(sorted(str(tc.get("name")) for tc in tool_calls if tc.get("name"))))
+            recent_batches = list(batch_history)
+            hard_cycle = self._detect_cycle(recent_batches, self.cycle_min_len, self.cycle_max_len, self.cycle_hard_calls)
+            if hard_cycle:
+                cycle, count = hard_cycle
+                logger.error(
+                    "Tool-name cycle hard limit reached — forcing stop",
+                    extra={
+                        "thread_id": thread_id,
+                        "run_id": run_id,
+                        "cycle": self._format_cycle(cycle),
+                        "count": count,
+                    },
+                )
+                return _LoopDecision(
+                    message=_HARD_STOP_MSG,
+                    action="hard_stop",
+                    detection_layer="tool_cycle",
+                    tool_names=tuple(name for batch in cycle for name in batch),
+                    count=count,
+                    threshold=self.cycle_hard_calls,
+                )
+            warn_cycle = self._detect_cycle(recent_batches, self.cycle_min_len, self.cycle_max_len, self.cycle_warn_calls)
+            if warn_cycle is None:
+                # The tail no longer repeats a cycle; let a later one warn again.
+                self._cycle_warned.pop(scope_key, None)
+            elif warning is None:
+                cycle, count = warn_cycle
+                key = self._cycle_key(cycle)
+                if key not in self._cycle_warned[scope_key]:
+                    cycle_text = self._format_cycle(cycle)
+                    warning = _LoopDecision(
+                        message=_TOOL_CYCLE_WARNING_MSG.format(count=count, cycle=cycle_text),
+                        action="warn",
+                        detection_layer="tool_cycle",
+                        tool_names=tuple(name for batch in cycle for name in batch),
+                        count=count,
+                        threshold=self.cycle_warn_calls,
+                    )
+                    self._cycle_warned[scope_key].add(key)
+                    logger.warning(
+                        "Tool-name cycle detected — injecting warning",
+                        extra={
+                            "thread_id": thread_id,
+                            "run_id": run_id,
+                            "cycle": cycle_text,
+                            "count": count,
+                        },
+                    )
+
+            if warning is not None and warning.detection_layer == "identical_call_set":
                 self._warned[scope_key].add(observation.key)
                 logger.warning(
                     "Repetitive tool calls detected — injecting warning",
@@ -1069,6 +1198,8 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                     self._tool_name_history,
                     self._tool_name_counter,
                     self._tool_freq_reported,
+                    self._cycle_name_history,
+                    self._cycle_warned,
                 ):
                     for key in list(mapping):
                         if key[0] == thread_id:
@@ -1087,6 +1218,8 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                 self._tool_name_history.clear()
                 self._tool_name_counter.clear()
                 self._tool_freq_reported.clear()
+                self._cycle_name_history.clear()
+                self._cycle_warned.clear()
                 self._pending_warnings.clear()
                 self._pending_warning_touch_order.clear()
                 self._stop_reason.clear()
