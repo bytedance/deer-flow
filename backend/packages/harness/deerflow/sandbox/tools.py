@@ -2841,6 +2841,7 @@ def _read_file_marker_reserve(*, line_offset: int, total_lines: int, total: int,
 
 # Report the cut even when the budget cannot hold text and a continuation.
 _READ_FILE_TINY_BUDGET_MARKER = READ_FILE_TRUNCATION_PREFIX + " {total} chars exceed the {max_chars}-char read limit] ..."
+_READ_FILE_RANGE_BUDGET_MARKER = READ_FILE_TRUNCATION_PREFIX + " {total} chars exceed the {max_chars}-char read limit. Use start_line/end_line to read a smaller range] ..."
 
 
 def _truncate_read_file_output(output: str, max_chars: int, *, line_offset: int = 0, joined_lines: bool = False, ends_at_eof: bool = True, start_column: int = 1) -> str:
@@ -2882,6 +2883,7 @@ def _truncate_read_file_output(output: str, max_chars: int, *, line_offset: int 
     # Test a one-character cut when the conservative reserve uses up the budget.
     kept = max(1, max_chars - reserve - 1)
     boundary = output.rfind("\n", 0, kept + 1)
+    continuation = "next"
     if boundary != -1 and kept - (boundary + 1) <= _READ_FILE_LINE_CUT_SLACK:
         kept = boundary + 1
         shown_lines = output.count("\n", 0, kept)
@@ -2891,11 +2893,10 @@ def _truncate_read_file_output(output: str, max_chars: int, *, line_offset: int 
         line_end = output.find("\n", kept)
         if line_end == -1:
             line_end = total
-        if not joined_lines:
-            # The provider strips terminal CRs from ranged reads.
-            while line_end > line_start and output[line_end - 1] == "\r":
-                line_end -= 1
         line_len = line_end - line_start
+        if not joined_lines and output.endswith("\r", line_start, line_end):
+            # The provider strips terminal CRs from ranged reads.
+            line_len = len(output[line_start:line_end].rstrip("\r"))
         inside_line = output.count("\n", 0, kept) + 1
         # A later read from this line may need a marker with larger counts.
         next_kept = max_chars - _read_file_marker_reserve(line_offset=line_offset + inside_line - 1, total_lines=_READ_FILE_PESSIMISTIC_COUNT, total=_READ_FILE_PESSIMISTIC_COUNT) - 1
@@ -2918,9 +2919,24 @@ def _truncate_read_file_output(output: str, max_chars: int, *, line_offset: int 
             ends_at_eof=ends_at_eof,
             next_column=next_column,
         )
-    if kept + len(marker) > max_chars:
-        return _READ_FILE_TINY_BUDGET_MARKER.format(total=total, max_chars=max_chars)[:max_chars]
-    return f"{output[:kept]}{marker}"
+        if continuation == "column" and (kept == 1 or kept + len(marker) > max_chars):
+            line = line_offset + inside_line
+            prefix = f"\n{READ_FILE_TRUNCATION_PREFIX} Use start_line={line}, end_line={line}, start_column="
+            after = f". After the line, use start_line={line + 1} and any original end_line" if inside_line < total_lines else ""
+            suffix = f"{after}] ..."
+            # Every page must have room for the column even when it gains a digit.
+            column_width = len(str(start_column + line_len - 1))
+            compact_kept = max_chars - len(prefix) - len(suffix) - column_width
+            if compact_kept > line_start:
+                next_column = start_column + compact_kept - line_start
+                return f"{output[:compact_kept]}{prefix}{next_column}{suffix}"
+    if kept + len(marker) <= max_chars:
+        return f"{output[:kept]}{marker}"
+    if continuation != "column":
+        range_hint = _READ_FILE_RANGE_BUDGET_MARKER.format(total=total, max_chars=max_chars)
+        if len(range_hint) <= max_chars:
+            return range_hint
+    return _READ_FILE_TINY_BUDGET_MARKER.format(total=total, max_chars=max_chars)[:max_chars]
 
 
 def _truncate_ls_output(output: str, max_chars: int) -> str:
