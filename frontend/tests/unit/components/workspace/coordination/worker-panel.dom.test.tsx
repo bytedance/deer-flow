@@ -18,6 +18,12 @@ import {
   type ReactNode,
 } from "react";
 
+import {
+  PromptInput,
+  PromptInputProvider,
+  PromptInputTextarea,
+  useProviderAttachments,
+} from "@/components/ai-elements/prompt-input";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ArtifactTrigger } from "@/components/workspace/artifacts/artifact-trigger";
 import {
@@ -200,7 +206,9 @@ function Providers({
       <I18nProvider initialLocale="en-US">
         <ArtifactDraftsProvider>
           <TooltipProvider>
-            <ArtifactsProvider>{children}</ArtifactsProvider>
+            <PromptInputProvider>
+              <ArtifactsProvider>{children}</ArtifactsProvider>
+            </PromptInputProvider>
           </TooltipProvider>
         </ArtifactDraftsProvider>
       </I18nProvider>
@@ -277,6 +285,75 @@ function requestBody(index: number): Record<string, unknown> {
 
 const uuidV4 =
   /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
+
+it("keeps the parent draft, staged files, and file picker isolated from worker input", async () => {
+  const objectUrl = rs
+    .spyOn(URL, "createObjectURL")
+    .mockReturnValue("blob:parent");
+  function ParentComposer() {
+    const attachments = useProviderAttachments();
+    return (
+      <PromptInput onSubmit={() => undefined}>
+        <PromptInputTextarea aria-label="Parent draft" />
+        <button type="button" onClick={attachments.openFileDialog}>
+          Open parent file picker
+        </button>
+        <output>{attachments.files.map(({ filename }) => filename)}</output>
+      </PromptInput>
+    );
+  }
+
+  const { container } = render(
+    <Providers>
+      <ParentComposer />
+      <WorkerPanelProvider
+        tasks={[worker("Review", "running")]}
+        onOpen={() => undefined}
+      >
+        <ThreadWorkersTrigger />
+        <WorkerThreadPanel />
+      </WorkerPanelProvider>
+    </Providers>,
+  );
+  const parent = screen.getByRole<HTMLTextAreaElement>("textbox", {
+    name: "Parent draft",
+  });
+  const picker =
+    container.querySelector<HTMLInputElement>('input[type="file"]')!;
+  const openPicker = rs.spyOn(picker, "click");
+  const file = new File(["notes"], "parent.txt", { type: "text/plain" });
+  fireEvent.change(parent, { target: { value: "Parent text" } });
+  fireEvent.change(picker, { target: { files: [file] } });
+  objectUrl.mockRestore();
+  expect(screen.getByText("parent.txt")).toBeDefined();
+
+  fireEvent.click(screen.getByRole("button", { name: "Session relations" }));
+  fireEvent.click(continueWorker());
+  expect(workerInput().value).toBe("");
+  expect(sendButton().disabled).toBe(true);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Open parent file picker" }),
+  );
+  expect(openPicker).toHaveBeenCalledOnce();
+  fireEvent.change(workerInput(), { target: { value: "Discard this" } });
+  expect(parent.value).toBe("Parent text");
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expectComposerHidden();
+  fireEvent.click(continueWorker());
+  expect(workerInput().value).toBe("");
+
+  mocks.fetchWrite.mockResolvedValueOnce(Response.json({ sequence: 1 }));
+  fireEvent.change(workerInput(), { target: { value: "Worker follow-up" } });
+  fireEvent.click(sendButton());
+  await waitFor(() => expect(workerInput().value).toBe(""));
+  expect(requestBody(0)).toMatchObject({ content: "Worker follow-up" });
+  expect(parent.value).toBe("Parent text");
+  expect(screen.getByText("parent.txt")).toBeDefined();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Open parent file picker" }),
+  );
+  expect(openPicker).toHaveBeenCalledTimes(2);
+});
 
 it("hides the relation controls on empty conversations and separates waiting from previous workers", () => {
   const setup = (tasks: TaskSummary[]) => (
@@ -563,6 +640,114 @@ it("shows the raw interrupt question without a matching chat message and submits
   });
 });
 
+it("shows a JSON interrupt when the prompt is blank", async () => {
+  const task = pausedWorker("run-1", "graph-pause", "  ");
+  task.execution!.pending_input!.raw_value = { choices: ["West"] };
+  mocks.getTask.mockResolvedValue(task);
+  openWorker(task);
+  expect((await screen.findByText(/"choices":/)).textContent).toContain(
+    '"West"',
+  );
+});
+
+it("keeps a clarification draft when the task query fills in pending input", async () => {
+  const placeholder = worker("Review", "running", true);
+  const resolved = worker("Review", "running", true);
+  resolved.execution!.pending_input = {
+    kind: "clarification",
+    request: { request_id: "question:1" },
+  };
+  let resolveTask!: (task: TaskSummary) => void;
+  mocks.getTask.mockReturnValue(
+    new Promise<TaskSummary>((resolve) => {
+      resolveTask = resolve;
+    }),
+  );
+  const client = new QueryClient();
+  openWorker(placeholder, client);
+  fireEvent.change(replyInput(), { target: { value: "West" } });
+  await act(async () => resolveTask(resolved));
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(replyInput().value).toBe("West");
+  expect(replyButton().disabled).toBe(false);
+});
+
+it("clears only the submitted draft when its reply settles after a pause switch", async () => {
+  const first = pausedWorker("run-1", "pause-1", "First question");
+  const second = pausedWorker("run-1", "pause-2", "Second question");
+  const client = new QueryClient();
+  mocks.getTask.mockResolvedValue(first);
+  let finishReply!: (response: Response) => void;
+  mocks.fetchWrite.mockReturnValueOnce(
+    new Promise<Response>((resolve) => {
+      finishReply = resolve;
+    }),
+  );
+  openWorker(first, client);
+  await screen.findByText("First question");
+  fireEvent.change(replyInput(), { target: { value: "First answer" } });
+  fireEvent.click(replyButton());
+  await waitFor(() => expect(mocks.fetchWrite).toHaveBeenCalledOnce());
+
+  async function showPause(task: TaskSummary, question: string) {
+    mocks.getTask.mockResolvedValue(task);
+    await act(async () => {
+      await client.refetchQueries({ queryKey: COORDINATION_TASKS_QUERY_KEY });
+    });
+    await screen.findByText(question);
+  }
+
+  await showPause(second, "Second question");
+  fireEvent.change(replyInput(), { target: { value: "Second answer" } });
+  await showPause(first, "First question");
+  expect(replyInput().value).toBe("First answer");
+  await act(async () => finishReply(Response.json(first)));
+  await waitFor(() => expect(replyInput().value).toBe(""));
+  await showPause(second, "Second question");
+  expect(replyInput().value).toBe("Second answer");
+});
+
+it("refreshes worker thread caches when an action fails and when a fetched execution changes", async () => {
+  const running = worker("Review", "running");
+  const client = new QueryClient();
+  const invalidate = rs.spyOn(client, "invalidateQueries");
+  const threadId = running.assignment!.thread_id;
+  const threadKeys = [
+    ["thread", threadId],
+    ["thread", "metadata", threadId],
+    ["thread-messages", threadId],
+  ];
+  mocks.getTask.mockResolvedValue(running);
+  openWorker(running, client);
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  invalidate.mockClear();
+
+  mocks.fetchWrite.mockRejectedValueOnce(new Error("Connection lost"));
+  fireEvent.click(continueWorker());
+  fireEvent.change(workerInput(), { target: { value: "Try again" } });
+  await act(async () => fireEvent.click(sendButton()));
+  expect(workerInput().value).toBe("Try again");
+  for (const queryKey of [COORDINATION_TASKS_QUERY_KEY, ...threadKeys]) {
+    expect(invalidate).toHaveBeenCalledWith({ queryKey });
+  }
+
+  for (const execution of [
+    { ...running.execution!, run_id: "next-run" },
+    { ...running.execution!, run_id: "next-run", status: "success" },
+  ]) {
+    invalidate.mockClear();
+    mocks.getTask.mockResolvedValue({ ...running, execution });
+    await act(async () => {
+      await client.refetchQueries({ queryKey: COORDINATION_TASKS_QUERY_KEY });
+    });
+    await waitFor(() => {
+      for (const queryKey of threadKeys) {
+        expect(invalidate).toHaveBeenCalledWith({ queryKey });
+      }
+    });
+  }
+});
+
 it("binds an inline clarification reply to the pause without crypto.randomUUID", async () => {
   rs.stubGlobal("crypto", {
     getRandomValues: crypto.getRandomValues.bind(crypto),
@@ -734,6 +919,7 @@ it("keeps worker input locked until an authorized renewal refreshes the task", a
   expect(screen.queryByRole("alert")).toBeNull();
   fireEvent.click(continueWorker());
   expect(workerInput().disabled).toBe(false);
+  fireEvent.change(workerInput(), { target: { value: "Continue the review" } });
   expect(sendButton().disabled).toBe(false);
 });
 

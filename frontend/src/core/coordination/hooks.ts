@@ -1,11 +1,12 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { useContext } from "react";
 
 import { GatewayApiError } from "@/core/api/errors";
 import { AuthQueryScopeContext } from "@/core/auth/query-scope";
 import { isStaticWebsiteOnly } from "@/core/static-mode";
+import { threadHistoryQueryKey } from "@/core/threads/hooks";
 
 import {
   getCoordinationTask,
@@ -15,6 +16,19 @@ import {
 import type { TaskSummary } from "./types";
 
 export const COORDINATION_TASKS_QUERY_KEY = ["coordination-tasks"] as const;
+
+export function invalidateWorkerThreadQueries(
+  queryClient: QueryClient,
+  threadId: string,
+) {
+  void queryClient.invalidateQueries({ queryKey: ["thread", threadId] });
+  void queryClient.invalidateQueries({
+    queryKey: ["thread", "metadata", threadId],
+  });
+  void queryClient.invalidateQueries({
+    queryKey: threadHistoryQueryKey(threadId),
+  });
+}
 
 export function needsAttention(item: TaskSummary) {
   return (
@@ -33,6 +47,11 @@ function pollWhileRunning(items: TaskSummary[]) {
   )
     ? 2500
     : false;
+}
+
+function pollWorker(item: TaskSummary | undefined, streamActive: boolean) {
+  if (streamActive && item?.execution?.status !== "admitting") return false;
+  return pollWhileRunning(item ? [item] : []);
 }
 
 function enabled(id: string | null | undefined) {
@@ -69,19 +88,20 @@ export function useCoordinationTask(
     queryFn: ({ signal }) => getCoordinationTask(taskId!, signal),
     enabled: enabled(taskId),
     retry,
-    refetchInterval: ({ state }) =>
-      streamActive && state.data?.execution?.status !== "admitting"
-        ? false
-        : pollWhileRunning(state.data ? [state.data] : []),
+    refetchInterval: ({ state }) => pollWorker(state.data, streamActive),
   });
 }
 
-export function useCoordinationTaskByThread(threadId?: string) {
+export function useCoordinationTaskByThread(
+  threadId?: string,
+  streamActive = false,
+) {
   const account = useContext(AuthQueryScopeContext);
   return useQuery({
     queryKey: [...COORDINATION_TASKS_QUERY_KEY, account, "worker", threadId],
     queryFn: ({ signal }) => getCoordinationTaskByThread(threadId!, signal),
     enabled: enabled(threadId),
     retry,
+    refetchInterval: ({ state }) => pollWorker(state.data, streamActive),
   });
 }

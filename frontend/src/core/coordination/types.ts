@@ -22,6 +22,17 @@ export type TaskArtifact = {
   source_path: string;
 };
 
+export type PendingInput = {
+  kind: "clarification" | "hitl_approval" | "interrupt";
+  interrupt_id?: string | null;
+  prompt?: string | null;
+  raw_value?: unknown;
+  request?: {
+    request_id?: string;
+    actions?: Array<{ request_id?: string }>;
+  } | null;
+};
+
 export type TaskSummary = {
   task: TaskRecord;
   assignment: { thread_id: string; assistant_id: string } | null;
@@ -31,15 +42,7 @@ export type TaskSummary = {
     run_id: string | null;
     pause_kind: string | null;
     error?: string | null;
-    pending_input?: {
-      kind: "clarification" | "hitl_approval" | "interrupt";
-      interrupt_id?: string | null;
-      prompt?: string | null;
-      request?: {
-        request_id?: string;
-        actions?: Array<{ request_id?: string }>;
-      } | null;
-    } | null;
+    pending_input?: PendingInput | null;
     artifacts?: TaskArtifact[];
   } | null;
   waiting_for_input: boolean;

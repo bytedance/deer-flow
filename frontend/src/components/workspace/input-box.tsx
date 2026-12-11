@@ -1129,12 +1129,13 @@ export function InputBox({
         ...draft,
         text: managedWorkerMode ? draft.text : reconciled.text,
         conversationReferences: reconciled.references,
-        suggestionPlaceholder:
-          suggestionPlaceholderFor(reconciled.text) ??
-          moveSuggestionTemplatePlaceholderThroughEdits(
-            suggestionPlaceholderFor(draft.text),
-            reconciled.edits,
-          ),
+        suggestionPlaceholder: managedWorkerMode
+          ? suggestionPlaceholderFor(draft.text)
+          : (suggestionPlaceholderFor(reconciled.text) ??
+            moveSuggestionTemplatePlaceholderThroughEdits(
+              suggestionPlaceholderFor(draft.text),
+              reconciled.edits,
+            )),
       };
       latestDraftRef.current = { key, draft };
       cancelDraftSaveTimer();
