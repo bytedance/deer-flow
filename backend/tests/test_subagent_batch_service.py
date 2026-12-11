@@ -2020,3 +2020,107 @@ async def test_check_acceptance_with_lease_drains_check_across_repeated_cancella
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(runner, timeout=1)
     assert drained.is_set()
+
+
+@pytest.mark.asyncio
+async def test_run_once_does_not_spawn_continuations_when_stop_starts_during_claim(monkeypatch: pytest.MonkeyPatch) -> None:
+    claim_entered = asyncio.Event()
+    release_claim = asyncio.Event()
+    spawned: list[str] = []
+    claim_items_called = False
+
+    class _SlowContinuationClaimRepo:
+        async def claim_continuations(self, **_kwargs):
+            claim_entered.set()
+            await release_claim.wait()
+            return [{"id": "late-batch", "user_id": "user-1"}]
+
+        async def claim_items(self, **_kwargs):
+            nonlocal claim_items_called
+            claim_items_called = True
+            return []
+
+    async def fake_dispatch(_batch):
+        return {"status": "dispatched"}
+
+    service = SubagentBatchService(
+        repository=_SlowContinuationClaimRepo(),
+        config=SubagentBatchesConfig(),
+        runtime_config=SubagentRuntimeConfig(max_running=2),
+        dispatch_continuation=fake_dispatch,
+    )
+
+    async def fake_continue(batch, owner):
+        spawned.append(batch["id"])
+
+    monkeypatch.setattr(service, "_continue_batch", fake_continue)
+
+    poll_task = asyncio.create_task(service.run_once(now=service_module.datetime.now(service_module.UTC)))
+    await asyncio.wait_for(claim_entered.wait(), timeout=1)
+
+    stop_task = asyncio.create_task(service.stop())
+    await asyncio.sleep(0)
+    release_claim.set()
+
+    await asyncio.wait_for(poll_task, timeout=1)
+    await asyncio.wait_for(stop_task, timeout=1)
+    await asyncio.sleep(0)
+
+    assert spawned == []
+    assert claim_items_called is False
+    assert service._continuations == {}
+
+
+@pytest.mark.asyncio
+async def test_stop_drains_continuations_registered_after_initial_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    poller_entered = asyncio.Event()
+    late_entered = asyncio.Event()
+    late_cancelled = asyncio.Event()
+    release_late = asyncio.Event()
+
+    service = SubagentBatchService(
+        repository=SimpleNamespace(),
+        config=SubagentBatchesConfig(),
+        runtime_config=SubagentRuntimeConfig(),
+    )
+
+    async def late_continuation_work() -> None:
+        late_entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            late_cancelled.set()
+            await release_late.wait()
+            raise
+
+    late_task: asyncio.Task[None] | None = None
+
+    async def poller_spawning_late_continuation() -> None:
+        nonlocal late_task
+        poller_entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            late_task = asyncio.create_task(late_continuation_work())
+            service._continuations["late-batch"] = late_task
+            await asyncio.wait_for(late_entered.wait(), timeout=1)
+            raise
+
+    monkeypatch.setattr(service, "_run", poller_spawning_late_continuation)
+
+    await service.start()
+    await asyncio.wait_for(poller_entered.wait(), timeout=1)
+
+    stop_task = asyncio.create_task(service.stop())
+    await asyncio.wait_for(late_entered.wait(), timeout=1)
+    try:
+        await asyncio.wait_for(late_cancelled.wait(), timeout=1)
+        assert not stop_task.done()
+    finally:
+        release_late.set()
+        if late_task is not None and not late_task.done():
+            late_task.cancel()
+        await asyncio.gather(stop_task, *(t for t in (late_task,) if t is not None), return_exceptions=True)
+
+    assert late_task is not None and late_task.done()
+    assert service._continuations == {}
