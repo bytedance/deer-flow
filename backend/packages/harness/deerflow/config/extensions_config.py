@@ -92,27 +92,59 @@ _non_atomic_fallback_targets_lock = threading.Lock()
 # other clients. langchain-mcp-adapters accepts them all, but the runtime only
 # routes the canonical ``http`` value.
 _MCP_STREAMABLE_HTTP_ALIASES = frozenset({"streamable_http", "streamable-http", "streamablehttp"})
+_MCP_CANONICAL_TRANSPORTS = frozenset({"stdio", "sse", "http"})
+
+
+def _is_whitespace_only(value: Any) -> bool:
+    return isinstance(value, str) and bool(value) and not value.strip()
 
 
 def normalize_mcp_transport_alias(data: Any) -> Any:
     """Promote MCP-spec ``transport`` to ``type`` and canonicalize its value.
 
-    ``type`` takes precedence when both are given. The resulting value is
-    stripped and lowercased, and the Streamable HTTP spellings are mapped to
-    ``http``, so every downstream ``type in ("sse", "http")`` check agrees with
-    what the Gateway and the frontend parser already accept.
+    ``type`` takes precedence when both are given, unless it is empty or
+    whitespace-only. Recognized transport literals are stripped and lowercased,
+    and the Streamable HTTP spellings are mapped to ``http``, so every
+    downstream ``type in ("sse", "http")`` check agrees with what the Gateway
+    and the frontend parser already accept.
+
+    Any other value is returned untouched. The Gateway runs this validator on
+    the raw config it hands to the editor, so an unresolved ``$ENV_VAR``
+    placeholder must keep its exact spelling to still resolve after it is
+    written back.
+
+    The result is stable: normalizing an already normalized mapping changes
+    nothing, so routing does not depend on whether the config has been dumped
+    and read back.
     """
     if not isinstance(data, dict):
         return data
-    transport_type = data.get("type")
-    if not transport_type:
-        transport_type = data.get("transport")
-        if not transport_type:
+    raw_type = data.get("type")
+    blank_type = _is_whitespace_only(raw_type)
+    if raw_type and not blank_type:
+        transport_type = raw_type
+    else:
+        transport = data.get("transport")
+        blank_transport = _is_whitespace_only(transport)
+        if transport and not blank_transport:
+            if blank_type and not isinstance(transport, str):
+                # A whitespace-only ``type`` only gives way to a string
+                # ``transport``. Next to a malformed alias it keeps loading
+                # as an unsupported server instead of failing validation.
+                return data
+            transport_type = transport
+        elif blank_type or blank_transport:
+            # Neither field names a transport. Collapse whitespace to the
+            # empty string, which the runtime treats as the stdio default.
+            return {**data, "type": ""}
+        else:
             return data
     if isinstance(transport_type, str):
-        transport_type = transport_type.strip().lower()
-        if transport_type in _MCP_STREAMABLE_HTTP_ALIASES:
+        normalized = transport_type.strip().lower()
+        if normalized in _MCP_STREAMABLE_HTTP_ALIASES:
             transport_type = "http"
+        elif normalized in _MCP_CANONICAL_TRANSPORTS:
+            transport_type = normalized
     return {**data, "type": transport_type}
 
 

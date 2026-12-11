@@ -4,7 +4,7 @@ import logging
 
 import pytest
 
-from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
+from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, normalize_mcp_transport_alias
 from deerflow.mcp.client import build_server_params, build_servers_config
 
 
@@ -226,6 +226,66 @@ def test_mcp_server_config_canonicalizes_remote_transport_spellings(field: str, 
     assert params["transport"] == canonical
     assert params["url"] == "https://example.com/mcp"
     assert params["headers"] == {"Authorization": "Bearer token"}
+
+
+@pytest.mark.parametrize("blank_type", ["", "   ", "\t\n"])
+def test_mcp_server_config_blank_type_falls_back_to_transport_consistently(blank_type: str):
+    """A whitespace-only ``type`` must not shadow ``transport``.
+
+    Routing has to be the same on the first parse and after the config has been
+    dumped and read back.
+    """
+    raw = {"type": blank_type, "transport": "http", "url": "https://example.org/mcp"}
+
+    first = McpServerConfig.model_validate(raw)
+    round_tripped = McpServerConfig.model_validate(first.model_dump())
+
+    assert first.type == "http"
+    assert round_tripped.type == first.type
+    assert build_server_params("remote", first) == build_server_params("remote", round_tripped)
+
+
+@pytest.mark.parametrize(
+    "transport_fields",
+    [
+        {"type": "   "},
+        {"transport": "   "},
+        {"type": "\t", "transport": " "},
+        {"type": None, "transport": "   "},
+    ],
+)
+def test_mcp_server_config_whitespace_only_transport_fields_default_to_stdio(transport_fields: dict):
+    first = McpServerConfig.model_validate({**transport_fields, "command": "npx"})
+    round_tripped = McpServerConfig.model_validate(first.model_dump())
+
+    assert first.type == ""
+    assert round_tripped.type == first.type
+    assert build_server_params("local", first)["transport"] == "stdio"
+
+
+_TRANSPORT_SAMPLES = [None, "", " ", "stdio", " STDIO ", "sse", "HTTP", "streamable_http", "Streamable-HTTP", "$EXAMPLE_MCP_TRANSPORT", "WebSocket", 1]
+
+
+@pytest.mark.parametrize("type_value", _TRANSPORT_SAMPLES)
+@pytest.mark.parametrize("transport_value", _TRANSPORT_SAMPLES)
+def test_normalize_mcp_transport_alias_is_idempotent(type_value, transport_value):
+    """Normalizing twice must equal normalizing once for any type/transport pair."""
+    once = normalize_mcp_transport_alias({"type": type_value, "transport": transport_value, "url": "https://example.com/mcp"})
+
+    assert normalize_mcp_transport_alias(once) == once
+
+
+@pytest.mark.parametrize("field", ["type", "transport"])
+@pytest.mark.parametrize("value", ["$EXAMPLE_MCP_TRANSPORT", " $Example_Mcp_Transport ", "WebSocket"])
+def test_mcp_server_config_preserves_unrecognized_transport_values(field: str, value: str):
+    """Only recognized transport literals are rewritten.
+
+    An unresolved ``$ENV_VAR`` placeholder has to keep its exact spelling so it
+    still resolves after the Gateway writes the config back.
+    """
+    config = McpServerConfig.model_validate({field: value, "url": "https://example.com/mcp"})
+
+    assert config.type == value
 
 
 def test_build_servers_config_keeps_streamable_http_server():

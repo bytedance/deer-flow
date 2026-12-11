@@ -1708,6 +1708,7 @@ async def test_state_and_delete_validate_expanded_document_before_writing(operat
 async def test_get_and_targeted_put_preserve_environment_placeholders_outside_secret_fields(monkeypatch, tmp_path):
     config_path = tmp_path / "extensions_config.json"
     placeholder = "$CODEX_PR_5022_EDITOR_TOKEN"
+    transport_placeholder = "$CODEX_PR_5022_EDITOR_TRANSPORT"
     original = {
         "mcpServers": {
             "target": {
@@ -1716,12 +1717,18 @@ async def test_get_and_targeted_put_preserve_environment_placeholders_outside_se
                 "args": ["--api-key", placeholder],
                 "env": {"MCP_TOKEN": placeholder},
                 "provider_note": placeholder,
-            }
+            },
+            "remote": {
+                "type": transport_placeholder,
+                "url": "https://example.com/mcp",
+                "description": "before",
+            },
         },
         "skills": {},
     }
     config_path.write_text(json.dumps(original), encoding="utf-8")
     monkeypatch.setenv("CODEX_PR_5022_EDITOR_TOKEN", "resolved-editor-secret")
+    monkeypatch.setenv("CODEX_PR_5022_EDITOR_TRANSPORT", "http")
 
     def load_config_like_production():
         return ExtensionsConfig.from_file(str(config_path))
@@ -1750,6 +1757,23 @@ async def test_get_and_targeted_put_preserve_environment_placeholders_outside_se
     assert persisted["args"] == ["--api-key", placeholder]
     assert persisted["env"] == {"MCP_TOKEN": placeholder}
     assert persisted["provider_note"] == placeholder
+
+    # A transport placeholder must survive a description-only edit with its
+    # exact spelling, otherwise it no longer resolves and the runtime drops
+    # the server.
+    remote = get_response.mcp_servers["remote"]
+    assert remote.type == transport_placeholder
+
+    remote_response = await update_mcp_server(
+        _request_with_role("admin"),
+        McpServerConfigUpdateRequest(server_name="remote", server=remote.model_copy(update={"description": "after"})),
+    )
+
+    assert remote_response.mcp_servers["remote"].type == transport_placeholder
+    persisted_remote = json.loads(config_path.read_text(encoding="utf-8"))["mcpServers"]["remote"]
+    assert persisted_remote["type"] == transport_placeholder
+    assert persisted_remote["description"] == "after"
+    assert load_config_like_production().mcp_servers["remote"].type == "http"
 
 
 @pytest.mark.asyncio
