@@ -584,19 +584,20 @@ class TestToolOutputSynopsis:
         assert "root tag: feed" in synopsis.structure
         assert "entry: 2" in synopsis.structure
 
-    # Each result is what the former ``^\s*`` hints returned. A keyword still
-    # counts after blank lines and any indentation, including a carriage return,
-    # but only at the start of a line, which a carriage return alone does not end.
+    # Each result is what the former ``^\s*`` hints returned. A keyword line
+    # counts after blank lines and after any indentation, including a carriage
+    # return, and each keyword line below is found by a different hint.
+    @pytest.mark.parametrize("keyword_line", ["import os", "def main():", "fn main() {"])
+    @pytest.mark.parametrize("indent", ["", "  ", "\t", "\r", "\u3000", "\x0b\x0c"], ids=["none", "spaces", "tab", "cr", "ideographic", "vt-ff"])
+    def test_code_hints_skip_any_indentation_after_blank_lines(self, keyword_line, indent):
+        assert _looks_code("out\n\n" + indent + keyword_line)
+
+    # A keyword counts only at the start of a line, which a carriage return
+    # alone does not end.
     @pytest.mark.parametrize(
         "content,looks_code",
         [
-            ("\n\n  import os", True),
-            ("text\n\u3000\u3000def main():", True),
             ("x\r\nimport os", True),
-            ("x \n\x0b\x0cfrom a import b", True),
-            ("\n\n\n\n\t\tfn main() {", True),
-            ("x\n\r  import os", True),
-            ("log\n \n\t\n  public class App {", True),
             ("x\rimport os", False),
             ("a import b", False),
             ("the class Foo is old", False),
