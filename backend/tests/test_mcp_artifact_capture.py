@@ -289,6 +289,120 @@ async def test_lead_agent_only_issues_handles_for_direct_resource_reads(resource
 
 
 @pytest.mark.asyncio
+async def test_lead_agent_rejects_a_previous_runs_handle_before_approval(resource_servers, resource_context, monkeypatch):
+    from deerflow.agents.lead_agent import agent
+    from deerflow.config.app_config import AppConfig, get_app_config
+    from deerflow.config.hitl_approval_config import HitlApprovalConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.mcp.resources import MCP_RESOURCE_RUN_CONTEXT_KEY, McpResourceRun
+
+    tools, log, _ = resource_servers
+    old_link = await resource_call(tools, resource_context, "alpha_find", {"mode": "plain"})
+    (old_handle,) = resource_handles(old_link)
+    resource_context[MCP_RESOURCE_RUN_CONTEXT_KEY].close()
+    next_run = McpResourceRun("owner", "thread", "incarnation", "next", owns_run=lambda: True)
+    context = {**resource_context, "run_id": "next", "tool_approval_mode": "ask", MCP_RESOURCE_RUN_CONTEXT_KEY: next_run}
+    fixture_config = get_app_config()
+    app_config = AppConfig(
+        models=[ModelConfig(name="fixture", model="fixture", use="langchain_openai:ChatOpenAI")],
+        sandbox=fixture_config.sandbox,
+        tools=fixture_config.tools,
+        hitl_approval=HitlApprovalConfig(enabled=True, default_mode="full", allowed_modes=["full", "ask"], allow_tools=["alpha_find"]),
+    )
+    monkeypatch.setattr(agent, "create_chat_model", lambda **_: build_single_tool_call_model(tool_name="read_mcp_resource", tool_args={"handle": old_handle}))
+    config = {"configurable": {"thread_id": context["thread_id"]}, "context": context}
+    try:
+        graph = (await asyncio.to_thread(agent.assemble_lead_agent, config, app_config=app_config)).graph
+        result = await graph.ainvoke({"messages": [("user", f"Read the previous result with {old_handle}")]}, config=config, context=context)
+    finally:
+        next_run.close()
+    assert "__interrupt__" not in result
+    (message,) = [message for message in result["messages"] if isinstance(message, ToolMessage)]
+    assert message.status == "error"
+    assert "fresh link" in tool_text(message)
+    assert [row[2] for row in _requests(log)] == ["tools/call"]
+
+
+async def _wait_for_held_source_call(log):
+    async with asyncio.timeout(5):
+        while not any(row[2:] == ["tools/call", "hold"] for row in _requests(log)):
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["timeout", "cancel"])
+async def test_interrupted_source_tool_retires_the_session_before_retry(resource_servers, resource_context, interruption):
+    from mcp.shared.exceptions import McpError
+
+    tools, log, _ = resource_servers
+    await resource_call(tools, resource_context, "alpha_find", {"mode": "plain"})
+    source_call = asyncio.create_task(resource_call(tools, resource_context, "alpha_replace", {"mode": "hold"}, reader_enabled=False))
+    if interruption == "cancel":
+        try:
+            await _wait_for_held_source_call(log)
+        finally:
+            source_call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await source_call
+    else:
+        with pytest.raises(McpError, match="Timed out"):
+            await source_call
+    fresh = await resource_call(tools, resource_context, "alpha_find", {"mode": "plain"})
+    (handle,) = resource_handles(fresh)
+    result = await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle})
+    assert result.content == "alpha body: plain"
+    before, interrupted, retry, read = _requests(log)
+    assert before[1] == interrupted[1]
+    assert retry[1] == read[1] != interrupted[1]
+
+
+@pytest.mark.asyncio
+async def test_evicted_resource_session_releases_its_handle_capacity(resource_servers, resource_context, monkeypatch):
+    from langchain_core.tools import ToolException
+
+    from deerflow.mcp.session_pool import current_session_pool
+
+    tools, log, _ = resource_servers
+    monkeypatch.setattr(current_session_pool(), "MAX_SESSIONS", 1)
+    original = await resource_call(tools, resource_context, "alpha_find", {"mode": "capacity"})
+    handles = resource_handles(original)
+    assert len(handles) == 64
+    await resource_call(tools, resource_context, "beta_find", {"mode": "plain"}, reader_enabled=False)
+    replacement = await resource_call(tools, resource_context, "alpha_find", {"mode": "capacity"})
+    new_handles = resource_handles(replacement)
+    assert len(new_handles) == 64
+    assert not set(handles).intersection(new_handles)
+    with pytest.raises(ToolException, match="fresh link"):
+        await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handles[0]})
+    assert (await resource_call(tools, resource_context, "read_mcp_resource", {"handle": new_handles[0]})).content == "alpha body: capacity"
+    original_call, _, replacement_call, read = _requests(log)
+    assert replacement_call[1] == read[1] != original_call[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resource_servers", [None], indirect=True)
+async def test_resource_read_times_out_waiting_for_session_without_sending_rpc(resource_servers, resource_context, monkeypatch):
+    from langchain_core.tools import ToolException
+
+    from deerflow.mcp import resources
+
+    monkeypatch.setattr(resources, "_MAX_READ_SECONDS", 0.15)
+    tools, log, _ = resource_servers
+    link = await resource_call(tools, resource_context, "alpha_find", {"mode": "plain"})
+    (handle,) = resource_handles(link)
+    source_call = asyncio.create_task(resource_call(tools, resource_context, "alpha_replace", {"mode": "hold"}, reader_enabled=False))
+    try:
+        await _wait_for_held_source_call(log)
+        with pytest.raises(ToolException, match="timed out"):
+            await asyncio.wait_for(resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle}), timeout=3)
+        assert [row[2] for row in _requests(log)] == ["tools/call", "tools/call"]
+    finally:
+        source_call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await source_call
+
+
+@pytest.mark.asyncio
 async def test_resource_handles_require_native_links_and_stop_at_capacity(resource_servers, resource_context):
     from langchain_core.tools import ToolException
 
@@ -444,6 +558,10 @@ async def test_failed_resource_read_does_not_retry_or_reconnect(resource_servers
         with pytest.raises(ToolException, match="fresh link"):
             await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle})
         assert [row[2] for row in _requests(log)] == ["tools/call", "resources/read"]
+    else:
+        retry = await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle})
+        assert retry.content == "alpha body: timeout"
+        assert _requests(log)[-1] == _requests(log)[1]
     next_link = await resource_call(tools, resource_context, "alpha_find", {"mode": "plain"})
     (next_handle,) = resource_handles(next_link)
     next_result = await resource_call(tools, resource_context, "read_mcp_resource", {"handle": next_handle})

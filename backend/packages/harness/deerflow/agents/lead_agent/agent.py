@@ -1061,7 +1061,7 @@ def _assemble_lead_agent(
     from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
 
     from deerflow.guardrails.middleware import GuardrailMiddleware
-    from deerflow.mcp.resources import McpResourceSourceMiddleware, get_mcp_resource_run
+    from deerflow.mcp.resources import McpResourceReadPreflightMiddleware, McpResourceSourceMiddleware, get_mcp_resource_run
     from deerflow.tools import get_available_tools
     from deerflow.tools.builtins import setup_agent, update_agent
     from deerflow.tools.builtins.batch_task_tool import restrict_batch_continuation
@@ -1532,6 +1532,8 @@ def _assemble_lead_agent(
         model_name=model_name,
     )
     if mcp_resource_run is not None and any(tool is read_mcp_resource for tool in final_tools):
+        if approval is not None:
+            middlewares.insert(middlewares.index(approval), McpResourceReadPreflightMiddleware())
         guards = tuple(middleware for middleware in middlewares if isinstance(middleware, GuardrailMiddleware))
         middlewares.append(McpResourceSourceMiddleware(guards, resolved_app_config, approval=approval))
     system_prompt = apply_prompt_template(

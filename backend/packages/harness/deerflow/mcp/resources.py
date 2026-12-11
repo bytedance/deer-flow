@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from langchain.agents.middleware import AgentMiddleware
+from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool, ToolException
 from mcp.types import TextResourceContents
 
@@ -61,8 +62,8 @@ class _Resource:
     uri: AnyUrl
     timeout: float
 
-    def is_current(self) -> bool:
-        return self.resource_session.owns_link(self.uri, self.revision)
+    def is_current(self, scope_key: str) -> bool:
+        return self.resource_session.owns_link(self.uri, self.revision) and self.pool.is_resource_session_current(self.binding, scope_key, self.session)
 
     def verify_source(self) -> bool:
         from deerflow.config.app_config import get_app_config
@@ -92,6 +93,21 @@ def get_mcp_resource_run(context: object) -> McpResourceRun | None:
         return None
     run = context.get(MCP_RESOURCE_RUN_CONTEXT_KEY)
     return run if isinstance(run, McpResourceRun) and run.matches_context(context) else None
+
+
+class McpResourceReadPreflightMiddleware(AgentMiddleware):
+    """Reject expired host handles before an approval can pause the run."""
+
+    async def awrap_tool_call(self, request: ToolCallRequest, handler):
+        from deerflow.tools.mcp_resources import read_mcp_resource
+
+        call_id = request.tool_call.get("id")
+        if request.tool is read_mcp_resource and isinstance(call_id, str) and call_id:
+            handle = request.tool_call["args"].get("handle")
+            run = get_mcp_resource_run(request.runtime.context)
+            if run is None or not isinstance(handle, str) or run._current_resource(handle, request.runtime) is None:
+                return ToolMessage(content=_STALE_HANDLE, name=read_mcp_resource.name, tool_call_id=call_id, status="error")
+        return await handler(request)
 
 
 class McpResourceSourceMiddleware(AgentMiddleware):
@@ -210,10 +226,10 @@ class McpResourceRun:
     ) -> None:
         scope = _source_call.get()
         source = scope.source if scope is not None else None
-        if source is None or source.run is not self or not self.matches_runtime(runtime):
+        if source is None or source.run is not self or not self.matches_runtime(runtime) or not pool.is_resource_session_current(binding, self._scope_key, session):
             return
 
-        self._resources = {handle: resource for handle, resource in self._resources.items() if resource.is_current()}
+        self._resources = {handle: resource for handle, resource in self._resources.items() if resource.is_current(self._scope_key)}
         handles: dict[str, str] = {}
         timeout = min(_MAX_READ_SECONDS, tool_timeout) if tool_timeout is not None else _MAX_READ_SECONDS
         for index, uri in links:
@@ -228,9 +244,13 @@ class McpResourceRun:
                 self._resources[handle] = _Resource(source, pool, binding, session, resource_session, revision, uri, timeout)
             content[index]["text"] += f' Use read_mcp_resource with handle "{handle}" if you need the text.'
 
-    async def read(self, handle: str, runtime: Runtime) -> str:
+    def _current_resource(self, handle: str, runtime: Runtime) -> _Resource | None:
         resource = self._resources.get(handle) if self.matches_runtime(runtime) else None
-        if resource is None or not resource.is_current():
+        return resource if resource is not None and resource.is_current(self._scope_key) else None
+
+    async def read(self, handle: str, runtime: Runtime) -> str:
+        resource = self._current_resource(handle, runtime)
+        if resource is None:
             raise ToolException(_STALE_HANDLE)
 
         source = resource.source
@@ -247,25 +267,17 @@ class McpResourceRun:
         if not verified:
             raise ToolException(_STALE_HANDLE)
 
-        async with resource.resource_session.lock:
-            if not resource.is_current() or not self.matches_runtime(runtime):
-                raise ToolException(_STALE_HANDLE)
-            result = await self._read_resource(resource)
-
-        if not self.matches_runtime(runtime):
-            raise ToolException(_STALE_HANDLE)
-        return self._validate_text(resource, result)
-
-    async def _read_resource(self, resource: _Resource) -> ReadResourceResult:
         try:
-            result = await read_pooled_session_resource(
-                resource.session,
-                resource.pool,
-                binding=resource.binding,
-                scope_key=self._scope_key,
-                uri=resource.uri,
-                timeout=resource.timeout,
-            )
+            async with asyncio.timeout(resource.timeout), resource.resource_session.lock:
+                if self._current_resource(handle, runtime) is not resource:
+                    raise StaleMCPSessionError(_STALE_HANDLE)
+                result = await read_pooled_session_resource(
+                    resource.session,
+                    resource.pool,
+                    binding=resource.binding,
+                    scope_key=self._scope_key,
+                    uri=resource.uri,
+                )
         except (StaleMCPBindingError, StaleMCPSessionError):
             raise ToolException(_STALE_HANDLE) from None
         except TimeoutError:
@@ -274,7 +286,9 @@ class McpResourceRun:
             message = _STALE_HANDLE if _is_mcp_transport_disconnect(error) else "The source MCP server could not read this resource."
             raise ToolException(message) from None
 
-        return result
+        if self._current_resource(handle, runtime) is not resource:
+            raise ToolException(_STALE_HANDLE)
+        return self._validate_text(resource, result)
 
     @staticmethod
     def _validate_text(resource: _Resource, result: ReadResourceResult) -> str:

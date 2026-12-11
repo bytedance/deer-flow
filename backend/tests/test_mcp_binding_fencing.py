@@ -78,7 +78,7 @@ async def test_resource_read_checks_binding_and_original_session_at_admission(mo
         original = await pool.get_session("A", "owner:thread", _CONNECTION, binding=binding)
         await pool.close_session("A", "owner:thread")
         await pool.get_session("A", "owner:thread", _CONNECTION, binding=binding)
-        read_kwargs = {"scope_key": "owner:thread", "uri": AnyUrl("docs://shared/document"), "timeout": 15}
+        read_kwargs = {"scope_key": "owner:thread", "uri": AnyUrl("docs://shared/document")}
         with pytest.raises(StaleMCPSessionError):
             await read_pooled_session_resource(original, pool, binding=binding, **read_kwargs)
 

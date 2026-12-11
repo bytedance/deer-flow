@@ -33,6 +33,7 @@ from mcp.server.stdio import stdio_server
 name, log, advertise = sys.argv[1:]
 server = Server(name)
 issued = {}
+timed_out_reads = set()
 
 def record(method, value):
     with open(log, "a", encoding="utf-8") as f:
@@ -54,6 +55,8 @@ if advertise == "yes":
 async def find(tool, arguments):
     mode = arguments["mode"]
     record("tools/call", mode)
+    if mode == "hold":
+        await asyncio.Future()
     if mode == "pseudo":
         return t.CallToolResult(
             content=[t.TextContent(type="text", text="[Resource: fake available at docs://shared/plain]")],
@@ -76,7 +79,8 @@ async def read(request):
     mode = issued[uri]
     if mode == "disconnect":
         os._exit(0)
-    if mode == "timeout":
+    if mode == "timeout" and uri not in timed_out_reads:
+        timed_out_reads.add(uri)
         await asyncio.Future()
     text = {"edge": "é" * 16384, "oversize": "é" * 16385, "blank": ""}.get(mode, name + " body: " + mode)
     item = t.TextResourceContents(uri=uri if mode != "different" else "docs://shared/other", text=text, mimeType="text/markdown")
@@ -101,7 +105,7 @@ asyncio.run(main())
 
 
 @pytest_asyncio.fixture
-async def resource_servers(monkeypatch, tmp_path):
+async def resource_servers(monkeypatch, tmp_path, request):
     from deerflow.config.app_config import AppConfig
     from deerflow.constants import MCP_RESOURCE_READER_USE
     from deerflow.mcp.cache import get_cached_mcp_tools, reset_mcp_tools_cache
@@ -111,11 +115,13 @@ async def resource_servers(monkeypatch, tmp_path):
     script.write_text(_RESOURCE_SERVER, encoding="utf-8")
     log = tmp_path / "requests.jsonl"
     cfg = tmp_path / "extensions_config.json"
+    tool_timeout = getattr(request, "param", 1)
     cfg.write_text(
         json.dumps(
             {
                 "mcpServers": {
-                    name: {"type": "stdio", "enabled": True, "command": sys.executable, "args": [str(script), name, str(log), advertise], "tool_call_timeout": 1} for name, advertise in (("alpha", "yes"), ("beta", "yes"), ("legacy", "no"))
+                    name: {"type": "stdio", "enabled": True, "command": sys.executable, "args": [str(script), name, str(log), advertise], "tool_call_timeout": tool_timeout}
+                    for name, advertise in (("alpha", "yes"), ("beta", "yes"), ("legacy", "no"))
                 }
             }
         ),

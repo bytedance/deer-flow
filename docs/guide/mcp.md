@@ -73,14 +73,17 @@ authorization and configuration, then reads from the same MCP session.
 A run can hold up to 64 current handles. A handle belongs to one source call.
 If any tool on the issuing connection returns the same URI again, the previous
 handle expires. A read accepts one non-empty UTF-8 text item for
-the requested URI, including Markdown or JSON, up to 32 KiB. A read times out
-after 15 seconds or the server's shorter `tool_call_timeout`.
+the requested URI, including Markdown or JSON, up to 32 KiB. Waiting for the
+connection and reading the resource share a deadline of 15 seconds or the
+server's shorter `tool_call_timeout`.
 
-Handles expire when the run exits. A new execution resumed from a checkpoint
-has no resource capability. If a session closed, its configuration changed, or
-an interrupted source RPC left URI ownership uncertain, call the source tool
-again on a fresh connection in an eligible run. After a read timeout, the agent
-can retry the same handle. A denied source recheck records a guardrail event
+Handles expire when the run exits, the issuing session leaves the pool, or its
+configuration changes. An expired handle returns an error before tool approval.
+A new execution resumed from a checkpoint has no resource capability. When a
+tracked tool RPC times out or is cancelled, the host retires the connection so
+an eligible source call can get a fresh handle on retry. After a resource read
+timeout, the agent can retry the same handle while its session is still current.
+A denied source recheck records a guardrail event
 with both the read call and source call IDs. Personal MCP, HTTP/SSE,
 per-user or per-request credentials, custom MCP interceptors, durable task
 results, and calls requiring human or model approval keep their usual link text.
