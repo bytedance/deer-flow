@@ -232,6 +232,12 @@ class HarnessGuardMiddleware(AgentMiddleware):
         # Bounded LRU history: _ScopeKey -> deque of _ToolRecord
         self._history: BoundedDict[_ScopeKey, deque[_ToolRecord]] = BoundedDict(maxsize=self.config.max_tracked_scopes)
 
+    def release_policy_parameters(self) -> dict[str, object]:
+        return {
+            "config": self.config.model_dump(mode="json"),
+            "history_scope": "run_id_or_graph_invocation_v1",
+        }
+
     def _get_history(self, scope_key: _ScopeKey) -> deque[_ToolRecord]:
         with self._lock:
             if scope_key not in self._history:
