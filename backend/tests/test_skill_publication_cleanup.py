@@ -16,7 +16,10 @@ import os
 import pytest
 
 # ``replace_main`` walks directory descriptors with ``O_DIRECTORY``/``O_NOFOLLOW``.
-pytestmark = pytest.mark.skipif(os.name != "posix", reason="host skill mutation tests require POSIX filesystem primitives")
+pytestmark = pytest.mark.skipif(
+    os.name != "posix",
+    reason="host skill mutation tests require POSIX filesystem primitives",
+)
 
 
 def _make_skill_dir(tmp_path):
@@ -26,7 +29,9 @@ def _make_skill_dir(tmp_path):
     return root
 
 
-def test_replace_main_keeps_the_publish_error_when_cleanup_fails(tmp_path, monkeypatch, caplog):
+def test_replace_main_keeps_the_publish_error_when_cleanup_fails(
+    tmp_path, monkeypatch, caplog
+):
     from deerflow.skills.mutations import publication
 
     root = _make_skill_dir(tmp_path)
@@ -59,10 +64,14 @@ def test_replace_main_still_publishes_and_removes_the_temporary(tmp_path):
     publication.replace_main(root, b"replacement\n", operation_id="clean")
 
     assert (root / "SKILL.md").read_text(encoding="utf-8") == "replacement\n"
-    assert [p.name for p in root.parent.iterdir() if p.name.startswith(".host-mutation-")] == []
+    assert [
+        p.name for p in root.parent.iterdir() if p.name.startswith(".host-mutation-")
+    ] == []
 
 
-def test_replace_main_survives_a_discard_that_fails_after_publishing(tmp_path, monkeypatch, caplog):
+def test_replace_main_survives_a_discard_that_fails_after_publishing(
+    tmp_path, monkeypatch, caplog
+):
     """A discard can fail after a successful replace; the publish must still stand."""
     from deerflow.skills.mutations import publication
 
@@ -81,3 +90,36 @@ def test_replace_main_survives_a_discard_that_fails_after_publishing(tmp_path, m
 
     assert (root / "SKILL.md").read_text(encoding="utf-8") == "replacement\n"
     assert "Failed to remove skill mutation temporary" in caplog.text
+
+
+def test_replace_main_survives_a_raising_warning_handler(tmp_path, monkeypatch):
+    """A logging handler that raises must not turn a successful publish into an error.
+
+    The discard fails, so the warning runs; that warning then raises. Without the
+    ``suppress`` around it the handler's exception escapes ``replace_main`` after
+    the replacement has already landed, which turns a decided success into a
+    failure for the caller. This is the direction the other three tests miss: they
+    force the discard to fail but leave the handler working.
+    """
+    from deerflow.skills.mutations import publication
+
+    root = _make_skill_dir(tmp_path)
+    real_unlink = publication.os.unlink
+
+    def failing_unlink(path, *args, **kwargs):
+        if str(path).startswith(".host-mutation-"):
+            raise PermissionError("temporary is still open")
+        return real_unlink(path, *args, **kwargs)
+
+    class RaisingHandler:
+        def warning(self, *args, **kwargs):
+            raise RuntimeError("logging handler blew up")
+
+    monkeypatch.setattr(publication.os, "unlink", failing_unlink)
+    monkeypatch.setattr(publication, "logger", RaisingHandler())
+
+    # Must return normally: the replacement already landed, so the handler's
+    # exception is not the caller's outcome.
+    publication.replace_main(root, b"replacement\n", operation_id="raising-handler")
+
+    assert (root / "SKILL.md").read_text(encoding="utf-8") == "replacement\n"
