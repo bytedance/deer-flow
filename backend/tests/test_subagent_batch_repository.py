@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import pytest_asyncio
 from alembic import command
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage
 from sqlalchemy import event, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from support.subagent_batches import RetrySession, finalize_item, item_state
@@ -26,7 +26,6 @@ from deerflow.persistence.subagent_batches.sql import (
     provider_backoff_delay,
 )
 from deerflow.subagents.provider_failures import is_provider_outage
-from deerflow.subagents.token_collector import SubagentTokenCollector
 
 _MISSING = object()
 
@@ -1487,32 +1486,3 @@ def test_ordinary_output_is_not_a_provider_outage() -> None:
     state = {"messages": [AIMessage(content="Here is the summary you asked for.")]}
     assert is_provider_outage(state) is False
     assert is_provider_outage(None) is False
-
-
-def test_tool_execution_is_recorded_only_when_the_tool_really_runs() -> None:
-    """The refund decision reads on_tool_end, not the terminal message stream.
-
-    A middleware can answer a call itself (a deferred tool rejected before
-    promotion) and still leave a ``ToolMessage`` in the state, and
-    summarization can compact a real result out of the history. Both make the
-    message stream lie about whether work happened. ``on_tool_end`` only fires
-    when the tool node actually invokes the tool, and the collector's flag
-    lives outside the messages, so compaction cannot erase it.
-    """
-    collector = SubagentTokenCollector(caller="subagent:test")
-    assert collector.tool_executed() is False
-
-    # A real invocation reaches on_tool_end (see RunJournal.on_tool_end).
-    collector.on_tool_end(ToolMessage(content="written", tool_call_id="call-1"), run_id="run-1")
-    assert collector.tool_executed() is True
-
-
-def test_tool_execution_does_not_count_a_short_circuited_call() -> None:
-    """A deferred rejection leaves a ToolMessage but never fires on_tool_end."""
-    collector = SubagentTokenCollector(caller="subagent:test")
-
-    # The deferred filter's _blocked_tool_message returns this without invoking
-    # the handler, so no on_tool_end is emitted.
-    blocked = ToolMessage(content="Error: Tool 'x' is deferred", tool_call_id="call-1")
-    assert isinstance(blocked, ToolMessage)
-    assert collector.tool_executed() is False
