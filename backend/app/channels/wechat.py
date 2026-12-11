@@ -510,7 +510,9 @@ class WechatChannel(Channel):
         payload = self._text_message_payload(chat_id=chat_id, context_token=context_token, text=text, client_id_prefix=client_id_prefix)
 
         async def send_message() -> None:
-            data = await self._request_json("/ilink/bot/sendmessage", payload)
+            # A 200 body that is not a JSON object (null, [], text) must not be
+            # coerced to {} and read as an omitted-success ACK.
+            data = await self._request_json("/ilink/bot/sendmessage", payload, require_object=True)
             self._ensure_success(data, "sendmessage")
 
         await self._send_with_retry(
@@ -626,7 +628,7 @@ class WechatChannel(Channel):
                 },
                 "base_info": self._base_info(),
             }
-            response = await self._request_json("/ilink/bot/sendmessage", send_payload)
+            response = await self._request_json("/ilink/bot/sendmessage", send_payload, require_object=True)
             self._ensure_success(response, "sendmessage")
             return True
         except Exception:
@@ -720,7 +722,7 @@ class WechatChannel(Channel):
                 },
                 "base_info": self._base_info(),
             }
-            response = await self._request_json("/ilink/bot/sendmessage", send_payload)
+            response = await self._request_json("/ilink/bot/sendmessage", send_payload, require_object=True)
             self._ensure_success(response, "sendmessage")
             return True
         except Exception:
@@ -1712,8 +1714,10 @@ class WechatChannel(Channel):
         # not an ACK, even when ret is 0.
         if not any(code is not None and (type(code) not in (int, float) or code != 0) for code in (ret, errcode)):
             return
-        errmsg = data.get("errmsg") or data.get("msg") or "unknown error"
-        raise RuntimeError(f"iLink {operation} failed: ret={ret} errcode={errcode} errmsg={errmsg}")
+        # The provider's free-form errmsg can echo context credentials, and the
+        # retry helper logs this exception at warning/error level. Report the
+        # codes only, as the notification path does.
+        raise RuntimeError(f"iLink {operation} was not acknowledged (ret={ret} errcode={errcode})")
 
     def _load_state(self) -> None:
         self._load_auth_state()
