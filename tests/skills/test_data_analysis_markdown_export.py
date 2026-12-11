@@ -1,6 +1,7 @@
 """Markdown and other text outputs preserve the shape of real DuckDB query results."""
 
 import csv
+import html
 import json
 import runpy
 from pathlib import Path
@@ -23,6 +24,37 @@ SCRIPT = (
         ("first\r\nsecond", "a\rb\r\nc", "first<br>second", "a<br>b<br>c"),
         ("path", r"a\|b", "path", r"a\\\|b"),
         ("数量", 12, "数量", "12"),
+        ("*Product*", "_SALE_", "&#42;Product&#42;", "&#95;SALE&#95;"),
+        (
+            "[Quarter]",
+            "[Q4](https://example.com)",
+            "&#91;Quarter&#93;",
+            "&#91;Q4&#93;(https&#58;//example.com)",
+        ),
+        (
+            "`code`",
+            "~~old~~ and $x$",
+            "&#96;code&#96;",
+            "&#126;&#126;old&#126;&#126; and &#36;x&#36;",
+        ),
+        (
+            "A & B",
+            "<br> &amp;\nnext",
+            "A &amp; B",
+            "&lt;br&gt; &amp;amp;<br>next",
+        ),
+        (
+            "https://example.com/a_b",
+            "https://example.com/a_b?first=1&second=2",
+            "https&#58;//example.com/a&#95;b",
+            "https&#58;//example.com/a&#95;b?first=1&amp;second=2",
+        ),
+        (
+            "www.example.com/a_b",
+            "first_last@example.com",
+            "www&#46;example.com/a&#95;b",
+            "first&#95;last&#64;example.com",
+        ),
     ],
 )
 def test_query_markdown_export_keeps_each_cell_on_one_line(
@@ -68,7 +100,8 @@ def test_text_exports_write_nested_values_and_null_as_text(tmp_path, extension):
     if extension == "csv":
         cells = list(csv.reader(text.splitlines()))[1]
     else:
-        cells = [cell.strip() for cell in text.splitlines()[2].strip("|").split("|")]
+        # Markdown escapes inline markup as character references (#9108).
+        cells = [html.unescape(cell.strip()) for cell in text.splitlines()[2].strip("|").split("|")]
     assert cells == NESTED_TEXT
 
 
@@ -85,7 +118,7 @@ def test_console_table_writes_nested_values_as_text(capsys):
 def _only_cell(text, extension):
     if extension == "csv":
         return list(csv.reader(text.splitlines()))[1][0]
-    return text.splitlines()[2].strip().strip("|").strip()
+    return html.unescape(text.splitlines()[2].strip().strip("|").strip())
 
 
 @pytest.mark.parametrize("extension", ["csv", "md"])
