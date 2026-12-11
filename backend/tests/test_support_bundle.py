@@ -8,17 +8,24 @@ import shutil
 import subprocess
 import sys
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
+from threading import Barrier, Event
 
 import pytest
 import support_bundle
+from dotenv import main as dotenv_main
 from support.shell import require_script_bash
 
 
 @pytest.fixture(autouse=True)
 def _isolate_runtime_paths(monkeypatch):
-    for name in ("DEER_FLOW_HOME", "DEER_FLOW_PROJECT_ROOT", "DEER_FLOW_ENV_FILE"):
+    for name in ("DEER_FLOW_HOME", "DEER_FLOW_PROJECT_ROOT", "DEER_FLOW_ENV_FILE", "DEER_FLOW_CONFIG_PATH", "PYTHON_DOTENV_DISABLED"):
         monkeypatch.delenv(name, raising=False)
+    # Harness reimports must not discover the developer's checkout .env.
+    # Explicit dotenv files and streams supplied by tests still load normally.
+    monkeypatch.setattr(dotenv_main, "find_dotenv", lambda *args, **kwargs: "")
 
 
 @pytest.fixture(autouse=True)
@@ -47,6 +54,51 @@ def _restore_harness_config_modules():
 def _zip_text(zip_path, name: str) -> str:
     with zipfile.ZipFile(zip_path) as zf:
         return zf.read(name).decode("utf-8")
+
+
+def test_create_support_bundle_preserves_default_outputs_in_same_second(tmp_path, monkeypatch):
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr(support_bundle, "datetime", FrozenDatetime)
+    monkeypatch.setattr(support_bundle, "collect_environment", lambda _: {})
+
+    def create_bundle():
+        return support_bundle.create_support_bundle(project_root=tmp_path, config_path=tmp_path / "missing.yaml")
+
+    first = create_bundle()
+    sidecars = ("-issue-summary.md", "-issue-draft.md")
+    first_files = [first, *(first.with_name(first.stem + suffix) for suffix in sidecars)]
+    original_bytes = [path.read_bytes() for path in first_files]
+
+    contested = first.with_stem(f"{first.stem}-2")
+    workers_met = Event()
+    before_open = Barrier(2, action=workers_met.set, timeout=10)
+    real_zip_file = zipfile.ZipFile
+
+    def synchronized_zip_file(file, mode="r", *args, **kwargs):
+        if mode in {"w", "x"} and file == contested:
+            # Both workers must choose this path before either opens it.
+            before_open.wait()
+        return real_zip_file(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(support_bundle.zipfile, "ZipFile", synchronized_zip_file)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = [workers.submit(create_bundle) for _ in range(2)]
+        try:
+            later = [future.result() for future in pending]
+        finally:
+            before_open.abort()
+
+    assert len({first, *later}) == 3
+    assert workers_met.is_set()
+    assert all(path.parent == tmp_path.resolve() / ".deer-flow" / "support-bundles" for path in [first, *later])
+    assert [path.read_bytes() for path in first_files] == original_bytes
+    for path in later:
+        for suffix, member in zip(sidecars, ("issue-summary.md", "ai-issue-draft.md"), strict=True):
+            assert path.with_name(path.stem + suffix).read_text(encoding="utf-8") == _zip_text(path, member)
 
 
 @pytest.mark.parametrize("failure", ["permission", "encoding"])
@@ -652,8 +704,12 @@ channels:
 
 
 def test_create_support_bundle_writes_ai_triage_entrypoints(tmp_path, monkeypatch):
+    from deerflow.config import app_config
+
     project_root = tmp_path / "project"
     project_root.mkdir()
+    # Missing-config triage must not fall back to the developer's config.yaml.
+    monkeypatch.setattr(app_config, "_legacy_config_candidates", lambda: ())
 
     monkeypatch.setattr(
         support_bundle,
@@ -1746,9 +1802,12 @@ def test_config_path_rejects_a_non_regular_selector(tmp_path, monkeypatch):
     backend = project_root / "backend"
     backend.mkdir(parents=True)
     (project_root / "config.yaml").write_text("models:\n  - name: checkout\n", encoding="utf-8")
-    fifo = backend / "pipe.env"
-    os.mkfifo(fifo)
-    (project_root / ".env").write_text("DEER_FLOW_ENV_FILE=pipe.env\n", encoding="utf-8")
+    selector = backend / "non-regular.env"
+    if os.name == "posix":
+        os.mkfifo(selector)
+    else:
+        selector.mkdir()
+    (project_root / ".env").write_text(f"DEER_FLOW_ENV_FILE={selector.name}\n", encoding="utf-8")
     monkeypatch.delenv("DEER_FLOW_CONFIG_PATH", raising=False)
     monkeypatch.delenv("DEER_FLOW_ENV_FILE", raising=False)
     monkeypatch.delitem(sys.modules, "deerflow.config.app_config", raising=False)
