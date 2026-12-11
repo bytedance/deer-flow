@@ -323,3 +323,4 @@ This is especially useful when running multiple queries against the same data fi
 - Excel date columns are automatically parsed; use DuckDB date functions (`DATE_TRUNC`, `EXTRACT`, etc.)
 - For very large files (100MB+), DuckDB handles them efficiently without loading everything into memory
 - Column names with spaces are accessible using double quotes: `"Column Name"`
+- CSV files must be UTF-8, with or without a BOM. If the script reports that a CSV is not valid UTF-8, ask the user to re-save it as "CSV UTF-8" or convert it to UTF-8; do not guess its encoding
