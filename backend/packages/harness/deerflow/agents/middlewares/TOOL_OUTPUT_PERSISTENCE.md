@@ -41,6 +41,18 @@ path: a concurrent publisher may already have replaced it and durably
 checkpointed that content. Remove published files only as part of inactive
 thread-data maintenance.
 
+## Sandbox-owned storage directory
+
+A mounted sandbox can replace `outputs` or `outputs/<storage_subdir>` with a
+symlink to any path on the Gateway host. On POSIX, publication and blob recovery
+open both directory levels with `O_NOFOLLOW` and create, replace and unlink the
+temp file relative to that directory descriptor, so a link planted after the
+check cannot redirect the write either. A refused link makes `_externalize`
+return `None` (inline fallback) and skips recovery. Windows has no `dir_fd`
+support and refuses links and junctions by path, which leaves a check-to-write
+window there. Recovery also refuses to resolve the restore path through a linked
+level, because `realpath` would move the containment root along with the link.
+
 ## Structured tool results
 
 `type=json` payloads count toward the configured text budget, including results

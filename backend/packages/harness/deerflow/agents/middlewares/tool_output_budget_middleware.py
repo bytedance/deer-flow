@@ -23,6 +23,7 @@ read-before-write middleware's own policy; both rewrite through the shared
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -219,6 +220,61 @@ def _build_externalized_filename(*, tool_name: str, tool_call_id: str, content: 
     return f"{safe_name}-{digest.hexdigest()}.{ext}"
 
 
+# A mounted sandbox owns its outputs directory and everything below it, so it
+# can replace ``outputs`` or ``outputs/<storage_subdir>`` with a symlink to any
+# path on the Gateway host. Host writes open both levels without following a
+# link and create files relative to that descriptor, so a link planted after
+# the check cannot redirect them either. Windows has no ``dir_fd`` support and
+# refuses links and junctions by path instead. ``os.supports_dir_fd`` never
+# lists ``os.replace``; it uses the same ``renameat`` as ``os.rename``.
+_STORAGE_DIR_FD = os.name == "posix" and {os.open, os.mkdir, os.rename, os.unlink} <= os.supports_dir_fd
+_STORAGE_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+
+def _open_storage_dir(storage_dir: str) -> int | None:
+    """Create and open ``<outputs>/<storage_subdir>`` without following links.
+
+    Returns a directory descriptor that the caller closes, or ``None`` where
+    ``dir_fd`` is unsupported and the caller writes by path. Raises ``OSError``
+    when either level is a link or not a directory.
+    """
+    outputs_dir, name = os.path.split(storage_dir)
+    os.makedirs(outputs_dir, exist_ok=True)
+    if not _STORAGE_DIR_FD:
+        os.makedirs(storage_dir, exist_ok=True)
+        for path in (outputs_dir, storage_dir):
+            if os.path.islink(path) or os.path.isjunction(path):
+                raise OSError(errno.ELOOP, "Refusing to write tool output through a link", path)
+        return None
+    parent = os.open(outputs_dir, _STORAGE_DIR_FLAGS)
+    try:
+        try:
+            os.mkdir(name, dir_fd=parent)
+        except FileExistsError:
+            pass
+        return os.open(name, _STORAGE_DIR_FLAGS, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def _storage_entry(storage_dir: str, dir_fd: int | None, name: str) -> str:
+    """Name *name* relative to *dir_fd*, or by full path without one."""
+    return name if dir_fd is not None else os.path.join(storage_dir, name)
+
+
+def _storage_kwargs(dir_fd: int | None, *, rename: bool = False) -> dict[str, int]:
+    if dir_fd is None:
+        return {}
+    return {"src_dir_fd": dir_fd, "dst_dir_fd": dir_fd} if rename else {"dir_fd": dir_fd}
+
+
+def _storage_opener(dir_fd: int | None) -> Callable[[str, int], int] | None:
+    """Create files relative to *dir_fd* with ``open()``'s default ``0o666`` mode."""
+    if dir_fd is None:
+        return None
+    return lambda name, flags: os.open(name, flags, 0o666, dir_fd=dir_fd)
+
+
 def _externalize(
     content: str,
     *,
@@ -232,36 +288,40 @@ def _externalize(
         return None
     storage_dir = os.path.join(outputs_path, storage_subdir)
     try:
-        os.makedirs(storage_dir, exist_ok=True)
+        dir_fd = _open_storage_dir(storage_dir)
     except OSError:
+        logger.warning("Tool output storage %s is not a plain directory; keeping the output inline", storage_dir, exc_info=True)
         return None
 
     # Each writer owns a unique sibling temp file, so concurrent calls cannot
     # truncate or clean up each other's pending output. Publish only after close
     # (also required on Windows), keeping the final filename deterministic.
-    tmp_path = None
+    tmp_name = None
     try:
         filename = _build_externalized_filename(tool_name=tool_name, tool_call_id=tool_call_id, content=content)
         filepath = os.path.join(storage_dir, filename)
         if not os.path.abspath(filepath).startswith(os.path.abspath(storage_dir)):
             return None
 
-        candidate_path = os.path.join(storage_dir, f".tool-output-{uuid.uuid4().hex}.tmp")
+        candidate_name = f".tool-output-{uuid.uuid4().hex}.tmp"
         # Exclusive creation keeps per-writer ownership while honoring umask,
         # unlike NamedTemporaryFile's fixed 0600 mode on mounted outputs.
         # newline="" keeps the bytes equal to the stamped blob ref; Windows
         # text mode would write CRLF and restore would discard the file.
-        with open(candidate_path, "x", encoding="utf-8", newline="") as f:
-            tmp_path = candidate_path
+        with open(_storage_entry(storage_dir, dir_fd, candidate_name), "x", encoding="utf-8", newline="", opener=_storage_opener(dir_fd)) as f:
+            tmp_name = candidate_name
             f.write(content)
-        os.replace(tmp_path, filepath)
+        os.replace(_storage_entry(storage_dir, dir_fd, tmp_name), _storage_entry(storage_dir, dir_fd, filename), **_storage_kwargs(dir_fd, rename=True))
     except (OSError, UnicodeEncodeError):
-        if tmp_path is not None:
+        if tmp_name is not None:
             try:
-                os.unlink(tmp_path)
+                os.unlink(_storage_entry(storage_dir, dir_fd, tmp_name), **_storage_kwargs(dir_fd))
             except OSError:
                 pass
         return None
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
 
     return f"{_VIRTUAL_OUTPUTS_BASE}/{storage_subdir}/{filename}"
 
@@ -289,7 +349,12 @@ def _host_path_for_externalized_output(
     if not filename or filename in {".", ".."}:
         return None
 
-    outputs_root = os.path.realpath(os.path.abspath(outputs_path))
+    # realpath alone would follow a sandbox-planted link at either level: a
+    # linked outputs directory moves the containment root along with it.
+    outputs_dir = os.path.normpath(os.path.abspath(outputs_path))
+    if os.path.islink(outputs_dir) or os.path.islink(os.path.join(outputs_dir, storage_subdir)):
+        return None
+    outputs_root = os.path.realpath(outputs_dir)
     storage_root = os.path.realpath(os.path.join(outputs_root, storage_subdir))
     candidate = os.path.realpath(os.path.join(storage_root, filename))
     try:
@@ -949,33 +1014,41 @@ def _has_tool_output_blob_refs(messages: list[Any]) -> bool:
 
 
 def _write_restored_output(filepath: str, data: bytes) -> bool:
-    """Atomically publish restored bytes without exposing a partial file."""
-    directory = os.path.dirname(filepath)
-    tmp_path: str | None = None
+    """Atomically publish restored bytes without exposing a partial file.
+
+    *filepath* was resolved and confined before this call; the write still
+    opens its directory without following links, because the sandbox can
+    swap one in between that check and this write.
+    """
+    directory, filename = os.path.split(filepath)
+    dir_fd: int | None = None
+    tmp_name: str | None = None
     try:
-        os.makedirs(directory, exist_ok=True)
-        candidate_path = os.path.join(directory, f".tool-output-{uuid.uuid4().hex}.tmp")
+        dir_fd = _open_storage_dir(directory)
+        candidate_name = f".tool-output-{uuid.uuid4().hex}.tmp"
         # Match initial publication's creation permissions for mounted sandbox
         # readers, while retaining the recovering Gateway's restrictive umask.
-        with open(candidate_path, "xb") as handle:
-            tmp_path = candidate_path
+        with open(_storage_entry(directory, dir_fd, candidate_name), "xb", opener=_storage_opener(dir_fd)) as handle:
+            tmp_name = candidate_name
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, filepath)
-        tmp_path = None
+        os.replace(_storage_entry(directory, dir_fd, tmp_name), _storage_entry(directory, dir_fd, filename), **_storage_kwargs(dir_fd, rename=True))
+        tmp_name = None
         return True
     except OSError:
         logger.warning("Failed to restore externalized tool output on this Gateway", exc_info=True)
         return False
     finally:
-        if tmp_path is not None:
+        if tmp_name is not None:
             try:
-                os.unlink(tmp_path)
+                os.unlink(_storage_entry(directory, dir_fd, tmp_name), **_storage_kwargs(dir_fd))
             except FileNotFoundError:
                 pass
             except OSError:
                 logger.warning("Failed to clean up tool-output restore temp file", exc_info=True)
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
 def _discard_mismatched_output(filepath: str) -> None:
