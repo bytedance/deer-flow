@@ -3,6 +3,7 @@
 import json
 import logging
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -39,6 +40,25 @@ def _searxng_pages(pages: dict[int, list[dict]]):
 
         mock_ctx.get = AsyncMock(side_effect=_get)
         yield mock_ctx
+
+
+@pytest.fixture
+def search_requests(monkeypatch):
+    from deerflow.community.searxng import searxng_client
+
+    hosts = ("docs.example.com", "ads.example.com", "example.com.evil.test", "example.com", "search.localhost")
+    rows = [{"title": host, "url": f"https://{host}/page", "content": "Snippet"} for host in hosts]
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json={"results": rows})
+
+    def client(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(searxng_client, "httpx", SimpleNamespace(AsyncClient=client, HTTPStatusError=httpx.HTTPStatusError, RequestError=httpx.RequestError))
+    return requests
 
 
 @pytest.mark.asyncio
@@ -368,6 +388,40 @@ class TestSearxngClient:
 @pytest.mark.asyncio
 class TestSearxngTools:
     """Tests for the SearXNG tool functions."""
+
+    @pytest.mark.parametrize(
+        ("filters", "expected_hosts"),
+        [
+            ({}, ["docs.example.com", "ads.example.com", "example.com.evil.test", "example.com", "search.localhost"]),
+            ({"include_domains": [], "exclude_domains": []}, ["docs.example.com", "ads.example.com", "example.com.evil.test", "example.com", "search.localhost"]),
+            ({"include_domains": ["EXAMPLE.COM."], "exclude_domains": ["ads.example.com"]}, ["docs.example.com", "example.com"]),
+            ({"exclude_domains": ["example.com"]}, ["example.com.evil.test", "search.localhost"]),
+            ({"include_domains": ["search.localhost"]}, ["search.localhost"]),
+            ({"include_domains": ["other.example"]}, []),
+        ],
+    )
+    async def test_web_search_tool_domain_filters(self, monkeypatch, search_requests, filters, expected_hosts):
+        monkeypatch.setattr(tools, "_get_tool_config", lambda _: {"max_results": 5, **filters})
+
+        result = await tools.web_search_tool.ainvoke({"query": "test query", "time_range": "week"})
+
+        assert json.loads(result) == [{"title": host, "url": "" if host == "search.localhost" else f"https://{host}/page", "snippet": "Snippet"} for host in expected_hosts]
+        (request,) = search_requests
+        assert request.url.params["q"] == "test query"
+        assert request.url.params["pageno"] == "1"
+        assert request.url.params["time_range"] == "week"
+
+    @pytest.mark.parametrize("field", ["include_domains", "exclude_domains"])
+    async def test_web_search_tool_rejects_invalid_domain_filters(self, monkeypatch, search_requests, caplog, field):
+        invalid_domain = "https://invalid.example/path"
+        monkeypatch.setattr(tools, "_get_tool_config", lambda _: {field: [invalid_domain], "max_results": 4})
+
+        error = json.loads(await tools.web_search_tool.ainvoke("test query"))["error"]
+
+        assert field in error
+        assert invalid_domain not in error
+        assert invalid_domain not in caplog.text
+        assert search_requests == []
 
     @patch("deerflow.community.searxng.tools._get_searxng_client")
     async def test_web_search_tool_success(self, mock_get_client):

@@ -560,6 +560,12 @@ existing behavior. Model arguments and DDG image search are unchanged. See
 [DuckDuckGo source filters](../../backend/docs/CONFIGURATION.md#duckduckgo-source-filters)
 for validation and the source-selection security boundary.
 
+For a self-hosted SearXNG instance, set `include_domains` and `exclude_domains`
+on the `web_search` entry in `config.yaml` to control result sources. Exclusion
+takes precedence. SearXNG applies its usual result limit before the filter, so
+the tool may return fewer results. See
+[SearXNG source filters](../../backend/docs/CONFIGURATION.md#searxng-source-filters).
+
 Serper web and image search can use another Serper-compatible provider through
 `SERPER_BASE_URL` and that provider's `SERPER_API_KEY`. Each tool can instead set
 its own `base_url` and `api_key` in `config.yaml`; each request reads them from
