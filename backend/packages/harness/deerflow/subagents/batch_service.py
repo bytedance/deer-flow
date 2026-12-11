@@ -425,6 +425,7 @@ class SubagentBatchService:
         self._stopping = False
         self._stop_drains = 0
         self._stop_cleanup_task: asyncio.Task[None] | None = None
+        self._stop_cancelled_execution_ids: set[str] = set()
         self._executions: dict[str, asyncio.Task[None]] = {}
         self._execution_ids: dict[str, str] = {}
         self._item_batches: dict[str, str] = {}
@@ -461,6 +462,7 @@ class SubagentBatchService:
             # slow, cancellation of this caller must not prevent native/item
             # cancellation from being requested.
             execution_ids = list(self._execution_ids.values())
+            self._stop_cancelled_execution_ids = set(execution_ids)
             for execution_id in execution_ids:
                 request_cancel_background_task(execution_id)
             tasks = [*self._executions.values(), *getattr(self, "_continuations", {}).values()]
@@ -486,12 +488,32 @@ class SubagentBatchService:
     ) -> None:
         if poller is not None:
             await asyncio.gather(poller, return_exceptions=True)
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        cancelled_execution_ids = getattr(self, "_stop_cancelled_execution_ids", None)
+        if cancelled_execution_ids is None:
+            cancelled_execution_ids = set()
+        gathered: set[asyncio.Task[Any]] = set()
+        pending: list[asyncio.Task[Any]] = list(tasks)
+        while True:
+            continuations = getattr(self, "_continuations", {})
+            for execution_id in list(self._execution_ids.values()):
+                if execution_id not in cancelled_execution_ids:
+                    cancelled_execution_ids.add(execution_id)
+                    request_cancel_background_task(execution_id)
+            for task in (*self._executions.values(), *continuations.values()):
+                if not task.done():
+                    task.cancel()
+                if task not in gathered and task not in pending:
+                    pending.append(task)
+            if not pending:
+                break
+            batch, pending = pending, []
+            gathered.update(batch)
+            await asyncio.gather(*batch, return_exceptions=True)
         self._executions.clear()
         self._execution_ids.clear()
         self._item_batches.clear()
         getattr(self, "_continuations", {}).clear()
+        self._stop_cancelled_execution_ids = set()
         if self._poller is poller:
             self._poller = None
         self._stop_drains = 0
@@ -514,12 +536,22 @@ class SubagentBatchService:
                 pass
 
     async def run_once(self, *, now: datetime) -> None:
+        if self._stopping or self._stop.is_set():
+            return
         if self._dispatch_continuation is not None:
             owner = f"{self._lease_owner[:80]}:{uuid.uuid4().hex}"
-            for batch in await self._repository.claim_continuations(now=now, lease_owner=owner, lease_seconds=self._config.lease_seconds, exclude_batch_ids=tuple(self._continuations)):
-                task = asyncio.create_task(self._continue_batch(batch, owner), name=f"subagent-batch-followup-{batch['id']}")
-                self._continuations[batch["id"]] = task
-                task.add_done_callback(lambda _, key=batch["id"]: self._continuations.pop(key, None))
+            batches = await self._repository.claim_continuations(now=now, lease_owner=owner, lease_seconds=self._config.lease_seconds, exclude_batch_ids=tuple(self._continuations))
+            if self._stopping or self._stop.is_set():
+                return
+            for batch in batches:
+                batch_id = batch["id"]
+                if batch_id in self._continuations:
+                    continue
+                task = asyncio.create_task(self._continue_batch(batch, owner), name=f"subagent-batch-followup-{batch_id}")
+                self._continuations[batch_id] = task
+                task.add_done_callback(lambda done, key=batch_id: self._continuations.pop(key, None) if self._continuations.get(key) is done else None)
+        if self._stopping or self._stop.is_set():
+            return
         available = max(0, self._runtime_config.max_running - len(self._executions))
         if available <= 0:
             return
@@ -532,6 +564,8 @@ class SubagentBatchService:
             limit=available,
             exclude_item_ids=tuple(self._executions),
         )
+        if self._stopping or self._stop.is_set():
+            return
         for item in items:
             item_id = item["id"]
             if item_id in self._executions:
@@ -541,12 +575,7 @@ class SubagentBatchService:
                 name=f"subagent-batch-item-{item_id}",
             )
             self._executions[item_id] = task
-            task.add_done_callback(
-                lambda _task, current_id=item_id: self._executions.pop(
-                    current_id,
-                    None,
-                )
-            )
+            task.add_done_callback(lambda done, current_id=item_id: self._executions.pop(current_id, None) if self._executions.get(current_id) is done else None)
 
     @property
     def max_items_per_batch(self) -> int:
@@ -836,6 +865,8 @@ class SubagentBatchService:
                     item_id,
                 )
                 return
+            if self._stopping or self._stop.is_set():
+                raise asyncio.CancelledError
             if view_pin is not None and not view_pin.is_live():
                 # The pin lapsed while the renewal was pending, so another run
                 # may already rebuild the view: launch on the item's own view.
@@ -1083,6 +1114,16 @@ class SubagentBatchService:
         finally:
             if not check.done():
                 check.cancel()
+            cancellation: asyncio.CancelledError | None = None
             # The checklist's sandbox offload drains before releasing its
             # holder, even when shutdown or a lost lease cancels this task.
-            await asyncio.gather(check, return_exceptions=True)
+            while not check.done():
+                try:
+                    await asyncio.wait({check})
+                except asyncio.CancelledError as error:
+                    if cancellation is None:
+                        cancellation = error
+            if not check.cancelled():
+                check.exception()
+            if cancellation is not None:
+                raise cancellation
