@@ -54,7 +54,9 @@ The persistent stdio session pool evicts only idle sessions at capacity. If ever
 To let the Gateway lead agent read MCP resource links during a run, add the
 following entry to `tools` in `config.yaml` and allow `read_mcp_resource` in
 the existing tool policy. Include the `mcp` group if the agent uses a tool
-group allowlist.
+group allowlist. If tool approval is enabled, both the source tool and
+`read_mcp_resource` need a policy that permits direct execution, such as
+listing both in `hitl_approval.allow_tools`.
 
 ```yaml
 - name: read_mcp_resource
@@ -68,18 +70,20 @@ a handle alongside its usual link text. When the agent needs the body, it can
 pass the handle to `read_mcp_resource`. The host rechecks the source tool's
 authorization and configuration, then reads from the same MCP session.
 
-A run can register up to 64 distinct handles. Repeated links from the same tool
-and session reuse a handle. A read accepts one non-empty UTF-8 text item for
+A run can hold up to 64 current handles. A handle belongs to one source call.
+If any tool on the issuing connection returns the same URI again, the previous
+handle expires. A read accepts one non-empty UTF-8 text item for
 the requested URI, including Markdown or JSON, up to 32 KiB. A read times out
 after 15 seconds or the server's shorter `tool_call_timeout`.
 
 Handles expire when the run exits. A new execution resumed from a checkpoint
-has no resource capability. If a session closed or its configuration changed,
-call the source tool again in an eligible run for a fresh handle. After a read
-timeout, the agent can retry the same handle. Personal MCP, HTTP/SSE,
+has no resource capability. If a session closed, its configuration changed, or
+an interrupted source RPC left URI ownership uncertain, call the source tool
+again on a fresh connection in an eligible run. After a read timeout, the agent
+can retry the same handle. A denied source recheck records a guardrail event
+with both the read call and source call IDs. Personal MCP, HTTP/SSE,
 per-user or per-request credentials, custom MCP interceptors, durable task
-results, and source calls that require human or model approval keep their usual
-link text.
+results, and calls requiring human or model approval keep their usual link text.
 
 For stdio file outputs, a bare filename is linked to a uniquely matching file created or changed by that call. Filenames embedded in unrelated paths, including Windows backslash paths, are left intact. Explicit remote URLs (`scheme://...`) retain their original query parameters and fragments even when these contain a generated file's name or path, including URLs with backslash-escaped quotes or markup delimiters; local references outside the URL still translate normally.
 For HTTP/SSE background-task calls, `session_init_timeout` separately bounds connection setup (including the SSE endpoint event) and MCP initialization together; it stops applying once the tool call begins. Initialization deadline errors identify the server and configured time limit.

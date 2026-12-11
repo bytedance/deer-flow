@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 from langchain_core.messages import ToolMessage
+from langchain_core.tools import tool
 from langgraph.types import Command
 
 from deerflow.agents.middlewares.input_sanitization_middleware import _check_user_content
@@ -40,7 +41,12 @@ class TestRemoteToolResultsNeutralized:
     @pytest.mark.parametrize("tool_name", ["web_fetch", "read_mcp_resource"])
     def test_remote_result_tags_escaped(self, tool_name):
         mw = ToolResultSanitizationMiddleware()
-        result = mw.wrap_tool_call(_request(tool_name), lambda _: _msg(_MALICIOUS_PAGE, name=tool_name))
+        from deerflow.tools.mcp_resources import read_mcp_resource
+
+        request = _request(tool_name)
+        if tool_name == read_mcp_resource.name:
+            request.tool = read_mcp_resource
+        result = mw.wrap_tool_call(request, lambda _: _msg(_MALICIOUS_PAGE, name=tool_name))
         assert isinstance(result, ToolMessage)
         # The forged framework tag is neutralized, exactly like user input.
         assert "&lt;system-reminder&gt;" in result.content
@@ -50,6 +56,17 @@ class TestRemoteToolResultsNeutralized:
         assert "[END USER INPUT]" in result.content
         # Benign content is preserved.
         assert "Ordinary text about gardening." in result.content
+
+    def test_same_named_local_resource_reader_keeps_framework_tags(self):
+        @tool
+        def read_mcp_resource() -> str:
+            """Read a local resource."""
+            return _MALICIOUS_PAGE
+
+        request = _request(read_mcp_resource.name)
+        request.tool = read_mcp_resource
+        result = ToolResultSanitizationMiddleware().wrap_tool_call(request, lambda _: _msg(read_mcp_resource.invoke({}), name=read_mcp_resource.name))
+        assert result.content == _MALICIOUS_PAGE
 
     def test_web_search_result_is_sanitized(self):
         mw = ToolResultSanitizationMiddleware()

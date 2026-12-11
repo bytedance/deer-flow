@@ -907,6 +907,13 @@ def _make_session_pool_tool(
         if tool_call_timeout:
             call_kwargs["read_timeout_seconds"] = timedelta(seconds=tool_call_timeout)
 
+        resource_run = None
+        resource_session = None
+        if resource_links_eligible and deerflow_runtime is not None and is_stdio and binding is not None and effective_domain == "deployment" and stdio_user_id is None and not tool_interceptors:
+            resource_run = get_mcp_resource_run(deerflow_runtime.context)
+            if resource_run is not None:
+                resource_session = resource_run.track_source_session(runtime=deerflow_runtime, scope_key=scope_key, source_tool=bound_tool[0], session=session, pool=pool, binding=binding)
+
         if tool_interceptors:
             from langchain_mcp_adapters.interceptors import MCPToolCallRequest
 
@@ -951,6 +958,9 @@ def _make_session_pool_tool(
                 **domain_kwargs,
             )
 
+        # Capture the native result's revision before either conversion step
+        # yields. A newer call can replace the same URI during conversion.
+        resource_revision = resource_session.revision if resource_session is not None else None
         # The after-call snapshot diff correlates generated filenames in text,
         # including the structured-result fallback. Both the diff and path resolution
         # inside _convert_call_tool_result touch the filesystem, so run them off
@@ -958,20 +968,7 @@ def _make_session_pool_tool(
         changed_files: list[Path] | None = None
         if is_stdio and before_files is not None and _result_has_text_content(call_tool_result):
             changed_files = await asyncio.to_thread(_changed_workspace_files, source_base_dir, before_files)
-        resource_run = None
-        if (
-            resource_links_eligible
-            and deerflow_runtime is not None
-            and is_stdio
-            and binding is not None
-            and effective_domain == "deployment"
-            and stdio_user_id is None
-            and not tool_interceptors
-            and isinstance(call_tool_result, CallToolResult)
-            and not call_tool_result.isError
-        ):
-            resource_run = get_mcp_resource_run(deerflow_runtime.context)
-        link_placeholders: list[tuple[int, AnyUrl]] | None = [] if resource_run is not None else None
+        link_placeholders: list[tuple[int, AnyUrl]] | None = [] if resource_session is not None and isinstance(call_tool_result, CallToolResult) and not call_tool_result.isError else None
         converted = await asyncio.to_thread(
             _convert_call_tool_result,
             call_tool_result,
@@ -981,16 +978,16 @@ def _make_session_pool_tool(
             changed_files=changed_files,
             link_placeholders=link_placeholders,
         )
-        if resource_run is not None and link_placeholders:
+        if resource_run is not None and resource_session is not None and resource_revision is not None and link_placeholders:
             resource_run.annotate(
                 converted[0],
                 link_placeholders,
                 runtime=deerflow_runtime,
-                scope_key=scope_key,
-                source_tool=bound_tool[0],
                 session=session,
                 pool=pool,
                 binding=binding,
+                resource_session=resource_session,
+                revision=resource_revision,
                 tool_timeout=tool_call_timeout,
             )
         return converted

@@ -917,6 +917,7 @@ tools:
   #   use: deerflow.tools.conversation:read_conversation
 
   # Read native text resource links from deployment stdio MCP tools in this run.
+  # Tool approval, if enabled, must allow the source tool and reader to run directly.
   # - name: read_mcp_resource
   #   group: mcp
   #   use: deerflow.tools.mcp_resources:read_mcp_resource

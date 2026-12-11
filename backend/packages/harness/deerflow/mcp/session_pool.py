@@ -52,11 +52,12 @@ from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
+from weakref import WeakKeyDictionary
 
 import anyio
 from mcp import ClientSession
 from mcp.shared.exceptions import McpError
-from mcp.types import CONNECTION_CLOSED, ReadResourceResult
+from mcp.types import CONNECTION_CLOSED, CallToolResult, ReadResourceResult, ResourceLink
 from pydantic import AnyUrl
 
 from deerflow.mcp_scope import mcp_scope_belongs_to_thread
@@ -114,6 +115,48 @@ class StaleMCPBindingError(RuntimeError):
 
 class StaleMCPSessionError(RuntimeError):
     """The session that issued a call is no longer available."""
+
+
+class MCPResourceSession:
+    """Track native links in wire order on a session with an active reader."""
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.revision = 0
+        self.closed = False
+        self.uncertain = False
+        self._links: OrderedDict[str, int] = OrderedDict()
+
+    def close(self) -> None:
+        self.closed = True
+        self._links.clear()
+
+    def owns_link(self, uri: AnyUrl, revision: int) -> bool:
+        return self._links.get(str(uri)) == revision
+
+    async def call_tool[T](self, invoke: Callable[[], Awaitable[T]]) -> T:
+        async with self.lock:
+            try:
+                result = await invoke()
+            except BaseException:
+                # The server may still be executing an interrupted request.
+                self._links.clear()
+                self.uncertain = True
+                raise
+            if self.closed or self.uncertain:
+                return result
+            self.revision += 1
+            if not isinstance(result, CallToolResult) or result.isError:
+                self._links.clear()
+                return result
+            for item in result.content:
+                if isinstance(item, ResourceLink):
+                    uri = str(item.uri)
+                    self._links[uri] = self.revision
+                    self._links.move_to_end(uri)
+                    if len(self._links) > 64:
+                        self._links.popitem(last=False)
+            return result
 
 
 _MCP_CLOSED_STREAM_ERRORS = (
@@ -231,8 +274,10 @@ async def _call_pooled_session[T](
     binding: ServerBinding | None = None,
 ) -> T:
     binding_kwargs = {"binding": binding} if binding is not None else {}
-    with pool._session_call(server_name, scope_key, session, domain=domain, **binding_kwargs):
+    with pool._session_call(server_name, scope_key, session, domain=domain, **binding_kwargs) as resources:
         try:
+            if binding is None and isinstance(resources, MCPResourceSession):
+                return await resources.call_tool(invoke)
             return await invoke()
         except Exception as error:
             if _is_mcp_transport_disconnect(error):
@@ -286,6 +331,7 @@ class MCPSessionPool:
         # Counts follow owner identity, not the reusable server/scope key.
         # Explicit retirement may detach an owner while its calls unwind.
         self._active_calls: dict[asyncio.Task[Any], int] = {}
+        self._resource_sessions: WeakKeyDictionary[asyncio.Task[Any], MCPResourceSession] = WeakKeyDictionary()
         # Strong references to detached teardown reaper tasks. The event loop
         # only keeps weak references to tasks, so an unheld reaper — and with
         # it the owner it is awaiting, mid-__aexit__ — could be
@@ -450,6 +496,25 @@ class MCPSessionPool:
     # Session owner task
     # ------------------------------------------------------------------
 
+    def track_resource_session(self, binding: ServerBinding, scope_key: str, session: ClientSession) -> MCPResourceSession | None:
+        key = (binding.server_name, scope_key, asyncio.get_running_loop(), binding.domain)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None or entry[0] is not session or entry[2].done():
+                return None
+            owner = entry[2]
+            resources = self._resource_sessions.get(owner)
+            if resources is not None and resources.uncertain:
+                return None
+            if resources is not None and not resources.closed:
+                return resources
+            # Calls admitted before tracking cannot be put in wire order.
+            if self._active_calls.get(owner):
+                return None
+            resources = MCPResourceSession()
+            self._resource_sessions[owner] = resources
+            return resources
+
     @contextmanager
     def _session_call(
         self,
@@ -459,7 +524,7 @@ class MCPSessionPool:
         *,
         domain: MCPPoolDomain,
         binding: ServerBinding | None = None,
-    ) -> Iterator[None]:
+    ) -> Iterator[MCPResourceSession | None]:
         """Protect a tool call from capacity eviction, but not explicit close."""
         key = (server_name, scope_key, asyncio.get_running_loop(), domain)
         with self._lock:
@@ -470,8 +535,9 @@ class MCPSessionPool:
                 raise StaleMCPSessionError(f"MCP session for '{server_name}' is no longer pooled; acquire a new session")
             owner = entry[2]
             self._active_calls[owner] = self._active_calls.get(owner, 0) + 1
+            resources = self._resource_sessions.get(owner)
         try:
-            yield
+            yield resources if resources is not None and not resources.closed else None
         finally:
             with self._lock:
                 remaining = self._active_calls[owner] - 1

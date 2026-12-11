@@ -1,14 +1,16 @@
 """MCP resource links must reach the persistent artifact registry through the graph."""
 
+import asyncio
 import json
+import threading
 from contextlib import asynccontextmanager
 from copy import deepcopy
 
 import pytest
 import pytest_asyncio
-from _agent_e2e_helpers import build_single_tool_call_model
+from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
 from langchain.agents import create_agent
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_mcp_adapters.tools import load_mcp_tools
 from mcp.types import CallToolResult, ListToolsResult, ResourceLink, TextContent, Tool
 from support.mcp_resource_server import resource_call, resource_handles, tool_text
@@ -163,11 +165,12 @@ async def test_resource_reads_use_the_issuing_stdio_session(resource_servers, re
     (alpha_handle,) = resource_handles(alpha)
     (beta_handle,) = resource_handles(beta)
     assert alpha_handle != beta_handle
-    assert resource_handles(repeat) == [alpha_handle]
+    (repeat_handle,) = resource_handles(repeat)
+    assert repeat_handle != alpha_handle
     assert alpha.artifact["resource_links"][0]["uri"] == beta.artifact["resource_links"][0]["uri"] == "docs://shared/plain"
     assert all(row[2] == "tools/call" for row in _requests(log))
 
-    for name, handle in (("alpha", alpha_handle), ("beta", beta_handle)):
+    for name, handle in (("alpha", repeat_handle), ("beta", beta_handle)):
         result = await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle})
         assert result.content == f"{name} body: plain"
     assert [(name, method) for name, _, method, _ in _requests(log)] == [
@@ -179,6 +182,110 @@ async def test_resource_reads_use_the_issuing_stdio_session(resource_servers, re
     ]
     for name in ("alpha", "beta"):
         assert len({pid for server, pid, _, _ in _requests(log) if server == name}) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("can_issue_replacement_handle", [False, True])
+async def test_resource_reused_by_another_tool_invalidates_prior_source(resource_servers, resource_context, can_issue_replacement_handle):
+    from langchain_core.tools import ToolException
+
+    tools, log, _ = resource_servers
+    first = await resource_call(tools, resource_context, "alpha_find", {"mode": "plain"})
+    latest = await resource_call(tools, resource_context, "alpha_replace", {"mode": "restricted"}, reader_enabled=can_issue_replacement_handle)
+    (first_handle,) = resource_handles(first)
+    with pytest.raises(ToolException, match="fresh link"):
+        await resource_call(tools, resource_context, "read_mcp_resource", {"handle": first_handle})
+    expected_requests = [("tools/call", "plain"), ("tools/call", "restricted")]
+    if can_issue_replacement_handle:
+        (latest_handle,) = resource_handles(latest)
+        result = await resource_call(tools, resource_context, "read_mcp_resource", {"handle": latest_handle})
+        assert result.content == "alpha body: restricted"
+        expected_requests.append(("resources/read", "docs://shared/plain"))
+    else:
+        assert not resource_handles(latest)
+    assert [(row[2], row[3]) for row in _requests(log)] == expected_requests
+
+
+@pytest.mark.asyncio
+async def test_resource_source_is_bound_before_async_conversion(resource_servers, resource_context, monkeypatch):
+    from deerflow.mcp import tools as mcp_tools
+
+    tools, log, _ = resource_servers
+    old_result_ready = asyncio.Event()
+    release_old_result = threading.Event()
+    loop = asyncio.get_running_loop()
+    original_convert = mcp_tools._convert_call_tool_result
+
+    def convert(result, **kwargs):
+        if any(isinstance(block, TextContent) and block.text == "first result" for block in result.content):
+            loop.call_soon_threadsafe(old_result_ready.set)
+            assert release_old_result.wait(timeout=10)
+        return original_convert(result, **kwargs)
+
+    monkeypatch.setattr(mcp_tools, "_convert_call_tool_result", convert)
+    first = asyncio.create_task(resource_call(tools, resource_context, "alpha_find", {"mode": "first"}))
+    try:
+        await asyncio.wait_for(old_result_ready.wait(), timeout=10)
+        latest = await resource_call(tools, resource_context, "alpha_find", {"mode": "restricted"})
+    finally:
+        release_old_result.set()
+        older_result = await first
+    assert not resource_handles(older_result)
+    (latest_handle,) = resource_handles(latest)
+    result = await resource_call(tools, resource_context, "read_mcp_resource", {"handle": latest_handle})
+    assert result.content == "alpha body: restricted"
+    assert [row[2] for row in _requests(log)] == ["tools/call", "tools/call", "resources/read"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("require_reader_approval", [False, True])
+async def test_lead_agent_only_issues_handles_for_direct_resource_reads(resource_servers, resource_context, require_reader_approval, monkeypatch):
+    from deerflow.agents.lead_agent import agent
+    from deerflow.config.app_config import AppConfig, get_app_config
+    from deerflow.config.hitl_approval_config import HitlApprovalConfig
+    from deerflow.config.model_config import ModelConfig
+
+    _, log, _ = resource_servers
+    fixture_config = get_app_config()
+    app_config = AppConfig(
+        models=[ModelConfig(name="fixture", model="fixture", use="langchain_openai:ChatOpenAI")],
+        sandbox=fixture_config.sandbox,
+        tools=fixture_config.tools,
+        hitl_approval=HitlApprovalConfig(
+            enabled=True,
+            allow_tools=["alpha_find"] if require_reader_approval else ["alpha_find", "read_mcp_resource"],
+            always_ask_tools=["read_mcp_resource"] if require_reader_approval else [],
+        ),
+    )
+    monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda **_: app_config)
+
+    class ResourceModel(FakeToolCallingModel):
+        async def _agenerate(self, messages, **kwargs):
+            results = [message for message in messages if isinstance(message, ToolMessage)]
+            if not results:
+                call = {"name": "alpha_find", "args": {"mode": "plain"}, "id": "find-call"}
+                self.responses = [AIMessage(content="", tool_calls=[call])]
+            elif results[-1].name == "alpha_find" and (handles := resource_handles(results[-1])):
+                call = {"name": "read_mcp_resource", "args": {"handle": handles[0]}, "id": "read-call"}
+                self.responses = [AIMessage(content="", tool_calls=[call])]
+            else:
+                self.responses = [AIMessage(content="done")]
+            return await super()._agenerate(messages, **kwargs)
+
+    monkeypatch.setattr(agent, "create_chat_model", lambda **_: ResourceModel(responses=[]))
+    config = {"configurable": {"thread_id": resource_context["thread_id"]}, "context": resource_context}
+    graph = (await asyncio.to_thread(agent.assemble_lead_agent, config, app_config=app_config)).graph
+    result = await graph.ainvoke({"messages": [("user", "Find and read the document")]}, config=config, context=resource_context)
+    assert "__interrupt__" not in result
+    messages = [message for message in result["messages"] if isinstance(message, ToolMessage)]
+    assert bool(resource_handles(messages[0])) is not require_reader_approval
+    if require_reader_approval:
+        assert [message.name for message in messages] == ["alpha_find"]
+        assert [row[2] for row in _requests(log)] == ["tools/call"]
+    else:
+        assert [message.name for message in messages] == ["alpha_find", "read_mcp_resource"]
+        assert messages[-1].content == "alpha body: plain"
+        assert [row[2] for row in _requests(log)] == ["tools/call", "resources/read"]
 
 
 @pytest.mark.asyncio
@@ -220,8 +327,10 @@ async def test_resource_reader_rechecks_source_authorization_and_run_scope(resou
     from langchain_core.tools import ToolException
 
     from deerflow.guardrails.middleware import GuardrailMiddleware
-    from deerflow.guardrails.provider import GuardrailDecision
+    from deerflow.guardrails.provider import GuardrailDecision, GuardrailReason
     from deerflow.mcp.resources import MCP_RESOURCE_RUN_CONTEXT_KEY, McpResourceRun
+    from deerflow.runtime.events.store.memory import MemoryRunEventStore
+    from deerflow.runtime.journal import RunJournal
 
     calls = []
     revoked = False
@@ -229,18 +338,33 @@ async def test_resource_reader_rechecks_source_authorization_and_run_scope(resou
     class Provider:
         async def aevaluate(self, request):
             calls.append(request)
-            return GuardrailDecision(allow=not (revoked and request.tool_input.get("mode") == "restricted"))
+            if revoked and request.tool_input.get("mode") == "restricted":
+                return GuardrailDecision(allow=False, policy_id="typesafe", reasons=[GuardrailReason(code="source.revoked", message="Source access revoked")])
+            return GuardrailDecision(allow=True)
+
+    store = MemoryRunEventStore()
+    journal = RunJournal("run", "thread", store)
+    resource_context["__run_journal"] = journal
 
     tools, log, _ = resource_servers
     guards = (GuardrailMiddleware(Provider()),)
-    link = await resource_call(tools, resource_context, "alpha_find", {"mode": "plain"}, guards=guards)
-    (handle,) = resource_handles(link)
     restricted = await resource_call(tools, resource_context, "alpha_find", {"mode": "restricted"}, guards=guards)
-    assert resource_handles(restricted) == [handle]
+    (handle,) = resource_handles(restricted)
     revoked = True
     with pytest.raises(ToolException, match="authorization was denied"):
         await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle}, guards=guards)
-    _, source_call, reader_call, recheck = calls
+    source_call, reader_call, recheck = calls
+    await journal.close()
+    (event,) = await store.list_events("thread", "run", event_types={"middleware:guardrail"})
+    assert event["content"]["action"] == "deny_tool_call"
+    changes = event["content"]["changes"]
+    assert changes["source_tool_call_id"] == source_call.tool_call_id
+    assert changes["tool_call_id"] == reader_call.tool_call_id
+    assert changes["tool_name"] == reader_call.tool_name
+    assert changes["source_tool_name"] == source_call.tool_name
+    assert changes["policy_id"] == "typesafe"
+    assert changes["reason_codes"] == ["source.revoked"]
+    assert not changes["allow"]
     assert reader_call.tool_name == "read_mcp_resource"
     assert recheck.tool_identity is source_call.tool_identity
     assert recheck.tool_input == source_call.tool_input == {"mode": "restricted"}
@@ -265,7 +389,7 @@ async def test_resource_reader_rechecks_source_authorization_and_run_scope(resou
     resource_context[MCP_RESOURCE_RUN_CONTEXT_KEY].close()
     with pytest.raises(ToolException, match="unavailable"):
         await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle})
-    assert [row[2] for row in _requests(log)] == ["tools/call", "tools/call"]
+    assert [row[2] for row in _requests(log)] == ["tools/call"]
 
 
 @pytest.mark.asyncio

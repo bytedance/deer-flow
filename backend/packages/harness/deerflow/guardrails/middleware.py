@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import override
 
@@ -138,6 +139,7 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
         *,
         action: str,
         provider_error: bool,
+        source: GuardrailRequest | None = None,
     ) -> None:
         """Persist a security-relevant guardrail decision to RunJournal.
 
@@ -168,6 +170,8 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
             "fail_closed": self.fail_closed,
             "provider_error": provider_error,
         }
+        if source is not None:
+            changes.update(source_tool_name=source.tool_name, source_tool_call_id=source.tool_call_id)
 
         try:
             journal.record_middleware(
@@ -179,6 +183,31 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
             )
         except Exception:  # noqa: BLE001
             logger.warning("Failed to record middleware:guardrail event", exc_info=True)
+
+    async def recheck_source(self, source: GuardrailRequest, context: dict, *, tool_name: str, tool_call_id: str | None) -> bool:
+        """Evaluate the original source and attribute any denial to the dependent tool call."""
+        provider_error = False
+        try:
+            decision = await self.provider.aevaluate(source)
+            if not isinstance(decision, GuardrailDecision) or not isinstance(decision.allow, bool):
+                raise TypeError("Invalid guardrail decision")
+        except GraphBubbleUp:
+            raise
+        except Exception as error:
+            logger.warning("Could not recheck source authorization (%s)", type(error).__name__)
+            provider_error = True
+            decision = GuardrailDecision(allow=False, reasons=[GuardrailReason(code="oap.evaluator_error", message="guardrail source recheck error (fail-closed)")])
+        if decision.allow:
+            return True
+        self._record_guardrail_event(
+            context,
+            replace(source, tool_name=tool_name, tool_call_id=tool_call_id),
+            decision,
+            action="deny_tool_call",
+            provider_error=provider_error,
+            source=source,
+        )
+        return False
 
     @override
     def wrap_tool_call(

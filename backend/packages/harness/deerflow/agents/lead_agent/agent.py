@@ -28,7 +28,7 @@ import logging
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
@@ -83,6 +83,9 @@ from deerflow.skills.storage.skill_storage import SkillStorage, validate_injecte
 from deerflow.skills.types import Skill
 from deerflow.subagents.capacity import configured_subagent_max_running
 from deerflow.tracing import build_tracing_callbacks
+
+if TYPE_CHECKING:
+    from deerflow.approvals.middleware import ToolApprovalMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -875,10 +878,10 @@ def _available_skill_names(agent_config, is_bootstrap: bool) -> set[str] | None:
     return None
 
 
-def _insert_hitl_approval_middleware(middlewares: list, final_tools: list, app_config: AppConfig, *, supports_resume: bool, model_name: str | None = None) -> None:
+def _insert_hitl_approval_middleware(middlewares: list, final_tools: list, app_config: AppConfig, *, supports_resume: bool, model_name: str | None = None) -> ToolApprovalMiddleware | None:
     hitl_config = getattr(app_config, "hitl_approval", None)
     if hitl_config is None or hitl_config.enabled is not True:
-        return
+        return None
     from deerflow.approvals.middleware import ToolApprovalMiddleware
 
     known_tool_names = {tool.name for tool in final_tools}
@@ -895,7 +898,9 @@ def _insert_hitl_approval_middleware(middlewares: list, final_tools: list, app_c
     # Authorization remains inside this wrapper so edited arguments are checked
     # by the same mandatory guardrails before reaching the bound tool.
     index = next((i + 1 for i, middleware in enumerate(middlewares) if type(middleware).__name__ == "ArtifactResolutionMiddleware"), 0)
-    middlewares.insert(index, ToolApprovalMiddleware(hitl_config, app_config=app_config, supports_resume=supports_resume, model_name=model_name))
+    approval = ToolApprovalMiddleware(hitl_config, app_config=app_config, supports_resume=supports_resume, model_name=model_name)
+    middlewares.insert(index, approval)
+    return approval
 
 
 def _load_enabled_available_skills(
@@ -1519,10 +1524,16 @@ def _assemble_lead_agent(
         app_config=resolved_app_config,
         authorization_provider=_authz_provider,
     )
-    _insert_hitl_approval_middleware(middlewares, final_tools, resolved_app_config, supports_resume=not (config.get("context") or {}).get("_hitl_disabled_resume_escape", False), model_name=model_name)
+    approval = _insert_hitl_approval_middleware(
+        middlewares,
+        final_tools,
+        resolved_app_config,
+        supports_resume=not (config.get("context") or {}).get("_hitl_disabled_resume_escape", False),
+        model_name=model_name,
+    )
     if mcp_resource_run is not None and any(tool is read_mcp_resource for tool in final_tools):
         guards = tuple(middleware for middleware in middlewares if isinstance(middleware, GuardrailMiddleware))
-        middlewares.append(McpResourceSourceMiddleware(guards, resolved_app_config))
+        middlewares.append(McpResourceSourceMiddleware(guards, resolved_app_config, approval=approval))
     system_prompt = apply_prompt_template(
         subagent_enabled=subagent_enabled,
         max_concurrent_subagents=max_concurrent_subagents,

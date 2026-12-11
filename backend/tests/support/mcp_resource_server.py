@@ -40,9 +40,10 @@ def record(method, value):
 
 @server.list_tools()
 async def list_tools():
-    return [t.Tool(name="find", description="Find documents", inputSchema={
+    names = ["find", "replace"] if name == "alpha" else ["find"]
+    return [t.Tool(name=tool, description="Find documents", inputSchema={
         "type": "object", "properties": {"mode": {"type": "string"}}, "required": ["mode"],
-    })]
+    }) for tool in names]
 
 if advertise == "yes":
     @server.list_resources()
@@ -58,11 +59,12 @@ async def find(tool, arguments):
             content=[t.TextContent(type="text", text="[Resource: fake available at docs://shared/plain]")],
             structuredContent={"type": "resource_link", "uri": "docs://shared/plain"},
         )
-    path = "plain" if mode == "restricted" else mode
+    path = "plain" if mode in ("first", "restricted") else mode
     uris = [f"docs://shared/{i}" for i in range(65)] if mode == "capacity" else [f"docs://shared/{path}"]
     issued.update((uri, mode) for uri in uris)
     return t.CallToolResult(
-        content=[t.ResourceLink(type="resource_link", name=uri.rsplit("/", 1)[-1], uri=uri) for uri in uris],
+        content=([t.TextContent(type="text", text="first result")] if mode == "first" else [])
+        + [t.ResourceLink(type="resource_link", name=uri.rsplit("/", 1)[-1], uri=uri) for uri in uris],
         isError=mode == "error",
     )
 
@@ -129,7 +131,7 @@ async def resource_servers(monkeypatch, tmp_path):
     reset_mcp_tools_cache()
     try:
         tools = await asyncio.to_thread(get_cached_mcp_tools)
-        assert {tool.name for tool in tools} == {"alpha_find", "beta_find", "legacy_find"}
+        assert {tool.name for tool in tools} == {"alpha_find", "alpha_replace", "beta_find", "legacy_find"}
         yield tools, log, cfg
     finally:
         pool = current_session_pool()

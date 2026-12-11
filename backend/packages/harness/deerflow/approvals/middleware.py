@@ -102,6 +102,31 @@ class ToolApprovalMiddleware(AgentMiddleware):
     async def aafter_model(self, state, runtime):
         return self.after_model(state, runtime)
 
+    def _direct_decision(self, tool, context: dict, mode: str, *, descriptor: dict | None = None) -> dict | None:
+        """Return a decision that needs neither an operation review nor an existing grant."""
+        name = tool.name
+        if name in self.policy.deny_tools:
+            return {"outcome": "deny", "reason": "The deployment policy denies this tool."}
+        if name in self.policy.always_ask_tools:
+            return {"outcome": "ask", "grant_allowed": False}
+        if mode == "ask" and self.policy.non_interactive == "allow" and self.supports_resume and not context.get("is_subagent"):
+            interactive = resolve_run_interaction_policy({"context": context}).allows_clarification
+            if not interactive or origin_kind_of(get_config().get("metadata") or {}) is not None:
+                return {"outcome": "allow", "reason": "The operator explicitly allows unattended operations."}
+        if mode == "full" or name in self.policy.allow_tools:
+            return {"outcome": "allow", "reason": "Allowed by the selected permission mode or operator rule."}
+        if name not in self.policy.tools and is_routine_tool(descriptor if descriptor is not None else tool_descriptor(tool), tool):
+            return {"outcome": "allow", "reason": "Trusted host read or navigation tool."}
+        if not self.policy.review_unknown_tools and name not in self.policy.tools:
+            return {"outcome": "allow", "reason": "The operator limits review to explicitly selected tools."}
+        return None
+
+    def allows_without_review(self, tool, context: dict) -> bool:
+        bridge = context.get(APPROVAL_RUNTIME_KEY)
+        mode = bridge.mode if bridge is not None else resolve_mode(self.policy, context)
+        decision = self._direct_decision(tool, context, mode)
+        return decision is not None and decision["outcome"] == "allow"
+
     async def _prepare(self, request) -> dict:
         context = _context(request)
         bridge = context.get(APPROVAL_RUNTIME_KEY)
@@ -124,26 +149,14 @@ class ToolApprovalMiddleware(AgentMiddleware):
             "outcome": "ask",
             "reason": "Human approval is required for this operation.",
         }
-        name = request.tool_call["name"]
         last_ai = next((message for message in reversed(request.state.get("messages", [])) if isinstance(message, AIMessage)), None)
         calls = last_ai.tool_calls if last_ai is not None else [request.tool_call]
         ids = [call.get("id") for call in calls]
         if (self.policy.max_actions and len(calls) > self.policy.max_actions) or len(ids) != len(set(ids)):
             return {**plan, "outcome": "deny", "reason": "Too many tool calls or duplicate tool-call identities in this turn."}
-        if name in self.policy.deny_tools:
-            return {**plan, "outcome": "deny", "reason": "The deployment policy denies this tool."}
-        if name in self.policy.always_ask_tools:
-            return {**plan, "grant_allowed": False}
-        if mode == "ask" and self.policy.non_interactive == "allow" and self.supports_resume and not context.get("is_subagent"):
-            interactive = resolve_run_interaction_policy({"context": context}).allows_clarification
-            if not interactive or origin_kind_of(get_config().get("metadata") or {}) is not None:
-                return {**plan, "outcome": "allow", "reason": "The operator explicitly allows unattended operations."}
-        if mode == "full" or name in self.policy.allow_tools:
-            return {**plan, "outcome": "allow", "reason": "Allowed by the selected permission mode or operator rule."}
-        if name not in self.policy.tools and is_routine_tool(descriptor, request.tool):
-            return {**plan, "outcome": "allow", "reason": "Trusted host read or navigation tool."}
-        if not self.policy.review_unknown_tools and name not in self.policy.tools:
-            return {**plan, "outcome": "allow", "reason": "The operator limits review to explicitly selected tools."}
+        direct = self._direct_decision(request.tool, context, mode, descriptor=descriptor)
+        if direct is not None:
+            return {**plan, **direct}
         if bridge is not None and await bridge.has_grant(fingerprint):
             return {**plan, "outcome": "allow", "basis": "thread_grant", "reason": "Exact operation approved for this thread."}
         if mode == "auto":
