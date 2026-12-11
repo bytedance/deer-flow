@@ -8,15 +8,26 @@ error strings for an inverted range or a start beyond EOF (instead of an
 empty/garbage slice).
 """
 
+import json
+import re
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.graph import START, StateGraph
+from langgraph.prebuilt import ToolNode
 
+from deerflow.agents.thread_state import ThreadState
+from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.sandbox.local.local_sandbox import LocalSandbox
+from deerflow.sandbox.read_failure import ReadFailureText
+from deerflow.sandbox.read_file_contract import READ_FILE_EMPTY
 from deerflow.sandbox.tools import read_file_tool
 
 _FIVE_LINES = "line1\nline2\nline3\nline4\nline5"
+type _AsyncReadFixture = tuple[Callable[..., Awaitable[ToolMessage]], SandboxConfig, LocalSandbox]
 
 
 def _local_runtime(tmp_path: Path) -> SimpleNamespace:
@@ -247,3 +258,125 @@ def test_model_range_labels_genuine_error_prefixed_content_on_a_marking_provider
     result = read_file_tool.func(runtime=runtime, path="/mnt/user-data/uploads/five.txt", start_line=1, end_line=2)
 
     assert result.content == ("Source lines (for exact edits, copy the text after the first ' | '):\n1 | Error: timeout\n2 | retry after 60s")
+
+
+@pytest.fixture
+def async_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _AsyncReadFixture:
+    runtime = _local_runtime(tmp_path)
+    sandbox = LocalSandbox("local:t1")
+    provider = SimpleNamespace(get=lambda _: sandbox, get_scoped=lambda *args, **kwargs: sandbox)
+    monkeypatch.setattr("deerflow.sandbox.tools.get_sandbox_provider", lambda: provider)
+    config = SimpleNamespace(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"), authorization=None)
+    monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda: config)
+    graph = StateGraph(ThreadState).add_node("tools", ToolNode([read_file_tool])).add_edge(START, "tools").compile()
+
+    async def read(*, filename: str = "source.txt", **bounds: int) -> ToolMessage:
+        args = {"path": f"/mnt/user-data/uploads/{filename}", **bounds}
+        call = AIMessage(content="", tool_calls=[{"name": "read_file", "args": args, "id": "read-page"}])
+        result = await graph.ainvoke({**runtime.state, "messages": [call]}, {"configurable": {"thread_id": "t1"}})
+        message = result["messages"][-1]
+        assert isinstance(message, ToolMessage)
+        return message
+
+    return read, config.sandbox, sandbox
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_crlf_lines", [False, True], ids=["single-line-json", "crlf-middle-line"])
+async def test_async_read_resumes_long_line_until_the_original_text_is_reassembled(tmp_path: Path, async_read: _AsyncReadFixture, with_crlf_lines: bool) -> None:
+    read, config, _ = async_read
+    line = json.dumps({"items": [f"{i:05d} 中文🙂" for i in range(25_000)], "unique_tail": "end-of-source"}, ensure_ascii=False)
+    assert len(line) > 300_000
+    prefix, suffix = ("before\r\n", "\r\nafter\r\n") if with_crlf_lines else ("", "")
+    (tmp_path / "uploads" / "source.txt").write_bytes((prefix + line + suffix).encode())
+    line_number = 2 if with_crlf_lines else 1
+    result = await read()
+    column = 1
+    chunks = []
+    for page in range(10):
+        assert result.status == "success"
+        assert len(result.content) <= config.read_file_output_max_chars == 50_000
+        body, separator, marker = result.content.rpartition("\n... [truncated:")
+        if not separator:
+            assert result.additional_kwargs["deerflow_tool_meta"]["status"] == "success"
+            chunks.append(result.content)
+            break
+        assert result.additional_kwargs["deerflow_tool_meta"]["status"] == "partial_success"
+        if page == 0 and with_crlf_lines:
+            assert body.startswith(prefix)
+            body = body.removeprefix(prefix)
+            assert "After finishing this line, continue with start_line=3" in marker
+        else:
+            assert "After finishing this line" not in marker
+        continuation = re.search(r"start_line=(\d+), end_line=(\d+), start_column=(\d+)", marker)
+        assert continuation is not None
+        start, end, next_column = map(int, continuation.groups())
+        assert start == end == line_number
+        assert next_column == column + len(body) > column
+        chunks.append(body)
+        column = next_column
+        result = await read(start_line=start, end_line=end, start_column=column)
+    else:
+        pytest.fail("column pagination did not finish")
+
+    assert len(chunks) >= 6
+    assert "end-of-source" in chunks[-1]
+    assert "".join(chunks) == line
+    if with_crlf_lines:
+        assert (await read(start_line=3)).content.endswith("\n3 | after")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bounds", "error"),
+    [
+        ({"start_column": 1}, "explicit"),
+        ({"start_line": 1, "start_column": 2}, "explicit"),
+        ({"end_line": 1, "start_column": 2}, "explicit"),
+        ({"start_line": 1, "end_line": 2, "start_column": 2}, "equal"),
+        ({"start_line": 1, "end_line": 1, "start_column": 0}, "start_column must be >= 1"),
+        ({"start_line": 1, "end_line": 1, "start_column": 4}, "start_column exceeds line length"),
+        ({"start_line": 2, "end_line": 2, "start_column": 2}, "start_column exceeds line length"),
+        ({"start_line": 4, "end_line": 4, "start_column": 2}, "start_line exceeds file length"),
+    ],
+)
+async def test_async_read_reports_invalid_column_requests_as_errors(tmp_path: Path, async_read: _AsyncReadFixture, bounds: dict[str, int], error: str) -> None:
+    read, _, _ = async_read
+    (tmp_path / "uploads" / "source.txt").write_bytes("中🙂x\r\n\r\nz\r\n".encode())
+
+    result = await read(**bounds)
+
+    assert result.status == "error"
+    assert result.additional_kwargs["deerflow_tool_meta"]["status"] == "error"
+    assert error in result.content
+
+
+@pytest.mark.asyncio
+async def test_async_read_column_one_keeps_line_display_and_empty_result(tmp_path: Path, async_read: _AsyncReadFixture) -> None:
+    read, config, _ = async_read
+    (tmp_path / "uploads" / "source.txt").write_bytes("中🙂x\r\n\r\n".encode())
+    config.read_file_output_max_chars = 0
+
+    whole = await read(start_line=1, end_line=1)
+    assert whole.content.endswith("\n1 | 中🙂x")
+    assert (await read(start_line=1, end_line=1, start_column=1)).content == whole.content
+    assert (await read(start_line=1, end_line=1, start_column=2)).content == "🙂x"
+    assert (await read(start_line=1, end_line=1, start_column=3)).content == "x"
+    assert (await read(start_line=2, end_line=2, start_column=1)).content == READ_FILE_EMPTY
+
+
+@pytest.mark.asyncio
+async def test_async_read_column_preserves_file_and_provider_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, async_read: _AsyncReadFixture) -> None:
+    read, _, sandbox = async_read
+    (tmp_path / "uploads" / "binary.txt").write_bytes(b"\xff")
+    bounds = {"start_line": 1, "end_line": 1, "start_column": 2}
+
+    missing = await read(**bounds)
+    binary = await read(filename="binary.txt", **bounds)
+    monkeypatch.setattr(sandbox, "read_file", lambda *args, **kwargs: ReadFailureText("Error: provider read failed"))
+    failed = await read(**bounds)
+
+    assert all(result.status == "error" for result in (missing, binary, failed))
+    assert missing.additional_kwargs["deerflow_tool_meta"]["error_type"] == "not_found"
+    assert "binary file" in binary.content
+    assert failed.content == "Error: provider read failed"
