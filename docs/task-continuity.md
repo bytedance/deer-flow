@@ -50,8 +50,11 @@ The standard lead-agent builders (including custom-agent bootstrap) and
   to user messages about replica counts; use `history_read` to verify the source.
   Filtering does not change ranking or guarantee retrieval of the latest message.
   A matching role does not establish truth or grant current authorization.
-- `history_read`: read the exact source ID in 4,000-character pages. Results mark
-  truncation and provide `next_offset` while more stored text remains.
+- `history_read`: read an exact source ID from a Unicode character offset.
+  The optional integer `limit` sets the page size from 1 to 4,000 characters
+  and defaults to 4,000. Clients that serialize integers as decimal strings
+  can also pass values such as `"200"`. Follow `next_offset` to read the next page.
+  The `truncated` flag describes the stored source, independently of page size.
 
 ### Search order
 
