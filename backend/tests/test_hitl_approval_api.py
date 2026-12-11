@@ -317,8 +317,11 @@ def test_checkpointed_approval_survives_gateway_restart(isolated_app):
         with TestClient(isolated_app) as client:
             csrf = _register_user(client)
             tid = _create_thread(client, csrf)
-            _run(client, csrf, tid, _run_body(input={"messages": [{"role": "user", "content": "write"}]}))
+            run = _run(client, csrf, tid, _run_body(input={"messages": [{"role": "user", "content": "write"}]}))
+            assert run.status_code == 200, run.text
             request_id = _approval_request_id(client, tid, "call_hitl_1")
+            # The interrupt can be visible before the worker finalizes the paused run.
+            assert _wait_run_status(client, tid, run.json()["run_id"], "waiting_for_input")["status"] == "waiting_for_input"
             cookies = dict(client.cookies)
         with TestClient(isolated_app) as restarted:
             restarted.cookies.update(cookies)
