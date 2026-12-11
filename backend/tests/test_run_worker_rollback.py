@@ -72,6 +72,48 @@ def _lease_test_bridge():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("resume,known_incarnation,bootstrap", [(False, True, False), (True, True, False), (False, False, False), (False, True, True)])
+async def test_worker_owns_mcp_resource_capability_and_retires_it_on_exit(resume, known_incarnation, bootstrap):
+    from langgraph.types import Command
+
+    from deerflow.mcp.resources import MCP_RESOURCE_RUN_CONTEXT_KEY, McpResourceRun, get_mcp_resource_run
+
+    manager = RunManager()
+    record = await manager.create_or_reject("resource-thread", user_id="owner")
+    forged = McpResourceRun("owner", record.thread_id, "incarnation", record.run_id, owns_run=lambda: True)
+    seen = []
+
+    class EmptyAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            context = config["configurable"]["__pregel_runtime"].context
+            run = get_mcp_resource_run(context)
+            assert context.get(MCP_RESOURCE_RUN_CONTEXT_KEY) is not forged
+            assert (run is not None) == (known_incarnation and not resume and not bootstrap)
+            assert MCP_RESOURCE_RUN_CONTEXT_KEY not in config["configurable"]
+            seen.append((run, dict(context)))
+            yield {"messages": []}
+
+    await run_agent(
+        _lease_test_bridge(),
+        manager,
+        record,
+        ctx=RunContext(checkpointer=None),
+        agent_factory=lambda **_kwargs: EmptyAgent(),
+        graph_input=Command(resume={"answer": "continue"}) if resume else {},
+        config={
+            "context": {"user_id": "owner", MCP_RESOURCE_RUN_CONTEXT_KEY: forged, "is_bootstrap": bootstrap},
+            "configurable": {MCP_RESOURCE_RUN_CONTEXT_KEY: forged},
+        },
+        **({"thread_incarnation": "incarnation"} if known_incarnation else {}),
+    )
+    assert record.status == RunStatus.success
+    assert len(seen) == 1
+    run, retained_context = seen[0]
+    if run is not None:
+        assert not run.matches_context(retained_context)
+
+
+@pytest.mark.anyio
 async def test_admission_hook_holds_durable_thread_exclusivity_until_checkpoint_preflight() -> None:
     """A peer cannot admit a run while retention is paused in the pre-read hook."""
     store = MemoryRunStore()

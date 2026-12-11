@@ -11,6 +11,9 @@ from langchain.agents import create_agent
 from langchain_core.messages import ToolMessage
 from langchain_mcp_adapters.tools import load_mcp_tools
 from mcp.types import CallToolResult, ListToolsResult, ResourceLink, TextContent, Tool
+from support.mcp_resource_server import resource_call, resource_handles, tool_text
+from support.mcp_resource_server import resource_context as resource_context
+from support.mcp_resource_server import resource_servers as resource_servers
 
 from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCaptureMiddleware
 from deerflow.agents.thread_state import ThreadState
@@ -147,10 +150,182 @@ async def test_resource_link_captured_by_agent_graph(transport, mime, suffix, mo
     assert entry["tool_name"] == "reports_export"
 
 
-def _tool_text(message: ToolMessage) -> str:
-    if isinstance(message.content, str):
-        return message.content
-    return "".join(block["text"] for block in message.content if isinstance(block, dict) and block.get("type") == "text")
+def _requests(log):
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.asyncio
+async def test_resource_reads_use_the_issuing_stdio_session(resource_servers, resource_context):
+    tools, log, _ = resource_servers
+    alpha = await resource_call(tools, resource_context, "alpha_find", {"mode": "plain"})
+    beta = await resource_call(tools, resource_context, "beta_find", {"mode": "plain"})
+    repeat = await resource_call(tools, resource_context, "alpha_find", {"mode": "plain"})
+    (alpha_handle,) = resource_handles(alpha)
+    (beta_handle,) = resource_handles(beta)
+    assert alpha_handle != beta_handle
+    assert resource_handles(repeat) == [alpha_handle]
+    assert alpha.artifact["resource_links"][0]["uri"] == beta.artifact["resource_links"][0]["uri"] == "docs://shared/plain"
+    assert all(row[2] == "tools/call" for row in _requests(log))
+
+    for name, handle in (("alpha", alpha_handle), ("beta", beta_handle)):
+        result = await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle})
+        assert result.content == f"{name} body: plain"
+    assert [(name, method) for name, _, method, _ in _requests(log)] == [
+        ("alpha", "tools/call"),
+        ("beta", "tools/call"),
+        ("alpha", "tools/call"),
+        ("alpha", "resources/read"),
+        ("beta", "resources/read"),
+    ]
+    for name in ("alpha", "beta"):
+        assert len({pid for server, pid, _, _ in _requests(log) if server == name}) == 1
+
+
+@pytest.mark.asyncio
+async def test_resource_handles_require_native_links_and_stop_at_capacity(resource_servers, resource_context):
+    from langchain_core.tools import ToolException
+
+    tools, log, _ = resource_servers
+    for tool, mode, enabled in (("alpha_find", "plain", False), ("alpha_find", "pseudo", True), ("legacy_find", "plain", True)):
+        message = await resource_call(tools, resource_context, tool, {"mode": mode}, reader_enabled=enabled)
+        assert not resource_handles(message)
+    with pytest.raises(ToolException) as error:
+        await resource_call(tools, resource_context, "alpha_find", {"mode": "error"})
+    assert "mcp_" not in str(error.value)
+    capacity = await resource_call(tools, resource_context, "alpha_find", {"mode": "capacity"})
+    assert len(resource_handles(capacity)) == 64
+    assert len(capacity.artifact["resource_links"]) == 65
+    assert all(row[2] == "tools/call" for row in _requests(log))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["edge", "oversize", "empty", "blank", "blob", "multiple", "different", "missing"])
+async def test_resource_read_validates_uri_shape_and_utf8_size(resource_servers, resource_context, mode):
+    from langchain_core.tools import ToolException
+
+    tools, log, _ = resource_servers
+    link = await resource_call(tools, resource_context, "alpha_find", {"mode": mode})
+    (handle,) = resource_handles(link)
+    if mode == "edge":
+        result = await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle})
+        assert result.content == "é" * 16384
+    else:
+        with pytest.raises(ToolException, match="MCP resource|source MCP server"):
+            await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle})
+    assert [(row[2], row[3]) for row in _requests(log)] == [("tools/call", mode), ("resources/read", f"docs://shared/{mode}")]
+
+
+@pytest.mark.asyncio
+async def test_resource_reader_rechecks_source_authorization_and_run_scope(resource_servers, resource_context):
+    from langchain_core.tools import ToolException
+
+    from deerflow.guardrails.middleware import GuardrailMiddleware
+    from deerflow.guardrails.provider import GuardrailDecision
+    from deerflow.mcp.resources import MCP_RESOURCE_RUN_CONTEXT_KEY, McpResourceRun
+
+    calls = []
+    revoked = False
+
+    class Provider:
+        async def aevaluate(self, request):
+            calls.append(request)
+            return GuardrailDecision(allow=not (revoked and request.tool_input.get("mode") == "restricted"))
+
+    tools, log, _ = resource_servers
+    guards = (GuardrailMiddleware(Provider()),)
+    link = await resource_call(tools, resource_context, "alpha_find", {"mode": "plain"}, guards=guards)
+    (handle,) = resource_handles(link)
+    restricted = await resource_call(tools, resource_context, "alpha_find", {"mode": "restricted"}, guards=guards)
+    assert resource_handles(restricted) == [handle]
+    revoked = True
+    with pytest.raises(ToolException, match="authorization was denied"):
+        await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle}, guards=guards)
+    _, source_call, reader_call, recheck = calls
+    assert reader_call.tool_name == "read_mcp_resource"
+    assert recheck.tool_identity is source_call.tool_identity
+    assert recheck.tool_input == source_call.tool_input == {"mode": "restricted"}
+    assert recheck.tool_provenance == source_call.tool_provenance
+    assert (recheck.user_id, recheck.thread_id, recheck.run_id) == ("owner", "thread", "run")
+    assert recheck.tool_call_id == source_call.tool_call_id
+
+    next_run = McpResourceRun("owner", "thread", "incarnation", "next", owns_run=lambda: True)
+    try:
+        for overrides in (
+            {"user_id": "other"},
+            {"thread_id": "other"},
+            {"thread_incarnation": "other"},
+            {"run_id": "next", MCP_RESOURCE_RUN_CONTEXT_KEY: next_run},
+            {MCP_RESOURCE_RUN_CONTEXT_KEY: {"handles": [handle]}},
+            {"is_subagent": True},
+        ):
+            with pytest.raises(ToolException, match="unavailable"):
+                await resource_call(tools, {**resource_context, **overrides}, "read_mcp_resource", {"handle": handle})
+    finally:
+        next_run.close()
+    resource_context[MCP_RESOURCE_RUN_CONTEXT_KEY].close()
+    with pytest.raises(ToolException, match="unavailable"):
+        await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle})
+    assert [row[2] for row in _requests(log)] == ["tools/call", "tools/call"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["disable", "missing", "invalid", "evict", "shared-reset", "policy"])
+async def test_stale_resource_handles_send_no_rpc(resource_servers, resource_context, mutation, monkeypatch):
+    from langchain_core.tools import ToolException
+
+    from deerflow.mcp.cache import MCP_CACHE_RESET_MARKER
+    from deerflow.mcp.session_pool import current_session_pool
+
+    tools, log, config = resource_servers
+    link = await resource_call(tools, resource_context, "alpha_find", {"mode": "plain"})
+    (handle,) = resource_handles(link)
+    if mutation == "disable":
+        payload = json.loads(config.read_text(encoding="utf-8"))
+        payload["mcpServers"]["alpha"]["enabled"] = False
+        config.write_text(json.dumps(payload), encoding="utf-8")
+    elif mutation == "missing":
+        config.unlink()
+    elif mutation == "invalid":
+        config.write_text("{", encoding="utf-8")
+    elif mutation == "evict":
+        monkeypatch.setattr(current_session_pool(), "MAX_SESSIONS", 1)
+        await resource_call(tools, resource_context, "beta_find", {"mode": "plain"})
+    elif mutation == "policy":
+        from deerflow.config.app_config import get_app_config
+
+        updated = get_app_config().model_copy(deep=True)
+        updated.guardrails.enabled = True
+        monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda **_: updated)
+    else:
+        MCP_CACHE_RESET_MARKER.publish(config)
+
+    with pytest.raises(ToolException, match="fresh link"):
+        await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle})
+    assert [row[2] for row in _requests(log)] == ["tools/call"] * (2 if mutation == "evict" else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,error", [("disconnect", "fresh link"), ("timeout", "timed out")])
+async def test_failed_resource_read_does_not_retry_or_reconnect(resource_servers, resource_context, mode, error):
+    from langchain_core.tools import ToolException
+
+    tools, log, _ = resource_servers
+    link = await resource_call(tools, resource_context, "alpha_find", {"mode": mode})
+    (handle,) = resource_handles(link)
+    with pytest.raises(ToolException, match=error):
+        await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle})
+    assert [row[2] for row in _requests(log)] == ["tools/call", "resources/read"]
+
+    if mode == "disconnect":
+        with pytest.raises(ToolException, match="fresh link"):
+            await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle})
+        assert [row[2] for row in _requests(log)] == ["tools/call", "resources/read"]
+    next_link = await resource_call(tools, resource_context, "alpha_find", {"mode": "plain"})
+    (next_handle,) = resource_handles(next_link)
+    next_result = await resource_call(tools, resource_context, "read_mcp_resource", {"handle": next_handle})
+    assert next_result.content == "alpha body: plain"
+    calls = _requests(log)
+    assert (calls[0][1] == calls[-1][1]) == (mode == "timeout")
 
 
 @pytest.mark.asyncio
@@ -224,7 +399,7 @@ async def test_structured_only_result_is_budgeted_the_same_on_every_transport(mo
         (message,) = [m for m in state["messages"] if isinstance(m, ToolMessage)]
         assert message.status == "success"
         assert message.artifact == {"structured_content": structured}
-        texts[transport] = _tool_text(message)
+        texts[transport] = tool_text(message)
 
     assert len(json.dumps(structured, ensure_ascii=False)) > 1000
     assert 0 < len(texts["stdio"]) <= 300

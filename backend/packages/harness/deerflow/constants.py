@@ -24,6 +24,8 @@ READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE = "[payload elided: {chars} chars
 # must not initialize the tool/subagent packages while importing this key.
 CONVERSATION_READER_CONTEXT_KEY = "__conversation_reader"
 CONVERSATION_TOOL_USE = "deerflow.tools.conversation:read_conversation"
+MCP_RESOURCE_READER_USE = "deerflow.tools.mcp_resources:read_mcp_resource"
+MCP_RESOURCE_RUN_CONTEXT_KEY = "__mcp_resource_run"
 # The Gateway sizes reader pages by this tool's tool-output budget entry.
 CONVERSATION_TOOL_NAME = "read_conversation"
 

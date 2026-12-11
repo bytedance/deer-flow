@@ -50,6 +50,37 @@ For stdio MCP servers, per-tool call timeouts can be configured with `tool_call_
 A zero-byte embedded binary resource from a stdio tool is shown as an empty-resource text notice, preserving the rest of the successful result. When those notices are the only content, structured JSON output remains visible to the model alongside them. Non-empty resources keep their normal file/image content blocks, and server-reported errors remain errors.
 Durable background-task status and cancellation calls renew their claims while they run, so a slow response can still be saved after the original lease duration. If ownership is lost or renewal cannot be confirmed, the worker stops its local call and leaves recovery to the durable state. See [control-call leases](../../backend/docs/mcp-control-leases.md) for recovery and shutdown behavior.
 The persistent stdio session pool evicts only idle sessions at capacity. If every pooled session is executing a tool, a new session request fails with a capacity error and can be retried after a call finishes.
+
+To let the Gateway lead agent read MCP resource links during a run, add the
+following entry to `tools` in `config.yaml` and allow `read_mcp_resource` in
+the existing tool policy. Include the `mcp` group if the agent uses a tool
+group allowlist.
+
+```yaml
+- name: read_mcp_resource
+  group: mcp
+  use: deerflow.tools.mcp_resources:read_mcp_resource
+```
+
+A deployment stdio server that advertises resources can return a native MCP
+resource link with a custom URI scheme. An eligible synchronous result includes
+a handle alongside its usual link text. When the agent needs the body, it can
+pass the handle to `read_mcp_resource`. The host rechecks the source tool's
+authorization and configuration, then reads from the same MCP session.
+
+A run can register up to 64 distinct handles. Repeated links from the same tool
+and session reuse a handle. A read accepts one non-empty UTF-8 text item for
+the requested URI, including Markdown or JSON, up to 32 KiB. A read times out
+after 15 seconds or the server's shorter `tool_call_timeout`.
+
+Handles expire when the run exits. A new execution resumed from a checkpoint
+has no resource capability. If a session closed or its configuration changed,
+call the source tool again in an eligible run for a fresh handle. After a read
+timeout, the agent can retry the same handle. Personal MCP, HTTP/SSE,
+per-user or per-request credentials, custom MCP interceptors, durable task
+results, and source calls that require human or model approval keep their usual
+link text.
+
 For stdio file outputs, a bare filename is linked to a uniquely matching file created or changed by that call. Filenames embedded in unrelated paths, including Windows backslash paths, are left intact. Explicit remote URLs (`scheme://...`) retain their original query parameters and fragments even when these contain a generated file's name or path, including URLs with backslash-escaped quotes or markup delimiters; local references outside the URL still translate normally.
 For HTTP/SSE background-task calls, `session_init_timeout` separately bounds connection setup (including the SSE endpoint event) and MCP initialization together; it stops applying once the tool call begins. Initialization deadline errors identify the server and configured time limit.
 Ordinary `task` subagents retain the parent run's captured thread incarnation for MCP calls, including legacy threads, so delegation preserves the same lifecycle scope.

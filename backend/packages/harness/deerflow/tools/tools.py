@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from deerflow.config import get_app_config
 from deerflow.config.app_config import AppConfig
 from deerflow.config.tool_config import ToolConfig
-from deerflow.constants import CONVERSATION_TOOL_USE
+from deerflow.constants import CONVERSATION_TOOL_USE, MCP_RESOURCE_READER_USE
 from deerflow.mcp.tasks.runtime import is_mcp_task_runtime_available
 from deerflow.reflection import resolve_variable
 from deerflow.sandbox.security import is_host_bash_allowed
@@ -113,7 +113,7 @@ def _clone_tool_with_description(tool: BaseTool, description: str) -> BaseTool:
     return cloned
 
 
-def _select_tool_configs(config: AppConfig, groups: list[str] | None, include_conversation_reader: bool) -> list[ToolConfig]:
+def _select_tool_configs(config: AppConfig, groups: list[str] | None, include_conversation_reader: bool, include_mcp_resource_reader: bool) -> list[ToolConfig]:
     """Return the configured tool entries this assembly may expose, in config order.
 
     Every exclusion rule is a pure per-entry predicate, so they are evaluated in
@@ -130,6 +130,8 @@ def _select_tool_configs(config: AppConfig, groups: list[str] | None, include_co
         if tool.use in _HOST_GRANTED_TOOL_USES:
             continue
         if not include_conversation_reader and tool.use == CONVERSATION_TOOL_USE:
+            continue
+        if not include_mcp_resource_reader and tool.use == MCP_RESOURCE_READER_USE:
             continue
         # Knowledge tools are opt-in as a group. Provider connection and retrieval
         # settings live on each tool entry; the generic capability flag controls
@@ -169,6 +171,7 @@ def get_available_tools(
     mcp_plugins: list[str] | None = None,
     include_upload_tool: bool = True,
     include_conversation_reader: bool = False,
+    include_mcp_resource_reader: bool = False,
     scheduler_capability: SchedulerRunCapability | None = None,
     app_config: AppConfig | None = None,
     extensions=None,
@@ -198,6 +201,8 @@ def get_available_tools(
         include_conversation_reader: Allow the configured conversation reader
             only when the host provides its authorized runtime capability.
             Defaults to false for embedded callers and subagents.
+        include_mcp_resource_reader: Allow the configured MCP reader for a
+            Gateway lead run with the host's resource capability.
         scheduler_capability: Current-run host grant for conversation schedule
             management or own-schedule stopping. Omitted for embedded,
             bootstrap and subagent assembly.
@@ -223,7 +228,7 @@ def get_available_tools(
     budget_note = _write_file_budget_note(_extract_max_tokens(chat_model if chat_model is not None else model_config))
 
     loaded_tools: list[BaseTool] = []
-    for cfg in _select_tool_configs(config, groups, include_conversation_reader):
+    for cfg in _select_tool_configs(config, groups, include_conversation_reader, include_mcp_resource_reader):
         loaded = resolve_variable(cfg.use, BaseTool)
         # Warn when the config ``name`` field and the tool object's ``.name``
         # attribute diverge — this mismatch is the root cause of issue #1803 where

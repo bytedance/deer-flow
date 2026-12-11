@@ -48,7 +48,7 @@ import json
 import logging
 import threading
 from collections import OrderedDict
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -56,7 +56,8 @@ from typing import Any, Literal
 import anyio
 from mcp import ClientSession
 from mcp.shared.exceptions import McpError
-from mcp.types import CONNECTION_CLOSED
+from mcp.types import CONNECTION_CLOSED, ReadResourceResult
+from pydantic import AnyUrl
 
 from deerflow.mcp_scope import mcp_scope_belongs_to_thread
 
@@ -109,6 +110,10 @@ class StaleMCPBindingError(RuntimeError):
     def __init__(self, server_name: str) -> None:
         super().__init__(f"MCP server '{server_name}' configuration changed; rebuild the MCP tools before calling it again")
         self.server_name = server_name
+
+
+class StaleMCPSessionError(RuntimeError):
+    """The session that issued a call is no longer available."""
 
 
 _MCP_CLOSED_STREAM_ERRORS = (
@@ -194,9 +199,41 @@ async def call_pooled_session_tool(
     domain: MCPPoolDomain = "deployment",
 ) -> Any:
     """Protect a pooled tool call from LRU eviction and retire on disconnect."""
-    with pool._session_call(server_name, scope_key, session, domain=domain):
+    return await _call_pooled_session(session, pool, server_name, scope_key, lambda: session.call_tool(tool_name, arguments, **call_kwargs), domain=domain)
+
+
+async def read_pooled_session_resource(
+    session: ClientSession,
+    pool: MCPSessionPool,
+    *,
+    binding: ServerBinding,
+    scope_key: str,
+    uri: AnyUrl,
+    timeout: float,
+) -> ReadResourceResult:
+    """Read on the issuing session without acquiring or opening another one."""
+
+    async def read() -> ReadResourceResult:
+        async with asyncio.timeout(timeout):
+            return await session.read_resource(uri)
+
+    return await _call_pooled_session(session, pool, binding.server_name, scope_key, read, domain=binding.domain, binding=binding)
+
+
+async def _call_pooled_session[T](
+    session: ClientSession,
+    pool: MCPSessionPool,
+    server_name: str,
+    scope_key: str,
+    invoke: Callable[[], Awaitable[T]],
+    *,
+    domain: MCPPoolDomain,
+    binding: ServerBinding | None = None,
+) -> T:
+    binding_kwargs = {"binding": binding} if binding is not None else {}
+    with pool._session_call(server_name, scope_key, session, domain=domain, **binding_kwargs):
         try:
-            return await session.call_tool(tool_name, arguments, **call_kwargs)
+            return await invoke()
         except Exception as error:
             if _is_mcp_transport_disconnect(error):
                 cleanup_call = pool.close_session_if_current(server_name, scope_key, session) if domain == "deployment" else pool.close_session_if_current(server_name, scope_key, session, domain=domain)
@@ -421,13 +458,16 @@ class MCPSessionPool:
         session: ClientSession,
         *,
         domain: MCPPoolDomain,
+        binding: ServerBinding | None = None,
     ) -> Iterator[None]:
         """Protect a tool call from capacity eviction, but not explicit close."""
         key = (server_name, scope_key, asyncio.get_running_loop(), domain)
         with self._lock:
+            if binding is not None and (self._retired or self._bindings.get((domain, server_name)) is not binding):
+                raise StaleMCPBindingError(server_name)
             entry = self._entries.get(key)
             if entry is None or entry[0] is not session or entry[2].done():
-                raise RuntimeError(f"MCP session for '{server_name}' is no longer pooled; acquire a new session")
+                raise StaleMCPSessionError(f"MCP session for '{server_name}' is no longer pooled; acquire a new session")
             owner = entry[2]
             self._active_calls[owner] = self._active_calls.get(owner, 0) + 1
         try:

@@ -41,6 +41,10 @@ from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
+from langchain_core.tools import ToolException
+from support.mcp_resource_server import resource_call, resource_handles
+from support.mcp_resource_server import resource_context as resource_context
+from support.mcp_resource_server import resource_servers as resource_servers
 
 import deerflow.mcp.cache as cache_module
 from app.gateway.routers import mcp as mcp_router
@@ -58,6 +62,37 @@ from deerflow.mcp.tasks.runtime import McpTaskConfigurationError, set_mcp_task_c
 from deerflow.mcp.tools import ServerDiscoveryResult
 
 _MISSING = object()
+
+
+@pytest.mark.asyncio
+async def test_resource_read_cannot_cross_remove_readd_after_config_verification(resource_servers, resource_context, monkeypatch):
+    from deerflow.mcp import resources
+
+    tools, log, _ = resource_servers
+    link = await resource_call(tools, resource_context, "alpha_find", {"mode": "plain"})
+    (handle,) = resource_handles(link)
+    admission, proceed = asyncio.Event(), asyncio.Event()
+    dispatch = resources.read_pooled_session_resource
+
+    async def delay_admission(session, pool, **kwargs):
+        admission.set()
+        await proceed.wait()
+        return await dispatch(session, pool, **kwargs)
+
+    monkeypatch.setattr(resources, "read_pooled_session_resource", delay_admission)
+    read = asyncio.create_task(resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle}))
+    try:
+        await asyncio.wait_for(admission.wait(), timeout=5)
+        pool = session_pool_module.current_session_pool()
+        binding = pool._bindings[("deployment", "alpha")]
+        pool.reconcile_bindings({}, {"alpha"})
+        pool.reconcile_bindings({"alpha": binding.fingerprint}, ())
+    finally:
+        proceed.set()
+        with pytest.raises(ToolException, match="fresh link"):
+            await read
+    assert [json.loads(row)[2] for row in log.read_text(encoding="utf-8").splitlines()] == ["tools/call"]
+
 
 # ``_applied_mcp_revision`` is the process-local reconciliation baseline; it must
 # be snapshotted/restored like the published-cache globals so no state leaks

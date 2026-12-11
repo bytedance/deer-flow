@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
@@ -36,9 +37,10 @@ def _msg(content, *, name: str, tool_call_id: str = "tc-1") -> ToolMessage:
 
 
 class TestRemoteToolResultsNeutralized:
-    def test_web_fetch_result_tags_escaped(self):
+    @pytest.mark.parametrize("tool_name", ["web_fetch", "read_mcp_resource"])
+    def test_remote_result_tags_escaped(self, tool_name):
         mw = ToolResultSanitizationMiddleware()
-        result = mw.wrap_tool_call(_request("web_fetch"), lambda _: _msg(_MALICIOUS_PAGE, name="web_fetch"))
+        result = mw.wrap_tool_call(_request(tool_name), lambda _: _msg(_MALICIOUS_PAGE, name=tool_name))
         assert isinstance(result, ToolMessage)
         # The forged framework tag is neutralized, exactly like user input.
         assert "&lt;system-reminder&gt;" in result.content

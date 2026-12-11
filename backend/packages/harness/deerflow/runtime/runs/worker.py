@@ -46,7 +46,7 @@ from deerflow.agents.interaction_policy import RunInteractionPolicy, resolve_run
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import CheckpointChannelMode
-from deerflow.constants import CONVERSATION_READER_CONTEXT_KEY, DELIVERY_PRESENTATION_TOOL_NAMES, TOOL_RESULTS_DIRNAME
+from deerflow.constants import CONVERSATION_READER_CONTEXT_KEY, DELIVERY_PRESENTATION_TOOL_NAMES, MCP_RESOURCE_RUN_CONTEXT_KEY, TOOL_RESULTS_DIRNAME
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
 from deerflow.mcp_scope import (
     THREAD_INCARNATION_CONTEXT_KEY,
@@ -254,6 +254,7 @@ def _release_run_scoped_references(
         "__tool_approval_runtime",
         CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY,
         CONVERSATION_READER_CONTEXT_KEY,
+        MCP_RESOURCE_RUN_CONTEXT_KEY,
         SCHEDULER_CAPABILITY_CONTEXT_KEY,
         AGENT_RUNS_CONTEXT_KEY,
     }
@@ -280,6 +281,7 @@ def _release_run_scoped_references(
         if isinstance(configurable, dict):
             configurable.pop("__pregel_runtime", None)
             configurable.pop(CONVERSATION_READER_CONTEXT_KEY, None)
+            configurable.pop(MCP_RESOURCE_RUN_CONTEXT_KEY, None)
             configurable.pop(SCHEDULER_CAPABILITY_CONTEXT_KEY, None)
             configurable.pop(AGENT_RUNS_CONTEXT_KEY, None)
         context = runnable_config.get("context")
@@ -692,6 +694,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: Final[frozenset[str]] = (
             CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY,
             DEERFLOW_TRACE_METADATA_KEY,
             CONVERSATION_READER_CONTEXT_KEY,
+            MCP_RESOURCE_RUN_CONTEXT_KEY,
             SCHEDULER_CAPABILITY_CONTEXT_KEY,
             AGENT_RUNS_CONTEXT_KEY,
             AGENT_AUTH_CONTEXT_KEY,
@@ -843,6 +846,7 @@ def _install_runtime_context(config: dict, runtime_context: dict[str, Any]) -> N
     configurable = config.get("configurable")
     if isinstance(configurable, dict):
         configurable.pop(CONVERSATION_READER_CONTEXT_KEY, None)
+        configurable.pop(MCP_RESOURCE_RUN_CONTEXT_KEY, None)
         configurable.pop(SCHEDULER_CAPABILITY_CONTEXT_KEY, None)
         configurable.pop(AGENT_RUNS_CONTEXT_KEY, None)
         configurable.pop(AGENT_AUTH_CONTEXT_KEY, None)
@@ -1200,6 +1204,7 @@ async def run_agent(
     task_info: TaskInfo | None = None
     deferred_finalization_interrupt: BaseException | None = None
     invocation_id: str | None = None
+    mcp_resource_run: McpResourceRun | None = None
     pre_run_checkpoint_id: str | None = None
     pre_run_workspace_snapshot: WorkspaceSnapshot | None = None
     workspace_changes_user_id: str | None = None
@@ -1545,6 +1550,24 @@ async def run_agent(
             agent_mcp_authority=ctx.agent_mcp_authority,
             mcp_browser_user=ctx.mcp_browser_user,
         )
+        if (
+            record.user_id
+            and thread_incarnation is not _THREAD_INCARNATION_UNSET
+            and isinstance(graph_input, dict)
+            and not runtime_ctx.get("is_bootstrap", config["configurable"].get("is_bootstrap"))
+            and not any(key in config["configurable"] for key in ("checkpoint_id", "checkpoint_map"))
+            and not _is_edit_replay_run(record)
+        ):
+            from deerflow.mcp.resources import McpResourceRun
+
+            mcp_resource_run = McpResourceRun(
+                record.user_id,
+                thread_id,
+                thread_incarnation,
+                run_id,
+                owns_run=lambda: not record.ownership_lost,
+            )
+            runtime_ctx[MCP_RESOURCE_RUN_CONTEXT_KEY] = mcp_resource_run
         # A disabled all-reject escape still needs the HITL hook to consume the
         # pending interrupt. The assembly marker makes that hook deny rather
         # than pause again; all other runs cannot inject this internal mode.
@@ -2275,6 +2298,8 @@ async def run_agent(
                 terminal_error_frame = error_frame
 
     finally:
+        if mcp_resource_run is not None:
+            mcp_resource_run.close()
         completion_hook_task: asyncio.Task[None] | None = None
         host_interrupted = False
 

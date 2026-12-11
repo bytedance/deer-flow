@@ -1055,11 +1055,14 @@ def _assemble_lead_agent(
     # Lazy import to avoid circular dependency
     from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
 
+    from deerflow.guardrails.middleware import GuardrailMiddleware
+    from deerflow.mcp.resources import McpResourceSourceMiddleware, get_mcp_resource_run
     from deerflow.tools import get_available_tools
     from deerflow.tools.builtins import setup_agent, update_agent
     from deerflow.tools.builtins.batch_task_tool import restrict_batch_continuation
     from deerflow.tools.builtins.tool_search import assemble_deferred_tools, build_mcp_routing_middleware, get_mcp_routing_hints_prompt_section
     from deerflow.tools.conversation import CONVERSATION_READER_CONTEXT_KEY
+    from deerflow.tools.mcp_resources import read_mcp_resource
 
     cfg = _get_runtime_config(config)
     batch_continuation_available = cfg.get(AGENT_RUNS_CONTEXT_KEY) is not None
@@ -1093,6 +1096,7 @@ def _assemble_lead_agent(
     non_interactive = not interaction_policy.allows_clarification
     # The live host capability never comes from checkpoint-configurable data.
     runtime_context = config.get("context")
+    mcp_resource_run = None if is_bootstrap or cfg.get("is_subagent") else get_mcp_resource_run(runtime_context)
     scheduler_capability = runtime_context.get(SCHEDULER_CAPABILITY_CONTEXT_KEY) if isinstance(runtime_context, Mapping) else None
     if is_bootstrap or cfg.get("is_subagent") or not is_scheduler_capability(scheduler_capability) or scheduler_capability.mode != interaction_policy.mode.value:
         scheduler_capability = None
@@ -1446,6 +1450,7 @@ def _assemble_lead_agent(
         mcp_plugins=getattr(agent_config, "mcp_plugins", None),
         subagent_enabled=subagent_enabled,
         include_conversation_reader=callable(cfg.get(CONVERSATION_READER_CONTEXT_KEY)) and not bool(cfg.get("is_subagent")),
+        **({"include_mcp_resource_reader": True} if mcp_resource_run is not None else {}),
         **({"mcp_browser_user": runtime_context[MCP_BROWSER_USER_CONTEXT_KEY]} if isinstance(runtime_context, Mapping) and runtime_context.get(MCP_BROWSER_USER_CONTEXT_KEY) and not cfg.get("is_subagent") else {}),
         **({"scheduler_capability": scheduler_capability} if scheduler_capability is not None else {}),
         app_config=resolved_app_config,
@@ -1515,6 +1520,9 @@ def _assemble_lead_agent(
         authorization_provider=_authz_provider,
     )
     _insert_hitl_approval_middleware(middlewares, final_tools, resolved_app_config, supports_resume=not (config.get("context") or {}).get("_hitl_disabled_resume_escape", False), model_name=model_name)
+    if mcp_resource_run is not None and any(tool is read_mcp_resource for tool in final_tools):
+        guards = tuple(middleware for middleware in middlewares if isinstance(middleware, GuardrailMiddleware))
+        middlewares.append(McpResourceSourceMiddleware(guards, resolved_app_config))
     system_prompt = apply_prompt_template(
         subagent_enabled=subagent_enabled,
         max_concurrent_subagents=max_concurrent_subagents,

@@ -25,7 +25,7 @@ from deerflow.mcp.lifecycle import (
 from deerflow.mcp.tools import ServerDiscoveryResult
 
 if TYPE_CHECKING:
-    from deerflow.mcp.session_pool import MCPSessionPool
+    from deerflow.mcp.session_pool import MCPSessionPool, ServerBinding
 
 logger = logging.getLogger(__name__)
 
@@ -555,7 +555,9 @@ def _has_mcp_reconciliation_state() -> bool:
     return _cache_initialized or _applied_mcp_revision is not None or _initializing_generation is not None or bool(_server_tool_cache) or (pool is not None and bool(pool.retained_server_names(domain="deployment")))
 
 
-def _plan_mcp_reconciliation_locked() -> _McpReconciliation | None:
+def _plan_mcp_reconciliation_locked(
+    config_state: tuple[Path | None, _ConfigSignature | None] | None = None,
+) -> _McpReconciliation | None:
     """Classify the currently observed MCP configuration against applied state.
 
     Returns ``None`` when there is nothing to apply, a ``selective`` plan when
@@ -576,7 +578,7 @@ def _plan_mcp_reconciliation_locked() -> _McpReconciliation | None:
     if not _has_mcp_reconciliation_state():
         return None
 
-    current_path, current_signature = _current_config_state()
+    current_path, current_signature = config_state if config_state is not None else _current_config_state()
 
     # A reset marker is independent of configuration bytes.  It exists so an
     # administrator can refresh a remote server's changed ``tools/list`` in
@@ -1299,6 +1301,34 @@ def refresh_mcp_cache_if_active() -> bool:
     if retired_pool is not None:
         retired_pool.close_all_sync()
     return retired
+
+
+def verify_mcp_resource_source(pool: "MCPSessionPool", binding: "ServerBinding", tool: BaseTool) -> bool:
+    """Reconcile disk state and prove this source is still in the deployment catalog."""
+    with _init_condition:
+        path, signature = _current_config_state()
+        # Ordinary tool assembly can serve the last-known-good catalog when
+        # the config disappears. A resource handle needs a fresh proof.
+        if path is None or not _signature_is_verifiable(signature):
+            return False
+        plan = _plan_mcp_reconciliation_locked((path, signature))
+        retired_pool = _apply_mcp_reconciliation_locked(plan) if plan is not None else None
+        entry = _server_tool_cache.get(binding.server_name)
+        verified = entry is not None and entry.result.pool is pool and entry.result.binding is binding and any(candidate is tool for candidate in entry.result.tools)
+        marker = _current_cache_reset_marker_signature(path) if verified else None
+        verified = verified and marker == _cache_reset_marker_signature and (marker is None or _signature_is_verifiable(marker))
+        if verified and marker is None:
+            # The signature probe conflates an absent marker with a failed
+            # stat. Only an actually missing marker is a valid empty state.
+            try:
+                _cache_reset_marker_path(path).stat()
+            except FileNotFoundError:
+                pass
+            else:
+                verified = False
+    if retired_pool is not None:
+        retired_pool.close_all_sync()
+    return verified
 
 
 def _reset_mcp_tools_cache_state() -> None:
