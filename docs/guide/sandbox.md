@@ -249,10 +249,13 @@ quantity and each request is at most its limit. The separate Helm value
 `provisioner.resources` sizes the provisioner container itself.
 
 Provisioner-created sandbox Pods also set `automountServiceAccountToken: false`
-and `enableServiceLinks: false`. They receive no ServiceAccount token or
-same-namespace Service environment variables; DNS resolution is unchanged. This
-applies to newly created Pods only, so recreate an existing sandbox to pick up
-the change.
+and `enableServiceLinks: false`. They receive no ServiceAccount token and no
+same-namespace Service environment variables, except that the `kubernetes` master
+Service in the `default` namespace is always linked, so `KUBERNETES_SERVICE_HOST`
+and `KUBERNETES_SERVICE_PORT` remain. DNS resolution and network reachability are
+unchanged. This applies to newly created Pods only, and only after the
+provisioner is upgraded, so upgrade the provisioner and recreate an existing
+sandbox to pick up the change.
 
 ## Redis Cluster for shared sandbox ownership
 

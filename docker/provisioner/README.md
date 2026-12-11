@@ -228,7 +228,7 @@ with until they are recreated.
 
 Provisioner-created sandbox Pods use the provisioner's `SANDBOX_IMAGE` environment variable. This is separate from `sandbox.image` in `config.yaml`, which applies to local Docker or Apple Container mode.
 
-For persistent dependencies, build an image that extends the default `all-in-one-sandbox` image and set `SANDBOX_IMAGE` to your published tag. A from-scratch image must remain compatible with the AIO sandbox HTTP API consumed by `agent-sandbox`, keep `/mnt/user-data` writable, and listen on the configured sandbox port. Provisioner-created Pods do not mount the default ServiceAccount token, so an image that needs in-cluster credentials or the API server CA must mount them explicitly instead of reading `/var/run/secrets/kubernetes.io/serviceaccount/`.
+For persistent dependencies, build an image that extends the default `all-in-one-sandbox` image and set `SANDBOX_IMAGE` to your published tag. A from-scratch image must remain compatible with the AIO sandbox HTTP API consumed by `agent-sandbox`, keep `/mnt/user-data` writable, and listen on the configured sandbox port. Provisioner-created Pods do not mount the default ServiceAccount token, so a custom image must not assume `/var/run/secrets/kubernetes.io/serviceaccount/` exists. The provisioner has no setting for a projected ServiceAccount-token volume, and an image cannot add Pod volumes or mounts; an image that needs in-cluster credentials or the API server CA must obtain them another way, such as including them in the image or receiving them through `sandbox.environment`.
 
 See [Building a Custom AIO Sandbox Image](../../backend/docs/CONFIGURATION.md#building-a-custom-aio-sandbox-image) for the runtime contract and a minimal Dockerfile example.
 
