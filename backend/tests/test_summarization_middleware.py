@@ -1122,6 +1122,127 @@ def test_compaction_prefers_a_named_call_over_a_later_unnamed_one() -> None:
     assert prompt.index("malformed call") < prompt.index("could not be executed")
 
 
+def test_compaction_keeps_both_results_for_a_reused_id_without_names() -> None:
+    """Two unnamed results for a reused id keep their turn order.
+
+    The request path's FIFO rule pairs the first stored result with the first
+    call. The summary path needs the same tie-break when the counts line up
+    and no tool name can distinguish the results; otherwise the second result
+    stayed queued, was skipped as already re-emitted, and the first completed
+    call was summarized as interrupted.
+    """
+    middleware = _middleware(trigger=("messages", 4), keep=("messages", 2))
+    messages = [
+        HumanMessage(content="first request", id="first"),
+        AIMessage(content="listing", id="plan-1", tool_calls=[{"id": "call_0", "name": "ls", "args": {}}]),
+        HumanMessage(content="second request", id="second"),
+        AIMessage(content="printing cwd", id="plan-2", tool_calls=[{"id": "call_0", "name": "pwd", "args": {}}]),
+        ToolMessage(content="OUT_LS", tool_call_id="call_0", id="result-1"),
+        ToolMessage(content="OUT_PWD", tool_call_id="call_0", id="result-2"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    assert "[Tool call was interrupted and did not return a result.]" not in prompt
+    assert prompt.count("OUT_LS") == 1
+    assert prompt.count("OUT_PWD") == 1
+    assert prompt.index("OUT_LS") < prompt.index("OUT_PWD")
+
+
+def test_compaction_keeps_a_unique_call_and_late_result_on_one_side() -> None:
+    """A unique call and its late result do not straddle the summary cutoff.
+
+    With ``keep=("messages", 4)`` the base cutoff lands on the ToolMessages and
+    retreats to the second call. That leaves call A in the summary slice and
+    result A in the retained tail, so the summary says A was interrupted and
+    the next request drops result A as an orphan. The pair must end up on the
+    same side, with A's output surviving exactly once.
+    """
+    middleware = _middleware(trigger=("messages", 8), keep=("messages", 4))
+    messages = [
+        HumanMessage(content="first request", id="first"),
+        AIMessage(content="reading a", id="plan-a", tool_calls=[{"id": "call-a", "name": "read_file", "args": {"path": "a.txt"}}]),
+        HumanMessage(content="second request", id="second"),
+        AIMessage(content="reading b", id="plan-b", tool_calls=[{"id": "call-b", "name": "read_file", "args": {"path": "b.txt"}}]),
+        ToolMessage(content="A_FILE_BODY", tool_call_id="call-a", id="result-a"),
+        ToolMessage(content="B_FILE_BODY", tool_call_id="call-b", id="result-b"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    assert "[Tool call was interrupted and did not return a result.]" not in prompt
+    assert prompt.count("A_FILE_BODY") == 1
+    assert prompt.count("B_FILE_BODY") == 1
+    assert prompt.index("A_FILE_BODY") < prompt.index("B_FILE_BODY")
+
+
+def test_compaction_handles_an_orphan_only_partition() -> None:
+    """A partition made only of orphan results summarizes without a model call."""
+    middleware = _middleware(trigger=("messages", 4), keep=("messages", 2))
+    messages = [
+        ToolMessage(content="ORPHAN_ONE", tool_call_id="gone-1", id="orphan-1"),
+        ToolMessage(content="ORPHAN_TWO", tool_call_id="gone-2", id="orphan-2"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    result = middleware.before_model({"messages": messages}, _runtime())
+
+    assert result is not None
+    assert result["summary_text"] == "No previous conversation history."
+    assert middleware.model.invoke.call_count == 0
+    assert [message.content for message in result["messages"][1:]] == ["current request", "current answer"]
+
+
+def test_compaction_preserves_an_existing_summary_for_an_orphan_only_partition() -> None:
+    """An empty rendered source leaves the existing carry untouched."""
+    middleware = _middleware(trigger=("messages", 4), keep=("messages", 2))
+    messages = [
+        ToolMessage(content="ORPHAN_ONE", tool_call_id="gone-1", id="orphan-1"),
+        ToolMessage(content="ORPHAN_TWO", tool_call_id="gone-2", id="orphan-2"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    previous_summary = "PREVIOUS_SUMMARY " * 300
+    result = middleware.before_model({"messages": messages, "summary_text": previous_summary}, _runtime())
+
+    assert result is not None
+    assert result["summary_text"] == previous_summary
+    assert middleware.model.invoke.call_count == 0
+
+
+def test_compaction_recognizes_the_sandbox_audit_missing_id_result() -> None:
+    """The audit middleware's missing_id spelling answers its own blank-id call."""
+    from types import SimpleNamespace
+
+    from deerflow.agents.middlewares.sandbox_audit_middleware import SandboxAuditMiddleware
+
+    blocked = SandboxAuditMiddleware._build_block_message(None, SimpleNamespace(tool_call={"id": ""}), "empty command")
+    assert blocked.tool_call_id == "missing_id"
+
+    middleware = _middleware(trigger=("messages", 4), keep=("messages", 2))
+    messages = [
+        HumanMessage(content="run the audit", id="first"),
+        AIMessage(content="checking", id="plan", tool_calls=[{"id": "", "name": "bash", "args": {"command": ""}}]),
+        blocked,
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    assert prompt.count("Command blocked: empty command") == 1
+    assert "[Tool call was interrupted and did not return a result.]" not in prompt
+
+
 def test_cutoff_on_an_untraceable_result_still_summarizes_coherently() -> None:
     """When the size cutoff lands on a ToolMessage, the base-class search retreats
     to the issuing AIMessage only if the ids match. A result whose call it cannot

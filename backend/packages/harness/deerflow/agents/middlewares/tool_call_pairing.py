@@ -34,8 +34,9 @@ _SYNTHETIC_TOOL_CALL_ID_PREFIX = "deerflow_synthetic_tool_call_"
 # Middleware producers spell an absent provider ID differently: "" is the canonical
 # spelling, but ``str(tool_call.get("id", ""))`` yields "None" once the key is present
 # with a null value, and the artifact/deferred/knowledge middlewares fall back to
-# "missing_tool_call_id". They all answer the same call, so pairing treats them alike.
-_ABSENT_TOOL_CALL_ID_SPELLINGS = frozenset({"None", "missing_tool_call_id"})
+# "missing_tool_call_id" while the sandbox audit middleware uses "missing_id". They
+# all answer the same call, so pairing treats them alike.
+_ABSENT_TOOL_CALL_ID_SPELLINGS = frozenset({"None", "missing_id", "missing_tool_call_id"})
 
 
 def _canonical_tool_call_id(tool_call_id: object) -> object:
@@ -491,6 +492,48 @@ def _claim_result_from_owning_turn(
     return None
 
 
+def _names_uniquely_select_declarations(
+    declarations: list[tuple[int, object]],
+    results: list[tuple[int, ToolMessage]],
+) -> bool:
+    """Whether every result's name selects exactly one declaring call."""
+    for _, result in results:
+        if not _valid_tool_name(result.name):
+            return False
+        matches = [call_name for _, call_name in declarations if _valid_tool_name(call_name) and call_name.strip() == result.name.strip()]
+        if len(matches) != 1:
+            return False
+    return True
+
+
+def _assign_result_owners(
+    declarations: list[tuple[int, object]],
+    results: list[tuple[int, ToolMessage]],
+) -> list[int | None]:
+    """Assign each stored result to a declaring turn without moving it across a reused id.
+
+    A result can only answer a declaration that already exists in history, so
+    the fallback considers only earlier turns. When the counts line up, all
+    declarations precede all results, and names cannot pick a unique
+    declaration, the results are paired in arrival order: this is the same FIFO
+    order the request path uses, and it keeps two outputs for one reused id from
+    collapsing onto the later turn. Without that tie-break, one result stayed
+    queued, the emission pass skipped it as already re-emitted, and the earlier
+    completed call was rendered as interrupted.
+    """
+    if not declarations:
+        return [None] * len(results)
+
+    owners: list[int | None] = []
+    for result_index, result in results:
+        eligible = [declaration for declaration in declarations if declaration[0] < result_index]
+        owners.append(_latest_compatible_issuer(eligible, result.name))
+
+    if len(results) == len(declarations) and max(index for index, _ in declarations) < results[0][0] and not _names_uniquely_select_declarations(declarations, results):
+        return [index for index, _ in declarations]
+    return owners
+
+
 def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True) -> tuple[list, int, int]:
     """Return messages repaired into one request-shaped AI/tool transcript.
 
@@ -509,10 +552,14 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True) -> 
     before it that declared the same id. When a reused id names different tools
     in different turns, a result that names a tool goes to the latest turn that
     declared that name, since a call whose name is unknown never ran. When the
-    names cannot decide, the latest declaring turn is the one that produced the
-    result, so the id cannot fill an interrupted call from an earlier turn. An
-    id declared by exactly one turn is unambiguous even when its result arrives
-    after a later turn, and it stays with that call. The summarizer passes ``False`` because
+    names cannot decide, the latest declaring turn keeps the result so the id
+    cannot fill an interrupted call from an earlier turn. If the number of
+    results and declarations match, every declaration precedes every result,
+    and names still cannot select one call, the results are paired in storage
+    order instead: that is the request path's FIFO order and keeps two outputs
+    for one reused id from collapsing onto the later turn. An id declared by
+    exactly one turn is unambiguous even when its result arrives after a later
+    turn, and it stays with that call. The summarizer passes ``False`` because
     moving a reused id's output under an earlier call would misattribute it in
     the summary text.
 
@@ -529,8 +576,8 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True) -> 
     # several turns; when those turns call different tools, the result's name
     # decides, and otherwise the latest declaring turn produced it. FIFO mode
     # ignores the owner; the summary path claims results through it.
-    tool_messages_by_id: dict[str, deque[tuple[int | None, ToolMessage]]] = defaultdict(deque)
     declarations_by_id: dict[str, list[tuple[int, object]]] = defaultdict(list)
+    results_by_id: dict[str, list[tuple[int, ToolMessage]]] = defaultdict(list)
     for index, msg in enumerate(normalized):
         if getattr(msg, "type", None) == "ai":
             for tool_call in message_tool_calls(msg):
@@ -540,8 +587,12 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True) -> 
                     declarations_by_id[tc_id].append((index, declared_name))
             continue
         if isinstance(msg, ToolMessage):
-            owner = _latest_compatible_issuer(declarations_by_id.get(msg.tool_call_id), msg.name)
-            tool_messages_by_id[msg.tool_call_id].append((owner, msg))
+            results_by_id[msg.tool_call_id].append((index, msg))
+
+    tool_messages_by_id: dict[str, deque[tuple[int | None, ToolMessage]]] = defaultdict(deque)
+    for tc_id, results in results_by_id.items():
+        owners = _assign_result_owners(declarations_by_id.get(tc_id) or [], results)
+        tool_messages_by_id[tc_id].extend(zip(owners, (msg for _, msg in results), strict=True))
 
     tool_call_ids: set[str] = set()
     for msg in normalized:
@@ -596,5 +647,14 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True) -> 
                     )
                 )
                 patch_count += 1
+
+    # Owner mode can leave a queued result whose issuer never claimed it (for
+    # example, two results for a reused id whose names cannot tell them apart),
+    # and FIFO mode can leave extra results after every call is answered.
+    # Emitting them would require inventing an issuer, so count them as dropped
+    # instead of skipping them silently in the loop above.
+    for tc_id, queue in tool_messages_by_id.items():
+        if tc_id in tool_call_ids:
+            drop_count += len(queue)
 
     return patched, patch_count, drop_count

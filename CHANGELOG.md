@@ -807,9 +807,13 @@ This section accumulates work toward the **2.3.0** milestone
   `Tool:` line, so a summary could credit work the tool never did or attach an
   output to the wrong request. The source text now pairs each result with the
   call that issued it, marks an unanswered call as interrupted, and leaves out
-  results whose call is not in the slice. State and checkpoints still keep the
-  raw messages; the repair shapes the summary input only. `DanglingToolCallMiddleware`
-  and the summarizer share those pairing rules in `tool_call_pairing`. ([#9104])
+  results whose call is not in the slice. When a provider reuses an id and
+  names cannot select one call, matching result and declaration counts keep
+  storage order, and a slice left with only orphan results compacts without a
+  model call; `missing_id` results from the sandbox audit middleware are
+  recognized too. State and checkpoints still keep the raw messages; the repair
+  shapes the summary input only. `DanglingToolCallMiddleware` and the summarizer
+  share those pairing rules in `tool_call_pairing`. ([#9104])
 
 - **agents:** A skipped or failed compaction no longer leaves a long thread
   unable to call the model. Before a model request,
