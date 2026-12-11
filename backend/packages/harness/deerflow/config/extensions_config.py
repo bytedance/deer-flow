@@ -88,9 +88,9 @@ _non_atomic_fallback_targets: set[Path] = set()
 _non_atomic_fallback_targets_lock = threading.Lock()
 
 
-# Spellings of the Streamable HTTP transport used by MCP server READMEs and
-# other clients. langchain-mcp-adapters accepts them all, but the runtime only
-# routes the canonical ``http`` value.
+# Spellings of the Streamable HTTP transport that DeerFlow accepts, as used by
+# MCP server READMEs and other clients. They are mapped to ``http``, the only
+# value the runtime routes.
 _MCP_STREAMABLE_HTTP_ALIASES = frozenset({"streamable_http", "streamable-http", "streamablehttp"})
 _MCP_CANONICAL_TRANSPORTS = frozenset({"stdio", "sse", "http"})
 
@@ -126,17 +126,15 @@ def normalize_mcp_transport_alias(data: Any) -> Any:
     else:
         transport = data.get("transport")
         blank_transport = _is_whitespace_only(transport)
-        if transport and not blank_transport:
-            if blank_type and not isinstance(transport, str):
-                # A whitespace-only ``type`` only gives way to a string
-                # ``transport``. Next to a malformed alias it keeps loading
-                # as an unsupported server instead of failing validation.
-                return data
+        # A whitespace-only ``type`` only gives way to a string ``transport``,
+        # so a malformed alias next to it cannot turn into a validation error.
+        if transport and not blank_transport and (isinstance(transport, str) or not blank_type):
             transport_type = transport
         elif blank_type or blank_transport:
-            # Neither field names a transport. Collapse whitespace to the
-            # empty string, which the runtime treats as the stdio default.
-            return {**data, "type": ""}
+            # Neither field names a transport, so this is the stdio default.
+            # Return the canonical value: checks such as
+            # ``uses_user_scoped_stdio_auth`` compare against ``"stdio"``.
+            return {**data, "type": "stdio"}
         else:
             return data
     if isinstance(transport_type, str):

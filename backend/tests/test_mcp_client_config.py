@@ -4,7 +4,7 @@ import logging
 
 import pytest
 
-from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, normalize_mcp_transport_alias
+from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
 from deerflow.mcp.client import build_server_params, build_servers_config
 
 
@@ -246,33 +246,49 @@ def test_mcp_server_config_blank_type_falls_back_to_transport_consistently(blank
 
 
 @pytest.mark.parametrize(
-    "transport_fields",
+    ("transport_fields", "expected"),
     [
-        {"type": "   "},
-        {"transport": "   "},
-        {"type": "\t", "transport": " "},
-        {"type": None, "transport": "   "},
+        # Whitespace-only fields name no transport: canonical stdio default.
+        ({"type": "   "}, "stdio"),
+        ({"transport": "   "}, "stdio"),
+        ({"type": "\t", "transport": " "}, "stdio"),
+        ({"type": None, "transport": "   "}, "stdio"),
+        ({"type": "   ", "transport": 1}, "stdio"),
+        # Recognized literals are canonicalized; ``type`` wins unless blank.
+        ({"type": " STDIO "}, "stdio"),
+        ({"type": "sse", "transport": "http"}, "sse"),
+        ({"type": "   ", "transport": "Streamable-HTTP"}, "http"),
+        ({"type": "", "transport": " SSE "}, "sse"),
+        # Anything else keeps its exact spelling.
+        ({"type": "$EXAMPLE_MCP_TRANSPORT", "transport": "http"}, "$EXAMPLE_MCP_TRANSPORT"),
+        ({"type": "", "transport": "$EXAMPLE_MCP_TRANSPORT"}, "$EXAMPLE_MCP_TRANSPORT"),
+        ({"type": " WebSocket "}, " WebSocket "),
     ],
 )
-def test_mcp_server_config_whitespace_only_transport_fields_default_to_stdio(transport_fields: dict):
-    first = McpServerConfig.model_validate({**transport_fields, "command": "npx"})
+def test_mcp_server_config_resolves_transport_and_survives_round_trip(transport_fields: dict, expected: str):
+    first = McpServerConfig.model_validate({**transport_fields, "command": "npx", "url": "https://example.com/mcp"})
     round_tripped = McpServerConfig.model_validate(first.model_dump())
 
-    assert first.type == ""
-    assert round_tripped.type == first.type
-    assert build_server_params("local", first)["transport"] == "stdio"
+    assert first.type == expected
+    assert round_tripped.type == expected
 
 
-_TRANSPORT_SAMPLES = [None, "", " ", "stdio", " STDIO ", "sse", "HTTP", "streamable_http", "Streamable-HTTP", "$EXAMPLE_MCP_TRANSPORT", "WebSocket", 1]
+@pytest.mark.parametrize("transport_fields", [{"type": "   "}, {"transport": "   "}])
+def test_mcp_server_config_whitespace_default_selects_stdio_user_credential_mode(transport_fields: dict):
+    """The whitespace default must behave like an explicit ``stdio`` server.
 
+    ``uses_user_scoped_stdio_auth`` decides whether discovery injects the
+    per-user credential, so it has to agree with the connection that is built.
+    """
+    server = {"command": "npx", "user_auth": {"env_var": "API_TOKEN", "users": {"u1": "secret"}}}
 
-@pytest.mark.parametrize("type_value", _TRANSPORT_SAMPLES)
-@pytest.mark.parametrize("transport_value", _TRANSPORT_SAMPLES)
-def test_normalize_mcp_transport_alias_is_idempotent(type_value, transport_value):
-    """Normalizing twice must equal normalizing once for any type/transport pair."""
-    once = normalize_mcp_transport_alias({"type": type_value, "transport": transport_value, "url": "https://example.com/mcp"})
+    explicit = McpServerConfig.model_validate({**server, "type": "stdio"})
+    defaulted = McpServerConfig.model_validate({**server, **transport_fields})
 
-    assert normalize_mcp_transport_alias(once) == once
+    assert explicit.uses_user_scoped_stdio_auth is True
+    assert defaulted.uses_user_scoped_stdio_auth is True
+    assert defaulted.type == explicit.type
+    assert build_server_params("local", defaulted) == build_server_params("local", explicit)
 
 
 @pytest.mark.parametrize("field", ["type", "transport"])
