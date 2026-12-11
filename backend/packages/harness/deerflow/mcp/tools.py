@@ -705,8 +705,9 @@ async def _structured_only_text_interceptor(request: Any, handler: Callable[[Any
 
     HTTP and SSE tools use the adapter's conversion, which keeps
     ``structuredContent`` only in the artifact, so a successful result with an
-    empty ``content`` list would reach the model as an empty tool result. This
-    gives it the same JSON text block that ``_convert_call_tool_result`` adds
+    empty or whitespace-only ``content`` list (including blank embedded text
+    resources) would reach the model without its structured data. This gives it
+    the same JSON text block that ``_convert_call_tool_result`` adds
     for stdio. The block is part of the stored ``ToolMessage``, so the tool
     output budget applies to it as it does to any other result.
     """
