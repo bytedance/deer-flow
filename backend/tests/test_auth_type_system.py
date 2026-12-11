@@ -621,11 +621,13 @@ def test_api_register_duplicate_returns_structured_400():
     email = "dup-contract-test@test.com"
     # First register
     client.post("/api/v1/auth/register", json={"email": email, "password": "Tr0ub4dor3a"})
-    # Duplicate
-    resp = client.post("/api/v1/auth/register", json={"email": email, "password": "AnotherStr0ngPwd!"})
+    # Duplicate (including case variant) must reject without re-running bcrypt.
+    with patch("app.gateway.auth.local_provider.hash_password_async") as mock_hash:
+        resp = client.post("/api/v1/auth/register", json={"email": "DUP-Contract-Test@test.com", "password": "AnotherStr0ngPwd!"})
     assert resp.status_code == 400
     body = resp.json()
     assert body["detail"]["code"] == "email_already_exists"
+    mock_hash.assert_not_called()
 
 
 # ── Cookie security: HTTP vs HTTPS ────────────────────────────────────
