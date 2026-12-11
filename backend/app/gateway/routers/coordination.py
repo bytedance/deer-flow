@@ -47,7 +47,7 @@ class WorkerTaskSummary(BaseModel):
     objective: str
     project_id: str | None
     status: TaskStatus
-    run_settings: dict[str, int | bool] | None
+    run_settings: dict[str, Any] | None
     created_at: datetime
     updated_at: datetime
 

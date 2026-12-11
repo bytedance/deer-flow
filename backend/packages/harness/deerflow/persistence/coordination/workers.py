@@ -80,7 +80,20 @@ async def latest_wakeup_parent_run(session, thread_id, owner):
     return (await session.execute(query.order_by(RunRow.created_at.desc(), RunRow.run_id.desc()).limit(1))).one_or_none()
 
 
-async def bind_admitted_wakeup(session, thread_id, owner, key, run_id, *, parent_run_id=None):
+async def _has_newer_non_wakeup_parent_run(session, thread_id, owner, previous: RunRow) -> bool:
+    query = (
+        select(RunRow.run_id)
+        .filter_by(thread_id=thread_id, user_id=owner, operation_kind="run")
+        .where(
+            or_(RunRow.origin_kind.is_(None), RunRow.origin_kind != "coordination_wakeup"),
+            or_(RunRow.created_at > previous.created_at, (RunRow.created_at == previous.created_at) & (RunRow.run_id > previous.run_id)),
+        )
+        .limit(1)
+    )
+    return await session.scalar(query) is not None
+
+
+async def bind_admitted_wakeup(session, thread_id, owner, key, run_id):
     """Link the event to the new run in the same admission transaction."""
     from deerflow.persistence.thread_meta.model import ThreadMetaRow
     from deerflow.runtime.runs.manager import ConflictError
@@ -108,7 +121,7 @@ async def bind_admitted_wakeup(session, thread_id, owner, key, run_id, *, parent
         raise ConflictError("Background task update attempt changed")
     if (previous_id := entry.get("run_id")) is not None:
         previous = await session.get(RunRow, previous_id)
-        if previous_id != parent_run_id or not _can_retry_unstarted_wakeup(previous):
+        if not _can_retry_unstarted_wakeup(previous) or await _has_newer_non_wakeup_parent_run(session, thread_id, owner, previous):
             raise ConflictError("Background task update already has a run")
     state = task.wakeup_state
     linked = {"epoch": execution.epoch, "run_id": run_id, "attempt": attempt}
@@ -390,14 +403,14 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 return None
             if _wakeup_pending(task, event_key):
                 run_id = entry.get("run_id")
-                if run_id is None:
-                    return 0
-                run = await session.get(RunRow, run_id)
+                run = await session.get(RunRow, run_id) if run_id is not None else None
                 if run is not None and run.status in ("pending", "running"):
                     return None
-                if _can_retry_unstarted_wakeup(run):
+                if run_id is None or _can_retry_unstarted_wakeup(run):
                     parent = await latest_wakeup_parent_run(session, task.parent_thread_id, owner)
-                    if parent is not None and parent.run_id == run_id:
+                    if parent is not None and parent.status in ("pending", "running"):
+                        return None
+                    if run_id is None or not await _has_newer_non_wakeup_parent_run(session, task.parent_thread_id, owner, run):
                         return _next_wakeup_attempt(entry)
             _remove_wakeup(task, event_key)
             return None

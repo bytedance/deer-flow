@@ -1978,6 +1978,57 @@ async def test_task_api_prevalidates_checkpoint_resumes_before_creating_a_turn(w
 
 
 @pytest.mark.asyncio
+async def test_worker_pending_input_preserves_checkpoint_read_errors(worker_gateway, monkeypatch):
+    from fastapi import HTTPException
+
+    client, _, state, _, owner = worker_gateway
+    workers = state.coordination_workers
+    url = "/api/coordination/tasks"
+    created = (await client.post(url, json={"request_id": "question", "objective": "approve"})).raise_for_status().json()
+    task_id = created["task"]["id"]
+    waiting = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input")
+    execution = waiting["execution"]
+    authority, _ = await workers.authority(owner, task_id)
+    unavailable = AsyncMock(side_effect=HTTPException(503, "Checkpoint unavailable"))
+    monkeypatch.setattr("app.gateway.routers.threads.build_thread_checkpoint_state_accessor", unavailable)
+
+    body = {"request_id": "reply", "value": "yes", "expected_execution_id": execution["id"], "expected_interrupt_id": execution["pending_input"]["interrupt_id"]}
+    response = await client.post(f"{url}/{task_id}/resume", json=body)
+    assert response.status_code == 503, response.text
+    with pytest.raises(AgentRunError) as denied:
+        await authority.coordination_pending_input(thread_id=waiting["assignment"]["thread_id"])
+    assert denied.value.status_code == 503
+    with pytest.raises(AgentRunError) as denied:
+        await workers.view(owner, task_id)
+    assert denied.value.status_code == 503
+    assert unavailable.await_count == 3
+    assert (await workers.repo.view(owner, task_id))["execution"]["id"] == execution["id"]
+
+
+@pytest.mark.asyncio
+async def test_worker_view_marks_authorization_required_if_grant_expires_during_read(worker_gateway, monkeypatch):
+    client, runs, state, _, owner = worker_gateway
+    workers = state.coordination_workers
+    url = "/api/coordination/tasks"
+    created = (await client.post(url, json={"request_id": "question", "objective": "approve"})).raise_for_status().json()
+    task_id = created["task"]["id"]
+    waiting = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input")
+    get_state = type(runs).get_state
+
+    async def expire_before_read(bound, *, thread_id):
+        assert thread_id == waiting["assignment"]["thread_id"]
+        assert await workers.repo.grant(owner, task_id) is not None
+        await _expire_grant(workers, task_id)
+        return await get_state(bound, thread_id=thread_id)
+
+    monkeypatch.setattr(type(runs), "get_state", expire_before_read)
+    view = (await client.get(f"{url}/{task_id}")).raise_for_status().json()
+    assert view["authorization_required"] is True
+    assert view["execution"]["status"] == "waiting_for_input"
+    assert view["execution"]["pending_input"] is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("objective", ["clarify twice", "interrupt twice"])
 async def test_task_api_rejects_stale_pause_cards_and_replays_accepted_response(worker_gateway, monkeypatch, objective):
     import asyncio
@@ -3170,6 +3221,223 @@ async def test_worker_wakeup_recovers_only_unstarted_shutdown(worker_gateway, co
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("parent_advanced", [False, True])
+async def test_worker_wakeup_recovery_with_a_sibling_admitted_first(worker_gateway, monkeypatch, parent_advanced):
+    import asyncio
+    import json
+    from uuid import UUID
+
+    from deerflow.coordination_runtime import BackgroundTaskRequest
+    from deerflow.persistence.coordination.workers import WORKER_SHUTDOWN, wakeup_run_key
+    from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
+
+    client, runs, state, entered, owner = worker_gateway
+    workers = state.coordination_workers
+    state.thread_store = ThreadMetaRepository(workers.repo._sessions)
+    parent = await runs.create_thread(thread_id="sibling-wakeup-parent")
+    source = await runs.start(thread_id=parent, input={"messages": [{"role": "user", "content": "wait"}]})
+    await asyncio.wait_for(entered.wait(), 5)
+    source_run = await state.run_manager.get(source.run_id, user_id=owner)
+    thread = await state.thread_store.get(parent, user_id=owner)
+    with monkeypatch.context() as patch:
+        patch.setattr("deerflow.persistence.coordination.sql.uuid4", Mock(side_effect=[UUID(int=2), UUID(int=1)]))
+        first, sibling = [
+            await workers.start_background(BackgroundTaskRequest(owner, parent, source.run_id, title, f"assistant-{title}", title, f"Build {title}", "lead_agent", runs, thread["incarnation"], {}, {}, None))
+            for title in ("Report", "Summary")
+        ]
+    first_id, sibling_id = first["task"]["id"], sibling["task"]["id"]
+    assert sibling_id < first_id
+    authority, grant_id = await workers.authority(owner, first_id)
+    await asyncio.wait_for(asyncio.shield(workers.watch(authority, owner, first_id, grant_id)), 5)
+    first = await workers.repo.view(owner, first_id)
+    assert first["task"]["status"] == "succeeded"
+    assert (await workers.repo.view(owner, sibling_id))["execution"]["run_id"] is None
+    event_key = f"{first['execution']['id']}:completed"
+    state.release_worker.set()
+    await asyncio.wait_for(asyncio.shield(source_run.task), 5)
+
+    parked = asyncio.Event()
+
+    async def park_before_start(_run_id):
+        parked.set()
+        await asyncio.Future()
+
+    manager = state.run_manager
+    monkeypatch.setattr(manager, "try_start", park_before_start)
+    await workers.recover_wakeups()
+    await asyncio.wait_for(parked.wait(), 5)
+    initial, _ = await state.run_store.list_by_thread(parent, user_id=owner)
+    assert initial["idempotency_key"] == wakeup_run_key(first_id, event_key, 0)
+    await _restart_coordination(state)
+    workers = state.coordination_workers
+    interrupted = await state.run_store.get(initial["run_id"], user_id=owner)
+    assert (interrupted["status"], interrupted["stop_reason"]) == ("interrupted", WORKER_SHUTDOWN)
+    await _wait_for_worker(client, sibling_id, "task", "status", "succeeded")
+
+    if parent_advanced:
+        newer = (await client.post(f"/api/threads/{parent}/runs", json={"assistant_id": "lead_agent", "input": {"messages": [{"role": "user", "content": "New question"}]}})).raise_for_status().json()
+        newer_run = await state.run_manager.get(newer["run_id"], user_id=owner)
+        await asyncio.wait_for(asyncio.shield(newer_run.task), 5)
+
+    sibling_started, release_sibling = asyncio.Event(), asyncio.Event()
+    deliveries = []
+
+    async def record_delivery(prompt, _runtime):
+        event = json.loads(prompt.split("\n", 1)[1])
+        deliveries.append(event["task_id"])
+        if event["task_id"] == sibling_id:
+            sibling_started.set()
+            await release_sibling.wait()
+
+    state.present_worker_report = record_delivery
+    try:
+        await workers.recover_wakeups()
+        await asyncio.wait_for(sibling_started.wait(), 5)
+        ((pending_id, _, pending),) = await workers.repo.wakeup_page("")
+        assert pending_id == first_id
+        assert pending["events"] == {event_key: {"epoch": 0, "run_id": initial["run_id"], "attempt": 0}}
+        sibling_run = (await state.run_manager.list_by_thread(parent, user_id=owner))[0]
+        assert sibling_run.status == "running"
+    finally:
+        release_sibling.set()
+    await asyncio.wait_for(asyncio.shield(sibling_run.task), 5)
+    await workers.recover_wakeups()
+    latest = (await state.run_manager.list_by_thread(parent, user_id=owner))[0]
+    if parent_advanced:
+        assert latest.run_id == sibling_run.run_id
+    else:
+        assert latest.idempotency_key == wakeup_run_key(first_id, event_key, 1)
+        await asyncio.wait_for(asyncio.shield(latest.task), 5)
+    await workers.recover_wakeups()
+    assert deliveries == ([sibling_id] if parent_advanced else [sibling_id, first_id])
+    assert await workers.repo.wakeup_page("") == []
+
+
+@pytest_asyncio.fixture
+async def waiting_background_worker(worker_gateway):
+    import asyncio
+
+    from deerflow.coordination_runtime import BackgroundTaskRequest
+    from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
+
+    client, runs, state, entered, owner = worker_gateway
+    workers = state.coordination_workers
+    state.thread_store = ThreadMetaRepository(workers.repo._sessions)
+    parent = await runs.create_thread(thread_id="authorization-wakeup-parent")
+    source = await runs.start(thread_id=parent, input={"messages": [{"role": "user", "content": "wait"}]})
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        parent_run = await state.run_manager.get(source.run_id, user_id=owner)
+        thread = await state.thread_store.get(parent, user_id=owner)
+        view = await workers.start_background(BackgroundTaskRequest(owner, parent, source.run_id, "child", "assistant-child", "Need decision", "approve", "lead_agent", runs, thread["incarnation"], {}, {}, None))
+        await workers.recover_once()
+        waiting = await _wait_for_worker(client, view["task"]["id"], "execution", "status", "waiting_for_input")
+        yield parent_run, waiting
+    finally:
+        state.release_worker.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["start_coordination_wakeup", "get_state"])
+async def test_worker_wakeup_retries_after_live_grant_rotation(worker_gateway, waiting_background_worker, monkeypatch, operation):
+    import asyncio
+    import json
+
+    client, runs, state, _, owner = worker_gateway
+    parent_run, waiting = waiting_background_worker
+    workers = state.coordination_workers
+    task_id, thread_id = waiting["task"]["id"], waiting["assignment"]["thread_id"]
+    grant_id = (await workers.repo.grant(owner, task_id))["id"]
+    state.release_worker.set()
+    await asyncio.wait_for(asyncio.shield(parent_run.task), 5)
+
+    parked, release = asyncio.Event(), asyncio.Event()
+    original = getattr(type(runs), operation)
+    denials = []
+
+    async def pause_before_operation(bound, **kwargs):
+        target = thread_id if operation == "get_state" else parent_run.thread_id
+        if kwargs["thread_id"] == target and not parked.is_set():
+            parked.set()
+            await release.wait()
+        try:
+            return await original(bound, **kwargs)
+        except AgentRunError as exc:
+            denials.append(exc.status_code)
+            raise
+
+    monkeypatch.setattr(type(runs), operation, pause_before_operation)
+    start_wakeup = type(runs).start_coordination_wakeup
+    admissions = []
+
+    async def capture_admission(bound, **kwargs):
+        event = json.loads(kwargs["input"]["messages"][0]["content"].split("\n", 1)[1])
+        admissions.append(event["pending_input"])
+        return await start_wakeup(bound, **kwargs)
+
+    monkeypatch.setattr(type(runs), "start_coordination_wakeup", capture_admission)
+    scan = asyncio.create_task(workers.recover_wakeups())
+    try:
+        await asyncio.wait_for(parked.wait(), 5)
+        view = (await client.put(f"/api/coordination/tasks/{task_id}/authorization")).raise_for_status().json()
+        assert view["authorization_required"] is False
+        assert (await workers.repo.grant(owner, task_id))["id"] != grant_id
+    finally:
+        release.set()
+        await asyncio.wait_for(scan, 5)
+    assert denials == [403]
+    update, source = await state.run_manager.list_by_thread(parent_run.thread_id, user_id=owner)
+    assert source.run_id == parent_run.run_id
+    event = json.loads(update.kwargs["input"]["messages"][0]["content"].split("\n", 1)[1])
+    assert event["task_id"] == task_id
+    assert event["pending_input"] == {"kind": "interrupt", "question": "Continue?"}
+    assert admissions == [event["pending_input"]] * (2 if operation == "start_coordination_wakeup" else 1)
+    await asyncio.wait_for(asyncio.shield(update.task), 5)
+    assert await workers.repo.wakeup_page("") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth_loss", ["revoke", "expire"])
+async def test_worker_wakeup_waits_for_renewal_after_authorization_loss(worker_gateway, waiting_background_worker, auth_loss):
+    import asyncio
+    import json
+
+    client, _, state, _, owner = worker_gateway
+    parent_run, waiting = waiting_background_worker
+    workers = state.coordination_workers
+    task_id = waiting["task"]["id"]
+    url = f"/api/coordination/tasks/{task_id}/authorization"
+    pending = await workers.repo.wakeup_page("")
+    assert len(pending) == 1 and pending[0][0] == task_id
+    assert (await state.run_store.get(parent_run.run_id, user_id=owner))["status"] == "running"
+    if auth_loss == "revoke":
+        assert (await client.delete(url)).status_code == 204
+    else:
+        await _expire_grant(workers, task_id)
+    assert await workers.repo.grant(owner, task_id) is None
+
+    await workers.recover_wakeups()
+    assert await workers.repo.wakeup_page("") == pending
+    state.release_worker.set()
+    await asyncio.wait_for(asyncio.shield(parent_run.task), 5)
+    await workers.recover_wakeups()
+    assert await workers.repo.wakeup_page("") == pending
+    assert [run.run_id for run in await state.run_manager.list_by_thread(parent_run.thread_id, user_id=owner)] == [parent_run.run_id]
+
+    workers._recovery_wakeup.clear()
+    assert (await client.put(url)).raise_for_status().json()["authorization_required"] is False
+    assert workers._recovery_wakeup.is_set()
+    await workers.recover_wakeups()
+    update, source = await state.run_manager.list_by_thread(parent_run.thread_id, user_id=owner)
+    assert source.run_id == parent_run.run_id
+    event = json.loads(update.kwargs["input"]["messages"][0]["content"].split("\n", 1)[1])
+    assert event["task_id"] == task_id
+    assert event["pending_input"] == {"kind": "interrupt", "question": "Continue?"}
+    await asyncio.wait_for(asyncio.shield(update.task), 5)
+    assert await workers.repo.wakeup_page("") == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("recreate", [False, True])
 async def test_worker_wakeup_waits_for_parent_reply_or_discards_replaced_parent(worker_gateway, recreate):
     import asyncio
@@ -3402,7 +3670,17 @@ async def test_background_worker_keeps_parent_context_and_wakes_only_latest_turn
         task_id = command.update["messages"][0].additional_kwargs["background_task_id"]
         await service.recover_once()
         first = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
-        assert first["task"]["run_settings"] == {**parent_context, "recursion_limit": 80, "knowledge_scope": scope}
+        settings = {**parent_context, "recursion_limit": 80, "knowledge_scope": scope}
+        assert first["task"]["run_settings"] == settings
+        response = await client.get("/api/coordination/tasks")
+        assert response.status_code == 200
+        (summary,) = response.json()
+        assert {key: summary[key] for key in ("id", "objective", "status", "run_settings")} == {
+            "id": task_id,
+            "objective": "Check the region",
+            "status": "succeeded",
+            "run_settings": settings,
+        }
         old_event = f"{first['execution']['id']}:completed"
         assert list((await service.repo.wakeup_page(""))[0][2]["events"]) == [old_event]
 

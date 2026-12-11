@@ -517,7 +517,9 @@ class _BoundAgentRuns:
 
         try:
             state = await self.get_state(thread_id=thread_id)
-        except AgentRunError:
+        except AgentRunError as exc:
+            if exc.status_code != 404:
+                raise
             return None
         interrupts = [interrupt for task in state.get("tasks", []) for interrupt in task.get("interrupts", []) if isinstance(interrupt, dict)]
         approvals = [interrupt for interrupt in interrupts if is_hitl_approval_payload(interrupt.get("value"))]

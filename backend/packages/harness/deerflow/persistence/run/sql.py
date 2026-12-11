@@ -1259,7 +1259,7 @@ class RunRepository(RunStore):
                 if (parent.run_id if parent else None) != expected or (parent and parent.status in ("pending", "running")):
                     raise ConflictError("Parent conversation advanced")
                 values["metadata_json"].pop(WAKEUP_PARENT_RUN_METADATA, None)
-                await bind_admitted_wakeup(session, thread_id, resolved_user_id, idempotency_key, run_id, parent_run_id=expected)
+                await bind_admitted_wakeup(session, thread_id, resolved_user_id, idempotency_key, run_id)
 
             if thread_id.startswith(THREAD_PREFIX) and values["operation_kind"] == "run":
                 await bind_admitted_worker(session, thread_id, resolved_user_id, idempotency_key, run_id, grant_id=(metadata or {}).get(RUN_GRANT_METADATA))
