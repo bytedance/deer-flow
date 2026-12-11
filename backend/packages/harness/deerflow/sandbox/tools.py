@@ -2794,7 +2794,7 @@ def _read_file_truncation_marker(
     names the first unread code point as ``next_column``.
     ``ends_at_eof`` is False when ``output`` is a bounded slice that
     may stop before the end of the file, so a line after its last line can
-    still be named after a whole-line retry.
+    still be named after reading the rest of that line.
     """
     first = line_offset + 1
     span = f"of {total_lines}" if line_offset == 0 else f"of {first}-{line_offset + total_lines}"
@@ -2813,7 +2813,11 @@ def _read_file_truncation_marker(
         # answers that the line does not exist.
         after = f", then continue with start_line={line + 1}" if inside_line < total_lines or not ends_at_eof else ""
         return f"{head}. Read that line whole with start_line={line}, end_line={line}{after}] ..."
-    after = f". After finishing this line, continue with start_line={line + 1}, keeping any original end_line" if inside_line < total_lines else ""
+    after = ""
+    if inside_line < total_lines:
+        after = f". After finishing this line, continue with start_line={line + 1}, keeping any original end_line"
+    elif not ends_at_eof:
+        after = f". To read beyond this range, use start_line={line + 1}"
     return f"{head}. Continue with start_line={line}, end_line={line}, start_column={next_column}{after}] ..."
 
 
@@ -2824,7 +2828,7 @@ def _read_file_truncation_marker(
 _READ_FILE_PESSIMISTIC_COUNT = 999_999_999
 
 
-def _read_file_marker_reserve(*, line_offset: int, total_lines: int, total: int, start_column: int = 1) -> int:
+def _read_file_marker_reserve(*, line_offset: int, total_lines: int, total: int, start_column: int = 1, ends_at_eof: bool = True) -> int:
     """Longest marker any form can produce for these bounds (every field at its maximum)."""
     column_form = dict(shown_lines=0, continuation="column", next_column=start_column + total)
     forms = [
@@ -2836,7 +2840,7 @@ def _read_file_marker_reserve(*, line_offset: int, total_lines: int, total: int,
     if total_lines > 1:
         # The penultimate line includes the instruction for the next line.
         forms.append(dict(column_form, inside_line=total_lines - 1))
-    return max(len(_read_file_truncation_marker(line_offset=line_offset, total_lines=total_lines, kept=total, total=total, **form)) for form in forms)
+    return max(len(_read_file_truncation_marker(line_offset=line_offset, total_lines=total_lines, kept=total, total=total, ends_at_eof=ends_at_eof, **form)) for form in forms)
 
 
 # Report the cut even when the budget cannot hold text and a continuation.
@@ -2879,7 +2883,7 @@ def _truncate_read_file_output(output: str, max_chars: int, *, line_offset: int 
     total_lines = output.count("\n") + (1 if joined_lines or not output.endswith("\n") else 0)
     # Reserve the longest marker plus one character, so a newline sitting
     # exactly at the budget can still be kept as a complete line.
-    reserve = _read_file_marker_reserve(line_offset=line_offset, total_lines=total_lines, total=total, start_column=start_column)
+    reserve = _read_file_marker_reserve(line_offset=line_offset, total_lines=total_lines, total=total, start_column=start_column, ends_at_eof=ends_at_eof)
     # Test a one-character cut when the conservative reserve uses up the budget.
     kept = max(1, max_chars - reserve - 1)
     boundary = output.rfind("\n", 0, kept + 1)
@@ -2924,14 +2928,22 @@ def _truncate_read_file_output(output: str, max_chars: int, *, line_offset: int 
         if continuation == "column" and (kept == 1 or kept + len(marker) > max_chars):
             line = line_offset + inside_line
             prefix = f"\n{READ_FILE_TRUNCATION_PREFIX} Use start_line={line}, end_line={line}, start_column="
-            after = f". After the line, use start_line={line + 1} and any original end_line" if inside_line < total_lines else ""
-            suffix = f"{after}] ..."
+            after = ""
+            if inside_line < total_lines:
+                after = f". After the line, use start_line={line + 1} and any original end_line"
+            elif not ends_at_eof:
+                after = f". To read beyond this range, use start_line={line + 1}"
+            suffix = "] ..."
             # Every page must have room for the column even when it gains a digit.
             column_width = len(str(start_column + line_len - 1))
-            compact_kept = max_chars - len(prefix) - len(suffix) - column_width
+            compact_kept = max_chars - len(prefix) - len(after) - len(suffix) - column_width
+            if inside_line == total_lines and compact_kept <= line_start:
+                # The column takes priority over a hint outside the requested range.
+                compact_kept += len(after)
+                after = ""
             if compact_kept > line_start:
                 next_column = start_column + compact_kept - line_start
-                return f"{output[:compact_kept]}{prefix}{next_column}{suffix}"
+                return f"{output[:compact_kept]}{prefix}{next_column}{after}{suffix}"
     if kept + len(marker) <= max_chars:
         return f"{output[:kept]}{marker}"
     if continuation != "column":

@@ -325,6 +325,31 @@ async def test_async_read_follows_small_budget_column_hints(tmp_path: Path, asyn
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("budget", [50_000, 138], ids=["full-marker", "compact-marker"])
+async def test_async_read_names_the_line_after_a_bounded_long_line(tmp_path: Path, async_read: _AsyncReadFixture, budget: int) -> None:
+    read, config, _ = async_read
+    config.read_file_output_max_chars = budget
+    line = "y" * (budget + 10)
+    (tmp_path / "uploads" / "source.txt").write_text(f"before\n{line}\nafter", encoding="utf-8", newline="\n")
+
+    result = await read(start_line=2, end_line=2)
+
+    assert result.status == "success"
+    assert len(result.content) <= budget
+    body, separator, marker = result.content.rpartition("\n... [truncated:")
+    assert separator
+    assert f"start_line=2, end_line=2, start_column={len(body) + 1}" in marker
+    resume = re.search(r"beyond this range, use start_line=(\d+)", marker)
+    assert resume is not None
+    assert int(resume[1]) == 3
+    assert "original end_line" not in marker
+
+    remaining = await read(start_line=2, end_line=2, start_column=len(body) + 1)
+    assert body + remaining.content == line
+    assert (await read(start_line=int(resume[1]))).content.endswith("\n3 | after")
+
+
+@pytest.mark.asyncio
 async def test_async_read_suggests_smaller_line_ranges_at_120_chars(tmp_path: Path, async_read: _AsyncReadFixture) -> None:
     read, config, _ = async_read
     config.read_file_output_max_chars = 120

@@ -8,6 +8,8 @@ These functions truncate long tool outputs to prevent context window overflow.
 
 import re
 
+import pytest
+
 from deerflow.sandbox.tools import _truncate_bash_output, _truncate_ls_output, _truncate_read_file_output
 
 
@@ -393,12 +395,13 @@ class TestTruncateReadFileOutput:
         assert f"start_line=2, end_line=2, start_column={column}" in marker
         assert "After finishing this line, continue with start_line=3" in marker
 
-    def test_column_marker_budget_requires_room_for_one_character(self) -> None:
+    @pytest.mark.parametrize("ends_at_eof", [True, False], ids=["at-eof", "bounded"])
+    def test_column_marker_budget_requires_room_for_one_character(self, ends_at_eof: bool) -> None:
         output = "x" * 1000
-        first_page = next(result for budget in range(1, 500) if "start_column=" in (result := _truncate_read_file_output(output, budget)))
+        first_page = next(result for budget in range(1, 500) if "start_column=" in (result := _truncate_read_file_output(output, budget, ends_at_eof=ends_at_eof)))
         assert first_page.startswith("x\n... [truncated:")
         assert "start_line=1, end_line=1, start_column=2" in first_page
-        just_short = _truncate_read_file_output(output, len(first_page) - 1)
+        just_short = _truncate_read_file_output(output, len(first_page) - 1, ends_at_eof=ends_at_eof)
         assert just_short.startswith("... [truncated:")
         assert len(just_short) <= len(first_page) - 1
 
