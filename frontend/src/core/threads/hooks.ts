@@ -808,6 +808,210 @@ export function getThreadHistoryNextPageParam(
 export const threadHistoryQueryKey = (threadId: string) =>
   ["thread-messages", threadId] as const;
 
+export const threadMessageArchiveQueryKey = (threadId: string) =>
+  ["thread-message-archive", threadId] as const;
+
+export function buildThreadMessageArchiveUrl(
+  baseUrl: string,
+  threadId: string,
+) {
+  const normalizedBaseUrl = baseUrl.replace(/\/$/, "");
+  const path = `/api/threads/${encodeURIComponent(threadId)}/message-archive`;
+  return normalizedBaseUrl ? `${normalizedBaseUrl}${path}` : path;
+}
+
+export function combineArchivedAndJournalMessages(
+  archivedMessages: readonly Message[],
+  journalMessages: readonly Message[],
+  supersededRunIds?: ReadonlySet<string>,
+): Message[] {
+  if (archivedMessages.length === 0) {
+    return journalMessages as Message[];
+  }
+  const visibleArchived = dedupeMessagesByIdentity(
+    archivedMessages.filter((message) => {
+      if (supersededRunIds && supersededRunIds.size > 0) {
+        const runId = getMessageRunId(message);
+        if (runId && supersededRunIds.has(runId)) {
+          return false;
+        }
+      }
+      return true;
+    }),
+  );
+  if (visibleArchived.length === 0) {
+    return journalMessages as Message[];
+  }
+  if (journalMessages.length === 0) {
+    return visibleArchived;
+  }
+
+  const firstJournalIndexByIdentity = new Map<string, number>();
+  const firstJournalIndexByRunId = new Map<string, number>();
+  const firstHumanIndexByRunId = new Map<string, number>();
+  const firstVisibleHumanIndexByRunId = new Map<string, number>();
+  journalMessages.forEach((message, index) => {
+    const identity = messageIdentity(message);
+    if (identity && !firstJournalIndexByIdentity.has(identity)) {
+      firstJournalIndexByIdentity.set(identity, index);
+    }
+    const runId = getMessageRunId(message);
+    if (!runId) {
+      return;
+    }
+    if (!firstJournalIndexByRunId.has(runId)) {
+      firstJournalIndexByRunId.set(runId, index);
+    }
+    if (message.type === "human") {
+      if (!firstHumanIndexByRunId.has(runId)) {
+        firstHumanIndexByRunId.set(runId, index);
+      }
+      if (
+        !isHiddenFromUIMessage(message) &&
+        !firstVisibleHumanIndexByRunId.has(runId)
+      ) {
+        firstVisibleHumanIndexByRunId.set(runId, index);
+      }
+    }
+  });
+
+  const slots = new Map<number, Message[]>();
+  const pushToSlot = (slot: number, items: Message[]) => {
+    if (items.length === 0) {
+      return;
+    }
+    slots.set(slot, [...(slots.get(slot) ?? []), ...items]);
+  };
+
+  // Place every archive-only gap (leading, between shared anchors, or trailing)
+  // within the slot interval bounded by its neighboring shared anchors. Verified
+  // run_id anchors place mid-turn compacted steps after their own turn's prompt
+  // even when an earlier completed turn precedes them in the archive, while
+  // never crossing neighboring shared anchors or inverting archive order.
+  const placeGap = (
+    items: Message[],
+    leftAnchorIndex: number | undefined,
+    rightAnchorIndex: number | undefined,
+  ) => {
+    const minSlot = leftAnchorIndex !== undefined ? leftAnchorIndex + 1 : 0;
+    const maxSlot = rightAnchorIndex ?? journalMessages.length;
+    const defaultSlot =
+      leftAnchorIndex !== undefined ? minSlot : (rightAnchorIndex ?? 0);
+
+    if (minSlot > maxSlot) {
+      pushToSlot(minSlot, items);
+      return;
+    }
+
+    const anchoredSlots = new Array<number | undefined>(items.length);
+    const anchoredCeilings = new Array<number | undefined>(items.length);
+    let floorSlot = minSlot;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]!;
+      const runId = getMessageRunId(item);
+      const firstRunIndex = runId
+        ? firstJournalIndexByRunId.get(runId)
+        : undefined;
+      if (!runId || firstRunIndex === undefined) {
+        continue;
+      }
+      const humanIndex =
+        firstVisibleHumanIndexByRunId.get(runId) ??
+        firstHumanIndexByRunId.get(runId);
+      const desiredSlot =
+        item.type !== "human" && humanIndex !== undefined
+          ? humanIndex + 1
+          : firstRunIndex;
+      // When a prompt was rescued during cycle 1 and archived in cycle 2, its
+      // own run's compacted steps appear before it in append-only JSONL; allow
+      // those steps to step immediately past their own opening prompt.
+      const effectiveMaxSlot =
+        item.type !== "human" &&
+        humanIndex !== undefined &&
+        rightAnchorIndex === humanIndex
+          ? humanIndex + 1
+          : maxSlot;
+      if (desiredSlot >= floorSlot && desiredSlot <= effectiveMaxSlot) {
+        anchoredSlots[i] = desiredSlot;
+        anchoredCeilings[i] =
+          item.type !== "human" && humanIndex !== undefined
+            ? Math.max(minSlot, humanIndex)
+            : desiredSlot;
+        floorSlot = desiredSlot;
+      }
+    }
+
+    const upperBound = new Array<number>(items.length);
+    let ceilingSlot = maxSlot;
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (anchoredCeilings[i] !== undefined) {
+        ceilingSlot = Math.min(ceilingSlot, anchoredCeilings[i]!);
+      }
+      upperBound[i] = ceilingSlot;
+    }
+
+    let currentSlot = minSlot;
+    let seenAnchorInGap = false;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]!;
+      const explicitSlot = anchoredSlots[i];
+      if (explicitSlot !== undefined) {
+        currentSlot = explicitSlot;
+        seenAnchorInGap = true;
+        pushToSlot(currentSlot, [item]);
+      } else {
+        const targetSlot = seenAnchorInGap
+          ? currentSlot
+          : Math.max(minSlot, Math.min(defaultSlot, upperBound[i]!));
+        pushToSlot(targetSlot, [item]);
+      }
+    }
+  };
+
+  let pending: Message[] = [];
+  let lastAnchorIndex: number | undefined;
+  let hasMissingArchived = false;
+
+  for (const message of visibleArchived) {
+    const identity = messageIdentity(message);
+    const anchorIndex = identity
+      ? firstJournalIndexByIdentity.get(identity)
+      : undefined;
+    if (anchorIndex !== undefined) {
+      if (pending.length > 0) {
+        placeGap(pending, lastAnchorIndex, anchorIndex);
+        pending = [];
+      }
+      lastAnchorIndex = anchorIndex;
+      continue;
+    }
+    hasMissingArchived = true;
+    pending.push(message);
+  }
+
+  if (!hasMissingArchived) {
+    return journalMessages as Message[];
+  }
+
+  if (pending.length > 0) {
+    placeGap(pending, lastAnchorIndex, undefined);
+  }
+
+  const resolved: Message[] = [];
+  for (let index = 0; index < journalMessages.length; index++) {
+    const slotMessages = slots.get(index);
+    if (slotMessages) {
+      resolved.push(...slotMessages);
+    }
+    resolved.push(journalMessages[index]!);
+  }
+  const trailingSlotMessages = slots.get(journalMessages.length);
+  if (trailingSlotMessages) {
+    resolved.push(...trailingSlotMessages);
+  }
+  return resolved;
+}
+
 export function buildThreadMessagesPageUrl(
   baseUrl: string,
   threadId: string,
@@ -1575,7 +1779,10 @@ export function mergeTransientHistoryBridge(
         (capturedSeq === undefined || existingSeq < capturedSeq)
           ? existingSeq
           : capturedSeq;
-      merged[existingIndex] =
+      const existingRunId = getMessageRunId(existing);
+      const capturedRunId = getMessageRunId(captured);
+      const keptRunId = capturedRunId ?? existingRunId;
+      let nextMessage =
         keptSeq !== undefined && capturedSeq !== keptSeq
           ? ({
               ...captured,
@@ -1585,6 +1792,13 @@ export function mergeTransientHistoryBridge(
               },
             } as Message)
           : captured;
+      if (keptRunId !== undefined && capturedRunId === undefined) {
+        nextMessage = {
+          ...nextMessage,
+          run_id: keptRunId,
+        } as unknown as Message;
+      }
+      merged[existingIndex] = nextMessage;
     }
   }
   return merged;
@@ -2002,6 +2216,9 @@ export function invalidateStoppedThreadCaches(
   void queryClient.invalidateQueries({ queryKey: runInputsKey(threadId) });
   void queryClient.invalidateQueries({
     queryKey: threadHistoryQueryKey(threadId),
+  });
+  void queryClient.invalidateQueries({
+    queryKey: threadMessageArchiveQueryKey(threadId),
   });
   void queryClient.invalidateQueries({
     queryKey: ["thread", "metadata", threadId, isMock],
@@ -2543,6 +2760,62 @@ export function useThreadStream({
         return;
       }
 
+      if (
+        eventType === "messages_archived" &&
+        "messages" in (event as object) &&
+        Array.isArray((event as { messages: unknown }).messages)
+      ) {
+        const rawArchivedMessages = (event as { messages: Message[] }).messages;
+        const rawRunIds =
+          "message_run_ids" in (event as object) &&
+          typeof (event as { message_run_ids?: unknown }).message_run_ids ===
+            "object" &&
+          (event as { message_run_ids?: unknown }).message_run_ids !== null
+            ? (event as { message_run_ids: Record<string, unknown> })
+                .message_run_ids
+            : null;
+        const archivedMessages = rawArchivedMessages.map((message) => {
+          const verifiedRunId =
+            rawRunIds && typeof message.id === "string"
+              ? rawRunIds[message.id]
+              : undefined;
+          if (typeof verifiedRunId === "string" && verifiedRunId) {
+            return {
+              ...message,
+              run_id: verifiedRunId,
+            } as unknown as Message;
+          }
+          return message;
+        });
+        if (archivedMessages.length > 0) {
+          const currentThreadId = threadIdRef.current;
+          if (currentThreadId) {
+            queryClient.setQueryData<Message[]>(
+              threadMessageArchiveQueryKey(currentThreadId),
+              (previous = EMPTY_MESSAGES) =>
+                dedupeMessagesByIdentity([...previous, ...archivedMessages]),
+            );
+          }
+          const preCompactionOrder =
+            messagesRef.current.length > 0
+              ? mergeTransientHistoryBridgeOrder(
+                  transientHistoryOrderRef.current,
+                  messagesRef.current,
+                )
+              : transientHistoryOrderRef.current;
+          transientHistoryOrderRef.current = mergeTransientHistoryBridgeOrder(
+            preCompactionOrder,
+            archivedMessages,
+          );
+          transientHistoryBridgeRef.current = mergeTransientHistoryBridge(
+            transientHistoryBridgeRef.current,
+            archivedMessages,
+          );
+          transientHistoryThreadIdRef.current = currentThreadId;
+        }
+        return;
+      }
+
       const taskUpdate = taskEventToSubtaskUpdate(event);
       if (taskUpdate) {
         updateSubtask(taskUpdate);
@@ -2619,6 +2892,9 @@ export function useThreadStream({
         });
         void queryClient.invalidateQueries({
           queryKey: threadHistoryQueryKey(threadIdRef.current),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: threadMessageArchiveQueryKey(threadIdRef.current),
         });
         void queryClient.invalidateQueries({
           queryKey: threadTokenUsageQueryKey(threadIdRef.current),
@@ -3656,6 +3932,9 @@ export function useThreadStream({
           queryKey: threadHistoryQueryKey(threadId),
         });
         void queryClient.invalidateQueries({
+          queryKey: threadMessageArchiveQueryKey(threadId),
+        });
+        void queryClient.invalidateQueries({
           queryKey: threadTokenUsageQueryKey(threadId),
         });
         return true;
@@ -3836,9 +4115,20 @@ export function useThreadStream({
   // idempotent for entries canonical history has absorbed, so memoizing on the
   // coalesced snapshot cannot pin a stale bridge.
   const mergedMessages = useMemo(() => {
+    const visibleTransientBridge =
+      pendingSupersededRunIds.size === 0 &&
+      pendingSupersededMessageIds.size === 0
+        ? transientHistoryBridgeRef.current
+        : transientHistoryBridgeRef.current.filter((message) => {
+            if (message.id && pendingSupersededMessageIds.has(message.id)) {
+              return false;
+            }
+            const runId = getMessageRunId(message);
+            return !runId || !pendingSupersededRunIds.has(runId);
+          });
     const effectiveHistory = resolveThreadTransientHistoryBridge(
       visibleHistory,
-      transientHistoryBridgeRef.current,
+      visibleTransientBridge,
       transientHistoryThreadIdRef.current,
       threadId,
       transientHistoryOrder,
@@ -3903,6 +4193,8 @@ export function useThreadStream({
         );
   }, [
     currentViewThreadId,
+    pendingSupersededMessageIds,
+    pendingSupersededRunIds,
     previouslyRenderedOrder,
     renderMessages,
     threadId,
@@ -4145,12 +4437,65 @@ export function useThreadHistory(
     });
   }, [messageRows, threadId]);
 
-  const messages = useMemo(() => {
+  const archiveQuery = useQuery<Message[]>({
+    ...THREAD_HISTORY_QUERY_POLICY,
+    queryKey: threadMessageArchiveQueryKey(threadId),
+    enabled: enabled && Boolean(threadId),
+    retry: false,
+    queryFn: async ({ signal }) => {
+      try {
+        const response = await fetch(
+          buildThreadMessageArchiveUrl(getBackendBaseURL(), threadId),
+          {
+            method: "GET",
+            headers: {
+              "Content-Type": "application/json",
+            },
+            credentials: "include",
+            signal,
+          },
+        );
+        if (!response.ok) {
+          return EMPTY_MESSAGES;
+        }
+        const payload = (await response.json()) as { data?: unknown };
+        return Array.isArray(payload?.data)
+          ? (payload.data as Message[])
+          : EMPTY_MESSAGES;
+      } catch (error) {
+        if (signal?.aborted) {
+          throw error;
+        }
+        return EMPTY_MESSAGES;
+      }
+    },
+  });
+
+  const journalMessages = useMemo(() => {
     return buildVisibleHistoryMessages(
       messageRows,
       pendingSupersededRunIds ?? new Set<string>(),
     );
   }, [messageRows, pendingSupersededRunIds]);
+
+  const archivedMessages = archiveQuery.data ?? EMPTY_MESSAGES;
+  const hasMore = Boolean(historyQuery.hasNextPage);
+  const messages = useMemo(() => {
+    if (historyQuery.isPending || hasMore) {
+      return journalMessages;
+    }
+    return combineArchivedAndJournalMessages(
+      archivedMessages,
+      journalMessages,
+      pendingSupersededRunIds,
+    );
+  }, [
+    archivedMessages,
+    hasMore,
+    historyQuery.isPending,
+    journalMessages,
+    pendingSupersededRunIds,
+  ]);
 
   useEffect(() => {
     if (historyQuery.error) {
@@ -4162,7 +4507,7 @@ export function useThreadHistory(
   return {
     messages,
     loading: historyQuery.isLoading || historyQuery.isFetchingNextPage,
-    hasMore: Boolean(historyQuery.hasNextPage),
+    hasMore,
     loadMore: historyQuery.fetchNextPage,
   };
 }
