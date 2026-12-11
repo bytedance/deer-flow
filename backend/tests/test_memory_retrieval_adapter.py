@@ -541,6 +541,33 @@ def test_adapter_composite_ranking_preserves_category_and_limit(category: str | 
         adapter.close()
 
 
+@pytest.mark.parametrize("indexed", [True, False], ids=["fts5", "substring"])
+def test_storage_filters_fact_metadata_before_top_k(tmp_path: Path, indexed: bool) -> None:
+    scope = {"userId": "alice", "agentName": "agent-a"}
+    source = {"type": "test", "threadId": "wanted"}
+    retrieval = FTS5RetrievalAdapter(tmp_path / "facts.sqlite3") if indexed else None
+    storage = FileMemoryStorage(DeerMemConfig(storage_path=str(tmp_path)), retrieval=retrieval)
+    try:
+        facts = [{**_fact(f"other-{index}", "Python deployment", category="preference"), "confidence": 1.0, "source": {"type": "test", "threadId": "other"}} for index in range(9)]
+        facts.extend(
+            [
+                {**_fact("wanted", "Python deployment", category="preference"), "confidence": 0.5, "source": source},
+                {**_fact("wrong-category", "Python deployment", category="context"), "confidence": 1.0, "source": source},
+            ]
+        )
+        storage.apply_changes({"upserts": facts}, user_id="alice", agent_name="agent-a")
+        storage.upsert_fact({**_fact("wrong-scope", "Python deployment", category="preference"), "confidence": 1.0, "source": source}, user_id="bob", agent_name="agent-a")
+
+        filters = {"category": "preference", "source": source}
+        matches = storage.search_facts("Python", scopes=[scope], top_k=1, filters=filters)
+
+        assert [row["fact"]["id"] for row in matches] == ["wanted"]
+        assert matches[0]["matchType"] == ("fts5" if indexed else "substring")
+        assert storage.search_facts("Python", scopes=[scope], top_k=1, filters={"missing": None}) == []
+    finally:
+        storage.close()
+
+
 def test_engine_composite_score_ties_keep_bm25_and_insertion_order() -> None:
     from datetime import UTC, datetime
 
@@ -665,6 +692,21 @@ def test_dotted_query_field_falls_back_to_tokenized_search(tmp_path: Path) -> No
         results = engine.search('"notes.category":上海 OR 天气', scope_user='"alice"', scope_agent='"agent-a"')
 
         assert [item["id"] for item in results] == ["zh-weather"]
+    finally:
+        engine.close()
+
+
+def test_dotted_query_field_fallback_filters_metadata_before_top_k(tmp_path: Path) -> None:
+    engine = FTS5Retrieval(tmp_path / "facts.sqlite3")
+    try:
+        engine.index_fact("higher-score", "beta", confidence=1.0, fact_data={"source": "other"})
+        engine.index_fact("wanted", "beta", confidence=0.5, fact_data={"source": "wanted"})
+        query = '"notes.category":alpha OR beta'
+
+        assert [item["id"] for item in engine.search(query, top_k=1)] == ["higher-score"]
+        results = engine.search(query, top_k=1, fact_filters={"source": "wanted"})
+
+        assert [item["id"] for item in results] == ["wanted"]
     finally:
         engine.close()
 
