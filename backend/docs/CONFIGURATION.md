@@ -189,6 +189,8 @@ channel's `session.config` (for all channels, one channel or one user) takes
 precedence. The GitHub channel instead uses `250`, or a higher
 `session.config` value, unless the agent sets `github.recursion_limit`.
 Embedded `DeerFlowClient` runs retain their own defaults and per-call options.
+The graph-only `make_lead_agent` factory uses the step limit supplied to
+LangGraph. Turn-budget translation for the lead graph happens in Gateway runs.
 
 ### Models
 

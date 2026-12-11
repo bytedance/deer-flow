@@ -497,7 +497,7 @@ def test_public_make_lead_agent_does_not_take_mode_from_runtime_context(monkeypa
 
     monkeypatch.setattr(checkpoint_mode, "_frozen_checkpoint_channel_mode", None)
 
-    def _capture(config, *, app_config, skill_storage=None):
+    def _capture(config, *, app_config, skill_storage=None, apply_turn_budget=True):
         captured["config"] = config
         captured["app_config"] = app_config
         captured["skill_storage"] = skill_storage

@@ -459,6 +459,53 @@ async def test_dispatch_one_input_preserves_claim_error_without_admitting_run(in
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("source_fallback", "expected_limit"), [(True, 8), (False, 1000)])
+async def test_queued_input_preserves_parent_step_limit_precedence(input_store, monkeypatch, source_fallback, expected_limit):
+    from unittest.mock import AsyncMock
+
+    from app.gateway import run_inputs, services
+    from app.gateway.routers import thread_runs
+    from deerflow.agents.lead_agent.agent import _get_runtime_config, _resolve_lead_recursion_limit
+    from deerflow.config.app_config import AppConfig
+    from deerflow.runtime.runs.manager import RunManager
+
+    source_kwargs = {"config": {"recursion_limit": 1000}}
+    if source_fallback:
+        source_kwargs["recursion_limit_is_fallback"] = True
+    await input_store.put(
+        "parent",
+        thread_id="queue-thread",
+        user_id=USER_ID,
+        status="running",
+        kwargs=source_kwargs,
+        owner_worker_id="worker",
+        lease_expires_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+    )
+    inputs = RunInputs(input_store, "parent", USER_ID, "worker")
+    await inputs.reopen()
+    request = SimpleNamespace(state=SimpleNamespace())
+    monkeypatch.setattr(run_inputs, "get_current_user", AsyncMock(return_value=USER_ID))
+    monkeypatch.setattr(run_inputs, "get_agent_runs", lambda _: object())
+    manager = RunManager(store=input_store)
+    monkeypatch.setattr(run_inputs, "get_run_manager", lambda _: manager)
+    monkeypatch.setattr(services, "resolve_thread_assistant_id", AsyncMock(return_value="lead_agent"))
+    create_run = AsyncMock(return_value=SimpleNamespace(run_id="child", status="pending", assistant_id="lead_agent", stop_reason=None))
+    monkeypatch.setattr(thread_runs, "create_run", create_run)
+    body = run_inputs.RunInputRequest(request_id="queued", text="Add an appendix", mode="queue", context={"recursion_limit_is_fallback": True})
+    await run_inputs.submit_run_input("queue-thread", "parent", body, request)
+    await input_store.update_status("parent", "success")
+
+    await run_inputs.dispatch_one_input("queue-thread", "parent", "queued", request)
+
+    dispatched = create_run.await_args.args[1]
+    app_config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}, "max_turns": 4, "max_recursion_limit": 1000})
+    config = services.build_run_config("queue-thread", dispatched.config, None, app_config=app_config)
+    services.merge_run_context_overrides(config, dispatched.context)
+    translated = _resolve_lead_recursion_limit(_get_runtime_config(config), config=config, agent_config=None, app_config=app_config, middlewares=[])
+    assert (config["recursion_limit"] if translated is None else translated) == expected_limit
+
+
+@pytest.mark.asyncio
 async def test_http_input_admission_and_status_are_owner_scoped(input_store, monkeypatch):
     from uuid import UUID, uuid4
 

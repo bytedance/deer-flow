@@ -6939,3 +6939,4 @@ async def test_start_run_forwards_request_max_turns_with_web_step_fallback(_stub
     assert config["recursion_limit"] == 1000
     assert config[RECURSION_LIMIT_FALLBACK_KEY] is True
     assert "recursion_limit_is_fallback" not in config["context"]
+    assert record.kwargs["recursion_limit_is_fallback"] is True

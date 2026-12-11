@@ -287,7 +287,7 @@ async def dispatch_one_input(thread_id, run_id, input_id, request, *, retry=Fals
 
     from app.gateway.routers.thread_runs import create_run, get_run
     from app.gateway.run_models import RunCreateRequest
-    from app.gateway.services import resolve_thread_assistant_id
+    from app.gateway.services import RECURSION_LIMIT_FALLBACK_CONTEXT_KEY, resolve_thread_assistant_id
 
     user_id = await get_current_user(request)
     if user_id is None:
@@ -306,16 +306,20 @@ async def dispatch_one_input(thread_id, run_id, input_id, request, *, retry=Fals
         run = await get_run(thread_id, entry["run_id"], request)
         return AgentRun(thread_id, run.run_id, run.status, run.assistant_id, run.stop_reason)
     message_id = str(uuid5(NAMESPACE_URL, f"deerflow-dispatch:{inputs.run_id}:{input_id}"))
-    context = entry.get("context", {})
-    source_config = (source.get("kwargs") or {}).get("config") or {}
+    context = dict(entry.get("context") or {})
+    source_kwargs = source.get("kwargs") or {}
+    source_config = source_kwargs.get("config") or {}
     limit = source_config.get("recursion_limit")
     config = {"recursion_limit": limit} if type(limit) is int else None
+    # The step limit belongs to the parent request, so keep its fallback status too.
+    if config is not None and source_kwargs.get(RECURSION_LIMIT_FALLBACK_CONTEXT_KEY) is True:
+        context[RECURSION_LIMIT_FALLBACK_CONTEXT_KEY] = True
     # Carry only the parent's admitted retrieval scope, never its files,
     # credentials or framework markers. Normal admission rechecks access.
     from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY
 
     scope = None
-    for message in ((source.get("kwargs") or {}).get("input") or {}).get("messages", []):
+    for message in (source_kwargs.get("input") or {}).get("messages", []):
         if message.get("type", message.get("role")) in ("human", "user"):
             scope = message.get("additional_kwargs", {}).get(KNOWLEDGE_SCOPE_KEY)
     message = {"role": "user", "content": entry["text"], "id": message_id}

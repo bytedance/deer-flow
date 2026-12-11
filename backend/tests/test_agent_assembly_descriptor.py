@@ -245,6 +245,32 @@ class TestLeadAgentAssembly:
         assert assembly.effective_model == assembly.descriptor.effective_model
         assert assembly.descriptor.fingerprint
 
+    def test_graph_factory_reports_the_recursion_limit_used_by_langgraph(self, monkeypatch):
+        from _agent_e2e_helpers import FakeToolCallingModel
+        from langchain.agents import create_agent
+        from langchain_core.messages import AIMessage
+        from langgraph.errors import GraphRecursionError
+
+        from deerflow.agents.lead_agent import agent as lead_agent_module
+        from deerflow.extensions import bind_agent_build_extensions
+
+        self._isolate_from_the_ambient_config(monkeypatch)
+        monkeypatch.setattr(lead_agent_module, "create_agent", create_agent)
+        monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: FakeToolCallingModel(responses=[AIMessage(content="done")]))
+        observed = []
+
+        class Observer:
+            def on_agent_assembled(self, app_store, descriptor):
+                observed.append(descriptor)
+
+        config = {"configurable": {"thread_id": "t-graph-only", "max_turns": 4}, "recursion_limit": 1}
+        with bind_agent_build_extensions(self._extensions_with_an_agent_assembly_observer(Observer())):
+            graph = lead_agent_module.make_lead_agent(config)
+        with pytest.raises(GraphRecursionError, match="Recursion limit of 1 reached"):
+            graph.invoke({"messages": [{"role": "user", "content": "Say hello"}]}, config=config)
+        assert len(observed) == 1
+        assert observed[0].effective_policies["recursion_limit"] == 1
+
     def test_descriptor_hashes_the_same_scoped_prompt_passed_to_the_graph(self, monkeypatch):
         from deerflow_extension_api import canonical_hash
 
