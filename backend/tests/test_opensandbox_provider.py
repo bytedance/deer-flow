@@ -40,6 +40,7 @@ from deerflow.config.paths import Paths, SkillSandboxScope
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxRuntimeError
 from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.middleware import SandboxMiddleware
+from deerflow.sandbox.read_failure import ReadFailureText
 from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
 from deerflow.skills.projection import get_thread_skill_projection_paths
 from deerflow.skills.storage import get_or_new_user_skill_storage
@@ -2849,7 +2850,9 @@ def test_unreadable_file_still_returns_the_error_string(caplog: pytest.LogCaptur
     remote.file_error = _TerminalApiError("internal error", status_code=500)
     box = _box(remote)
     with caplog.at_level(logging.ERROR):
-        assert box.read_file("/mnt/user-data/workspace/x.txt").startswith("Error:")
+        content = box.read_file("/mnt/user-data/workspace/x.txt")
+    assert content.startswith("Error:")
+    assert isinstance(content, ReadFailureText)
     assert any("Failed to read OpenSandbox file" in record.getMessage() for record in caplog.records)
 
 

@@ -64,6 +64,7 @@ from deerflow.sandbox.read_file_contract import READ_FILE_EMPTY, READ_FILE_NO_CO
 from deerflow.sandbox.tools import (
     elision_placeholder_error,
     read_current_file_content,
+    read_result_reports_failure,
     sandbox_authorization_scope,
     sandbox_authorization_scope_async,
 )
@@ -86,10 +87,6 @@ _PAYLOAD_FIELDS: dict[str, tuple[str, ...]] = {
 # request prefix (prompt caching) instead of drifting.
 _ELIDED_PAYLOAD_TEMPLATE = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
 
-# AIO/E2B-style sandboxes convert read failures (including missing files)
-# into "Error: ..." strings instead of raising. Content with this prefix is
-# treated as "cannot inspect" — the gate fails open and no mark is stamped.
-_UNINSPECTABLE_CONTENT_PREFIX = "Error:"
 
 _BLOCK_MESSAGE = "Error: {tool_name} blocked — {path} already exists ({line_desc}) and you have not read its current version. Any write invalidates earlier reads, so re-read before every modification. {read_hint}"
 _TOO_LARGE_MESSAGE = "Error: {tool_name} blocked — {path} already exists and is too large to read, so its current version cannot be checked ({detail}). Inspect or change it with bash instead."
@@ -392,11 +389,11 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
                     return self._blocked_result(tool_call, path, _UNREADABLE_IO_MESSAGE.format(tool_name=tool_name, path=path, detail=detail))
             logger.warning("read-before-write gate could not inspect %r; allowing the write (fail-open)", path, exc_info=True)
             return None
-        if current.startswith(_UNINSPECTABLE_CONTENT_PREFIX):
-            # Error-string sandbox read channel (AIO/E2B): "missing" and
+        if read_result_reports_failure(request.runtime, current):
+            # The read reported a failure instead of content. "Missing" and
             # "unreadable" are indistinguishable here, so fail open — creation
             # proceeds and genuine failures surface from the tool itself.
-            logger.debug("read-before-write gate got an error-string read for %r; allowing the write (fail-open)", path)
+            logger.debug("read-before-write gate got a failed read for %r; allowing the write (fail-open)", path)
             return None
         norm_path = _normalize_mark_path(path)
         if self._latest_mark_hash(request.state, norm_path) == _content_hash(current):
@@ -524,8 +521,8 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
         except Exception:
             logger.debug("read-before-write mark skipped for %r: file not hashable", path, exc_info=True)
             return
-        if content.startswith(_UNINSPECTABLE_CONTENT_PREFIX):
-            logger.debug("read-before-write mark skipped for %r: error-string read channel", path)
+        if read_result_reports_failure(request.runtime, content):
+            logger.debug("read-before-write mark skipped for %r: failed read channel", path)
             return
         message.additional_kwargs[READ_MARK_KEY] = {
             "path": _normalize_mark_path(path),

@@ -403,11 +403,38 @@ The middleware intelligently preserves message context:
 
 **Problem**: Still hitting token limits despite summarization
 
-**Solutions**:
+When automatic compaction skips or its summary call fails, the original history
+stays in place. That protects the conversation but can leave the next request
+larger than the model's input window. DeerFlow handles that case at the model
+boundary without changing stored history.
+
+Before the call, `ContextBudgetMiddleware` compares an approximate token count
+for the request messages and the static system prompt with the model entry's
+`context_window`, less room for the completion and provider framing. If the
+request is over budget, the middleware edits only the outgoing request copy. It
+keeps the leading system messages and the current user turn, keeps each
+tool-call/tool-result pair together, shortens older tool output first, and then
+drops the oldest remaining turns. Checkpoints, saved messages, and the UI keep
+the original history, so the next request starts from the same state.
+
+If a provider still rejects a request with a context-overflow error, the LLM
+error middleware recognizes the status and error code and retries once with the
+same request-only trim. It uses the provider's stated limit when the error
+contains one, reserving the request's declared output cap when one exists, and
+otherwise reduces the rejected request substantially. A
+provider overflow that cannot be reduced, for example because the current turn
+alone is larger than the window, still reaches the user as an error. The
+proactive guard also does nothing when the model entry has no
+`context_window`; in that deployment, the provider-specific recovery path is the
+only bound.
+
+If the errors persist:
+
 1. Lower trigger thresholds to summarize earlier
 2. Reduce `keep` value to preserve fewer messages
 3. Check if individual messages are very large
 4. Consider using fraction-based triggers
+5. Declare `context_window` on the model entry so the request guard can size the budget
 
 ## Implementation Details
 
