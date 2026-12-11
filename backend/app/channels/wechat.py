@@ -101,6 +101,17 @@ def _validate_aes_128_key(key: bytes) -> None:
         raise ValueError("AES-128-ECB requires a 16-byte key")
 
 
+def _ack_code_for_log(code: Any) -> str:
+    """The value of an iLink acknowledgement code, safe to log.
+
+    A malformed code is provider-controlled text and can echo a context
+    credential, so only its type is reported.
+    """
+    if code is None or type(code) in (int, float):
+        return repr(code)
+    return f"<{type(code).__name__}>"
+
+
 def _encrypt_aes_128_ecb(content: bytes, key: bytes) -> bytes:
     _validate_aes_128_key(key)
     padder = padding.PKCS7(128).padder()
@@ -1715,9 +1726,9 @@ class WechatChannel(Channel):
         if not any(code is not None and (type(code) not in (int, float) or code != 0) for code in (ret, errcode)):
             return
         # The provider's free-form errmsg can echo context credentials, and the
-        # retry helper logs this exception at warning/error level. Report the
-        # codes only, as the notification path does.
-        raise RuntimeError(f"iLink {operation} was not acknowledged (ret={ret} errcode={errcode})")
+        # retry helper logs this exception at warning/error level. Report only
+        # the codes, and a malformed code by type, as the notification path does.
+        raise RuntimeError(f"iLink {operation} was not acknowledged (ret={_ack_code_for_log(ret)} errcode={_ack_code_for_log(errcode)})")
 
     def _load_state(self) -> None:
         self._load_auth_state()

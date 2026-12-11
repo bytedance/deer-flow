@@ -837,6 +837,41 @@ def test_send_rejects_a_nonzero_errcode_even_when_ret_is_zero():
     _run(go())
 
 
+def test_send_does_not_put_a_malformed_ack_code_into_the_error():
+    import httpx
+
+    from app.channels.wechat import WechatChannel
+
+    async def go():
+        def handler(_request: httpx.Request) -> httpx.Response:
+            # A malformed code is provider-controlled text and can echo a
+            # context credential.
+            return httpx.Response(200, json={"ret": "ctx-secret", "errcode": 40001})
+
+        channel = WechatChannel(bus=MessageBus(), config={"bot_token": "bot-token"})
+        channel._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        channel._context_tokens_by_chat["wx-user-1"] = "ctx-send"
+        try:
+            with pytest.raises(RuntimeError) as excinfo:
+                await channel.send(
+                    OutboundMessage(
+                        channel_name="wechat",
+                        chat_id="wx-user-1",
+                        thread_id="thread-1",
+                        text="reply text",
+                    ),
+                    _max_retries=1,
+                )
+        finally:
+            await channel._client.aclose()
+
+        assert "ctx-secret" not in str(excinfo.value)
+        assert "ret=<str>" in str(excinfo.value)
+        assert "errcode=40001" in str(excinfo.value)
+
+    _run(go())
+
+
 @pytest.mark.parametrize("payload", [{"ret": 0}, {"ret": 0, "errcode": 0}, {"ret": None, "errcode": 0}])
 def test_send_accepts_omitted_and_zero_success_codes(payload):
     import httpx
