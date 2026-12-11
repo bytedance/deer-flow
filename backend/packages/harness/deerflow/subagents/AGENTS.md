@@ -27,17 +27,14 @@ from `deerflow.utils.messages`. Keep delayed Steer reports as sanitized history.
 - **Clean up before you notify.** Stream cleanup and the final usage snapshot come
   before the terminal notification, because callbacks can arrive before the last
   values chunk.
-- **Drain cleanup under cancellation.** Releasing a capacity slot, removing a
-  queued waiter and stopping the runtime all finish even when the caller is
-  cancelled again while they run. A slot that is not released stays lost until
-  restart.
-- **Caps are not a new status.** A token, turn or loop cap is reported through the
-  additive `stop_reason` field. A capped run with a usable answer stays
-  `completed`, so existing consumers of the status enum keep working.
-- **A handled model failure is still a failure.** The error-handling middleware
-  turns a provider exception into a normal message so that the graph ends cleanly.
-  Read its marker in `additional_kwargs` to decide the task status; do not read the
-  message text.
+- **Drain cleanup through repeated cancellation.** Finish releasing capacity,
+  removing queued waiters and stopping the runtime. An unreleased slot stays
+  lost until restart.
+- **Caps use `stop_reason`, not a new status.** Token, turn or loop caps with a
+  usable answer stay `completed`, preserving existing status consumers.
+- **A handled model failure is still a failure.** Middleware converts provider
+  exceptions to normal messages. Determine task status from its marker in
+  `additional_kwargs`, never from message text.
 
 ## Durable batches
 
@@ -46,9 +43,9 @@ from `deerflow.utils.messages`. Keep delayed Steer reports as sanitized history.
 - **Freeze the policy at admission.** Under `conservative`, record dispatch
   before `execute_async`. Only proven admission rejection can clear it for retry.
   A timeout or missing result after dispatch blocks retry, dependents and follow-up.
-- **Check the skill view after awaited dispatch writes.** Keep the final pin
-  check through `execute_async` await-free; a database wait can outlive the pin.
-  An expired pin switches the item to its own view without clearing dispatch intent.
+- **Check the pin after awaited dispatch writes.** Database waits can outlive it.
+  Keep the check through `execute_async` await-free. An expired pin uses the item's
+  own view without clearing dispatch intent.
 - **Persist data, never live capabilities.** A batch spec stores JSON that a
   different process restores after lease recovery: prompt overlays, knowledge
   scope, acceptance criteria. A malformed stored scope fails the item; it does not

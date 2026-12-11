@@ -20,13 +20,11 @@ changes on both dialects.
 
 ## Both dialects
 
-- **Write JSON columns through `dumps_json_safe`.** PostgreSQL `jsonb` rejects
-  `NaN` and `Infinity`, and SQLite accepts them, so the fault shows only in
-  production. Every engine that writes JSON is wired to it.
-- **JSON filters mean the same in memory, SQLite and PostgreSQL.** Missing
-  differs from null, and a boolean differs from an integer. Stored JSON integers
-  can exceed 64 bits, so compare without casting a stored number to a bounded
-  type.
+- **Every JSON-writing engine uses `dumps_json_safe`.** PostgreSQL `jsonb` rejects
+  `NaN` and `Infinity`; SQLite accepts them.
+- **JSON filters agree in memory and both databases.** Distinguish missing from
+  null and booleans from integers. JSON integers may exceed 64 bits; never cast
+  stored numbers to bounded types for comparison.
 - **`BEGIN IMMEDIATE` locks the whole SQLite database for writes.** Do slow work
   before you open the transaction, and lock only to revalidate and publish.
   Otherwise unrelated writers fail with `database is locked`.
@@ -47,11 +45,11 @@ changes on both dialects.
 
 ## Bootstrap locks
 
-- **Poll `pg_try_advisory_lock`.** A blocking acquire is cut off by the statement
-  timeout, and a second instance then fails to start while a peer migrates.
-- **The bootstrap owns its lock until the migration worker thread finishes and
-  the unlock completes.** Drain both through cancellation. Otherwise a second
-  bootstrap overlaps a running migration, or a pooled session keeps the lock.
+- **Poll `pg_try_advisory_lock`.** Blocking acquisition can hit the statement
+  timeout while a peer migrates, preventing startup.
+- **Hold the bootstrap lock until the migration thread and unlock finish.**
+  Drain both through cancellation to prevent overlapping migrations or a pooled
+  session retaining the lock.
 
 ## Managed subagent file creation
 
@@ -82,9 +80,9 @@ with best-effort cleanup, preserving the original publication outcome.
   cancel never falls back to a local cancel.
 - **Conservative batches persist dispatch intent before launch, fenced by the
   live claim.** Expiry recovery must compare the observed marker before requeue.
-- **Batch polls lock only parents with recoverable or advanceable work.** An
-  unknown outcome and its waiting dependents stay idle; committed recovery still
-  advances the parent timestamp so clients can observe the change.
+- **Batch polls lock only parents with work they can advance or recover.**
+  Unknown outcomes and their dependents stay idle. Committed recovery advances
+  the parent timestamp for clients.
 - **Lease renewal changes the expiry only.** It must not touch `updated_at` or
   overwrite a cancellation that arrived in between.
 
