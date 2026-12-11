@@ -327,6 +327,7 @@ def _make_provider(
         "reconciliation_max_items": 100,
         "reconciliation_max_seconds": 10.0,
     }
+    provider._start_executors()
     return provider
 
 
@@ -5462,6 +5463,104 @@ async def test_e2b_acquire_async_uses_dedicated_executor(monkeypatch):
 
     assert sandbox_id == "async-e2b"
     assert thread_names == ["e2b-sandbox-acquire_0"]
+
+
+@pytest.mark.anyio
+async def test_e2b_acquire_async_reuses_live_vm_while_cold_callers_wait(monkeypatch):
+    """A thread that already owns a VM is not queued behind cold callers (#9119)."""
+    p = _make_provider(replicas=2, overflow_policy="wait", acquire_timeout=30)
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    # One worker: the cold caller parks it in the capacity wait below.
+    p._acquire_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="e2b-sandbox-acquire")
+
+    p.acquire("holder", user_id="u1")
+    warm_id = p.acquire("warm", user_id="u1")
+    creates_before = len(fake_cls.create_calls)
+
+    cold_waiting = threading.Event()
+    reserve_local_capacity = p._reserve_local_capacity
+
+    def observe_capacity_wait(*args, **kwargs):
+        cold_waiting.set()
+        return reserve_local_capacity(*args, **kwargs)
+
+    monkeypatch.setattr(p, "_reserve_local_capacity", observe_capacity_wait)
+
+    cold = asyncio.create_task(p.acquire_async("cold", user_id="u1"))
+    try:
+        assert await asyncio.get_running_loop().run_in_executor(None, cold_waiting.wait, 5)
+
+        assert await asyncio.wait_for(p.acquire_async("warm", user_id="u1"), timeout=5) == warm_id
+        assert not cold.done()
+        assert len(fake_cls.create_calls) == creates_before
+        assert p._reserved_slots == 0
+    finally:
+        p.shutdown()
+    with pytest.raises(SandboxCapacityExceededError):
+        await asyncio.wait_for(cold, timeout=5)
+
+
+class _SignallingExecutor(ThreadPoolExecutor):
+    """A one-worker pool that signals when it picks up its first job."""
+
+    def __init__(self, started: threading.Event) -> None:
+        super().__init__(max_workers=1, thread_name_prefix="test-reuse")
+        self._started = started
+
+    def submit(self, fn, /, *args, **kwargs):
+        def run():
+            self._started.set()
+            return fn(*args, **kwargs)
+
+        return super().submit(run)
+
+
+@pytest.mark.anyio
+async def test_e2b_reuse_probe_never_queues_behind_a_busy_thread_key(monkeypatch):
+    """A held thread key must not fill the reuse pool and starve other threads.
+
+    A cold acquire holds its thread's serializer through the capacity wait, so
+    a blocking reuse probe would let a few same-key callers occupy every reuse
+    worker; an unrelated healthy VM would then wait behind them.
+    """
+    p = _make_provider(replicas=2, overflow_policy="wait", acquire_timeout=2)
+    _install_fake_sdk(monkeypatch, p)
+    holder_id = p.acquire("holder", user_id="u1")
+    p.acquire("warm", user_id="u1")
+
+    probe_started = threading.Event()
+    original_reuse_executor = p._reuse_executor
+    p._reuse_executor = _SignallingExecutor(probe_started)
+    original_reuse_executor.shutdown(wait=False, cancel_futures=True)
+
+    busy_key = p._thread_key("busy", "u1")
+    key_held = threading.Event()
+    release_key = threading.Event()
+
+    def hold_busy_key():
+        with p._acquire_serializer.hold(busy_key):
+            key_held.set()
+            release_key.wait(20)
+
+    key_holder = threading.Thread(target=hold_busy_key, daemon=True)
+    key_holder.start()
+    loop = asyncio.get_running_loop()
+    assert await loop.run_in_executor(None, key_held.wait, 5)
+
+    busy = asyncio.create_task(p.acquire_async("busy", user_id="u1"))
+    try:
+        # The busy key's probe owns the only reuse worker from here on.
+        assert await loop.run_in_executor(None, probe_started.wait, 5)
+        assert await asyncio.wait_for(p.acquire_async("holder", user_id="u1"), timeout=5) == holder_id
+        release_key.set()
+        key_holder.join(5)
+        with pytest.raises(SandboxCapacityExceededError):
+            await asyncio.wait_for(busy, timeout=10)
+    finally:
+        busy.cancel()
+        release_key.set()
+        key_holder.join(5)
+        p.shutdown()
 
 
 # ── Race-condition regression tests ──────────────────────────────────────
