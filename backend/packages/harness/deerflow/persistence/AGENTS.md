@@ -82,6 +82,9 @@ with best-effort cleanup, preserving the original publication outcome.
   cancel never falls back to a local cancel.
 - **Conservative batches persist dispatch intent before launch, fenced by the
   live claim.** Expiry recovery must compare the observed marker before requeue.
+- **Batch polls lock only parents with recoverable or advanceable work.** An
+  unknown outcome and its waiting dependents stay idle; committed recovery still
+  advances the parent timestamp so clients can observe the change.
 - **Lease renewal changes the expiry only.** It must not touch `updated_at` or
   overwrite a cancellation that arrived in between.
 

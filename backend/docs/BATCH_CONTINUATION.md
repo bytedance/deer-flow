@@ -40,15 +40,15 @@ even before the next recovery poll. The external operation may already have
 taken effect. This slice provides no reconciliation or unknown retry operation.
 Inspect the external system before arranging further work.
 
-Migration `0053_batch_recovery` adds nullable policy, attempt and dispatch fields;
-legacy batches retain `retry`. Upgrade all batch workers before enabling this
-policy. Downgrade is refused while conservative work or unknown outcomes remain
-outstanding. To roll back from `0067_merge_batch_recovery` to the upstream
-`0066_coord_task_list_index` schema, use the Alembic downgrade target
-`0053_batch_recovery@0052_batch_continuation`. This removes the batch recovery
-columns while preserving the upstream schema, including explicit item retry
-generations and the owner-scoped coordination task index. Databases stamped at
-earlier batch recovery revisions upgrade through the retained merge history.
+Migration `0067_batch_recovery` follows `0066_coord_task_list_index` and adds
+nullable policy, attempt and dispatch fields; legacy batches retain `retry`.
+Stop batch workers during the metadata upgrade and upgrade all workers before
+enabling this policy. Downgrade is refused while conservative work or unknown
+outcomes remain outstanding, before changing the schema or version stamp.
+Once those guards pass, the standard Alembic `downgrade -1` returns to
+`0066_coord_task_list_index`, removing only recovery columns while preserving
+upstream tables, reports, explicit item retry generations and the owner-scoped
+coordination task index. Startup can safely upgrade that single revision again.
 
 There is no guarantee of exactly-once external effects: the regression
 establishes that this crash recovery path does not repeat the write.

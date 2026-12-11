@@ -938,6 +938,8 @@ export interface Translations {
     outcomeUnknown: string;
     outcomeUnknownCount: (count: number) => string;
     outcomeUnknownHint: string;
+    errorDetails: string;
+    attemptId: string;
     followUpStopped: string;
     workerUnavailable: string;
     empty: string;

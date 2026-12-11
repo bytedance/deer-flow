@@ -424,6 +424,8 @@ leaves the item unresolved and the UI hides the retry action because the externa
 may already have succeeded. Dependents and the requested follow-up wait. Independent
 items can continue, recorded results stay available, and known execution failures
 can be retried explicitly. Recovery has been verified with one Gateway and SQLite.
+Open **Review result** to see the stored error details and attempt ID, when available,
+and use them to investigate whether the external operation took effect.
 See the [recovery contract](../../backend/docs/BATCH_CONTINUATION.md#conservative-recovery-opt-in)
 for cancellation, migration and how to investigate an unknown outcome.
 

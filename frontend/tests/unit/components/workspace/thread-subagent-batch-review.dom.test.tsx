@@ -205,7 +205,17 @@ describe("stored batch result review", () => {
         status: "outcome_unknown",
         error: "Execution outcome is unknown",
       };
-      detail = { ...detail, ...compactItem, report: null, evidence: null };
+      const diagnostic =
+        'Lease expired after dispatch: <img src=x onerror="alert(1)">';
+      const attemptId = "attempt-for-operator-lookup";
+      detail = {
+        ...detail,
+        ...compactItem,
+        error: diagnostic,
+        attempt_id: attemptId,
+        report: null,
+        evidence: null,
+      };
       const t = await openReview(locale);
       const dialog = screen.getByRole("dialog", { name: t.resultTitle });
       expect(screen.getByText(count)).toBeDefined();
@@ -214,6 +224,19 @@ describe("stored batch result review", () => {
       expect(screen.queryByText(t.followUpPending)).toBeNull();
       expect(await within(dialog).findByText(label)).toBeDefined();
       expect(within(dialog).getByText(explanation)).toBeDefined();
+      expect(
+        within(dialog).getByText(
+          locale === "en-US" ? "Error details" : "错误详情",
+        ),
+      ).toBeDefined();
+      expect(within(dialog).getByText(diagnostic)).toBeDefined();
+      expect(within(dialog).queryByRole("img")).toBeNull();
+      expect(
+        within(dialog).getByText(
+          locale === "en-US" ? "Attempt ID" : "执行尝试 ID",
+        ),
+      ).toBeDefined();
+      expect(within(dialog).getByText(attemptId)).toBeDefined();
       expect(screen.queryByText("outcome_unknown")).toBeNull();
       expect(screen.queryByText("Execution outcome is unknown")).toBeNull();
       expect(
@@ -221,6 +244,16 @@ describe("stored batch result review", () => {
       ).toBeNull();
     },
   );
+
+  it("keeps the unknown outcome explanation when diagnostic fields are absent", async () => {
+    compactItem = { ...item, status: "outcome_unknown" };
+    detail = { ...detail, ...compactItem, attempt_id: null, error: null };
+    const t = await openReview();
+    const dialog = screen.getByRole("dialog", { name: t.resultTitle });
+    expect(await within(dialog).findByText(t.outcomeUnknownHint)).toBeDefined();
+    expect(within(dialog).queryByText("Error details")).toBeNull();
+    expect(within(dialog).queryByText("Attempt ID")).toBeNull();
+  });
 
   it("refreshes an open terminal detail after an external retry and completion", async () => {
     compactItem = { ...item, status: "failed", error: "Previous failure" };

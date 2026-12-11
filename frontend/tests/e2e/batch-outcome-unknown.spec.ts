@@ -172,6 +172,10 @@ for (const zh of [false, true]) {
     });
     await expect(detail.getByText(unknown, { exact: true })).toBeVisible();
     await expect(detail.getByText(hint, { exact: true })).toBeVisible();
+    await expect(detail.getByText(write.error, { exact: true })).toBeVisible();
+    await expect(
+      detail.getByText(write.attempt_id, { exact: true }),
+    ).toBeVisible();
     await expect(
       detail.getByText(
         zh ? "该条目还没有保存报告。" : "No report has been stored yet.",

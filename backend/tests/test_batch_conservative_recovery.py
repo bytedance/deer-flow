@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 from pydantic import ValidationError
-from sqlalchemy import update
+from sqlalchemy import event, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.schema import DropSchema
 
@@ -41,19 +41,19 @@ async def repo(tmp_path, request):
         await close_engine()
 
 
-async def create(repo, *, policy="conservative", attempts=3, dependent=True, independent=False):
+async def create(repo, *, policy="conservative", attempts=3, dependent=True, independent=False, batch_id="batch"):
     items = [{"key": "write", "prompt": "Write one record"}]
     if dependent:
         items.append({"key": "after", "prompt": "Use the record", "depends_on": ["write"]})
     if independent:
         items.append({"key": "independent", "prompt": "Unrelated work"})
     return await repo.create_batch(
-        batch_id="batch",
+        batch_id=batch_id,
         user_id="owner",
         thread_id="thread",
         run_id="run",
         tool_call_id="call",
-        submission_key="run:call",
+        submission_key=f"run:call:{batch_id}",
         title="Recovery",
         subagent_type="general-purpose",
         items=items,
@@ -382,3 +382,59 @@ async def test_unknown_result_does_not_hold_an_independent_worker_slot(repo):
     assert batch["status"] == "running" and batch["completed_at"] is None
     assert batch["counts"]["outcome_unknown"] == batch["counts"]["succeeded"] == batch["counts"]["pending"] == 1
     assert await repo.claim_continuations(now=now + timedelta(seconds=13), lease_owner="followup", lease_seconds=10) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dependent", [False, True])
+async def test_stationary_unknown_batches_need_only_one_poll_query_and_allow_new_work(repo, dependent):
+    await create(repo, dependent=dependent)
+    now = datetime(2040, 1, 1, tzinfo=UTC)
+    [item] = await claim(repo, now)
+    assert await repo.mark_item_dispatch_started(item["id"], lease_owner="worker", now=now)
+    assert await claim(repo, now + timedelta(seconds=11), "replacement") == []
+    before = await repo.list_items("batch", user_id="owner")
+    assert before[0]["status"] == "outcome_unknown"
+    if dependent:
+        assert before[1]["status"] == "pending"
+
+    engine = get_engine().sync_engine
+    statements = []
+
+    def capture(_connection, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        for seconds in (12, 13, 14):
+            statements.clear()
+            assert await claim(repo, now + timedelta(seconds=seconds), "replacement") == []
+            assert len(statements) == 1, statements
+            assert statements[0].lstrip().upper().startswith("SELECT ")
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    await create(repo, dependent=False, batch_id="new-batch")
+    [new_item] = await claim(repo, now + timedelta(seconds=15), "replacement")
+    assert new_item["batch_id"] == "new-batch"
+    assert await repo.list_items("batch", user_id="owner") == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paused", [False, True])
+async def test_expired_dispatch_refreshes_parent_timestamp_without_claimed_sibling(repo, paused):
+    await create(repo)
+    now = datetime(2040, 1, 1, tzinfo=UTC)
+    [item] = await claim(repo, now)
+    assert await repo.mark_item_dispatch_started(item["id"], lease_owner="worker", now=now)
+    if paused:
+        await repo.pause_batch("batch", user_id="owner")
+    before = await repo.get_batch("batch", user_id="owner")
+
+    recovered_at = now + timedelta(seconds=11)
+    assert await claim(repo, recovered_at, "replacement") == []
+    after = await repo.get_batch("batch", user_id="owner")
+    assert datetime.fromisoformat(after["updated_at"]) == recovered_at
+    assert after["updated_at"] != before["updated_at"]
+    assert after["status"] == ("paused" if paused else "running")
+    assert after["completed_at"] is None
+    assert after["counts"]["outcome_unknown"] == after["counts"]["pending"] == 1

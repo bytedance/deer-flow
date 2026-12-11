@@ -21,9 +21,7 @@ from deerflow.persistence.mcp_oauth_tokens import McpOAuthTokenRow
 from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 
 REVISION = "0047_mcp_oauth_tokens"
-HEAD = "0067_merge_batch_recovery"
-RECOVERY_HEAD = "0061_merge_batch_recovery"
-RECOVERY_REVISION = "0059_merge_batch_recovery"
+HEAD = "0067_batch_recovery"
 BATCH_ITEM_RETRY_REVISION = "0065_batch_item_retry_generation"
 COORDINATION_CHANNEL_ORIGIN_REVISION = "0064_coordination_channel_origin"
 SCHEDULED_TASK_SUBAGENTS_REVISION = "0063_scheduled_task_subagents"
@@ -57,12 +55,7 @@ pytestmark = pytest.mark.asyncio
 async def test_0047_remains_in_the_single_migration_chain():
     script = ScriptDirectory(str(bootstrap._MIGRATIONS_DIR))
     assert script.get_heads() == [HEAD]
-    assert set(script.get_revision(HEAD).down_revision) == {"0066_coord_task_list_index", "0065_merge_batch_recovery"}
-    assert set(script.get_revision("0065_merge_batch_recovery").down_revision) == {COORDINATION_CHANNEL_ORIGIN_REVISION, RECOVERY_HEAD}
-    assert set(script.get_revision(RECOVERY_HEAD).down_revision) == {COORDINATION_RUN_SETTINGS_REVISION, RECOVERY_REVISION}
-    assert set(script.get_revision(RECOVERY_REVISION).down_revision) == {BROWSER_OAUTH_REVISION, "0056_merge_batch_recovery"}
-    assert set(script.get_revision("0056_merge_batch_recovery").down_revision) == {"0055_thread_shares", "0053_batch_recovery"}
-    assert script.get_revision("0053_batch_recovery").down_revision == "0052_batch_continuation"
+    assert script.get_revision(HEAD).down_revision == "0066_coord_task_list_index"
     assert len(script.get_heads()) == 1
     assert script.get_revision("0066_coord_task_list_index").down_revision == BATCH_ITEM_RETRY_REVISION
     assert script.get_revision(BATCH_ITEM_RETRY_REVISION).down_revision == COORDINATION_CHANNEL_ORIGIN_REVISION

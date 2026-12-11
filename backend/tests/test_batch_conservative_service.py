@@ -9,6 +9,8 @@ import pytest
 
 from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
+from deerflow.skills import projection as projection_module
+from deerflow.skills.projection import ThreadSkillViewPin, ThreadSkillViewRevision
 from deerflow.subagents import batch_service as service_module
 from deerflow.subagents.batch_runtime import BatchSubmitRequest
 from deerflow.subagents.batch_service import SubagentBatchService
@@ -86,6 +88,73 @@ async def test_conservative_launch_waits_for_committed_dispatch_intent(execution
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("expires_during_commit", [False, True])
+async def test_dispatch_commit_rechecks_the_skill_view_before_launch(execution, monkeypatch, tmp_path, expires_during_commit):
+    service, repository, executor, _result, item = execution
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(projection_module, "_now", lambda: clock.now)
+    pin = ThreadSkillViewPin(
+        storage=SimpleNamespace(),
+        scope_root=tmp_path,
+        owner="item-1:claim-1",
+        holder="batch batch-1",
+        skills=("my-skill",),
+        revision=ThreadSkillViewRevision(policy=("my-skill",), source_signature="src", view_signature="view"),
+        ttl_seconds=2,
+        expires_at=2,
+    )
+    monkeypatch.setattr(service_module, "_pin_for_item", AsyncMock(return_value=pin))
+    construct = Mock(return_value=executor)
+    monkeypatch.setattr(service_module, "SubagentExecutor", construct)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def commit(*_args, **_kwargs):
+        entered.set()
+        await release.wait()
+        return True
+
+    repository.mark_item_dispatch_started.side_effect = commit
+    task = asyncio.create_task(service._execute_item(item, lease_owner="claim-1"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        executor.execute_async.assert_not_called()
+        # Both acquisition and the post-assembly authorization check ran before
+        # entering the database wait, using the same owner as the marker.
+        assert repository.renew_item_lease.await_count == 2
+        assert repository.renew_item_lease.await_args.kwargs["lease_owner"] == "claim-1"
+        assert repository.mark_item_dispatch_started.await_args.kwargs["lease_owner"] == "claim-1"
+        if expires_during_commit:
+            clock.now = 3.0
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 2)
+        # Expired pins release off-loop to keep the launch window await-free.
+        await asyncio.gather(*service_module._abandoned_pin_releases)
+
+    executor.execute_async.assert_called_once()
+    assert construct.call_args.kwargs.get("parent_sandbox_skills") == (None if expires_during_commit else pin.skills)
+    repository.finalize_item.assert_awaited_once()
+    assert repository.finalize_item.await_args.kwargs["succeeded"] is True
+    repository.mark_item_outcome_unknown.assert_not_awaited()
+    repository.requeue_item_after_admission_failure.assert_not_awaited()
+    assert pin._released
+
+
+@pytest.mark.asyncio
+async def test_lost_lease_before_dispatch_never_records_intent_or_launches(execution):
+    service, repository, executor, _result, item = execution
+    repository.renew_item_lease.side_effect = [
+        {"valid": True, "cancel_requested": False},
+        {"valid": False, "cancel_requested": True},
+    ]
+    await service._execute_item(item, lease_owner="claim-1")
+    assert repository.renew_item_lease.await_count == 2
+    repository.mark_item_dispatch_started.assert_not_awaited()
+    executor.execute_async.assert_not_called()
+    repository.finalize_item.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_rejected_dispatch_intent_never_launches(execution):
     service, repository, executor, _result, item = execution
     repository.mark_item_dispatch_started.return_value = False
@@ -95,11 +164,13 @@ async def test_rejected_dispatch_intent_never_launches(execution):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["dispatch_commit", "launch", "missing_execution", "result_commit", "timeout"])
+@pytest.mark.parametrize("failure", ["dispatch_commit", "construction", "launch", "missing_execution", "result_commit", "timeout"])
 async def test_uncertain_dispatch_never_enters_ordinary_retry(execution, monkeypatch, failure):
     service, repository, executor, result, item = execution
     if failure == "dispatch_commit":
         repository.mark_item_dispatch_started.side_effect = OSError("commit acknowledgement lost")
+    elif failure == "construction":
+        monkeypatch.setattr(service_module, "SubagentExecutor", Mock(side_effect=RuntimeError("executor construction failed")))
     elif failure == "launch":
         executor.execute_async.side_effect = RuntimeError("launch acknowledgement lost")
     elif failure == "missing_execution":

@@ -625,17 +625,40 @@ class SubagentBatchRepository:
             return []
         claimed: list[dict[str, Any]] = []
         async with self._sf() as session:
-            expired_items = select(SubagentBatchItemRow.id).where(
-                SubagentBatchItemRow.batch_id == SubagentBatchRow.id,
+            batch_items = select(SubagentBatchItemRow.id).where(SubagentBatchItemRow.batch_id == SubagentBatchRow.id)
+            expired_items = batch_items.where(
                 SubagentBatchItemRow.status.in_(("leased", "running")),
                 SubagentBatchItemRow.lease_expires_at < now,
                 SubagentBatchItemRow.id.not_in(exclude_item_ids),
+            )
+            ready_items = batch_items.where(self._dependencies_ready(), SubagentBatchItemRow.cancel_requested_at.is_(None))
+            queued_items = ready_items.where(SubagentBatchItemRow.status == "queued", SubagentBatchItemRow.id.not_in(exclude_item_ids))
+            pending_items = ready_items.where(SubagentBatchItemRow.status == "pending")
+            item_count = select(func.count()).select_from(SubagentBatchItemRow).where(SubagentBatchItemRow.batch_id == SubagentBatchRow.id)
+            running_count = item_count.where(SubagentBatchItemRow.status.in_(("leased", "running"))).scalar_subquery()
+            live_count = item_count.where(SubagentBatchItemRow.status.in_(ITEM_ACTIVE_STATUSES)).scalar_subquery()
+            prerequisite = aliased(SubagentBatchItemRow)
+            blocked_items = (
+                batch_items.join(SubagentBatchDependencyRow, SubagentBatchDependencyRow.item_id == SubagentBatchItemRow.id)
+                .join(prerequisite, prerequisite.id == SubagentBatchDependencyRow.prerequisite_id)
+                .where(
+                    SubagentBatchItemRow.status.in_(("pending", "queued")),
+                    or_(prerequisite.status.in_(("failed", "cancelled")), (prerequisite.status == "succeeded") & prerequisite.stop_reason.is_not(None)),
+                )
+            )
+            # Unknown outcomes and their waiting dependents cannot advance on a
+            # timer. Filter before locking parents, so idle batches cost no
+            # per-batch reads or locks while other batches continue normally.
+            advanceable = or_(
+                queued_items.exists() & (running_count < SubagentBatchRow.max_running_items),
+                pending_items.exists() & (live_count < SubagentBatchRow.max_live_items),
+                blocked_items.exists(),
             )
             batches = list(
                 (
                     await session.execute(
                         select(SubagentBatchRow)
-                        .where(or_(SubagentBatchRow.status.in_(("queued", "running")), (SubagentBatchRow.status == "paused") & expired_items.exists()))
+                        .where(SubagentBatchRow.status.in_(BATCH_ACTIVE_STATUSES), or_(expired_items.exists(), SubagentBatchRow.status.in_(("queued", "running")) & advanceable))
                         .order_by(SubagentBatchRow.created_at, SubagentBatchRow.id)
                         .with_for_update(skip_locked=True)
                     )
@@ -660,17 +683,15 @@ class SubagentBatchRepository:
                         )
                     ).scalars()
                 )
-                terminalized_expired = False
+                recovered_expired = False
                 for item in expired:
                     values = {"lease_owner": None, "lease_expires_at": None, "updated_at": now}
-                    terminal = item.cancel_requested_at is not None or item.attempt >= batch.max_attempts
                     if item.cancel_requested_at is not None:
                         values.update(status="cancelled", completed_at=now)
                     elif batch.recovery_policy == "conservative" and item.dispatch_started_at is not None:
                         # The intent commits before executor admission. A missing
                         # result cannot establish that its tools had no effect,
                         # even if the running-status acknowledgement was lost.
-                        terminal = False
                         values.update(status="outcome_unknown", error="Execution lease expired after dispatch; outcome unknown. Automatic replay is blocked.")
                     elif item.attempt >= batch.max_attempts:
                         values.update(status="failed", error=item.error or "Execution lease expired after the maximum retry count", completed_at=now)
@@ -692,9 +713,10 @@ class SubagentBatchRepository:
                         # A heartbeat may have renewed after SQLite's unlocked
                         # expiry read. Only the unchanged expired claim is ours.
                         await session.refresh(item)
-                        terminalized_expired |= terminal
+                        recovered_expired = True
 
-                if terminalized_expired:
+                if recovered_expired:
+                    await session.refresh(batch)
                     await self._refresh_batch_status(session, batch, now=now)
 
                 # Pausing blocks new work, not recovery of an abandoned attempt.

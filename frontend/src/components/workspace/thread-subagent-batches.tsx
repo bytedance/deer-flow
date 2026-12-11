@@ -464,6 +464,28 @@ function BatchItemDetail({ detail }: { detail: SubagentBatchItemDetail }) {
           <div className="bg-muted/40 rounded-md p-3">
             <Badge variant="outline">{t.subagentBatches.outcomeUnknown}</Badge>
             <p className="mt-2">{t.subagentBatches.outcomeUnknownHint}</p>
+            {(Boolean(detail.error) || Boolean(detail.attempt_id)) && (
+              <dl className="mt-3 space-y-2">
+                {detail.error && (
+                  <div>
+                    <dt className="font-medium">
+                      {t.subagentBatches.errorDetails}
+                    </dt>
+                    <dd className="break-words whitespace-pre-wrap">
+                      {detail.error}
+                    </dd>
+                  </div>
+                )}
+                {detail.attempt_id && (
+                  <div>
+                    <dt className="font-medium">
+                      {t.subagentBatches.attemptId}
+                    </dt>
+                    <dd className="font-mono break-all">{detail.attempt_id}</dd>
+                  </div>
+                )}
+              </dl>
+            )}
           </div>
         )}
         <section>

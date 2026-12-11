@@ -1134,6 +1134,8 @@ export const enUS: Translations = {
     outcomeUnknownCount: (count) => `${count} outcome unknown`,
     outcomeUnknownHint:
       "The operation may have taken effect before its result was saved. It will not be retried automatically; dependent items remain blocked.",
+    errorDetails: "Error details",
+    attemptId: "Attempt ID",
     followUpStopped: "Automatic follow-up has stopped.",
     workerUnavailable:
       "The batch worker is not running. Historical batches remain available in read-only mode.",

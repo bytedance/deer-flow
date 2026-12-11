@@ -833,17 +833,26 @@ class SubagentBatchService:
             # terminalized this item (or its lease may have been lost) while
             # assembly blocked in the worker thread — the poll loop's checks
             # only start after execute_async(), so launching without this
-            # check would run work the user already cancelled. Nothing is
-            # awaited between this check and execute_async().
+            # check would run work the user already cancelled. Conservative
+            # dispatch also fences ownership when it records intent below.
             if not await lease.renew():
                 logger.info(
                     "Durable batch item %s cancelled or lease lost during tool assembly; skipping launch",
                     item_id,
                 )
                 return
+            if conservative:
+                # Record intent before selecting the executor's skill view:
+                # a database lock wait can outlive the pin. Even a lost commit
+                # acknowledgement is uncertain; only the repository can
+                # determine whether dispatch was recorded.
+                dispatch_attempted = True
+                if not await self._repository.mark_item_dispatch_started(item_id, lease_owner=lease.owner, now=datetime.now(UTC)):
+                    return
+            # Keep this view check through execute_async() await-free.
             if view_pin is not None and not view_pin.is_live():
-                # The pin lapsed while the renewal was pending, so another run
-                # may already rebuild the view: launch on the item's own view.
+                # The pin lapsed during renewal or dispatch intent, so another
+                # run may already rebuild the view: launch on the item's own view.
                 # Released in the background to keep the launch await-free.
                 logger.info("Skill view pin of durable batch item %s lapsed before launch; the item keeps its own view", item_id)
                 _release_pin_in_background(view_pin)
@@ -880,13 +889,6 @@ class SubagentBatchService:
                 **executor_kwargs,
             )
             prompt = f"Durable batch item key: {item['item_key']}\nThis item may be retried after a worker crash. Keep side effects idempotent and use the item key as the idempotency identity.\n\n{item['prompt']}"
-            if conservative:
-                # Record intent before handing work to the isolated executor.
-                # Even a lost commit acknowledgement is uncertain; only the
-                # repository can determine whether dispatch was recorded.
-                dispatch_attempted = True
-                if not await self._repository.mark_item_dispatch_started(item_id, lease_owner=lease.owner, now=datetime.now(UTC)):
-                    return
             execution_id = executor.execute_async(prompt, task_id=item_id)
             self._execution_ids[item_id] = execution_id
             marked_running = False

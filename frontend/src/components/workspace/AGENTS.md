@@ -18,7 +18,8 @@ pnpm catalog:sync   # after a change to the capability catalog
 ## Requests and dialogs
 
 - **Batch items with `outcome_unknown` stay unresolved.** Localize their status,
-  count and waiting follow-up, and hide retry for these items.
+  count and waiting follow-up, and hide retry for these items. Keep available
+  error details and attempt IDs visible as plain text in the result dialog.
 - **A dialog aborts its requests when it closes**, and ignores a callback that
   arrives for an earlier user, skill or thread. A late response must not write
   into a dialog that now shows something else.

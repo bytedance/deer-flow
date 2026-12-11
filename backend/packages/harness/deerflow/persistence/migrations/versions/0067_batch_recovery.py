@@ -1,14 +1,14 @@
 """Persist native batch recovery policy and pre-dispatch attempt identity.
 
-Revision ID: 0053_batch_recovery
-Revises: 0052_batch_continuation
+Revision ID: 0067_batch_recovery
+Revises: 0066_coord_task_list_index
 """
 
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0053_batch_recovery"
-down_revision = "0052_batch_continuation"
+revision = "0067_batch_recovery"
+down_revision = "0066_coord_task_list_index"
 branch_labels = None
 depends_on = None
 
