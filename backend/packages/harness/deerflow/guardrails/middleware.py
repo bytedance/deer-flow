@@ -185,7 +185,7 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
             logger.warning("Failed to record middleware:guardrail event", exc_info=True)
 
     async def recheck_source(self, source: GuardrailRequest, context: dict, *, tool_name: str, tool_call_id: str | None) -> bool:
-        """Evaluate the original source and attribute any denial to the dependent tool call."""
+        """Evaluate the original source and log denials and provider errors against the dependent call."""
         provider_error = False
         try:
             decision = await self.provider.aevaluate(source)
@@ -196,18 +196,19 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
         except Exception as error:
             logger.warning("Could not recheck source authorization (%s)", type(error).__name__)
             provider_error = True
-            decision = GuardrailDecision(allow=False, reasons=[GuardrailReason(code="oap.evaluator_error", message="guardrail source recheck error (fail-closed)")])
-        if decision.allow:
+            failure_mode = "fail-closed" if self.fail_closed else "fail-open"
+            decision = GuardrailDecision(allow=not self.fail_closed, reasons=[GuardrailReason(code="oap.evaluator_error", message=f"guardrail source recheck error ({failure_mode})")])
+        if decision.allow and not provider_error:
             return True
         self._record_guardrail_event(
             context,
             replace(source, tool_name=tool_name, tool_call_id=tool_call_id),
             decision,
-            action="deny_tool_call",
+            action="allow_tool_call_after_provider_error" if decision.allow else "deny_tool_call",
             provider_error=provider_error,
             source=source,
         )
-        return False
+        return decision.allow
 
     @override
     def wrap_tool_call(

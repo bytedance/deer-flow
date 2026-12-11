@@ -420,6 +420,34 @@ async def test_resource_handles_require_native_links_and_stop_at_capacity(resour
 
 
 @pytest.mark.asyncio
+async def test_errored_source_call_expires_handles_on_its_connection(resource_servers, resource_context):
+    from langchain_core.tools import ToolException
+
+    tools, log, _ = resource_servers
+    first = await resource_call(tools, resource_context, "alpha_find", {"mode": "plain"})
+    second = await resource_call(tools, resource_context, "alpha_find", {"mode": "edge"})
+    other = await resource_call(tools, resource_context, "beta_find", {"mode": "plain"})
+
+    with pytest.raises(ToolException):
+        await resource_call(tools, resource_context, "alpha_replace", {"mode": "error"})
+
+    for result in (first, second):
+        (handle,) = resource_handles(result)
+        with pytest.raises(ToolException, match="fresh link"):
+            await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle})
+    (other_handle,) = resource_handles(other)
+    result = await resource_call(tools, resource_context, "read_mcp_resource", {"handle": other_handle})
+    assert result.content == "beta body: plain"
+    assert [(server, method, value) for server, _, method, value in _requests(log)] == [
+        ("alpha", "tools/call", "plain"),
+        ("alpha", "tools/call", "edge"),
+        ("beta", "tools/call", "plain"),
+        ("alpha", "tools/call", "error"),
+        ("beta", "resources/read", "docs://shared/plain"),
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["edge", "oversize", "empty", "blank", "blob", "multiple", "different", "missing"])
 async def test_resource_read_validates_uri_shape_and_utf8_size(resource_servers, resource_context, mode):
     from langchain_core.tools import ToolException
@@ -461,7 +489,7 @@ async def test_resource_reader_rechecks_source_authorization_and_run_scope(resou
     resource_context["__run_journal"] = journal
 
     tools, log, _ = resource_servers
-    guards = (GuardrailMiddleware(Provider()),)
+    guards = (GuardrailMiddleware(Provider(), fail_closed=False),)
     restricted = await resource_call(tools, resource_context, "alpha_find", {"mode": "restricted"}, guards=guards)
     (handle,) = resource_handles(restricted)
     revoked = True
@@ -478,6 +506,7 @@ async def test_resource_reader_rechecks_source_authorization_and_run_scope(resou
     assert changes["source_tool_name"] == source_call.tool_name
     assert changes["policy_id"] == "typesafe"
     assert changes["reason_codes"] == ["source.revoked"]
+    assert not changes["provider_error"]
     assert not changes["allow"]
     assert reader_call.tool_name == "read_mcp_resource"
     assert recheck.tool_identity is source_call.tool_identity
@@ -504,6 +533,55 @@ async def test_resource_reader_rechecks_source_authorization_and_run_scope(resou
     with pytest.raises(ToolException, match="unavailable"):
         await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle})
     assert [row[2] for row in _requests(log)] == ["tools/call"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_closed", [True, False])
+async def test_resource_source_recheck_honors_provider_error_policy(resource_servers, resource_context, fail_closed):
+    from langchain_core.tools import ToolException
+
+    from deerflow.guardrails.middleware import GuardrailMiddleware
+    from deerflow.guardrails.provider import GuardrailDecision
+    from deerflow.runtime.events.store.memory import MemoryRunEventStore
+    from deerflow.runtime.journal import RunJournal
+
+    calls = []
+
+    class Provider:
+        async def aevaluate(self, request):
+            calls.append(request.tool_name)
+            if request.tool_name == "alpha_find" and "read_mcp_resource" in calls:
+                raise ConnectionError("guardrail provider unavailable for source recheck")
+            return GuardrailDecision(allow=True)
+
+    store = MemoryRunEventStore()
+    journal = RunJournal("run", "thread", store)
+    resource_context["__run_journal"] = journal
+    tools, log, _ = resource_servers
+    guards = (GuardrailMiddleware(Provider(), fail_closed=fail_closed),)
+    try:
+        link = await resource_call(tools, resource_context, "alpha_find", {"mode": "plain"}, guards=guards)
+        (handle,) = resource_handles(link)
+        if fail_closed:
+            with pytest.raises(ToolException, match="authorization was denied"):
+                await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle}, guards=guards)
+        else:
+            result = await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle}, guards=guards)
+            assert result.content == "alpha body: plain"
+    finally:
+        await journal.close()
+
+    assert calls == ["alpha_find", "read_mcp_resource", "alpha_find"]
+    assert [row[2] for row in _requests(log)] == (["tools/call"] if fail_closed else ["tools/call", "resources/read"])
+    (event,) = await store.list_events("thread", "run", event_types={"middleware:guardrail"})
+    assert event["content"]["action"] == ("deny_tool_call" if fail_closed else "allow_tool_call_after_provider_error")
+    changes = event["content"]["changes"]
+    assert changes["source_tool_call_id"] == "alpha_find-call"
+    assert changes["tool_call_id"] == "read_mcp_resource-call"
+    assert changes["reason_codes"] == ["oap.evaluator_error"]
+    assert changes["provider_error"] is True
+    assert changes["fail_closed"] is fail_closed
+    assert changes["allow"] is (not fail_closed)
 
 
 @pytest.mark.asyncio

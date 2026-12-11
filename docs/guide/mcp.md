@@ -78,15 +78,20 @@ connection and reading the resource share a deadline of 15 seconds or the
 server's shorter `tool_call_timeout`.
 
 Handles expire when the run exits, the issuing session leaves the pool, or its
-configuration changes. An expired handle returns an error before tool approval.
+configuration changes. If a tool call on the issuing connection raises an error
+or returns a result other than a successful MCP tool result, all handles from
+that connection expire, including handles for unrelated URIs. An expired handle
+returns an error before tool approval.
 A new execution resumed from a checkpoint has no resource capability. When a
 tracked tool RPC times out or is cancelled, the host retires the connection so
 an eligible source call can get a fresh handle on retry. After a resource read
 timeout, the agent can retry the same handle while its session is still current.
-A denied source recheck records a guardrail event
-with both the read call and source call IDs. Personal MCP, HTTP/SSE,
-per-user or per-request credentials, custom MCP interceptors, durable task
-results, and calls requiring human or model approval keep their usual link text.
+An explicit guardrail denial of the source call blocks the read. If the guardrail
+provider errors during the source recheck, the read follows `guardrails.fail_closed`.
+Denials and provider errors each record a guardrail event with the read call and
+source call IDs. Personal MCP, HTTP/SSE, per-user or per-request credentials,
+custom MCP interceptors, durable task results, and calls requiring human or model
+approval keep their usual link text.
 
 For stdio file outputs, a bare filename is linked to a uniquely matching file created or changed by that call. Filenames embedded in unrelated paths, including Windows backslash paths, are left intact. Explicit remote URLs (`scheme://...`) retain their original query parameters and fragments even when these contain a generated file's name or path, including URLs with backslash-escaped quotes or markup delimiters; local references outside the URL still translate normally.
 For HTTP/SSE background-task calls, `session_init_timeout` separately bounds connection setup (including the SSE endpoint event) and MCP initialization together; it stops applying once the tool call begins. Initialization deadline errors identify the server and configured time limit.
