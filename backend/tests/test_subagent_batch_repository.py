@@ -864,6 +864,12 @@ async def test_retry_generation_migration_preserves_legacy_failed_item(batch_rep
         columns = await connection.run_sync(lambda sync: inspect(sync).get_columns("subagent_batch_items"))
         assert all(column["name"] != "retry_generation" for column in columns)
     await asyncio.to_thread(command.upgrade, config, revision)
+    async with engine.connect() as connection:
+        legacy = (await connection.execute(text("SELECT status, attempt, error, retry_generation FROM subagent_batch_items WHERE id=:id"), {"id": item["id"]})).one()
+        assert tuple(legacy) == ("failed", 1, "permanent", None)
+    # Current repositories require the complete current schema, including
+    # recovery metadata introduced after the retry-generation revision.
+    await asyncio.to_thread(command.upgrade, config, "head")
     legacy = await item_state(repo._sf, item["id"])
     assert (legacy["status"], legacy["attempt"], legacy["error"], legacy["retry_generation"]) == ("failed", 1, "permanent", None)
     retried = await repo.retry_item("batch-1", item["id"], user_id="user-1")
