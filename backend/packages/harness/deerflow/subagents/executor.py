@@ -51,7 +51,7 @@ from deerflow.subagents.capacity import (
 )
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name
 from deerflow.subagents.context_snapshot import SNAPSHOT_SYSTEM_NOTE, ParentContextSnapshot
-from deerflow.subagents.provider_failures import is_provider_outage, tool_ran
+from deerflow.subagents.provider_failures import is_provider_outage
 from deerflow.subagents.report_contract import (
     build_acceptance_criteria_system_note,
     build_report_contract_section,
@@ -2213,7 +2213,7 @@ class SubagentExecutor:
                     SubagentStatus.FAILED,
                     error=llm_error,
                     provider_outage=is_provider_outage(final_state),
-                    tool_executed=tool_ran(final_state),
+                    tool_executed=collector.tool_executed(),
                     token_usage_records=token_usage_records,
                     tool_receipts=terminal_receipts(),
                 )
@@ -2273,6 +2273,7 @@ class SubagentExecutor:
             logger.warning(f"[trace={self.trace_id}] Subagent {self.config.name} reached max_turns={max_turns} (GraphRecursionError); recovering partial result")
             records = collector.snapshot_records() if collector is not None else None
             stop_reason = self._consume_guard_stop_reason() or "turn_capped"
+            tool_executed = collector.tool_executed() if collector is not None else False
 
             # A handled LLM provider failure (#4042) carries non-empty
             # user-facing text on its terminal ``AIMessage`` just like genuine
@@ -2287,7 +2288,7 @@ class SubagentExecutor:
                     error=llm_error,
                     stop_reason=stop_reason,
                     provider_outage=is_provider_outage(final_state),
-                    tool_executed=tool_ran(final_state),
+                    tool_executed=tool_executed,
                     token_usage_records=records,
                     tool_receipts=terminal_receipts(),
                 )

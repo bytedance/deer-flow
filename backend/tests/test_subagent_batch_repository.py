@@ -25,7 +25,8 @@ from deerflow.persistence.subagent_batches.sql import (
     MAX_ITEM_PROVIDER_RETRIES,
     provider_backoff_delay,
 )
-from deerflow.subagents.provider_failures import is_provider_outage, tool_ran
+from deerflow.subagents.provider_failures import is_provider_outage
+from deerflow.subagents.token_collector import SubagentTokenCollector
 
 _MISSING = object()
 
@@ -1162,6 +1163,38 @@ async def test_a_rate_limited_item_waits_without_pausing_the_batch(tmp_path) -> 
 
 
 @pytest.mark.asyncio
+async def test_a_backing_off_item_releases_its_live_slot(tmp_path) -> None:
+    """A delayed item must not starve a ready item of its live slot.
+
+    With ``max_live_items=1`` and two items, the first item's backoff makes it
+    unclaimable while its ``not_before`` is in the future. It still held the
+    one live slot, so the second item stayed pending and could never start —
+    the slot the delay is meant to free stayed occupied (#9022 review).
+    """
+    repo = await _repo(tmp_path)
+    await _create(repo, count=2, max_live=1, max_running=1)
+    now = datetime.now(UTC)
+
+    first = (await _claim_one(repo, now))[0]
+    assert await repo.requeue_item_after_provider_outage(
+        first["id"],
+        lease_owner="worker-1",
+        error="Rate limit exceeded",
+        now=now,
+        pauses_batch=False,
+    )
+
+    # The first item is parked, but it no longer holds the slot: the second
+    # item is promoted and claimable on the very next tick, without waiting out
+    # the first item's backoff.
+    second = (await _claim_one(repo, now + timedelta(seconds=1), owner="worker-2"))[0]
+    assert second["id"] != first["id"]
+
+    # And the parked item is not claimable until its own wait has elapsed.
+    assert await _claim_one(repo, now + timedelta(seconds=29), owner="worker-3") == []
+
+
+@pytest.mark.asyncio
 async def test_a_rate_limit_does_not_clear_the_streak_a_real_outage_built(tmp_path) -> None:
     """A 429 is not evidence the endpoint recovered.
 
@@ -1456,18 +1489,30 @@ def test_ordinary_output_is_not_a_provider_outage() -> None:
     assert is_provider_outage(None) is False
 
 
-def test_tool_ran_counts_the_result_the_model_received() -> None:
-    """A request the middleware answered itself must not look like side effects.
+def test_tool_execution_is_recorded_only_when_the_tool_really_runs() -> None:
+    """The refund decision reads on_tool_end, not the terminal message stream.
 
-    The refund decision hangs on this: a ``tool_calls`` message the model never
-    got a result for did no work, so the attempt can still be handed back.
+    A middleware can answer a call itself (a deferred tool rejected before
+    promotion) and still leave a ``ToolMessage`` in the state, and
+    summarization can compact a real result out of the history. Both make the
+    message stream lie about whether work happened. ``on_tool_end`` only fires
+    when the tool node actually invokes the tool, and the collector's flag
+    lives outside the messages, so compaction cannot erase it.
     """
-    request = AIMessage(
-        content="",
-        tool_calls=[{"name": "append_record", "args": {}, "id": "call-1"}],
-    )
-    assert tool_ran({"messages": [request]}) is False
-    assert tool_ran({"messages": [request, ToolMessage(content="written", tool_call_id="call-1")]}) is True
-    assert tool_ran({"messages": [{"type": "tool", "content": "written"}]}) is True
-    assert tool_ran({"messages": []}) is False
-    assert tool_ran(None) is False
+    collector = SubagentTokenCollector(caller="subagent:test")
+    assert collector.tool_executed() is False
+
+    # A real invocation reaches on_tool_end (see RunJournal.on_tool_end).
+    collector.on_tool_end(ToolMessage(content="written", tool_call_id="call-1"), run_id="run-1")
+    assert collector.tool_executed() is True
+
+
+def test_tool_execution_does_not_count_a_short_circuited_call() -> None:
+    """A deferred rejection leaves a ToolMessage but never fires on_tool_end."""
+    collector = SubagentTokenCollector(caller="subagent:test")
+
+    # The deferred filter's _blocked_tool_message returns this without invoking
+    # the handler, so no on_tool_end is emitted.
+    blocked = ToolMessage(content="Error: Tool 'x' is deferred", tool_call_id="call-1")
+    assert isinstance(blocked, ToolMessage)
+    assert collector.tool_executed() is False

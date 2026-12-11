@@ -330,6 +330,34 @@ class SubagentBatchRepository:
         rows = await session.execute(select(SubagentBatchItemRow.status, func.count()).where(SubagentBatchItemRow.batch_id == batch_id).group_by(SubagentBatchItemRow.status))
         return Counter({status: int(count) for status, count in rows})
 
+    async def _due_live_count(self, session: AsyncSession, batch_id: str, *, now: datetime) -> int:
+        """Count items that currently hold a live slot.
+
+        A ``queued`` item still inside its provider backoff (``not_before`` in
+        the future) cannot be claimed this tick, so it must not count against
+        ``max_live_items``: a delayed item parked in the live window would
+        otherwise starve a ready ``pending`` item of the slot the delay is
+        supposed to free. ``leased``/``running`` are always live.
+        """
+        queued_due = (
+            await session.execute(
+                select(func.count()).where(
+                    SubagentBatchItemRow.batch_id == batch_id,
+                    SubagentBatchItemRow.status == "queued",
+                    _due(now),
+                )
+            )
+        ).scalar_one()
+        active = (
+            await session.execute(
+                select(func.count()).where(
+                    SubagentBatchItemRow.batch_id == batch_id,
+                    SubagentBatchItemRow.status.in_(("leased", "running")),
+                )
+            )
+        ).scalar_one()
+        return int(queued_due or 0) + int(active or 0)
+
     async def _with_counts(self, session: AsyncSession, batch: SubagentBatchRow) -> dict[str, Any]:
         counts = await self._counts(session, batch.id)
         data = self._batch_dict(batch)
@@ -702,8 +730,11 @@ class SubagentBatchRepository:
 
                 await self._fail_blocked_dependencies(session, batch, now=now)
 
-                counts = await self._counts(session, batch.id)
-                live = counts["queued"] + counts["leased"] + counts["running"]
+                # The live window counts only items that can actually run this
+                # tick: a queued item still backing off (not_before in the
+                # future) is parked, so it must not stop a ready pending item
+                # from taking the slot it has temporarily vacated.
+                live = await self._due_live_count(session, batch.id, now=now)
                 promote_count = max(0, batch.max_live_items - live)
                 if promote_count:
                     pending = list(
