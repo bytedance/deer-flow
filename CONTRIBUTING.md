@@ -116,14 +116,19 @@ make docker-logs-frontend
 make docker-logs-gateway
 ```
 
-If Docker builds are slow in your network, you can override the default package registries before running `make docker-start`:
+If the default npm registry is slow or unreachable, set `NPM_REGISTRY` to an
+accessible npm mirror before running `make docker-start`. This setting applies
+to Corepack and pnpm in the frontend image and to the Lark CLI install in the
+Gateway image.
 
 ```bash
-export UV_INDEX_URL=https://pypi.org/simple
-export NPM_REGISTRY=https://registry.npmjs.org
+export NPM_REGISTRY=https://registry.npmmirror.com
 ```
 
-Keep `UV_INDEX_URL` at `https://pypi.org/simple`: the gateway image installs with `uv sync --locked`, and `uv.lock` is locked to that index, so a mirror makes the build fail with ``The lockfile at `uv.lock` needs to be updated, but `--locked` was provided``.
+Leave `UV_INDEX_URL` unset or set it to `https://pypi.org/simple`. The Gateway
+image installs with `uv sync --locked`, which requires the index pinned in
+`backend/uv.lock`. A different Python package index makes the build fail the
+lockfile check.
 
 #### Recommended host resources
 
