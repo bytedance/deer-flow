@@ -1779,3 +1779,54 @@ async def test_reconcile_stuck_once_tasks_isolates_a_damaged_occurrence(tmp_path
         assert poisoned is not None and poisoned["status"] == "running"
     finally:
         await close_engine()
+
+
+@pytest.mark.asyncio
+async def test_cancel_stuck_once_tasks_retries_a_task_whose_startup_repair_failed(tmp_path, caplog, monkeypatch):
+    import logging
+
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    try:
+        sf = get_session_factory()
+        assert sf is not None
+        repo = ScheduledTaskRepository(sf)
+        for task_id in ("task-aaa-poisoned", "task-zzz-healthy"):
+            await repo.create(
+                task_id=task_id,
+                user_id="user-1",
+                thread_id=None,
+                context_mode="fresh_thread_per_run",
+                assistant_id="lead_agent",
+                title=task_id,
+                prompt="p",
+                schedule_type="once",
+                schedule_spec={"run_at": "2026-12-01T01:00:00+00:00"},
+                timezone="UTC",
+                next_run_at=None,
+            )
+            await repo.update(task_id, user_id="user-1", updates={"status": "running"})
+
+        original = repo._finalise_once_task_from_run
+
+        def poisoned(task_row, run_row, *, error, now):
+            if task_row.id == "task-aaa-poisoned":
+                raise RuntimeError("poisoned once finalisation")
+            return original(task_row, run_row, error=error, now=now)
+
+        monkeypatch.setattr(repo, "_finalise_once_task_from_run", poisoned)
+        with caplog.at_level(logging.ERROR):
+            assert await repo.cancel_stuck_once_tasks(error="restart") == 1
+        by_id = {task["id"]: task for task in await repo.list_by_user("user-1")}
+        assert by_id["task-zzz-healthy"]["status"] == "cancelled"
+        assert by_id["task-aaa-poisoned"]["status"] == "running"
+
+        monkeypatch.setattr(repo, "_finalise_once_task_from_run", original)
+        retried = await repo.retry_pending_startup_once_tasks(error="restart", now=datetime.now(UTC))
+
+        assert retried == 1
+        by_id = {task["id"]: task for task in await repo.list_by_user("user-1")}
+        assert by_id["task-aaa-poisoned"]["status"] == "cancelled"
+        # A repaired task is no longer retried.
+        assert await repo.retry_pending_startup_once_tasks(error="restart", now=datetime.now(UTC)) == 0
+    finally:
+        await close_engine()

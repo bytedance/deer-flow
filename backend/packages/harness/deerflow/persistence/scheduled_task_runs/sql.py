@@ -15,7 +15,7 @@ from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.scheduled_task_runs.finalization import FinalizationObserver, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
-from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, once_run_still_scheduled, pause_unschedulable
+from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, once_run_still_scheduled, pause_unschedulable, run_metadata_matches_occurrence
 from deerflow.persistence.scheduled_tasks.model import (
     ACTIVE_RUN_STATUSES,
     TERMINAL_RUN_STATUSES,
@@ -187,6 +187,10 @@ class ScheduledTaskRunRepository:
         self._run_repository = run_repository or RunRepository(session_factory)
         self._recovery_terminal_publisher = recovery_terminal_publisher
         self._finalization_observer: FinalizationObserver | None = None
+        # Occurrences whose startup repair failed. Nothing later in a
+        # single-instance poll revisits a ``running`` occurrence whose durable
+        # run is missing, so the service retries these exact identities.
+        self._startup_recovery_pending: list[tuple[str, str]] = []
 
     def set_finalization_observer(self, callback: FinalizationObserver | None) -> None:
         self._finalization_observer = callback
@@ -1087,7 +1091,9 @@ class ScheduledTaskRunRepository:
 
         Each candidate commits in its own transaction, so one damaged
         occurrence cannot abort the startup sweep or leave the remaining
-        occurrences unrecovered.
+        occurrences unrecovered. Failed identities are retained for
+        ``retry_pending_startup_recovery`` because no later single-instance
+        poll revisits a ``running`` occurrence whose durable run is missing.
         """
         stmt = (
             select(
@@ -1103,7 +1109,28 @@ class ScheduledTaskRunRepository:
         now = datetime.now(UTC)
         async with self._sf() as session:
             row_keys = list((await session.execute(stmt)).all())
+        recovered, failed = await self._recover_stale_occurrences(row_keys, error=error, now=now, phase="at startup")
+        self._startup_recovery_pending = failed
+        return recovered
+
+    async def retry_pending_startup_recovery(self, *, error: str, now: datetime) -> int:
+        """Retry the startup occurrences whose repair failed, one poll at a time.
+
+        Only identities that failed at startup are revisited. The per-row lock
+        and status checks skip a row that another pass already recovered, and
+        an occurrence still holds its task's active slot, so no new owner can
+        appear between startup and this retry.
+        """
+        pending = list(self._startup_recovery_pending)
+        if not pending:
+            return 0
+        recovered, failed = await self._recover_stale_occurrences(pending, error=error, now=now, phase="on startup retry")
+        self._startup_recovery_pending = failed
+        return recovered
+
+    async def _recover_stale_occurrences(self, row_keys: list[tuple[str, str]], *, error: str, now: datetime, phase: str) -> tuple[int, list[tuple[str, str]]]:
         recovered = 0
+        failed: list[tuple[str, str]] = []
         for row_id, task_id in row_keys:
             try:
                 async with self._sf() as session:
@@ -1123,12 +1150,14 @@ class ScheduledTaskRunRepository:
                     recovered += 1
             except Exception:
                 # The per-row session above rolls back this occurrence only;
-                # the next poll retries it while the rest of the sweep finishes.
+                # the remaining candidates of the pass still finish.
+                failed.append((row_id, task_id))
                 logger.exception(
-                    "Failed to reconcile stale scheduled occurrence %s at startup; continuing with the remaining occurrences",
+                    "Failed to reconcile stale scheduled occurrence %s %s; continuing with the remaining occurrences",
                     row_id,
+                    phase,
                 )
-        return recovered
+        return recovered, failed
 
     async def reconcile_active_runs(
         self,
@@ -1290,20 +1319,22 @@ class ScheduledTaskRunRepository:
 
     @staticmethod
     async def _find_underlying_run(session: AsyncSession, row: ScheduledTaskRunRow, task: ScheduledTaskRow | None) -> RunRow | None:
-        run_ids = [candidate for candidate in (row.run_id, task.last_run_id if task is not None else None) if candidate]
-        for run_id in dict.fromkeys(run_ids):
-            candidate = await session.get(RunRow, run_id)
-            if candidate is None:
-                continue
-            # The column is JSON: a manual or legacy write can leave a non-object
-            # value. Treat that as "no link" instead of failing every recovery
-            # pass on the row; the status/lease checks below still decide.
-            metadata = candidate.metadata_json if isinstance(candidate.metadata_json, dict) else {}
-            linked_task_run_id = metadata.get("scheduled_task_run_id")
-            # A stale parent ``last_run_id`` may point at a previous occurrence.
-            # Let the current scheduled-run metadata lookup recover the live row.
-            if linked_task_run_id is None or linked_task_run_id == row.id:
+        # A run recorded directly on the occurrence is authoritative when its
+        # stored link agrees with this occurrence.
+        if row.run_id:
+            candidate = await session.get(RunRow, row.run_id)
+            if candidate is not None and run_metadata_matches_occurrence(candidate.metadata_json, row.id):
                 return candidate
-
+        # A parent ``last_run_id`` is a hint: a recurring task can still carry
+        # the previous occurrence's run while the new occurrence's durable run
+        # is committed but not yet recorded. The exact occurrence match must
+        # outrank that unverified fallback.
         result = await session.execute(select(RunRow).where(RunRow.metadata_json["scheduled_task_run_id"].as_string() == row.id).order_by(RunRow.created_at.desc()).limit(1))
-        return result.scalars().first()
+        exact = result.scalars().first()
+        if exact is not None:
+            return exact
+        if task is not None and task.last_run_id and task.last_run_id != row.run_id:
+            candidate = await session.get(RunRow, task.last_run_id)
+            if candidate is not None and run_metadata_matches_occurrence(candidate.metadata_json, row.id):
+                return candidate
+        return None
