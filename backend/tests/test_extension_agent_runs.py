@@ -920,7 +920,7 @@ async def test_managed_worker_task_list_requires_owner_read_access(worker_gatewa
     assert (await client.get(url)).status_code == 403
 
 
-async def _wait_for_worker(client, task_id, section, field, value):
+async def _wait_for_worker(client, task_id, section, field, value, *, after_execution_id=None):
     import asyncio
 
     async with asyncio.timeout(12):
@@ -928,7 +928,7 @@ async def _wait_for_worker(client, task_id, section, field, value):
             response = await client.get(f"/api/coordination/tasks/{task_id}")
             response.raise_for_status()
             view = response.json()
-            if view[section][field] == value:
+            if view[section][field] == value and (after_execution_id is None or (view["execution"] or {}).get("id") != after_execution_id):
                 return view
             await asyncio.sleep(0.05)
 
@@ -2072,7 +2072,7 @@ async def test_task_api_rejects_stale_pause_cards_and_replays_accepted_response(
         try:
             await asyncio.wait_for(reached_write.wait(), 5)
             assert (await client.post(f"{url}/resume", json=body)).status_code == 200
-            second = (await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input"))["execution"]
+            second = (await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input", after_execution_id=first["id"]))["execution"]
         finally:
             release_write.set()
     assert late.result().status_code == 409
