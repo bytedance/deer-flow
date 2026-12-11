@@ -114,18 +114,16 @@ def test_serialize_channel_values_strips_pregel_keys():
     assert result["__interrupt__"][0]["value"] == "ask_human"
 
 
-def test_serialize_channel_values_keeps_durable_snapshot_out_of_public_values():
-    from deerflow.runtime.serialization import serialize, serialize_channel_values
+@pytest.mark.parametrize("channel", ["durable_context_snapshot", "harness_guard_history"])
+def test_serialize_channel_values_keeps_middleware_state_out_of_public_values(channel):
+    from deerflow.runtime.serialization import serialize, serialize_channel_values_for_api
 
-    raw = {
-        "messages": [],
-        "durable_context_snapshot": {"content": "middleware-internal"},
-        "title": "Test",
-    }
-    result = serialize_channel_values(raw)
-    assert result == {"messages": [], "title": "Test"}
-    assert serialize(raw, mode="values") == result
-    assert raw["durable_context_snapshot"]["content"] == "middleware-internal"
+    internal = {"content": "middleware-internal"}
+    raw = {"messages": [], channel: internal, "title": "Test", "tool_output": {channel: "application data"}}
+    expected = {"messages": [], "title": "Test", "tool_output": {channel: "application data"}}
+    assert serialize_channel_values_for_api(raw) == expected
+    assert serialize(raw, mode="values") == expected
+    assert raw[channel] is internal
 
 
 @pytest.mark.parametrize(

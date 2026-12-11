@@ -127,11 +127,17 @@ def _make_loop_detection_middleware():
 def test_loop_result_aware_policy_changes_release_identity():
     policies = collect_release_policies([_make_loop_detection_middleware()])
     parameters = policies["LoopDetectionMiddleware"]
-    assert parameters["repetition_key"] == "call_and_result_v1"
+    assert parameters["repetition_key"] == "call_and_result_v4"
     assert parameters["read_prediction"] == "refresh_after_successful_write"
     assert parameters["frequency_action"] == "observe_only"
-    legacy = {"LoopDetectionMiddleware": {key: value for key, value in parameters.items() if key != "repetition_key"}}
+    legacy = {"LoopDetectionMiddleware": {**parameters, "repetition_key": "call_and_result_v3"}}
     assert canonical_hash(policies) != canonical_hash(legacy)
+
+
+def _make_harness_guard_middleware():
+    from deerflow.agents.middlewares.harness_guard_middleware import HarnessGuardMiddleware
+
+    return HarnessGuardMiddleware()
 
 
 def _make_subagent_limit_middleware():
@@ -246,6 +252,7 @@ def _make_subagent_date_context_middleware():
 # entry and mark it with `pytest.param(..., marks=pytest.mark.skip(reason=...))`
 # instead of dropping it — a documented gap beats an invisible one.
 _MIDDLEWARE_DECLARATIONS = [
+    ("deerflow.agents.middlewares.harness_guard_middleware", "HarnessGuardMiddleware", _make_harness_guard_middleware),
     ("deerflow.agents.middlewares.loop_detection_middleware", "LoopDetectionMiddleware", _make_loop_detection_middleware),
     ("deerflow.agents.middlewares.subagent_limit_middleware", "SubagentLimitMiddleware", _make_subagent_limit_middleware),
     ("deerflow.agents.middlewares.terminal_response_middleware", "TerminalResponseMiddleware", _make_terminal_response_middleware),
@@ -318,6 +325,25 @@ def _middleware_fingerprint(middleware):
         enabled_skills=[],
         effective_policies={},
     ).fingerprint
+
+
+def test_harness_guard_history_scope_and_config_change_assembly_identity(monkeypatch):
+    from deerflow.agents.assembly_descriptor import describe_middleware
+    from deerflow.agents.middlewares.harness_guard_middleware import HarnessGuardMiddleware
+    from deerflow.config.harness_guard_config import HarnessGuardConfig
+
+    guard = _make_harness_guard_middleware()
+    declared = collect_release_policies([guard])["HarnessGuardMiddleware"]
+    assert declared["history_scope"] == "run_id_or_graph_invocation_v1"
+    assert describe_middleware(guard).policy_parameters == declared
+
+    legacy = _make_harness_guard_middleware()
+    monkeypatch.setattr(legacy, "release_policy_parameters", None)
+    assert describe_middleware(legacy).policy_parameters == {"probed": True}
+    assert _middleware_fingerprint(guard) != _middleware_fingerprint(legacy)
+
+    different_limit = HarnessGuardMiddleware(HarnessGuardConfig(max_repeated_error_signatures=3))
+    assert _middleware_fingerprint(guard) != _middleware_fingerprint(different_limit)
 
 
 def test_todo_hard_stop_policy_changes_assembly_identity(monkeypatch):

@@ -1,5 +1,6 @@
 """Unit tests for HarnessGuardMiddleware."""
 
+import asyncio
 import json
 from unittest.mock import MagicMock, patch
 
@@ -806,6 +807,101 @@ class TestAlternatingLoopGraph:
     async def test_failing_alternation_still_warns(self):
         graph = _alternating_loop_graph(final_query_succeeds=False)
         state = await graph.ainvoke({"messages": [("user", "count the rows")]}, context={"thread_id": "t-graph-fail", "run_id": "r-graph-fail"})
+
+        failed = _last_tool_message(state)
+        assert failed.additional_kwargs[TOOL_META_KEY]["status"] == "error"
+        assert "OSCILLATION DETECTED" in failed.content
+        assert failed.additional_kwargs[HARNESS_GUARD_KEY]["oscillation_warning"] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resume"])
+    async def test_contextless_runs_share_history_only_within_each_invocation(self, async_mode, resume):
+        from _agent_e2e_helpers import FakeToolCallingModel
+        from langchain.agents import create_agent
+        from langchain_core.messages import AIMessage
+        from langchain_core.tools import tool
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.prebuilt import ToolRuntime
+
+        guard = HarnessGuardMiddleware(HarnessGuardConfig(max_repeated_error_signatures=2))
+
+        @tool
+        def ping(runtime: ToolRuntime) -> ToolMessage:
+            """Return a test error."""
+            return ToolMessage(content="ModuleNotFoundError: No module named 'ping_dependency'", status="error", tool_call_id=runtime.tool_call_id)
+
+        responses = [AIMessage(content="", tool_calls=[{"name": "ping", "args": {}, "id": call_id, "type": "tool_call"}]) for call_id in ("c1", "c2")]
+        responses.append(AIMessage(content="done"))
+        checkpointer = InMemorySaver() if resume else None
+        graph = create_agent(model=FakeToolCallingModel(responses=responses), tools=[ping], middleware=[guard], checkpointer=checkpointer)
+
+        for index in range(2):
+            inputs = {"messages": [("user", "ping")]}
+            config = {"configurable": {"thread_id": f"checkpoint-{index}"}} if resume else None
+            if async_mode:
+                if resume:
+                    await graph.ainvoke(inputs, config, interrupt_before=["tools"])
+                state = await graph.ainvoke(None if resume else inputs, config)
+            else:
+                if resume:
+                    graph.invoke(inputs, config, interrupt_before=["tools"])
+                state = graph.invoke(None if resume else inputs, config)
+            results = [message for message in state["messages"] if isinstance(message, ToolMessage)]
+            assert [message.additional_kwargs[HARNESS_GUARD_KEY]["repetition_warning"] for message in results] == [False, True]
+            assert "harness_guard_history" not in state
+            assert not guard._history
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancel", [False, True], ids=["exception", "cancellation"])
+    async def test_contextless_run_releases_history_on_abnormal_exit(self, cancel):
+        from _agent_e2e_helpers import FakeToolCallingModel
+        from langchain.agents import create_agent
+        from langchain_core.messages import AIMessage
+        from langchain_core.tools import tool
+
+        guard = HarnessGuardMiddleware(HarnessGuardConfig())
+        second_tool_started = asyncio.Event()
+        release_tool = asyncio.Event()
+
+        @tool
+        async def ping() -> str:
+            """Return a test value."""
+            return "pong"
+
+        @tool
+        async def abort_run() -> str:
+            """Fail or wait for cancellation after the preceding tool ran."""
+            second_tool_started.set()
+            if not cancel:
+                raise RuntimeError("tool failed")
+            await release_tool.wait()
+            return "released"
+
+        responses = [AIMessage(content="", tool_calls=[{"name": name, "args": {}, "id": name, "type": "tool_call"}]) for name in ("ping", "abort_run")]
+        graph = create_agent(model=FakeToolCallingModel(responses=responses), tools=[ping, abort_run], middleware=[guard])
+        task = asyncio.create_task(graph.ainvoke({"messages": [("user", "ping, then abort")]}))
+        try:
+            await asyncio.wait_for(second_tool_started.wait(), timeout=5)
+            if cancel:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                with pytest.raises(RuntimeError, match="tool failed"):
+                    await task
+        finally:
+            release_tool.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        assert not guard._history
+
+    @pytest.mark.asyncio
+    async def test_contextless_run_detects_oscillation(self):
+        graph = _alternating_loop_graph(final_query_succeeds=False)
+        state = await graph.ainvoke({"messages": [("user", "count the rows")]}, context={"thread_id": "t-no-run-id-osc"})
 
         failed = _last_tool_message(state)
         assert failed.additional_kwargs[TOOL_META_KEY]["status"] == "error"

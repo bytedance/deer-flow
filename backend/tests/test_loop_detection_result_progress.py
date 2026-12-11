@@ -1,21 +1,25 @@
 """Result changes distinguish useful repeated calls from stalled tool loops."""
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
 from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.messages.content import create_text_block
-from langchain_core.tools import tool
+from langchain_core.tools import InjectedToolCallId, tool
+from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import PrivateAttr
 
 from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
 from deerflow.agents.middlewares.read_before_write_middleware import READ_MARK_KEY, ReadBeforeWriteMiddleware
 from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
 from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
+from deerflow.agents.middlewares.tool_progress_middleware import ToolProgressMiddleware
+from deerflow.agents.middlewares.tool_result_meta import PROGRESS_GUARD_ERROR_TYPE, TOOL_META_KEY
 from deerflow.agents.thread_state import ThreadState
 
 
@@ -450,3 +454,317 @@ def test_compacted_history_cannot_settle_a_different_call_occurrence():
 
     assert not update["messages"][0].tool_calls
     assert loop.consume_stop_reason("history") == "loop_capped"
+
+
+@pytest.mark.parametrize("message_id", [None, ""])
+def test_missing_or_empty_ai_message_id_tracks_progress(message_id):
+    loop = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5)
+    messages = []
+    for index in range(6):
+        messages.append(AIMessage(id=message_id, content="", tool_calls=[_call("poll_job", {"id": "job-1"})]))
+        update = loop.after_model({"messages": messages}, _runtime())
+        assert update is None
+        messages.append(ToolMessage(content=f"progress={index * 20}%", tool_call_id="call_0"))
+
+    assert loop.consume_stop_reason("history") is None
+
+
+@pytest.mark.parametrize("message_id", [None, ""])
+def test_missing_or_empty_ai_message_id_still_rejects_stale_message_settlement(message_id):
+    loop = LoopDetectionMiddleware(hard_limit=3)
+    call = _call("inspect_job", {})
+    latest = AIMessage(id=message_id, content="", tool_calls=[call])
+    loop.after_model({"messages": [latest]}, _runtime())
+    for index in range(2):
+        # Different AIMessage instance with no ID must not settle the recorded observation.
+        stale = AIMessage(id=message_id, content="", tool_calls=[call])
+        result = ToolMessage(content=f"old state {index}", tool_call_id="call_0")
+        latest = AIMessage(id=message_id, content="", tool_calls=[call])
+        update = loop.after_model({"messages": [stale, result, latest]}, _runtime())
+
+    assert not update["messages"][0].tool_calls
+    assert loop.consume_stop_reason("history") == "loop_capped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("recovers", [False, True], ids=["blocked-again", "recovers"])
+async def test_goal_continuation_gives_progress_guard_a_fresh_blocked_retry_budget(async_mode, recovers):
+    loop = LoopDetectionMiddleware(warn_threshold=2, hard_limit=4)
+    progress = ToolProgressMiddleware()
+    executed = []
+
+    @tool
+    def web_search(query: str, tool_call_id: Annotated[str, InjectedToolCallId]) -> ToolMessage:
+        """Return the current search result."""
+        executed.append(query)
+        if query == "retry-4" and recovers:
+            return ToolMessage(
+                content="search recovered",
+                tool_call_id=tool_call_id,
+                additional_kwargs={TOOL_META_KEY: {"status": "success", "error_type": None, "recoverable_by_model": True, "recommended_next_action": "continue", "source": "tool_return"}},
+            )
+        return ToolMessage(
+            content="search temporarily unavailable",
+            tool_call_id=tool_call_id,
+            status="error",
+            additional_kwargs={TOOL_META_KEY: {"status": "error", "error_type": "rate_limited", "recoverable_by_model": False, "recommended_next_action": "stop", "source": "tool_return"}},
+        )
+
+    attempts = [AIMessage(id=f"turn-{i}", content="", tool_calls=[_call("web_search", {"query": f"retry-{i}"})]) for i in range(10)]
+    responses = [*attempts[:4], AIMessage(content="first entry finished"), *(attempts[4:5] if recovers else attempts[4:]), AIMessage(content="done")]
+    graph = create_agent(model=_ScriptedModel(responses=responses), tools=[web_search], middleware=[progress, loop], context_schema=dict, checkpointer=InMemorySaver())
+    context = {"thread_id": "goal-thread", "run_id": "goal-run"}
+    config = {"configurable": {"thread_id": "goal-thread"}, "recursion_limit": 100}
+
+    async def invoke(message):
+        state = {"messages": [message]}
+        return await graph.ainvoke(state, config, context=context) if async_mode else graph.invoke(state, config, context=context)
+
+    first = await invoke(HumanMessage(content="Start the goal"))
+    assert first["messages"][-1].content == "first entry finished"
+    assert executed == ["retry-0"]
+    assert loop.consume_stop_reason("goal-run") is None
+
+    continuation = HumanMessage(content="Continue the goal", additional_kwargs={"hide_from_ui": True, "deerflow_goal_continuation": True})
+    second = await invoke(continuation)
+
+    assert executed == ["retry-0", "retry-4"]
+    tool_results = [message for message in second["messages"][len(first["messages"]) :] if isinstance(message, ToolMessage)]
+    if recovers:
+        assert [message.content for message in tool_results] == ["search recovered"]
+        assert second["messages"][-1].content == "done"
+        assert loop.consume_stop_reason("goal-run") is None
+    else:
+        blocked_results = [message for message in tool_results if message.additional_kwargs[TOOL_META_KEY]["error_type"] == PROGRESS_GUARD_ERROR_TYPE]
+        assert len(blocked_results) == 4
+        assert loop.consume_stop_reason("goal-run") == "loop_capped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_thread_id", ["first-thread", "second-thread"], ids=["same-thread-reset", "lru-eviction"])
+async def test_recovered_tool_runs_after_another_invocation_clears_its_block(second_thread_id):
+    from langchain.agents.middleware import AgentMiddleware
+
+    retry_ready = asyncio.Event()
+    resume_retry = asyncio.Event()
+    executed = []
+    model_calls = 0
+
+    class PauseBeforeRetry(AgentMiddleware):
+        async def awrap_model_call(self, request, handler):
+            nonlocal model_calls
+            if request.runtime.context["run_id"] == "first-run":
+                model_calls += 1
+                if model_calls == 4:
+                    retry_ready.set()
+                    await resume_retry.wait()
+            return await handler(request)
+
+    @tool
+    def web_search(query: str, tool_call_id: Annotated[str, InjectedToolCallId]) -> ToolMessage:
+        """Return the current search result."""
+        executed.append(query)
+        if query == "initial":
+            return ToolMessage(
+                content="search temporarily unavailable",
+                tool_call_id=tool_call_id,
+                status="error",
+                additional_kwargs={
+                    TOOL_META_KEY: {
+                        "status": "error",
+                        "error_type": "rate_limited",
+                        "recoverable_by_model": False,
+                        "recommended_next_action": "stop",
+                        "source": "tool_return",
+                    }
+                },
+            )
+        return ToolMessage(
+            content="search succeeded",
+            tool_call_id=tool_call_id,
+            additional_kwargs={TOOL_META_KEY: {"status": "success", "error_type": None, "recoverable_by_model": True, "recommended_next_action": "continue", "source": "tool_return"}},
+        )
+
+    calls = [AIMessage(id=query, content="", tool_calls=[_call("web_search", {"query": query})]) for query in ("initial", "blocked-1", "blocked-2", "other-run", "recovered")]
+    model = _ScriptedModel(responses=[*calls[:4], AIMessage(content="other run finished"), calls[4], AIMessage(content="first run finished")])
+    loop = LoopDetectionMiddleware(warn_threshold=2, hard_limit=3)
+    graph = create_agent(model=model, tools=[web_search], middleware=[PauseBeforeRetry(), ToolProgressMiddleware(max_tracked_threads=1), loop], context_schema=dict)
+
+    first_task = asyncio.create_task(graph.ainvoke({"messages": [HumanMessage(content="First request")]}, context={"thread_id": "first-thread", "run_id": "first-run"}))
+    try:
+        await asyncio.wait_for(retry_ready.wait(), timeout=5)
+        assert executed == ["initial"]
+        other = await graph.ainvoke({"messages": [HumanMessage(content="Other request")]}, context={"thread_id": second_thread_id, "run_id": "other-run"})
+        assert other["messages"][-1].content == "other run finished"
+        assert executed == ["initial", "other-run"]
+        resume_retry.set()
+        first = await asyncio.wait_for(first_task, timeout=5)
+    finally:
+        if not first_task.done():
+            first_task.cancel()
+        await asyncio.gather(first_task, return_exceptions=True)
+
+    assert executed == ["initial", "other-run", "recovered"]
+    assert first["messages"][-1].content == "first run finished"
+    assert loop.consume_stop_reason("first-run") is None
+
+
+def test_goal_continuation_keeps_the_ordinary_repetition_budget():
+    loop = LoopDetectionMiddleware(warn_threshold=2, hard_limit=3)
+    executed = []
+
+    @tool
+    def inspect_job(job: str) -> str:
+        """Inspect the job status."""
+        executed.append(job)
+        return "still running"
+
+    attempts = [AIMessage(id=f"turn-{i}", content="", tool_calls=[_call("inspect_job", {"job": "job-1"})]) for i in range(3)]
+    model = _ScriptedModel(responses=[*attempts[:2], AIMessage(content="first entry finished"), attempts[2], AIMessage(content="done")])
+    graph = create_agent(model=model, tools=[inspect_job], middleware=[loop], context_schema=dict, checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "goal-thread"}}
+    context = {"thread_id": "goal-thread", "run_id": "goal-run"}
+
+    first = graph.invoke({"messages": [HumanMessage(content="Start the goal")]}, config, context=context)
+    assert first["messages"][-1].content == "first entry finished"
+    assert loop.consume_stop_reason("goal-run") is None
+
+    continuation = HumanMessage(content="Continue the goal", additional_kwargs={"hide_from_ui": True, "deerflow_goal_continuation": True})
+    graph.invoke({"messages": [continuation]}, config, context=context)
+
+    assert executed == ["job-1", "job-1"]
+    assert loop.consume_stop_reason("goal-run") == "loop_capped"
+
+
+def test_progress_guard_blocked_tool_with_varying_args_triggers_hard_stop():
+    loop = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5, window_size=5)
+    runtime = _runtime()
+    messages = []
+    hard_stop_update = None
+    for index in range(6):
+        messages.append(AIMessage(id=f"turn-{index}", content="", tool_calls=[_call("web_search", {"query": f"retry {index}"})]))
+        update = loop.after_model({"messages": messages}, runtime)
+        if update is not None:
+            hard_stop_update = update
+            break
+        messages.append(
+            ToolMessage(
+                content="Tool 'web_search' is blocked for the rest of this run.",
+                tool_call_id="call_0",
+                status="error",
+                additional_kwargs={
+                    TOOL_META_KEY: {
+                        "status": "error",
+                        "error_type": PROGRESS_GUARD_ERROR_TYPE,
+                        "recoverable_by_model": False,
+                        "recommended_next_action": "try_alternative",
+                        "source": "progress_middleware",
+                    }
+                },
+            )
+        )
+
+    assert sum(isinstance(message, ToolMessage) for message in messages) == 5
+    assert hard_stop_update is not None
+    assert not hard_stop_update["messages"][0].tool_calls
+    assert loop.consume_stop_reason("history") == "loop_capped"
+
+
+def test_non_blocked_result_does_not_extend_blocked_repetition():
+    loop = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5)
+    runtime = _runtime()
+    messages = [
+        AIMessage(id="turn-0", content="", tool_calls=[_call("web_search", {"query": "q0"})]),
+    ]
+    assert loop.after_model({"messages": messages}, runtime) is None
+    messages.append(
+        ToolMessage(
+            content="blocked",
+            tool_call_id="call_0",
+            status="error",
+            additional_kwargs={TOOL_META_KEY: {"status": "error", "error_type": PROGRESS_GUARD_ERROR_TYPE}},
+        )
+    )
+    messages.append(AIMessage(id="turn-1", content="", tool_calls=[_call("web_search", {"query": "q1"})]))
+    assert loop.after_model({"messages": messages}, runtime) is None
+    # Successful calls with new arguments do not consume the blocked retry budget.
+    messages.append(ToolMessage(content="ok 1", tool_call_id="call_0", status="success"))
+    for index in range(2, 7):
+        messages.append(AIMessage(id=f"turn-{index}", content="", tool_calls=[_call("web_search", {"query": f"q{index}"})]))
+        assert loop.after_model({"messages": messages}, runtime) is None
+        messages.append(ToolMessage(content=f"ok {index}", tool_call_id="call_0", status="success"))
+
+    assert loop.consume_stop_reason("history") is None
+
+
+def test_unsettled_blocked_result_belongs_to_its_original_graph_entry():
+    loop = LoopDetectionMiddleware()
+    runtime = _runtime()
+    first = AIMessage(id="first", content="", tool_calls=[_call("web_search", {"query": "first"})])
+    assert loop.after_model({"messages": [first]}, runtime) is None
+    blocked = ToolMessage(
+        content="blocked",
+        tool_call_id="call_0",
+        status="error",
+        additional_kwargs={TOOL_META_KEY: {"status": "error", "error_type": PROGRESS_GUARD_ERROR_TYPE}},
+    )
+    second = AIMessage(id="second", content="", tool_calls=[_call("web_search", {"query": "second"})])
+    state = {"messages": [first, blocked, HumanMessage(content="Continue the goal")]}
+    loop.before_agent(state, runtime)
+    assert loop.after_model({"messages": [*state["messages"], second]}, runtime) is None
+    prior, current = loop._history[("history", "history")]
+    assert prior.blocked_tools == {"web_search"}
+    assert not current.blocked_tools
+
+
+def test_historical_success_cannot_rewrite_a_confirmed_block():
+    loop = LoopDetectionMiddleware()
+    runtime = _runtime()
+    first = AIMessage(id="current-first", content="", tool_calls=[_call("web_search", {"query": "first"})])
+    blocked = ToolMessage(
+        content="blocked",
+        tool_call_id="call_0",
+        status="error",
+        additional_kwargs={TOOL_META_KEY: {"status": "error", "error_type": PROGRESS_GUARD_ERROR_TYPE}},
+    )
+    second = AIMessage(id="current-second", content="", tool_calls=[_call("web_search", {"query": "second"})])
+    assert loop.after_model({"messages": [first]}, runtime) is None
+    assert loop.after_model({"messages": [first, blocked, second]}, runtime) is None
+
+    recorded_block, pending = loop._history[("history", "history")]
+    stale = AIMessage(id="old", content="", tool_calls=second.tool_calls)
+    success = ToolMessage(content="success in an older run", tool_call_id="call_0")
+    response = AIMessage(id="current-third", content="", tool_calls=[_call("web_search", {"query": "third"})])
+    loop.after_model({"messages": [stale, success, response]}, runtime)
+    assert recorded_block.blocked_tools == {"web_search"}
+    assert loop._history[("history", "history")][:2] == [recorded_block, pending]
+
+
+@pytest.mark.parametrize("current_state", ["no_tool_calls", "new_tool_call", "tracked_tool_call", "different_call_hash"])
+def test_historical_blocked_result_cannot_change_current_run(current_state):
+    loop = LoopDetectionMiddleware()
+    old_runtime = SimpleNamespace(context={"thread_id": "history", "run_id": "old"})
+    runtime = _runtime()
+    old_call = _call("web_search", {"query": "old"})
+    stale = AIMessage(id="old-turn", content="", tool_calls=[old_call])
+    assert loop.after_model({"messages": [stale]}, old_runtime) is None
+
+    if current_state in {"tracked_tool_call", "different_call_hash"}:
+        message_id = stale.id if current_state == "different_call_hash" else "current-turn"
+        current = AIMessage(id=message_id, content="", tool_calls=[_call("web_search", {"query": "current"})])
+        assert loop.after_model({"messages": [current]}, runtime) is None
+
+    blocked = ToolMessage(
+        content="blocked",
+        tool_call_id="call_0",
+        status="error",
+        additional_kwargs={TOOL_META_KEY: {"status": "error", "error_type": PROGRESS_GUARD_ERROR_TYPE}},
+    )
+    calls = [] if current_state == "no_tool_calls" else [_call("web_search", {"query": "next"})]
+    response = AIMessage(id="next-turn", content="", tool_calls=calls)
+    assert loop.after_model({"messages": [stale, blocked, response]}, runtime) is None
+    if current_state == "no_tool_calls":
+        assert ("history", "history") not in loop._history
+    else:
+        assert not loop._history[("history", "history")][-1].blocked_tools
