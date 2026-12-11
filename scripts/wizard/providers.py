@@ -299,7 +299,7 @@ LLM_PROVIDERS: list[LLMProvider] = [
         name="anthropic",
         display_name="Anthropic",
         description="Claude Sonnet 5.5 with thinking",
-        use="langchain_anthropic:ChatAnthropic",
+        use="deerflow.models.claude_provider:ClaudeChatModel",
         models=["claude-sonnet-5-5", "claude-opus-4-5"],
         default_model="claude-sonnet-5-5",
         env_var="ANTHROPIC_API_KEY",
@@ -307,6 +307,8 @@ LLM_PROVIDERS: list[LLMProvider] = [
         extra_config={
             "default_request_timeout": 600.0,
             "max_retries": 2,
+            # The SDK already retries; keep the adapter from multiplying the attempts.
+            "retry_max_attempts": 1,
             "max_tokens": 16000,
             "supports_vision": True,
             **ANTHROPIC_THINKING_CONFIG,

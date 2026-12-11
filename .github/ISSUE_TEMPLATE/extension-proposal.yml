@@ -1,0 +1,71 @@
+name: Extension proposal
+description: Propose a new independently maintained DeerFlow extension.
+title: "[extension] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Open this issue before submitting a new extension for community discussion.
+        Develop and maintain the extension in an independent repository after the
+        discussion. You can request hosting under the
+        [deer-flow organization](https://github.com/deer-flow) or host it yourself.
+        The community can help set up a new organization repository and set up
+        and maintain its CI and release workflows.
+
+  - type: input
+    id: name
+    attributes:
+      label: Extension name
+      description: Provide the proposed extension name and Python package name if known.
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description and use case
+      description: Explain who would use the extension and what problem it solves.
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Main features and proposed solution
+      description: Describe the expected behavior, the main features, and how you plan to implement them.
+    validations:
+      required: true
+
+  - type: textarea
+    id: integration
+    attributes:
+      label: DeerFlow integration
+      description: Describe how users install, configure and use it. List the public extension API hooks, supported DeerFlow versions and any host changes needed, if known.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: hosting
+    attributes:
+      label: Repository hosting
+      description: Are you willing to create an independent repository under the deer-flow organization?
+      options:
+        - Yes, I would like a repository under deer-flow
+        - I will host it independently
+        - I would like to discuss hosting first
+    validations:
+      required: true
+
+  - type: textarea
+    id: maintenance
+    attributes:
+      label: Maintainers and support
+      description: Say whether you are willing to maintain the extension, who else can help, and what support you need with repository setup, CI or releases.
+    validations:
+      required: true
+
+  - type: input
+    id: repository
+    attributes:
+      label: Existing repository or prototype
+      description: Link to any existing work.

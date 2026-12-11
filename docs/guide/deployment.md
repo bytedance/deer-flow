@@ -515,8 +515,9 @@ veFaaS staging function, then to production.
 
 - The release job runs in the `website-production` GitHub environment and waits
   for its required reviewer. Approve the run from its page in GitHub Actions.
-  A newer run replaces an older one that is still waiting, so approving the
-  latest run deploys the latest `main`.
+  A run that waits for approval holds the deployment queue, and newer runs wait
+  behind it. To deploy the latest `main`, cancel the older waiting run, then
+  approve the latest one.
 - Each release is smoke-checked against its public URL, including the new build's
   own manifest. A failed check publishes the previous revision again, and a failed
   rollout leaves the previous revision serving. Production is released only after
@@ -528,8 +529,25 @@ veFaaS staging function, then to production.
   `VEFAAS_PRODUCTION_FUNCTION_ID`, `WEBSITE_STAGING_URL` and
   `WEBSITE_PRODUCTION_URL` variables. It is restricted to `main`, and
   administrators cannot bypass the review.
+- Any workflow merged into `main` can request this environment, so
+  `.github/CODEOWNERS` assigns `.github/workflows/`, `scripts/deploy_website.py`
+  and every CODEOWNERS location to the website maintainers. GitHub reads only
+  the first CODEOWNERS file it finds, so a new root or `docs/` file would
+  replace this one; owning those paths keeps that change behind the same
+  review. Branch protection
+  on `main` requires a code-owner approval for those paths, dismisses approvals
+  when new commits change the pull request, requires the last push to be
+  approved by someone other than its author, and applies to administrators.
+  Together these rules keep a later commit from riding on an earlier approval.
+  `backend/tests/test_deploy_website.py` checks that the last matching
+  CODEOWNERS rule for each of those paths still names the website maintainers.
 - The workflow uploads code only. Runtime settings such as `GITHUB_OAUTH_TOKEN`
   stay on the veFaaS function.
+- Code owners protect the BytePlus key only. The build still packages
+  `frontend/**` and the other paths in the workflow's push filter, which any
+  writer can approve, and that code runs on staging and on deerflow.tech next to
+  the runtime settings. The environment review is the last check on that code,
+  so keep it unless those runtime settings are scoped to what the demo needs.
 
 To release a build by hand, package it with
 `python scripts/deploy_website.py package` after `make build-static`, then run
@@ -630,6 +648,37 @@ before applying the manifests.
 # Stop
 ./scripts/deploy.sh down
 ```
+
+### Nightly images
+
+To run the upstream nightly images from GitHub Container Registry, configure
+`.env` and `config.yaml` with `make setup`, then run `make docker-start-nightly`.
+The target uses the production Compose stack at `http://localhost:2026` by
+default and pulls the images on each invocation without building locally.
+It selects the sandbox services from `config.yaml`. Use `make prod-logs` to
+follow the logs and `make docker-stop-nightly` to stop the stack.
+
+The published DeerFlow nightly images are `linux/amd64`. On an ARM64 host
+(such as an Apple Silicon Mac), Docker must support AMD64 emulation. The
+nightly Compose overlay selects `linux/amd64` for the frontend, Gateway, and
+optional provisioner.
+
+By default, each start checks the rolling `:nightly` tag for updates. To pin
+all three DeerFlow images to a published build, use the same commit tag:
+
+```bash
+DEER_FLOW_NIGHTLY_TAG=sha-0123456 make docker-start-nightly
+```
+
+Replace the example SHA with a published tag. You can also set
+`DEER_FLOW_NIGHTLY_TAG` in the deployment `.env`. Date tags in the form
+`nightly-YYYYMMDD` can be republished on the same day.
+
+The nightly Gateway image bundles the `postgres`, `opensandbox`, and `redis`
+extras. Startup checks configuration and `UV_EXTRAS` for dependencies outside
+that set. For configurations using Ollama, Discord, or other extras, use
+`make up` to build locally with the required dependencies. If you set
+`UV_EXTRAS` explicitly, include all the extras your configuration requires.
 
 ### Bundled PostgreSQL on one host
 

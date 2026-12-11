@@ -19,6 +19,7 @@ export interface ChannelProvider {
   personal_binding_enabled?: boolean;
   unavailable_reason?: string | null;
   auth_mode: string;
+  setup_mode?: "credentials" | "wechat_qr";
   connection_status: string;
   credential_fields: ChannelCredentialField[];
   credential_values?: ChannelRuntimeConfigValues;

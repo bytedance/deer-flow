@@ -21,6 +21,8 @@ type MockChannelProvider = {
   configured: boolean;
   connectable: boolean;
   auth_mode: string;
+  setup_mode?: "credentials" | "wechat_qr";
+  proactive_notifications?: boolean;
   connection_status: string;
   personal_binding_enabled?: boolean;
   unavailable_reason?: string | null;
@@ -736,6 +738,7 @@ test("WeChat QR setup keeps account binding separate and supports manual entry",
     configured: false,
     connectable: false,
     auth_mode: "binding_code",
+    setup_mode: "wechat_qr",
     connection_status: "not_connected",
     credential_fields: [
       {
