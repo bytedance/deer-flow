@@ -1,4 +1,4 @@
-"""The root install target invokes uv tools without relying on their PATH."""
+"""Exercise Make entry points without installing dependencies or reading local config."""
 
 from __future__ import annotations
 
@@ -24,9 +24,38 @@ def test_make_install_runs_precommit_without_uv_tool_bin_on_path(tmp_path: Path)
     for name in ("uv", "pnpm"):
         (bin_dir / name).symlink_to(tool)
 
+    interpreter = tmp_path / "python with spaces"
+    interpreter.symlink_to(sys.executable)
     trace_path = tmp_path / "commands.log"
     env = {**os.environ, "PATH": str(bin_dir), "INSTALL_TRACE": str(trace_path)}
-    result = subprocess.run([MAKE, "install", f"PYTHON={sys.executable}"], cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
+    for directory in ("scripts", "frontend", "backend"):
+        (tmp_path / directory).mkdir()
+    for name in ("Makefile", "scripts/pnpm.py", "frontend/package.json"):
+        shutil.copyfile(REPO_ROOT / name, tmp_path / name)
+    result = subprocess.run([MAKE, "install", f"PYTHON={interpreter}"], cwd=tmp_path, env=env, capture_output=True, text=True, check=False)
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "uv tool run pre-commit install --overwrite" in trace_path.read_text(encoding="utf-8")
+    trace = trace_path.read_text(encoding="utf-8").splitlines()
+    assert "pnpm install" in trace
+    assert "uv tool run pre-commit install --overwrite" in trace
+
+
+@pytest.mark.skipif(MAKE is None or os.name == "nt", reason="requires POSIX make")
+@pytest.mark.parametrize(
+    ("directory", "target", "script", "args"),
+    [(".", "check-agent-guidance", "check_agent_guidance.py", []), ("frontend", "test", "pnpm.py", ["test"])],
+)
+def test_make_python_entrypoints_with_spaces(tmp_path: Path, directory: str, target: str, script: str, args: list[str]) -> None:
+    cwd = tmp_path / directory
+    cwd.mkdir(exist_ok=True)
+    shutil.copyfile(REPO_ROOT / directory / "Makefile", cwd / "Makefile")
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / script).write_text("import sys\nprint(repr(sys.argv[1:]))\n", encoding="utf-8")
+    interpreter = tmp_path / "python with spaces"
+    interpreter.symlink_to(sys.executable)
+
+    result = subprocess.run([MAKE, target, f"PYTHON={interpreter}"], cwd=cwd, capture_output=True, text=True, check=False)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-1] == repr(args)
