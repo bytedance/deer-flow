@@ -244,21 +244,20 @@ def _stable_tool_key(name: str, args: dict, fallback_key: str | None) -> str:
 _BLOCKED_TOOL_KEY = "<blocked_by_progress_guard>"
 
 
-def _hash_tool_calls(tool_calls: list[dict], blocked_tools: frozenset[str] | set[str] | None = None) -> str:
+def _hash_tool_calls(tool_calls: list[dict], blocked_tools: frozenset[str] = frozenset(), *, entry_epoch: int = 0) -> str:
     """Deterministic hash of a set of tool calls (name + stable key).
 
     This is intended to be order-independent: the same multiset of tool calls
     should always produce the same hash, regardless of their input order.
     Tools currently blocked by ``ToolProgressMiddleware`` collapse to a single
-    key so retrying a blocked tool with varying arguments still trips the loop
-    guard.
+    key for this graph entry so varying arguments still trip the loop guard.
     """
     # Normalize each tool call to a stable (name, key) structure.
     normalized: list[str] = []
     for tc in tool_calls:
         name = tc.get("name", "")
         if blocked_tools and name in blocked_tools:
-            key = _BLOCKED_TOOL_KEY
+            key = f"{_BLOCKED_TOOL_KEY}:{entry_epoch}"
         else:
             args, fallback_key = _normalize_tool_call_args(tc.get("args", {}))
             key = _stable_tool_key(name, args, fallback_key)
@@ -287,6 +286,8 @@ class _CallObservation:
     result_hash: str | None = None
     written_paths: frozenset[str] = frozenset()
     message_ref: weakref.ReferenceType[AIMessage] | None = field(default=None, compare=False)
+    entry_epoch: int = 0
+    blocked_tools: frozenset[str] = frozenset()
 
     @property
     def key(self) -> _ObservationKey:
@@ -295,12 +296,10 @@ class _CallObservation:
 
 @dataclass(frozen=True, slots=True)
 class _PreviousTurnOutcome:
-    """Settled observation plus progress-guard block transitions for one turn."""
+    """A settled observation and the call hash with which it was first recorded."""
 
     observation: _CallObservation
     prior_call_hash: str
-    blocked_tools: frozenset[str] = frozenset()
-    unblocked_tools: frozenset[str] = frozenset()
 
 
 def _same_observation_message(recorded: _CallObservation, observed: _CallObservation) -> bool:
@@ -354,8 +353,10 @@ def _tool_file_path(tool_call: dict) -> str | None:
     return posixpath.normpath(path) if isinstance(path, str) and path else None
 
 
-def _previous_observation(messages: Sequence, blocked_tools: frozenset[str] = frozenset()) -> _PreviousTurnOutcome | None:
+def _previous_observation(messages: Sequence, recorded: _CallObservation) -> _PreviousTurnOutcome | None:
     """Read only the preceding response's results, pairing reused IDs per turn."""
+    blocked_tools = recorded.blocked_tools
+    entry_epoch = recorded.entry_epoch
     for index in range(len(messages) - 2, -1, -1):
         message = messages[index]
         if not isinstance(message, AIMessage):
@@ -366,8 +367,8 @@ def _previous_observation(messages: Sequence, blocked_tools: frozenset[str] = fr
         message_ref = None if message_id is not None else _safe_message_ref(message)
         if message_id is None and message_ref is None:
             return None
-        prior_call_hash = _hash_tool_calls(message.tool_calls, blocked_tools=blocked_tools)
-        observation = _CallObservation(prior_call_hash, message_id, message_ref=message_ref)
+        prior_call_hash = _hash_tool_calls(message.tool_calls, blocked_tools, entry_epoch=entry_epoch)
+        observation = _CallObservation(prior_call_hash, message_id, message_ref=message_ref, entry_epoch=entry_epoch, blocked_tools=blocked_tools)
         occurrences = pair_tool_call_results(messages[index:-1])
         # Unaddressable calls and incomplete batches cannot establish progress.
         ids = [call.get("id") for call in message.tool_calls]
@@ -387,7 +388,7 @@ def _previous_observation(messages: Sequence, blocked_tools: frozenset[str] = fr
                     newly_unblocked.add(tool_name)
         newly_unblocked -= newly_blocked
         effective_blocked = (blocked_tools - newly_unblocked) | newly_blocked
-        settled_call_hash = _hash_tool_calls(message.tool_calls, blocked_tools=effective_blocked)
+        settled_call_hash = _hash_tool_calls(message.tool_calls, effective_blocked, entry_epoch=entry_epoch)
         outcomes = []
         written_paths: set[str] = set()
         for occurrence in occurrences:
@@ -398,19 +399,14 @@ def _previous_observation(messages: Sequence, blocked_tools: frozenset[str] = fr
             if result_hash is None:
                 continue
             call = occurrence.tool_call
-            outcomes.append((_hash_tool_calls([call], blocked_tools=effective_blocked), result_hash))
+            outcomes.append((_hash_tool_calls([call], effective_blocked, entry_epoch=entry_epoch), result_hash))
             if result.status == "success" and result_hash != _ERROR_RESULT_HASH and call.get("name") in _FILE_WRITE_TOOLS:
                 path = _tool_file_path(call)
                 if path is not None:
                     written_paths.add(path)
         result_hash = hashlib.sha256(json.dumps(sorted(outcomes)).encode()).hexdigest() if len(outcomes) == len(ids) else None
-        settled = replace(observation, call_hash=settled_call_hash, result_hash=result_hash, written_paths=frozenset(written_paths))
-        return _PreviousTurnOutcome(
-            observation=settled,
-            prior_call_hash=prior_call_hash,
-            blocked_tools=frozenset(newly_blocked),
-            unblocked_tools=frozenset(newly_unblocked),
-        )
+        settled = replace(observation, call_hash=settled_call_hash, result_hash=result_hash, written_paths=frozenset(written_paths), blocked_tools=effective_blocked)
+        return _PreviousTurnOutcome(observation=settled, prior_call_hash=prior_call_hash)
     return None
 
 
@@ -537,8 +533,9 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         self._max_fallback_run_ids = max(1, self.max_tracked_threads * 2)
         self._history: OrderedDict[_RunScopeKey, list[_CallObservation]] = OrderedDict()
         self._warned: dict[_RunScopeKey, set[_ObservationKey]] = defaultdict(set)
-        # Tools currently blocked by ToolProgressMiddleware in each run scope.
-        self._blocked_tools: dict[_RunScopeKey, frozenset[str]] = {}
+        # Graph entries start at zero. Only scopes with history need an epoch
+        # after their first entry, and eviction removes the epoch with the history.
+        self._entry_epochs: dict[_RunScopeKey, int] = {}
         # Windowed per-tool-type frequency: recent tool names per run scope,
         # trimmed to ``window_size`` so the count decays instead of growing
         # monotonically (replaces the old monotonic ``_tool_freq`` integer).
@@ -573,7 +570,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
     def release_policy_parameters(self) -> dict[str, object]:
         return {
-            "repetition_key": "call_and_result_v2",
+            "repetition_key": "call_and_result_v3",
             "read_prediction": "refresh_after_successful_write",
             "warn_threshold": self.warn_threshold,
             "hard_limit": self.hard_limit,
@@ -697,7 +694,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         while len(self._history) > self.max_tracked_threads:
             evicted_key, _ = self._history.popitem(last=False)
             self._warned.pop(evicted_key, None)
-            self._blocked_tools.pop(evicted_key, None)
+            self._entry_epochs.pop(evicted_key, None)
             self._tool_name_history.pop(evicted_key, None)
             self._tool_name_counter.pop(evicted_key, None)
             self._tool_freq_reported.pop(evicted_key, None)
@@ -776,21 +773,20 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         read_paths = {path for call in tool_calls or () if call.get("name") == "read_file" and (path := _tool_file_path(call)) is not None}
 
         with self._lock:
-            current_blocked = self._blocked_tools.get(scope_key, frozenset())
+            entry_epoch = self._entry_epochs.get(scope_key, 0)
+            current_blocked = frozenset()
             history = self._history.get(scope_key)
             if history:
-                previous_outcome = _previous_observation(messages, blocked_tools=current_blocked)
-                if previous_outcome is not None and _same_observation_message(history[-1], previous_outcome.observation) and history[-1].call_hash == previous_outcome.prior_call_hash:
-                    history[-1] = previous_outcome.observation
-                    current_blocked = (current_blocked - previous_outcome.unblocked_tools) | previous_outcome.blocked_tools
-                    if current_blocked:
-                        self._blocked_tools[scope_key] = current_blocked
-                    else:
-                        self._blocked_tools.pop(scope_key, None)
+                recorded = history[-1]
+                previous_outcome = _previous_observation(messages, recorded)
+                if previous_outcome is not None and _same_observation_message(recorded, previous_outcome.observation) and recorded.call_hash == previous_outcome.prior_call_hash:
+                    recorded = history[-1] = previous_outcome.observation
+                if recorded.entry_epoch == entry_epoch:
+                    current_blocked = recorded.blocked_tools
             if not tool_calls:
                 return None
 
-            call_hash = _hash_tool_calls(tool_calls, blocked_tools=current_blocked)
+            call_hash = _hash_tool_calls(tool_calls, current_blocked, entry_epoch=entry_epoch)
 
             # Touch / create entry (move to end for LRU)
             if scope_key in self._history:
@@ -808,7 +804,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             result_hash = _predict_result_hash(history, call_hash, read_paths)
             message_id = last_msg.id if isinstance(last_msg.id, str) and last_msg.id else None
             message_ref = None if message_id is not None else _safe_message_ref(last_msg)
-            observation = _CallObservation(call_hash, message_id, result_hash, message_ref=message_ref)
+            observation = _CallObservation(call_hash, message_id, result_hash, message_ref=message_ref, entry_epoch=entry_epoch, blocked_tools=current_blocked)
             history.append(observation)
             if len(history) > self.window_size:
                 history[:] = history[-self.window_size :]
@@ -1034,15 +1030,18 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
     @override
     def before_agent(self, state: AgentState, runtime: Runtime) -> dict | None:
-        # Keep this hook in the compiled graph topology. Pending warnings are
-        # already run-scoped; touching sibling runs here would break overlapping
-        # invocations, while after_agent and the bounded queue own cleanup.
+        # ToolProgressMiddleware resets its blocked phase at every graph entry.
+        # Keep ordinary repetition and file-write history across continuations,
+        # but give blocked retries a fresh key every time the graph starts.
+        scope_key = self._run_scope_key(runtime)
+        with self._lock:
+            if scope_key in self._history:
+                self._entry_epochs[scope_key] = self._entry_epochs.get(scope_key, 0) + 1
         return None
 
     @override
     async def abefore_agent(self, state: AgentState, runtime: Runtime) -> dict | None:
-        # Async topology must mirror the sync hook above.
-        return None
+        return self.before_agent(state, runtime)
 
     @override
     def after_model(self, state: AgentState, runtime: Runtime) -> dict | None:
@@ -1148,7 +1147,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                 for mapping in (
                     self._history,
                     self._warned,
-                    self._blocked_tools,
+                    self._entry_epochs,
                     self._tool_name_history,
                     self._tool_name_counter,
                     self._tool_freq_reported,
@@ -1167,7 +1166,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             else:
                 self._history.clear()
                 self._warned.clear()
-                self._blocked_tools.clear()
+                self._entry_epochs.clear()
                 self._tool_name_history.clear()
                 self._tool_name_counter.clear()
                 self._tool_freq_reported.clear()
