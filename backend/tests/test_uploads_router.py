@@ -2113,6 +2113,44 @@ def test_delete_uploaded_file_forwards_the_stored_name_on_a_case_insensitive_fil
     assert provider.delete_thread_upload.call_args.args[:2] == ("thread-remote", "Report.txt")
 
 
+def test_stored_upload_name_matches_when_dir_entries_report_no_inode(tmp_path, monkeypatch):
+    uploads_dir = tmp_path / "uploads"
+    uploads_dir.mkdir()
+    (uploads_dir / "Report.txt").write_bytes(b"report")
+    real_lstat = Path.lstat
+    real_scandir = os.scandir
+
+    def case_insensitive_lstat(self, *args, **kwargs):
+        if self.name == "report.txt":
+            self = self.with_name("Report.txt")
+        return real_lstat(self, *args, **kwargs)
+
+    class WindowsDirEntry:
+        # On Windows a DirEntry stat reports zero st_dev and st_ino.
+        def __init__(self, entry):
+            self.name, self.path, self._entry = entry.name, entry.path, entry
+
+        def stat(self, *, follow_symlinks=True):
+            st = self._entry.stat(follow_symlinks=follow_symlinks)
+            return os.stat_result((st.st_mode, 0, 0, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+
+    class WindowsScandir:
+        def __init__(self, path):
+            self._scandir = real_scandir(path)
+
+        def __enter__(self):
+            return (WindowsDirEntry(entry) for entry in self._scandir)
+
+        def __exit__(self, *exc):
+            self._scandir.close()
+
+    monkeypatch.setattr(Path, "lstat", case_insensitive_lstat)
+    # uploads.os is the global os module, so this patches os.scandir process-wide for the test.
+    monkeypatch.setattr(uploads.os, "scandir", WindowsScandir)
+
+    assert uploads._stored_upload_name(uploads_dir, "report.txt") == "Report.txt"
+
+
 def test_delete_uploaded_file_succeeds_when_the_sandbox_copy_cannot_be_dropped(tmp_path, caplog):
     thread_uploads_dir = tmp_path / "uploads"
     thread_uploads_dir.mkdir(parents=True)
