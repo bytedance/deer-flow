@@ -397,6 +397,13 @@ multi-process quota: use it only when one Gateway process owns the provider and
 `acquire_timeout`, then fails the agent turn. DeerFlow does not retry the turn
 automatically. Clients can use the structured error to schedule a retry.
 
+Within one Gateway process, overlapping asynchronous lease requests for the
+same user and thread that need a provider acquisition share capacity exhaustion,
+capacity service unavailability, and capacity service initialization failures.
+Shutdown, unrecognized capacity errors, and failures whose diagnostic details
+cannot be copied are handled per request. A request made after a shared
+failure can start a fresh acquisition.
+
 Use `burst` with `burst_limit` to permit bounded extra VMs. The `wait` and
 `reject` policies use only `replicas`. The `reject` policy can remove one warm
 VM before it returns an error.
@@ -480,6 +487,10 @@ On Linux and macOS, local sandbox `write_file` replacements and `str_replace` st
 Loop warnings let agents save collected results before their final answer. If the save is blocked by the read-before-write gate, the agent may read the target file and retry the save once. A looping or stopped tool must be replaced by an available alternative; if no permitted save path exists or the retry fails, the final answer includes the collected results and reports that the file was not saved. When `present_files` is available, the warning also asks the agent to present the files it already created in `/mnt/user-data/outputs` before answering, so finished outputs are delivered. Recovery calls still count toward the loop limits, and a hard stop prevents further tool execution.
 
 Ranged `read_file` calls count lines the same way on every sandbox provider: a line ends only at a newline. On AIO, E2B, BoxLite, Tenki, and OpenSandbox, a file with bare carriage returns (such as a saved progress log), form feeds, or Unicode line separators therefore returns the same lines as on the local sandbox, and the `start_line` a truncated read suggests points at the next unread line.
+
+When one line exceeds `read_file_output_max_chars`, the truncation notice gives a call with `start_line=N, end_line=N, start_column=C`. Use both line bounds and follow the returned column until the final page. Columns count Unicode code points from 1 in the single-line range, after the provider removes the line ending. Column 1 behaves like an ordinary single-line read. Later columns return the remaining text without a source line label. A column beyond the line is an error, and an empty line accepts column 1.
+
+If the original notice gives a next `start_line`, use it after finishing the line. If that line is within the original range, keep the original `end_line` when one was specified. To read past the range, omit `end_line` or set a new one. Each page, including its marker, fits the output limit. At small limits, the notice can give just the continuation coordinates or suggest a smaller `start_line`/`end_line` range for ordinary text. If the limit is too small for these instructions, the tool returns a truncation notice. Set the limit to `0` to get all remaining text in one call. Each call reads the file as it exists at that time, so keep the file stable while combining pages.
 
 A full `read_file` returns line endings as stored, and `str_replace` changes only the text it matches: every other byte, line endings included, stays as stored. A file without CRLF, including an LF-only or CR-only file, is matched literally and `new_str` is written as given. In a file that contains CRLF, a CRLF counts as one line break. An `old_str` without `\r\n`, such as one copied from a ranged read (whose lines are joined with `\n`) or typed with `\n`, matches wherever its lines end in CRLF, LF or a mix of both. An `old_str` with `\r\n`, such as one copied from a full read, matches as written or with every line break spelled CRLF, and a leading `\n` may also be the end of a CRLF line. A snippet that mixes `\r\n` and `\n` therefore does not match lines whose endings mix in another way; accepting any mix would make the search quadratic, while every search is linear in the size of the file and of `old_str`. Matches are taken in file order: without `replace_all` only the first one changes, and with it every one does. Each line break in `new_str` is written in the ending of the corresponding line break in the matched text, so an edit that keeps the number of lines keeps every line's ending; extra lines take the ending of the last matched line break, and a match without one takes the ending of its line. A match never splits a CRLF. A line that ends in more than one `\r` before its `\n` matches only as stored, because a ranged read drops all of those `\r`.
 

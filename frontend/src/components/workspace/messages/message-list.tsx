@@ -579,6 +579,7 @@ export function MessageList({
   // human turn as the last group mid-run. Identity also excludes history
   // loads (prepend), thread switches and restoring a mid-run thread.
   const [pinGroupKey, setPinGroupKey] = useState<string | null>(null);
+  const [pinSpacerHeight, setPinSpacerHeight] = useState(0);
   const lastSeenThreadIdRef = useRef(threadId);
   const pinnedKeysRef = useRef<Set<string>>(new Set());
   // Captured during the first render, not inside the effect: React StrictMode
@@ -1369,6 +1370,7 @@ export function MessageList({
             groups={groupedMessages}
             isLoading={thread.isLoading}
             pinGroupKey={pinGroupKey}
+            onPinSpacerHeightChange={setPinSpacerHeight}
             onActiveGroupChange={
               conversationOutlineEnabled ? handleActiveGroupChange : undefined
             }
@@ -1870,7 +1872,10 @@ export function MessageList({
               <RunActivity startTime={turnStartTime} />
             </div>
           )}
-          <div style={{ height: `${paddingBottom}px` }} />
+          <div
+            aria-hidden="true"
+            style={{ height: `${paddingBottom + pinSpacerHeight}px` }}
+          />
         </ConversationContent>
         <ConversationScrollButton
           aria-label={t.common.scrollToBottom}
