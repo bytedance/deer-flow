@@ -382,7 +382,10 @@ class TestTruncateReadFileOutput:
         assert "cut inside line 2 of 202 lines" in result
         assert "Read that line whole with start_line=2, end_line=2, then continue with start_line=3" in result
         assert _truncate_read_file_output("y" * 49900, 50000) == "y" * 49900
-        # The extra CR in a full read is outside the ranged line's column space.
+        # Runs of CRs in a full read are outside the ranged line's column space.
+        output = "a\r\n" + "y" * 49900 + "\r" * 10000 + "\n" + tail
+        result = _truncate_read_file_output(output, 50000)
+        assert "Read that line whole with start_line=2, end_line=2, then continue with start_line=3" in result
         output = "a\r\n" + "文🙂" * 25001 + "\r\n" + tail
         result = _truncate_read_file_output(output, 50000)
         body, marker = result.rsplit("\n... [truncated:", 1)

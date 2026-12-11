@@ -2893,10 +2893,12 @@ def _truncate_read_file_output(output: str, max_chars: int, *, line_offset: int 
         line_end = output.find("\n", kept)
         if line_end == -1:
             line_end = total
+        if not joined_lines:
+            # Match ranged reads without copying a potentially oversized line.
+            while output.endswith("\r", line_start, line_end):
+                chunk_start = max(line_start, line_end - 4096)
+                line_end = chunk_start + len(output[chunk_start:line_end].rstrip("\r"))
         line_len = line_end - line_start
-        if not joined_lines and output.endswith("\r", line_start, line_end):
-            # The provider strips terminal CRs from ranged reads.
-            line_len = len(output[line_start:line_end].rstrip("\r"))
         inside_line = output.count("\n", 0, kept) + 1
         # A later read from this line may need a marker with larger counts.
         next_kept = max_chars - _read_file_marker_reserve(line_offset=line_offset + inside_line - 1, total_lines=_READ_FILE_PESSIMISTIC_COUNT, total=_READ_FILE_PESSIMISTIC_COUNT) - 1
