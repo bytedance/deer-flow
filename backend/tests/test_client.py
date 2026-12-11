@@ -2746,6 +2746,40 @@ class TestThreadQueries:
         messages = result["checkpoints"][0]["values"]["messages"]
         assert [message["id"] for message in messages] == ["h1", "a1"]
 
+    @pytest.mark.parametrize("mode", ["full", "delta"])
+    def test_get_thread_hides_harness_guard_history(self, client, mode):
+        from _agent_e2e_helpers import FakeToolCallingModel
+        from langchain.agents import create_agent
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        from deerflow.agents.middlewares.harness_guard_middleware import HarnessGuardMiddleware
+        from deerflow.agents.thread_state import get_thread_state_schema
+
+        saver = InMemorySaver()
+        graph = create_agent(
+            model=FakeToolCallingModel(responses=[AIMessage(id="a1", content="answer")]),
+            middleware=[HarnessGuardMiddleware()],
+            state_schema=get_thread_state_schema(mode),
+            checkpointer=saver,
+        )
+        thread_id = "history-thread"
+        graph.invoke({"messages": [HumanMessage(id="h1", content="question")]}, {"configurable": {"thread_id": thread_id}})
+        client._checkpointer = saver
+        client._checkpoint_channel_mode = mode
+
+        with patch.object(client, "_ensure_agent", return_value=(graph, None)):
+            checkpoints = client.get_thread(thread_id)["checkpoints"]
+
+        assert checkpoints
+        for checkpoint in checkpoints:
+            values = checkpoint["values"]
+            assert "harness_guard_history" not in values
+            json.dumps(values)
+        assert checkpoints[-1]["values"]["messages"] == [
+            {"type": "human", "id": "h1", "content": "question"},
+            {"type": "ai", "id": "a1", "content": "answer"},
+        ]
+
     def test_get_thread_fallback_checkpointer(self, client):
         mock_checkpointer = MagicMock()
         accessor = MagicMock()

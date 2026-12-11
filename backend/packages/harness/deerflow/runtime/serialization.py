@@ -11,6 +11,7 @@ Consumers: ``deerflow.runtime.runs.worker`` (SSE publishing) and
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Any
 
 
@@ -74,18 +75,18 @@ def serialize_lc_object(obj: Any) -> Any:
         return repr(obj)
 
 
-def serialize_channel_values(channel_values: dict[str, Any]) -> dict[str, Any]:
-    """Serialize public state without LangGraph internals or private middleware state.
+def public_channel_values(channel_values: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy public state while preserving its values for caller-specific serialization.
 
     Keep ``__interrupt__`` so the LangGraph SDK recognizes interrupt events
     in values chunks (issue #3595).
     """
-    result: dict[str, Any] = {}
-    for key, value in channel_values.items():
-        if key.startswith("__pregel_") or key in {"durable_context_snapshot", "harness_guard_history"}:
-            continue
-        result[key] = serialize_lc_object(value)
-    return result
+    return {key: value for key, value in channel_values.items() if not key.startswith("__pregel_") and key not in {"durable_context_snapshot", "harness_guard_history"}}
+
+
+def serialize_channel_values(channel_values: dict[str, Any]) -> dict[str, Any]:
+    """Serialize public state without LangGraph internals or private middleware state."""
+    return {key: serialize_lc_object(value) for key, value in public_channel_values(channel_values).items()}
 
 
 def strip_data_url_image_blocks(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

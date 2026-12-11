@@ -249,8 +249,8 @@ def _hash_tool_calls(tool_calls: list[dict], blocked_tools: frozenset[str] = fro
 
     This is intended to be order-independent: the same multiset of tool calls
     should always produce the same hash, regardless of their input order.
-    Tools currently blocked by ``ToolProgressMiddleware`` collapse to a single
-    key for this graph entry so varying arguments still trip the loop guard.
+    Tool calls confirmed blocked by ``ToolProgressMiddleware`` collapse to a
+    single key for this graph entry, regardless of arguments.
     """
     # Normalize each tool call to a stable (name, key) structure.
     normalized: list[str] = []
@@ -355,7 +355,6 @@ def _tool_file_path(tool_call: dict) -> str | None:
 
 def _previous_observation(messages: Sequence, recorded: _CallObservation) -> _PreviousTurnOutcome | None:
     """Read only the preceding response's results, pairing reused IDs per turn."""
-    blocked_tools = recorded.blocked_tools
     entry_epoch = recorded.entry_epoch
     for index in range(len(messages) - 2, -1, -1):
         message = messages[index]
@@ -367,28 +366,21 @@ def _previous_observation(messages: Sequence, recorded: _CallObservation) -> _Pr
         message_ref = None if message_id is not None else _safe_message_ref(message)
         if message_id is None and message_ref is None:
             return None
-        prior_call_hash = _hash_tool_calls(message.tool_calls, blocked_tools, entry_epoch=entry_epoch)
-        observation = _CallObservation(prior_call_hash, message_id, message_ref=message_ref, entry_epoch=entry_epoch, blocked_tools=blocked_tools)
+        prior_call_hash = _hash_tool_calls(message.tool_calls)
+        observation = _CallObservation(prior_call_hash, message_id, message_ref=message_ref, entry_epoch=entry_epoch)
         occurrences = pair_tool_call_results(messages[index:-1])
         # Unaddressable calls and incomplete batches cannot establish progress.
         ids = [call.get("id") for call in message.tool_calls]
         if len(occurrences) != len(ids) or any(not isinstance(call_id, str) or not call_id for call_id in ids) or len(set(ids)) != len(ids):
             return _PreviousTurnOutcome(observation=observation, prior_call_hash=prior_call_hash)
-        newly_blocked: set[str] = set()
-        newly_unblocked: set[str] = set()
+        blocked_names: set[str] = set()
         for occurrence in occurrences:
             result = occurrence.result
-            if result is None:
-                continue
             tool_name = occurrence.tool_call.get("name")
-            if isinstance(tool_name, str) and tool_name:
-                if _is_progress_guard_blocked(result):
-                    newly_blocked.add(tool_name)
-                else:
-                    newly_unblocked.add(tool_name)
-        newly_unblocked -= newly_blocked
-        effective_blocked = (blocked_tools - newly_unblocked) | newly_blocked
-        settled_call_hash = _hash_tool_calls(message.tool_calls, effective_blocked, entry_epoch=entry_epoch)
+            if isinstance(tool_name, str) and tool_name and result is not None and _is_progress_guard_blocked(result):
+                blocked_names.add(tool_name)
+        blocked_tools = frozenset(blocked_names)
+        settled_call_hash = _hash_tool_calls(message.tool_calls, blocked_tools, entry_epoch=entry_epoch)
         outcomes = []
         written_paths: set[str] = set()
         for occurrence in occurrences:
@@ -399,13 +391,13 @@ def _previous_observation(messages: Sequence, recorded: _CallObservation) -> _Pr
             if result_hash is None:
                 continue
             call = occurrence.tool_call
-            outcomes.append((_hash_tool_calls([call], effective_blocked, entry_epoch=entry_epoch), result_hash))
+            outcomes.append((_hash_tool_calls([call], blocked_tools, entry_epoch=entry_epoch), result_hash))
             if result.status == "success" and result_hash != _ERROR_RESULT_HASH and call.get("name") in _FILE_WRITE_TOOLS:
                 path = _tool_file_path(call)
                 if path is not None:
                     written_paths.add(path)
         result_hash = hashlib.sha256(json.dumps(sorted(outcomes)).encode()).hexdigest() if len(outcomes) == len(ids) else None
-        settled = replace(observation, call_hash=settled_call_hash, result_hash=result_hash, written_paths=frozenset(written_paths), blocked_tools=effective_blocked)
+        settled = replace(observation, call_hash=settled_call_hash, result_hash=result_hash, written_paths=frozenset(written_paths), blocked_tools=blocked_tools)
         return _PreviousTurnOutcome(observation=settled, prior_call_hash=prior_call_hash)
     return None
 
@@ -570,7 +562,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
     def release_policy_parameters(self) -> dict[str, object]:
         return {
-            "repetition_key": "call_and_result_v3",
+            "repetition_key": "call_and_result_v4",
             "read_prediction": "refresh_after_successful_write",
             "warn_threshold": self.warn_threshold,
             "hard_limit": self.hard_limit,
@@ -774,19 +766,20 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
         with self._lock:
             entry_epoch = self._entry_epochs.get(scope_key, 0)
-            current_blocked = frozenset()
             history = self._history.get(scope_key)
+            confirmed_block = None
             if history:
                 recorded = history[-1]
                 previous_outcome = _previous_observation(messages, recorded)
                 if previous_outcome is not None and _same_observation_message(recorded, previous_outcome.observation) and recorded.call_hash == previous_outcome.prior_call_hash:
-                    recorded = history[-1] = previous_outcome.observation
-                if recorded.entry_epoch == entry_epoch:
-                    current_blocked = recorded.blocked_tools
+                    settled = previous_outcome.observation
+                    history[-1] = settled
+                    if settled.entry_epoch == entry_epoch and settled.blocked_tools:
+                        confirmed_block = settled
             if not tool_calls:
                 return None
 
-            call_hash = _hash_tool_calls(tool_calls, current_blocked, entry_epoch=entry_epoch)
+            call_hash = _hash_tool_calls(tool_calls)
 
             # Touch / create entry (move to end for LRU)
             if scope_key in self._history:
@@ -804,7 +797,13 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             result_hash = _predict_result_hash(history, call_hash, read_paths)
             message_id = last_msg.id if isinstance(last_msg.id, str) and last_msg.id else None
             message_ref = None if message_id is not None else _safe_message_ref(last_msg)
-            observation = _CallObservation(call_hash, message_id, result_hash, message_ref=message_ref, entry_epoch=entry_epoch, blocked_tools=current_blocked)
+            observation = _CallObservation(call_hash, message_id, result_hash, message_ref=message_ref, entry_epoch=entry_epoch)
+            blocked_count = 0
+            # A retry with fresh arguments may run if another invocation reset or
+            # evicted the progress guard. Only dispatched blocks spend this budget.
+            if confirmed_block is not None and _hash_tool_calls(tool_calls, confirmed_block.blocked_tools, entry_epoch=entry_epoch) == confirmed_block.call_hash:
+                blocked_count = sum(item.key == confirmed_block.key for item in history)
+
             history.append(observation)
             if len(history) > self.window_size:
                 history[:] = history[-self.window_size :]
@@ -816,6 +815,10 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                     self._warned.pop(scope_key, None)
 
             count = sum(entry.key == observation.key for entry in history)
+            decision_key = observation.key
+            if confirmed_block is not None and blocked_count > count:
+                count = blocked_count
+                decision_key = confirmed_block.key
             tool_names = [str(tc.get("name") or "?") for tc in tool_calls]
 
             # --- Layer 1: hash-based (identical call sets) ---
@@ -825,7 +828,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                     extra={
                         "thread_id": thread_id,
                         "run_id": run_id,
-                        "call_hash": call_hash,
+                        "call_hash": decision_key[0],
                         "count": count,
                         "tools": tool_names,
                     },
@@ -843,7 +846,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             # accounting. Keep one hash-warning candidate until every admitted
             # call has been checked. Only the selected warning is marked/logged.
             warning: _LoopDecision | None = None
-            if count >= self.warn_threshold and observation.key not in self._warned.get(scope_key, set()):
+            if count >= self.warn_threshold and decision_key not in self._warned.get(scope_key, set()):
                 warning = _LoopDecision(
                     message=_WARNING_MSG,
                     action="warn",
@@ -899,13 +902,13 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                         reported_metrics.add(metric_key)
 
             if warning is not None:
-                self._warned[scope_key].add(observation.key)
+                self._warned[scope_key].add(decision_key)
                 logger.warning(
                     "Repetitive tool calls detected — injecting warning",
                     extra={
                         "thread_id": thread_id,
                         "run_id": run_id,
-                        "call_hash": call_hash,
+                        "call_hash": decision_key[0],
                         "count": warning.count,
                         "tools": list(warning.tool_names),
                     },
