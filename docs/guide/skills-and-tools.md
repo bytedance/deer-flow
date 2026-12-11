@@ -63,6 +63,9 @@ CSV paths passed to `--files` select individual files. For example, quote
 A missing input, unsupported file format, or CSV import failure stops the
 analysis without exporting partial results or caching that import. Older cache
 entries are rebuilt on demand.
+CSV input must be UTF-8, with or without a BOM. A CSV in another encoding, such
+as GBK from Excel on Chinese Windows, stops with a message that asks you to
+convert it, for example by saving it as "CSV UTF-8" in Excel.
 The `.xlsx` reader continues to use the spatial extension. Legacy workbooks that
 cannot be opened are reported and skipped while other input files continue;
 analysis fails if no tables can be loaded.

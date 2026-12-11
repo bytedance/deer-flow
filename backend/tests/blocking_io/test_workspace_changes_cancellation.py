@@ -118,3 +118,49 @@ async def test_text_scan_cancel_logs_drain_and_late_failure(tmp_path: Path, monk
     leftovers = await asyncio.to_thread(lambda: sorted(cache_root.glob("deerflow-workspace-changes-*")))
     assert leftovers == [], f"cancelled text scan leaked a cache dir: {leftovers}"
     assert any("Workspace scan failed after snapshot cancellation" in record.getMessage() for record in caplog.records), "a scan failure during cancellation drain must retain diagnostics"
+
+
+async def test_record_cancel_drains_diff_before_removing_baseline_cache(tmp_path: Path, monkeypatch, caplog) -> None:
+    """The run-end diff reads the baseline text cache; cancellation must outlast it."""
+    await _reset_paths(tmp_path, monkeypatch)
+
+    cache_dir = tmp_path / "baseline-cache"
+    cache_dir.mkdir()
+    (cache_dir / "cached.txt").write_text("old\n", encoding="utf-8")
+    before = WorkspaceSnapshot(files={}, truncated=False, text_cache_dir=str(cache_dir))
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _blocking_compare(*_args: Any, **_kwargs: Any) -> Any:
+        entered.set()
+        release.wait(timeout=5)
+        assert cache_dir.exists(), "baseline text cache was removed while the diff worker was still running"
+        raise RuntimeError("late diff failure")
+
+    monkeypatch.setattr(recorder, "compare_snapshots", _blocking_compare)
+    caplog.set_level(logging.INFO, logger=recorder.__name__)
+
+    class _NoPutStore:
+        async def put(self, **_kwargs: Any) -> None:
+            raise AssertionError("a cancelled recording must not write an event")
+
+    task = asyncio.create_task(recorder.record_workspace_changes(_NoPutStore(), "t1", "r1", before))
+    assert await asyncio.to_thread(entered.wait, 5), "diff worker did not start"
+
+    task.cancel()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    task.cancel()
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    assert not task.done(), "cancellation abandoned the diff worker that still reads the baseline cache"
+    assert any("Waiting for cancelled workspace diff to finish before text-cache cleanup" in record.getMessage() for record in caplog.records)
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not await asyncio.to_thread(cache_dir.exists), "the baseline text cache must still be removed after the drain"
+    assert any("Workspace diff failed after recording cancellation" in record.getMessage() for record in caplog.records), "a diff failure during the drain must retain diagnostics"
