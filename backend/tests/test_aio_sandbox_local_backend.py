@@ -3535,7 +3535,10 @@ def test_restricted_network_proxy_enforces_and_approves_real_traffic(monkeypatch
         direct = sandbox_fetch("https://example.com/", use_proxy=False)
         assert direct.returncode != 0
     finally:
-        backend._cleanup_restricted_resources(sandbox_id)
+        # This test builds the sidecar set by hand, so it has no start token to
+        # authorize the rollback's gated stop; stop its own container directly.
+        backend._stop_container(container_name)
+        backend._cleanup_restricted_resources(sandbox_id, stop_sandbox=False)
         release_port(port)
 
 

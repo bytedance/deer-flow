@@ -2309,30 +2309,29 @@ class LocalContainerBackend(SandboxBackend):
         quarantine fence. Best-effort rollback logs stop/remove failures;
         network CLI exceptions can still interrupt it. ``proxy_state`` records
         confirmed proxy removal independently of subsequent network failures,
-        and ``start_token`` bounds leftover removal to the attempt that carries
-        it.
+        and ``start_token`` bounds both the stop and the removal to the attempt
+        that carries it; without one, the main container is left to fenced
+        replacement.
         """
         _, network_name = self._resource_names(sandbox_id)
         egress_network_name = self._egress_network_name(sandbox_id)
         if stop_sandbox:
             container_name = f"{self._container_prefix}-{sandbox_id}"
+            # Every stop is gated on the attempt's token; a caller without one
+            # cannot prove which generation holds the name, so the helper leaves
+            # the container to fenced replacement instead of stopping by name.
             try:
-                self._stop_container(container_name)
-            except Exception:
-                if strict:
-                    raise
-                logger.warning(
-                    "Failed to stop sandbox container for %s during best-effort cleanup",
+                self._discard_stopped_restricted_sandbox(
                     sandbox_id,
-                    exc_info=True,
+                    container_name,
+                    start_token=start_token,
+                    stop=start_token is not None,
                 )
-            try:
-                self._discard_stopped_restricted_sandbox(sandbox_id, container_name, start_token=start_token)
             except Exception:
                 if strict:
                     raise
                 logger.warning(
-                    "Failed to discard a stopped sandbox container for %s during best-effort cleanup",
+                    "Failed to discard the sandbox container from a failed start for %s during best-effort cleanup",
                     sandbox_id,
                     exc_info=True,
                 )
@@ -2352,55 +2351,161 @@ class LocalContainerBackend(SandboxBackend):
         for current_network_name in (network_name, egress_network_name):
             self._remove_network(current_network_name, strict=strict)
 
-    def _discard_stopped_restricted_sandbox(self, sandbox_id: str, container_name: str, *, start_token: str | None = None) -> None:
-        """Remove a restricted sandbox container that a failed start left unstarted.
+    def _discard_stopped_restricted_sandbox(
+        self,
+        sandbox_id: str,
+        container_name: str,
+        *,
+        start_token: str | None = None,
+        stop: bool = False,
+    ) -> None:
+        """Discard the restricted sandbox container a failed start left behind.
 
         ``docker stop`` does not remove a ``--rm`` container that never ran, and
         its deterministic name then keeps the resource set at ``mismatch``: the
         next start refuses before ``docker run``, and the leftover container also
         blocks network removal. The shared labels alone cannot prove provenance,
         because every launch of this sandbox under one policy carries them, so
-        the caller passes the attempt's own ``start_token`` and removal requires
-        a match. Remove only a non-running container whose labels prove this
-        sandbox owns it, by its immutable ID and without force, so a container
-        that started or a name reused by another generation survives.
+        the caller passes the attempt's own ``start_token`` and both the stop
+        and the removal require a match. Act only on the inspected generation,
+        by its immutable ID and without force: the name may already belong to a
+        different generation, which must not be stopped or removed. ``stop``
+        additionally stops this attempt's own container when it did start, which
+        an uncertain ``docker run`` outcome can leave running.
         """
-        entry = self._inspect_container_entries([container_name], timeout=5).get(container_name)
-        if entry is None:
-            return
-        if (entry.get("State") or {}).get("Running") is not False:
-            # A running or unrecognized container may be adoptable or live; the
-            # name alone does not authorize removing it.
+        try:
+            entry = self._inspect_container_entries([container_name], timeout=5).get(container_name)
+        except RuntimeError:
+            if not stop or start_token is None:
+                raise
+            # An uncertain start can leave the daemon unable to answer a name
+            # lookup while the container still exists. The per-attempt token
+            # label proves provenance just as well, so resolve the generation
+            # by label and keep acting on IDs only.
             logger.warning(
-                "Sandbox container %s was not stopped by the rollback; retaining it",
+                "Could not inspect sandbox container %s; resolving this start attempt's container by token",
                 container_name,
+                exc_info=True,
             )
+            self._discard_sandbox_attempt_by_start_token(sandbox_id, container_name, start_token)
+            return
+        if entry is None:
             return
         labels = (entry.get("Config") or {}).get("Labels") or {}
         if not self._labels_match(labels, self._restricted_labels(sandbox_id, "sandbox")):
             logger.warning(
-                "Sandbox container %s is not owned by sandbox %s; not removing it",
+                "Sandbox container %s is not owned by sandbox %s; not stopping or removing it",
                 container_name,
                 sandbox_id,
             )
             return
-        if start_token is None or labels.get(_START_TOKEN_LABEL) != start_token:
+        if start_token is None:
             logger.warning(
-                "Sandbox container %s was not created by this start attempt; not removing it",
+                "Sandbox container %s has no recorded start attempt to match; not stopping or removing it",
+                container_name,
+            )
+            return
+        if labels.get(_START_TOKEN_LABEL) != start_token:
+            logger.warning(
+                "Sandbox container %s was not created by this start attempt; not stopping or removing it",
                 container_name,
             )
             return
         container_id = entry.get("Id")
         if not isinstance(container_id, str) or not container_id:
             logger.warning(
-                "Sandbox container %s from a failed start has no runtime generation; not removing it",
+                "Sandbox container %s from a failed start has no runtime generation; not stopping or removing it",
                 container_name,
             )
             return
-        # Remove the inspected generation, not the reusable name, and without
-        # force: a container that started after the inspection refuses removal.
+        if (entry.get("State") or {}).get("Running") is not False:
+            if not stop:
+                # A running or unrecognized container may be adoptable or live;
+                # the name alone does not authorize touching it.
+                logger.warning(
+                    "Sandbox container %s was not stopped by the rollback; retaining it",
+                    container_name,
+                )
+                return
+            # Stop this attempt's own generation, not the reusable name, which a
+            # later generation may already hold.
+            self._stop_and_remove_restricted_container(container_name, container_id)
+        else:
+            # Remove the inspected generation, not the reusable name, and
+            # without force: a container that started after the inspection
+            # refuses removal.
+            self._remove_docker_container(container_id)
+        logger.info("Removed sandbox container %s from a failed restricted start", container_name)
+
+    def _stop_and_remove_restricted_container(self, container_name: str, container_id: str) -> None:
+        """Stop this attempt's container by ID, then remove it without force.
+
+        A failed stop must not skip the cleanup chance the pre-token rollback
+        had: a non-forced remove still refuses a container that kept running.
+        """
+        try:
+            self._stop_container(container_id)
+        except Exception:
+            logger.warning(
+                "Failed to stop sandbox container %s from a failed start; attempting a non-forced removal",
+                container_name,
+                exc_info=True,
+            )
         self._remove_docker_container(container_id)
-        logger.info("Removed stopped sandbox container %s from a failed restricted start", container_name)
+
+    def _discard_sandbox_attempt_by_start_token(self, sandbox_id: str, container_name: str, start_token: str) -> None:
+        """Stop and remove a failed start's container when its name cannot be inspected.
+
+        The token label is written when the container is created, so matching it
+        proves the container came from this attempt without trusting the name.
+        Every matched generation is stopped and removed by its immutable ID.
+        """
+        result = subprocess.run(
+            [
+                "docker",
+                "ps",
+                "-aq",
+                # ``ps -q`` truncates IDs to 12 characters, but the removal
+                # confirmation below compares the full daemon-side ID.
+                "--no-trunc",
+                "--filter",
+                f"label=deerflow.sandbox_id={sandbox_id}",
+                "--filter",
+                "label=deerflow.role=sandbox",
+                "--filter",
+                f"label={_START_TOKEN_LABEL}={start_token}",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"Failed to resolve the sandbox container by start token: {(result.stderr or '').strip() or '<empty>'}")
+        container_ids = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if not container_ids:
+            logger.warning(
+                "No container carries the start token of the failed attempt for %s; leaving the name to fenced replacement",
+                container_name,
+            )
+            return
+        errors: list[Exception] = []
+        for container_id in container_ids:
+            try:
+                self._stop_and_remove_restricted_container(container_name, container_id)
+            except Exception as exc:
+                # Keep discarding the remaining token-matched generations; the
+                # caller still learns that the teardown was incomplete.
+                errors.append(exc)
+                logger.warning(
+                    "Failed to discard sandbox container %s from a failed start",
+                    container_id,
+                    exc_info=True,
+                )
+        if errors:
+            raise errors[0]
+        logger.info("Removed the sandbox container from a failed restricted start by its attempt token")
 
     def _remove_network(self, identifier: str, *, strict: bool) -> None:
         result = subprocess.run(
