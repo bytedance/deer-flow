@@ -1182,6 +1182,38 @@ def test_prepare_edit_regenerate_payload_preserves_retry_context_for_unchanged_t
         assert response.input["messages"][0]["additional_kwargs"] == always_preserved
 
 
+@pytest.mark.parametrize("explicit", [False, True], ids=["implicit", "explicit"])
+def test_unchanged_multimodal_edit_keeps_worker_spans_in_replayed_text(explicit):
+    from app.gateway.routers import thread_runs
+
+    draft = "🦌 Compare @Build with @Build"
+    original_text = f"  {draft}\n"
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}}
+    content = [image, {"type": "text", "text": original_text}]
+    workers = [
+        {"task_id": "first", "title": "Build", "mention_spans": [{"start": 11, "end": 17}]},
+        {"task_id": "second", "title": "Build", "mention_spans": [{"start": 23, "end": 29}]},
+    ]
+    saved_workers = [{**ref, "mention_spans": [{"start": span["start"] + 2, "end": span["end"] + 2} for span in ref["mention_spans"]]} for ref in workers]
+    human = HumanMessage(id="human-1", content=content, additional_kwargs={"worker_references": saved_workers})
+    head = _checkpoint("ckpt-head", [human, AIMessage(id="ai-1", content="answer v1")])
+    checkpointer = FakeCheckpointer([head, _checkpoint("ckpt-base", [])])
+    event_store, run_manager = _answer_run_fixtures()
+    request = _request(checkpointer, event_store, run_manager=run_manager)
+    body = thread_runs.EditRegeneratePrepareRequest.model_validate({"human_message_id": "human-1", "replacement_text": draft, "worker_references": workers if explicit else None})
+
+    response = asyncio.run(thread_runs._prepare_edit_regenerate_payload("thread-1", body.human_message_id, body.replacement_text, request, worker_references=body.worker_references))
+
+    replacement = response.input["messages"][0]
+    assert replacement["content"] == content
+    references = replacement["additional_kwargs"]["worker_references"]
+    assert references == saved_workers
+    persisted = replacement["content"][1]["text"].encode("utf-16-le")
+    for ref in references:
+        for span in ref["mention_spans"]:
+            assert persisted[span["start"] * 2 : span["end"] * 2].decode("utf-16-le") == "@Build"
+
+
 def _worker_mention_source():
     return HumanMessage(
         content="middleware wrapper",
@@ -1202,7 +1234,8 @@ def _edit_worker_message(human, replacement_text: str, *, worker_references=None
         human,
         replacement_id="edit",
         content=[{"type": "text", "text": replacement_text.strip()}],
-        edited_text=replacement_text,
+        replacement_text=replacement_text,
+        edited_text=replacement_text.strip(),
         worker_references=worker_references,
     )
 
@@ -1263,6 +1296,28 @@ def test_edit_prepare_keeps_both_same_title_workers_without_reusing_stale_spans(
 def test_edit_prepare_drops_worker_labels_inside_longer_words(text):
     edited = _edit_worker_message(_worker_mention_source(), text)
     assert "worker_references" not in edited["additional_kwargs"]
+
+
+@pytest.mark.parametrize("text", ["Email reviewer@Build.example", "See https://wiki.example/@Build", "Email reviewer_@Build.example"])
+def test_edit_prepare_drops_worker_labels_inside_emails_and_urls(text):
+    edited = _edit_worker_message(_worker_mention_source(), text)
+    assert "worker_references" not in edited["additional_kwargs"]
+
+
+@pytest.mark.parametrize("wrapper", ["*", "_", "`"])
+def test_edit_prepare_keeps_worker_labels_wrapped_in_markdown(wrapper):
+    human = HumanMessage(content="Ask @Build", additional_kwargs={"worker_references": [{"task_id": "build", "title": "Build"}]})
+    edited = _edit_worker_message(human, f"See {wrapper}@Build{wrapper}.")
+    assert edited["additional_kwargs"]["worker_references"] == [
+        {"task_id": "build", "title": "Build", "mention_spans": [{"start": 5, "end": 11}]},
+    ]
+
+
+def test_unchanged_edit_keeps_an_authored_worker_span_without_a_left_boundary():
+    reference = {"task_id": "build", "title": "Build", "mention_spans": [{"start": 3, "end": 9}]}
+    human = HumanMessage(content="Ask@Build, or quote @Build", additional_kwargs={"worker_references": [reference]})
+    edited = _edit_worker_message(human, human.content)
+    assert edited["additional_kwargs"]["worker_references"] == [reference]
 
 
 def test_edit_prepare_validates_explicit_spans_and_deduplicates_task_ids():

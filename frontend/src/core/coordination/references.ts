@@ -169,24 +169,28 @@ function scanMentions(text: string, titles: readonly string[]) {
     .sort((a, b) => b.length - a.length)
     .map((title) => ({ title, label: `@${title}` }));
   const matches = new Map<string, WorkerMentionSpan[]>();
+  const continuesLabel = /^[\p{L}\p{M}\p{N}_-]/u;
   let cursor = 0;
-  for (;;) {
-    const start = text.indexOf("@", cursor);
-    if (start < 0) break;
-    cursor = start + 1;
+  for (const match of text.matchAll(/(?:^|[\s（(，,。:：])([*_~`]*)@/gu)) {
+    const start = match.index + match[0].length - 1;
+    if (start < cursor) continue;
+    const closing = [...match[1]!].reverse().join("");
     for (const { title, label } of labels) {
       const end = start + label.length;
+      if (!text.startsWith(label, start)) continue;
       if (
-        text.startsWith(label, start) &&
-        !/^[\p{L}\p{M}\p{N}_-]/u.test(text.slice(end))
-      ) {
-        const span = { start, end };
-        const existing = matches.get(title);
-        if (existing) existing.push(span);
-        else matches.set(title, [span]);
-        cursor = end;
-        break;
-      }
+        continuesLabel.test(text.slice(end)) &&
+        (!closing ||
+          !text.startsWith(closing, end) ||
+          continuesLabel.test(text.slice(end + closing.length)))
+      )
+        continue;
+      const span = { start, end };
+      const existing = matches.get(title);
+      if (existing) existing.push(span);
+      else matches.set(title, [span]);
+      cursor = end;
+      break;
     }
   }
   return matches;
@@ -341,12 +345,15 @@ export function updateWorkerReferenceEdit(
   const groups = groupWorkers([...state.references, ...state.ambiguous]);
   const placements = [...groups].map(([title, group]) => {
     // Two deletions can yield the same text when the shared ends overlap.
-    const sameTitle = group.length > 1;
-    const stablePrefix = sameTitle ? Math.min(prefix, limit - suffix) : prefix;
-    const stableSuffixStart =
-      before.length - (sameTitle ? Math.min(suffix, limit - prefix) : suffix);
-    const hasAnchor = (context: string) => /[\p{L}\p{N}]/u.test(context);
     const previous = oldMatches.get(title) ?? [];
+    const multipleMentions = group.length > 1 || previous.length > 1;
+    const stablePrefix = multipleMentions
+      ? Math.min(prefix, limit - suffix)
+      : prefix;
+    const stableSuffixStart =
+      before.length -
+      (multipleMentions ? Math.min(suffix, limit - prefix) : suffix);
+    const hasAnchor = (context: string) => /[\p{L}\p{N}]/u.test(context);
     const current = matches.get(title) ?? [];
     const placed: WorkerReference[] = [];
     const missing: WorkerReference[] = [];
@@ -355,13 +362,13 @@ export function updateWorkerReferenceEdit(
         let shift: number;
         if (
           end <= stablePrefix &&
-          (!sameTitle ||
+          (!multipleMentions ||
             hasAnchor(before.slice(0, start) + before.slice(end, stablePrefix)))
         ) {
           shift = 0;
         } else if (
           start >= stableSuffixStart &&
-          (!sameTitle ||
+          (!multipleMentions ||
             hasAnchor(
               before.slice(stableSuffixStart, start) + before.slice(end),
             ))
@@ -374,9 +381,10 @@ export function updateWorkerReferenceEdit(
         const sameSpan = (span: WorkerMentionSpan) =>
           span.start === next.start && span.end === next.end;
         if (current.some(sameSpan)) return [next];
-        // Authored tokens may sit next to text that looks like part of their label.
+        // Preserve authored tokens beside unchanged text on either edge.
         if (
           !previous.some((span) => span.start === start && span.end === end) &&
+          (start === 0 || before[start - 1] === text[next.start - 1]) &&
           before[end] === text[next.end]
         )
           return [next];

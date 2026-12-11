@@ -1,5 +1,6 @@
 """Keep worker identities attached to their mentions during edit replay."""
 
+import re
 from collections.abc import Mapping
 from itertools import accumulate
 from typing import Annotated, Any, Self
@@ -11,6 +12,7 @@ from deerflow.coordination_references import extract_worker_reference_ids
 from deerflow.coordination_runtime import MAX_WORKER_TITLE_LENGTH
 
 Span = tuple[int, int]
+_MENTION_AT = re.compile(r"(?:^|(?<=[\s（(，,。:：]))([*_~`]*)@")
 
 
 class WorkerMentionSpan(BaseModel):
@@ -88,17 +90,24 @@ def _with_spans(ref: dict, spans: list[Span], offsets: list[int]) -> dict:
     return result
 
 
+def _continues_label(text: str, end: int) -> bool:
+    return end < len(text) and (text[end] in "_-" or category(text[end])[0] in "LMN")
+
+
 def _scan_mentions(text: str, titles: list[str]) -> dict[str, list[Span]]:
     matches: dict[str, list[Span]] = {title: [] for title in titles}
     labels = [(title, f"@{title}") for title in sorted(titles, key=len, reverse=True) if title]
     cursor = 0
-    while (start := text.find("@", cursor)) != -1:
-        cursor = start + 1
+    for match in _MENTION_AT.finditer(text):
+        start = match.end() - 1
+        if start < cursor:
+            continue
+        closing = match[1][::-1]
         for title, label in labels:
             end = start + len(label)
             if not text.startswith(label, start):
                 continue
-            if end < len(text) and (text[end] in "_-" or category(text[end])[0] in "LMN"):
+            if _continues_label(text, end) and (not closing or not text.startswith(closing, end) or _continues_label(text, end + len(closing))):
                 continue
             matches[title].append((start, end))
             cursor = end
@@ -106,38 +115,55 @@ def _scan_mentions(text: str, titles: list[str]) -> dict[str, list[Span]]:
     return matches
 
 
-def resolve_edit_worker_references(raw: Any, original_text: str, replacement_text: str, explicit: list[EditWorkerReference] | None) -> list[dict[str, Any]]:
+def resolve_edit_worker_references(
+    raw: Any,
+    original_text: str,
+    replacement_text: str,
+    explicit: list[EditWorkerReference] | None,
+    *,
+    replay_text: str | None = None,
+) -> list[dict[str, Any]]:
     normalized = replacement_text.strip()
     refs = _payloads(raw if explicit is None else [ref.model_dump(exclude_none=True) for ref in explicit])
     if not refs:
         return refs
-    offsets = _utf16_offsets(normalized)
+    replay_text = normalized if replay_text is None else replay_text
+    replay_leading = len(replay_text) - len(replay_text.lstrip())
+    # Index by normalized characters and emit offsets into the replayed text.
+    replay_offsets = _utf16_offsets(replay_text)[replay_leading:]
+    unchanged = original_text.strip() == normalized
+    indices = {}
+    if explicit is not None or unchanged:
+        span_source = replacement_text if explicit is not None else original_text
+        leading = len(span_source) - len(span_source.lstrip())
+        leading_units = _utf16_offsets(span_source[:leading])[-1]
+        indices = {offset + leading_units: index for index, offset in enumerate(_utf16_offsets(normalized))}
     if explicit is not None:
-        leading = len(replacement_text) - len(replacement_text.lstrip())
-        leading_units = _utf16_offsets(replacement_text[:leading])[-1]
-        indices = {offset + leading_units: index for index, offset in enumerate(offsets)}
-        return [_with_spans(ref, _read_spans(ref, normalized, indices), offsets) for ref in refs]
+        return [_with_spans(ref, _read_spans(ref, normalized, indices), replay_offsets) for ref in refs]
 
     groups: dict[str, list[dict]] = {}
     for ref in refs:
         groups.setdefault(ref.get("title", ""), []).append(ref)
     old_matches = _scan_mentions(original_text, list(groups))
     new_matches = _scan_mentions(normalized, list(groups))
-    unchanged = original_text == normalized
-    indices = {offset: index for index, offset in enumerate(offsets)} if unchanged else {}
     resolved = {}
     for title, group in groups.items():
+        known = [_read_spans(ref, normalized, indices) if unchanged else [] for ref in group]
         remaining = new_matches[title]
-        if len(group) == 1:
-            ref = group[0]
-            was_inline = bool(old_matches[title] or ref.get("mention_spans"))
-            if not was_inline or remaining:
-                resolved[ref["task_id"]] = _with_spans(ref, remaining if was_inline else [], offsets)
-        elif remaining:
+        if all(known):
+            spans_by_ref = known
+        elif len(group) == 1:
+            was_inline = bool(old_matches[title] or group[0].get("mention_spans"))
+            if was_inline and not remaining:
+                continue
+            spans_by_ref = [remaining if was_inline else []]
+        else:
+            if not remaining:
+                continue
             if len(remaining) < len(group):
                 raise AmbiguousWorkerMentions
-            for ref in group:
-                # Rewritten text cannot identify which same-title worker owns a span.
-                spans = _read_spans(ref, normalized, indices) if unchanged else []
-                resolved[ref["task_id"]] = _with_spans(ref, spans, offsets)
+            # Rewritten text cannot identify which same-title worker owns a span.
+            spans_by_ref = known
+        for ref, spans in zip(group, spans_by_ref, strict=True):
+            resolved[ref["task_id"]] = _with_spans(ref, spans, replay_offsets)
     return [resolved[ref["task_id"]] for ref in refs if ref["task_id"] in resolved]

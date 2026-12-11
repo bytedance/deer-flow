@@ -95,6 +95,8 @@ async def assemble_worker_references_request(
     pending_request_id = None
     for index in range(len(messages) - 1, -1, -1):
         candidate = messages[index]
+        if isinstance(candidate, AIMessage) and not candidate.tool_calls and message_to_text(candidate).strip():
+            return request
         if pending_request_id is not None:
             if isinstance(candidate, ToolMessage):
                 receipt = extract_unanswered_human_input_request([candidate])
@@ -103,8 +105,6 @@ async def assemble_worker_references_request(
             elif is_genuine_user_message(candidate):
                 return request
             continue
-        if isinstance(candidate, AIMessage) and not candidate.tool_calls and message_to_text(candidate).strip():
-            return request
         if isinstance(candidate, HumanMessage) and is_genuine_user_message(candidate):
             if target_index is None:
                 target_index = index

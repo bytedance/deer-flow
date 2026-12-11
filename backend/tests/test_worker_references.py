@@ -306,7 +306,7 @@ def _clarification(request_id, *, reply_id=None):
     return [prompt, receipt, reply]
 
 
-@pytest.mark.parametrize("scenario", ["linked", "chained", "unlinked", "unlinked-chain", "completed", "new-turn", "other-turn-receipt"])
+@pytest.mark.parametrize("scenario", ["linked", "chained", "unlinked", "unlinked-chain", "completed", "completed-before-reply", "new-turn", "other-turn-receipt"])
 @pytest.mark.asyncio
 async def test_worker_references_follow_only_linked_clarification_replies(scenario, monkeypatch):
     service = SimpleNamespace(background_view=AsyncMock(return_value=_worker_view("task")))
@@ -317,6 +317,8 @@ async def test_worker_references_follow_only_linked_clarification_replies(scenar
         messages.extend(_clarification("second"))
     if scenario == "completed":
         messages.insert(1, AIMessage(content="Done with the worker"))
+    if scenario == "completed-before-reply":
+        messages.insert(-1, AIMessage(content="Done with the worker"))
     if scenario == "new-turn":
         messages.extend([AIMessage(content="Done"), HumanMessage(content="Start over")])
     if scenario == "other-turn-receipt":

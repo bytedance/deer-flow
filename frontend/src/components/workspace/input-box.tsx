@@ -2253,6 +2253,8 @@ export function InputBox({
       worker: WorkerReference,
       closeForReference?: (restoreFocus: () => void) => void,
     ) => {
+      if (!allowWorkerReferences || composerLocked || mentionInFlight.current)
+        return;
       const value = textInput.value;
       const editor = inlineSkillTextRef.current ?? textareaRef.current;
       const focused = document.activeElement === editor;
@@ -2298,6 +2300,8 @@ export function InputBox({
       }
     },
     [
+      allowWorkerReferences,
+      composerLocked,
       textInput,
       selectedWorkers,
       closeMentions,
@@ -2313,12 +2317,18 @@ export function InputBox({
     insertWorkerReferenceRef.current = insertWorkerReference;
   }, [insertWorkerReference]);
   useEffect(() => {
-    if (!allowWorkerReferences || disabled || !registerReferenceTarget) return;
+    if (!allowWorkerReferences || composerLocked || !registerReferenceTarget)
+      return;
     registerReferenceTarget((worker, closeForReference) =>
       insertWorkerReferenceRef.current(worker, closeForReference),
     );
     return () => registerReferenceTarget(null);
-  }, [allowWorkerReferences, disabled, registerReferenceTarget, threadId]);
+  }, [
+    allowWorkerReferences,
+    composerLocked,
+    registerReferenceTarget,
+    threadId,
+  ]);
   const selectMention = useCallback(
     async (selection: MentionSelection) => {
       if (

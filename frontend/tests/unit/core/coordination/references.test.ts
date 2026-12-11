@@ -265,30 +265,104 @@ describe("worker references", () => {
     expect(edited.ambiguous).toEqual([]);
   });
 
-  it.each(["@Builder", "@Build-123", "@Build_2"])(
-    "does not relocate a worker inside %s",
-    (word) => {
-      const original = [
-        {
-          taskId: "build",
-          title: "Build",
-          mentionSpans: [{ start: 4, end: 10 }],
-        },
-      ];
-      const initial = startWorkerReferenceEdit(
-        "Ask @Build to add tests",
-        original,
-      );
+  it.each([
+    "@Builder",
+    "@Build-123",
+    "@Build_2",
+    "reviewer@Build.example",
+    "reviewer_@Build.example",
+    "https://wiki.example/@Build",
+  ])("does not relocate a worker inside %s", (word) => {
+    const original = [
+      {
+        taskId: "build",
+        title: "Build",
+        mentionSpans: [{ start: 4, end: 10 }],
+      },
+    ];
+    const initial = startWorkerReferenceEdit(
+      "Ask @Build to add tests",
+      original,
+    );
+    const edited = updateWorkerReferenceEdit(
+      initial,
+      `Please ask ${word} to add unit tests`,
+      original,
+    );
+    expect(edited.references).toEqual([]);
+    expect(edited.ambiguous).toEqual([]);
+    expect(selectableWorkerReferences(edited, original)).toEqual([]);
+  });
+
+  it.each(["*", "_", "`"])(
+    "relocates a worker wrapped in %s Markdown markers",
+    (wrapper) => {
+      const original = [{ taskId: "build", title: "Build" }];
+      const initial = startWorkerReferenceEdit("Ask @Build", original);
       const edited = updateWorkerReferenceEdit(
         initial,
-        `Please ask ${word} to add unit tests`,
+        `Review ${wrapper}@Build${wrapper} today.`,
         original,
       );
-      expect(edited.references).toEqual([]);
-      expect(edited.ambiguous).toEqual([]);
-      expect(selectableWorkerReferences(edited, original)).toEqual([]);
+      expect(edited.references).toEqual([
+        { ...original[0], mentionSpans: [{ start: 8, end: 14 }] },
+      ]);
     },
   );
+
+  it("preserves an authored worker adjacent to unedited text", () => {
+    const original = [
+      {
+        taskId: "build",
+        title: "Build",
+        mentionSpans: [{ start: 3, end: 9 }],
+      },
+    ];
+    const initial = startWorkerReferenceEdit("Ask@Build today", original);
+    const edited = updateWorkerReferenceEdit(
+      initial,
+      "Ask@Build tomorrow",
+      original,
+    );
+    expect(edited.references).toEqual(original);
+    expect(edited.ambiguous).toEqual([]);
+  });
+
+  it("drops an authored worker when its adjacent text changes", () => {
+    const original = [
+      {
+        taskId: "build",
+        title: "Build",
+        mentionSpans: [{ start: 3, end: 9 }],
+      },
+    ];
+    const initial = startWorkerReferenceEdit("Ask@Build.example", original);
+    const edited = updateWorkerReferenceEdit(
+      initial,
+      "reviewer@Build.example",
+      original,
+    );
+    expect(edited.references).toEqual([]);
+    expect(edited.ambiguous).toEqual([]);
+  });
+
+  it("requires reselection after deleting the selected occurrence and keeping a plain mention", () => {
+    const original = [
+      {
+        taskId: "build",
+        title: "Build",
+        mentionSpans: [{ start: 23, end: 29 }],
+      },
+    ];
+    const initial = startWorkerReferenceEdit(
+      "Quote @Build, then ask @Build",
+      original,
+    );
+    expect(initial.references).toEqual(original);
+    const edited = updateWorkerReferenceEdit(initial, "Quote @Build", original);
+    expect(edited.references).toEqual([]);
+    expect(edited.ambiguous).toEqual([{ taskId: "build", title: "Build" }]);
+  });
 
   it.each([
     [

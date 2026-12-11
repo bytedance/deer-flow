@@ -1186,6 +1186,74 @@ function worker(
 }
 
 describe("background worker mentions", () => {
+  it("ignores one-click references during project document attachment", async () => {
+    let finish!: (value: unknown) => void;
+    attach.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const referenceButton = () =>
+      screen.getByRole<HTMLButtonElement>("button", {
+        name: "Reference first worker",
+      });
+    const prepare = rs.fn(() => referenceButton().click());
+    const { container } = renderComposer(
+      "attach-worker-lock",
+      rs.fn(),
+      prepare,
+      {},
+      true,
+      [worker("worker-0", "Review")],
+    );
+    expect(referenceButton().disabled).toBe(false);
+    const input = enterMention(container, "Read @report");
+    fireEvent.click(screen.getByRole("option", { name: "report.pdf" }));
+    await waitFor(() => expect(attach).toHaveBeenCalledOnce());
+    expect(referenceButton().disabled).toBe(true);
+    referenceButton().click();
+    expect(screen.queryByTestId("worker-reference-chip")).toBeNull();
+    expect(input.value).toBe("Read @report");
+
+    finish({
+      filename: "report.pdf",
+      size_bytes: 10,
+      virtual_path: "/mnt/user-data/uploads/report.pdf",
+      artifact_url: "/artifact",
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("project-attachment-chip")).toBeTruthy(),
+    );
+    expect(referenceButton().disabled).toBe(false);
+  });
+
+  it("disables one-click references while polishing the draft", async () => {
+    let finish!: (value: unknown) => void;
+    polish.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const draft = "Review this draft";
+    saveDraft("polish-worker-lock", draft);
+    renderComposer("polish-worker-lock", rs.fn(), rs.fn(), {}, false, [
+      worker("worker-0", "Review"),
+    ]);
+    const referenceButton = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Reference first worker",
+    });
+    expect(referenceButton.disabled).toBe(false);
+    fireEvent.click(screen.getByTestId("polish-input-button"));
+    await waitFor(() => expect(polish).toHaveBeenCalledOnce());
+    expect(referenceButton.disabled).toBe(true);
+    referenceButton.click();
+    expect(screen.queryByTestId("worker-reference-chip")).toBeNull();
+    expect(screen.getByRole<HTMLTextAreaElement>("textbox").value).toBe(draft);
+
+    finish({ rewritten_text: draft, changed: false });
+    await waitFor(() => expect(referenceButton.disabled).toBe(false));
+  });
+
   it("omits the worker group with no workers and unregisters on a worker thread", () => {
     const empty = renderComposer("no-workers", rs.fn(), rs.fn(), {}, true, []);
     fireEvent.click(screen.getByTestId("mention-button"));

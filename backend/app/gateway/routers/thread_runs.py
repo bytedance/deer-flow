@@ -776,6 +776,7 @@ def _clean_human_message_for_edit(
     *,
     replacement_id: str,
     content: list,
+    replacement_text: str,
     edited_text: str,
     preserve_unchanged_context: bool = False,
     worker_references: list[EditWorkerReference] | None = None,
@@ -790,7 +791,7 @@ def _clean_human_message_for_edit(
 
     _, original_text = _replay_source(message)
     try:
-        kept = resolve_edit_worker_references(source_kwargs.get("worker_references"), original_text, edited_text, worker_references)
+        kept = resolve_edit_worker_references(source_kwargs.get("worker_references"), original_text, replacement_text, worker_references, replay_text=edited_text)
     except AmbiguousWorkerMentions as exc:
         raise HTTPException(status_code=409, detail="Edited worker mentions are ambiguous; reselect the referenced workers before rerunning.") from exc
     if kept:
@@ -1263,6 +1264,7 @@ async def _prepare_edit_regenerate_payload(
         source_human,
         replacement_id=replacement_human_message_id,
         content=_replay_content(source_content, replay_text),
+        replacement_text=replacement_text,
         edited_text=replay_text,
         preserve_unchanged_context=is_unchanged_text,
         worker_references=worker_references,
