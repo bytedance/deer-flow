@@ -518,6 +518,102 @@ def _get_custom_mount_for_path(path: str):
     return best
 
 
+def _is_reserved_custom_mount_container_path(container_path: str) -> bool:
+    """Return True when *container_path* overlaps a framework-reserved virtual root."""
+    normalized = _normalize_virtual_posix_path(container_path)
+    if normalized == VIRTUAL_PATH_PREFIX or normalized.startswith(f"{VIRTUAL_PATH_PREFIX}/"):
+        return True
+    return _is_skills_path(normalized) or _is_acp_workspace_path(normalized)
+
+
+def _get_configured_custom_mounts():
+    """Return configured custom mounts without requiring local host existence.
+
+    Used for remote sandboxes (for example Docker DooD) where ``host_path``
+    exists on the remote daemon host rather than inside the gateway process.
+    """
+    try:
+        from deerflow.config import get_app_config
+
+        config = get_app_config()
+        if not config.sandbox or not config.sandbox.mounts:
+            return []
+        mounts = []
+        for mount in config.sandbox.mounts:
+            container_path = mount.container_path.rstrip("/")
+            if not container_path or not container_path.startswith("/"):
+                continue
+            if _is_reserved_custom_mount_container_path(container_path):
+                continue
+            mounts.append(mount)
+        return mounts
+    except Exception:
+        return []
+
+
+def _match_custom_mount(path: str, mounts):
+    """Return the longest-prefix mount matching *path* (excluding reserved roots)."""
+    normalized = _normalize_virtual_posix_path(path)
+    if _is_reserved_custom_mount_container_path(normalized):
+        return None
+    best = None
+    best_len = -1
+    for mount in mounts:
+        container_path = mount.container_path.rstrip("/")
+        if not container_path or not container_path.startswith("/"):
+            continue
+        if _is_reserved_custom_mount_container_path(container_path):
+            continue
+        if normalized == container_path or normalized.startswith(f"{container_path}/"):
+            if len(container_path) > best_len:
+                best = mount
+                best_len = len(container_path)
+    return best
+
+
+def get_custom_mount_for_virtual_path(path: str, *, require_host_exists: bool = True):
+    """Match *path* against custom mounts after rejecting traversal and reserved prefixes."""
+    _reject_path_traversal(path)
+    mount = _match_custom_mount(path, _get_custom_mounts())
+    if mount is not None or require_host_exists:
+        return mount
+    return _match_custom_mount(path, _get_configured_custom_mounts())
+
+
+def is_custom_mount_virtual_path(path: str, *, require_host_exists: bool = True) -> bool:
+    """Return True if *path* is safely inside a configured custom mount."""
+    try:
+        return get_custom_mount_for_virtual_path(path, require_host_exists=require_host_exists) is not None
+    except PermissionError:
+        return False
+
+
+def resolve_and_validate_custom_mount_path(path: str) -> str:
+    """Resolve a configured custom-mount virtual path and verify host-root containment."""
+    _reject_path_traversal(path)
+    normalized = _normalize_virtual_posix_path(path)
+    mount = _match_custom_mount(normalized, _get_custom_mounts())
+    if mount is None:
+        raise PermissionError("Access denied: path is not under a configured custom mount")
+    host_path = Path(mount.host_path)
+    if not host_path.is_absolute():
+        raise PermissionError("Access denied: custom mount host path must be absolute")
+    container_root = mount.container_path.rstrip("/")
+    host_root = host_path.resolve()
+    if normalized == container_root:
+        relative = ""
+    elif normalized.startswith(f"{container_root}/"):
+        relative = normalized[len(container_root) + 1 :]
+    else:
+        raise PermissionError("Access denied: path traversal detected")
+    resolved = (host_root / relative).resolve() if relative else host_root
+    try:
+        resolved.relative_to(host_root)
+    except ValueError:
+        raise PermissionError("Access denied: path traversal detected") from None
+    return str(resolved)
+
+
 def _extract_thread_id_from_thread_data(thread_data: "ThreadDataState | None") -> str | None:
     """Extract thread_id from thread_data by inspecting workspace_path.
 
@@ -985,6 +1081,26 @@ def mask_local_paths_in_output(output: str, thread_data: ThreadDataState | None)
                 separator_agnostic=True,
             )
 
+    return result
+
+
+def mask_custom_mount_paths_in_output(output: str) -> str:
+    """Mask configured custom-mount host paths back to their virtual container paths."""
+    custom_mounts = _get_custom_mounts()
+    if not custom_mounts:
+        return output
+    result = output
+    for mount in sorted(custom_mounts, key=lambda item: len(str(item.host_path)), reverse=True):
+        container_path = mount.container_path.rstrip("/")
+        if not container_path or _is_reserved_custom_mount_container_path(container_path):
+            continue
+        for root in _mask_source_roots(str(mount.host_path)):
+            result = replace_output_path_matches(
+                result,
+                root,
+                container_path,
+                separator_agnostic=True,
+            )
     return result
 
 

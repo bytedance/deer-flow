@@ -39,6 +39,10 @@ _EMPTY_RESPONSE_RETRY_CONSUMED = object()
 _NON_CIRCUIT_FAILURE_REASONS = {"burst_rate", "empty_response"}
 
 
+class LLMCircuitBreakerOpenError(RuntimeError):
+    """Raised when the LLM circuit breaker is open and ``raise_on_error`` is enabled."""
+
+
 @dataclass(slots=True)
 class _CircuitAdmission:
     generation: int = -1
@@ -398,9 +402,10 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
     # burst-rate (limit_burst_rate) spikes. See _get_process_limiter.
     max_concurrent_llm_calls: int = 0
 
-    def __init__(self, *, app_config: AppConfig, **kwargs: Any) -> None:
+    def __init__(self, *, app_config: AppConfig, raise_on_error: bool = False, **kwargs: Any) -> None:
         super().__init__(**kwargs)
 
+        self.raise_on_error = bool(raise_on_error)
         self.circuit_failure_threshold = app_config.circuit_breaker.failure_threshold
         self.circuit_recovery_timeout_sec = app_config.circuit_breaker.recovery_timeout_sec
 
@@ -442,11 +447,14 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         self._circuit_probe_token: object | None = None
 
     def release_policy_parameters(self) -> dict[str, object]:
-        return {
+        params: dict[str, object] = {
             "empty_response_retry_limit": 1,
             "empty_response_retry_scope": "run",
             "error_classification": "structured_evidence_v1",
         }
+        if self.raise_on_error:
+            params["raise_on_error"] = True
+        return params
 
     def _max_attempts_for(self, exc: BaseException, reason: str = "transient") -> int:
         """Return the effective max attempt count for this exception.
@@ -898,6 +906,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
     ) -> ModelCallResult:
         admission = _CircuitAdmission()
         if self._check_circuit(probe_token=admission):
+            if self.raise_on_error:
+                raise LLMCircuitBreakerOpenError(self._build_circuit_breaker_message())
             return self._build_error_fallback_message(
                 self._build_circuit_breaker_message(),
                 error_type="CircuitBreakerOpen",
@@ -968,6 +978,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 else:
                     # These outcomes do not show that the provider is broadly unavailable.
                     self._release_half_open_probe(admission=admission)
+                if self.raise_on_error:
+                    raise
                 return self._build_user_fallback_message(exc, reason)
 
     @override
@@ -978,6 +990,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
     ) -> ModelCallResult:
         admission = _CircuitAdmission()
         if self._check_circuit(probe_token=admission):
+            if self.raise_on_error:
+                raise LLMCircuitBreakerOpenError(self._build_circuit_breaker_message())
             return self._build_error_fallback_message(
                 self._build_circuit_breaker_message(),
                 error_type="CircuitBreakerOpen",
@@ -1047,6 +1061,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                     else:
                         # These outcomes do not show that the provider is broadly unavailable.
                         self._release_half_open_probe(admission=admission)
+                    if self.raise_on_error:
+                        raise
                     return self._build_user_fallback_message(exc, reason)
         except asyncio.CancelledError:
             # Cancellation can arrive during admission, the provider call, retry
