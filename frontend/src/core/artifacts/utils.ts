@@ -1,6 +1,7 @@
 import type { AIMessage, Message, ToolMessage } from "@langchain/langgraph-sdk";
 
 import { demoDirectoryName } from "@/core/threads/demo-directory.js";
+import { getToolCallIds, getToolCalls } from "@/core/messages/tool-calls";
 
 import { getBackendBaseURL } from "../config";
 import { indexToolResults } from "../messages/tool-result";
@@ -141,13 +142,12 @@ function extractSharedArtifactPaths(
   results: readonly ToolMessage[],
 ) {
   const paths: string[] = [];
-  const calls = message.tool_calls ?? [];
-  for (const { id, name, args } of calls) {
-    if (
-      name !== SHARED_ARTIFACT_TOOL ||
-      !id ||
-      calls.filter((call) => call.id === id).length !== 1
-    ) {
+  const idCounts = new Map<string, number>();
+  for (const id of getToolCallIds(message.tool_calls)) {
+    idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
+  }
+  for (const { id, name, args } of getToolCalls(message)) {
+    if (name !== SHARED_ARTIFACT_TOOL || !id || idCounts.get(id) !== 1) {
       continue;
     }
     const { path, origin_thread_id, sha256 } = args ?? {};
@@ -212,7 +212,9 @@ export function collectThreadArtifactPaths(
         : [];
       if (
         message.type !== "ai" ||
-        !message.tool_calls?.some((call) => call.name === SHARED_ARTIFACT_TOOL)
+        !getToolCalls(message).some(
+          (call) => call.name === SHARED_ARTIFACT_TOOL,
+        )
       ) {
         return paths;
       }

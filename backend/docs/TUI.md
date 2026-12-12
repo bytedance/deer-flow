@@ -25,7 +25,7 @@ Launch modes:
 | `deerflow --cli` | Force headless/classic mode for one invocation |
 | `deerflow chat` | Same TUI conversation surface |
 | `deerflow --continue` | Resume the most recent thread |
-| `deerflow --resume=THREAD` | Resume a thread by id or exact title (the `=` form accepts ids beginning with `-`) |
+| `deerflow --resume=THREAD` | Resume a thread by a non-blank id or exact title (the `=` form accepts ids beginning with `-`) |
 | `deerflow threads list` | List saved threads (id, updated time, title), newest activity first |
 | `deerflow threads list --json` | Print the same listing as one `thread_list` JSON document |
 | `deerflow threads list --limit 5` | List at most five threads |

@@ -30,6 +30,7 @@ from deerflow.community.boxd_sandbox.boxd_sandbox import BoxdSandbox
 from deerflow.community.boxd_sandbox.boxd_sandbox_provider import BoxdSandboxProvider, _import_client, _ShutdownIncompleteError
 from deerflow.config.paths import Paths
 from deerflow.sandbox.identity import derive_sandbox_scope_token
+from deerflow.sandbox.read_failure import ReadFailureText
 
 posix_only = pytest.mark.skipif(os.name != "posix", reason="runs generated scripts with the local bash")
 
@@ -1095,7 +1096,9 @@ def test_missing_file_does_not_invalidate_sandbox(installed) -> None:
     provider, _ = installed
     sandbox_id = provider.acquire("thread", user_id="owner")
     sandbox = provider.get(sandbox_id)
-    assert sandbox.read_file("/mnt/user-data/workspace/missing.txt").startswith("Error:")
+    content = sandbox.read_file("/mnt/user-data/workspace/missing.txt")
+    assert content.startswith("Error:")
+    assert isinstance(content, ReadFailureText)
     assert provider.get(sandbox_id) is sandbox
 
 

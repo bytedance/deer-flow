@@ -339,6 +339,10 @@ class E2BSandboxProvider(SandboxProvider):
         # IDs currently reconnecting or stopping. This grants one retry owner
         # to each tombstone and prevents a second call from freeing its slot.
         self._evictions_in_progress: set[str] = set()
+        # Last eviction attempt per id, so one unkillable tombstone cannot keep
+        # taking the turn while other warm entries stay unexamined.
+        self._eviction_attempts: dict[str, int] = {}
+        self._eviction_attempt_seq = 0
         # Remote IDs that are between tracked lifecycle states. Shutdown uses
         # this set to retain cleanup visibility during remote calls.
         self._remote_ops_in_progress: set[str] = set()
@@ -363,11 +367,7 @@ class E2BSandboxProvider(SandboxProvider):
         self._owner_id = generate_owner_id()
 
         self._config = self._load_config()
-        acquire_workers = max(4, min(32, self._capacity_limit() + 1))
-        self._acquire_executor = ThreadPoolExecutor(
-            max_workers=acquire_workers,
-            thread_name_prefix="e2b-sandbox-acquire",
-        )
+        self._start_executors()
         self._ownership_config = resolve_ownership_config(
             self._config.get("ownership"),
             stream_bridge=self._config.get("stream_bridge"),
@@ -391,6 +391,23 @@ class E2BSandboxProvider(SandboxProvider):
         atexit.register(self._shutdown_at_exit)
         self._register_or_defer_signal_handlers()
         self._start_maintenance_threads()
+
+    def _start_executors(self) -> None:
+        """Create the pools that run blocking acquires off the event loop.
+
+        A cold caller parked in the capacity wait keeps its worker until a slot
+        frees, so reuse gets its own pool: a thread that already owns a live VM
+        must never queue behind callers waiting for capacity.
+        """
+        acquire_workers = max(4, min(32, self._capacity_limit() + 1))
+        self._acquire_executor = ThreadPoolExecutor(
+            max_workers=acquire_workers,
+            thread_name_prefix="e2b-sandbox-acquire",
+        )
+        self._reuse_executor = ThreadPoolExecutor(
+            max_workers=max(2, min(8, acquire_workers)),
+            thread_name_prefix="e2b-sandbox-reuse",
+        )
 
     def _load_config(self) -> dict[str, Any]:
         """Read e2b options off ``SandboxConfig`` (``extra="allow"``)."""
@@ -629,6 +646,11 @@ class E2BSandboxProvider(SandboxProvider):
     async def acquire_async(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
         effective_user_id = self._effective_acquire_user_id(user_id)
         loop = asyncio.get_running_loop()
+        if thread_id:
+            reuse = partial(self._reuse_existing_sandbox, thread_id, user_id=effective_user_id)
+            reused = await loop.run_in_executor(self._reuse_executor, reuse)
+            if reused is not None:
+                return reused
         acquire = partial(self.acquire, thread_id, user_id=effective_user_id)
         return await loop.run_in_executor(self._acquire_executor, acquire)
 
@@ -637,20 +659,37 @@ class E2BSandboxProvider(SandboxProvider):
         # Recheck admission after the wait and before any cache/reclaim path.
         self._raise_if_shutting_down()
         if thread_id:
-            cached = self._reuse_in_process_sandbox(thread_id, user_id=user_id)
-            if cached is not None:
-                return cached
+            reused = self._reuse_locked(thread_id, user_id=user_id)
+            if reused is not None:
+                return reused
 
-        if thread_id:
-            reclaimed = self._reclaim_warm_pool_sandbox(thread_id, user_id=user_id)
-            if reclaimed is not None:
-                return reclaimed
-
-        if thread_id:
             discovered = self._discover_remote_sandbox(thread_id, user_id=user_id)
             if discovered is not None:
                 return discovered
         return self._create_sandbox(thread_id, user_id=user_id)
+
+    def _reuse_locked(self, thread_id: str, *, user_id: str) -> str | None:
+        """Reuse a live or warm VM; the caller holds the thread's serializer."""
+        cached = self._reuse_in_process_sandbox(thread_id, user_id=user_id)
+        if cached is not None:
+            return cached
+        return self._reclaim_warm_pool_sandbox(thread_id, user_id=user_id)
+
+    def _reuse_existing_sandbox(self, thread_id: str, *, user_id: str) -> str | None:
+        """Serve this thread from a live or warm VM, or report that it has none.
+
+        Runs on the reuse pool, so it never waits for a cold caller's capacity
+        slot.  The probe does not wait for the thread's serializer either: a
+        cold acquire for the same key holds it through its capacity wait, and
+        queueing reuse callers behind that wait would fill the reuse pool and
+        starve unrelated threads.  A busy key therefore reports no reuse, and
+        its caller joins the normal acquire queue.
+        """
+        with self._acquire_serializer.try_hold(self._thread_key(thread_id, user_id)) as held:
+            if not held:
+                return None
+            self._raise_if_shutting_down()
+            return self._reuse_locked(thread_id, user_id=user_id)
 
     def _reuse_in_process_sandbox(self, thread_id: str, *, user_id: str) -> str | None:
         key = self._thread_key(thread_id, user_id)
@@ -2827,24 +2866,46 @@ class E2BSandboxProvider(SandboxProvider):
             elapsed_ms,
         )
 
+    def _eviction_turn_locked(self, sandbox_id: str) -> int:
+        """Return an entry's place in the eviction rotation, joining new entries last.
+
+        A warm entry that was never attempted must not outrank a tombstone that
+        still waits for its retry: under create/release churn a steady supply of
+        fresh entries would otherwise keep the pending tombstone from ever being
+        examined, and its transitioning slot stays charged.
+        """
+        seq = self._eviction_attempts.get(sandbox_id)
+        if seq is None:
+            seq = self._eviction_attempt_seq
+            self._eviction_attempts[sandbox_id] = seq
+            self._eviction_attempt_seq += 1
+        return seq
+
     def _evict_oldest_warm(self) -> str | None:
-        """Evict the oldest warm entry, holding a transitioning slot.
+        """Evict the warm entry that has waited longest for an attempt.
 
         The warm entry is popped and a transitioning slot is taken.  The slot
-        stays occupied until the control plane confirms the VM is gone.
+        stays occupied until the control plane confirms the VM is gone.  A
+        tombstone whose destruction is still unconfirmed keeps its slot, but it
+        does not keep taking the turn: the least recently attempted candidate
+        wins, so every other warm entry is examined before one is retried.
         """
         with self._lock:
-            retryable = self._eviction_tombstones - self._evictions_in_progress
-            if retryable:
-                evict_id = next(iter(retryable))
-                self._evictions_in_progress.add(evict_id)
-            elif self._warm_pool:
-                evict_id, (_, _) = self._warm_pool.popitem(last=False)
-                self._eviction_tombstones.add(evict_id)
-                self._evictions_in_progress.add(evict_id)
-                self._begin_transition_locked()
-            else:
+            live = set(self._warm_pool) | self._eviction_tombstones
+            if len(self._eviction_attempts) > len(live):
+                self._eviction_attempts = {sid: seq for sid, seq in self._eviction_attempts.items() if sid in live}
+            candidates = [(self._eviction_turn_locked(sid), rank, sid) for rank, sid in enumerate(self._warm_pool) if sid not in self._evictions_in_progress]
+            candidates.extend((self._eviction_turn_locked(sid), len(self._warm_pool), sid) for sid in self._eviction_tombstones - self._evictions_in_progress)
+            if not candidates:
                 return None
+            _, _, evict_id = min(candidates)
+            self._eviction_attempts[evict_id] = self._eviction_attempt_seq
+            self._eviction_attempt_seq += 1
+            if evict_id in self._warm_pool:
+                del self._warm_pool[evict_id]
+                self._eviction_tombstones.add(evict_id)
+                self._begin_transition_locked()
+            self._evictions_in_progress.add(evict_id)
 
         if not self._claim_ownership(evict_id, for_destroy=True):
             logger.info("Deferring warm-pool eviction for %s because a peer owns it", evict_id)
@@ -3116,6 +3177,7 @@ class E2BSandboxProvider(SandboxProvider):
             self._warm_pool.clear()
             self._eviction_tombstones.clear()
             self._evictions_in_progress.clear()
+            self._eviction_attempts.clear()
             self._remote_ops_in_progress.clear()
             self._unowned_remote_ops_in_progress.clear()
             self._thread_sandboxes.clear()
@@ -3127,9 +3189,10 @@ class E2BSandboxProvider(SandboxProvider):
             self._transitioning_slots = 0
             self._capacity_cond.notify_all()
 
-        executor = getattr(self, "_acquire_executor", None)
-        if executor is not None:
-            executor.shutdown(wait=False, cancel_futures=True)
+        for name in ("_acquire_executor", "_reuse_executor"):
+            executor = getattr(self, name, None)
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
 
         logger.info(
             "Shutting down E2BSandboxProvider: %d active + %d warm sandboxes",
