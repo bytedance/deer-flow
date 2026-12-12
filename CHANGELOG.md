@@ -11,6 +11,10 @@ This section accumulates work toward the **2.3.0** milestone
 ([2.3.0](https://github.com/bytedance/deer-flow/milestone/4)).
 
 ### Added
+- **community:** New NestDaddy `web_search` provider. Results come from NestDaddy's
+  own search index, with fresh news articles blended in for current topics, and
+  carry a snippet, a source URL and a publish date when one is known.
+
 - **video-generation:** The bundled skill gains a commercial short-form ad and multi-shot
   stitching workflow. A stdlib-only `scripts/preflight.py` deterministically validates 6-section
   beat-synced plain-text prompts before rendering: contiguous timecodes, `@Image` mapping against
