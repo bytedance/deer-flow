@@ -174,8 +174,35 @@ def is_near_duplicate(
     return False
 
 
-def _message_content_str(msg: ToolMessage) -> str:
-    return msg.content if isinstance(msg.content, str) else ""
+def _sample_tool_text(message: ToolMessage) -> str:
+    """Collect a bounded text sample without converting or copying media blocks."""
+    content = message.content
+    if isinstance(content, str):
+        return content[:_MAX_CONTENT_FOR_WORDSET]
+    if not isinstance(content, list):
+        return ""
+
+    parts: list[str] = []
+    remaining = _MAX_CONTENT_FOR_WORDSET
+    for block in content:
+        if isinstance(block, str):
+            text = block
+        elif isinstance(block, dict) and block.get("type") == "text":
+            text = block.get("text")
+        else:
+            continue
+        if not isinstance(text, str) or not text:
+            continue
+        if parts:
+            remaining -= 1  # Account for the separator without joining the text early.
+        if remaining <= 0:
+            break
+        part = text[:remaining]
+        parts.append(part)
+        remaining -= len(part)
+        if remaining == 0:
+            break
+    return "\n".join(parts)
 
 
 def _result_tool_message(result: ToolMessage | Command, tool_call_id: str) -> ToolMessage | None:
@@ -448,7 +475,7 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
                     tool_name,
                 )
             return result
-        content = _message_content_str(message)
+        content = _sample_tool_text(message) if meta.status == "success" else ""
         thread_id = self._thread_id(runtime)
         phase_change: tuple[ToolPhaseState, ToolPhaseState, ToolPhaseTransition] | None = None
         with self._lock:

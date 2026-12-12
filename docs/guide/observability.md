@@ -47,10 +47,13 @@ zero-delivery receipt but do not overwrite RunStore completion fields with an
 empty snapshot.
 
 When `tool_progress.enabled` is true, the same run event history also records
-result-quality guard phase changes. It records loop-detection decisions and
-deferred MCP tool promotions for both the lead agent and ordinary task
-subagents. Promotion
-events identify deferred-tool names selected by `tool_search`, without copying the search query, routing keywords,
+result-quality guard phase changes. Repeated successful results can trigger a
+hint to try another strategy. The comparison uses a bounded sample of plain
+text or text blocks from tool results, including MCP responses. It leaves
+images, other media, and the original tool result intact. The event history
+also records loop-detection decisions and deferred MCP tool promotions for
+both the lead agent and ordinary task subagents. Promotion events identify
+deferred-tool names selected by `tool_search`, without copying the search query, routing keywords,
 schemas, arguments, results, or catalog hash into the promotion event itself.
 
 ## LangSmith Tracing
