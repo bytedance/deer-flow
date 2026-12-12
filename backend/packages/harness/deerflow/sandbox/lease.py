@@ -17,6 +17,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mutabl
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from weakref import WeakKeyDictionary
@@ -24,7 +25,7 @@ from weakref import WeakKeyDictionary
 from langgraph._internal._constants import CONFIG_KEY_CALL
 
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
-from deerflow.sandbox.exceptions import SandboxNotFoundError, SandboxRuntimeError
+from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxNotFoundError, SandboxRuntimeError
 from deerflow.sandbox.recovery import SandboxInstanceRef, SandboxRecoveryDrainRequired, supports_instance_recovery
 
 if TYPE_CHECKING:
@@ -91,6 +92,21 @@ async def run_sync_lifecycle_operation[T](func: Callable[..., T], /, *args: Any,
                 exc_info=True,
             )
         raise cancellation
+
+
+def can_reuse_cached_sandbox(provider: SandboxProvider, ref: SandboxInstanceRef) -> bool:
+    """Validate a scope-checked client when the provider declares a reuse probe."""
+    check = getattr(type(provider), "check_cached_sandbox", None)
+    return check is None or check(provider, ref) is not False
+
+
+async def can_reuse_cached_sandbox_async(provider: SandboxProvider, ref: SandboxInstanceRef) -> bool:
+    """Drain the optional reuse probe before cancellation releases the outer holder."""
+    check_async = getattr(type(provider), "check_cached_sandbox_async", None)
+    if check_async is not None:
+        return await check_async(provider, ref) is not False
+    check = getattr(type(provider), "check_cached_sandbox", None)
+    return check is None or await run_sync_lifecycle_operation(check, provider, ref) is not False
 
 
 @dataclass(slots=True)
@@ -180,6 +196,34 @@ class _InstanceReturn:
 
 
 @dataclass(slots=True)
+class _AsyncAcquireGroup:
+    callers: int = 0
+    capacity_error: SandboxCapacityExceededError | None = None
+
+
+def _snapshot_capacity_error(error: SandboxCapacityExceededError) -> SandboxCapacityExceededError | None:
+    try:
+        details = deepcopy(error.details)
+    except Exception:
+        # A custom provider may attach diagnostics that cannot be copied.
+        logger.debug("Could not copy sandbox capacity error details", exc_info=True)
+        return None
+    # A provider may use an exception subclass with a different constructor.
+    snapshot = SandboxCapacityExceededError(
+        error.message,
+        active=error.active,
+        warm=error.warm,
+        reserved=error.reserved,
+        transitioning=error.transitioning,
+        replicas=error.replicas,
+        retry_after_seconds=error.retry_after_seconds,
+        reason=error.reason,
+    )
+    snapshot.details = details
+    return snapshot
+
+
+@dataclass(slots=True)
 class _ClientLifecycleObservation:
     revision: int = 0
     readers: int = 0
@@ -231,6 +275,7 @@ class SandboxLeaseManager:
         self._serializer = AcquireSerializer[tuple[str, str]](
             thread_name_prefix="sandbox-execution-lease",
         )
+        self._async_acquires: dict[tuple[str, str], _AsyncAcquireGroup] = {}
         self._bindings_by_owner: dict[str, _LeaseBinding] = {}
         self._owners_by_sandbox: dict[_LeaseResource, set[str]] = {}
         self._release_pending_by_sandbox: set[_LeaseResource] = set()
@@ -244,6 +289,22 @@ class SandboxLeaseManager:
     @staticmethod
     def _thread_key(thread_id: str, user_id: str) -> tuple[str, str]:
         return user_id, thread_id
+
+    @asynccontextmanager
+    async def _hold_async_acquire(self, key: tuple[str, str]) -> AsyncIterator[_AsyncAcquireGroup]:
+        # Enroll before waiting for the serializer, so queued callers can see
+        # a capacity failure even if the provider never installs a binding.
+        with self._metadata_lock:
+            group = self._async_acquires.setdefault(key, _AsyncAcquireGroup())
+            group.callers += 1
+        try:
+            async with self._serializer.hold_async(key):
+                yield group
+        finally:
+            with self._metadata_lock:
+                group.callers -= 1
+                if group.callers == 0 and self._async_acquires.get(key) is group:
+                    del self._async_acquires[key]
 
     def _request_return_locked(self, resource: _LeaseResource, owner_id: str, key: tuple[str, str]) -> None:
         self._release_pending_by_sandbox.add(resource)
@@ -408,6 +469,15 @@ class SandboxLeaseManager:
                 if observation.readers == 0:
                     del self._client_lifecycle_observations[sandbox_id]
 
+    def _lookup_cached_client(self, sandbox_id: str, key: tuple[str, str], *, allow_unscoped_borrow: bool) -> Sandbox | None:
+        if allow_unscoped_borrow:
+            return self._provider.get(sandbox_id)
+        return self._provider.get_scoped(sandbox_id, thread_id=key[1], user_id=key[0])
+
+    def _lookup_cached_instance(self, sandbox_id: str, key: tuple[str, str], *, allow_unscoped_borrow: bool) -> SandboxInstanceRef | None:
+        sandbox = self._lookup_cached_client(sandbox_id, key, allow_unscoped_borrow=allow_unscoped_borrow)
+        return SandboxInstanceRef(sandbox_id, sandbox) if sandbox is not None else None
+
     def _bind_live_client(
         self,
         owner_id: str,
@@ -419,7 +489,7 @@ class SandboxLeaseManager:
     ) -> tuple[SandboxInstanceRef, _LeaseBinding | None, bool] | None:
         sandbox_id = _resource_id(resource)
         with self._observe_client_lifecycle(sandbox_id) as (observation, revision):
-            sandbox = self._provider.get(sandbox_id) if allow_unscoped_borrow else self._provider.get_scoped(sandbox_id, thread_id=key[1], user_id=key[0])
+            sandbox = self._lookup_cached_client(sandbox_id, key, allow_unscoped_borrow=allow_unscoped_borrow)
             with self._metadata_lock:
                 # A fork's different serializer cannot protect its earlier
                 # lookup from a parent finishing teardown before this bind.
@@ -557,6 +627,21 @@ class SandboxLeaseManager:
                 raise
         return await self._provider.acquire_instance_async(thread_id, user_id=user_id)
 
+    async def _acquire_with_capacity_result(self, owner_id: str, key: tuple[str, str], group: _AsyncAcquireGroup) -> _LeaseResource:
+        try:
+            return await self._provider_acquire_async(owner_id, key)
+        except SandboxCapacityExceededError as error:
+            if error.reason in ("capacity", "capacity_backend", "capacity_initializing"):
+                snapshot = _snapshot_capacity_error(error)
+                if snapshot is not None:
+                    with self._metadata_lock:
+                        # A waiter retrying after a failed snapshot can belong
+                        # to an older group that has already been removed.
+                        if self._async_acquires.get(key) is group:
+                            group.capacity_error = snapshot
+                            del self._async_acquires[key]
+            raise
+
     def _acquire_and_bind(
         self,
         owner_id: str,
@@ -595,10 +680,14 @@ class SandboxLeaseManager:
         thread_id: str,
         user_id: str,
         key: tuple[str, str],
+        group: _AsyncAcquireGroup,
         *,
         release_on_last: bool,
     ) -> SandboxInstanceRef:
-        acquire_task = asyncio.create_task(self._provider_acquire_async(owner_id, key))
+        if group.capacity_error is not None and (snapshot := _snapshot_capacity_error(group.capacity_error)) is not None:
+            # Each caller raises its own exception so tracebacks stay separate.
+            raise snapshot
+        acquire_task = asyncio.create_task(self._acquire_with_capacity_result(owner_id, key, group))
         try:
             resource = await asyncio.shield(acquire_task)
         except asyncio.CancelledError as cancellation:
@@ -766,7 +855,7 @@ class SandboxLeaseManager:
                 key,
                 release_on_last=release_on_last,
             )
-            if existing_ref is not None:
+            if existing_ref is not None and can_reuse_cached_sandbox(self._provider, existing_ref):
                 return existing_ref
             return self._acquire_and_bind(
                 owner_id,
@@ -804,10 +893,13 @@ class SandboxLeaseManager:
                 key,
                 release_on_last=release_on_last,
             )
-            if existing_ref is not None:
+            if existing_ref is not None and can_reuse_cached_sandbox(self._provider, existing_ref):
                 return existing_ref
 
-            binding = self._bind_live_client(owner_id, sandbox_id, key, release_on_last=release_on_last, allow_unscoped_borrow=allow_unscoped_borrow)
+            binding = None
+            cached_ref = self._lookup_cached_instance(sandbox_id, key, allow_unscoped_borrow=allow_unscoped_borrow) if self._instance_leases else None
+            if not self._instance_leases or (cached_ref is not None and can_reuse_cached_sandbox(self._provider, cached_ref)):
+                binding = self._bind_live_client(owner_id, cached_ref or sandbox_id, key, release_on_last=release_on_last, allow_unscoped_borrow=allow_unscoped_borrow)
             if binding is not None:
                 ref, previous, release_previous = binding
                 if release_previous and previous is not None:
@@ -832,7 +924,7 @@ class SandboxLeaseManager:
     ) -> SandboxInstanceRef:
         """Async acquire while preserving the provider's own async hook."""
         key = self._thread_key(thread_id, user_id)
-        async with self._serializer.hold_async(key):
+        async with self._hold_async_acquire(key) as group:
             if self._instance_leases and (failed := self._failed_scope_returns(key)):
                 await run_sync_lifecycle_operation(self._settle_returns, failed)
             existing_ref = self._active_owner_binding(
@@ -840,13 +932,14 @@ class SandboxLeaseManager:
                 key,
                 release_on_last=release_on_last,
             )
-            if existing_ref is not None:
+            if existing_ref is not None and await can_reuse_cached_sandbox_async(self._provider, existing_ref):
                 return existing_ref
             return await self._acquire_and_bind_async(
                 owner_id,
                 thread_id,
                 user_id,
                 key,
+                group,
                 release_on_last=release_on_last,
             )
 
@@ -863,7 +956,7 @@ class SandboxLeaseManager:
     ) -> SandboxInstanceRef:
         """Async atomic retain-or-replace transition for a persisted sandbox."""
         key = self._thread_key(thread_id, user_id)
-        async with self._serializer.hold_async(key):
+        async with self._hold_async_acquire(key) as group:
             if self._instance_leases and (failed := self._failed_scope_returns(key)):
                 await run_sync_lifecycle_operation(self._settle_returns, failed)
             existing_ref = self._active_owner_binding(
@@ -871,10 +964,13 @@ class SandboxLeaseManager:
                 key,
                 release_on_last=release_on_last,
             )
-            if existing_ref is not None:
+            if existing_ref is not None and await can_reuse_cached_sandbox_async(self._provider, existing_ref):
                 return existing_ref
 
-            binding = self._bind_live_client(owner_id, sandbox_id, key, release_on_last=release_on_last, allow_unscoped_borrow=allow_unscoped_borrow)
+            binding = None
+            cached_ref = self._lookup_cached_instance(sandbox_id, key, allow_unscoped_borrow=allow_unscoped_borrow) if self._instance_leases else None
+            if not self._instance_leases or (cached_ref is not None and await can_reuse_cached_sandbox_async(self._provider, cached_ref)):
+                binding = self._bind_live_client(owner_id, cached_ref or sandbox_id, key, release_on_last=release_on_last, allow_unscoped_borrow=allow_unscoped_borrow)
             if binding is not None:
                 ref, previous, release_previous = binding
                 if release_previous and previous is not None:
@@ -890,6 +986,7 @@ class SandboxLeaseManager:
                 thread_id,
                 user_id,
                 key,
+                group,
                 release_on_last=acquire_release_on_last,
             )
 

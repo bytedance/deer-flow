@@ -174,6 +174,7 @@ def test_restricted_network_requires_docker_engine_28(monkeypatch):
     ("operating_system", "expected"),
     [
         ('"Docker Desktop"', True),
+        ('"OrbStack"', False),
         ('"Ubuntu 24.04.3 LTS"', False),
     ],
 )
@@ -342,11 +343,15 @@ def test_open_create_labels_sandbox_identity_and_mode(monkeypatch):
 
     backend.create(thread_id="thread", sandbox_id="labelled-open")
 
-    assert captured["labels"] == {
+    labels = captured["labels"]
+    # The per-start token identifies this exact start to a later reconcile.
+    start_token = labels.pop("deerflow.start_token")
+    assert labels == {
         "deerflow.sandbox_id": "labelled-open",
         "deerflow.role": "sandbox",
         "deerflow.network_mode": "open",
     }
+    assert len(start_token) == 32
 
 
 def test_create_internal_network_isolates_both_gateway_families_and_labels_policy(monkeypatch):
@@ -684,7 +689,7 @@ def test_resolve_docker_bind_host_follows_host_gateway_mapping_for_dood(monkeypa
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
     monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
     monkeypatch.setattr(
-        "deerflow.community.aio_sandbox.local_backend._docker_server_is_desktop",
+        "deerflow.community.aio_sandbox.local_backend._docker_server_uses_loopback_bind",
         lambda: False,
     )
     monkeypatch.setattr(
@@ -721,6 +726,41 @@ def test_resolve_docker_bind_host_uses_loopback_on_docker_desktop(monkeypatch, s
     assert _resolve_docker_bind_host() == "127.0.0.1"
 
 
+def test_resolve_docker_bind_host_uses_loopback_on_orbstack(monkeypatch):
+    """OrbStack binds host.docker.internal to 127.0.0.1 while restricted mode keeps synthetic DNS disabled."""
+    monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
+
+    def fake_run(cmd, **_kwargs):
+        if cmd[:2] == ["docker", "info"]:
+            return SimpleNamespace(stdout='"OrbStack"\n', stderr="", returncode=0)
+        if cmd[:2] == ["docker", "version"]:
+            return SimpleNamespace(stdout="28.0.0\n", stderr="", returncode=0)
+        raise AssertionError(f"unexpected subprocess command: {cmd}")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "deerflow.community.aio_sandbox.local_backend._resolve_sandbox_host_address",
+        lambda host: "0.250.250.254",
+    )
+    monkeypatch.setattr(LocalContainerBackend, "_detect_runtime", lambda self: "docker")
+
+    _docker_server_is_desktop.cache_clear()
+    try:
+        assert _resolve_docker_bind_host() == "127.0.0.1"
+        backend = LocalContainerBackend(
+            image="sandbox:latest",
+            base_port=8080,
+            container_prefix="sandbox",
+            config_mounts=[],
+            environment={},
+            network_config={"mode": "restricted"},
+        )
+        assert backend._allow_synthetic_dns is False
+    finally:
+        _docker_server_is_desktop.cache_clear()
+
+
 def test_resolve_docker_bind_host_preserves_custom_host_on_docker_desktop(monkeypatch):
     """Custom non-loopback sandbox host on Docker Desktop binds the resolved address."""
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
@@ -754,7 +794,7 @@ def test_resolve_docker_bind_host_brackets_ipv6_host_gateway(monkeypatch):
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
     monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
     monkeypatch.setattr(
-        "deerflow.community.aio_sandbox.local_backend._docker_server_is_desktop",
+        "deerflow.community.aio_sandbox.local_backend._docker_server_uses_loopback_bind",
         lambda: False,
     )
     monkeypatch.setattr(
@@ -810,7 +850,7 @@ def test_resolve_docker_bind_host_uses_discovered_bridge_gateway_when_resolution
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
     monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
     monkeypatch.setattr(
-        "deerflow.community.aio_sandbox.local_backend._docker_server_is_desktop",
+        "deerflow.community.aio_sandbox.local_backend._docker_server_uses_loopback_bind",
         lambda: False,
     )
     monkeypatch.setattr(
@@ -829,7 +869,7 @@ def test_resolve_docker_bind_host_falls_back_to_static_bridge_gateway(monkeypatc
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
     monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
     monkeypatch.setattr(
-        "deerflow.community.aio_sandbox.local_backend._docker_server_is_desktop",
+        "deerflow.community.aio_sandbox.local_backend._docker_server_uses_loopback_bind",
         lambda: False,
     )
     monkeypatch.setattr(
@@ -3531,7 +3571,10 @@ def test_restricted_network_proxy_enforces_and_approves_real_traffic(monkeypatch
         direct = sandbox_fetch("https://example.com/", use_proxy=False)
         assert direct.returncode != 0
     finally:
-        backend._cleanup_restricted_resources(sandbox_id)
+        # This test builds the sidecar set by hand, so it has no start token to
+        # authorize the rollback's gated stop; stop its own container directly.
+        backend._stop_container(container_name)
+        backend._cleanup_restricted_resources(sandbox_id, stop_sandbox=False)
         release_port(port)
 
 
