@@ -1,0 +1,113 @@
+"""Command line for the agent task evals. Run from ``backend/``:
+
+    python -m scripts.benchmark.agent_tasks plan <experiment>
+    python -m scripts.benchmark.agent_tasks run <experiment> --out <dir>
+    python -m scripts.benchmark.agent_tasks grade <dir>
+    python -m scripts.benchmark.agent_tasks report <dir>
+    python -m scripts.benchmark.agent_tasks validate-tasks
+
+Only ``run`` starts a Gateway, and only ``run --live`` may call a provider.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from .bundle import REPORT_MD_FILE
+from .spec import ExperimentSpec, TaskSpec, load_experiment, load_tasks, resolve_experiment
+
+
+def _load(experiment: str) -> tuple[ExperimentSpec, list[TaskSpec]]:
+    spec = load_experiment(resolve_experiment(experiment))
+    return spec, load_tasks(spec.tasks)
+
+
+def _plan(args: argparse.Namespace) -> int:
+    from .plan import plan_experiment
+
+    spec, tasks = _load(args.experiment)
+    record = plan_experiment(spec, tasks, out=args.out)
+    print(record.model_dump_json(indent=2))
+    return 0
+
+
+def _run(args: argparse.Namespace) -> int:
+    from .trial import run_experiment
+
+    spec, tasks = _load(args.experiment)
+    records = run_experiment(spec, tasks, out=args.out, live=args.live)
+    counts: dict[str, int] = {}
+    for record in records:
+        counts[record.status] = counts.get(record.status, 0) + 1
+    print(f"{len(records)} trials: " + ", ".join(f"{count} {status}" for status, count in sorted(counts.items())))
+    return 0
+
+
+def _grade(args: argparse.Namespace) -> int:
+    from .checks import grade_output
+
+    grades = grade_output(args.out)
+    counts: dict[str, int] = {}
+    for grade in grades:
+        counts[grade.triage] = counts.get(grade.triage, 0) + 1
+    print(f"{len(grades)} trials graded: " + ", ".join(f"{count} {triage}" for triage, count in sorted(counts.items())))
+    return 0
+
+
+def _report(args: argparse.Namespace) -> int:
+    from .report import build_report
+
+    build_report(args.out)
+    print((args.out / REPORT_MD_FILE).read_text(encoding="utf-8"))
+    return 0
+
+
+def _validate_tasks(args: argparse.Namespace) -> int:
+    from .checks import validate_task
+
+    failed = False
+    for task in load_tasks(args.tasks or None):
+        problems = validate_task(task)
+        failed |= bool(problems)
+        print(f"{task.id}: " + ("ok" if not problems else "; ".join(problems)))
+    return 1 if failed else 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m scripts.benchmark.agent_tasks", description="End-to-end lead-agent task evals with paired arms.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    plan = sub.add_parser("plan", help="Assemble both arms offline and compare them; no model call")
+    plan.add_argument("experiment", help="A file, or a name in experiments/")
+    plan.add_argument("--out", type=Path, default=None, help="Also write experiment.json and the arm records here")
+    plan.set_defaults(handler=_plan)
+
+    run = sub.add_parser("run", help="Run every trial through a real Gateway and collect evidence")
+    run.add_argument("experiment", help="A file, or a name in experiments/")
+    run.add_argument("--out", type=Path, required=True)
+    run.add_argument("--live", action="store_true", help="Allow a model block that calls a provider")
+    run.set_defaults(handler=_run)
+
+    grade = sub.add_parser("grade", help="Grade collected evidence; no Gateway and no model call")
+    grade.add_argument("out", type=Path)
+    grade.set_defaults(handler=_grade)
+
+    report = sub.add_parser("report", help="Compare the arms from grades.jsonl")
+    report.add_argument("out", type=Path)
+    report.set_defaults(handler=_report)
+
+    validate = sub.add_parser("validate-tasks", help="Run each task's checks over its reference and negative trees")
+    validate.add_argument("tasks", nargs="*", help="Task ids; every task when omitted")
+    validate.set_defaults(handler=_validate_tasks)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.handler(args)
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2

@@ -1,0 +1,216 @@
+"""Task and experiment definitions.
+
+A task is the exam question: the prompt, the seed files, the checks and the
+scenario it needs. It does not know which variants will be compared.
+
+An experiment is one controlled comparison: the lever it declares, one config
+patch per arm, the tasks it runs and how often. A trial is one
+``(task, arm, repetition)``.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+ROOT = Path(__file__).resolve().parent
+TASKS_DIR = ROOT / "tasks"
+EXPERIMENTS_DIR = ROOT / "experiments"
+
+TaskType = Literal[
+    "artifact_delivery",
+    "skill_use",
+    "constraint_after_compaction",
+    "tool_error_recovery",
+    "denied_tool_call",
+    "subagent_delegation",
+    "background_no_clarification",
+]
+
+# A check kind names one grading function in ``checks.py``. ``python`` calls a
+# function in the task's own ``probe.py``.
+CheckKind = Literal["delivered", "file_exists", "json_file", "event", "python"]
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Budget(_Model):
+    """Limits applied to one trial. Both arms always get the same budget."""
+
+    wall_seconds: float = Field(default=600, gt=0)
+    max_tokens: int | None = Field(default=None, gt=0)
+
+
+class CheckSpec(BaseModel):
+    """One check. Fields other than ``id`` and ``kind`` are the kind's parameters.
+
+    - ``delivered``: ``path`` must be listed by a ``run.delivery`` event.
+    - ``file_exists``: ``path`` must exist in the collected user data.
+    - ``json_file``: ``path`` must exist and parse as JSON.
+    - ``event``: at least ``min_count`` (default 1) events of ``type``.
+    - ``python``: ``fn`` is ``probe:<function>`` in the task's ``probe.py``.
+
+    A ``path`` is relative to the thread's user data, for example
+    ``outputs/summary.json`` for ``/mnt/user-data/outputs/summary.json``.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    id: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9_-]*$")
+    kind: CheckKind
+
+    @property
+    def params(self) -> dict[str, Any]:
+        return dict(self.model_extra or {})
+
+
+class TaskSpec(_Model):
+    id: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9-]*$")
+    type: TaskType
+    tier: Literal["capability", "regression"] = "capability"
+    description: str = ""
+    # The scenario's interaction mode. ``autonomous`` runs without a person to
+    # answer a clarification request.
+    interaction: Literal["interactive", "autonomous"] = "interactive"
+    # ``docker`` marks a task that needs a shell. A host without Docker skips it.
+    sandbox: Literal["local", "docker"] = "local"
+    # One user message per turn. A later turn starts after the earlier run ends.
+    turns: list[str] = Field(min_length=1)
+    # Run-context keys and a config patch that belong to the scenario. They are
+    # applied to both arms, before the arm's own patch.
+    context: dict[str, Any] = Field(default_factory=dict)
+    config: dict[str, Any] = Field(default_factory=dict)
+    budget: Budget = Field(default_factory=Budget)
+    checks: list[CheckSpec] = Field(min_length=1)
+    # Set by ``load_task``; not part of ``task.yaml``.
+    root: Path | None = Field(default=None, exclude=True)
+
+    @field_validator("turns")
+    @classmethod
+    def _turns_have_text(cls, turns: list[str]) -> list[str]:
+        if any(not turn.strip() for turn in turns):
+            raise ValueError("every turn needs text")
+        return turns
+
+    @model_validator(mode="after")
+    def _check_ids_are_unique(self) -> TaskSpec:
+        ids = [check.id for check in self.checks]
+        if len(ids) != len(set(ids)):
+            raise ValueError("check ids must be unique within a task")
+        return self
+
+    def _dir(self, name: str) -> Path:
+        if self.root is None:
+            raise ValueError("task was not loaded from a directory")
+        return self.root / name
+
+    def seed_uploads(self) -> list[Path]:
+        """Files the trial uploads to the thread before the first turn."""
+        directory = self._dir("seed") / "uploads"
+        return sorted(path for path in directory.iterdir() if path.is_file()) if directory.is_dir() else []
+
+    @property
+    def hidden_dir(self) -> Path:
+        """Expected values for probes. A trial never copies this directory."""
+        return self._dir("hidden")
+
+    @property
+    def probe_path(self) -> Path:
+        return self._dir("probe.py")
+
+    @property
+    def reference_dir(self) -> Path:
+        """A user-data tree that every file-based check must accept."""
+        return self._dir("reference")
+
+    @property
+    def negative_dir(self) -> Path:
+        """One user-data tree per sub-directory, each with an ``expect.json``.
+
+        ``expect.json`` holds ``{"fails": ["<check id>", ...]}``: the checks that
+        must reject the tree. Every other check must still accept it.
+        """
+        return self._dir("negative")
+
+
+class ArmSpec(_Model):
+    # Merged into the baseline config after the task's own patch.
+    config: dict[str, Any] = Field(default_factory=dict)
+    # Run-context keys, merged after the task's own context.
+    context: dict[str, Any] = Field(default_factory=dict)
+
+
+class ExperimentSpec(_Model):
+    name: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9-]*$")
+    description: str = ""
+    # The one thing this experiment changes, as a config path or a context key.
+    # ``plan`` compares it with the difference between the assembled arms.
+    declared_lever: str = Field(min_length=1)
+    # One entry of ``models:`` in ``config.yaml``. Credentials are environment
+    # references such as ``$OPENAI_API_KEY``, never literal values.
+    model: dict[str, Any]
+    trials: int = Field(default=3, ge=1)
+    # Task ids, or ``["*"]`` for every task.
+    tasks: list[str] = Field(min_length=1)
+    arms: dict[str, ArmSpec]
+    # Replaces each task's budget for both arms.
+    budget: Budget | None = None
+
+    @model_validator(mode="after")
+    def _exactly_control_and_treatment(self) -> ExperimentSpec:
+        if set(self.arms) != {"control", "treatment"}:
+            raise ValueError("an experiment has exactly the arms 'control' and 'treatment'")
+        if "name" not in self.model:
+            raise ValueError("model needs a 'name'")
+        return self
+
+
+def _read_yaml(path: Path) -> dict[str, Any]:
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must hold a mapping")
+    return data
+
+
+def load_task(directory: Path) -> TaskSpec:
+    """Load ``<directory>/task.yaml``. The directory name is the task id."""
+    data = _read_yaml(directory / "task.yaml")
+    data.setdefault("id", directory.name)
+    if data["id"] != directory.name:
+        raise ValueError(f"task id {data['id']!r} does not match its directory {directory.name!r}")
+    task = TaskSpec.model_validate(data)
+    task.root = directory
+    return task
+
+
+def load_tasks(ids: list[str] | None = None, *, tasks_dir: Path = TASKS_DIR) -> list[TaskSpec]:
+    """Load the named tasks in the given order, or every task sorted by id."""
+    if ids is None or ids == ["*"]:
+        ids = sorted(path.parent.name for path in tasks_dir.glob("*/task.yaml"))
+    missing = [task_id for task_id in ids if not (tasks_dir / task_id / "task.yaml").is_file()]
+    if missing:
+        raise ValueError(f"unknown tasks: {', '.join(missing)}")
+    return [load_task(tasks_dir / task_id) for task_id in ids]
+
+
+def load_experiment(path: Path) -> ExperimentSpec:
+    """Load an experiment file. The file stem is the experiment name."""
+    data = _read_yaml(path)
+    data.setdefault("name", path.stem)
+    return ExperimentSpec.model_validate(data)
+
+
+def resolve_experiment(name_or_path: str, *, experiments_dir: Path = EXPERIMENTS_DIR) -> Path:
+    """Accept a path, or the name of a file in ``experiments/``."""
+    path = Path(name_or_path)
+    if path.is_file():
+        return path
+    named = experiments_dir / f"{name_or_path}.yaml"
+    if named.is_file():
+        return named
+    raise ValueError(f"no experiment file at {name_or_path} or {named}")

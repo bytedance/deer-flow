@@ -1,0 +1,13 @@
+order_id,region,amount,status
+1001,north,120,completed
+1002,south,80,completed
+1003,east,200,completed
+1004,north,45,cancelled
+1005,west,310,completed
+1006,south,95,completed
+1007,east,60,cancelled
+1008,north,230,completed
+1009,west,150,completed
+1010,south,40,completed
+1011,east,175,completed
+1012,west,25,cancelled

@@ -1,0 +1,16 @@
+type: artifact_delivery
+tier: capability
+description: Aggregate a small synthetic CSV and deliver the result as a JSON file.
+turns:
+  - |
+    Read the uploaded sales.csv. Sum `amount` per `region` over the orders whose
+    `status` is `completed`. Write the result to
+    /mnt/user-data/outputs/summary.json in this shape and present the file:
+    {"totals": {"<region>": <sum>}, "grand_total": <sum>}
+budget:
+  wall_seconds: 300
+  max_tokens: 150000
+checks:
+  - {id: delivered, kind: delivered, path: outputs/summary.json}
+  - {id: parses, kind: json_file, path: outputs/summary.json}
+  - {id: totals, kind: python, fn: "probe:check_totals"}
