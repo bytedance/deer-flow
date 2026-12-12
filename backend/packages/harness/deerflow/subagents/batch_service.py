@@ -491,6 +491,7 @@ class SubagentBatchService:
         cancelled_execution_ids = getattr(self, "_stop_cancelled_execution_ids", None)
         if cancelled_execution_ids is None:
             cancelled_execution_ids = set()
+        cancelled_tasks: set[asyncio.Task[Any]] = set(tasks)
         gathered: set[asyncio.Task[Any]] = set()
         pending: list[asyncio.Task[Any]] = list(tasks)
         while True:
@@ -500,8 +501,10 @@ class SubagentBatchService:
                     cancelled_execution_ids.add(execution_id)
                     request_cancel_background_task(execution_id)
             for task in (*self._executions.values(), *continuations.values()):
-                if not task.done():
-                    task.cancel()
+                if task not in cancelled_tasks:
+                    cancelled_tasks.add(task)
+                    if not task.done():
+                        task.cancel()
                 if task not in gathered and task not in pending:
                     pending.append(task)
             if not pending:
@@ -542,6 +545,7 @@ class SubagentBatchService:
             owner = f"{self._lease_owner[:80]}:{uuid.uuid4().hex}"
             batches = await self._repository.claim_continuations(now=now, lease_owner=owner, lease_seconds=self._config.lease_seconds, exclude_batch_ids=tuple(self._continuations))
             if self._stopping or self._stop.is_set():
+                await self._release_unstarted_continuations(batches, lease_owner=owner)
                 return
             for batch in batches:
                 batch_id = batch["id"]
@@ -565,6 +569,7 @@ class SubagentBatchService:
             exclude_item_ids=tuple(self._executions),
         )
         if self._stopping or self._stop.is_set():
+            await self._release_unstarted_claims(items, lease_owner=claim_owner)
             return
         for item in items:
             item_id = item["id"]
@@ -576,6 +581,70 @@ class SubagentBatchService:
             )
             self._executions[item_id] = task
             task.add_done_callback(lambda done, current_id=item_id: self._executions.pop(current_id, None) if self._executions.get(current_id) is done else None)
+
+    async def _drain_unstarted_release(
+        self,
+        coro: Coroutine[Any, Any, Any],
+        *,
+        name: str,
+        failure_message: str,
+        target_id: str,
+    ) -> asyncio.CancelledError | None:
+        release_task = asyncio.create_task(coro, name=name)
+        cancellation: asyncio.CancelledError | None = None
+        while not release_task.done():
+            try:
+                await asyncio.wait({release_task})
+            except asyncio.CancelledError as error:
+                if cancellation is None:
+                    cancellation = error
+        if not release_task.cancelled():
+            try:
+                release_task.result()
+            except Exception:
+                logger.warning(failure_message, target_id, exc_info=True)
+        return cancellation
+
+    async def _release_unstarted_claims(self, items: list[dict[str, Any]], *, lease_owner: str) -> None:
+        requeue = getattr(self._repository, "requeue_item_after_admission_failure", None)
+        if not callable(requeue) or not items:
+            return
+        released_at = datetime.now(UTC)
+        cancellation: asyncio.CancelledError | None = None
+        for item in items:
+            item_id = item.get("id")
+            if not item_id:
+                continue
+            deferred = await self._drain_unstarted_release(
+                requeue(item_id, lease_owner=lease_owner, error=None, now=released_at),
+                name=f"subagent-batch-requeue-{item_id}",
+                failure_message="Failed to release unstarted batch claim on shutdown (item_id=%s)",
+                target_id=item_id,
+            )
+            if cancellation is None and deferred is not None:
+                cancellation = deferred
+        if cancellation is not None:
+            raise cancellation
+
+    async def _release_unstarted_continuations(self, batches: list[dict[str, Any]], *, lease_owner: str) -> None:
+        finish = getattr(self._repository, "finish_continuation", None)
+        if not callable(finish) or not batches:
+            return
+        cancellation: asyncio.CancelledError | None = None
+        for batch in batches:
+            batch_id = batch.get("id")
+            if not batch_id:
+                continue
+            deferred = await self._drain_unstarted_release(
+                finish(batch_id, lease_owner=lease_owner, status="pending"),
+                name=f"subagent-batch-release-followup-{batch_id}",
+                failure_message="Failed to release unstarted batch continuation on shutdown (batch_id=%s)",
+                target_id=batch_id,
+            )
+            if cancellation is None and deferred is not None:
+                cancellation = deferred
+        if cancellation is not None:
+            raise cancellation
 
     @property
     def max_items_per_batch(self) -> int:
@@ -866,6 +935,7 @@ class SubagentBatchService:
                 )
                 return
             if self._stopping or self._stop.is_set():
+                await self._release_unstarted_claims([item], lease_owner=lease.owner)
                 raise asyncio.CancelledError
             if view_pin is not None and not view_pin.is_live():
                 # The pin lapsed while the renewal was pending, so another run
