@@ -9,6 +9,7 @@ import pytest
 from deerflow.agents.interaction_policy import RunInteractionMode, RunInteractionPolicy
 from deerflow.agents.lead_agent import prompt as prompt_module
 from deerflow.config.app_config import AppConfig
+from deerflow.config.shared_reset_marker import SharedResetMarkerTracker
 from deerflow.config.subagents_config import CustomSubagentConfig, SubagentsAppConfig
 from deerflow.skills.types import Skill, SkillCategory
 
@@ -645,6 +646,9 @@ def test_explicit_config_enabled_skills_are_cached_by_config_identity(monkeypatc
 
 
 def test_clear_cache_does_not_spawn_parallel_refresh_workers(monkeypatch, tmp_path):
+    # Only the two local invalidations below should trigger a refresh.
+    tracker = SharedResetMarkerTracker(prompt_module.SKILLS_CACHE_RESET_MARKER, resolve_config_path=lambda: None)
+    monkeypatch.setattr(prompt_module, "_skills_cache_reset_tracker", tracker)
     started = threading.Event()
     release = threading.Event()
     active_loads = 0

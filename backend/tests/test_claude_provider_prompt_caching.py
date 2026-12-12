@@ -450,3 +450,73 @@ def test_thinking_tool_followup_uses_valid_cache_breakpoints(block_type, invocat
     assert assistant["content"][1]["type"] == "tool_use"
     assert payload["messages"][-1]["content"][0]["tool_use_id"] == "call-report"
     assert [message.model_dump() for message in history] == original
+
+
+@pytest.mark.parametrize(
+    ("model_name", "thinking_enabled", "expected_thinking"),
+    [
+        ("claude-sonnet-5-5", True, None),
+        ("claude-opus-4-5", True, {"type": "enabled", "budget_tokens": 4096}),
+        ("claude-opus-4-5", False, {"type": "disabled"}),
+    ],
+)
+def test_wizard_anthropic_preset_marks_cache_without_adding_a_thinking_budget(model_name, thinking_enabled, expected_thinking):
+    """The setup-wizard Anthropic preset must cache a plain API-key request.
+
+    Sonnet 5.5 rejects ``budget_tokens`` and ``thinking`` disabled, so an
+    enabled thinking flag must still leave ``thinking`` off that request.
+    Opus keeps the wizard's explicit 4096 budget (80% of its 16000
+    ``max_tokens`` would be 12800) and a disabled request stays
+    ``{"type": "disabled"}``.
+    """
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from wizard.providers import LLM_PROVIDERS
+
+    from deerflow.config.app_config import AppConfig
+    from deerflow.models.factory import create_chat_model
+
+    provider = next(item for item in LLM_PROVIDERS if item.name == "anthropic")
+    extra = provider.extra_config_for(model_name)
+    app_config = AppConfig.model_validate(
+        {
+            "sandbox": {"use": "test"},
+            "models": [{"name": model_name, "use": provider.use, "model": model_name, "api_key": "sk-ant-api03-offline-test", **extra}],
+        }
+    )
+    model = create_chat_model(model_name, thinking_enabled=thinking_enabled, app_config=app_config, attach_tracing=False)
+    captured: dict = {}
+
+    def handle_request(request):
+        captured["request"] = request
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg-test",
+                "type": "message",
+                "role": "assistant",
+                "model": model_name,
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 5, "output_tokens": 1},
+            },
+        )
+
+    caller = model.bind_tools([{"name": "connection_check", "description": "Check the connection", "input_schema": {"type": "object", "properties": {}}}])
+    with anthropic.Anthropic(api_key="sk-ant-api03-offline-test", max_retries=0, http_client=httpx.Client(transport=httpx.MockTransport(handle_request))) as client:
+        model._client = client
+        caller.invoke([SystemMessage(content="static system prompt"), HumanMessage(content="Call connection_check.")])
+
+    request = captured["request"]
+    payload = captured["body"]
+    assert request.headers["x-api-key"] == "sk-ant-api03-offline-test"
+    assert "authorization" not in request.headers
+    assert payload.get("thinking") == expected_thinking
+    system = payload.get("system")
+    assert isinstance(system, list)
+    assert system[0]["cache_control"] == {"type": "ephemeral"}
+    assert payload["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert isinstance(model, ClaudeChatModel)
+    assert model._is_oauth is False
+    assert provider.use == "deerflow.models.claude_provider:ClaudeChatModel"

@@ -37,6 +37,7 @@ from deerflow.config.paths import Paths
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+from deerflow.sandbox.read_failure import ReadFailureText
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Fakes for the e2b SDK
@@ -283,6 +284,8 @@ def _make_provider(
     provider._warm_pool = OrderedDict()
     provider._eviction_tombstones = set()
     provider._evictions_in_progress = set()
+    provider._eviction_attempts = {}
+    provider._eviction_attempt_seq = 0
     provider._remote_ops_in_progress = set()
     provider._unowned_remote_ops_in_progress = set()
     provider._reserved_slots = 0
@@ -324,6 +327,7 @@ def _make_provider(
         "reconciliation_max_items": 100,
         "reconciliation_max_seconds": 10.0,
     }
+    provider._start_executors()
     return provider
 
 
@@ -3191,6 +3195,69 @@ def test_evict_oldest_warm_releases_destroy_lease_after_kill_failure(monkeypatch
     assert p._ownership.owner("sb-warm") is None
 
 
+def test_evict_oldest_warm_gives_another_warm_entry_a_turn_after_an_uncertain_kill(monkeypatch):
+    """An unconfirmed eviction must not starve the rest of the warm pool.
+
+    The uncertain VM stays charged as a tombstone, but the next attempt picks the
+    other warm entry instead of retrying the same unkillable sandbox.
+    """
+    p = _make_provider()
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    survivor = FakeClient(sandbox_id="sb-survivor")
+
+    def connect(sandbox_id, **_kw):
+        if sandbox_id == "sb-uncertain":
+            raise RuntimeError("unknown reconnect failure")
+        return survivor
+
+    fake_cls.connect_factory = connect
+    p._warm_pool["sb-uncertain"] = ("seed", 1.0)
+    p._warm_pool["sb-survivor"] = ("seed", 2.0)
+
+    assert p._evict_oldest_warm() is None
+    assert p._eviction_tombstones == {"sb-uncertain"}
+
+    assert p._evict_oldest_warm() == "sb-survivor"
+    assert p._eviction_tombstones == {"sb-uncertain"}
+    assert "sb-survivor" not in p._warm_pool
+    assert survivor.closed is True
+
+    # This call prunes the id that has left the pool, then retries the tombstone.
+    assert p._evict_oldest_warm() is None
+    assert "sb-survivor" not in p._eviction_attempts
+
+
+def test_evict_oldest_warm_queues_a_new_warm_entry_behind_a_pending_retry(monkeypatch):
+    """A released replacement must not keep a tombstone from being retried.
+
+    Under create/release churn every eviction is followed by a newly warmed
+    entry.  If a fresh entry outranked the pending tombstone, the tombstone would
+    never be examined again and its transitioning slot would stay charged.
+    """
+    p = _make_provider()
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    connect_calls: list[str] = []
+
+    def connect(sandbox_id, **_kw):
+        connect_calls.append(sandbox_id)
+        if sandbox_id == "sb-uncertain":
+            raise RuntimeError("unknown reconnect failure")
+        return FakeClient(sandbox_id=sandbox_id)
+
+    fake_cls.connect_factory = connect
+    p._warm_pool["sb-uncertain"] = ("seed", 1.0)
+
+    assert p._evict_oldest_warm() is None
+    assert p._eviction_tombstones == {"sb-uncertain"}
+
+    p._warm_pool["sb-replacement"] = ("seed", 2.0)
+    connect_calls.clear()
+
+    assert p._evict_oldest_warm() is None
+    assert connect_calls == ["sb-uncertain"]
+    assert "sb-replacement" in p._warm_pool
+
+
 def test_evict_oldest_warm_uses_kill_helper_and_closes_client(monkeypatch):
     p = _make_provider()
     fake_cls = _install_fake_sdk(monkeypatch, p)
@@ -4217,7 +4284,10 @@ def test_read_file_returns_error_for_missing_file():
     client = FakeClient(files=FakeFilesAPI())
     sb = _make_sandbox(client, sandbox_id="sb-read-missing")
 
-    assert sb.read_file("/mnt/user-data/workspace/missing.txt").startswith("Error:")
+    content = sb.read_file("/mnt/user-data/workspace/missing.txt")
+
+    assert content.startswith("Error:")
+    assert isinstance(content, ReadFailureText)
 
 
 def _outputs_dir(tmp_path):
@@ -5393,6 +5463,104 @@ async def test_e2b_acquire_async_uses_dedicated_executor(monkeypatch):
 
     assert sandbox_id == "async-e2b"
     assert thread_names == ["e2b-sandbox-acquire_0"]
+
+
+@pytest.mark.anyio
+async def test_e2b_acquire_async_reuses_live_vm_while_cold_callers_wait(monkeypatch):
+    """A thread that already owns a VM is not queued behind cold callers (#9119)."""
+    p = _make_provider(replicas=2, overflow_policy="wait", acquire_timeout=30)
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    # One worker: the cold caller parks it in the capacity wait below.
+    p._acquire_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="e2b-sandbox-acquire")
+
+    p.acquire("holder", user_id="u1")
+    warm_id = p.acquire("warm", user_id="u1")
+    creates_before = len(fake_cls.create_calls)
+
+    cold_waiting = threading.Event()
+    reserve_local_capacity = p._reserve_local_capacity
+
+    def observe_capacity_wait(*args, **kwargs):
+        cold_waiting.set()
+        return reserve_local_capacity(*args, **kwargs)
+
+    monkeypatch.setattr(p, "_reserve_local_capacity", observe_capacity_wait)
+
+    cold = asyncio.create_task(p.acquire_async("cold", user_id="u1"))
+    try:
+        assert await asyncio.get_running_loop().run_in_executor(None, cold_waiting.wait, 5)
+
+        assert await asyncio.wait_for(p.acquire_async("warm", user_id="u1"), timeout=5) == warm_id
+        assert not cold.done()
+        assert len(fake_cls.create_calls) == creates_before
+        assert p._reserved_slots == 0
+    finally:
+        p.shutdown()
+    with pytest.raises(SandboxCapacityExceededError):
+        await asyncio.wait_for(cold, timeout=5)
+
+
+class _SignallingExecutor(ThreadPoolExecutor):
+    """A one-worker pool that signals when it picks up its first job."""
+
+    def __init__(self, started: threading.Event) -> None:
+        super().__init__(max_workers=1, thread_name_prefix="test-reuse")
+        self._started = started
+
+    def submit(self, fn, /, *args, **kwargs):
+        def run():
+            self._started.set()
+            return fn(*args, **kwargs)
+
+        return super().submit(run)
+
+
+@pytest.mark.anyio
+async def test_e2b_reuse_probe_never_queues_behind_a_busy_thread_key(monkeypatch):
+    """A held thread key must not fill the reuse pool and starve other threads.
+
+    A cold acquire holds its thread's serializer through the capacity wait, so
+    a blocking reuse probe would let a few same-key callers occupy every reuse
+    worker; an unrelated healthy VM would then wait behind them.
+    """
+    p = _make_provider(replicas=2, overflow_policy="wait", acquire_timeout=2)
+    _install_fake_sdk(monkeypatch, p)
+    holder_id = p.acquire("holder", user_id="u1")
+    p.acquire("warm", user_id="u1")
+
+    probe_started = threading.Event()
+    original_reuse_executor = p._reuse_executor
+    p._reuse_executor = _SignallingExecutor(probe_started)
+    original_reuse_executor.shutdown(wait=False, cancel_futures=True)
+
+    busy_key = p._thread_key("busy", "u1")
+    key_held = threading.Event()
+    release_key = threading.Event()
+
+    def hold_busy_key():
+        with p._acquire_serializer.hold(busy_key):
+            key_held.set()
+            release_key.wait(20)
+
+    key_holder = threading.Thread(target=hold_busy_key, daemon=True)
+    key_holder.start()
+    loop = asyncio.get_running_loop()
+    assert await loop.run_in_executor(None, key_held.wait, 5)
+
+    busy = asyncio.create_task(p.acquire_async("busy", user_id="u1"))
+    try:
+        # The busy key's probe owns the only reuse worker from here on.
+        assert await loop.run_in_executor(None, probe_started.wait, 5)
+        assert await asyncio.wait_for(p.acquire_async("holder", user_id="u1"), timeout=5) == holder_id
+        release_key.set()
+        key_holder.join(5)
+        with pytest.raises(SandboxCapacityExceededError):
+            await asyncio.wait_for(busy, timeout=10)
+    finally:
+        busy.cancel()
+        release_key.set()
+        key_holder.join(5)
+        p.shutdown()
 
 
 # ── Race-condition regression tests ──────────────────────────────────────

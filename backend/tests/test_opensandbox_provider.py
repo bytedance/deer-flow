@@ -40,7 +40,9 @@ from deerflow.config.paths import Paths, SkillSandboxScope
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxRuntimeError
 from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.middleware import SandboxMiddleware
+from deerflow.sandbox.read_failure import ReadFailureText
 from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_STATE_KEY
 from deerflow.skills.projection import get_thread_skill_projection_paths
 from deerflow.skills.storage import get_or_new_user_skill_storage
 
@@ -1400,6 +1402,219 @@ def _remote_skills(remote):
     return {item.parent.name for item in remote.skill_root.rglob("SKILL.md")}
 
 
+def test_opensandbox_vouches_only_for_the_thread_view_its_remote_holds(opensandbox_skill_view):
+    from deerflow.skills.projection import read_published_thread_skill_view
+
+    env = opensandbox_skill_view
+    env.skill("alpha")
+    env.skill("beta")
+    storage = get_or_new_user_skill_storage("alice", app_config=env.config)
+    paths = get_thread_skill_projection_paths(storage, "thread")
+
+    def prepare(allowlist):
+        runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
+        SandboxMiddleware(lazy_init=True, available_skills=allowlist).before_agent({}, runtime)
+        return read_published_thread_skill_view(paths, allowlist)[1].view_signature
+
+    def preserves(signature):
+        return env.provider.can_preserve_skill_view("thread", user_id="alice", view_signature=signature)
+
+    alpha = prepare({"alpha"})
+    # No remote yet: the next acquire installs the host view.
+    assert preserves(alpha)
+    sandbox_id = env.provider.acquire("thread", user_id="alice")
+    remote = env.sdk.remotes[0]
+    assert _remote_skills(remote) == {"alpha"}
+    assert env.provider.get(sandbox_id).skill_view_signature == alpha
+    assert preserves(alpha)
+    assert not preserves("0" * 64)
+
+    # Another run syncs a different view into the active remote.
+    both = prepare({"alpha", "beta"})
+    assert _remote_skills(remote) == {"alpha", "beta"}
+    assert not preserves(alpha)
+    assert preserves(both)
+
+    # A parked remote is given the host view again when it is reclaimed.
+    env.provider.release(sandbox_id)
+    assert preserves(both)
+    assert env.provider.acquire("thread", user_id="alice") == sandbox_id
+    assert env.sdk.remotes == [remote]
+    assert _remote_skills(remote) == {"alpha", "beta"}
+    assert env.provider.get(sandbox_id).skill_view_signature == both
+
+
+def test_opensandbox_vouches_for_a_sync_that_has_not_captured_yet(opensandbox_skill_view, monkeypatch):
+    from deerflow.skills.projection import ensure_thread_skill_projection, read_published_thread_skill_view
+
+    env = opensandbox_skill_view
+    env.skill("alpha")
+    env.skill("beta")
+    storage = get_or_new_user_skill_storage("alice", app_config=env.config)
+    paths = get_thread_skill_projection_paths(storage, "thread")
+
+    def prepare(allowlist):
+        runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
+        SandboxMiddleware(lazy_init=True, available_skills=allowlist).before_agent({}, runtime)
+        return read_published_thread_skill_view(paths, allowlist)[1].view_signature
+
+    def preserves(signature):
+        return env.provider.can_preserve_skill_view("thread", user_id="alice", view_signature=signature)
+
+    prepare({"alpha"})
+    sandbox_id = env.provider.acquire("thread", user_id="alice")
+    # The host view the next sync will install.
+    ensure_thread_skill_projection(storage, "thread", {"alpha", "beta"})
+    current = read_published_thread_skill_view(paths, {"alpha", "beta"})[1].view_signature
+    upload = env.provider._upload_skill_projection
+    seen = []
+
+    def ask_then_upload(*args, **kwargs):
+        # A lead turn re-syncs the active remote; a pin taken before this
+        # upload captures under the projection lock gets that view anyway.
+        seen.append((env.provider.get(sandbox_id).skill_view_signature, preserves(current)))
+        return upload(*args, **kwargs)
+
+    monkeypatch.setattr(env.provider, "_upload_skill_projection", ask_then_upload)
+    assert prepare({"alpha", "beta"}) == current
+
+    assert seen == [(None, True)]
+    assert env.provider.get(sandbox_id).skill_view_signature == current
+    assert env.provider._installing_skill_views == {}
+
+
+def test_opensandbox_vouches_for_a_new_remote_by_its_capture_until_registered(opensandbox_skill_view, monkeypatch):
+    from deerflow.skills.projection import ensure_thread_skill_projection, read_published_thread_skill_view
+
+    env = opensandbox_skill_view
+    env.skill("alpha")
+    env.skill("beta")
+    storage = get_or_new_user_skill_storage("alice", app_config=env.config)
+    paths = get_thread_skill_projection_paths(storage, "thread")
+    runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
+    SandboxMiddleware(lazy_init=True, available_skills={"alpha"}).before_agent({}, runtime)
+    alpha = read_published_thread_skill_view(paths, {"alpha"})[1].view_signature
+
+    def preserves(signature):
+        return env.provider.can_preserve_skill_view("thread", user_id="alice", view_signature=signature)
+
+    prepare_view = env.provider._prepare_new_skill_view
+    seen = []
+
+    def install_then_rebuild_the_host_view(sandbox, **kwargs):
+        prepare_view(sandbox, **kwargs)
+        # Installed, not yet registered; the host view changes meanwhile.
+        ensure_thread_skill_projection(storage, "thread", {"alpha", "beta"})
+        both = read_published_thread_skill_view(paths, {"alpha", "beta"})[1].view_signature
+        seen.append((preserves(alpha), preserves(both)))
+
+    monkeypatch.setattr(env.provider, "_prepare_new_skill_view", install_then_rebuild_the_host_view)
+    sandbox_id = env.provider.acquire("thread", user_id="alice")
+
+    assert seen == [(True, False)]
+    assert _remote_skills(env.sdk.remotes[0]) == {"alpha"}
+    assert env.provider.get(sandbox_id).skill_view_signature == alpha
+    assert env.provider._installing_skill_views == {}
+
+
+def test_opensandbox_remote_keeps_a_pinned_view_until_the_pin_is_released(opensandbox_skill_view):
+    from deerflow.sandbox.exceptions import SandboxRuntimeError
+    from deerflow.skills.projection import pin_thread_skill_view, read_published_thread_skill_view
+
+    env = opensandbox_skill_view
+    env.skill("alpha")
+    beta = env.skill("beta")
+    storage = get_or_new_user_skill_storage("alice", app_config=env.config)
+    paths = get_thread_skill_projection_paths(storage, "thread")
+
+    def lead_run(allowlist):
+        runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
+        SandboxMiddleware(lazy_init=True, available_skills=allowlist).before_agent({}, runtime)
+        return read_published_thread_skill_view(paths, allowlist)[1]
+
+    revision = lead_run({"alpha"})
+    pin = pin_thread_skill_view(
+        storage,
+        "thread",
+        revision,
+        skills=("alpha",),
+        owner="item-1:worker",
+        holder="batch b-1",
+        ttl_seconds=60,
+        preserves=lambda signature: env.provider.can_preserve_skill_view("thread", user_id="alice", view_signature=signature),
+    )
+    assert pin is not None
+
+    # The batch item's acquire installs the pinned view on a new remote.
+    sandbox_id = env.provider.acquire("thread", user_id="alice")
+    remote = env.sdk.remotes[0]
+    assert _remote_skills(remote) == {"alpha"}
+    assert env.provider.get(sandbox_id).skill_view_signature == revision.view_signature
+
+    # A lead run of another skill view fails and leaves the remote alone; one
+    # of the same view keeps working after an unrelated skill changed.
+    with pytest.raises(SandboxRuntimeError, match="batch b-1"):
+        lead_run({"alpha", "beta"})
+    (beta / "SKILL.md").write_text("---\nname: beta\ndescription: Edited\n---\n\nbeta v2\n", encoding="utf-8")
+    assert lead_run({"alpha"}) == revision
+    assert _remote_skills(remote) == {"alpha"}
+    assert env.provider.get(sandbox_id).skill_view_signature == revision.view_signature
+    assert pin.refresh() is True
+
+    pin.release()
+    both = lead_run({"alpha", "beta"})
+    assert _remote_skills(remote) == {"alpha", "beta"}
+    assert env.provider.get(sandbox_id).skill_view_signature == both.view_signature
+
+
+def test_opensandbox_vouches_for_an_install_in_flight_by_what_it_captured(opensandbox_skill_view, monkeypatch):
+    from deerflow.skills.projection import read_published_thread_skill_view
+
+    env = opensandbox_skill_view
+    env.skill("alpha")
+    env.skill("beta")
+    storage = get_or_new_user_skill_storage("alice", app_config=env.config)
+    paths = get_thread_skill_projection_paths(storage, "thread")
+
+    def prepare(allowlist):
+        runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
+        SandboxMiddleware(lazy_init=True, available_skills=allowlist).before_agent({}, runtime)
+        return read_published_thread_skill_view(paths, allowlist)[1].view_signature
+
+    def preserves(signature):
+        return env.provider.can_preserve_skill_view("thread", user_id="alice", view_signature=signature)
+
+    alpha = prepare({"alpha"})
+    sandbox_id = env.provider.acquire("thread", user_id="alice")
+    sandbox = env.provider.get(sandbox_id)
+    upload = env.provider._upload_skill_projection
+    seen = []
+    failing = False
+
+    def upload_and_ask(*args, **kwargs):
+        captured = upload(*args, **kwargs)
+        # Captured, not yet moved in place; the scope's serializer is held.
+        assert env.provider._acquire_serializer.has_pending(sandbox_id)
+        seen.append((preserves(captured), preserves(alpha)))
+        if failing:
+            raise OSError("upload interrupted")
+        return captured
+
+    monkeypatch.setattr(env.provider, "_upload_skill_projection", upload_and_ask)
+    both = prepare({"alpha", "beta"})
+    assert seen == [(True, False)]
+    assert sandbox.skill_view_signature == both
+    assert env.provider._installing_skill_views == {}
+
+    # A failed install vouches for nothing, and leaves no capture behind.
+    failing = True
+    with pytest.raises(RuntimeError, match="synchronize"):
+        prepare({"alpha"})
+    assert seen[-1] == (True, True)
+    assert sandbox.skill_view_signature is None
+    assert env.provider._installing_skill_views == {}
+
+
 def test_opensandbox_skill_views_replace_on_warm_reuse(opensandbox_skill_view):
     env = opensandbox_skill_view
     package = env.skill("alpha")
@@ -1431,8 +1646,12 @@ def test_opensandbox_skill_views_replace_on_warm_reuse(opensandbox_skill_view):
     for allowlist, expected in [({"alpha"}, {"alpha"}), (set(), set()), (None, {"alpha", "beta", "alice-only"})]:
         runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
         # A fresh run defers acquisition; the first sandbox tool's acquire
-        # reclaims the warm remote with the run's scoped view.
-        assert SandboxMiddleware(lazy_init=True, available_skills=allowlist).before_agent({}, runtime) is None
+        # reclaims the warm remote with the run's scoped view. The prepared
+        # view is checkpointed, not acquired.
+        update = SandboxMiddleware(lazy_init=True, available_skills=allowlist).before_agent({}, runtime)
+        assert (update is None) == (allowlist is None)
+        if update is not None:
+            assert update[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == tuple(sorted(allowlist))
         assert "sandbox_id" not in runtime.context
         assert env.provider.acquire("thread", user_id="alice") == alice_id
         assert _remote_skills(alice) == expected
@@ -1470,7 +1689,7 @@ def test_opensandbox_policy_run_without_sandbox_tool_creates_no_remote(opensandb
     env.skill("alpha")
     runtime = Runtime(context={"thread_id": "fresh", "user_id": "alice"})
 
-    assert SandboxMiddleware(lazy_init=True, available_skills=set()).before_agent({}, runtime) is None
+    assert SandboxMiddleware(lazy_init=True, available_skills=set()).before_agent({}, runtime)[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == ()
     assert env.sdk.remotes == []
     assert "sandbox_id" not in runtime.context
 
@@ -1494,7 +1713,8 @@ def test_opensandbox_policy_run_syncs_a_remote_an_upload_holds(opensandbox_skill
 
     # The active remote would be reused without the run's view: stay eager.
     update = SandboxMiddleware(lazy_init=True, available_skills={"alpha", "beta"}).before_agent({}, runtime)
-    assert update == {"sandbox": {"sandbox_id": sandbox_id}}
+    assert update["sandbox"] == {"sandbox_id": sandbox_id}
+    assert update[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == ("alpha", "beta")
     assert env.sdk.remotes == [remote]
     assert _remote_skills(remote) == {"alpha", "beta"}
     assert env.provider.acquire("thread", user_id="alice") == sandbox_id
@@ -1542,7 +1762,7 @@ def test_opensandbox_policy_run_syncs_a_remote_an_upload_is_initializing(opensan
             env.skill("beta")
             # Another user's run on the same thread ID can still stay lazy.
             other_user = Runtime(context={"thread_id": "thread", "user_id": "bob"})
-            assert SandboxMiddleware(lazy_init=True, available_skills={"alpha"}).before_agent({}, other_user) is None
+            assert SandboxMiddleware(lazy_init=True, available_skills={"alpha"}).before_agent({}, other_user)[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == ("alpha",)
             run = executor.submit(middleware.before_agent, {}, runtime)
             assert decision_made.wait(10)
         finally:
@@ -1554,7 +1774,8 @@ def test_opensandbox_policy_run_syncs_a_remote_an_upload_is_initializing(opensan
     assert env.provider.acquire("thread", user_id="alice") == sandbox_id
     assert env.sdk.remotes == [remote]
     assert _remote_skills(remote) == {"alpha", "beta"}
-    assert update == {"sandbox": {"sandbox_id": sandbox_id}}
+    assert update["sandbox"] == {"sandbox_id": sandbox_id}
+    assert update[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == ("alpha", "beta")
 
 
 @pytest.mark.parametrize("restricted", [False, True])
@@ -1589,7 +1810,10 @@ def test_opensandbox_skill_partial_upload_preserves_warm_workspace(opensandbox_s
     assert remote.destroy_calls == 0
     assert (remote.skill_root / "custom" / "allowed").exists() is not restricted
 
-    assert middleware.before_agent({}, runtime) == {"sandbox": {"sandbox_id": sandbox_id}}
+    update = middleware.before_agent({}, runtime)
+    assert update["sandbox"] == {"sandbox_id": sandbox_id}
+    if restricted:
+        assert update[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == ("allowed",)
     assert len(env.sdk.remotes) == 1
     assert env.provider.get(sandbox_id).read_file(draft) == "unsaved work"
     assert _remote_skills(remote) == ({"allowed"} if restricted else {"alpha", "beta", "allowed"})
@@ -1614,7 +1838,7 @@ def test_opensandbox_skill_upload_preserves_package_links(opensandbox_skill_view
     (package / "empty link").symlink_to("assets/empty", target_is_directory=True)
 
     runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
-    assert SandboxMiddleware(lazy_init=True, available_skills={"allowed"}).before_agent({}, runtime) is None
+    assert SandboxMiddleware(lazy_init=True, available_skills={"allowed"}).before_agent({}, runtime)[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == ("allowed",)
     env.provider.acquire("thread", user_id="alice")
     uploaded = env.sdk.remotes[0].skill_root / "custom" / "allowed"
     assert (uploaded / "file link").is_symlink()
@@ -2636,7 +2860,9 @@ def test_unreadable_file_still_returns_the_error_string(caplog: pytest.LogCaptur
     remote.file_error = _TerminalApiError("internal error", status_code=500)
     box = _box(remote)
     with caplog.at_level(logging.ERROR):
-        assert box.read_file("/mnt/user-data/workspace/x.txt").startswith("Error:")
+        content = box.read_file("/mnt/user-data/workspace/x.txt")
+    assert content.startswith("Error:")
+    assert isinstance(content, ReadFailureText)
     assert any("Failed to read OpenSandbox file" in record.getMessage() for record in caplog.records)
 
 

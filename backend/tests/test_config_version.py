@@ -867,3 +867,70 @@ def test_config_upgrade_checkout_helper_ignores_inherited_env_file(tmp_path, mon
     assert not developer_config.with_suffix(".yaml.bak").exists()
     expected_version = yaml.safe_load((checkout / "config.example.yaml").read_text(encoding="utf-8"))["config_version"]
     assert yaml.safe_load((checkout / "config.yaml").read_text(encoding="utf-8"))["config_version"] == expected_version
+
+
+@pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")
+def test_config_upgrade_skips_index_resolution_under_restricting_mirror(tmp_path):
+    """Config upgrade must use the installed environment without querying uv package indexes."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    requests_seen: list[str] = []
+
+    class _RestrictingMirrorHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requests_seen.append(self.path)
+            self.send_response(403)
+            self.end_headers()
+            try:
+                self.wfile.write(b"Forbidden")
+            except OSError:
+                pass
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+        def handle_error(self, request: object, client_address: object) -> None:
+            return
+
+    server = _QuietThreadingHTTPServer(("127.0.0.1", 0), _RestrictingMirrorHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        mirror_url = f"http://127.0.0.1:{server.server_address[1]}/simple"
+        checkout = tmp_path / "checkout"
+        _write_outdated_config(checkout / "config.yaml")
+
+        result = _run_config_upgrade_in_checkout(
+            checkout,
+            UV_DEFAULT_INDEX=mirror_url,
+            UV_INDEX_URL=mirror_url,
+            UV_INDEX=mirror_url,
+            UV_EXTRA_INDEX_URL=mirror_url,
+            UV_CACHE_DIR=str(tmp_path / "uv-cache"),
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+        expected_version = yaml.safe_load((checkout / "config.example.yaml").read_text(encoding="utf-8"))["config_version"]
+        upgraded = yaml.safe_load((checkout / "config.yaml").read_text(encoding="utf-8"))
+        assert upgraded["config_version"] == expected_version
+        assert requests_seen == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")
+def test_config_upgrade_fails_loudly_when_backend_environment_is_missing(tmp_path):
+    """Standalone config-upgrade must fail and keep config untouched when the backend venv is absent."""
+    checkout = tmp_path / "checkout"
+    checkout_text = _write_outdated_config(checkout / "config.yaml")
+
+    result = _run_config_upgrade_in_checkout(
+        checkout,
+        UV_PROJECT_ENVIRONMENT=str(tmp_path / "missing-venv"),
+    )
+    assert result.returncode != 0
+    assert (checkout / "config.yaml").read_text(encoding="utf-8") == checkout_text

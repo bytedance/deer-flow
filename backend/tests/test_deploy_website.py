@@ -6,6 +6,7 @@ import http.client
 import importlib.util
 import io
 import os
+import re
 import shutil
 import stat
 import sys
@@ -19,6 +20,8 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "deploy_website.py"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "website-deploy.yml"
+CODEOWNERS = REPO_ROOT / ".github" / "CODEOWNERS"
+WEBSITE_MAINTAINERS = {"@YukoOshima", "@WillemJiang", "@kevinisbest"}
 
 
 def _load(name: str, path: Path):
@@ -291,3 +294,66 @@ def test_push_paths_cover_everything_the_frontend_build_reads() -> None:
         assert expected in paths, f"{prefix} is in FRONTEND_PREFIXES but does not trigger a website deploy"
     assert ".github/workflows/website-deploy.yml" in paths
     assert "scripts/deploy_website.py" in paths
+
+
+# --- code owners guard every path that can reach the key -----------------------------
+
+
+def _codeowners_pattern(pattern: str) -> re.Pattern[str]:
+    # GitHub reads CODEOWNERS patterns with gitignore rules: a slash before the
+    # last character anchors the pattern to the root, and a trailing slash
+    # matches everything below a directory.
+    anchored = "/" in pattern.rstrip("/")
+    globs = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+    body = "".join(globs.get(part, re.escape(part)) for part in re.split(r"(\*\*/|\*\*|\*|\?)", pattern.strip("/")))
+    prefix = "" if anchored else "(?:.*/)?"
+    suffix = "/.*" if pattern.endswith("/") else "(?:/.*)?"
+    return re.compile(f"{prefix}{body}{suffix}")
+
+
+def _code_owners(path: str, rules: str) -> set[str] | None:
+    owners = None
+    for line in rules.splitlines():
+        pattern, *rule_owners = line.split("#", 1)[0].split() or [None]
+        # GitHub applies the last matching rule, so a later catch-all overrides earlier owners.
+        if pattern and _codeowners_pattern(pattern).fullmatch(path):
+            owners = set(rule_owners)
+    return owners
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".github/workflows/website-deploy.yml",
+        ".github/workflows/a-new-workflow.yml",
+        ".github/CODEOWNERS",
+        "CODEOWNERS",
+        "docs/CODEOWNERS",
+        "scripts/deploy_website.py",
+    ],
+)
+def test_paths_that_can_reach_the_key_belong_to_the_website_maintainers(path: str) -> None:
+    assert _code_owners(path, CODEOWNERS.read_text(encoding="utf-8")) == WEBSITE_MAINTAINERS
+
+
+def test_github_reads_the_codeowners_file_these_tests_check() -> None:
+    # GitHub uses the first of these it finds, which would silently replace .github/CODEOWNERS.
+    assert not (REPO_ROOT / "CODEOWNERS").exists()
+    assert not (REPO_ROOT / "docs" / "CODEOWNERS").exists()
+
+
+@pytest.mark.parametrize(
+    ("later_rule", "path"),
+    [
+        ("* @someone", "scripts/deploy_website.py"),
+        ("/scripts/ @someone", "scripts/deploy_website.py"),
+        ("*.py @someone", "scripts/deploy_website.py"),
+        ("/.github/ @someone", ".github/workflows/x.yml"),
+        ("**/workflows/ @someone", ".github/workflows/x.yml"),
+    ],
+)
+def test_a_later_broader_rule_takes_the_path_over(later_rule: str, path: str) -> None:
+    rules = "/scripts/deploy_website.py @YukoOshima\n/.github/workflows/ @YukoOshima\n" + later_rule
+
+    assert _code_owners(path, rules) != {"@YukoOshima"}
+    assert _code_owners("frontend/package.json", rules) in (None, {"@someone"})

@@ -98,6 +98,46 @@ def test_score_time_decay_and_advanced_phrase_query(tmp_path: Path) -> None:
         engine.close()
 
 
+@pytest.mark.parametrize("failure", ["insert", "serialization"])
+def test_failed_index_replacement_preserves_existing_fact(tmp_path: Path, failure: str) -> None:
+    index = FTS5Retrieval(tmp_path / "facts.sqlite3")
+    try:
+        index.index_fact("existing", "original deployment preference")
+        metadata = None
+        if failure == "insert":
+
+            def deny_insert(action: int, table: str | None, *_: object) -> int:
+                if action == sqlite3.SQLITE_INSERT and table == "memory_fts":
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            index._conn.set_authorizer(deny_insert)
+            expected_error = sqlite3.DatabaseError
+        else:
+            metadata = {}
+            metadata["cycle"] = metadata
+            expected_error = ValueError
+
+        statements: list[str] = []
+        index._conn.set_trace_callback(statements.append)
+        try:
+            with pytest.raises(expected_error):
+                index.index_fact("existing", "replacement preference", fact_data=metadata)
+        finally:
+            index._conn.set_trace_callback(None)
+            index._conn.set_authorizer(None)
+
+        if failure == "serialization":
+            assert statements == []
+
+        index.index_fact("unrelated", "another independent memory")
+        assert [fact["id"] for fact in index.search("original")] == ["existing"]
+        assert not index.search("replacement")
+        assert [fact["id"] for fact in index.search("independent")] == ["unrelated"]
+    finally:
+        index.close()
+
+
 def test_warm_retrieval_rebuilds_the_complete_index(tmp_path: Path) -> None:
     manager = DeerMem(backend_config={"storage_path": str(tmp_path), "token_counting": "char"})
     _, fact_id = manager.create_fact("warm retrieval fact", user_id="alice")
