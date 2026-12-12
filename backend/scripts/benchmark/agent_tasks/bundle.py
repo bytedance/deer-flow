@@ -179,6 +179,10 @@ class TrialMetrics(BaseModel):
     source only for a trial that has no run record. The three ``*_tokens``
     fields at the end split ``total_tokens`` by caller. ``lead_turns`` counts
     the lead agent's responses.
+
+    ``cache_read_tokens`` and ``llm_latency_ms`` exist only on the lead agent's
+    response events. ``lead_input_tokens`` is the input of those same responses,
+    so a cache hit ratio divides by it and not by ``input_tokens``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -192,6 +196,7 @@ class TrialMetrics(BaseModel):
     output_tokens: int = 0
     total_tokens: int = 0
     cache_read_tokens: int = 0
+    lead_input_tokens: int = 0
     llm_latency_ms: int = 0
     wall_seconds: float = 0
     # The reason that decided the trial's class. A multi-turn trial has one

@@ -12,7 +12,15 @@ YAML file with one list of steps per turn::
         - text: Done.
 
 A step is ``text`` (with optional ``tool_calls``), ``block: true`` (wait until
-the run is cancelled) or ``raise: <message>`` (a provider error).
+the run is cancelled) or ``raise``. ``raise: <message>`` fails the call with a
+``ScriptError``, an error DeerFlow's model error handling does not recognize.
+``raise: {status: 503}`` (optionally with ``code`` and ``message``) fails it the
+way a vendor SDK reports an HTTP status, and ``raise: {error: timeout}`` or
+``{error: connection}`` the way a transport fails, so a script can make the
+Gateway retry, fall back and record a provider failure as it does on a live run.
+The Gateway repeats a failed call with the same conversation, so a failing step
+fails every time. Add ``times: N`` and the step's ``text`` or ``tool_calls`` to
+fail its first N calls and answer the next one: a failure the retry recovers.
 
 The position in the script is read from the conversation, never from the
 system prompt or the tool list, because those are what the arms change. Each
@@ -51,6 +59,26 @@ class ScriptError(RuntimeError):
     """The script cannot answer this call. Raised loudly, never papered over."""
 
 
+class ScriptedProviderError(Exception):
+    """A provider failure a script asks for.
+
+    ``status_code`` and ``code`` are the attributes DeerFlow's model error
+    handling reads from a vendor SDK error, so it classifies this one by them.
+    """
+
+    def __init__(self, message: str, *, status_code: int, code: str | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+
+
+# ``raise: {error: <name>}`` raises the built-in transport error of that name.
+_TRANSPORT_ERRORS: dict[str, type[Exception]] = {"timeout": TimeoutError, "connection": ConnectionError}
+# How often each ``(turn, step)`` has failed in this process. A trial process
+# plays one script, and the Gateway may build the model more than once.
+_FAILED_CALLS: dict[tuple[int, int], int] = {}
+
+
 def load_script(path: Path) -> list[list[dict[str, Any]]]:
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     turns = data.get("turns") if isinstance(data, dict) else None
@@ -60,6 +88,11 @@ def load_script(path: Path) -> list[list[dict[str, Any]]]:
         for step in turn:
             if not isinstance(step, dict) or not ({"text", "tool_calls", "block", "raise"} & set(step)):
                 raise ScriptError(f"{path}: every step needs text, tool_calls, block or raise: {step!r}")
+            failure = step.get("raise")
+            if isinstance(failure, dict) and not (isinstance(failure.get("status"), int) or failure.get("error") in _TRANSPORT_ERRORS):
+                raise ScriptError(f"{path}: a raise mapping needs an integer 'status' or 'error' in {sorted(_TRANSPORT_ERRORS)}: {step!r}")
+            if isinstance(failure, dict) and "times" in failure and not (isinstance(failure["times"], int) and failure["times"] >= 1 and {"text", "tool_calls"} & set(step)):
+                raise ScriptError(f"{path}: 'times' is a positive integer on a step that also has text or tool_calls: {step!r}")
     return turns
 
 
@@ -126,7 +159,16 @@ class ScriptedChatModel(BaseChatModel):
 
     def _respond(self, messages: list[BaseMessage], turn: int, step: int, spec: dict[str, Any]) -> ChatResult:
         if "raise" in spec:
-            raise ScriptError(str(spec["raise"]))
+            failure = spec["raise"]
+            if not isinstance(failure, dict):
+                raise ScriptError(str(failure))
+            failed = _FAILED_CALLS.get((turn, step), 0)
+            if "times" not in failure or failed < failure["times"]:
+                _FAILED_CALLS[(turn, step)] = failed + 1
+                message = str(failure.get("message") or "scripted provider failure")
+                if failure.get("error") in _TRANSPORT_ERRORS:
+                    raise _TRANSPORT_ERRORS[failure["error"]](message)
+                raise ScriptedProviderError(message, status_code=failure["status"], code=failure.get("code"))
         calls = [{"name": call["name"], "args": call.get("args", {}), "id": f"call_{turn}_{step}_{index}", "type": "tool_call"} for index, call in enumerate(spec.get("tool_calls") or [])]
         message = AIMessage(content=spec.get("text", ""), tool_calls=calls, id=f"{ID_PREFIX}{turn}:{step}")
         input_tokens = _tokens("".join(_message_text(item) for item in messages)) + math.ceil(self._tool_chars / CHARS_PER_TOKEN)
