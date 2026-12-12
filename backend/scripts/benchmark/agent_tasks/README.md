@@ -33,9 +33,15 @@ make test-benchmark
 ```
 
 `smoke` uses the scripted model and calls no provider. It checks the pipeline
-and measures nothing. An experiment whose model block calls a provider needs
-`run --live`; its credentials are environment references such as
-`$OPENAI_API_KEY`, and `plan` refuses a literal secret.
+and measures nothing. An experiment in which any trial would call a provider
+needs `run --live`. Credentials are environment references such as
+`$OPENAI_API_KEY`; `plan` refuses a literal secret, because the config of every
+trial is written to the output directory.
+
+A trial process does not inherit the shell environment. It gets the variables
+listed in `config.INHERITED_ENV` (path, locale, temporary directory, proxy) and
+the `$NAME` references of its own config, so tracing keys, deployment switches
+and a developer's DeerFlow settings cannot change a trial.
 
 The output directory must be new. Keep it out of Git: it holds prompts, model
 output and the files the agent wrote.
@@ -46,7 +52,7 @@ output and the files the agent wrote.
 | --- | --- | --- |
 | `validate-tasks` | Runs each task's checks over its `reference/` tree, which must pass, and its `negative/` trees, which must fail the checks they name | no |
 | `plan` | Assembles both arms as a run would, records what each arm built, and refuses when the arms differ outside the declared lever or assemble to the same agent | no |
-| `run` | Plans, then runs the trials one at a time, each in its own process with its own home, config and database; collects the evidence | yes |
+| `run` | Plans, then runs the trials one at a time, each in its own process with its own home, config and database; checks that each trial ran the agent `plan` assembled; collects the evidence | yes |
 | `grade` | Triage, checks and metrics for every trial, from the evidence alone | no |
 | `report` | Pairs the arms by task and repetition and compares them | no |
 
@@ -67,13 +73,23 @@ Before a trial is scored it is triaged:
 | Triage | Meaning | In the pass rate |
 | --- | --- | --- |
 | `behavior` | The agent had a fair attempt | yes |
-| `budget` | A wall, token or loop limit ended the trial | yes |
-| `blocked` | The provider or the harness prevented a fair attempt | no |
-| `eval_error` | A check failed to run | no |
+| `budget` | The run was stopped at the wall budget or on a turn, token or loop limit, or it used more than `budget.max_tokens` | yes |
+| `blocked` | The provider or the harness prevented a fair attempt: a provider error, a harness error, a trial process that had to be killed, or evidence that lacks its terminal event | no |
+| `eval_error` | A check failed to run, or the task changed after the run | no |
 
-A pair is excluded when either side is `blocked`, `eval_error` or missing. Each
-task carries labels: `no-lift`, `negative-delta`, `control-saturated` (control
-passed every repetition, so the task cannot show an improvement),
+A `budget` trial is graded by its checks like any other, on the state it left
+behind. A model error counts as `blocked` only when the event names a provider
+failure; any other failed run is a failed attempt.
+
+A pair is excluded when either side is `blocked`, `eval_error` or missing, or
+when both arms ran the same assembled agent. Every number that compares the arms
+(pass rates, mean cost per trial, the per-task counts and labels) is computed
+over the included pairs only, so both arms are measured on the same tasks and
+repetitions. The trial inventory at the top counts all trials and compares
+nothing.
+
+Each task carries labels: `no-lift`, `negative-delta`, `control-saturated`
+(control passed every repetition, so the task cannot show an improvement),
 `treatment-saturated` and `flaky`.
 
 Fewer than three repetitions, or a difference under three percentage points, is
@@ -114,4 +130,6 @@ pins in `config.py`.
 - The three tasks are artifact deliveries with synthetic inputs. A capable model
   is likely to pass them in both arms, which the report labels as saturated.
   They exercise the pipeline; they are not yet a measure of the agent.
+- No committed task has more than one turn, a subagent or a skill, so those
+  paths are covered by unit tests of the runner only.
 - A live run has not been exercised.

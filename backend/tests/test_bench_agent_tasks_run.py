@@ -3,12 +3,16 @@
 Every trial starts its own process with a real Gateway app, so the suite keeps
 the number of real trials small: one paired experiment, one timeout, and the
 failure paths. The scripted model is the only double.
+
+The trials that do run are also graded and reported here, because that is the
+only place where the grader meets evidence a real run wrote.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,9 +33,11 @@ from scripts.benchmark.agent_tasks.bundle import (
     trial_dir,
     user_data_path,
 )
+from scripts.benchmark.agent_tasks.checks import grade_output
 from scripts.benchmark.agent_tasks.cli import main as cli_main
 from scripts.benchmark.agent_tasks.config import INHERITED_ENV, PINS, SCRIPTED_MODEL_USE, deep_merge, env_references, isolated_env, prepare_home, trial_budget, trial_config, trial_context
 from scripts.benchmark.agent_tasks.plan import BY_TASK_FILE, PlanRefused, check_lever, check_supported, descriptor_diff, git_provenance, literal_secrets, plan_experiment
+from scripts.benchmark.agent_tasks.report import build_report
 from scripts.benchmark.agent_tasks.scripted_model import ID_PREFIX
 from scripts.benchmark.agent_tasks.spec import Budget, ExperimentSpec, load_experiment, load_task, load_tasks, resolve_experiment
 from scripts.benchmark.agent_tasks.trial import ASSEMBLY_FILE, FAULT_ENV, run_experiment, run_trial, schedule
@@ -546,6 +552,23 @@ def test_scripted_experiment_runs_both_arms_through_the_gateway_and_writes_the_c
         assert bundle.state is not None and bundle.state["values"]["messages"]
         assert bundle.gateway_log.stat().st_size > 0
 
+    # The grader reads what the runner wrote: every trial had a fair attempt,
+    # passes its checks, and its metrics are the ones the run recorded.
+    shutil.copytree(tasks[0].root, tmp_path / "tasks" / tasks[0].id, ignore=shutil.ignore_patterns("__pycache__"))
+    grades = {(grade.task_id, grade.arm): grade for grade in grade_output(out, tasks_dir=tmp_path / "tasks")}
+    assert {key: (grade.triage, grade.passed) for key, grade in grades.items()} == {(record.task_id, record.arm): ("behavior", True) for record in records}
+    for arm, bundle in bundles.items():
+        metrics = grades["deliver-csv-summary", arm].metrics
+        assert (metrics.llm_calls, metrics.lead_turns, metrics.tool_calls, metrics.tool_errors) == (4, 4, 3, 0)
+        assert metrics.total_tokens == bundle.runs[0]["total_tokens"]
+
+    report = build_report(out)
+    paired = report["paired"]
+    assert (paired["pairs"], paired["control_passes"], paired["treatment_passes"], paired["pass_rate_delta_pp"]) == (2, 2, 2, 0)
+    assert paired["excluded_pairs"] == [] and paired["identical_assembly_pairs"] == []
+    assert {arm: summary["included_pairs"] for arm, summary in report["arms"].items()} == {"control": 2, "treatment": 2}
+    assert (out / "report.md").read_text(encoding="utf-8").startswith("# Agent Task Eval Report: smoke")
+
 
 def test_wall_budget_cancels_the_run_and_still_writes_the_evidence(tmp_path: Path):
     task = load_task(_write_task(tmp_path / "tasks", "slow"))
@@ -561,6 +584,9 @@ def test_wall_budget_cancels_the_run_and_still_writes_the_evidence(tmp_path: Pat
     assert run["status"] == "interrupted" and record.run_ids == [run["run_id"]]
     assert bundle.events[-1]["event_type"] == "run.terminal"
     assert bundle.record == record
+    # The agent ran out of time on its own run, so the trial counts.
+    (grade,) = grade_output(tmp_path / "out", tasks_dir=tmp_path / "tasks")
+    assert grade.triage == "budget" and "timeout" in grade.flags
 
 
 @pytest.mark.parametrize(
@@ -578,6 +604,8 @@ def test_a_failing_trial_process_leaves_a_record_with_its_phase(tmp_path: Path, 
     assert (record.status, record.order, record.error.phase, record.error.type) == (status, 3, fault.split(":")[0], error_type)
     assert record.thread_id is not None, "the thread was created before the fault"
     assert TrialBundle(directory).record == record
+    (grade,) = grade_output(tmp_path)
+    assert (grade.triage, grade.passed) == ("blocked", None)
 
 
 def test_a_hung_trial_process_is_killed_and_recorded_as_a_timeout(tmp_path: Path):
@@ -590,6 +618,9 @@ def test_a_hung_trial_process_is_killed_and_recorded_as_a_timeout(tmp_path: Path
     assert record.status == "timeout"
     assert record.error is not None and (record.error.phase, record.error.type) == ("setup", "TrialKilled")
     assert TrialBundle(directory).record == record
+    # The agent never ran, so the trial is excluded instead of counted as a failure.
+    (grade,) = grade_output(tmp_path)
+    assert (grade.triage, grade.passed) == ("blocked", None) and "harness_timeout" in grade.flags
 
 
 def test_an_agent_that_differs_from_the_plan_makes_the_trial_a_harness_error(tmp_path: Path):
