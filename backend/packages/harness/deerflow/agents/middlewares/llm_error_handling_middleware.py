@@ -862,7 +862,15 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 value = settings.get(key)
                 if isinstance(value, int) and value > 0:
                     return value
-        profile = getattr(getattr(request, "model", None), "profile", None)
+        model = getattr(request, "model", None)
+        # The model entry's max_tokens from config.yaml is a constructor field of
+        # the chat model (ChatOpenAI/ChatAnthropic ``max_tokens``, Gemini
+        # ``max_output_tokens``, Ollama ``num_predict``), not a request setting.
+        for attr in ("max_tokens", "max_completion_tokens", "max_output_tokens", "num_predict"):
+            value = getattr(model, attr, None)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                return value
+        profile = getattr(model, "profile", None)
         if isinstance(profile, dict):
             value = profile.get("max_output_tokens")
             if isinstance(value, int) and value > 0:

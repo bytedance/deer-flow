@@ -3666,3 +3666,92 @@ def test_overflow_retry_reserves_the_declared_output_cap() -> None:
 
     assert result.content == "recovered"
     assert count_tokens_approximately(seen[1]) <= 600
+
+
+def _overflow_once(error: FakeError, seen: list[list[Any]]):
+    attempts = 0
+
+    async def handler(request) -> AIMessage:
+        nonlocal attempts
+        attempts += 1
+        seen.append(list(request.messages))
+        if attempts == 1:
+            raise error
+        return AIMessage(content="recovered")
+
+    return handler
+
+
+def test_overflow_retry_reserves_the_model_max_tokens() -> None:
+    # DeerFlow passes a model entry's max_tokens to the chat model constructor, so
+    # the cap lives on the bound model, not in request.model_settings. Third-party
+    # models carry no profile, so this is the only place the cap is declared.
+    middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
+    messages = [HumanMessage(content="old-" + "x" * 600) for _ in range(6)]
+    messages.append(HumanMessage(content="latest question"))
+    seen: list[list[Any]] = []
+    error = FakeError(
+        "Error code: 400 - This model's maximum context length is 1000 tokens. Please reduce the length of the messages or completion.",
+        status_code=400,
+        code="context_length_exceeded",
+    )
+
+    request = SimpleNamespace(messages=messages, model=SimpleNamespace(max_tokens=400, profile=None))
+    result = asyncio.run(middleware.awrap_model_call(request, _overflow_once(error, seen)))
+
+    assert result.content == "recovered"
+    assert count_tokens_approximately(seen[1]) <= 600
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "This model's maximum context length is 2000 tokens. However, you requested 2700 tokens (2600 in the messages, 100 in the completion). Please reduce the length of the messages or completion.",
+        # Newer vLLM wording (the error quoted in issue #3103).
+        (
+            "This model's maximum context length is 2000 tokens. However, you requested 100 output tokens and your prompt contains at least 2600 input tokens, "
+            "for a total of at least 2700 tokens. Please reduce the length of the input prompt or the number of requested output tokens. (parameter=input_tokens, value=2600)"
+        ),
+    ],
+)
+def test_overflow_retry_scales_to_the_provider_token_count(detail: str) -> None:
+    # Chinese is about one provider token per character but four characters per
+    # estimated token, so the estimate of a rejected request can sit far under
+    # the stated limit. The provider's own prompt count sets the scale; without
+    # it the trim found nothing to remove and the thread stayed over the limit.
+    middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
+    messages = [HumanMessage(content="固态电池量产进展" * 40) for _ in range(8)]
+    messages.append(HumanMessage(content="最新的问题"))
+    estimated = count_tokens_approximately(messages)
+    seen: list[list[Any]] = []
+    error = FakeError(f"Error code: 400 - {detail}", status_code=400, code="context_length_exceeded")
+    assert estimated < 1800  # the estimate alone says the request fits
+
+    result = asyncio.run(middleware.awrap_model_call(SimpleNamespace(messages=messages), _overflow_once(error, seen)))
+
+    assert result.content == "recovered"
+    assert len(seen) == 2
+    assert count_tokens_approximately(seen[1]) <= estimated * 1800 / 2600
+    assert seen[1][-1].content == "最新的问题"
+
+
+def test_overflow_retry_still_shrinks_when_the_estimate_contradicts_the_limit() -> None:
+    # A rejection that states only the limit: if the estimate already fits under
+    # it, the estimate is wrong for this content, so the retry falls back to the
+    # relative reduction instead of resending an unchanged request.
+    middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
+    messages = [HumanMessage(content="固态电池量产进展" * 40) for _ in range(8)]
+    messages.append(HumanMessage(content="最新的问题"))
+    estimated = count_tokens_approximately(messages)
+    seen: list[list[Any]] = []
+    error = FakeError(
+        "Error code: 400 - This model's maximum context length is 2000 tokens. Please reduce the length of the messages.",
+        status_code=400,
+        code="context_length_exceeded",
+    )
+
+    result = asyncio.run(middleware.awrap_model_call(SimpleNamespace(messages=messages), _overflow_once(error, seen)))
+
+    assert result.content == "recovered"
+    assert len(seen) == 2
+    assert count_tokens_approximately(seen[1]) <= estimated * 0.6
