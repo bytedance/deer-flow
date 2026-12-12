@@ -45,7 +45,8 @@ General preferences remain in Settings.
 Failed skill requests retain their HTTP error status and a readable fallback
 when the server returns an unusable error body.
 
-The **ppt-generation** skill applies photo EXIF orientation before fitting and
+The **ppt-generation** skill accepts UTF-8 presentation plans with or without a
+byte order mark (BOM). It applies photo EXIF orientation before fitting and
 embedding slide images, so rotated or mirrored photos retain their displayed
 orientation.
 
