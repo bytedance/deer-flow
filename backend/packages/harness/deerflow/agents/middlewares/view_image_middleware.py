@@ -529,7 +529,7 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
 
         relative = image_path.removeprefix(f"{VIRTUAL_PATH_PREFIX}/")
         relative_parts = tuple(relative.split("/"))
-        if len(relative_parts) < 2 or any(part in {"", ".", ".."} or "\\" in part for part in relative_parts):
+        if len(relative_parts) < 2 or any(part in {"", ".", ".."} for part in relative_parts):
             return None
 
         from langgraph.config import get_config
@@ -609,6 +609,12 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
             return None
         if stored_path == expected_path:
             return str(expected_path)
+
+        # A literal backslash is only unsafe for the rebind below, which rebuilds
+        # the parts against another thread's root; POSIX stores such a name as
+        # one component and the same-thread copy above is already confined.
+        if any("\\" in part for part in relative_parts):
+            return None
 
         # Controlled rebind: same storage root, same ``users/<user>/threads``
         # directory, only the thread directory segment may differ.

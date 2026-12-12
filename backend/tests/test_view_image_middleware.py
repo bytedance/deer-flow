@@ -23,6 +23,7 @@ Covered behavior:
 
 import base64
 import hashlib
+import os
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -1615,3 +1616,85 @@ def test_branch_rejects_symlink_to_parent_image(tmp_path, monkeypatch):
     prepared = _middleware_prepared_request(_branch_rebind_request(scenario))
 
     assert _image_urls(prepared) == []
+
+
+_BACKSLASH_VIRTUAL_PATH = "/mnt/user-data/uploads/a\\b.png"
+
+
+def _backslash_view_request(tmp_path, monkeypatch, *, stored_thread: str = "thread-test"):
+    """Record a viewed image whose virtual name holds a literal backslash.
+
+    POSIX stores ``a\\b.png`` as one file name; Windows resolves it as a nested
+    path. Either way both copies sit inside this user's own thread mounts, so the
+    middleware must still hand the image to the model (see #9187).
+    """
+    from deerflow.sandbox.tools import resolve_and_validate_user_data_path
+
+    _isolate_sandbox_gate(monkeypatch)
+    paths = Paths(tmp_path)
+    monkeypatch.setattr("deerflow.config.paths.get_paths", lambda: paths)
+
+    def thread_data(thread_id: str) -> dict:
+        return {
+            "workspace_path": str(paths.sandbox_work_dir(thread_id, user_id="user-test")),
+            "uploads_path": str(paths.sandbox_uploads_dir(thread_id, user_id="user-test")),
+            "outputs_path": str(paths.sandbox_outputs_dir(thread_id, user_id="user-test")),
+        }
+
+    request_thread_data = thread_data("thread-test")
+    data = _branch_png_bytes()
+    current_copy = Path(resolve_and_validate_user_data_path(_BACKSLASH_VIRTUAL_PATH, request_thread_data))
+    stored_path = Path(resolve_and_validate_user_data_path(_BACKSLASH_VIRTUAL_PATH, thread_data(stored_thread)))
+    current_copy.parent.mkdir(parents=True, exist_ok=True)
+    current_copy.write_bytes(data)
+    if stored_path != current_copy:
+        stored_path.parent.mkdir(parents=True, exist_ok=True)
+        stored_path.write_bytes(data)
+
+    messages = [
+        AIMessage(content="", tool_calls=[_view_image_call("call-image", _BACKSLASH_VIRTUAL_PATH)]),
+        ToolMessage(content="Successfully read image", tool_call_id="call-image"),
+    ]
+    metadata = {
+        "mime_type": "image/png",
+        "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "actual_path": str(stored_path),
+    }
+    request = _model_request(messages, {_BACKSLASH_VIRTUAL_PATH: metadata})
+    request.runtime.context = {"user_id": "user-test", "thread_id": "thread-test"}
+    request.state["thread_data"] = request_thread_data
+    expected_url = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+    return SimpleNamespace(request=request, expected_url=expected_url, stored_path=stored_path, current_copy=current_copy)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_same_thread_host_copy_with_backslash_name_reaches_model(tmp_path, monkeypatch, use_async):
+    """A same-thread name with a literal backslash must not drop its image (#9187)."""
+    scenario = _backslash_view_request(tmp_path, monkeypatch)
+    opened = _record_opened_files(monkeypatch)
+
+    prepared = await _async_middleware_prepared_request(scenario.request, use_async=use_async)
+
+    assert _image_urls(prepared) == [scenario.expected_url]
+    assert scenario.current_copy.resolve() in opened
+
+
+@pytest.mark.skipif(os.name == "nt", reason="only POSIX stores a backslash as one name component")
+def test_cross_thread_rebind_still_rejects_backslash_name(tmp_path, monkeypatch):
+    """The rebind keeps the backslash refusal, because it rebuilds another thread's root.
+
+    The branch owns an identical copy of the same virtual path, so a rebind that
+    did not refuse the name would read it; the inherited parent path must stay
+    declined. Windows resolves the name into more path parts, so its refusal
+    comes from the suffix check instead and this case cannot distinguish them.
+    """
+    scenario = _backslash_view_request(tmp_path, monkeypatch, stored_thread="parent-thread")
+    opened = _record_opened_files(monkeypatch)
+
+    prepared = _middleware_prepared_request(scenario.request)
+
+    assert _image_urls(prepared) == []
+    assert scenario.current_copy.resolve() not in opened
+    assert scenario.stored_path.resolve() not in opened
