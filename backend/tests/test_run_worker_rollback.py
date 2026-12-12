@@ -1642,6 +1642,13 @@ async def test_terminal_cleanup_tasks_do_not_inherit_run_context():
 
 @pytest.mark.anyio
 async def test_terminal_cycle_collection_is_coalesced_contextless_and_off_loop(monkeypatch, caplog):
+    # Exercise both logging paths independently of heap size and machine load.
+    await _check_terminal_collection(monkeypatch, caplog, threshold=0.0, level=logging.INFO)
+    caplog.clear()
+    await _check_terminal_collection(monkeypatch, caplog, threshold=float("inf"), level=logging.DEBUG)
+
+
+async def _check_terminal_collection(monkeypatch, caplog, *, threshold, level):
     import deerflow.runtime.runs.worker as worker_module
 
     marker: ContextVar[str | None] = ContextVar("terminal_gc_marker", default=None)
@@ -1656,13 +1663,13 @@ async def test_terminal_cycle_collection_is_coalesced_contextless_and_off_loop(m
         return 7
 
     monkeypatch.setattr(worker_module, "_TERMINAL_CYCLE_COLLECTION_INTERVAL_SECONDS", 0.0)
-    monkeypatch.setattr(worker_module, "_TERMINAL_CYCLE_COLLECTION_INFO_THRESHOLD_SECONDS", 0.0)
+    monkeypatch.setattr(worker_module, "_TERMINAL_CYCLE_COLLECTION_INFO_THRESHOLD_SECONDS", threshold)
     monkeypatch.setattr(worker_module, "_terminal_cycle_collection_last_at", 0.0)
     monkeypatch.setattr(worker_module.gc, "collect", collect)
     with worker_module._terminal_cycle_collection_guard:
         worker_module._terminal_cycle_collection_scheduled_loops.discard(loop)
 
-    caplog.set_level(logging.INFO, logger=worker_module.__name__)
+    caplog.set_level(logging.DEBUG, logger=worker_module.__name__)
     token = marker.set("run-context")
     try:
         worker_module._schedule_terminal_cycle_collection()
@@ -1683,7 +1690,7 @@ async def test_terminal_cycle_collection_is_coalesced_contextless_and_off_loop(m
     assert len(seen) == 1
     assert seen[0][0] is None
     assert seen[0][1] != loop_thread_id
-    assert "Terminal cyclic GC collected 7 object(s)" in caplog.text
+    assert any(record.levelno == level and "Terminal cyclic GC collected 7 object(s)" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.anyio

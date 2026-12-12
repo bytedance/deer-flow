@@ -1906,6 +1906,8 @@ def test_remote_backend_create_forwards_effective_user_id(monkeypatch):
     posted: dict = {}
 
     class _Response:
+        status_code = 200
+
         def raise_for_status(self):
             return None
 
@@ -1943,6 +1945,8 @@ def test_remote_backend_create_prefers_explicit_user_id(monkeypatch):
     posted: dict = {}
 
     class _Response:
+        status_code = 200
+
         def raise_for_status(self):
             return None
 
@@ -1972,6 +1976,8 @@ def test_remote_backend_forwards_shell_capacity_to_provisioner(monkeypatch):
     posted: dict = {}
 
     class _Response:
+        status_code = 200
+
         def raise_for_status(self):
             return None
 
@@ -2654,17 +2660,19 @@ def test_quarantined_runtime_retry_fails_closed_before_destroy(failure_recovery_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_acquire", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("blocked_by", ["unowned", "peer-owned", "local-reservation"])
-@pytest.mark.parametrize("rejection", ["broker-mode", "missing-capacity", "insufficient-capacity"])
+@pytest.mark.parametrize("rejection", ["broker-mode", "missing-capacity", "insufficient-capacity", "malformed-body", "invalid-url", "invalid-host", "invalid-idna", "invalid-label"])
 async def test_remote_creation_metadata_rejection_uses_fenced_cleanup(failure_recovery_lifecycle, monkeypatch, async_acquire, blocked_by, rejection):
     import json
 
     import requests
 
+    from deerflow.community.aio_sandbox import aio_sandbox_provider as provider_mod
     from deerflow.community.aio_sandbox import remote_backend as remote_mod
 
     provider, _, _, old = failure_recovery_lifecycle
     sid = "new-sandbox"
     provider._backend = remote_mod.RemoteSandboxBackend("http://provisioner:8002", max_shell_sessions=None if rejection == "broker-mode" else 13)
+    monkeypatch.setattr(provider_mod, "SANDBOX_LOCAL_PROVIDER_READY_TIMEOUT", 1)
     monkeypatch.setattr(provider, "_sandbox_id_for_thread", lambda *_args: sid)
     monkeypatch.setattr(provider, "_get_extra_mounts", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(provider, "_lark_integration_active", lambda *_args: rejection == "broker-mode")
@@ -2683,10 +2691,23 @@ async def test_remote_creation_metadata_rejection_uses_fenced_cleanup(failure_re
     payload = {"sandbox_url": "http://sandbox", "container_id": "created-pod", "lark_cli_broker": False}
     if rejection == "insufficient-capacity":
         payload["max_shell_sessions"] = 10
+    elif rejection == "invalid-url":
+        payload["sandbox_url"] = "http://sandbox:99999"
+    elif rejection == "invalid-host":
+        payload["sandbox_url"] = "http://999.1.1.1:31001"
+    elif rejection == "invalid-idna":
+        payload["sandbox_url"] = "http://xn--a:31001"
+    elif rejection == "invalid-label":
+        payload["sandbox_url"] = "http://a..b:31001"
 
     def post(*_args, **_kwargs):
         if blocked_by == "local-reservation":
             provider._local_teardown.add(sid)
+        if rejection == "malformed-body":
+            malformed = requests.Response()
+            malformed.status_code = 200
+            malformed._content = b"<html>gateway error</html>"
+            return malformed
         return response(200, payload)
 
     monkeypatch.setattr(requests, "post", post)
@@ -2698,7 +2719,16 @@ async def test_remote_creation_metadata_rejection_uses_fenced_cleanup(failure_re
 
     monkeypatch.setattr(requests, "delete", delete)
 
-    message = {"broker-mode": "broker mode", "missing-capacity": "version skew", "insufficient-capacity": "insufficient shell-session capacity"}[rejection]
+    message = {
+        "broker-mode": "broker mode",
+        "missing-capacity": "version skew",
+        "insufficient-capacity": "insufficient shell-session capacity",
+        "malformed-body": "invalid JSON",
+        "invalid-url": "invalid sandbox_url",
+        "invalid-host": "invalid sandbox_url",
+        "invalid-idna": "invalid sandbox_url",
+        "invalid-label": "invalid sandbox_url",
+    }[rejection]
     with pytest.raises(RuntimeError, match=message):
         if async_acquire:
             await provider.acquire_async("new-thread", user_id="alice")
@@ -2709,6 +2739,47 @@ async def test_remote_creation_metadata_rejection_uses_fenced_cleanup(failure_re
     assert sid not in provider._sandboxes
     assert old.sandbox_id in provider._sandboxes
     provider._local_teardown.discard(sid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_acquire", [False, True], ids=["sync", "async"])
+async def test_remote_creation_unconfirmed_status_skips_fenced_cleanup(failure_recovery_lifecycle, monkeypatch, async_acquire):
+    import json
+
+    import requests
+
+    from deerflow.community.aio_sandbox import remote_backend as remote_mod
+
+    provider = failure_recovery_lifecycle[0]
+    sid = "new-sandbox"
+    provider._backend = remote_mod.RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(provider, "_sandbox_id_for_thread", lambda *_args: sid)
+    monkeypatch.setattr(provider, "_get_extra_mounts", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(provider, "_lark_integration_active", lambda *_args: False)
+    monkeypatch.setattr(provider, "_lark_broker_active", lambda *_args: False)
+    monkeypatch.setattr(remote_mod, "user_should_see_legacy_skills", lambda _uid: False)
+
+    def response(status, payload):
+        result = requests.Response()
+        result.status_code = status
+        result._content = json.dumps(payload).encode()
+        return result
+
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response(404, {}))
+    unconfirmed = requests.Response()
+    unconfirmed.status_code = 302
+    unconfirmed._content = b""
+    monkeypatch.setattr(requests, "post", lambda *_args, **_kwargs: unconfirmed)
+    monkeypatch.setattr(requests, "delete", lambda *_args, **_kwargs: pytest.fail("an unconfirmed create must not reach fenced cleanup"))
+
+    with pytest.raises(RuntimeError, match="HTTP 302"):
+        if async_acquire:
+            await provider.acquire_async("new-thread", user_id="alice")
+        else:
+            await asyncio.to_thread(provider.acquire, "new-thread", user_id="alice")
+
+    assert sid not in provider._sandboxes
+    assert sid not in provider._local_teardown
 
 
 @pytest.mark.asyncio
@@ -5115,11 +5186,11 @@ def test_aio_forced_collision_never_overwrites_active_tenant(
 
 
 def _make_unready_destroy_provider(tmp_path, *, sandbox_id, base_url, monkeypatch, aio_mod):
-    """Provider wired so ``_create_sandbox`` reaches the readiness-timeout branch.
+    """Provider wired with an empty warm pool and a mock backend.
 
-    ``wait_for_sandbox_ready`` always returns False; the backend records what the
-    destroy path did. Mirrors the fixtures used by the warm-replica eviction
-    test, minus the warm pool.
+    Most callers drive ``_create_sandbox`` into the readiness-timeout branch;
+    the reconcile tests use the same wiring directly. Mirrors the fixtures used
+    by the warm-replica eviction test, minus the warm pool.
     """
     provider = _make_provider(tmp_path)
     provider._lock = aio_mod.threading.Lock()

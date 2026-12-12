@@ -210,7 +210,7 @@ def test_remote_create_transmits_and_verifies_bash_budget(monkeypatch, reported)
 
     def post(url, **kwargs):
         requests.append(kwargs["json"])
-        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"sandbox_url": "http://sandbox", "max_bash_sessions": reported, "container_id": "pod-uid"})
+        return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: {"sandbox_url": "http://sandbox", "max_bash_sessions": reported, "container_id": "pod-uid"})
 
     monkeypatch.setattr(module.requests, "post", post)
     if reported == 50:

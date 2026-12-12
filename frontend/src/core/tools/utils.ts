@@ -1,8 +1,9 @@
 import type { ToolCall } from "@langchain/core/messages";
 import type { AIMessage } from "@langchain/langgraph-sdk";
 
+import { getToolCalls } from "@/core/messages/tool-calls";
+
 import type { Translations } from "../i18n";
-import { hasToolCalls } from "../messages/utils";
 
 /**
  * Read a tool-call argument for display: the value when it is a non-empty
@@ -23,8 +24,8 @@ export function stringArg(args: unknown, key: string): string | undefined {
 }
 
 export function explainLastToolCall(message: AIMessage, t: Translations) {
-  if (hasToolCalls(message)) {
-    const lastToolCall = message.tool_calls![message.tool_calls!.length - 1]!;
+  const lastToolCall = getToolCalls(message).at(-1);
+  if (lastToolCall) {
     return explainToolCall(lastToolCall, t);
   }
   return t.common.thinking;

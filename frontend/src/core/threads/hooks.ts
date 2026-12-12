@@ -21,6 +21,7 @@ import {
 import { toast } from "sonner";
 
 import type { PromptInputMessage } from "@/components/ai-elements/prompt-input";
+import { getToolCalls } from "@/core/messages/tool-calls";
 
 import { getAPIClient } from "../api";
 import { GatewayApiError } from "../api/errors";
@@ -295,7 +296,7 @@ export function getToolResultStatus(
     if (message.type !== "ai") {
       continue;
     }
-    for (const toolCall of message.tool_calls ?? []) {
+    for (const toolCall of getToolCalls(message)) {
       if (toolCall.name === toolName && toolCall.id) {
         latestToolCallId = toolCall.id;
         latestToolCallIndex = messageIndex;
