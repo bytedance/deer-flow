@@ -815,6 +815,17 @@ class DeerFlowClient:
         config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
         return checkpointer.get_tuple(config) is not None
 
+    def find_thread_id_by_title(self, title: str) -> str | None:
+        """Return the most recently active root thread with this exact current title."""
+        from deerflow.runtime.checkpointer.thread_spans import list_thread_spans
+
+        checkpointer = self._get_thread_checkpointer()
+        for span in list_thread_spans(checkpointer, order_by="latest"):
+            latest = checkpointer.get_tuple({"configurable": {"thread_id": span.thread_id, "checkpoint_ns": "", "checkpoint_id": span.latest_checkpoint_id}})
+            if latest is not None and latest.checkpoint.get("channel_values", {}).get("title") == title:
+                return span.thread_id
+        return None
+
     def list_threads(self, limit: int = 10, *, sort_by: Literal["created_at", "updated_at"] = "created_at") -> dict:
         """List the recent N threads.
 
