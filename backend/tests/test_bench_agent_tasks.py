@@ -102,6 +102,11 @@ def test_synthetic_trial_round_trips_through_the_bundle_reader(tmp_path: Path):
     assert delivered.events[-1]["event_type"] == "run.terminal"
     delivery = next(event for event in delivered.events if event["event_type"] == "run.delivery")
     assert [user_data_path(path) for path in delivery["content"]["paths"]] == ["outputs/summary.json"]
+    assert delivery["content"]["stage"] == "presented" and delivery["content"]["matched_paths"] == delivery["content"]["paths"]
+    # Shapes a real run produces and a reader must survive: an unnamed tool
+    # result, and a successful result without deerflow_tool_meta.
+    results = [event["content"] for event in delivered.events if event["event_type"] == "llm.tool.result"]
+    assert [(result["name"], "deerflow_tool_meta" in result["additional_kwargs"], result["status"]) for result in results] == [("write_file", False, "success"), (None, False, "success")]
     assert delivered.record.run_ids == [delivered.runs[0]["run_id"]]
     assert delivered.runs[0]["llm_call_count"] == 3
     assert delivered.runs[0]["total_tokens"] == 3300

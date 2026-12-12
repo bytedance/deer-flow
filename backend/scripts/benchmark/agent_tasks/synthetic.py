@@ -2,8 +2,18 @@
 
 The grading side is tested against these bundles, and ``validate-tasks`` uses
 one to run a task's checks over its reference and negative trees. Event shapes
-follow ``contracts/run_event_stream_contract.json``. A bundle written by a real
-trial is the authority: when the two disagree, fix this module.
+follow ``contracts/run_event_stream_contract.json`` and a bundle written by a
+real trial. The real bundle is the authority: when the two disagree, fix this
+module.
+
+Three things a reader must not assume, because real runs break them:
+
+- A tool result's ``name`` can be ``None`` (``present_files`` returns its message
+  through a state update). Resolve the tool by ``tool_call_id`` from the
+  response that made the call.
+- ``deerflow_tool_meta`` is missing on some successful results. ``status`` on
+  the message itself is always there.
+- ``usage`` has ``input_token_details`` only when the provider reports cache use.
 """
 
 from __future__ import annotations
@@ -31,6 +41,7 @@ from .bundle import (
 from .spec import Budget
 
 CLOCK = "2026-01-01T00:00:00+00:00"
+USER_ID = "00000000-0000-4000-8000-000000000000"
 THREAD_ID = "00000000-0000-4000-8000-000000000001"
 RUN_ID = "00000000-0000-4000-8000-000000000002"
 MODEL_NAME = "synthetic-model"
@@ -48,22 +59,27 @@ class EventLog:
         self._tool_calls = 0
 
     def add(self, event_type: str, category: str, content: Any, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+        metadata = dict(metadata or {})
+        if isinstance(content, dict):
+            # Serialization markers the database store adds.
+            metadata |= {"content_is_json": True, "content_is_dict": True}
         event = {
             "thread_id": self.thread_id,
             "run_id": self.run_id,
+            "user_id": USER_ID,
             "seq": len(self.events) + 1,
             "event_type": event_type,
             "category": category,
             "content": content,
-            "metadata": metadata or {},
+            "metadata": metadata,
             "created_at": CLOCK,
         }
         self.events.append(event)
         return event
 
     def start(self, prompt: str) -> None:
-        self.add("run.start", "trace", {"chain": "LangGraph"})
-        self.add("llm.human.input", "message", {"type": "human", "content": prompt})
+        self.add("run.start", "trace", {"chain": "unknown"}, {"caller": "lead_agent"})
+        self.add("llm.human.input", "message", {"type": "human", "content": prompt}, {"caller": "lead_agent"})
 
     def ai(
         self,
@@ -83,16 +99,23 @@ class EventLog:
             self._tool_calls += 1
             calls.append({"name": call["name"], "args": call.get("args", {}), "id": call.get("id") or f"call_{self._tool_calls}", "type": "tool_call"})
         self._llm_calls += 1
-        usage = {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "total_tokens": input_tokens + output_tokens,
-            "input_token_details": {"cache_read": cache_read},
-        }
+        usage: dict[str, Any] = {"input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens}
+        if cache_read:
+            usage["input_token_details"] = {"cache_read": cache_read}
         self.add(
             "llm.ai.response",
             "message",
-            {"type": "ai", "content": text, "tool_calls": calls, "additional_kwargs": {}, "response_metadata": {}},
+            {
+                "type": "ai",
+                "id": f"ai_{self._llm_calls}",
+                "name": None,
+                "content": text,
+                "tool_calls": calls,
+                "invalid_tool_calls": [],
+                "additional_kwargs": {},
+                "response_metadata": {},
+                "usage_metadata": usage,
+            },
             {
                 "caller": caller,
                 "caller_category": "lead_agent" if caller == "lead_agent" else "middleware",
@@ -102,27 +125,37 @@ class EventLog:
                 "total_tokens": input_tokens + output_tokens,
                 "latency_ms": latency_ms,
                 "llm_call_index": self._llm_calls,
+                "provider": "synthetic",
                 "model": self.model,
-                "stop_reason": stop_reason or ("tool_use" if calls else "end_turn"),
+                # Provider vocabulary; do not branch on it.
+                "stop_reason": stop_reason or ("tool_calls" if calls else "stop"),
                 "status": "ok",
             },
         )
         return [call["id"] for call in calls]
 
-    def tool_result(self, tool_call_id: str, name: str, content: str = "OK", *, error_type: str | None = None) -> None:
-        meta: dict[str, Any] = {"status": "error" if error_type else "success", "source": "exception" if error_type else "tool_return"}
-        if error_type:
-            meta |= {"error_type": error_type, "recoverable_by_model": True, "recommended_next_action": "try_alternative"}
+    def tool_result(self, tool_call_id: str, name: str | None, content: str = "OK", *, error_type: str | None = None, stamped: bool = True) -> None:
+        """Add one tool result. ``stamped=False`` leaves out ``deerflow_tool_meta``."""
+        meta = {
+            "status": "error" if error_type else "success",
+            "error_type": error_type,
+            "recoverable_by_model": True,
+            "recommended_next_action": "try_alternative" if error_type else "continue",
+            "source": "exception" if error_type else "tool_return",
+        }
         self.add(
             "llm.tool.result",
             "message",
             {
                 "type": "tool",
+                "id": f"tool_{tool_call_id}",
                 "name": name,
                 "content": content,
                 "tool_call_id": tool_call_id,
+                "artifact": None,
                 "status": "error" if error_type else "success",
-                "additional_kwargs": {"deerflow_tool_meta": meta},
+                "additional_kwargs": {"deerflow_tool_meta": meta} if stamped or error_type else {},
+                "response_metadata": {},
             },
         )
 
@@ -132,14 +165,39 @@ class EventLog:
     def middleware(self, tag: str, *, name: str, action: str, hook: str = "after_model", changes: dict[str, Any] | None = None) -> None:
         self.add(f"middleware:{tag}", "middleware", {"name": name, "hook": hook, "action": action, "changes": changes or {}})
 
-    def finish(self, *, status: str = "success", delivered: list[str] | None = None, error: str | None = None) -> None:
-        """Close the run. ``delivered`` holds user-data paths such as ``outputs/a.json``."""
+    def finish(self, *, status: str = "success", delivered: list[str] | None = None, produced: list[str] | None = None, error: str | None = None) -> None:
+        """Close the run.
+
+        ``delivered`` holds the user-data paths the agent presented, such as
+        ``outputs/a.json``. ``produced`` holds the output files the run wrote and
+        defaults to ``delivered``; pass it to model a file that was written and
+        never presented.
+        """
         if error is not None:
             self.add("run.error", "error", error)
         else:
             self.add("run.end", "outputs", {"messages": []}, {"status": "success"})
-        paths = [f"{VIRTUAL_USER_DATA}/{path}" for path in delivered or []]
-        self.add("run.delivery", "outputs", {"presented": len(paths), "paths": paths, "by_tool": {"present_files": paths} if paths else {}})
+        presented = [f"{VIRTUAL_USER_DATA}/{path}" for path in delivered or []]
+        written = [f"{VIRTUAL_USER_DATA}/{path}" for path in (delivered if produced is None else produced) or []]
+        content: dict[str, Any] = {"presented": len(presented), "paths": presented, "by_tool": {"present_files": presented} if presented else {}}
+        if written:
+            self.add(
+                "workspace_changes",
+                "workspace",
+                f"{len(written)} file changed +{len(written)} -0",
+                {"workspace_changes": {"version": 1, "files": [{"path": path, "root": "outputs", "status": "created"} for path in written]}},
+            )
+            matched = [path for path in written if path in presented]
+            content |= {
+                "verification": {"source": "outputs_changed", "requirement": "verified_presentation_matches_produced_output"},
+                "produced_paths": written,
+                "presented_paths": presented,
+                "matched_paths": matched,
+                "stage": "presented" if matched else ("mismatched" if presented else "not_started"),
+                "satisfied": bool(matched),
+                "enforcement": "advisory",
+            }
+        self.add("run.delivery", "outputs", content)
         self.add("run.terminal", "trace", {"status": status}, {"protocol_version": 1, "recovered": False})
 
 
@@ -149,16 +207,16 @@ def delivery_events(prompt: str, delivered: list[str], *, model: str = MODEL_NAM
     log.start(prompt)
     for path in delivered:
         (call_id,) = log.ai(tool_calls=[{"name": "write_file", "args": {"path": f"{VIRTUAL_USER_DATA}/{path}"}}])
-        log.tool_result(call_id, "write_file")
+        log.tool_result(call_id, "write_file", stamped=False)
     if delivered:
         (call_id,) = log.ai(tool_calls=[{"name": "present_files", "args": {"filepaths": [f"{VIRTUAL_USER_DATA}/{path}" for path in delivered]}}], cache_read=800)
-        log.tool_result(call_id, "present_files", "Successfully presented files")
+        log.tool_result(call_id, None, "Successfully presented files", stamped=False)
     log.ai("Done.", cache_read=800)
     log.finish(delivered=delivered)
     return log.events
 
 
-def run_record(events: list[dict[str, Any]], *, status: str = "success", stop_reason: str | None = None, model: str = MODEL_NAME) -> dict[str, Any]:
+def run_record(events: list[dict[str, Any]], *, status: str = "success", stop_reason: str | None = None) -> dict[str, Any]:
     """A Gateway run record whose token totals agree with ``events``."""
     responses = [event for event in events if event["event_type"] == "llm.ai.response"]
     input_tokens = sum(event["metadata"]["usage"]["input_tokens"] for event in responses)
@@ -182,7 +240,6 @@ def run_record(events: list[dict[str, Any]], *, status: str = "success", stop_re
         "middleware_tokens": 0,
         "message_count": sum(1 for event in events if event["category"] == "message"),
         "stop_reason": stop_reason,
-        "model_name": model,
     }
 
 
