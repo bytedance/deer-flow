@@ -59,6 +59,36 @@ fail the storage operation; retry after access recovers.
 Hand-edited DeerMem summaries and fact Markdown files may have a leading UTF-8
 BOM; reads accept it, while writes remain BOM-free UTF-8.
 
+DeerMem extracts with the default host model — the first entry in `models` —
+unless `memory.backend_config.model` supplies its own client. That key takes a
+provider mapping with its own `model` field, not a catalog name; setting it to a
+scalar value such as `deepseek-chat` fails validation:
+
+```yaml
+memory:
+  backend_config:
+    model:
+      provider: openai
+      model: deepseek-chat
+      base_url: https://api.deepseek.com/v1
+      api_key: $DEEPSEEK_API_KEY
+```
+
+The restart-free recovery below applies to the default host model only. A
+Gateway that started without a usable one needs no restart: adding the first
+model in Settings > Models resumes extraction on a later memory operation, and
+so does repairing an entry that does not build — for example a missing provider
+package or an invalid `use`. Each model set carries its own 60-second cooldown,
+which starts when a failed attempt finishes: that set is not retried before the
+window expires, even after the catalog switches to another failing set and back,
+while a lookup already building when the failure is recorded can still make its
+own attempt. Once a client is installed, the Gateway keeps it for its lifetime,
+so editing that entry or rotating its credential still needs a Gateway restart.
+An explicit `model` is never replaced by the host fallback: if it fails to build,
+extraction stays off until the mapping is fixed and the Gateway restarted. Until
+a model is available, extraction writes nothing and each attempt logs
+`no LLM is configured`.
+
 Gateway shutdown drains memory updates before closing the backend, even when
 shutdown is cancelled. Config reload failures are logged without aborting runtime
 teardown. For Kubernetes, budget `terminationGracePeriodSeconds` for all shutdown
