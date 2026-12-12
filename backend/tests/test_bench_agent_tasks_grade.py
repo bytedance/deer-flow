@@ -15,11 +15,13 @@ from scripts.benchmark.agent_tasks.bundle import (
     GRADES_FILE,
     REPORT_JSON_FILE,
     REPORT_MD_FILE,
+    GradeRecord,
     TrialBundle,
     TrialError,
     read_grades,
     read_json,
     write_json,
+    write_jsonl,
 )
 from scripts.benchmark.agent_tasks.checks import grade_output, run_check, validate_check_spec, validate_task
 from scripts.benchmark.agent_tasks.metrics import extract_metrics
@@ -866,6 +868,206 @@ def test_real_run_quirks_unstamped_tool_results_none_name_missing_terminal_and_p
     # File itself was valid, so parses and totals still pass.
     assert next(c for c in trt.checks if c.id == "parses").passed is True
     assert next(c for c in trt.checks if c.id == "totals").passed is True
+
+
+def test_triage_does_not_block_on_bare_numbers_loose_words_or_tool_result_text(tmp_path: Path):
+    out = tmp_path / "out"
+
+    # 1. Reproduction from Review 1: bare 500 inside a ValueError must be behavior (not blocked).
+    val_err_log = synthetic.EventLog()
+    val_err_log.start("summarize")
+    val_err_log.ai("oops")
+    val_err_log.finish(status="error", error="ValueError: expected 500 rows but found 12")
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=1,
+        events=val_err_log.events,
+        runs=[synthetic.run_record(val_err_log.events, status="error")],
+    )
+
+    # 2. Loose words without provider exception or HTTP status context -> behavior.
+    loose_log = synthetic.EventLog()
+    loose_log.start("summarize")
+    loose_log.ai("oops")
+    loose_log.finish(status="error", error="RuntimeError: unauthorized server error in user script")
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=2,
+        events=loose_log.events,
+        runs=[synthetic.run_record(loose_log.events, status="error")],
+    )
+
+    # 3. Tool result text containing 503 (or HTTP 503) must never block the trial.
+    tool_503_log = synthetic.EventLog()
+    tool_503_log.start("summarize")
+    (c1,) = tool_503_log.ai(tool_calls=[{"name": "read_file", "args": {"path": "/mnt/user-data/uploads/sales.csv"}}])
+    tool_503_log.tool_result(c1, "read_file", "Error: upstream returned HTTP 503 Service Unavailable", error_type="transient")
+    tool_503_log.ai("Could not read file.")
+    tool_503_log.finish(status="error", error="RuntimeError: agent stopped after tool failure")
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=3,
+        events=tool_503_log.events,
+        runs=[synthetic.run_record(tool_503_log.events, status="error")],
+    )
+
+    # 4. Leading provider exception with HTTP error code -> blocked.
+    rl_log = synthetic.EventLog()
+    rl_log.start("summarize")
+    rl_log.finish(status="error", error="RateLimitError: Error code: 429")
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="treatment",
+        rep=1,
+        events=rl_log.events,
+        runs=[synthetic.run_record(rl_log.events, status="error")],
+    )
+
+    # 5. Explicit HTTP context next to status code -> blocked.
+    http_log = synthetic.EventLog()
+    http_log.start("summarize")
+    http_log.finish(status="error", error="Upstream call failed with HTTP 503")
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="treatment",
+        rep=2,
+        events=http_log.events,
+        runs=[synthetic.run_record(http_log.events, status="error")],
+    )
+
+    grades = grade_output(out)
+    by_key = {(g.arm, g.rep): g for g in grades}
+
+    for rep in (1, 2, 3):
+        assert by_key[("control", rep)].triage == "behavior"
+        assert by_key[("control", rep)].passed is False
+        assert "provider_error" not in by_key[("control", rep)].flags
+
+    assert by_key[("treatment", 1)].triage == "blocked"
+    assert by_key[("treatment", 1)].passed is None
+    assert "rate_limited" in by_key[("treatment", 1)].flags
+
+    assert by_key[("treatment", 2)].triage == "blocked"
+    assert by_key[("treatment", 2)].passed is None
+    assert "server_error" in by_key[("treatment", 2)].flags
+
+
+def test_safety_capped_is_triaged_as_behavior_with_flag_and_counts_in_pass_rate(tmp_path: Path):
+    out = tmp_path / "out"
+    log = synthetic.EventLog()
+    log.start("summarize")
+    log.ai("Refused.")
+    log.finish(delivered=[])
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=1,
+        events=log.events,
+        runs=[synthetic.run_record(log.events, status="success", stop_reason="safety_capped")],
+    )
+
+    grades = grade_output(out)
+    assert len(grades) == 1
+    grade = grades[0]
+    assert grade.triage == "behavior"
+    assert grade.passed is False
+    assert "safety_capped" in grade.flags
+
+    report = build_report(out)
+    assert report["arms"]["control"]["included"] == 1
+    assert report["arms"]["control"]["triage"]["behavior"] == 1
+    assert report["arms"]["control"]["pass_rate"] == 0.0
+
+
+def test_report_excludes_identical_assembly_pairs_and_copes_with_missing_trials_dir(tmp_path: Path):
+    out = tmp_path / "with_trials"
+    valid_summary = '{"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400}'
+    ev_pass = synthetic.delivery_events("summarize", ["outputs/summary.json"])
+    ev_fail = synthetic.delivery_events("summarize", [])
+
+    # Rep 1: identical non-null fingerprints -> excluded with reason identical_assembly.
+    for arm in ("control", "treatment"):
+        synthetic.write_trial(
+            out,
+            task_id="deliver-csv-summary",
+            arm=arm,
+            rep=1,
+            events=ev_pass,
+            files={"outputs/summary.json": valid_summary},
+            fingerprint="same-agent-fingerprint",
+        )
+
+    # Rep 2: distinct default fingerprints -> included pair (treatment-only win).
+    synthetic.write_trial(out, task_id="deliver-csv-summary", arm="control", rep=2, events=ev_fail)
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="treatment",
+        rep=2,
+        events=ev_pass,
+        files={"outputs/summary.json": valid_summary},
+    )
+
+    # Rep 3: null fingerprints on both sides -> NOT a match, included pair (both pass).
+    for arm in ("control", "treatment"):
+        synthetic.write_trial(
+            out,
+            task_id="deliver-csv-summary",
+            arm=arm,
+            rep=3,
+            events=ev_pass,
+            files={"outputs/summary.json": valid_summary},
+            fingerprint=None,
+        )
+
+    grade_output(out)
+    report = build_report(out)
+    paired = report["paired"]
+    assert paired["pairs"] == 2
+    assert paired["control_passes"] == 1
+    assert paired["treatment_passes"] == 2
+    assert paired["pass_rate_delta_pp"] == pytest.approx(50.0)
+    assert paired["excluded_pairs"] == [
+        {
+            "task_id": "deliver-csv-summary",
+            "rep": 1,
+            "control_triage": "behavior",
+            "treatment_triage": "behavior",
+            "reason": "identical_assembly",
+        }
+    ]
+    assert paired["identical_assembly_pairs"] == [
+        {
+            "task_id": "deliver-csv-summary",
+            "rep": 1,
+            "assembly_fingerprint": "same-agent-fingerprint",
+        }
+    ]
+    assert any("1 pair(s)" in caveat and "identical_assembly" in caveat for caveat in report["caveats"])
+
+    # Output directory with grades.jsonl only and no trials/ directory.
+    grades_only = tmp_path / "grades_only"
+    write_jsonl(
+        grades_only / GRADES_FILE,
+        [
+            GradeRecord(experiment="demo", task_id="t", arm="control", rep=1, triage="behavior", passed=False),
+            GradeRecord(experiment="demo", task_id="t", arm="treatment", rep=1, triage="behavior", passed=True),
+        ],
+    )
+    no_trials_report = build_report(grades_only)
+    assert no_trials_report["paired"]["pairs"] == 1
+    assert no_trials_report["paired"]["excluded_pairs"] == []
+    assert no_trials_report["paired"]["identical_assembly_pairs"] == []
+    assert no_trials_report["paired"]["pass_rate_delta_pp"] == pytest.approx(100.0)
 
 
 def test_cli_validate_tasks_succeeds_for_committed_tasks():
