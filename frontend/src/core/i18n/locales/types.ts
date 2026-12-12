@@ -713,8 +713,25 @@ export interface Translations {
     demoChats: string;
     agents: string;
     scheduledTasks: string;
-    agentsDisabledTooltip: string;
+    featureDisabledTooltip: string;
     channels: string;
+    more: string;
+    customize: string;
+    customizeDescription: string;
+    menuGroup: string;
+    moreGroup: string;
+    dragToReorder: (name: string) => string;
+    moveToMore: (name: string) => string;
+    moveToMenu: (name: string) => string;
+    pinnedHint: string;
+    emptyMoreGroup: string;
+    dragInstructions: string;
+    dragRoleDescription: string;
+    dragAnnounceStart: (name: string) => string;
+    dragAnnounceOver: (name: string, target: string | null) => string;
+    dragAnnounceEnd: (name: string, group: string | null) => string;
+    dragAnnounceEndInPlace: (name: string) => string;
+    dragAnnounceCancel: (name: string) => string;
   };
   // Sidebar projects section
   projects: {

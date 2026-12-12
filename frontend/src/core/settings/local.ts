@@ -3,11 +3,20 @@ import type { ReasoningEffortValue } from "@/core/models/reasoning";
 import type { TokenUsageInlineMode } from "../messages/usage-model";
 import type { AgentThreadContext } from "../threads";
 
+import {
+  NAV_LAYOUT_COOKIE,
+  createDefaultNavLayout,
+  encodeNavLayoutCookie,
+  parseNavLayout,
+  type NavLayout,
+} from "./nav-layout";
+
 export const DEFAULT_LOCAL_SETTINGS: LocalSettings = {
   notification: {
     enabled: true,
   },
   projectsDisplayMode: "flat",
+  navLayout: createDefaultNavLayout(),
   tokenUsage: {
     headerTotal: true,
     inlineMode: "per_turn",
@@ -70,6 +79,7 @@ export interface LocalSettings {
     enabled: boolean;
   };
   projectsDisplayMode: "flat" | "grouped";
+  navLayout: NavLayout;
   tokenUsage: {
     headerTotal: boolean;
     inlineMode: TokenUsageInlineMode;
@@ -108,6 +118,7 @@ function mergeLocalSettings(settings?: Partial<LocalSettings>): LocalSettings {
     projectsDisplayMode:
       settings?.projectsDisplayMode ??
       DEFAULT_LOCAL_SETTINGS.projectsDisplayMode,
+    navLayout: parseNavLayout(settings?.navLayout),
   };
 }
 
@@ -174,4 +185,26 @@ export function saveLocalSettings(settings: LocalSettings) {
     return;
   }
   safeLocalStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(settings));
+  saveNavLayoutCookie(settings.navLayout);
+}
+
+let lastNavLayoutCookie: string | undefined;
+
+/**
+ * Mirrors the layout into the cookie the workspace layout reads on the server.
+ * The write is skipped while the value is unchanged so unrelated settings
+ * saves (model, token usage) do not touch the cookie jar.
+ */
+export function saveNavLayoutCookie(layout: NavLayout) {
+  // Node tests stub `window` without a document, and the server never calls
+  // this; only the browser can write cookies.
+  if (!isBrowser() || typeof document === "undefined") {
+    return;
+  }
+  const value = encodeNavLayoutCookie(layout);
+  if (value === lastNavLayoutCookie) {
+    return;
+  }
+  lastNavLayoutCookie = value;
+  document.cookie = `${NAV_LAYOUT_COOKIE}=${value}; path=/; max-age=31536000; samesite=lax`;
 }

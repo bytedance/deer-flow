@@ -10,6 +10,10 @@ import { SettingsDialogHost } from "@/components/workspace/settings";
 import { WorkspaceSettingsDeepLink } from "@/components/workspace/workspace-settings-deep-link";
 import { WorkspaceSidebar } from "@/components/workspace/workspace-sidebar";
 import { ExtensionPageBootstrap } from "@/core/extensions/hooks";
+import {
+  NAV_LAYOUT_COOKIE,
+  parseNavLayoutCookie,
+} from "@/core/settings/nav-layout";
 import { UserPreferencesBoundary } from "@/core/settings/user-preferences-boundary";
 
 function parseSidebarOpenCookie(
@@ -31,13 +35,18 @@ export async function WorkspaceContent({
   const initialSidebarOpen = parseSidebarOpenCookie(
     cookieStore.get("sidebar_state")?.value,
   );
+  // The nav order is a client preference, but the cookie mirror lets the
+  // first paint use it instead of the shipped order.
+  const initialNavLayout = parseNavLayoutCookie(
+    cookieStore.get(NAV_LAYOUT_COOKIE)?.value,
+  );
 
   return (
     <QueryClientProvider>
       <UserPreferencesBoundary>
         <ExtensionPageBootstrap />
         <SidebarProvider className="h-screen" defaultOpen={initialSidebarOpen}>
-          <WorkspaceSidebar />
+          <WorkspaceSidebar initialNavLayout={initialNavLayout} />
           <SidebarInset className="min-w-0">
             <GatewayOfflineBanner gatewayUnavailable={gatewayUnavailable} />
             <ModelLoadErrorBanner gatewayUnavailable={gatewayUnavailable} />
