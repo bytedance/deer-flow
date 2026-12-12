@@ -22,7 +22,9 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from support.symlinks import symlink_or_skip
 
+from scripts.benchmark.agent_tasks import plan as plan_module
 from scripts.benchmark.agent_tasks import scripted_model
 from scripts.benchmark.agent_tasks import trial as trial_module
 from scripts.benchmark.agent_tasks.bundle import (
@@ -46,7 +48,7 @@ from scripts.benchmark.agent_tasks.plan import BY_TASK_FILE, PlanRefused, check_
 from scripts.benchmark.agent_tasks.report import build_report
 from scripts.benchmark.agent_tasks.scripted_model import ID_PREFIX, SCRIPT_ENV, ScriptedChatModel, ScriptedProviderError, ScriptError, load_script
 from scripts.benchmark.agent_tasks.spec import Budget, ExperimentSpec, load_experiment, load_task, load_tasks, resolve_experiment
-from scripts.benchmark.agent_tasks.trial import ASSEMBLY_FILE, FAULT_ENV, run_experiment, run_trial, schedule
+from scripts.benchmark.agent_tasks.trial import ASSEMBLY_FILE, BUDGET_FROM_RUN_ENV, FAULT_ENV, run_experiment, run_trial, schedule
 
 pytestmark = pytest.mark.benchmark
 
@@ -144,8 +146,10 @@ def test_baseline_names_validate_against_app_config(tmp_path: Path):
 
     config = AppConfig.model_validate(trial_config(_spec(), load_tasks(["deliver-csv-summary"])[0], _spec().arms["control"], tmp_path))
 
-    assert config.run_events.backend == "db"
+    assert config.run_events.backend == "db" and config.run_events.track_token_usage is True
     assert config.memory.enabled is False and config.title.enabled is False
+    assert config.memory.backend_config == {"token_counting": "char"}, "no tokenizer download at Gateway start"
+    assert (config.plugins, config.acp_agents, config.voice_input, config.guardrails.enabled) == ([], {}, None, False)
     assert config.sandbox.use == "deerflow.sandbox.local:LocalSandboxProvider"
     assert sorted(tool.name for tool in config.tools) == ["glob", "grep", "ls", "read_file", "str_replace", "write_file"]
     assert config.skills.path == str(tmp_path / "skills")
@@ -401,7 +405,7 @@ def test_trial_environment_is_an_allowlist_plus_the_config_references(tmp_path: 
         "PYTHONPATH": "/host/site",
         "SOME_FUTURE_DEERFLOW_SWITCH": "on",
     }
-    for key, value in {**hostile, "OPENAI_API_KEY": "sk-from-env", "HTTPS_PROXY": "http://proxy:1", "PATH": "/usr/bin"}.items():
+    for key, value in {**hostile, "OPENAI_API_KEY": "sk-from-env", "HTTPS_PROXY": "http://proxy:1", "PATH": "/usr/bin", "TMPDIR": "/host/tmp"}.items():
         monkeypatch.setenv(key, value)
     config = trial_config(_spec(model={"name": "gpt", "use": "x:y", "api_key": "$OPENAI_API_KEY", "base_url": "$OPENAI_BASE_URL"}), load_tasks(["deliver-csv-summary"])[0], _spec().arms["control"], tmp_path / "home")
     paths = prepare_home(tmp_path / "home", config)
@@ -414,8 +418,220 @@ def test_trial_environment_is_an_allowlist_plus_the_config_references(tmp_path: 
     assert env["HTTPS_PROXY"] == "http://proxy:1" and env["PATH"] == "/usr/bin"
     assert env["DEER_FLOW_CONFIG_PATH"] == str(paths["config"]) and env["DEERMEM_DATA_DIR"] == str(paths["deermem"])
     assert env["PYTHONPATH"] == str(trial_module.BACKEND_DIR)
-    own = {"HOME", "DEER_FLOW_HOME", "DEER_FLOW_PROJECT_ROOT", "DEER_FLOW_CONFIG_PATH", "DEER_FLOW_EXTENSIONS_CONFIG_PATH", "DEER_FLOW_ENV_FILE", "DEERMEM_DATA_DIR", "PYTHONPATH", "PYTHONUNBUFFERED"}
+    assert env["TMPDIR"] == env["TMP"] == env["TEMP"] == str(paths["tmp"]), "a library cache in the temporary directory is the trial's own"
+    own = {"HOME", "DEER_FLOW_HOME", "DEER_FLOW_PROJECT_ROOT", "DEER_FLOW_CONFIG_PATH", "DEER_FLOW_EXTENSIONS_CONFIG_PATH", "DEER_FLOW_ENV_FILE", "DEERMEM_DATA_DIR", "PYTHONPATH", "PYTHONUNBUFFERED", "TMPDIR", "TMP", "TEMP"}
     assert set(env) <= INHERITED_ENV | own | {"OPENAI_API_KEY"}
+
+
+def _no_process(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Record any attempt to start a trial or assembly process instead of starting it."""
+    started: list[object] = []
+    monkeypatch.setattr(trial_module.subprocess, "Popen", lambda *a, **k: started.append(a))
+    monkeypatch.setattr(trial_module.subprocess, "run", lambda *a, **k: started.append(a))
+    return started
+
+
+def test_plan_refuses_patches_that_reach_runner_owned_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    started = _no_process(monkeypatch)
+    lever = TOOL_SEARCH_ARMS
+    owned = {
+        # F5: a store shared between trials.
+        "database": {"sqlite_dir": str(tmp_path / "shared")},
+        # F1, F9: the token totals vanish from one arm.
+        "run_events": {"track_token_usage": False},
+        # F2: DeerMem builds its own chat model outside models:.
+        "memory": {"enabled": True, "backend_config": {"model": {"provider": "openai", "model": "gpt-x"}}},
+        # Replacing the parent of a runner-owned path.
+        "skills": None,
+        "plugins": [{"use": "x:y"}],
+    }
+    spec = _spec(arms={"control": {"config": {**lever["control"]["config"], **owned}}, "treatment": lever["treatment"]})
+    task = load_task(_write_task(tmp_path / "tasks", "sandboxed", config={"sandbox": {"use": "other:Provider"}}))
+
+    with pytest.raises(PlanRefused) as refused:
+        plan_experiment(spec, [task], out=tmp_path / "out")
+
+    message = str(refused.value)
+    control = ("database.sqlite_dir", "run_events.track_token_usage", "memory.enabled", "memory.backend_config.model.provider", "skills", "plugins")
+    for path in (*(f"arms.control.config.{path}" for path in control), "tasks.sandboxed.config.sandbox.use"):
+        assert path in message
+    assert "runner-owned memory: a background model built outside models:" in message
+    assert started == [] and not (tmp_path / "out").exists()
+    # The merged config is checked too, for a caller that skips plan.
+    with pytest.raises(ValueError, match="changed runner-owned settings: database, run_events, sandbox, skills.path, memory, plugins"):
+        trial_config(spec, task, spec.arms["control"], tmp_path / "home")
+
+
+def test_plan_refuses_a_key_that_is_not_a_setting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    started = _no_process(monkeypatch)
+    # AppConfig keeps an unknown top-level key without complaint; a dotted key is one unknown key.
+    arms = {"control": {"config": {"tool_search": {"enabled": False}, "tool_search.enabled": True}}, "treatment": {"config": {"tool_search": {"enabled": True}, "tool_serach": {"x": 1}}}}
+
+    with pytest.raises(PlanRefused, match=r'not settings of config.yaml.*arms.control.config\["tool_search.enabled"\], arms.treatment.config.tool_serach'):
+        plan_experiment(_spec(arms=arms), load_tasks(["deliver-csv-summary"]))
+    assert started == []
+
+
+def test_lever_paths_are_tuples_of_keys():
+    # F1: a literal dotted key used to overwrite the nested setting it spells,
+    # so the nested difference below was invisible.
+    arms = {
+        "control": {"config": {"tool_search": {"enabled": False, "auto_promote_top_k": 1}, "tool_search.auto_promote_top_k": 2}},
+        "treatment": {"config": {"tool_search": {"enabled": True, "auto_promote_top_k": 2}, "tool_search.auto_promote_top_k": 2}},
+    }
+    with pytest.raises(PlanRefused, match=r"outside the declared lever 'tool_search.enabled': tool_search.auto_promote_top_k$"):
+        check_lever(_spec(arms=arms))
+    # A dotted key never counts as the lever it spells.
+    dotted = {"control": {"config": {"tool_search.enabled": False}}, "treatment": {"config": {"tool_search.enabled": True}}}
+    with pytest.raises(PlanRefused, match=r'outside the declared lever .*: \["tool_search.enabled"\]'):
+        check_lever(_spec(arms=dotted))
+
+
+def test_literal_secrets_follow_ancestry_headers_userinfo_and_reference_syntax():
+    found = literal_secrets(
+        {
+            "auth": {"basic": "plain"},
+            "api_keys": {"prod": "plain", "dev": ["plain"]},
+            "url": "https://token@example.invalid",
+            "api_key": "$",
+            "client_secret": "$1",
+            "X-Auth-Header": "plain",
+            "default_headers": {"X-Request-Source": "plain", "X-Ref": "$HEADER_VALUE"},
+            "prompt_cache_key": "abc",
+            "token_counting": "char",
+            "auth_type": "oauth",
+        }
+    )
+    assert [item.split(" ")[0] for item in found] == ["auth.basic", "api_keys.prod", "api_keys.dev[0]", "url", "api_key", "client_secret", "X-Auth-Header", "default_headers.X-Request-Source", "prompt_cache_key"]
+    assert "user info" in found[3]
+    # The refusal says how to proceed.
+    with pytest.raises(PlanRefused, match=r"prompt_cache_key; set a variable to the value and write \$NAME in its place"):
+        plan_module.check_credentials(_spec(model={**SCRIPTED, "prompt_cache_key": "abc"}), load_tasks(["deliver-csv-summary"]))
+
+
+def test_redaction_replaces_values_in_text_and_json_and_removes_binary_files(tmp_path: Path):
+    from scripts.benchmark.agent_tasks.config import check_redactable, redact, redact_text, redact_tree
+
+    values = {"CANARY_URL": 'https://u:CANARY"url@host', "CANARY_KEY": "CANARYKEY-123"}
+    assert redact_text('GET https://u:CANARY"url@host/v1 with CANARYKEY-123', values) == "GET $CANARY_URL/v1 with $CANARY_KEY"
+    assert redact({"a": ["x CANARYKEY-123"], "CANARYKEY-123": 1}, values) == {"a": ["x $CANARY_KEY"], "$CANARY_KEY": 1}
+    (tmp_path / "log.txt").write_text('error at https://u:CANARY"url@host\n', encoding="utf-8", newline="\n")
+    (tmp_path / "rec.json").write_text(json.dumps({"message": values["CANARY_URL"]}), encoding="utf-8", newline="\n")
+    (tmp_path / "db.sqlite").write_bytes(b"\xff\xfe\x00CANARYKEY-123\x00")
+    (tmp_path / "clean.txt").write_text("nothing", encoding="utf-8", newline="\n")
+
+    touched = redact_tree(tmp_path, values)
+
+    assert sorted(path.name for path in touched) == ["db.sqlite", "log.txt", "rec.json"]
+    assert (tmp_path / "log.txt").read_text(encoding="utf-8") == "error at $CANARY_URL\n"
+    assert json.loads((tmp_path / "rec.json").read_text(encoding="utf-8")) == {"message": "$CANARY_URL"}
+    assert not (tmp_path / "db.sqlite").exists()
+    # A value too short to find safely is refused, not replaced.
+    with pytest.raises(ValueError, match=r"\$SHORT are shorter than 8 characters"):
+        check_redactable({"SHORT": "gpt-5", "LONG": "long-enough"})
+
+
+def test_plan_refuses_a_referenced_value_too_short_to_redact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    started = _no_process(monkeypatch)
+    monkeypatch.setenv("AGENT_TASKS_SHORT_NAME", "s")
+
+    with pytest.raises(ValueError, match=r"AGENT_TASKS_SHORT_NAME are shorter than 8"):
+        plan_experiment(_spec(model={**SCRIPTED, "name": "$AGENT_TASKS_SHORT_NAME"}), load_tasks(["deliver-csv-summary"]), out=tmp_path / "out")
+    assert started == [] and not (tmp_path / "out").exists()
+
+
+def test_plan_and_run_refuse_two_tasks_with_one_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    started = _no_process(monkeypatch)
+    task = load_tasks(["deliver-csv-summary"])[0]
+
+    with pytest.raises(ValueError, match="more than once: deliver-csv-summary"):
+        plan_experiment(_spec(), [task, task])
+    with pytest.raises(ValueError, match="more than once: deliver-csv-summary"):
+        run_experiment(_spec(), [task, task], out=tmp_path / "out")
+    assert started == [] and not (tmp_path / "out").exists()
+
+
+def test_run_trial_refuses_a_trial_directory_that_holds_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    started = _no_process(monkeypatch)
+    task = load_tasks(["deliver-csv-summary"])[0]
+    directory = trial_dir(tmp_path, task.id, "control", 1)
+    directory.mkdir(parents=True)
+    (directory / "trial.json").write_text("{}", encoding="utf-8", newline="\n")
+
+    with pytest.raises(ValueError, match="already holds files"):
+        run_trial(_spec(), task, "control", 1, order=0, out=tmp_path, planned_fingerprint=None, script=None)
+    assert started == [] and (directory / "trial.json").read_text(encoding="utf-8") == "{}"
+
+
+def test_the_output_directory_is_claimed_when_it_is_checked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # F19: a second run that checks the directory while the first one assembles
+    # must find it taken, not empty.
+    out = tmp_path / "out"
+    second: list[BaseException] = []
+
+    def assemble(directory, config, context, *, text, timeout=300, redact_names=None):
+        try:
+            plan_experiment(load_experiment(resolve_experiment("smoke")), load_tasks(["deliver-csv-summary"]), out=out)
+        except PlanRefused as exc:
+            second.append(exc)
+        return {"fingerprint": str(directory), "descriptor": {}}
+
+    monkeypatch.setattr(trial_module, "assemble_in_subprocess", assemble)
+    plan_experiment(load_experiment(resolve_experiment("smoke")), load_tasks(["deliver-csv-summary"]), out=out)
+
+    assert second and all("not empty" in str(exc) for exc in second)
+    assert sorted(path.name for path in out.iterdir()) == [plan_module.OWNER_FILE, "arms", EXPERIMENT_FILE]
+
+    # Two runs that both saw the directory empty: the exclusive create lets only one through.
+    race = tmp_path / "race"
+    real_open = os.open
+
+    def other_run_claims_first(path, flags, mode=0o777):
+        if Path(path).name == plan_module.OWNER_FILE:
+            os.close(real_open(path, os.O_CREAT | os.O_WRONLY, 0o644))
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(plan_module.os, "open", other_run_claims_first)
+    with pytest.raises(PlanRefused, match="claimed by another run"):
+        plan_module.claim_output(race)
+
+
+def test_a_changed_task_stops_the_run_and_every_trial_plays_the_copied_script(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from scripts.benchmark.agent_tasks.bundle import TaskDigests
+
+    root = tmp_path / "tasks" / "copy"
+    shutil.copytree(load_tasks(["deliver-csv-summary"])[0].root, root, ignore=shutil.ignore_patterns("__pycache__"))
+    task = load_task(root)
+    scripts = tmp_path / "scripts"
+    script = _write_script(scripts, "copy", [[{"text": "planned"}]])
+    out = tmp_path / "out"
+
+    def plan(spec, tasks, *, out):
+        for arm in spec.arms:
+            (out / "arms" / arm).mkdir(parents=True)
+            (out / "arms" / arm / BY_TASK_FILE).write_text(json.dumps({task.id: arm}), encoding="utf-8", newline="\n")
+        return SimpleNamespace(tasks={item.id: TaskDigests(input=plan_module.task_input_digest(item), grader="g") for item in tasks})
+
+    played: list[tuple[Path, str]] = []
+
+    def trial(spec, task, arm, rep, *, script, **kwargs):
+        played.append((script, script.read_text(encoding="utf-8")))
+        # Between the arms, the task's upload and its script change on disk.
+        (root / "seed" / "uploads" / "sales.csv").write_text("region,amount\nnorth,1\n", encoding="utf-8", newline="\n")
+        script_file = scripts / "copy.yaml"
+        script_file.write_text(yaml.safe_dump({"turns": [[{"text": "edited"}]]}), encoding="utf-8", newline="\n")
+        return SimpleNamespace(task_id=task.id, arm=arm, rep=rep, assembly_fingerprint=arm)
+
+    monkeypatch.setattr(plan_module, "plan_claimed", plan)
+    monkeypatch.setattr(trial_module, "run_trial", trial)
+
+    with pytest.raises(ValueError, match="task copy changed during the run"):
+        run_experiment(_spec(), [task], out=out, scripts_dir=scripts)
+
+    assert len(played) == 1, "the second arm must not run on changed input"
+    ((path, text),) = played
+    assert path == out / trial_module.RUN_SCRIPTS_DIR / "copy.yaml" and "planned" in text
+    assert script.read_text(encoding="utf-8") != (out / trial_module.RUN_SCRIPTS_DIR / "copy.yaml").read_text(encoding="utf-8")
 
 
 # --------------------------------------------------------------------------
@@ -553,20 +769,44 @@ def test_a_later_turn_waits_for_the_previous_run_to_finish_finalizing(tmp_path: 
     gateway = _FakeGateway([["success"], ["success"]])
     progress = trial_module._Progress(tmp_path)
     progress.thread_id = "t"
-    assert trial_module._start_turn(gateway, progress, "one", {}, later=False) == "r1"
+    far = 10**6
+    assert trial_module._start_turn(gateway, progress, "one", {}, later=False, deadline=far) == "r1"
 
     gateway.start_conflicts = 3
-    assert trial_module._start_turn(gateway, progress, "two", {}, later=True) == "r2"
+    assert trial_module._start_turn(gateway, progress, "two", {}, later=True, deadline=far) == "r2"
     assert clock.now == pytest.approx(3 * trial_module.POLL_SECONDS)
 
     # The first turn has no previous run, so its 409 is an error; a later turn gives up after the wait.
     gateway.start_conflicts = 1
     with pytest.raises(trial_module.GatewayHTTPError):
-        trial_module._start_turn(gateway, progress, "one", {}, later=False)
+        trial_module._start_turn(gateway, progress, "one", {}, later=False, deadline=far)
     gateway.start_conflicts = 10**6
     with pytest.raises(trial_module.GatewayHTTPError):
-        trial_module._start_turn(gateway, progress, "three", {}, later=True)
+        trial_module._start_turn(gateway, progress, "three", {}, later=True, deadline=far)
     assert clock.now >= trial_module.FINALIZING_WAIT_SECONDS
+
+
+def test_a_later_turn_never_starts_after_the_deadline(tmp_path: Path, clock: _Clock):
+    # F16: the finalizing retry used to run on its own 30-second clock and
+    # start turn 2 after the trial's deadline.
+    gateway = _FakeGateway([["success"], ["success"]])
+    real_start = gateway.start_run
+    starts: list[float] = []
+
+    def start_run(thread_id: str, text: str, context: dict) -> str:
+        if gateway.started:
+            raise trial_module.GatewayHTTPError(409, "Thread t is finalizing")
+        starts.append(clock.now)
+        return real_start(thread_id, text, context)
+
+    gateway.start_run = start_run
+
+    (status, error), progress = _turns(tmp_path, gateway, ["one", "two"], seconds=1)
+
+    assert status == "timeout" and error is not None and (error.phase, error.type) == ("run", "WallBudgetExceeded")
+    assert "waited for the previous run" in error.message
+    assert starts == [0.0] and progress.run_ids == ["r1"], "the evidence of the first turn is kept for collection"
+    assert clock.now == pytest.approx(1.0), "no wait runs past the deadline"
 
 
 def test_events_are_read_page_by_page(monkeypatch: pytest.MonkeyPatch):
@@ -649,10 +889,10 @@ def test_user_data_is_copied_without_following_symbolic_links(tmp_path: Path, ca
     (source / "outputs" / "nested").mkdir(parents=True)
     (source / "workspace").mkdir()
     (source / "outputs" / "real.json").write_text("{}", encoding="utf-8", newline="\n")
-    (source / "outputs" / "leak.txt").symlink_to(host)
-    (source / "outputs" / "inside.json").symlink_to(source / "outputs" / "real.json")
-    (source / "outputs" / "nested" / "dir-link").symlink_to(tmp_path)
-    (source / "uploads").symlink_to(tmp_path)
+    symlink_or_skip(source / "outputs" / "leak.txt", host)
+    symlink_or_skip(source / "outputs" / "inside.json", source / "outputs" / "real.json")
+    symlink_or_skip(source / "outputs" / "nested" / "dir-link", tmp_path, target_is_directory=True)
+    symlink_or_skip(source / "uploads", tmp_path, target_is_directory=True)
     target = tmp_path / "copy"
 
     trial_module._copy_user_data(source, target)
@@ -679,6 +919,112 @@ def test_the_trial_records_the_model_a_task_patch_selects(tmp_path: Path, monkey
     assert record.status == "harness_error" and record.error is not None and record.error.type == "TrialProcessExited"
     assert record.model_name == "other-scripted"
     assert read_json(trial_dir(tmp_path / "out", "patched", "control", 1) / trial_module.INPUT_FILE)["model_name"] == "other-scripted"
+
+
+def _child(monkeypatch: pytest.MonkeyPatch, code: str) -> None:
+    """Make the trial process a real Python process that runs ``code`` in the trial home."""
+    monkeypatch.setattr(trial_module, "_module_command", lambda *args: [sys.executable, "-c", code])
+
+
+def test_the_parent_leaves_a_record_when_the_process_cannot_start_or_tears_its_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    task = load_tasks(["deliver-csv-summary"])[0]
+
+    # F15: an executable that does not exist.
+    monkeypatch.setattr(trial_module, "_module_command", lambda *args: [str(tmp_path / "no-such-python")])
+    record = run_trial(_spec(), task, "control", 1, order=0, out=tmp_path / "a", planned_fingerprint=None, script=None)
+    assert record.status == "harness_error" and record.error is not None and (record.error.phase, record.error.type) == ("setup", "TrialNotStarted")
+    assert TrialBundle(trial_dir(tmp_path / "a", task.id, "control", 1)).record == record
+
+    # F15: a process that tears its progress file and dies.
+    _child(monkeypatch, 'from pathlib import Path\nPath("../progress.json").write_text("{")\nraise SystemExit(72)')
+    record = run_trial(_spec(), task, "control", 1, order=0, out=tmp_path / "b", planned_fingerprint=None, script=None)
+    assert record.status == "harness_error" and record.error is not None and (record.error.phase, record.error.type) == ("setup", "TrialProcessExited")
+    assert "exited with code 72" in record.error.message and "progress.json could not be read" in record.error.message
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX")
+def test_an_interrupt_while_the_progress_file_is_torn_still_leaves_a_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    task = load_tasks(["deliver-csv-summary"])[0]
+    _child(monkeypatch, 'import time\nfrom pathlib import Path\nPath("../progress.json").write_text("{")\nprint("torn", flush=True)\ntime.sleep(600)')
+    log = trial_dir(tmp_path, task.id, "control", 1) / "gateway.log"
+    _wait_for_log_then(monkeypatch, log, "torn", interrupt=True)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_trial(_spec(), task, "control", 1, order=0, out=tmp_path, planned_fingerprint=None, script=None)
+
+    record = TrialBundle(log.parent).record
+    assert record.status == "harness_error" and record.error is not None and (record.error.phase, record.error.type) == ("run", "Interrupted")
+
+
+def test_a_record_is_accepted_only_for_the_trial_the_parent_started(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from scripts.benchmark.agent_tasks.bundle import TrialRecord
+
+    task = load_tasks(["deliver-csv-summary"])[0]
+    clock = "2026-01-01T00:00:00+00:00"
+    own = TrialRecord(experiment="t", task_id=task.id, arm="control", rep=1, order=0, status="completed", interaction="interactive", model_name="scripted", budget=Budget(), started_at=clock, finished_at=clock, wall_seconds=1)
+
+    def child_writes(record: TrialRecord, code: int) -> str:
+        source = tmp_path / f"record-{record.arm}-{record.rep}-{code}.json"
+        source.write_text(record.model_dump_json(), encoding="utf-8", newline="\n")
+        return f"import shutil\nshutil.copy({str(source)!r}, '../trial.json')\nraise SystemExit({code})"
+
+    # F15: a record that names another trial is not this trial's evidence.
+    _child(monkeypatch, child_writes(own.model_copy(update={"arm": "treatment", "rep": 2}), 0))
+    record = run_trial(_spec(), task, "control", 1, order=0, out=tmp_path / "a", planned_fingerprint=None, script=None)
+    assert record.status == "harness_error" and record.error is not None and record.error.type == "TrialProcessExited"
+    assert "names another trial" in record.error.message and (record.arm, record.rep) == ("control", 1)
+
+    # A non-zero exit after an acceptable record: the record stands and the log keeps the code.
+    _child(monkeypatch, child_writes(own, 78))
+    record = run_trial(_spec(), task, "control", 1, order=0, out=tmp_path / "b", planned_fingerprint=None, script=None)
+    assert record == own
+    assert "exited with code 78 after writing trial.json" in _log(trial_dir(tmp_path / "b", task.id, "control", 1))
+
+
+def test_a_referenced_value_the_trial_process_prints_is_redacted_from_every_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from scripts.benchmark.agent_tasks.bundle import TrialRecord
+
+    task = load_tasks(["deliver-csv-summary"])[0]
+    canary = "https://user:CANARY-LOG-5b1e@provider.invalid/v1"
+    monkeypatch.setenv("AGENT_TASKS_CANARY_BASE", canary)
+    spec = _spec(model={**SCRIPTED, "base_url": "$AGENT_TASKS_CANARY_BASE"})
+    clock = "2026-01-01T00:00:00+00:00"
+    record = TrialRecord(experiment="t", task_id=task.id, arm="control", rep=1, order=0, status="harness_error", interaction="interactive", model_name="scripted", budget=Budget(), started_at=clock, finished_at=clock, wall_seconds=1)
+    template = tmp_path / "record.json"
+    template.write_text(record.model_dump_json(), encoding="utf-8", newline="\n")
+    # The trial process sees the resolved value, as a provider client does, and
+    # prints it to its log, its error message and a binary store, as a
+    # connection error can.
+    _child(
+        monkeypatch,
+        "import json, os\n"
+        "value = os.environ['AGENT_TASKS_CANARY_BASE']\n"
+        "print('connection error to', value, flush=True)\n"
+        f"record = json.loads(open({str(template)!r}).read())\n"
+        "record['error'] = {'phase': 'run', 'type': 'ConnectError', 'message': 'cannot reach ' + value}\n"
+        "open('../trial.json', 'w').write(json.dumps(record))\n"
+        "open('db/store.bin', 'wb').write(b'\\xff\\x00' + value.encode())\n",
+    )
+
+    result = run_trial(spec, task, "control", 1, order=0, out=tmp_path / "out", planned_fingerprint=None, script=None)
+
+    directory = trial_dir(tmp_path / "out", task.id, "control", 1)
+    assert result.error is not None and result.error.message == "cannot reach $AGENT_TASKS_CANARY_BASE"
+    assert "connection error to $AGENT_TASKS_CANARY_BASE" in _log(directory)
+    assert not (directory / trial_module.HOME_DIR / "db" / "store.bin").exists() and "removed home/db/store.bin" in _log(directory)
+    assert [path for path in (tmp_path / "out").rglob("*") if path.is_file() and b"CANARY-LOG" in path.read_bytes()] == []
+
+
+def test_wall_seconds_are_measured_on_the_monotonic_clock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    task = load_tasks(["deliver-csv-summary"])[0]
+    _child(monkeypatch, "raise SystemExit(3)")
+    # The wall clock jumps a day forward while the trial runs.
+    jumps = iter([1_000_000.0, 1_086_400.0])
+    monkeypatch.setattr(trial_module.time, "time", lambda: next(jumps, 1_086_400.0))
+
+    record = run_trial(_spec(), task, "control", 1, order=0, out=tmp_path, planned_fingerprint=None, script=None)
+
+    assert record.wall_seconds < 3_600
 
 
 def _script_file(tmp_path: Path, name: str, data: object) -> Path:
@@ -758,17 +1104,17 @@ def test_load_script_refuses_malformed_scripts(tmp_path: Path, data: object, ref
 # --------------------------------------------------------------------------
 
 
-def test_plan_cli_refuses_arms_that_assemble_to_the_same_agent(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
-    # Title generation is off in the baseline, so its word limit reaches no
-    # part of the assembled agent.
+def test_plan_cli_refuses_a_lever_the_descriptor_does_not_show(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    # The retry delay can decide a wall-budget outcome, and no part of the
+    # assembly descriptor shows it, so nothing can check that it took effect.
     experiment = tmp_path / "same.yaml"
     experiment.write_text(
         yaml.safe_dump(
             {
-                "declared_lever": "title.max_words",
+                "declared_lever": "llm_call.retry_base_delay_ms",
                 "model": SCRIPTED,
                 "tasks": ["deliver-csv-summary"],
-                "arms": {"control": {"config": {"title": {"max_words": 6}}}, "treatment": {"config": {"title": {"max_words": 7}}}},
+                "arms": {"control": {"config": {"llm_call": {"retry_base_delay_ms": 3000}}}, "treatment": {"config": {"llm_call": {"retry_base_delay_ms": 30000}}}},
             }
         ),
         encoding="utf-8",
@@ -777,7 +1123,8 @@ def test_plan_cli_refuses_arms_that_assemble_to_the_same_agent(tmp_path: Path, c
 
     assert cli_main(["plan", str(experiment), "--out", str(tmp_path / "out")]) == 2
 
-    assert "both arms assemble to the same agent" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "the same descriptor" in err and "cannot check that the declared lever 'llm_call.retry_base_delay_ms' took effect" in err
     assert not (tmp_path / "out" / EXPERIMENT_FILE).exists()
 
 
@@ -786,7 +1133,19 @@ def test_scripted_experiment_runs_both_arms_through_the_gateway_and_writes_the_c
     # trial and plan processes must not see them.
     for key, value in {"GATEWAY_WORKERS": "4", "PYTHON_DOTENV_DISABLED": "1", "LANGSMITH_TRACING": "true", "LANGSMITH_API_KEY": "ls-x", "ENVIRONMENT": "production"}.items():
         monkeypatch.setenv(key, value)
+    # A cold temporary directory and a proxy that refuses every connection: a
+    # tokenizer download at Gateway start would have to fail or leave a cache.
+    cold = tmp_path / "cold-tmp"
+    cold.mkdir()
+    for key, value in {"TMPDIR": str(cold), "HTTPS_PROXY": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9", "http_proxy": "http://127.0.0.1:9"}.items():
+        monkeypatch.setenv(key, value)
+    # Credentials given the documented way, as references. Their values must
+    # never reach a file under the output directory.
+    canaries = {"AGENT_TASKS_CANARY_AUTH": "Bearer CANARY-AUTH-1f3a", "AGENT_TASKS_CANARY_URL": "https://user:CANARY-URL-9c2e@scripted.invalid/v1", "AGENT_TASKS_CANARY_KEY": "CANARY-KEY-77d0"}
+    for key, value in canaries.items():
+        monkeypatch.setenv(key, value)
     spec = load_experiment(resolve_experiment("smoke"))
+    spec.model.update(default_headers={"Authorization": "$AGENT_TASKS_CANARY_AUTH"}, base_url="$AGENT_TASKS_CANARY_URL", api_key="$AGENT_TASKS_CANARY_KEY")
     # A second task whose own config patch drops tools, so each arm assembles
     # a different agent for it than for the first task. Its trials must be
     # checked against their own task's plan, not against arm.json.
@@ -795,9 +1154,11 @@ def test_scripted_experiment_runs_both_arms_through_the_gateway_and_writes_the_c
     scripts = tmp_path / "scripts"
     _write_script(scripts, "say-hello", [[{"text": "Hello."}]])
     (scripts / "deliver-csv-summary.yaml").write_bytes(trial_module.script_path(tasks[0], trial_module.SCRIPTS_DIR).read_bytes())
+    # A relative output path names the same place in the trial processes, which run in their own homes.
+    monkeypatch.chdir(tmp_path)
     out = tmp_path / "out"
 
-    records = run_experiment(spec, tasks, out=out, scripts_dir=scripts)
+    records = run_experiment(spec, tasks, out=Path("out"), scripts_dir=Path("scripts"))
 
     assert [(record.task_id, record.arm, record.order, record.status) for record in records] == [
         ("deliver-csv-summary", "control", 0, "completed"),
@@ -815,6 +1176,11 @@ def test_scripted_experiment_runs_both_arms_through_the_gateway_and_writes_the_c
         assert by_task[arm]["say-hello"] != arm_record.fingerprint, "the task patch must change the assembly"
     for record in records[2:]:
         assert record.assembly_fingerprint == by_task[record.arm]["say-hello"]
+    # The published fingerprint is the redacted descriptor's, computed by the one function plan and trial share.
+    for arm_record in arms.values():
+        assert trial_module.assembly_fingerprint(arm_record.descriptor) == arm_record.fingerprint
+        assert arm_record.descriptor["model_parameters"]["base_url"] == "$AGENT_TASKS_CANARY_URL"
+        assert arm_record.descriptor["model_parameters"]["default_headers"] == {"Authorization": "$AGENT_TASKS_CANARY_AUTH"}
 
     bundles = {bundle.key.arm: bundle for bundle in iter_trials(out) if bundle.key.task_id == "deliver-csv-summary"}
     assert set(bundles) == {"control", "treatment"}
@@ -853,6 +1219,13 @@ def test_scripted_experiment_runs_both_arms_through_the_gateway_and_writes_the_c
         assert {"path": "outputs/summary.json", "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()} in manifest["files"]
         assert bundle.state is not None and bundle.state["values"]["messages"]
         assert bundle.gateway_log.stat().st_size > 0
+        # No tokenizer download: the warm-up is skipped, and the trial's own temporary directory holds no cache.
+        assert "token_counting='char'; tiktoken not used, skipping warm-up" in bundle.gateway_log.read_text(encoding="utf-8")
+        assert not list((bundle.directory / trial_module.HOME_DIR / "tmp").rglob("data-gym-cache"))
+    assert not list(cold.iterdir()), "the host's temporary directory is never used"
+    # No file the run left holds a resolved credential.
+    leaks = {path.relative_to(out).as_posix() for path in out.rglob("*") if path.is_file() for value in canaries.values() for form in (value, json.dumps(value)[1:-1]) if form.encode() in path.read_bytes()}
+    assert leaks == set()
 
     # The grader reads what the runner wrote: every trial had a fair attempt,
     # passes its checks, and its metrics are the ones the run recorded.
@@ -892,10 +1265,12 @@ def test_scripted_experiment_runs_both_arms_through_the_gateway_and_writes_the_c
 def test_wall_budget_cancels_the_run_and_still_writes_the_evidence(tmp_path: Path):
     task = load_task(_write_task(tmp_path / "tasks", "slow"))
     script = _write_script(tmp_path / "scripts", "slow", [[{"block": True}]])
-    spec = _spec(budget={"wall_seconds": 20})
+    spec = _spec(budget={"wall_seconds": 2})
 
-    record = run_trial(spec, task, "control", 1, order=0, out=tmp_path / "out", planned_fingerprint=None, script=script)
+    # The budget starts with the run phase, so process start-up cannot spend it.
+    record = run_trial(spec, task, "control", 1, order=0, out=tmp_path / "out", planned_fingerprint=None, script=script, extra_env={BUDGET_FROM_RUN_ENV: "1"})
 
+    assert f"{BUDGET_FROM_RUN_ENV} is set" in _log(trial_dir(tmp_path / "out", "slow", "control", 1))
     assert record.status == "timeout"
     assert record.error is not None and (record.error.phase, record.error.type) == ("run", "WallBudgetExceeded")
     bundle = TrialBundle(trial_dir(tmp_path / "out", "slow", "control", 1))
@@ -912,19 +1287,22 @@ def test_a_collect_failure_after_the_wall_budget_is_a_harness_error(tmp_path: Pa
     task = load_task(_write_task(tmp_path / "tasks", "slow"))
     script = _write_script(tmp_path / "scripts", "slow", [[{"block": True}]])
 
-    record = run_trial(_spec(budget={"wall_seconds": 10}), task, "control", 1, order=0, out=tmp_path / "out", planned_fingerprint=None, script=script, extra_env={FAULT_ENV: "collect:raise"})
+    record = run_trial(_spec(budget={"wall_seconds": 2}), task, "control", 1, order=0, out=tmp_path / "out", planned_fingerprint=None, script=script, extra_env={FAULT_ENV: "collect:raise", BUDGET_FROM_RUN_ENV: "1"})
 
-    assert "agent-tasks: injected fault collect:raise" in _log(trial_dir(tmp_path / "out", "slow", "control", 1))
+    log = _log(trial_dir(tmp_path / "out", "slow", "control", 1))
+    assert "agent-tasks: injected fault collect:raise" in log and f"{BUDGET_FROM_RUN_ENV} is set" in log
     assert record.status == "harness_error"
     assert record.error is not None and (record.error.phase, record.error.type) == ("collect", "RuntimeError")
     assert "after the wall budget was exceeded" in record.error.message and "was cancelled" in record.error.message
 
 
-def test_a_provider_failure_on_a_real_gateway_ends_the_run_in_error_with_the_fallback(tmp_path: Path):
+def test_a_provider_failure_on_a_real_gateway_ends_the_run_in_error_with_the_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     task = load_task(_write_task(tmp_path / "tasks", "unavailable", turns=["go"]))
     script = _write_script(tmp_path / "scripts", "unavailable", [[{"raise": {"status": 503, "message": "upstream unavailable"}}]])
+    # Relative paths: the trial process runs in its own home, so run_trial makes them absolute.
+    monkeypatch.chdir(tmp_path)
 
-    record = run_trial(_spec(), task, "control", 1, order=0, out=tmp_path / "out", planned_fingerprint=None, script=script)
+    record = run_trial(_spec(), task, "control", 1, order=0, out=Path("out"), planned_fingerprint=None, script=script.relative_to(tmp_path))
 
     assert (record.status, record.error) == ("completed", None)
     bundle = TrialBundle(trial_dir(tmp_path / "out", "unavailable", "control", 1))
