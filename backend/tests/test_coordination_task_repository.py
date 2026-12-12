@@ -5,6 +5,7 @@ import os
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from sqlalchemy import event, inspect, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -29,6 +31,7 @@ from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 from deerflow.persistence.user.im_notifications import DISABLED_BY_OWNER, ImNotificationPreferencesRepository
 
 _FEISHU_ORIGIN = {"provider": "feishu", "account_id": "ou_owner", "chat_id": "oc_private"}
+HEAD = "0067_coordination_parent_thread"
 
 
 @pytest_asyncio.fixture(params=["sqlite", "postgres"])
@@ -387,7 +390,13 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
     run_settings_revision = "0060_coordination_run_settings"
     scheduled_task_subagents_revision = "0063_scheduled_task_subagents"
     batch_item_retry_revision = "0065_batch_item_retry_generation"
-    revision = "0066_coord_task_list_index"
+    task_list_index_revision = "0066_coord_task_list_index"
+    script = ScriptDirectory.from_config(config)
+    assert script.get_current_head() == HEAD
+    assert bootstrap._get_head_revision() == HEAD
+    assert script.get_revision(HEAD).down_revision == task_list_index_revision
+    assert script.get_revision(task_list_index_revision).down_revision == batch_item_retry_revision
+    revision = HEAD
     await asyncio.to_thread(command.upgrade, config, "0055_thread_shares")
     await asyncio.to_thread(command.upgrade, config, previous)
     async with engine.begin() as conn:
@@ -400,7 +409,10 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
     repo = CoordinationTaskRepository(async_sessionmaker(engine))
     await asyncio.to_thread(command.upgrade, config, run_settings_revision)
     await asyncio.to_thread(command.upgrade, config, scheduled_task_subagents_revision)
-    await asyncio.to_thread(command.upgrade, config, revision)
+    await asyncio.to_thread(command.upgrade, config, batch_item_retry_revision)
+    await asyncio.to_thread(command.upgrade, config, task_list_index_revision)
+    await _assert_task_list_index(engine)
+    await asyncio.to_thread(command.upgrade, config, "head")
     await _assert_task_list_index(engine)
     async with engine.connect() as conn:
 
@@ -431,14 +443,21 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
     assert "mcp_agent_grants" in tables_before
     assert task_list_index.name in indexes_before
 
+    await asyncio.to_thread(command.downgrade, config, task_list_index_revision)
+    async with engine.connect() as conn:
+        columns_at_0066 = await conn.run_sync(lambda sync: {item["name"] for item in inspect(sync).get_columns("coord_tasks")})
+        indexes_at_0066 = await conn.run_sync(lambda sync: {index["name"] for index in inspect(sync).get_indexes("coord_tasks")})
+        assert columns_at_0066 == columns_before - {"parent_thread_id", "parent_run_id", "title", "wakeup_state"}
+        assert indexes_at_0066 == indexes_before - {"ix_coord_tasks_owner_parent_thread"}
+
     await asyncio.to_thread(command.downgrade, config, batch_item_retry_revision)
     async with engine.begin() as conn:
         tables_after = await conn.run_sync(lambda sync: set(inspect(sync).get_table_names()))
         columns_after = await conn.run_sync(lambda sync: {item["name"] for item in inspect(sync).get_columns("coord_tasks")})
         indexes_after = await conn.run_sync(lambda sync: {index["name"] for index in inspect(sync).get_indexes("coord_tasks")})
         assert tables_after == tables_before
-        assert columns_after == columns_before
-        assert indexes_after == indexes_before - {task_list_index.name}
+        assert columns_after == columns_at_0066
+        assert indexes_after == indexes_at_0066 - {task_list_index.name}
         assert "channel_origin" in columns_after
         batch_item_columns = await conn.run_sync(lambda sync: {column["name"] for column in inspect(sync).get_columns("subagent_batch_items")})
         assert "retry_generation" in batch_item_columns
@@ -446,8 +465,8 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
         assert "subagent_enabled" in scheduled_columns
         # Retry an upgrade interrupted after creating the index, before stamping.
         await conn.run_sync(task_list_index.create)
-    assert await repo.get("alice", configured["id"]) == configured
     await asyncio.to_thread(command.upgrade, config, revision)
+    assert await repo.get("alice", configured["id"]) == configured
     async with engine.begin() as conn:
         # Likewise, a downgrade can be interrupted after dropping the index.
         await conn.run_sync(task_list_index.drop)
@@ -460,6 +479,9 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
         columns = await conn.run_sync(lambda sync: {item["name"] for item in inspect(sync).get_columns("coord_tasks")})
         scheduled_columns = await conn.run_sync(lambda sync: {item["name"] for item in inspect(sync).get_columns("scheduled_tasks")})
         assert "channel_origin" not in columns
+        assert not {"parent_thread_id", "parent_run_id", "title", "wakeup_state"} & columns
+        indexes = await conn.run_sync(lambda sync: {item["name"] for item in inspect(sync).get_indexes("coord_tasks")})
+        assert "ix_coord_tasks_owner_parent_thread" not in indexes
         assert await conn.run_sync(lambda sync: inspect(sync).has_table("mcp_agent_grants"))
         assert "subagent_enabled" in scheduled_columns
         assert "coordinator" in columns
@@ -729,6 +751,171 @@ async def test_worker_admission_rechecks_grant_generation_and_session_version(da
 
 
 @pytest.mark.asyncio
+async def test_create_and_prepare_idempotently_commits_first_turn(repo):
+    from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, RUN_KEY_PREFIX
+    from deerflow.persistence.run import RunRepository
+
+    workers, runs = CoordinationWorkerRepository(repo._sessions), RunRepository(repo._sessions)
+    grant = {"id": "first-grant", "authority": {"source": "auth_disabled"}, "channel": None, "expires_at": await workers.now() + 3600}
+    fields = {"request_id": "atomic-dispatch", "objective": "Review", "parent_run_id": "first-parent"}
+    async with asyncio.TaskGroup() as group:
+        submissions = [group.create_task(workers.create_and_prepare("alice", "lead_agent", initial_grant=grant, **fields)) for _ in range(4)]
+    task, initial = submissions[0].result()
+    assert all(submission.result() == (task, initial) for submission in submissions)
+    worker, execution, project = initial
+    task_id = task["id"]
+    assert task["status"] == TaskStatus.RUNNING and task["parent_run_id"] == "first-parent"
+    assert (execution["turn"], execution["epoch"], execution["covered_seq"], execution["status"], project) == (1, 0, 0, "admitting", None)
+    assert execution["frozen_input"] == {"messages": [{"role": "user", "content": "Review"}]}
+    assert [row.id for row in await workers.recovery_page("")] == [task_id]
+
+    replay = {**fields, "parent_run_id": "replayed-parent"}
+    assert await workers.create_and_prepare("alice", "lead_agent", initial_grant={**grant, "id": "unused"}, **replay) == (task, initial)
+    assert (await workers.grant("alice", task_id))["id"] == grant["id"]
+    with pytest.raises(TaskConflict, match="different worker"):
+        await workers.create_and_prepare("alice", "different", initial_grant=grant, **replay)
+    with pytest.raises(TaskConflict, match="different task data"):
+        await workers.create_and_prepare("alice", "lead_agent", initial_grant=grant, **{**replay, "objective": "Different"})
+
+    await runs.create_thread_operation_atomic(
+        "admitted",
+        thread_id=worker["thread_id"],
+        user_id="alice",
+        owner_worker_id="gateway",
+        lease_expires_at=None,
+        idempotency_key=RUN_KEY_PREFIX + execution["id"],
+        metadata={RUN_GRANT_METADATA: grant["id"]},
+    )
+    assert await workers.create_and_prepare("alice", "lead_agent", initial_grant=grant, **replay) == (task, None)
+    assert await workers.create("alice", **replay) == task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("child", [False, True])
+async def test_create_and_prepare_replays_after_project_archive(repo, child):
+    from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, RUN_KEY_PREFIX
+    from deerflow.persistence.projects.sql import ProjectNotAssignableError, ProjectRepository
+    from deerflow.persistence.run import RunRepository
+
+    workers, runs = CoordinationWorkerRepository(repo._sessions), RunRepository(repo._sessions)
+    projects = ProjectRepository(repo._sessions)
+    project_id = (await projects.create(name="Region", user_id="alice"))["id"]
+    fields = {"request_id": "worker", "objective": "Review", "require_active_project": True}
+    if child:
+        parent = await repo.create("alice", request_id="root", objective="Parent", project_id=project_id)
+        await repo.start("alice", parent["id"], expected_revision=parent["revision"])
+        fields["parent_id"] = parent["id"]
+    else:
+        fields["project_id"] = project_id
+
+    grant = {"id": "grant", "authority": {"source": "auth_disabled"}, "channel": None, "expires_at": await workers.now() + 3600}
+    task, (worker, execution, project) = await workers.create_and_prepare("alice", "lead_agent", initial_grant=grant, **fields)
+    assert project == project_id
+    await runs.create_thread_operation_atomic(
+        "saved-run",
+        thread_id=worker["thread_id"],
+        user_id="alice",
+        owner_worker_id="gateway",
+        lease_expires_at=None,
+        idempotency_key=RUN_KEY_PREFIX + execution["id"],
+        metadata={RUN_GRANT_METADATA: grant["id"]},
+    )
+    view = await workers.view("alice", task["id"])
+    await projects.set_status(project_id, "archived", user_id="alice")
+
+    assert await workers.create_and_prepare("alice", "lead_agent", initial_grant=grant, **fields) == (task, None)
+    assert await workers.view("alice", task["id"]) == view
+    assert view["assignment"] == worker
+    assert view["execution"]["run_id"] == "saved-run"
+    with pytest.raises(ProjectNotAssignableError):
+        await workers.create_and_prepare("alice", "lead_agent", initial_grant=grant, **{**fields, "request_id": "new"})
+    with pytest.raises(ProjectNotAssignableError):
+        await workers.create_and_prepare("bob", "lead_agent", initial_grant=grant, request_id="worker", objective="Review", project_id=project_id, require_active_project=True)
+    with pytest.raises(TaskConflict, match="different worker"):
+        await workers.create_and_prepare("alice", "different", initial_grant=grant, **fields)
+    with pytest.raises(TaskConflict, match="different task data"):
+        await workers.create_and_prepare("alice", "lead_agent", initial_grant=grant, **{**fields, "objective": "Different"})
+
+
+@pytest.mark.asyncio
+async def test_create_detects_replay_committed_before_project_archive(repo, database, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from deerflow.persistence.coordination.model import CoordinationTaskRow
+    from deerflow.persistence.projects.sql import ProjectRepository
+
+    if database[1] == "sqlite":
+        pytest.skip("SQLite serializes these writers at BEGIN IMMEDIATE")
+
+    projects = ProjectRepository(repo._sessions)
+    project_id = (await projects.create(name="Region", user_id="alice"))["id"]
+    fields = {"request_id": "worker", "objective": "Review", "project_id": project_id, "require_active_project": True}
+    checked, resume = asyncio.Event(), asyncio.Event()
+    scalar = AsyncSession.scalar
+    replay = None
+
+    async def pause_at_missing_request(session, statement, *args, **kwargs):
+        result = await scalar(session, statement, *args, **kwargs)
+        if asyncio.current_task() is replay and not checked.is_set() and statement.column_descriptions[0]["entity"] is CoordinationTaskRow:
+            assert result is None
+            checked.set()
+            await resume.wait()
+        return result
+
+    monkeypatch.setattr(AsyncSession, "scalar", pause_at_missing_request)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        replay = group.create_task(repo.create("alice", **fields))
+        await checked.wait()
+        saved = await repo.create("alice", **fields)
+        await projects.set_status(project_id, "archived", user_id="alice")
+        resume.set()
+    assert replay.result() == saved
+
+
+@pytest.mark.asyncio
+async def test_create_and_prepare_refreshes_task_after_concurrent_cancellation(repo, database, monkeypatch):
+    if database[1] == "sqlite":
+        pytest.skip("SQLite serializes these writers at BEGIN IMMEDIATE")
+
+    workers = CoordinationWorkerRepository(repo._sessions)
+    fields = {"request_id": "existing-task", "objective": "Review"}
+    task = await workers.create("alice", **fields)
+    grant = {"id": "grant", "authority": {"source": "auth_disabled"}, "channel": None, "expires_at": await workers.now() + 3600}
+    fetched, cancelled = asyncio.Event(), asyncio.Event()
+    create_locked = workers._create_locked
+
+    async def fetch_before_cancellation(*args, **kwargs):
+        row = await create_locked(*args, **kwargs)
+        fetched.set()
+        await cancelled.wait()
+        return row
+
+    monkeypatch.setattr(workers, "_create_locked", fetch_before_cancellation)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        retry = group.create_task(workers.create_and_prepare("alice", "lead_agent", initial_grant=grant, **fields))
+        await fetched.wait()
+        cancelling = await workers.request_cancel("alice", task["id"], expected_revision=task["revision"])
+        cancelled.set()
+    assert cancelling["status"] == TaskStatus.CANCELLING
+    assert retry.result() == (cancelling, None)
+    assert (await workers.view("alice", task["id"]))["assignment"] is None
+
+
+@pytest.mark.asyncio
+async def test_create_and_prepare_rolls_back_if_first_turn_cannot_start(repo):
+    from deerflow.persistence.coordination.model import CoordinationTaskRow
+
+    workers = CoordinationWorkerRepository(repo._sessions)
+    root = await workers.create("alice", request_id="root", objective="Review")
+    grant = {"id": "grant", "authority": {"source": "auth_disabled"}, "channel": None, "expires_at": await workers.now() + 3600}
+    with pytest.raises(TaskConflict, match="Parent task has not started"):
+        await workers.create_and_prepare("alice", "lead_agent", initial_grant=grant, request_id="child", objective="Test", parent_id=root["id"])
+    async with repo._sessions() as session:
+        assert list(await session.scalars(select(CoordinationTaskRow.id))) == [root["id"]]
+    assert await workers.get("alice", root["id"]) == root
+
+
+@pytest.mark.asyncio
 async def test_worker_grant_expiry_follows_the_database_clock(database, monkeypatch):
     """One Gateway mints a grant and any instance may revalidate it later.
 
@@ -776,3 +963,236 @@ async def test_worker_grant_expiry_follows_the_database_clock(database, monkeypa
             idempotency_key=RUN_KEY_PREFIX + expired_execution["id"],
             metadata={RUN_GRANT_METADATA: "expired"},
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("followup_before_settlement", [True, False])
+async def test_worker_clarification_is_an_input_turn_and_never_a_checkpoint_resume(database, followup_before_settlement):
+    from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX
+    from deerflow.persistence.run import RunRepository
+
+    engine, dialect, schema = database
+    await bootstrap.bootstrap_schema(engine, backend=dialect, postgres_schema=schema)
+    sessions = async_sessionmaker(engine)
+    workers, runs = CoordinationWorkerRepository(sessions), RunRepository(sessions)
+    task = await workers.create("alice", request_id="pause", objective="Clarify the objective")
+    task_id = task["id"]
+    assignment, first, _ = await workers.prepare("alice", task_id, "lead_agent")
+    await runs.create_thread_operation_atomic("first", thread_id=assignment["thread_id"], user_id="alice", owner_worker_id="gateway", lease_expires_at=None, idempotency_key=RUN_KEY_PREFIX + first["id"])
+    await runs.update_status("first", "success")
+
+    if followup_before_settlement:
+        await workers.append_input("alice", task_id, request_id="input:followup", content="Use the draft")
+    assert await workers.settle("alice", task_id, first["id"], "first", "waiting_for_input", [], result_text="Which version?", pause_kind="clarification")
+    view = await workers.view("alice", task_id)
+    assert view["task"]["status"] == TaskStatus.RUNNING
+    if followup_before_settlement:
+        assert view["execution"]["status"] == "superseded"
+    else:
+        assert view["execution"]["pause_kind"] == "clarification" and view["waiting_for_input"]
+        with pytest.raises(TaskConflict, match="no pending interrupt"):
+            await workers.resume("alice", task_id, key="invalid", value="Use the draft")
+        await workers.append_clarification("alice", task_id, request_id="resume:reply", content="Use the draft", execution_id=first["id"])
+        with pytest.raises(TaskConflict, match="no pending clarification"):
+            await workers.append_clarification("alice", task_id, request_id="resume:other", content="Use the final", execution_id=first["id"])
+
+    _, second, _ = await workers.prepare("alice", task_id)
+    assert second["turn"] == 2 and second["covered_seq"] == 1
+    assert second["frozen_input"] == {"messages": [{"role": "user", "content": "Use the draft"}]}
+
+
+@pytest.mark.asyncio
+async def test_task_list_is_project_scoped_and_hydrates_without_artifact_bytes(database):
+    from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX
+    from deerflow.persistence.projects.sql import ProjectRepository
+    from deerflow.persistence.run import RunRepository
+    from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
+
+    engine, dialect, schema = database
+    await bootstrap.bootstrap_schema(engine, backend=dialect, postgres_schema=schema)
+    sessions = async_sessionmaker(engine)
+    workers, runs, threads = CoordinationWorkerRepository(sessions), RunRepository(sessions), ThreadMetaRepository(sessions)
+    project = await ProjectRepository(sessions).create(name="Research", user_id="alice")
+    project_id = project["id"]
+    target = await workers.create("alice", request_id="target", objective="Summarize", project_id=project_id)
+    unassigned = await workers.create("alice", request_id="untagged", objective="Unassigned")
+    await workers.create("bob", request_id="foreign", objective="Hidden")
+    task_id = target["id"]
+    assignment, execution, _ = await workers.prepare("alice", task_id, "lead_agent")
+    await threads.create(assignment["thread_id"], project_id=project_id, user_id="alice")
+    await threads.create("coord-worker-user-chosen", project_id=project_id, user_id="alice")
+    await runs.create_thread_operation_atomic("target", thread_id=assignment["thread_id"], user_id="alice", owner_worker_id="gateway", lease_expires_at=None, idempotency_key=RUN_KEY_PREFIX + execution["id"])
+    await runs.update_status("target", "success")
+    result = "Result " * 150
+    assert await workers.settle("alice", task_id, execution["id"], "target", "success", [("report.txt", "digest", b"report")], result_text=result)
+
+    queries = []
+
+    def capture(_conn, _cursor, statement, *_args):
+        queries.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", capture)
+    try:
+        items, total = await workers.list_tasks("alice", limit=2)
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", capture)
+    assert total == 2
+    assert len(queries) == 5
+    assert all("coord_artifacts.content" not in sql and "coord_executions.frozen_input" not in sql and "coord_executions.resume_key" not in sql for sql in queries)
+    assert [item["task"]["id"] for item in items] == [task_id, unassigned["id"]]
+    assert items[0]["result_summary"] == result[:600] and items[0]["artifact_count"] == 1
+    assert items[0]["task"]["updated_at"].endswith("+00:00")
+    assert (await workers.view("alice", task_id))["result_summary"] == result
+    assert (await workers.list_tasks("alice", project_id=project_id, status=TaskStatus.SUCCEEDED))[1] == 1
+    assert (await workers.list_tasks("alice", project_id=project_id, offset=1)) == ([], 1)
+    assert (await workers.list_tasks("alice", project_id=None))[0][0]["task"]["id"] == unassigned["id"]
+    ordinary = await threads.search(project_id=project_id, exclude_managed_workers=True, user_id="alice", limit=1)
+    assert [thread["thread_id"] for thread in ordinary] == ["coord-worker-user-chosen"]
+    assert await threads.get(assignment["thread_id"], user_id="alice") is not None
+
+
+@pytest.mark.asyncio
+async def test_worker_reopens_with_new_inputs_and_retains_its_thread(repo):
+    workers = CoordinationWorkerRepository(repo._sessions)
+    first = await workers.create("alice", request_id="first", objective="Original request", parent_thread_id="parent", parent_run_id="run", title="Worker", wakeup_state={"thread_incarnation": "fixture"})
+    await workers.create("alice", request_id="second", objective="Other request", parent_thread_id="other")
+    tasks, total = await workers.list_tasks("alice", parent_thread_id="parent")
+    assert total == 1 and tasks[0]["task"] == first
+    assert "wakeup_state" not in first
+    assignment, initial, _ = await workers.prepare("alice", first["id"], "lead_agent")
+    await workers.settle("alice", first["id"], initial["id"], None, "admission_failed", [])
+    final = await workers.get("alice", first["id"])
+    assert final["status"] == TaskStatus.FAILED
+    assert await workers.wakeup_event("alice", first["id"], f"{initial['id']}:failed")
+    with pytest.raises(TaskConflict, match="closed"):
+        await workers.append_input("alice", first["id"], request_id="revision", content="Revise")
+    receipt = await workers.append_input("alice", first["id"], request_id="revision", content="Revise", allow_reopen=True)
+    assert await workers.append_input("alice", first["id"], request_id="revision", content="Revise", allow_reopen=True) == receipt
+    reopened = await workers.get("alice", first["id"])
+    assert reopened["revision"] == final["revision"] + 1
+    assert reopened["result_ref"] is None
+    worker, execution, _ = await workers.prepare("alice", first["id"])
+    assert worker == assignment
+    assert execution["turn"] == 2 and execution["epoch"] == initial["epoch"]
+    assert execution["frozen_input"] == {"messages": [{"role": "user", "content": "Revise"}]}
+    cancelling = await workers.request_cancel("alice", first["id"], expected_revision=reopened["revision"])
+    await workers.confirm_cancel("alice", first["id"], execution_epoch=cancelling["execution_epoch"])
+    assert await workers.wakeup_event("alice", first["id"], f"{initial['id']}:failed") is None
+    with pytest.raises(TaskConflict, match="closed"):
+        await workers.append_input("alice", first["id"], request_id="late", content="Late", allow_reopen=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "parent_advanced"),
+    [("crash", False), ("crash", True), ("shutdown", False), ("shutdown", True), ("cancel", False), ("shutdown-with-cancel", False), ("remote-cancel", False)],
+)
+async def test_wakeup_attempt_is_fenced_through_admission_and_start(repo, outcome, parent_advanced):
+    from deerflow.config.run_ownership_config import RunOwnershipConfig
+    from deerflow.persistence.coordination.workers import WAKEUP_PARENT_RUN_METADATA, WORKER_SHUTDOWN, wakeup_run_key
+    from deerflow.persistence.run import RunRepository
+    from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
+    from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, make_origin
+    from deerflow.runtime.runs.manager import CancelOutcome, ConflictError, RunManager
+    from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+    workers = CoordinationWorkerRepository(repo._sessions)
+    runs = RunRepository(repo._sessions)
+    thread = await ThreadMetaRepository(repo._sessions).create("parent", user_id="alice")
+    task = await workers.create("alice", request_id="worker", objective="Review", parent_thread_id="parent", wakeup_state={"thread_incarnation": thread["incarnation"]})
+    task_id = task["id"]
+    _, execution, _ = await workers.prepare("alice", task_id, "lead_agent")
+    await workers.settle("alice", task_id, execution["id"], None, "success", [])
+    event_key = f"{execution['id']}:completed"
+
+    async def admit(run_id, attempt, parent_run_id):
+        return await runs.create_thread_operation_atomic(
+            run_id,
+            thread_id="parent",
+            user_id="alice",
+            owner_worker_id="gateway",
+            lease_expires_at=None,
+            metadata={DEERFLOW_ORIGIN_KEY: make_origin("coordination_wakeup"), WAKEUP_PARENT_RUN_METADATA: parent_run_id},
+            idempotency_key=wakeup_run_key(task_id, event_key, attempt),
+        )
+
+    assert await workers.reconcile_wakeup("alice", task_id, event_key) == 0
+    await admit("first", 0, None)
+    await workers.suppress_wakeup("alice", task_id, event_key, 0)
+    assert await workers.wakeup_page("")
+    assert await workers.reconcile_wakeup("alice", task_id, event_key) is None
+    if outcome == "crash":
+        assert await runs.update_status("first", "error", error="Failed to attach run worker")
+    elif outcome == "cancel":
+        assert await runs.update_status("first", "interrupted")
+    elif outcome == "remote-cancel":
+        manager = RunManager(store=runs, run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True))
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            assert await manager.cancel("first") == CancelOutcome.taken_over
+        finally:
+            reset_current_user(token)
+    else:
+        if outcome == "shutdown-with-cancel":
+            # A peer can persist cancellation before the owner observes it.
+            assert await runs.request_cancel("first", action="interrupt") == "interrupt"
+        assert await runs.update_status("first", "interrupted", stop_reason=WORKER_SHUTDOWN)
+
+    if outcome in ("cancel", "shutdown-with-cancel", "remote-cancel"):
+        with pytest.raises(ConflictError, match="already has a run"):
+            await admit("retry", 1, "first")
+        assert await workers.reconcile_wakeup("alice", task_id, event_key) is None
+        assert await workers.wakeup_page("") == []
+        return
+
+    assert await workers.reconcile_wakeup("alice", task_id, event_key) == 1
+
+    if parent_advanced:
+        await runs.create_thread_operation_atomic("new-parent", thread_id="parent", user_id="alice", owner_worker_id="gateway", lease_expires_at=None)
+        assert await runs.start_run("new-parent")
+        assert await runs.update_status("new-parent", "success")
+        for expected in ("first", "new-parent"):
+            with pytest.raises(ConflictError):
+                await admit("stale", 1, expected)
+        assert await workers.reconcile_wakeup("alice", task_id, event_key) is None
+    else:
+        with pytest.raises(ConflictError, match="attempt changed"):
+            await admit("wrong-attempt", 2, "first")
+        await admit("retry", 1, "first")
+        assert await runs.start_run("retry")
+        if outcome == "shutdown":
+            assert await runs.update_status("retry", "interrupted", stop_reason=WORKER_SHUTDOWN)
+        else:
+            assert await runs.update_status("retry", "error", error="Stopped after starting")
+        assert await workers.reconcile_wakeup("alice", task_id, event_key) is None
+    assert await workers.wakeup_page("") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "status"), [("completed", "success"), ("failed", "error")])
+async def test_stale_terminal_wakeup_is_rejected_at_read_and_admission(repo, kind, status):
+    from deerflow.persistence.coordination.model import CoordinationTaskRow
+    from deerflow.persistence.coordination.workers import WAKEUP_KEY_PREFIX, bind_admitted_wakeup
+    from deerflow.runtime.runs.manager import ConflictError
+
+    workers = CoordinationWorkerRepository(repo._sessions)
+    task = await workers.create("alice", request_id="worker", objective="First", parent_thread_id="parent", wakeup_state={"thread_incarnation": "fixture"})
+    task_id = task["id"]
+    _, first, _ = await workers.prepare("alice", task_id, "lead_agent")
+    await workers.settle("alice", task_id, first["id"], None, status, [])
+    stale_key = f"{first['id']}:{kind}"
+    assert await workers.wakeup_event("alice", task_id, stale_key) is not None
+    await workers.append_input("alice", task_id, request_id="reopen", content="Second", allow_reopen=True)
+    _, second, _ = await workers.prepare("alice", task_id, "lead_agent")
+    await workers.settle("alice", task_id, second["id"], None, status, [])
+
+    async with workers._write() as session:
+        row = await session.get(CoordinationTaskRow, task_id)
+        state = row.wakeup_state
+        row.wakeup_state = {**state, "events": {**state["events"], stale_key: row.execution_epoch}}
+
+    assert await workers.wakeup_event("alice", task_id, stale_key) is None
+    assert await workers.wakeup_event("alice", task_id, f"{second['id']}:{kind}") is not None
+    async with workers._write() as session:
+        with pytest.raises(ConflictError, match="Background task update is no longer current"):
+            await bind_admitted_wakeup(session, "parent", "alice", f"{WAKEUP_KEY_PREFIX}{task_id}:{stale_key}", "stale-run")

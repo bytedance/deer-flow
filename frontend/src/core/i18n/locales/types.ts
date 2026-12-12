@@ -531,6 +531,14 @@ export interface Translations {
     mentionSearch: string;
     mentionSkills: string;
     mentionFiles: string;
+    mentionWorkers: string;
+    mentionWorkersLimit: string;
+    referencedWorkers: string;
+    reselectEditedWorkers: string;
+    removeEditedWorker: (name: string) => string;
+    addEditedWorker: (name: string) => string;
+    addEditedWorkerAt: (name: string, occurrence: number) => string;
+    keepWorkerMentionsAsText: string;
     mentionExtensions: string;
     mentionExtensionsLimit: string;
     mentionConversations: string;
@@ -562,6 +570,7 @@ export interface Translations {
     inputPolishing: string;
     inputPolishNoChanges: string;
     inputPolishFailed: string;
+    inputPolishReferenceMismatch: string;
     inputPolishUndo: string;
     inputPolishCancel: string;
     voiceInputStartLabel: string;
@@ -715,6 +724,40 @@ export interface Translations {
     scheduledTasks: string;
     agentsDisabledTooltip: string;
     channels: string;
+  };
+  coordinationTasks: {
+    referenceInChat: string;
+    referenceWorker: (title: string) => string;
+    relations: string;
+    previous: string;
+    waiting: string;
+    view: string;
+    cancel: string;
+    expand: string;
+    back: string;
+    switchWorker: string;
+    artifacts: string;
+    needsApproval: string;
+    authorizationRequired: string;
+    authorizationExpired: string;
+    renewAuthorization: string;
+    followUp: string;
+    replyToWorker: string;
+    replyPlaceholder: string;
+    continueWorker: string;
+    sendingReopensWorker: string;
+    textOnly: string;
+    loadFailed: string;
+    actionFailed: string;
+    retry: string;
+    status: {
+      queued: string;
+      running: string;
+      succeeded: string;
+      failed: string;
+      cancelling: string;
+      cancelled: string;
+    };
   };
   // Sidebar projects section
   projects: {

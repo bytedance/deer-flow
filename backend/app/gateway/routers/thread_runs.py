@@ -80,11 +80,13 @@ from app.gateway.services import (
 from app.gateway.sse_headers import sse_response_headers
 from app.gateway.tool_approvals import ApprovalResponseBody, answer_approval, list_approvals, revoke_approval_grants
 from app.gateway.utils import sanitize_log_param
+from app.gateway.worker_reference_edits import AmbiguousWorkerMentions, EditWorkerReference, resolve_edit_worker_references
 from deerflow.agents.human_input import extract_unanswered_human_input_request, read_human_input_response
 from deerflow.agents.middlewares.dynamic_context_middleware import strip_injected_user_message_id_suffix
 from deerflow.authz.sandbox_authz import safe_app_config_async
 from deerflow.config.paths import get_paths, make_safe_user_id
 from deerflow.constants import DELIVERY_PRESENTATION_TOOL_NAMES
+from deerflow.coordination_references import MAX_WORKER_REFERENCES
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY
 from deerflow.runtime import CancelOutcome, ConflictError, RunManager, RunRecord, RunStatus, ThreadOperationKind
 from deerflow.runtime.goal import is_active_goal
@@ -347,6 +349,7 @@ class RegeneratePrepareResponse(BaseModel):
 class EditRegeneratePrepareRequest(BaseModel):
     human_message_id: str = Field(..., min_length=1, description="Source human message id to edit and rerun")
     replacement_text: str = Field(..., min_length=1, description="Replacement user-visible text")
+    worker_references: list[EditWorkerReference] | None = Field(default=None, max_length=MAX_WORKER_REFERENCES)
 
 
 class EditRegeneratePrepareResponse(RegeneratePrepareResponse):
@@ -773,8 +776,10 @@ def _clean_human_message_for_edit(
     *,
     replacement_id: str,
     content: list,
+    replacement_text: str,
     edited_text: str,
-    preserve_unchanged_context: bool,
+    preserve_unchanged_context: bool = False,
+    worker_references: list[EditWorkerReference] | None = None,
 ) -> dict[str, Any]:
     source_kwargs = _message_additional_kwargs(message)
     context_keys = ("files", "referenced_message_contexts")
@@ -783,6 +788,14 @@ def _clean_human_message_for_edit(
     additional_kwargs = {key: deepcopy(source_kwargs[key]) for key in context_keys if key in source_kwargs}
     if not preserve_unchanged_context:
         additional_kwargs.update(_edited_mention_metadata(source_kwargs, _message_text(message), edited_text))
+
+    _, original_text = _replay_source(message)
+    try:
+        kept = resolve_edit_worker_references(source_kwargs.get("worker_references"), original_text, replacement_text, worker_references, replay_text=edited_text)
+    except AmbiguousWorkerMentions as exc:
+        raise HTTPException(status_code=409, detail="Edited worker mentions are ambiguous; reselect the referenced workers before rerunning.") from exc
+    if kept:
+        additional_kwargs["worker_references"] = kept
 
     clean_message: dict[str, Any] = {
         "type": "human",
@@ -1196,6 +1209,8 @@ async def _prepare_edit_regenerate_payload(
     human_message_id: str,
     replacement_text: str,
     request: Request,
+    *,
+    worker_references: list[EditWorkerReference] | None = None,
 ) -> EditRegeneratePrepareResponse:
     normalized_text = replacement_text.strip()
     if not normalized_text:
@@ -1241,6 +1256,20 @@ async def _prepare_edit_regenerate_payload(
         checkpoint_message_ids = [message_id for message in messages[latest_human_index:] if (message_id := _message_id(message))]
         source_message_ids = list(dict.fromkeys([*checkpoint_message_ids, source_ai_id]))
 
+    replacement_human_message_id = str(uuid.uuid4())
+    source_content, original_text = _replay_source(source_human)
+    is_unchanged_text = original_text.strip() == normalized_text
+    replay_text = original_text if is_unchanged_text and isinstance(source_content, list) else normalized_text
+    replacement = _clean_human_message_for_edit(
+        source_human,
+        replacement_id=replacement_human_message_id,
+        content=_replay_content(source_content, replay_text),
+        replacement_text=replacement_text,
+        edited_text=replay_text,
+        preserve_unchanged_context=is_unchanged_text,
+        worker_references=worker_references,
+    )
+
     base_checkpoint_tuple = await _find_base_checkpoint_before_human(
         thread_id,
         human_message_id,
@@ -1251,7 +1280,6 @@ async def _prepare_edit_regenerate_payload(
         target_run_id = await _find_target_run_id(thread_id, source_ai_id, source_ai, source_human, request)
     source_record = await _require_terminal_source_run(thread_id, target_run_id, request)
     checkpoint = _checkpoint_response(base_checkpoint_tuple)
-    replacement_human_message_id = str(uuid.uuid4())
     source_metadata = getattr(source_record, "metadata", None) or {}
     existing_group_id = source_metadata.get("edit_version_group_id") if isinstance(source_metadata, dict) else None
     # Reserved for future edit-chain grouping across repeated edits of the same
@@ -1266,20 +1294,7 @@ async def _prepare_edit_regenerate_payload(
         "edit_message_id": replacement_human_message_id,
         "edit_version_group_id": edit_version_group_id,
     }
-    source_content, original_text = _replay_source(source_human)
-    is_unchanged_text = original_text.strip() == normalized_text
-    replay_text = original_text if is_unchanged_text and isinstance(source_content, list) else normalized_text
-    edit_input: dict[str, Any] = {
-        "messages": [
-            _clean_human_message_for_edit(
-                source_human,
-                replacement_id=replacement_human_message_id,
-                content=_replay_content(source_content, replay_text),
-                edited_text=replay_text,
-                preserve_unchanged_context=is_unchanged_text,
-            )
-        ]
-    }
+    edit_input: dict[str, Any] = {"messages": [replacement]}
     base_values = base_checkpoint_tuple.values if isinstance(getattr(base_checkpoint_tuple, "values", None), dict) else {}
     latest_values = latest_checkpoint.values if isinstance(latest_checkpoint.values, dict) else {}
     latest_title = latest_values.get("title")
@@ -1322,7 +1337,7 @@ async def prepare_edit_regenerate_run(
     request: Request,
 ) -> EditRegeneratePrepareResponse:
     """Prepare input and checkpoint for editing then rerunning the latest user turn."""
-    return await _prepare_edit_regenerate_payload(thread_id, body.human_message_id, body.replacement_text, request)
+    return await _prepare_edit_regenerate_payload(thread_id, body.human_message_id, body.replacement_text, request, worker_references=body.worker_references)
 
 
 @router.post("/{thread_id}/runs", response_model=RunResponse)

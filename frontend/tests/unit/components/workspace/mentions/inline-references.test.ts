@@ -2,6 +2,7 @@ import { describe, expect, it } from "@rstest/core";
 
 import {
   inlineReferences,
+  polishTextWithReferences,
   reconcileConversationReferences,
   referenceToken,
   restoreReferenceLabels,
@@ -86,6 +87,45 @@ describe("polished reference labels", () => {
         "@research then @research and @research",
       ),
     ).toBe(`${token} then ${token} and @research`);
+  });
+  it.each(["worker", "skill", "file", "conversation", "extension"] as const)(
+    "keeps a selected %s separate from identical plain text when clauses move",
+    (kind) => {
+      const token = referenceToken(kind, "build-id", "Build");
+      const original = `Ask ${token} for its report, then quote the text @Build.`;
+      const draft = polishTextWithReferences(original);
+      const selection = draft.slice("Ask ".length, draft.indexOf(" for its"));
+      expect(
+        restoreReferenceLabels(
+          original,
+          `Quote the text @Build, then ask ${selection} for its report.`,
+        ),
+      ).toBe(`Quote the text @Build, then ask ${token} for its report.`);
+      expect(draft).toBe(
+        "Ask [[DEERFLOW_REF_1]] for its report, then quote the text @Build.",
+      );
+    },
+  );
+  it.each(["worker", "file"] as const)(
+    "refuses to guess identities for a worker and %s with the same label",
+    (kind) => {
+      const a = referenceToken("worker", "a", "Build");
+      const b = referenceToken(kind, "b", "Build");
+      expect(
+        restoreReferenceLabels(`${a} then ${b}`, "@Build first, then @Build"),
+      ).toBeNull();
+    },
+  );
+  it("leaves literal placeholder text intact while round-tripping same-title IDs", () => {
+    const literal = "[[DEERFLOW_REF_1]]";
+    const a = referenceToken("worker", "a", "Build");
+    const b = referenceToken("worker", "b", "Build");
+    const text = `${literal} ${a} ${b}`;
+    const [prefix, first, second] = polishTextWithReferences(text).split(" ");
+    expect(prefix).toBe(literal);
+    expect(restoreReferenceLabels(text, `${second} ${literal} ${first}`)).toBe(
+      `${b} ${literal} ${a}`,
+    );
   });
   it("retains omitted selections in their original order", () => {
     const a = referenceToken("skill", "a", "A");

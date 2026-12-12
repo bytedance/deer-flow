@@ -8,7 +8,12 @@ import {
   screen,
 } from "@testing-library/react";
 
+import {
+  useWorkerPanel,
+  WorkerPanelProvider,
+} from "@/components/workspace/coordination/context";
 import { MessageListItem } from "@/components/workspace/messages/message-list-item";
+import { type TaskSummary } from "@/core/coordination/types";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 import { zhCN } from "@/core/i18n/locales/zh-CN";
@@ -355,5 +360,362 @@ describe("MessageListItem edit lock while a goal is set", () => {
   it("renders no pencil when neither flag is set", () => {
     renderHumanRow({});
     expect(screen.queryByRole("button", { name: "Edit and rerun" })).toBeNull();
+  });
+});
+
+describe("MessageListItem worker references during edit replay", () => {
+  function editWorkers(
+    secondTitle?: string,
+    singleWorkerText = "Review @Build",
+  ) {
+    const text = secondTitle
+      ? `Compare @Build with @${secondTitle}`
+      : singleWorkerText;
+    const firstStart = text.indexOf("@Build");
+    const onEditAndRegenerate = rs.fn(async () => true);
+    render(
+      withI18n(
+        <MessageListItem
+          message={{
+            ...makeMessage("human"),
+            content: text,
+            additional_kwargs: {
+              worker_references: [
+                {
+                  task_id: "task-1",
+                  title: "Build",
+                  mention_spans: [{ start: firstStart, end: firstStart + 6 }],
+                },
+                ...(secondTitle
+                  ? [
+                      {
+                        task_id: "task-2",
+                        title: secondTitle,
+                        mention_spans: [{ start: 20, end: text.length }],
+                      },
+                    ]
+                  : []),
+              ],
+            },
+          }}
+          threadId="parent"
+          canEdit
+          onEditAndRegenerate={onEditAndRegenerate}
+        />,
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: enUS.common.editAndRerun }),
+    );
+    return {
+      editor: screen.getByRole("textbox"),
+      submit: screen.getByRole<HTMLButtonElement>("button", {
+        name: enUS.common.updateAndRerun,
+      }),
+      onEditAndRegenerate,
+    };
+  }
+
+  it.each([
+    ["Build report", "Only summarize @Build report", 15],
+    ["Build report", "Compare @Build report", 8],
+    ["Build", "Compare with @Build", 13],
+  ] as const)(
+    "keeps the second worker when editing %s to %s",
+    async (title, text, start) => {
+      const { editor, submit, onEditAndRegenerate } = editWorkers(title);
+      fireEvent.change(editor, { target: { value: `  ${text}  ` } });
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(submit.disabled).toBe(false);
+      await act(async () => fireEvent.click(submit));
+      expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(text, [
+        {
+          task_id: "task-2",
+          title,
+          mention_spans: [{ start, end: text.length }],
+        },
+      ]);
+    },
+  );
+
+  it("requires reselection when a rewrite leaves one mention for two workers of the same name", async () => {
+    const { editor, submit, onEditAndRegenerate } = editWorkers("Build");
+    const text = "Only summarize @Build";
+    fireEvent.change(editor, { target: { value: text } });
+    expect(screen.getByRole("alert").textContent).toBe(
+      enUS.inputBox.reselectEditedWorkers,
+    );
+    expect(submit.disabled).toBe(true);
+    await act(async () =>
+      fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true }),
+    );
+    expect(onEditAndRegenerate).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reference Build (task-2)" }),
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(submit.disabled).toBe(false);
+    await act(async () => fireEvent.click(submit));
+    expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(text, [
+      {
+        task_id: "task-2",
+        title: "Build",
+        mention_spans: [{ start: 15, end: 21 }],
+      },
+    ]);
+  });
+
+  it.each([false, true])(
+    "reruns a whole-draft rewrite with the surviving worker only if still selected (removed %s)",
+    async (removed) => {
+      const { editor, submit, onEditAndRegenerate } = editWorkers(
+        undefined,
+        "Ask @Build to add tests",
+      );
+      if (removed) {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Remove reference to Build" }),
+        );
+      }
+      const text = "Please ask @Build to add unit tests";
+      fireEvent.change(editor, { target: { value: text } });
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(submit.disabled).toBe(false);
+      await act(async () => fireEvent.click(submit));
+      expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(
+        text,
+        removed
+          ? []
+          : [
+              {
+                task_id: "task-1",
+                title: "Build",
+                mention_spans: [{ start: 11, end: 17 }],
+              },
+            ],
+      );
+    },
+  );
+
+  it("reruns with no reference when the rewritten label is part of a longer word", async () => {
+    const { editor, submit, onEditAndRegenerate } = editWorkers(
+      undefined,
+      "Ask @Build to add tests",
+    );
+    const text = "Please ask @Builder to add unit tests";
+    fireEvent.change(editor, { target: { value: text } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(submit.disabled).toBe(false);
+    await act(async () => fireEvent.click(submit));
+    expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(text, []);
+  });
+
+  it("keeps an ambiguous mention as text when undo returns to that draft", async () => {
+    const { editor, submit, onEditAndRegenerate } = editWorkers("Build");
+    const text = "Only summarize @Build";
+    fireEvent.change(editor, { target: { value: text } });
+    expect(submit.disabled).toBe(true);
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: enUS.inputBox.keepWorkerMentionsAsText,
+      }),
+    );
+    fireEvent.change(editor, {
+      target: { value: "Only summarize @Build please" },
+    });
+    fireEvent.input(editor, {
+      target: { value: text },
+      inputType: "historyUndo",
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(submit.disabled).toBe(false);
+    await act(async () => fireEvent.click(submit));
+    expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(text, []);
+  });
+
+  it("restores the worker and submits it when undo restores the original draft", async () => {
+    const { editor, submit, onEditAndRegenerate } = editWorkers();
+    fireEvent.change(editor, { target: { value: "Review" } });
+    expect(
+      screen.queryByRole("button", { name: "Remove reference to Build" }),
+    ).toBeNull();
+    expect(submit.disabled).toBe(false);
+    fireEvent.input(editor, {
+      target: { value: "Review @Build" },
+      inputType: "historyUndo",
+    });
+    expect(
+      screen.getByRole("button", { name: "Remove reference to Build" }),
+    ).toBeTruthy();
+    expect(submit.disabled).toBe(false);
+    await act(async () => fireEvent.click(submit));
+    expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(
+      "Review @Build",
+      [
+        {
+          task_id: "task-1",
+          title: "Build",
+          mention_spans: [{ start: 7, end: 13 }],
+        },
+      ],
+    );
+  });
+
+  it("keeps explicit removal on undo and restores future undo only after reselecting", async () => {
+    const { editor, submit, onEditAndRegenerate } = editWorkers();
+    const editAndUndo = () => {
+      fireEvent.change(editor, { target: { value: "Review" } });
+      fireEvent.input(editor, {
+        target: { value: "Review @Build" },
+        inputType: "historyUndo",
+      });
+    };
+    fireEvent.click(
+      screen.getByRole("button", { name: "Remove reference to Build" }),
+    );
+    editAndUndo();
+    expect(
+      screen.queryByRole("button", { name: "Remove reference to Build" }),
+    ).toBeNull();
+    expect(submit.disabled).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Reference Build" }));
+    editAndUndo();
+    expect(
+      screen.getByRole("button", { name: "Remove reference to Build" }),
+    ).toBeTruthy();
+    expect(submit.disabled).toBe(false);
+    fireEvent.change(editor, { target: { value: "Please review @Build" } });
+    await act(async () => fireEvent.click(submit));
+    expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(
+      "Please review @Build",
+      [
+        {
+          task_id: "task-1",
+          title: "Build",
+          mention_spans: [{ start: 14, end: 20 }],
+        },
+      ],
+    );
+  });
+
+  it("can remove both chips and submit an explicit empty list without changing the text", async () => {
+    const { submit, onEditAndRegenerate } = editWorkers("Build");
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Remove reference to Build (task-1)",
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Remove reference to Build (task-2)",
+      }),
+    );
+    await act(async () => fireEvent.click(submit));
+    expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(
+      "Compare @Build with @Build",
+      [],
+    );
+  });
+});
+
+describe("MessageListItem worker reference chips", () => {
+  const message: Message = {
+    ...makeMessage("human"),
+    additional_kwargs: {
+      worker_references: [
+        {
+          task_id: "task",
+          title: "Saved title",
+          worker_thread_id: "coord-worker-task",
+        },
+        { task_id: "no-thread", title: "" },
+      ],
+    },
+  };
+
+  const row = (
+    <MessageListItem
+      message={message}
+      threadId="parent"
+      showCopyButton={false}
+      isLoading={false}
+    />
+  );
+
+  it.each([
+    ["en-US", enUS, "Referenced workers", "Untitled"],
+    ["zh-CN", zhCN, "引用的后台智能体", "未命名"],
+  ] as const)(
+    "renders localized chips with a fallback link and title (%s)",
+    (locale, t, group, untitled) => {
+      render(
+        <I18nContext.Provider value={{ locale, setLocale: () => undefined, t }}>
+          {row}
+        </I18nContext.Provider>,
+      );
+      expect(screen.getByRole("group", { name: group })).toBe(
+        screen.getByTestId("message-worker-references"),
+      );
+      expect(
+        screen.getByRole("link", { name: "Saved title" }).getAttribute("href"),
+      ).toBe("/workspace/chats/coord-worker-task");
+      expect(screen.getByText(untitled).closest("a, button")).toBeNull();
+    },
+  );
+
+  it("updates live titles and statuses and opens the same worker in every state", () => {
+    const onOpen = rs.fn();
+    function SelectedWorker() {
+      return <output>{useWorkerPanel().selectedTaskId}</output>;
+    }
+    function tree(
+      status: TaskSummary["task"]["status"],
+      dotTitle: string,
+      waiting = false,
+    ) {
+      const task: TaskSummary = {
+        task: {
+          id: "task",
+          title: dotTitle,
+          objective: "",
+          parent_thread_id: "parent",
+          parent_run_id: "run",
+          updated_at: "2026-11-01T12:00:00Z",
+          revision: 1,
+          status,
+        },
+        assignment: null,
+        execution: null,
+        waiting_for_input: waiting,
+        authorization_required: false,
+      };
+      return withI18n(
+        <WorkerPanelProvider tasks={[task]} onOpen={onOpen}>
+          {row}
+          <SelectedWorker />
+        </WorkerPanelProvider>,
+      );
+    }
+    const view = render(tree("queued", "Queued worker"));
+    const cases = [
+      ["queued", "bg-blue-400"],
+      ["running", "bg-blue-500"],
+      ["running", "bg-amber-500", true],
+      ["succeeded", "bg-emerald-500"],
+      ["failed", "bg-destructive"],
+      ["cancelling", "bg-amber-500"],
+      ["cancelled", "bg-muted-foreground/55"],
+    ] as const;
+    for (const [index, [status, dotClass, waiting]] of cases.entries()) {
+      const title = `Live title ${index}`;
+      view.rerender(tree(status, title, waiting));
+      const chip = screen.getByRole("button", { name: title });
+      expect(
+        chip.querySelector("span[aria-hidden]")?.classList.contains(dotClass),
+      ).toBe(true);
+      fireEvent.click(chip);
+      expect(screen.getByRole("status").textContent).toBe("task");
+      expect(onOpen).toHaveBeenCalledTimes(index + 1);
+    }
   });
 });

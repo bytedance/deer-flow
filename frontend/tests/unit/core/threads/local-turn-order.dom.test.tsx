@@ -258,6 +258,31 @@ async function submitVisibleTurn(
   return submittedId!;
 }
 
+test("aligns the submitted worker span with the trimmed message", async () => {
+  const { result } = await renderSeededThread();
+  const reference = {
+    task_id: "build",
+    title: "Build",
+    mention_spans: [{ start: 5, end: 11 }],
+  };
+  await act(async () => {
+    await result.current.sendMessage(
+      "thread-1",
+      { files: [], text: "  🦌 @Build  " },
+      undefined,
+      { additionalKwargs: { worker_references: [reference] } },
+    );
+  });
+  const submitCalls = streamMockState.submit.mock.calls as unknown as Array<
+    [{ messages: Message[] }]
+  >;
+  const submitted = submitCalls.at(-1)?.[0].messages.at(-1);
+  expect(submitted?.content).toEqual([{ type: "text", text: "🦌 @Build" }]);
+  expect(submitted?.additional_kwargs?.worker_references).toEqual([
+    { ...reference, mention_spans: [{ start: 3, end: 9 }] },
+  ]);
+});
+
 test("keeps early streamed steps behind a local user message after finish", async () => {
   const { useThreadStream } = await import("@/core/threads/hooks");
   const queryClient = new QueryClient({
@@ -1083,6 +1108,64 @@ test("anchors an unchanged edit replay without carrying over conversation refere
   expect(persisted?.additional_kwargs?.skill_references).toEqual(["research"]);
   expect(readConversationReferences(persisted?.additional_kwargs)).toEqual([]);
 });
+
+test.each([
+  { workerReferences: undefined },
+  { workerReferences: [] },
+  {
+    workerReferences: [
+      {
+        task_id: "build",
+        title: "Build",
+        mention_spans: [{ start: 15, end: 21 }],
+      },
+    ],
+  },
+])(
+  "sends the edit's selected worker references ($workerReferences)",
+  async ({ workerReferences }) => {
+    const { result } = await renderSeededThread();
+    const prepare = rs.fn();
+    const fetchHistory = globalThis.fetch;
+    rs.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          typeof input !== "string" ||
+          !input.endsWith("/runs/edit-regenerate/prepare")
+        ) {
+          return fetchHistory(input, init);
+        }
+        if (typeof init?.body !== "string")
+          throw new Error("Expected a JSON body");
+        prepare(JSON.parse(init.body));
+        return Response.json(
+          { detail: "Test stops after prepare" },
+          { status: 409 },
+        );
+      },
+    );
+
+    await act(async () => {
+      expect(
+        await result.current.editAndRegenerateMessage(
+          "thread-1",
+          "recent-human",
+          "Only summarize @Build",
+          undefined,
+          workerReferences,
+        ),
+      ).toBe(false);
+    });
+    expect(prepare).toHaveBeenCalledExactlyOnceWith({
+      human_message_id: "recent-human",
+      replacement_text: "Only summarize @Build",
+      ...(workerReferences === undefined
+        ? {}
+        : { worker_references: workerReferences }),
+    });
+  },
+);
 
 test("drops the local turn anchor after a stream replay gap", async () => {
   const rows = seededHistoryRows();
