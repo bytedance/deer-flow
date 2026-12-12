@@ -238,6 +238,11 @@ the lever took effect.
   run is covered by a test on a real Gateway. The scripted model plays the lead
   agent only, so subagent usage is covered with DeerFlow's own collector and
   journal classes and not with a subagent run on a real Gateway.
+- No experiment can add an MCP server or an extension, because the runner owns
+  both settings. A lever whose effect depends on MCP tools, such as tool search,
+  changes only a policy entry of the assembled agent in this version.
+- With one repetition the control arm always runs first; the order alternates
+  only between repetitions.
 - The system prompt carries the current date, so the two arms of a pair that
   runs across midnight differ in it.
 - The runner owns the settings that build a model outside `models:`. Any other

@@ -2201,6 +2201,13 @@ def test_g4_required_evidence_manifest_and_thread_bound_state(tmp_path: Path):
         assert g_m.triage == "blocked" and g_m.passed is None
         assert {"incomplete_evidence", "manifest_mismatch"} <= set(g_m.flags)
 
+    # Without the manifest nothing says the files are the collected ones, so the trial is not scored either.
+    d_gone = _copy("manifest_missing")
+    (trial_dir(d_gone, "deliver-csv-summary", "control", 1) / USER_DATA_MANIFEST_FILE).unlink()
+    g_gone = {g.arm: g for g in grade_output(d_gone)}
+    assert (g_gone["control"].triage, g_gone["control"].passed) == ("blocked", None) and {"incomplete_evidence", "missing_manifest"} <= set(g_gone["control"].flags)
+    assert g_gone["treatment"].passed is True
+
     # G4.3: State from another thread (F7 repro: replacing a failed 401 run's state with an unrelated
     # thread's successful state, copying .agent/real-r3/status-401/ and recovered-503/) is NOT trusted
     # and must NOT turn blocked into behavior.

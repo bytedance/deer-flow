@@ -8,8 +8,8 @@ unserializable shape records ``CheckResult.error`` and marks the trial
 Every file in an output directory is treated as untrusted data: ``grade_output``
 validates the plan with ``read_experiment``, checks each trial's identity
 against its directory and plan before loading task code, isolates unreadable
-evidence to the affected trial, and verifies ``user-data.manifest.json`` when
-present.
+evidence to the affected trial, and scores a trial's files only when they
+match the ``user-data.manifest.json`` that collection wrote.
 """
 
 from __future__ import annotations
@@ -889,7 +889,7 @@ def grade_trial(
 
     metrics = extract_metrics_from_data(events, runs, record)
 
-    # Verify user-data files against user-data.manifest.json when present.
+    # A manifest that is there must describe the files that are there.
     if manifest is not None:
         manifest_flag, manifest_reason = _verify_user_data_manifest(bundle.user_data, manifest)
         if manifest_flag is not None and manifest_reason is not None:
@@ -921,6 +921,24 @@ def grade_trial(
             checks=[],
             metrics=metrics,
             flags=_merge_flags(blocked.flags, extra_flags),
+            grader_digest=resolved_grader_digest,
+        )
+
+    # A trial that gets this far is scored on the files it left. Collection
+    # always writes their manifest, so without one nothing says that these are
+    # the files that were collected.
+    if manifest is None:
+        return GradeRecord(
+            experiment=record.experiment,
+            task_id=record.task_id,
+            arm=record.arm,
+            rep=record.rep,
+            triage="blocked",
+            triage_reason=f"{USER_DATA_MANIFEST_FILE} is missing, so the collected files cannot be verified",
+            passed=None,
+            checks=[],
+            metrics=metrics,
+            flags=_merge_flags(["incomplete_evidence", "missing_manifest"], extra_flags),
             grader_digest=resolved_grader_digest,
         )
 
