@@ -2495,3 +2495,175 @@ async def test_start_stop_after_commit_releases_unstarted_sqlite_continuation(tm
         if stop_task is not None and not stop_task.done():
             await asyncio.gather(stop_task, return_exceptions=True)
         await close_engine()
+
+
+@pytest.mark.asyncio
+async def test_stop_drains_direct_run_once_claim_and_fences_stale_pass_across_restart(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from support.subagent_batches import create_batch, item_state
+
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+    from deerflow.persistence.subagent_batches import SubagentBatchRepository
+
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    try:
+        sessions = get_session_factory()
+        repo = SubagentBatchRepository(sessions)
+        await create_batch(repo, count=1, max_live=1, max_running=1, max_attempts=1)
+
+        claim_committed = asyncio.Event()
+        release_claim = asyncio.Event()
+        real_claim_items = repo.claim_items
+        spawned: list[str] = []
+
+        async def slow_claim_items(**kwargs):
+            claimed = await real_claim_items(**kwargs)
+            claim_committed.set()
+            await release_claim.wait()
+            return claimed
+
+        monkeypatch.setattr(repo, "claim_items", slow_claim_items)
+
+        service = SubagentBatchService(
+            repository=repo,
+            config=SubagentBatchesConfig(lease_seconds=30, poll_interval_seconds=60),
+            runtime_config=SubagentRuntimeConfig(max_running=1),
+        )
+
+        async def fake_execute(item, *, lease_owner):
+            spawned.append(item["id"])
+
+        monkeypatch.setattr(service, "_execute_item", fake_execute)
+
+        t0 = datetime.now(UTC)
+        poll_task = asyncio.create_task(service.run_once(now=t0))
+        await asyncio.wait_for(claim_committed.wait(), timeout=2)
+
+        stop_task = asyncio.create_task(service.stop())
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        try:
+            assert not stop_task.done(), "stop() returned while direct run_once() claim was still active"
+            with pytest.raises(RuntimeError, match="before stop completes"):
+                await service.start()
+        finally:
+            release_claim.set()
+
+        await asyncio.wait_for(poll_task, timeout=2)
+        await asyncio.wait_for(stop_task, timeout=2)
+
+        assert spawned == []
+        assert service._executions == {}
+
+        items = await repo.list_items("batch-1", user_id="user-1", offset=0, limit=10)
+        assert len(items) == 1
+        item_id = items[0]["id"]
+        state = await item_state(sessions, item_id)
+        assert state["status"] == "queued"
+        assert state["attempt"] == 0
+        assert state["lease_owner"] is None
+
+        # After stop drains the direct pass, restarting works cleanly and the item is reclaimable.
+        reclaimed = await real_claim_items(
+            now=t0 + timedelta(seconds=60),
+            lease_owner="worker-2",
+            lease_seconds=30,
+            limit=1,
+        )
+        assert [c["id"] for c in reclaimed] == [item_id]
+        assert reclaimed[0]["attempt"] == 1
+    finally:
+        await close_engine()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block_on_call", [1, 2], ids=["lease_aenter", "prelaunch_renew"])
+async def test_stop_while_prelaunch_lease_renew_blocked_requeues_unstarted_sqlite_claim(
+    block_on_call: int,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from support.subagent_batches import create_batch, item_state
+
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+    from deerflow.persistence.subagent_batches import SubagentBatchRepository
+
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    try:
+        sessions = get_session_factory()
+        repo = SubagentBatchRepository(sessions)
+        await create_batch(repo, count=1, max_live=1, max_running=1, max_attempts=1)
+
+        t0 = datetime.now(UTC)
+        claimed = await repo.claim_items(now=t0, lease_owner="worker-1", lease_seconds=30, limit=1)
+        assert len(claimed) == 1
+        item = claimed[0]
+
+        renew_entered = asyncio.Event()
+        renew_calls = 0
+        real_renew = repo.renew_item_lease
+        launched: list[str] = []
+
+        async def blocking_renew_item_lease(*args, **kwargs):
+            nonlocal renew_calls
+            renew_calls += 1
+            if renew_calls == block_on_call:
+                renew_entered.set()
+                await asyncio.Future()
+            return await real_renew(*args, **kwargs)
+
+        monkeypatch.setattr(repo, "renew_item_lease", blocking_renew_item_lease)
+
+        class _FakeExecutor:
+            def __init__(self, **_kwargs):
+                pass
+
+            def execute_async(self, _prompt, *, task_id):
+                launched.append(task_id)
+                return f"exec-{task_id}"
+
+        service = SubagentBatchService(
+            repository=repo,
+            config=SubagentBatchesConfig(lease_seconds=30),
+            runtime_config=SubagentRuntimeConfig(),
+            app_config=SimpleNamespace(models=[SimpleNamespace(name="test-model")]),
+        )
+
+        async def fake_run_assembly(fn, *args, **kwargs):
+            if fn.__name__ == "get_available_tools":
+                return []
+            return None
+
+        monkeypatch.setattr(service_module, "run_assembly", fake_run_assembly)
+        monkeypatch.setattr(service_module, "SubagentExecutor", _FakeExecutor)
+
+        item_task = asyncio.create_task(service._execute_item(item, lease_owner="worker-1"))
+        service._executions[item["id"]] = item_task
+
+        await asyncio.wait_for(renew_entered.wait(), timeout=2)
+        await asyncio.wait_for(service.stop(), timeout=2)
+
+        assert item_task.done()
+        assert launched == []
+
+        state = await item_state(sessions, item["id"])
+        assert state["status"] == "queued"
+        assert state["attempt"] == 0
+        assert state["lease_owner"] is None
+
+        reclaimed = await repo.claim_items(
+            now=t0 + timedelta(seconds=60),
+            lease_owner="worker-2",
+            lease_seconds=30,
+            limit=1,
+        )
+        assert [c["id"] for c in reclaimed] == [item["id"]]
+        assert reclaimed[0]["attempt"] == 1
+    finally:
+        await close_engine()
