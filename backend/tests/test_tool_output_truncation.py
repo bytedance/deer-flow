@@ -8,6 +8,8 @@ These functions truncate long tool outputs to prevent context window overflow.
 
 import re
 
+import pytest
+
 from deerflow.sandbox.tools import _truncate_bash_output, _truncate_ls_output, _truncate_read_file_output
 
 
@@ -307,10 +309,9 @@ class TestTruncateReadFileOutput:
         assert result.count("X") > 49000  # the line boundary at char 4 is not used: it would drop the whole budget
         assert f"of {len(output)} chars" in result
         assert "cut inside line 3 of 3 lines" in result
-        # Re-reading line 3 could only be truncated to the same head, so it is not offered as the continuation.
-        assert "Continue with start_line" not in result
-        assert "longer than a read can return" in result and "cut -c" in result
-        assert "start_line/end_line" in result
+        body, marker = result.rsplit("\n... [truncated:", 1)
+        column = len(body.removeprefix("a\nb\n")) + 1
+        assert f"start_line=3, end_line=3, start_column={column}" in marker
         assert len(result) <= 50000
 
     def test_fallback_names_the_line_when_it_fits_a_fresh_read(self):
@@ -383,15 +384,30 @@ class TestTruncateReadFileOutput:
         assert "cut inside line 2 of 202 lines" in result
         assert "Read that line whole with start_line=2, end_line=2, then continue with start_line=3" in result
         assert _truncate_read_file_output("y" * 49900, 50000) == "y" * 49900
-        # Longer than max_chars: no read_file call can return it, so bash is the only honest pointer.
-        output = "a\n" + "y" * 50001 + "\n" + tail
+        # Runs of CRs in a full read are outside the ranged line's column space.
+        output = "a\r\n" + "y" * 49900 + "\r" * 10000 + "\n" + tail
         result = _truncate_read_file_output(output, 50000)
-        assert "Continue with start_line" not in result and "Read that line whole" not in result
-        assert "longer than a read can return" in result and "cut -c" in result
+        assert "Read that line whole with start_line=2, end_line=2, then continue with start_line=3" in result
+        output = "a\r\n" + "文🙂" * 25001 + "\r\n" + tail
+        result = _truncate_read_file_output(output, 50000)
+        body, marker = result.rsplit("\n... [truncated:", 1)
+        column = len(body.removeprefix("a\r\n")) + 1
+        assert f"start_line=2, end_line=2, start_column={column}" in marker
+        assert "After finishing this line, continue with start_line=3" in marker
+
+    @pytest.mark.parametrize("ends_at_eof", [True, False], ids=["at-eof", "bounded"])
+    def test_column_marker_budget_requires_room_for_one_character(self, ends_at_eof: bool) -> None:
+        output = "x" * 1000
+        first_page = next(result for budget in range(1, 500) if "start_column=" in (result := _truncate_read_file_output(output, budget, ends_at_eof=ends_at_eof)))
+        assert first_page.startswith("x\n... [truncated:")
+        assert "start_line=1, end_line=1, start_column=2" in first_page
+        just_short = _truncate_read_file_output(output, len(first_page) - 1, ends_at_eof=ends_at_eof)
+        assert just_short.startswith("... [truncated:")
+        assert len(just_short) <= len(first_page) - 1
 
     def test_a_budget_too_small_for_any_marker_still_says_the_output_was_cut(self):
         output = "".join(f"{i:04d} " + "x" * 55 + "\n" for i in range(1, 1001))
-        for max_chars in (10, 60, 150, 238):
+        for max_chars in (1, 10, 60, 150):
             result = _truncate_read_file_output(output, max_chars)
             assert len(result) <= max_chars
             assert result.startswith("... [truncated:"[:max_chars])

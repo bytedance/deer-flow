@@ -8,7 +8,7 @@ data. What a single test file covers is stated in that file, not here.
 
 ```bash
 cd backend
-make test                 # six offline shards (matches CI); TEST_JOBS=1 runs serially
+make test                 # eight offline shards (matches CI); TEST_JOBS=1 runs serially
 make test-blocking-io     # strict gate over tests/blocking_io/
 python -m pytest tests/test_<feature>.py::test_<name> -q
 ```
