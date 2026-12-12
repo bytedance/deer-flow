@@ -1,3 +1,4 @@
+{{- $pgRevision := include "deer-flow.externalPostgresRevision" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -29,6 +30,8 @@ spec:
         # Restart the Gateway to reload its Secret-backed URLs when a bundled Service is renamed.
         {{- if .Values.postgresql.enabled }}
         deerflow.tech/postgres-service: {{ include "deer-flow.postgresFullname" . | quote }}
+        {{- else if $pgRevision }}
+        deerflow.tech/postgres-revision: {{ $pgRevision | quote }}
         {{- end }}
         {{- if .Values.redis.enabled }}
         deerflow.tech/redis-service: {{ include "deer-flow.redisFullname" . | quote }}
@@ -212,7 +215,7 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ include "deer-flow.databaseUrlSecret" . }}
-                  key: database-url
+                  key: {{ include "deer-flow.databaseUrlKey" $pgRevision }}
             {{- end }}
             {{- /* Redis stream-bridge URL — only mounted when redis is configured
                   (bundled StatefulSet, external URL, or an existing Secret).

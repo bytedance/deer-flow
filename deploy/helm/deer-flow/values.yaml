@@ -298,6 +298,9 @@ postgresql:
     # -- Full DSN, e.g. postgresql://user:pass@host:5432/deerflow. Chart
     #    writes it into the Secret so it never touches the gateway env directly.
     databaseUrl: ""
+    # -- Optional non-secret revision for offline renderers. Bump it with every DSN change.
+    #    Leave empty for helm upgrade to track changes against the installed Secret.
+    rolloutRevision: ""
     # -- Secret you manage (key `database-url`). Use this with External Secrets
     #    / Vault / Sealed Secrets so the DSN never appears in values files.
     existingSecret: ""
