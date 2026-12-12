@@ -37,6 +37,7 @@ The script supports two directory layouts:
 import argparse
 import json
 import math
+import statistics
 import sys
 from collections import Counter
 from datetime import datetime, timezone
@@ -51,14 +52,10 @@ def calculate_stats(values: list[float]) -> dict:
     if not values:
         return {"mean": 0.0, "stddev": 0.0, "min": 0.0, "max": 0.0}
 
-    n = len(values)
-    mean = sum(values) / n
-
-    if n > 1:
-        variance = sum((x - mean) ** 2 for x in values) / (n - 1)
-        stddev = math.sqrt(variance)
-    else:
-        stddev = 0.0
+    # The statistics module sums the inputs exactly, so large but finite
+    # measurements neither overflow nor lose the differences between close values.
+    mean = float(statistics.mean(values))
+    stddev = float(statistics.stdev(values)) if len(values) > 1 else 0.0
 
     return {
         "mean": round(mean, 4),
@@ -77,11 +74,19 @@ def _read_timing_number(timing_data: dict, key: str, timing_file: Path) -> int |
         isinstance(value, bool)
         or not isinstance(value, (int, float))
         or value < 0
-        or (isinstance(value, float) and not math.isfinite(value))
+        or not _is_finite_float(value)
     ):
         print(f"Warning: ignoring invalid {key} in {timing_file}; expected a finite non-negative number", file=sys.stderr)
         return None
     return value
+
+
+def _is_finite_float(value: int | float) -> bool:
+    """Return whether a number fits in a finite float, as the statistics require."""
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def load_run_results(benchmark_dir: Path) -> dict:
@@ -169,7 +174,11 @@ def load_run_results(benchmark_dir: Path) -> dict:
 
                 # Read recorded tokens independently of the grading duration.
                 timing = grading.get("timing", {})
-                result["time_seconds"] = timing.get("total_duration_seconds", 0.0)
+                if not isinstance(timing, dict):
+                    print(f"Warning: ignoring non-object timing data in {grading_file}", file=sys.stderr)
+                    timing = {}
+                grading_duration = _read_timing_number(timing, "total_duration_seconds", grading_file)
+                result["time_seconds"] = grading_duration if grading_duration is not None else 0.0
                 timing_file = run_dir / "timing.json"
                 try:
                     if timing_file.exists():
