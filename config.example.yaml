@@ -750,6 +750,20 @@ models:
   #   supports_vision: false  # M2.7 is text-only; M3 supports vision
   #   supports_thinking: true
 
+  # Example: Vercel AI Gateway (OpenAI-compatible)
+  # Access 100+ models across providers through one key with zero markup (https://vercel.com/docs/ai-gateway).
+  # - name: vercel-claude-sonnet-4-5
+  #   display_name: Claude Sonnet 4.5 (Vercel AI Gateway)
+  #   use: langchain_openai:ChatOpenAI
+  #   model: anthropic/claude-sonnet-4.5
+  #   api_key: $AI_GATEWAY_API_KEY
+  #   base_url: https://ai-gateway.vercel.sh/v1
+  #   request_timeout: 600.0
+  #   max_retries: 2
+  #   max_tokens: 8192
+  #   temperature: 0.7
+  #   supports_vision: true
+
   # Example: OpenRouter (OpenAI-compatible)
   # OpenRouter models use the same ChatOpenAI + base_url pattern as other OpenAI-compatible gateways.
   # - name: openrouter-gemini-2.5-flash
