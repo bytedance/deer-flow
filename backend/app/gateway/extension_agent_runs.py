@@ -445,6 +445,12 @@ class _BoundAgentRuns:
         async with self._request("runs:cancel", thread_id) as request:
             await get_subagent_batch_service(request).cancel_batch(batch_id=batch_id, user_id=self._user_id, continuation_authority=self)
 
+    async def coordination_awaiting_reply(self, *, thread_id, run_id):
+        from app.gateway.run_inputs import thread_awaiting_reply
+
+        async with self._request("threads:read", thread_id) as request:
+            return await thread_awaiting_reply(request, thread_id, worker_run_id=run_id)
+
     async def coordination_result_text(self, *, thread_id, run_id):
         from app.gateway.conversation_access import _visible_text
         from app.gateway.deps import get_run_event_store

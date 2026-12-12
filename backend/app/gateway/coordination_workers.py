@@ -10,7 +10,7 @@ from fastapi import HTTPException
 
 from app.channels.connection_identity import feishu_private_binding
 from app.gateway.deps import get_agent_runs
-from deerflow.persistence.coordination.model import TaskStatus
+from deerflow.persistence.coordination.model import WAITING_FOR_CLARIFICATION, TaskStatus
 from deerflow.persistence.coordination.sql import TaskConflict, TaskNotFound
 from deerflow.persistence.coordination.workers import THREAD_PREFIX, WORKER_CHECKPOINT_RUN, WORKER_SHUTDOWN
 from deerflow.runtime.runs.manager import LEASE_ORPHAN_RECOVERY_ERROR, ORPHAN_RECOVERY_STOP_REASON, STARTUP_ORPHAN_RECOVERY_ERROR
@@ -296,7 +296,7 @@ class CoordinationWorkers:
     async def _drive(self, runs, owner, task_id, grant_id):
         while (turn := await self.repo.prepare(owner, task_id)) is not None:
             worker, execution, _project = turn
-            if execution["status"] == "waiting_for_input":
+            if execution["status"] in ("waiting_for_input", WAITING_FOR_CLARIFICATION):
                 return
             if execution["run_id"] is None:
                 await self._admit(runs, owner, task_id, turn, grant_id)
@@ -325,20 +325,58 @@ class CoordinationWorkers:
                         await self.repo.recover_checkpoint(owner, task_id, execution["id"], run.run_id, state["checkpoint_id"])
                         continue
             elif status == "success" and not run.stop_reason:
+                # A failed checkpoint read must leave the turn unsettled for recovery.
+                if await runs.coordination_awaiting_reply(thread_id=thread, run_id=run.run_id):
+                    status = WAITING_FOR_CLARIFICATION
+                    logger.info("Pausing worker inbox for task %s; thread has an unanswered question", task_id)
                 try:
                     artifacts = await runs.coordination_artifacts(thread_id=thread, run_id=run.run_id)
-                    if execution["frozen_input"].get("collect_result"):
+                    if status == "success" and execution["frozen_input"].get("collect_result"):
                         result_text = await runs.coordination_result_text(thread_id=thread, run_id=run.run_id)
                 except AgentRunError as exc:
                     if exc.status_code >= 500 or exc.status_code == 403:
                         raise
-                    status = "delivery_failed"
+                    if status == WAITING_FOR_CLARIFICATION:
+                        logger.warning("Worker artifacts unavailable while pausing task %s for clarification", task_id)
+                    else:
+                        status = "delivery_failed"
             elif status == "success":
                 status = "stopped"
             if not await self.repo.settle(owner, task_id, execution["id"], run.run_id, status, artifacts, result_text=result_text):
                 return  # The Coordinator's children are still running.
             if "expected_revision" in execution["frozen_input"] or execution["frozen_input"].get("collect_result"):
                 self._recovery_wakeup.set()
+
+    async def direct_chat(self, runs, owner, task_id, grant_id, key, content):
+        view = await self.repo.view(owner, task_id)
+        current = view["execution"]
+        question_execution = current["id"] if current and current["status"] == WAITING_FOR_CLARIFICATION else None
+        if current and current["status"] == "running" and current["run_id"] and not view["task"].get("coordinator"):
+            # A question can already be visible while its driver is settling.
+            # Only wait for that turn, never for the subsequent answer's worker.
+            thread = view["assignment"]["thread_id"]
+            if await runs.coordination_awaiting_reply(thread_id=thread, run_id=current["run_id"]):
+                question_execution = current["id"]
+                driver = self.watch(runs, owner, task_id, grant_id)
+                while not driver.done():
+                    latest = (await self.repo.view(owner, task_id))["execution"]
+                    if latest["id"] != current["id"] or latest["status"] != "running":
+                        break
+                    await asyncio.sleep(0.25)
+                if driver.done():
+                    driver.result()
+        turn, sequence = await self.repo.accept_chat(owner, task_id, key=key, content=content, question_execution=question_execution)
+        if turn is not None:
+            run_id = await self._admit(runs, owner, task_id, turn, grant_id)
+            self.watch(runs, owner, task_id, grant_id)
+            return run_id
+        driver = self.watch(runs, owner, task_id, grant_id)
+        while not (run_id := await self.repo.run_for_input(owner, task_id, sequence)):
+            if driver.done():
+                driver.result()
+                raise HTTPException(409, "Input queued; the worker is waiting for an explicit response")
+            await asyncio.sleep(0.25)
+        return run_id
 
     async def cancel(self, runs, owner, task_id, revision):
         task = await self.repo.request_cancel(owner, task_id, expected_revision=revision)
@@ -465,14 +503,8 @@ async def direct_worker_run(request, task_id, body, key):
             identifier = key or message.get("id") or uuid4().hex
             if not isinstance(identifier, str):
                 raise HTTPException(422, "Message ID must be a string")
-            row = await service.repo.append_input(owner, task_id, request_id="chat:" + sha256(identifier.encode()).hexdigest(), content=content)
-            driver = service.watch(runs, owner, task_id, grant_id)
-            # Streaming and wait endpoints must observe the Run that consumed this input.
-            while not (run_id := await service.repo.run_for_input(owner, task_id, row["sequence"])):
-                if driver.done():
-                    driver.result()
-                    raise HTTPException(409, "Input queued; the worker is waiting for an explicit interrupt response")
-                await asyncio.sleep(0.25)
+            chat_key = "chat:" + sha256(identifier.encode()).hexdigest()
+            run_id = await service.direct_chat(runs, owner, task_id, grant_id, chat_key, content)
         record = await get_run_manager(request).get(run_id, user_id=owner)
         if record is None:
             raise HTTPException(503, "Worker run is unavailable")

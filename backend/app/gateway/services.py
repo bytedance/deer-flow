@@ -3302,10 +3302,10 @@ async def start_run_reporting_reuse(
                 if artifact_lifetime is not None:
                     await await_drained(artifact_lifetime.aclose())
             if execution_context.agent_runs is not None and run_mgr.input_store is not None:
-                from app.gateway.run_inputs import dispatch_queued_inputs
+                from app.gateway.run_inputs import dispatch_queued_inputs, thread_awaiting_reply
                 from deerflow.runtime.runs.inputs import RunInputs
 
-                await dispatch_queued_inputs(RunInputs(run_mgr.input_store, record.run_id, record.user_id), agent_runs=execution_context.agent_runs, thread_id=thread_id)
+                await dispatch_queued_inputs(RunInputs(run_mgr.input_store, record.run_id, record.user_id), agent_runs=execution_context.agent_runs, thread_id=thread_id, awaiting_reply=lambda: thread_awaiting_reply(request, thread_id))
 
         try:
             async with goal_thread_lock(thread_id):
@@ -3439,6 +3439,13 @@ async def start_run_reporting_reuse(
                             return RunStart(record, created=False, reused=True)
                     else:
                         return RunStart(record, created=False, reused=True)
+                if check_queue := getattr(request.state, "check_queued_run", None):
+                    # The durable slot now excludes competing turns, including on other Gateway workers.
+                    try:
+                        await check_queue(record.run_id)
+                    except BaseException:
+                        await await_drained(run_mgr.cancel(record.run_id))
+                        raise
                 worker = run_after_metadata(record)
                 answered_approval = None
                 try:
