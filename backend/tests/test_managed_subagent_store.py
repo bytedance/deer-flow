@@ -7,6 +7,7 @@ import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from threading import Event, get_ident
 from types import SimpleNamespace
 
@@ -138,6 +139,136 @@ def test_sql_signature_detects_update_behind_existing_max_timestamp(sql_store):
 
     assert sql_store.get("writer").description == "Updated by a trailing node"
     assert sql_store.signature() != before
+
+
+def test_file_signature_detects_same_size_update_with_unchanged_mtime(
+    file_store,
+    tmp_path,
+):
+    definition = _definition()
+    file_store.create(definition)
+    path = tmp_path / "managed-subagents" / "researcher.json"
+    before = file_store.signature()
+    metadata = path.stat()
+
+    file_store.update(
+        definition.model_copy(update={"description": "Summarizes a bounded topic"}),
+    )
+    os.utime(path, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+
+    assert path.stat().st_size == metadata.st_size
+    assert path.stat().st_mtime_ns == metadata.st_mtime_ns
+    assert file_store.get("researcher").description == "Summarizes a bounded topic"
+    assert file_store.signature() != before
+
+
+def test_file_signature_hashes_without_parsing_catalog(file_store, monkeypatch):
+    file_store.create(_definition())
+    monkeypatch.setattr(
+        ManagedSubagentDefinition,
+        "model_validate_json",
+        lambda *_args, **_kwargs: pytest.fail("signature must not parse definitions"),
+    )
+
+    assert file_store.signature()
+
+
+def test_registry_does_not_mix_file_snapshot_with_a_concurrent_edit(
+    file_store,
+    tmp_path,
+    monkeypatch,
+):
+    initial = _definition().model_copy(update={"description": "Initial description"})
+    replacement = initial.model_copy(update={"description": "Changed description"})
+    file_store.create(initial)
+    path = tmp_path / "managed-subagents" / "researcher.json"
+    metadata = path.stat()
+    original_read_bytes = Path.read_bytes
+    mutated = False
+
+    def read_bytes_then_edit(path_obj):
+        nonlocal mutated
+        payload = original_read_bytes(path_obj)
+        if path_obj == path and not mutated:
+            mutated = True
+            path.write_text(
+                replacement.model_dump_json(indent=2) + "\n",
+                encoding="utf-8",
+                newline="",
+            )
+            os.utime(path, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+        return payload
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes_then_edit)
+    monkeypatch.setattr(registry, "get_managed_subagent_store", lambda _config=None: file_store)
+    monkeypatch.setattr(registry, "_managed_definitions_cache", {})
+    registry_clock = SimpleNamespace(monotonic=lambda: 0.0)
+    monkeypatch.setattr(registry, "time", registry_clock)
+    config = SubagentsAppConfig()
+
+    registry.get_subagent_config(initial.name, app_config=config)
+    assert mutated
+    assert path.stat().st_size == metadata.st_size
+    assert path.stat().st_mtime_ns == metadata.st_mtime_ns
+
+    path.write_text(
+        initial.model_dump_json(indent=2) + "\n",
+        encoding="utf-8",
+        newline="",
+    )
+    os.utime(path, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+    registry_clock.monotonic = lambda: registry._MANAGED_SIGNATURE_TTL_SECONDS
+
+    resolved = registry.get_subagent_config(initial.name, app_config=config)
+    assert resolved is not None
+    assert resolved.description == initial.description
+
+
+def test_registry_ttl_rechecks_sql_signature_without_reloading_catalog(
+    sql_store,
+    monkeypatch,
+):
+    definition = _definition()
+    sql_store.create(definition)
+    signature_calls = 0
+    snapshot_calls = 0
+    original_signature = sql_store.signature
+    original_snapshot = sql_store.snapshot
+
+    def signature():
+        nonlocal signature_calls
+        signature_calls += 1
+        return original_signature()
+
+    def snapshot():
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return original_snapshot()
+
+    monkeypatch.setattr(sql_store, "signature", signature)
+    monkeypatch.setattr(sql_store, "snapshot", snapshot)
+    monkeypatch.setattr(registry, "get_managed_subagent_store", lambda _config=None: sql_store)
+    monkeypatch.setattr(registry, "_managed_definitions_cache", {})
+    registry_clock = SimpleNamespace(monotonic=lambda: 0.0)
+    monkeypatch.setattr(registry, "time", registry_clock)
+    config = SubagentsAppConfig()
+
+    assert registry.get_subagent_config(definition.name, app_config=config).description == definition.description
+    assert signature_calls == 0
+    assert snapshot_calls == 1
+
+    registry_clock.monotonic = lambda: registry._MANAGED_SIGNATURE_TTL_SECONDS
+    assert registry.get_subagent_config(definition.name, app_config=config).description == definition.description
+    assert signature_calls == 1
+    assert snapshot_calls == 1
+
+    updated = definition.model_copy(update={"description": "Updated description"})
+    sql_store.update(updated)
+    registry_clock.monotonic = lambda: 2 * registry._MANAGED_SIGNATURE_TTL_SECONDS
+
+    assert registry.get_subagent_config(definition.name, app_config=config).description == updated.description
+    assert signature_calls == 2
+    assert snapshot_calls == 2
 
 
 def test_sql_signature_changes_when_the_clock_does_not_advance(sql_store, monkeypatch):

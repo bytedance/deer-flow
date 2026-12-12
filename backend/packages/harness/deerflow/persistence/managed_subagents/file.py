@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import tempfile
@@ -37,16 +38,34 @@ class FileManagedSubagentStore(ManagedSubagentStore):
         return ManagedSubagentDefinition.model_validate_json(path.read_text(encoding="utf-8"))
 
     def list(self) -> list[ManagedSubagentDefinition]:
+        return self._read_snapshot()[1]
+
+    def _read_payloads(self) -> tuple[Hashable, list[tuple[Path, bytes]]]:
         root = get_paths().managed_subagents_dir
         if not root.exists():
-            return []
-        definitions: list[ManagedSubagentDefinition] = []
+            return (), []
+        signature: list[tuple[str, bytes]] = []
+        payloads: list[tuple[Path, bytes]] = []
         for path in sorted(root.glob("*.json")):
             try:
-                definitions.append(ManagedSubagentDefinition.model_validate_json(path.read_text(encoding="utf-8")))
-            except Exception:  # noqa: BLE001 — one corrupt definition must not hide the catalog
+                payload = path.read_bytes()
+            except OSError:
+                continue
+            signature.append((path.name, hashlib.sha256(payload).digest()))
+            payloads.append((path, payload))
+        return tuple(signature), payloads
+
+    def _read_snapshot(
+        self,
+    ) -> tuple[Hashable, list[ManagedSubagentDefinition]]:
+        signature, payloads = self._read_payloads()
+        definitions: list[ManagedSubagentDefinition] = []
+        for path, payload in payloads:
+            try:
+                definitions.append(ManagedSubagentDefinition.model_validate_json(payload))
+            except Exception:  # noqa: BLE001 - one corrupt definition must not hide the catalog
                 logger.warning("Skipping invalid managed subagent definition %s", path, exc_info=True)
-        return sorted(definitions, key=lambda item: item.name)
+        return signature, sorted(definitions, key=lambda item: item.name)
 
     def create(self, definition: ManagedSubagentDefinition) -> None:
         normalize_managed_subagent_name(definition.name, for_creation=True)
@@ -76,17 +95,12 @@ class FileManagedSubagentStore(ManagedSubagentStore):
             return True
 
     def signature(self) -> Hashable:
-        root = get_paths().managed_subagents_dir
-        if not root.exists():
-            return ()
-        signature: list[tuple[str, int, int]] = []
-        for path in sorted(root.glob("*.json")):
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            signature.append((path.name, stat.st_mtime_ns, stat.st_size))
-        return tuple(signature)
+        return self._read_payloads()[0]
+
+    def snapshot(
+        self,
+    ) -> tuple[Hashable, list[ManagedSubagentDefinition]]:
+        return self._read_snapshot()
 
     @staticmethod
     def _atomic_write(path: Path, definition: ManagedSubagentDefinition, *, overwrite: bool = True) -> None:
