@@ -2505,6 +2505,32 @@ describe("getToolCalls", () => {
     },
   );
 
+  test("a nameless duplicate prevents guessing the owner of a leading result", () => {
+    const leading: Message = {
+      type: "tool",
+      tool_call_id: call.id,
+      content: "leading result",
+    };
+    const owner: Message = {
+      type: "ai",
+      id: "owner",
+      content: "",
+      tool_calls: [call],
+    };
+    const other = {
+      type: "ai",
+      content: "",
+      tool_calls: JSON.stringify([{ id: call.id }]),
+    } as unknown as Message;
+    expect(getToolCalls(other)).toEqual([]);
+    expect(
+      findToolCallResult(call.id, [leading, owner, other], "owner"),
+    ).toBeUndefined();
+    expect(findToolCallResult(call.id, [owner, leading, other], "owner")).toBe(
+      "leading result",
+    );
+  });
+
   test("pairs serialized calls by occurrence when IDs repeat", () => {
     const owner = (id: string): Message =>
       ({

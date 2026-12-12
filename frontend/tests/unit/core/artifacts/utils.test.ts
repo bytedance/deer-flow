@@ -613,6 +613,21 @@ describe("artifact URL helpers", () => {
       ]);
     });
 
+    test("rejects an ambiguous receipt even when the duplicate has no tool name", async () => {
+      const { collectThreadArtifactPaths } = await loadFreshArtifactUtils();
+      const calls = [handoff("same", `${outputs}/report.md`), { id: "same" }];
+      for (const tool_calls of [calls, JSON.stringify(calls)]) {
+        const assistant = {
+          type: "ai",
+          content: "",
+          tool_calls,
+        } as unknown as Message;
+        expect(
+          collectThreadArtifactPaths([], [assistant, result("same")]),
+        ).toEqual([]);
+      }
+    });
+
     test("restores a handoff once with identical success receipts", async () => {
       const { collectThreadArtifactPaths } = await loadFreshArtifactUtils();
       const delivered = `${outputs}/report.md`;

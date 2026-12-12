@@ -15,6 +15,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+// An omitted list means no calls. An unreadable list cannot establish that.
+export function readToolCallList(value: unknown): unknown[] | undefined {
+  if (value === undefined) return [];
+  const calls = parseJSON(value);
+  return Array.isArray(calls) ? calls : undefined;
+}
+
+// Preserve every occurrence, including IDs on calls that Steps cannot display.
+export function getToolCallIds(value: unknown): string[] {
+  const ids: string[] = [];
+  for (const call of readToolCallList(value) ?? []) {
+    if (isRecord(call) && typeof call.id === "string" && call.id) {
+      ids.push(call.id);
+    }
+  }
+  return ids;
+}
+
 function isToolCallList(calls: unknown[]): calls is ToolCall[] {
   for (const call of calls) {
     if (
@@ -42,14 +60,14 @@ export function getToolCalls(message: {
   tool_calls?: unknown;
 }): ToolCall[] {
   if (message.type !== "ai") return [];
-  const calls = parseJSON(message.tool_calls);
-  if (!Array.isArray(calls)) return [];
+  const calls = readToolCallList(message.tool_calls);
+  if (!calls) return [];
 
   // Keep SDK arrays and provider metadata intact on the common path.
   if (isToolCallList(calls)) return calls;
 
   const normalized: ToolCall[] = [];
-  for (const call of calls as unknown[]) {
+  for (const call of calls) {
     if (
       !isRecord(call) ||
       typeof call.name !== "string" ||

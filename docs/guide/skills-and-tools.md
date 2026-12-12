@@ -3,7 +3,10 @@
 The chat Steps panel also accepts saved tool-call lists and argument objects
 encoded as complete JSON strings. Each valid named call remains one step, and
 its ID links it to the corresponding result. Malformed JSON lists, non-list
-values, and entries without a valid tool name are ignored. If a named call's
+values, and entries without a valid tool name are hidden from Steps. An ID
+on a hidden call still counts when checking whether a result or shared
+artifact receipt is ambiguous. Artifact rewrites accept an answer only when
+the call list is absent or decodes to an empty array. If a named call's
 arguments are missing or cannot be read as a JSON object, its step uses the
 normal fallback label and empty arguments while retaining the result. This
 compatibility handling is for display; it does not repair or execute calls.

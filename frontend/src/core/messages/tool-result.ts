@@ -1,4 +1,4 @@
-import { getToolCalls } from "./tool-calls";
+import { getToolCallIds } from "./tool-calls";
 
 type ToolResultMessage = {
   type?: string;
@@ -23,19 +23,18 @@ export function indexToolResults<T extends ToolResultMessage>(
       if (message.type !== "ai") continue;
       previousAssistant.set(index, assistantIndex);
       assistantIndex = index;
-      for (const call of getToolCalls(message)) {
-        if (!call.id) continue;
-        uniqueOwners.set(call.id, uniqueOwners.has(call.id) ? -1 : index);
+      for (const id of getToolCallIds(message.tool_calls)) {
+        uniqueOwners.set(id, uniqueOwners.has(id) ? -1 : index);
       }
     }
 
     assistantIndex = -1;
-    let assistantCalls = new Set<string | undefined>();
+    let assistantCalls = new Set<string>();
     for (let index = groupStart; index < end; index += 1) {
       const message = messages[index]!;
       if (message.type === "ai") {
         assistantIndex = index;
-        assistantCalls = new Set(getToolCalls(message).map((call) => call.id));
+        assistantCalls = new Set(getToolCallIds(message.tool_calls));
       }
       if (message.type !== "tool" || !message.tool_call_id) continue;
       const uniqueOwner = uniqueOwners.get(message.tool_call_id);
