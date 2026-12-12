@@ -630,6 +630,12 @@
 
 ### 修复
 
+- **对话：** 新会话首条消息的运行请求被拒绝时，不再丢失草稿。
+  输入框保留文字（刷新后草稿仍在），新会话欢迎态恢复。`thread.submit` 本身不再等同于发送成功：
+  只有 Gateway 接受了这次运行，发送才会 resolve，因此一次性的输入框状态在确认接收时才清理，
+  而不是在派发时清理。仅为这次被拒发送而由 Gateway 准入创建的 0 消息会话会保留下来；
+  要安全识别并删除它，需要后端提供条件删除。([#8092])
+
 - **智能体：** 压缩被跳过或失败后，长线程不会再因此无法调用模型。每次模型请求前，
   `ContextBudgetMiddleware` 会把请求的近似 token 数与模型条目声明的 `context_window`
   （扣除为模型回复预留的空间）比较，只裁剪发给模型的请求副本。它会保留系统消息和当前
@@ -16411,4 +16417,5 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#8867]: https://github.com/bytedance/deer-flow/pull/8867
 [#8870]: https://github.com/bytedance/deer-flow/pull/8870
 [#8884]: https://github.com/bytedance/deer-flow/pull/8884
+[#8092]: https://github.com/bytedance/deer-flow/pull/8092
 [#9099]: https://github.com/bytedance/deer-flow/issues/9099
