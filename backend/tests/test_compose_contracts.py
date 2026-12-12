@@ -277,6 +277,30 @@ def test_make_docker_start_keeps_the_dotenv_credentials_key(tmp_path, env_file: 
     assert _render_credentials_key_through_docker_start(tmp_path, env_file, shell_value)["DEER_FLOW_CREDENTIALS_KEY"] == expected
 
 
+@requires_docker_compose
+@pytest.mark.skipif(BASH_EXECUTABLE is None, reason="bash is required to run scripts/docker.sh")
+@pytest.mark.parametrize(
+    ("env_file", "shell_env", "expected"),
+    [
+        ("", {}, ("127.0.0.1", "2026")),
+        ("BIND_HOST=0.0.0.0\nPORT=8080\n", {}, ("0.0.0.0", "8080")),
+        ("BIND_HOST='0.0.0.0'\r\nexport PORT=8080 # 2026 is taken\r\n", {}, ("0.0.0.0", "8080")),
+        ("BIND_HOST=0.0.0.0\nPORT=8080\n", {"BIND_HOST": "127.0.0.1", "PORT": "9090"}, ("127.0.0.1", "9090")),
+    ],
+    ids=["unset", "dotenv", "quoted-crlf-export", "shell-export-wins"],
+)
+def test_make_docker_start_publishes_the_dotenv_bind_host_and_port(tmp_path, env_file: str, shell_env: dict[str, str], expected: tuple[str, str]):
+    """``make docker-start`` must publish nginx on the ``.env`` BIND_HOST and PORT, as ``make up`` and ``make dev`` do."""
+    with pytest.MonkeyPatch.context() as mp:
+        for var in ("BIND_HOST", "PORT"):
+            mp.delenv(var, raising=False)
+        for var, value in shell_env.items():
+            mp.setenv(var, value)
+        services = _render_services_through_docker_start(tmp_path, env_file, shell_var="DEER_FLOW_UNUSED")
+    (port,) = services["nginx"]["ports"]
+    assert (port["host_ip"], port["published"]) == expected
+
+
 # --- test_compose_provisioner_api_key ---
 
 PROVISIONER_MODE_CONFIG = "sandbox:\n  use: deerflow.community.aio_sandbox:AioSandboxProvider\n  provisioner_url: http://provisioner:8002\n  provisioner_api_key: $PROVISIONER_API_KEY\n"

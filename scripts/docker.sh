@@ -155,6 +155,7 @@ ensure_env_files() {
 # `environment:` entries (defaulting to nginx and to empty) outrank the same keys
 # loaded through env_file and would replace the operator's values. An empty
 # PROVISIONER_API_KEY makes the provisioner reject every /api/* request.
+# BIND_HOST and PORT pick the published nginx address, as they do for `make up`.
 #
 # Compose parses .env itself: a stub project rendered with --env-file reports
 # each value, so `export KEY=value`, `KEY = value`, quotes and inline comments
@@ -172,7 +173,7 @@ load_proxy_env_from_dotenv() {
         return
     fi
 
-    for var in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy AUTH_TRUSTED_PROXIES DEER_FLOW_CREDENTIALS_KEY PROVISIONER_API_KEY; do
+    for var in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy AUTH_TRUSTED_PROXIES DEER_FLOW_CREDENTIALS_KEY PROVISIONER_API_KEY BIND_HOST PORT; do
         # A dotenv entry spells out its key, so a file that never names the key
         # cannot set it, and the common case needs no Compose call.
         if [ -z "${!var+x}" ] && grep -qF -- "$var" "$env_file"; then
@@ -476,8 +477,8 @@ start() {
     echo "  DeerFlow Docker is starting!"
     echo "=========================================="
     echo ""
-    echo "  🌐 Application: http://localhost:2026"
-    echo "  📡 API Gateway: http://localhost:2026/api/*"
+    echo "  🌐 Application: http://localhost:${PORT:-2026}"
+    echo "  📡 API Gateway: http://localhost:${PORT:-2026}/api/*"
     echo "  🤖 Runtime:     Gateway embedded"
     echo "  API:            /api/langgraph/* → Gateway"
     echo ""
