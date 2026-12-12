@@ -267,6 +267,9 @@ class SandboxConfig(BaseModel):
         mounts: List of volume mounts to share directories with the container
         thread_data_mounts: Override whether thread data is already visible to
             the sandbox through shared mounts. Omit to auto-detect from the backend.
+        provisioner_api_key: API key sent to the provisioner service.
+        provisioner_url: Base URL of the sandbox provisioner. A non-empty value
+            selects remote provisioner mode instead of local containers.
 
     AioSandboxProvider and E2BSandboxProvider shared options:
         ownership: Cross-instance sandbox ownership store (memory | redis). Multi-instance
@@ -465,6 +468,16 @@ class SandboxConfig(BaseModel):
             "stripped on each side before comparing, so a Secret-mounted key with "
             "a trailing newline still authenticates. "
             "The provisioner rejects all /api/* requests when the key is unset or mismatched."
+        ),
+    )
+    provisioner_url: str | None = Field(
+        default=None,
+        description=(
+            "Base URL of the sandbox provisioner (e.g. http://provisioner:8002). "
+            "A non-empty value selects AioSandboxProvider's remote provisioner mode; "
+            "empty, null or absent selects local Docker containers. The URL is not "
+            "validated here: the documented mode detection treats any non-empty "
+            "string as provisioner mode."
         ),
     )
 

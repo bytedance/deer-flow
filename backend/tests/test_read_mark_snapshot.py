@@ -57,7 +57,7 @@ async def test_default_gate_cannot_authorize_a_version_the_read_did_not_return(t
     monkeypatch.setattr(tools, "ensure_sandbox_initialized", lambda runtime: sandbox)
     monkeypatch.setattr(tools, "ensure_sandbox_initialized_async", initialize_async)
     config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider", "read_file_output_max_chars": max_chars}})
-    monkeypatch.setattr(tools, "get_app_config", lambda: config)
+    monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda: config)
     middlewares = build_lead_runtime_middlewares(app_config=config)
     assert config.read_before_write.enabled is True
     assert any(isinstance(item, ReadBeforeWriteMiddleware) for item in middlewares)
