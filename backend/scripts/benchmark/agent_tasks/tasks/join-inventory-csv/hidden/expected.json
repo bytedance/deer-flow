@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "header": ["sku", "name", "total_qty", "stock_value"],
+  "rows": [
+    {"sku": "SYN-101", "name": "Widget Alpha", "total_qty": 10, "stock_value": 100},
+    {"sku": "SYN-102", "name": "Widget Beta", "total_qty": 3, "stock_value": 75},
+    {"sku": "SYN-104", "name": "Module Delta", "total_qty": 10, "stock_value": 150},
+    {"sku": "SYN-105", "name": "Sensor Epsilon", "total_qty": 4, "stock_value": 120}
+  ]
+}
