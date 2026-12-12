@@ -65,6 +65,7 @@ rs.mock("@/components/ui/dropdown-menu", () => ({
   ),
 }));
 rs.mock("@/components/ai-elements/prompt-input", () => ({
+  PromptInputProvider: ({ children }: PropsWithChildren) => <>{children}</>,
   PromptInput: ({
     children,
     onSubmit,
