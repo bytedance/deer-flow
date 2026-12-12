@@ -11,7 +11,10 @@ from types import SimpleNamespace
 
 import pytest
 from langchain_core.messages import ToolMessage
+from langgraph.prebuilt.tool_node import ToolCallRequest
 
+from deerflow.agents.middlewares import harness_guard_middleware
+from deerflow.config.harness_guard_config import HarnessGuardConfig
 from deerflow.sandbox import tools as sandbox_tools
 from deerflow.sandbox.exceptions import SandboxRuntimeError
 
@@ -224,6 +227,8 @@ async def test_async_write_and_replace_readonly_guard_stays_off_event_loop_with_
 
     loop_tid = threading.get_ident()
     config_reads_on_loop: list[bool] = []
+    batch_steps: list[tuple[str, int]] = []
+    batch_path = "/mnt/user-data/workspace/note.py"
 
     def tracked_get_app_config():
         config_reads_on_loop.append(threading.get_ident() == loop_tid)
@@ -242,9 +247,13 @@ async def test_async_write_and_replace_readonly_guard_stays_off_event_loop_with_
             self.files: dict[str, str] = {}
 
         def read_file(self, target: str) -> str:
+            if target == batch_path:
+                batch_steps.append(("read", threading.get_ident()))
             return self.files[target]
 
         def write_file(self, target: str, content: str, append: bool = False) -> None:
+            if target == batch_path:
+                batch_steps.append(("write", threading.get_ident()))
             self.files[target] = (self.files.get(target, "") + content) if append else content
 
     remote_sandbox = FakeRemoteSandbox()
@@ -266,6 +275,13 @@ async def test_async_write_and_replace_readonly_guard_stays_off_event_loop_with_
     monkeypatch.setattr(sandbox_tools, "ensure_sandbox_initialized", fake_ensure_sync)
     monkeypatch.setattr(sandbox_tools, "ensure_thread_directories_exist", lambda _rt: None)
     monkeypatch.setattr(sandbox_tools, "authorize_sandbox_execution_async", _noop_authz)
+    verify_syntax = harness_guard_middleware.verify_content_syntax
+
+    def tracked_syntax(path, content):
+        batch_steps.append(("verify", threading.get_ident()))
+        return verify_syntax(path, content)
+
+    monkeypatch.setattr(harness_guard_middleware, "verify_content_syntax", tracked_syntax)
 
     def _clear_skills_cache() -> None:
         if hasattr(sandbox_tools._get_skills_container_path, "_cached"):
@@ -275,6 +291,7 @@ async def test_async_write_and_replace_readonly_guard_stays_off_event_loop_with_
         state={"sandbox": {"sandbox_id": remote_sandbox.id}},
         context={"thread_id": "t1", "user_id": "u1"},
         config={},
+        tool_call_id="batch-replace",
     )
 
     try:
@@ -284,6 +301,27 @@ async def test_async_write_and_replace_readonly_guard_stays_off_event_loop_with_
         _clear_skills_cache()
         assert await sandbox_tools._str_replace_tool_async(runtime, "/mnt/user-data/workspace/note.txt", "world", "deer") == "OK"
         assert remote_sandbox.files["/mnt/user-data/workspace/note.txt"] == "hello deer"
+
+        remote_sandbox.files[batch_path] = "value = (1)\n"
+        batch_args = {"path": batch_path, "edits": [{"old_str": "(", "new_str": "["}, {"old_str": ")", "new_str": "]"}]}
+        request = ToolCallRequest(
+            tool_call={"name": "str_replace", "args": batch_args, "id": "batch-replace"},
+            tool=sandbox_tools.str_replace_tool,
+            state=runtime.state,
+            runtime=runtime,
+        )
+        guard = harness_guard_middleware.HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True))
+
+        async def replace(_request):
+            content = await sandbox_tools.str_replace_tool.coroutine(runtime, **batch_args)
+            assert content == "OK"
+            return ToolMessage(content=content, tool_call_id="batch-replace", name="str_replace")
+
+        _clear_skills_cache()
+        assert (await guard.awrap_tool_call(request, replace)).content == "OK"
+        assert remote_sandbox.files[batch_path] == "value = [1]\n"
+        assert [step for step, _ in batch_steps] == ["read", "verify", "verify", "write"]
+        assert all(tid != loop_tid for _, tid in batch_steps)
 
         # 2. Rejected read-only paths with a cold cache must stay off-loop and avoid acquisition.
         init_calls.clear()

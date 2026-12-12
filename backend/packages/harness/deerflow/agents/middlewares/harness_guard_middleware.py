@@ -18,8 +18,10 @@ import re
 import threading
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, override
 
 from langchain.agents.middleware import AgentMiddleware
@@ -35,7 +37,7 @@ from deerflow.agents.middlewares.tool_result_meta import (
 )
 from deerflow.agents.middlewares.tool_transform_meta import append_tool_transform
 from deerflow.config.harness_guard_config import HarnessGuardConfig
-from deerflow.sandbox.tools import _replace_keeping_line_endings, read_current_file_content
+from deerflow.sandbox.tools import _BATCH_SYNTAX_CHECK, _replace_keeping_line_endings, _uses_locked_str_replace_batch, read_current_file_content
 
 logger = logging.getLogger(__name__)
 
@@ -262,8 +264,7 @@ class HarnessGuardMiddleware(AgentMiddleware):
     def _scope_key(self, request: ToolCallRequest) -> _ScopeKey:
         return self._get_thread_id(request.runtime), self._get_run_id(request.runtime)
 
-    def _check_write_syntax_block(self, request: ToolCallRequest) -> ToolMessage | None:
-        """Perform pre-execution syntax validation on write operations."""
+    def _syntax_path(self, request: ToolCallRequest) -> str | None:
         if not self.config.write_verify_syntax or not self.config.block_on_syntax_error:
             return None
 
@@ -276,25 +277,51 @@ class HarnessGuardMiddleware(AgentMiddleware):
             return None
 
         file_path = args.get("path") or args.get("file_path") or args.get("filename")
-        if not isinstance(file_path, str) or not file_path:
+        if not isinstance(file_path, str) or not file_path.endswith((".py", ".json")):
             return None
+        return file_path
 
-        err: str | None = None
+    @contextmanager
+    def _batch_syntax_check(self, request: ToolCallRequest) -> Iterator[bool]:
+        batch = _uses_locked_str_replace_batch(request.tool, request.tool_call.get("args"))
+        path = self._syntax_path(request) if batch else None
+        if path is None:
+            yield batch
+            return
+        check = partial(self._check_spliced_syntax, request, path, reject_empty_json=True)
+        token = _BATCH_SYNTAX_CHECK.set((getattr(request.runtime, "tool_call_id", None), path, check))
+        try:
+            yield batch
+        finally:
+            _BATCH_SYNTAX_CHECK.reset(token)
 
-        if tool_name == "str_replace":
-            old_str = args.get("old_str")
-            new_str = args.get("new_str")
-            if isinstance(old_str, str) and isinstance(new_str, str) and (file_path.endswith(".py") or file_path.endswith(".json")):
-                try:
-                    current = read_current_file_content(request.runtime, file_path)
-                    spliced = _replace_keeping_line_endings(current, old_str, new_str, bool(args.get("replace_all", False)))
-                    if spliced is not None and verify_content_syntax(file_path, current) is None:
-                        err = verify_content_syntax(file_path, spliced)
-                except Exception:
-                    # Fail open on sandbox read errors and let str_replace handle execution
-                    err = None
+    def _check_write_syntax_block(self, request: ToolCallRequest) -> ToolMessage | None:
+        """Check a legacy single replacement before its tool handler."""
+        file_path = self._syntax_path(request)
+        if file_path is None:
+            return None
+        args = request.tool_call["args"]
+        old_str, new_str = args.get("old_str"), args.get("new_str")
+        if isinstance(old_str, str) and isinstance(new_str, str):
+            try:
+                current = read_current_file_content(request.runtime, file_path)
+                spliced = _replace_keeping_line_endings(current, old_str, new_str, bool(args.get("replace_all", False)))
+                if spliced is not None:
+                    return self._check_spliced_syntax(request, file_path, current, spliced)
+            except Exception:
+                # Let the single-edit tool report its own read errors.
+                pass
+        return None
 
-        if err and self.config.block_on_syntax_error:
+    def _check_spliced_syntax(self, request: ToolCallRequest, file_path: str, current: str, spliced: str, *, reject_empty_json: bool = False) -> ToolMessage | None:
+        if verify_content_syntax(file_path, current) is not None:
+            return None
+        if reject_empty_json and not spliced and file_path.endswith(".json"):
+            err = "Invalid JSON format: empty document"
+        else:
+            err = verify_content_syntax(file_path, spliced)
+        if err:
+            tool_name = str(request.tool_call.get("name") or "")
             tool_call_id = str(request.tool_call.get("id") or "missing-id")
             logger.warning("HarnessGuard blocked syntax-invalid write to %s: %s", file_path, err)
             msg = ToolMessage(
@@ -433,11 +460,12 @@ class HarnessGuardMiddleware(AgentMiddleware):
         if not self.config.enabled:
             return handler(request)
 
-        blocked = self._check_write_syntax_block(request)
-        if blocked is not None:
-            return blocked
-
-        result = handler(request)
+        with self._batch_syntax_check(request) as batch:
+            if not batch:
+                blocked = self._check_write_syntax_block(request)
+                if blocked is not None:
+                    return blocked
+            result = handler(request)
         return self._post_process_result(request, result)
 
     @override
@@ -449,9 +477,10 @@ class HarnessGuardMiddleware(AgentMiddleware):
         if not self.config.enabled:
             return await handler(request)
 
-        blocked = await asyncio.to_thread(self._check_write_syntax_block, request)
-        if blocked is not None:
-            return blocked
-
-        result = await handler(request)
+        with self._batch_syntax_check(request) as batch:
+            if not batch:
+                blocked = await asyncio.to_thread(self._check_write_syntax_block, request)
+                if blocked is not None:
+                    return blocked
+            result = await handler(request)
         return self._post_process_result(request, result)

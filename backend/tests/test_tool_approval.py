@@ -532,6 +532,75 @@ async def test_ask_really_stops_then_executes_exact_call_once():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("decision", "changed"), [("approve", False), ("reject", False), ("approve", True)])
+async def test_batch_str_replace_approval_applies_to_one_file_version(tmp_path, monkeypatch, decision, changed):
+    from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
+    from deerflow.agents.thread_state import ThreadState
+    from deerflow.sandbox import tools
+    from deerflow.sandbox.local.local_sandbox import LocalSandbox
+
+    target = tmp_path / "sample.txt"
+    source = b"old first\r\nold second\n"
+    target.write_bytes(source)
+    sandbox = LocalSandbox("local:approval-test")
+    writes = Mock(wraps=sandbox.write_file)
+    monkeypatch.setattr(sandbox, "write_file", writes)
+    monkeypatch.setattr(tools, "ensure_sandbox_initialized", lambda _: sandbox)
+    monkeypatch.setattr(tools, "ensure_sandbox_initialized_async", AsyncMock(return_value=sandbox))
+    path = "/mnt/user-data/workspace/sample.txt"
+    args = {"path": path, "edits": [{"old_str": "old first", "new_str": "new first"}, {"old_str": "old second", "new_str": "new second"}]}
+    model = FakeToolCallingModel(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"path": path}, "id": "read"}]),
+            AIMessage(content="", tool_calls=[{"name": "str_replace", "args": args, "id": "replace"}]),
+            AIMessage(content="done"),
+        ]
+    )
+    policy = HitlApprovalConfig(enabled=True, tools=["str_replace"], default_mode="ask")
+    approval = ToolApprovalMiddleware(policy, app_config=AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, hitl_approval=policy))
+    graph = create_agent(
+        model,
+        tools=[tools.read_file_tool, tools.str_replace_tool],
+        middleware=[approval, ReadBeforeWriteMiddleware()],
+        state_schema=ThreadState,
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "approval-test"}}
+    context = {"thread_id": "approval-test"}
+    paused = await graph.ainvoke(
+        {
+            "messages": [("user", "Apply the two replacements")],
+            "sandbox": {"sandbox_id": sandbox.id},
+            "thread_data": {"workspace_path": str(tmp_path)},
+        },
+        config,
+        context=context,
+    )
+    actions = paused["__interrupt__"][0].value["actions"]
+    assert len(actions) == 1
+    assert actions[0]["tool_call_id"] == "replace"
+    assert actions[0]["args_summary"] == args
+    writes.assert_not_called()
+    assert target.read_bytes() == source
+
+    # Leave both anchors in place. Only the version check can refuse this case.
+    externally_changed = source + b"another writer\r\n"
+    if changed:
+        target.write_bytes(externally_changed)
+    result = await graph.ainvoke(Command(resume=response(paused, decision)), config, context=context)
+    message = next(m for m in result["messages"] if isinstance(m, ToolMessage) and m.tool_call_id == "replace")
+    if decision == "approve" and not changed:
+        assert message.content == "OK"
+        assert writes.call_count == 1
+        assert target.read_bytes() == b"new first\r\nnew second\n"
+    else:
+        assert message.status == "error"
+        assert (WRITE_BLOCK_KEY in message.additional_kwargs) is changed
+        writes.assert_not_called()
+        assert target.read_bytes() == (externally_changed if changed else source)
+
+
+@pytest.mark.asyncio
 async def test_rejection_and_stale_response_never_execute():
     for decision in ("reject", "approve"):
         graph, config, calls = graph_fixture()
