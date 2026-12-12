@@ -25,7 +25,9 @@ describe("MarkdownContent bounded streaming cadence", () => {
       void rs.advanceTimersByTime(1);
     });
     const firstCommitLength = container.textContent?.length ?? 0;
-    expect(firstCommitLength).toBeGreaterThanOrEqual(64);
+    // Exactly the floor: 200 units over six commits is 34, so the 64-unit
+    // minimum decides. A reveal that over-adjusts would commit 65 here.
+    expect(firstCommitLength).toBe(64);
     expect(firstCommitLength).toBeLessThan(200);
 
     act(() => {
@@ -37,6 +39,23 @@ describe("MarkdownContent bounded streaming cadence", () => {
       rerender(<MarkdownContent content={content} isLoading={false} />),
     );
     expect(container.textContent).toBe(content);
+  });
+
+  it("commits a whole code point when the reveal lands inside a surrogate pair", async () => {
+    rs.useFakeTimers();
+    // The first commit is 64 UTF-16 units; this content puts the high half of
+    // an astral character at index 63, so a unit-based cut stops between the
+    // two halves and the bubble shows U+FFFD for that frame.
+    const prefix = "x".repeat(63);
+    const content = `${prefix}😀${"y".repeat(120)}`;
+    const { container } = render(
+      <MarkdownContent content={content} isLoading={true} />,
+    );
+
+    act(() => {
+      void rs.advanceTimersByTime(50);
+    });
+    expect(container.textContent).toBe(`${prefix}😀`);
   });
 });
 

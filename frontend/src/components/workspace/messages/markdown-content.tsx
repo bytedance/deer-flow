@@ -50,6 +50,21 @@ const SMOOTH_REVEAL_DURATION_MS = 300;
 
 const StreamingCodeBlockContext = createContext(false);
 
+/**
+ * Whether cutting `value` at `index` stops between the halves of a surrogate pair.
+ *
+ * The reveal advances by UTF-16 units, so a commit can end on the high half of
+ * an astral character; the lone half renders as U+FFFD until the next commit
+ * brings the low half in.
+ */
+function splitsSurrogatePair(value: string, index: number) {
+  if (index <= 0 || index >= value.length) {
+    return false;
+  }
+  const codeUnit = value.charCodeAt(index);
+  return codeUnit >= 0xdc00 && codeUnit <= 0xdfff;
+}
+
 function useSmoothStreamingContent(content: string, isLoading: boolean) {
   const initialContent =
     isLoading && content.length >= SMOOTH_REVEAL_MIN_DELTA ? "" : content;
@@ -112,7 +127,12 @@ function useSmoothStreamingContent(content: string, isLoading: boolean) {
             Math.ceil((target.length - latest.length) / remainingCommits),
           ),
       );
-      const next = target.slice(0, nextLength);
+      // Commit a whole code point: a cut inside a surrogate pair would show
+      // U+FFFD until the next tick.
+      const next = target.slice(
+        0,
+        splitsSurrogatePair(target, nextLength) ? nextLength + 1 : nextLength,
+      );
       displayContentRef.current = next;
       setDisplayContent(next);
 
