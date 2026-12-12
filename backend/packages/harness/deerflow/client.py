@@ -1744,7 +1744,15 @@ class DeerFlowClient:
             FileNotFoundError: If the file does not exist.
             ValueError: If the file is invalid.
         """
-        return get_or_new_user_skill_storage(get_effective_user_id(), app_config=self._app_config).install_skill_from_archive(skill_path)
+        user_id = get_effective_user_id()
+        result = get_or_new_user_skill_storage(user_id, app_config=self._app_config).install_skill_from_archive(skill_path)
+        if result.get("success"):
+            from deerflow.agents.lead_agent.prompt import invalidate_user_skill_cache
+
+            # A fresh graph would otherwise reuse the pre-install skill catalog.
+            invalidate_user_skill_cache(user_id)
+            self.reset_agent()
+        return result
 
     # ------------------------------------------------------------------
     # Public API — memory management
