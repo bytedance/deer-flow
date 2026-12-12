@@ -50,7 +50,7 @@ from .bundle import (
     write_json,
     write_jsonl,
 )
-from .config import BACKEND_DIR, env_references, is_scripted, isolated_env, merged_models, prepare_home, redact, redact_text, redact_tree, referenced_values, trial_budget, trial_config, trial_context, trial_model_name
+from .config import BACKEND_DIR, env_references, is_scripted, isolated_env, merged_models, prepare_home, redact, redact_text, redact_tree, redaction_values, trial_budget, trial_config, trial_context, trial_model_name
 from .scripted_model import SCRIPT_ENV
 from .spec import ROOT, Budget, ExperimentSpec, TaskSpec, require_unique_tasks, task_input_digest
 
@@ -252,7 +252,7 @@ def run_trial(
     paths = prepare_home(home, config)
     references = env_references(config)
     names = sorted(references | set(redact_names or ()))
-    values = referenced_values(names)
+    values = redaction_values(names)
     context = trial_context(task, spec.arms[arm])
     model_name = trial_model_name(config, context) or spec.model["name"]
     budget = trial_budget(spec, task)
@@ -744,7 +744,7 @@ def _trial_main(directory: Path) -> int:
     budget = Budget.model_validate(inputs["budget"])
     started = float(inputs["started_monotonic"])
     deadline = _monotonic() + max(0.0, budget.wall_seconds - max(0.0, time.monotonic() - started))
-    values = referenced_values(inputs.get("redact_names") or [])
+    values = redaction_values(inputs.get("redact_names") or [])
     progress = _Progress(directory)
     status: TrialStatus = "completed"
     error: TrialError | None = None
@@ -937,7 +937,7 @@ def _assemble_main(directory: Path) -> int:
     raises there. The run ends in an error and the model is never called.
     """
     inputs = read_json(directory / INPUT_FILE)
-    values = referenced_values(inputs.get("redact_names") or [])
+    values = redaction_values(inputs.get("redact_names") or [])
     captured = _capture_descriptors(stop=True)
     descriptors = captured.lead
     from starlette.testclient import TestClient
@@ -984,7 +984,7 @@ def assemble_in_subprocess(directory: Path, config: dict[str, Any], context: dic
         raise RuntimeError(f"assembling the agent did not finish within {timeout + 60}s") from exc
     if result.returncode != 0 or not (directory / ASSEMBLY_FILE).is_file():
         tail = "\n".join((result.stdout + result.stderr).strip().splitlines()[-30:])
-        raise RuntimeError(redact_text(f"assembling the agent failed with exit code {result.returncode}:\n{tail}", referenced_values(names)))
+        raise RuntimeError(redact_text(f"assembling the agent failed with exit code {result.returncode}:\n{tail}", redaction_values(names)))
     return read_json(directory / ASSEMBLY_FILE)
 
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -286,6 +287,40 @@ def referenced_values(names: Iterable[str], environ: Mapping[str, str] | None = 
     """``{name: value}`` for each referenced variable that is set and not empty."""
     environ = os.environ if environ is None else environ
     return {name: environ[name] for name in sorted(set(names)) if environ.get(name)}
+
+
+_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+_PROXY_USER_INFO = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://(?P<user_info>[^/?#@\s]+)@")
+
+
+def inherited_secrets(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The credentials of an inherited proxy variable, each under the name that replaces it.
+
+    A trial inherits the proxy variables, and a connection error prints the
+    proxy's URL. For ``HTTPS_PROXY=http://user:pw@host`` the whole value, the
+    user info and the password get a name each, because a log can show any of
+    the three. No config references them, so ``check_redactable`` does not
+    apply: a part shorter than ``MIN_REDACTED_LENGTH`` is replaced only where
+    it stands inside a longer part.
+    """
+    environ = os.environ if environ is None else environ
+    found: dict[str, str] = {}
+    for name in _PROXY_ENV:
+        value = environ.get(name, "")
+        match = _PROXY_USER_INFO.match(value)
+        if match is None:
+            continue
+        user_info = match.group("user_info")
+        found[name] = value
+        found[f"{name}_USER_INFO"] = user_info
+        if ":" in user_info:
+            found[f"{name}_PASSWORD"] = user_info.split(":", 1)[1]
+    return found
+
+
+def redaction_values(names: Iterable[str], environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Every value the runner replaces in the files it writes: the referenced variables and ``inherited_secrets``."""
+    return inherited_secrets(environ) | referenced_values(names, environ)
 
 
 def check_redactable(values: Mapping[str, str]) -> None:

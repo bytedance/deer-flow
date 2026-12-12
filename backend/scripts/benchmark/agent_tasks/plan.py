@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from .bundle import ARM_FILE, EXPERIMENT_FILE, ArmRecord, ExperimentRecord, TaskDigests, arm_dir, write_json
-from .config import BACKEND_DIR, check_redactable, env_references, leaf_paths, merged_models, model_identity, owned_reason, redact_tree, referenced_values, trial_config, trial_context
+from .config import BACKEND_DIR, check_redactable, env_references, leaf_paths, merged_models, model_identity, owned_reason, redact_tree, redaction_values, referenced_values, trial_config, trial_context
 from .spec import ExperimentSpec, TaskSpec, require_unique_tasks, task_grader_digest, task_input_digest
 
 # Descriptor fields that are reported but are not part of the fingerprint.
@@ -450,5 +450,5 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
             )
             write_json(arm_dir(out, arm) / BY_TASK_FILE, {task_id: item["fingerprint"] for task_id, item in by_task.items()})
         # The descriptors were redacted where they were built; this covers what else was written.
-        redact_tree(out, referenced_values(references))
+        redact_tree(out, redaction_values(references))
     return record

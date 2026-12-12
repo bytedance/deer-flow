@@ -987,6 +987,8 @@ def test_a_referenced_value_the_trial_process_prints_is_redacted_from_every_file
     task = load_tasks(["deliver-csv-summary"])[0]
     canary = "https://user:CANARY-LOG-5b1e@provider.invalid/v1"
     monkeypatch.setenv("AGENT_TASKS_CANARY_BASE", canary)
+    # No config references the proxy, and the trial inherits it all the same.
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxyuser:CANARY-PROXY-7c2d@127.0.0.1:9")
     spec = _spec(model={**SCRIPTED, "base_url": "$AGENT_TASKS_CANARY_BASE"})
     clock = "2026-01-01T00:00:00+00:00"
     record = TrialRecord(experiment="t", task_id=task.id, arm="control", rep=1, order=0, status="harness_error", interaction="interactive", model_name="scripted", budget=Budget(), started_at=clock, finished_at=clock, wall_seconds=1)
@@ -1000,6 +1002,8 @@ def test_a_referenced_value_the_trial_process_prints_is_redacted_from_every_file
         "import json, os\n"
         "value = os.environ['AGENT_TASKS_CANARY_BASE']\n"
         "print('connection error to', value, flush=True)\n"
+        "proxy = os.environ['HTTPS_PROXY']\n"
+        "print('proxy', proxy, 'refused; credentials', proxy.split('//')[1].split('@')[0], 'password', proxy.split(':')[2].split('@')[0], flush=True)\n"
         f"record = json.loads(open({str(template)!r}).read())\n"
         "record['error'] = {'phase': 'run', 'type': 'ConnectError', 'message': 'cannot reach ' + value}\n"
         "open('../trial.json', 'w').write(json.dumps(record))\n"
@@ -1012,7 +1016,8 @@ def test_a_referenced_value_the_trial_process_prints_is_redacted_from_every_file
     assert result.error is not None and result.error.message == "cannot reach $AGENT_TASKS_CANARY_BASE"
     assert "connection error to $AGENT_TASKS_CANARY_BASE" in _log(directory)
     assert not (directory / trial_module.HOME_DIR / "db" / "store.bin").exists() and "removed home/db/store.bin" in _log(directory)
-    assert [path for path in (tmp_path / "out").rglob("*") if path.is_file() and b"CANARY-LOG" in path.read_bytes()] == []
+    assert "proxy $HTTPS_PROXY refused; credentials $HTTPS_PROXY_USER_INFO password $HTTPS_PROXY_PASSWORD" in _log(directory)
+    assert [path for path in (tmp_path / "out").rglob("*") if path.is_file() and (b"CANARY-LOG" in path.read_bytes() or b"CANARY-PROXY" in path.read_bytes())] == []
 
 
 def test_wall_seconds_are_measured_on_the_monotonic_clock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
