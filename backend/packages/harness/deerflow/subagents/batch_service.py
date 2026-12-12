@@ -228,10 +228,18 @@ async def _release_pin_after_teardown(result: Any, view_pin: ThreadSkillViewPin,
     deadline = loop.time() + max_wait_seconds
     while execution_done is not None and not execution_done.is_set():
         if loop.time() >= deadline:
-            logger.warning("Batch execution teardown still running after %.0fs; its skill view pin of %s expires on its own", max_wait_seconds, view_pin.holder)
+            logger.warning("Subagent teardown still running after %.0fs; the skill view pin of %s expires on its own", max_wait_seconds, view_pin.holder)
             return
         await asyncio.sleep(min(poll_seconds, deadline - loop.time()))
     await run_file_io(view_pin.release)
+
+
+def defer_parent_skill_view_pin_release(execution_id: str, result: object, pin: ThreadSkillViewPin, *, poll_seconds: float, max_wait_seconds: float) -> None:
+    """Release a pin on the subagent loop after execution teardown settles."""
+    _schedule_release(
+        _release_pin_after_teardown(result, pin, poll_seconds=poll_seconds, max_wait_seconds=max_wait_seconds),
+        execution_id=execution_id,
+    )
 
 
 def _schedule_release(release: Coroutine[Any, Any, None], *, execution_id: str) -> None:
@@ -239,7 +247,7 @@ def _schedule_release(release: Coroutine[Any, Any, None], *, execution_id: str) 
         pending = run_on_isolated_subagent_loop(release)
     except Exception:
         release.close()
-        logger.warning("Could not schedule registry release for batch execution %s", execution_id, exc_info=True)
+        logger.warning("Could not schedule cleanup for subagent execution %s", execution_id, exc_info=True)
         return
     _pending_releases.add(pending)
     pending.add_done_callback(_pending_releases.discard)
@@ -253,7 +261,7 @@ def _log_release_failure(pending: Future[None], *, execution_id: str) -> None:
         return
     exc = pending.exception()
     if exc is not None:
-        logger.error("Registry release failed for batch execution %s", execution_id, exc_info=exc)
+        logger.error("Deferred cleanup failed for subagent execution %s", execution_id, exc_info=exc)
 
 
 _TRUSTED = object()
@@ -1043,10 +1051,7 @@ class SubagentBatchService:
             execution_done = getattr(result, "execution_done_event", None)
             if view_pin is None or execution_done is None or execution_done.is_set():
                 return True
-            _schedule_release(
-                _release_pin_after_teardown(result, view_pin, poll_seconds=_lifecycle_poll_seconds(self._config), max_wait_seconds=self._config.lease_seconds),
-                execution_id=execution_id,
-            )
+            defer_parent_skill_view_pin_release(execution_id, result, view_pin, poll_seconds=_lifecycle_poll_seconds(self._config), max_wait_seconds=self._config.lease_seconds)
             return False
         request_cancel_background_task(execution_id)
         _schedule_release(

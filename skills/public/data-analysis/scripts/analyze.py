@@ -6,6 +6,7 @@ Supports schema inspection, SQL queries, statistical summaries, and result expor
 """
 
 import argparse
+import codecs
 import glob
 import hashlib
 import json
@@ -414,7 +415,29 @@ def _load_csv(
         )
     except (duckdb.Error, OSError) as e:
         reason = str(e).strip().split("\n", 1)[0]
+        # DuckDB's wording differs between versions, so decode the bytes instead.
+        if isinstance(e, duckdb.Error) and _is_readable_non_utf8(file_path):
+            reason = (
+                "the file is not valid UTF-8. Convert it to UTF-8 (for example, "
+                'save it as "CSV UTF-8" in Excel) and run the analysis again.'
+            )
         raise ValueError(f"Failed to load CSV '{file_path}': {reason}") from e
+
+
+def _is_readable_non_utf8(file_path: str) -> bool:
+    """Stream the file through a UTF-8 decoder after DuckDB rejected it."""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    try:
+        with open(file_path, "rb") as handle:
+            while chunk := handle.read(1 << 16):
+                decoder.decode(chunk)
+        decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        return True
+    except OSError:
+        # Keep DuckDB's original diagnostic when the file cannot be reread.
+        return False
+    return False
 
 
 def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) -> str:
