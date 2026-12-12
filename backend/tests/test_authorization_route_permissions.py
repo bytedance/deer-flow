@@ -260,9 +260,7 @@ async def test_route_permissions_read_config_in_a_worker_with_the_caller_context
     """The config read runs off the loop thread and still sees a runtime config override."""
     import app.gateway.authz as authz_module
 
-    monkeypatch.setattr(authz_module, "_route_provider_cache", {})
-    monkeypatch.setattr(authz_module, "_route_provider_config_id", None)
-    monkeypatch.setattr(authz_module, "_route_provider_config_sig", None)
+    monkeypatch.setattr(authz_module, "_route_provider_entry", None)
     read_threads: list[int] = []
     read_config = authz_module._get_route_authorization_config
 
@@ -466,9 +464,7 @@ class TestRouteProviderCache:
         import app.gateway.authz as authz_module
 
         # Reset cache
-        authz_module._route_provider_cache.clear()
-        authz_module._route_provider_config_id = None
-        authz_module._route_provider_config_sig = None
+        authz_module._route_provider_entry = None
 
         config = AuthorizationConfig(
             enabled=True,
@@ -487,9 +483,7 @@ class TestRouteProviderCache:
         """A config with different content triggers re-resolution."""
         import app.gateway.authz as authz_module
 
-        authz_module._route_provider_cache.clear()
-        authz_module._route_provider_config_id = None
-        authz_module._route_provider_config_sig = None
+        authz_module._route_provider_entry = None
 
         config1 = AuthorizationConfig(
             enabled=True,
@@ -516,9 +510,7 @@ class TestRouteProviderCache:
         """Same content in a new object (e.g. hot-reload with no changes) reuses provider."""
         import app.gateway.authz as authz_module
 
-        authz_module._route_provider_cache.clear()
-        authz_module._route_provider_config_id = None
-        authz_module._route_provider_config_sig = None
+        authz_module._route_provider_entry = None
 
         config1 = AuthorizationConfig(
             enabled=True,
@@ -539,3 +531,91 @@ class TestRouteProviderCache:
         p1 = _get_cached_route_provider(config1)
         p2 = _get_cached_route_provider(config2)
         assert p1 is p2
+
+    @staticmethod
+    def _rbac_config(route_allow) -> AuthorizationConfig:
+        return AuthorizationConfig(
+            enabled=True,
+            provider=AuthorizationProviderConfig(
+                use="deerflow.authz.rbac:RbacAuthorizationProvider",
+                config={"roles": {"user": {"routes": {"allow": route_allow}}}},
+            ),
+        )
+
+    def test_cache_keeps_the_cached_config_alive(self, monkeypatch):
+        """A freed config's id() can be reused by a newer config, so the cache holds the object."""
+        import gc
+        import weakref
+
+        import app.gateway.authz as authz_module
+
+        monkeypatch.setattr(authz_module, "_route_provider_entry", None)
+        config = self._rbac_config("*")
+        assert _get_cached_route_provider(config) is not None
+        cached = weakref.ref(config)
+
+        del config
+        gc.collect()
+
+        assert cached() is not None
+
+    def test_refresh_in_another_thread_keeps_the_published_entry(self, monkeypatch):
+        """Worker threads share the cache with the event loop; a refresh publishes one entry.
+
+        While one thread resolves the provider for changed content, a reader
+        still holding the cached config gets the provider published for it,
+        not an emptied cache or a mix of the two revisions.
+        """
+        import app.gateway.authz as authz_module
+
+        monkeypatch.setattr(authz_module, "_route_provider_entry", None)
+        old, new = self._rbac_config("*"), self._rbac_config(["threads:read"])
+        real_resolve = authz_module.resolve_authorization_provider
+        refreshing, release = threading.Event(), threading.Event()
+        resolved: list[AuthorizationConfig] = []
+
+        def slow_resolve(config):
+            resolved.append(config)
+            if config is new:
+                refreshing.set()
+                assert release.wait(timeout=10)
+            return real_resolve(config)
+
+        monkeypatch.setattr(authz_module, "resolve_authorization_provider", slow_resolve)
+        cached = _get_cached_route_provider(old)
+        result: list[object] = []
+        refresher = threading.Thread(target=lambda: result.append(_get_cached_route_provider(new)))
+        refresher.start()
+        try:
+            assert refreshing.wait(timeout=10)
+            during = _get_cached_route_provider(old)
+        finally:
+            release.set()
+            refresher.join(timeout=10)
+
+        assert during is cached
+        assert resolved == [old, new]
+        assert result and result[0] is not cached
+        assert _get_cached_route_provider(new) is result[0]
+
+    @pytest.mark.asyncio
+    async def test_reloaded_config_at_a_reused_address_gets_its_own_provider(self, monkeypatch):
+        """Two reloads between requests can place the newest config at the cached one's address.
+
+        CPython reuses freed memory, so ``id()`` of the newest config can equal
+        the recorded ``id()`` of a config that no longer exists. Forcing every
+        ``id()`` in the module to collide stands in for that reuse.
+        """
+        import app.gateway.authz as authz_module
+
+        monkeypatch.setattr(authz_module, "_route_provider_entry", None)
+        monkeypatch.setattr(authz_module, "id", lambda _obj: 1, raising=False)
+        user = SimpleNamespace(id="u1", system_role="user", oauth_provider=None, oauth_id=None)
+        configs = iter([self._rbac_config("*"), self._rbac_config(["threads:read"])])
+        monkeypatch.setattr(authz_module, "_get_route_authorization_config", lambda: next(configs))
+
+        before = await resolve_route_permissions(user, is_internal=False)
+        after = await resolve_route_permissions(user, is_internal=False)
+
+        assert len(before) == len(authz_module._ALL_PERMISSIONS)
+        assert after == [Permissions.THREADS_READ]

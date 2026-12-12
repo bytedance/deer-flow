@@ -1,5 +1,18 @@
 # Skills & Tools
 
+The chat Steps panel also accepts saved tool-call lists and argument objects
+encoded as complete JSON strings. Each valid named call remains one step, and
+its ID links it to the corresponding result. Malformed JSON lists, non-list
+values, and entries without a valid tool name are hidden from Steps. An ID
+on a hidden call still counts when checking whether a result or shared
+artifact receipt is ambiguous. Only an absent call list or a list that decodes
+to an empty array allows assistant text to end a turn or replace an artifact.
+This keeps intermediate text with its tool result on reconnect and prevents
+Branch and Edit from appearing on an interrupted step. If a named call's
+arguments are missing or cannot be read as a JSON object, its step uses the
+normal fallback label and empty arguments while retaining the result. This
+compatibility handling is for display; it does not repair or execute calls.
+
 **Runtime tool approvals.** HITL approval is **disabled by default**. When it is
 disabled, tool calls can execute without runtime human review, and the Gateway
 logs a warning at startup. Enable `hitl_approval.enabled` to offer Ask and Auto
@@ -62,6 +75,9 @@ CSV paths passed to `--files` select individual files. For example, quote
 A missing input, unsupported file format, or CSV import failure stops the
 analysis without exporting partial results or caching that import. Older cache
 entries are rebuilt on demand.
+CSV input must be UTF-8, with or without a BOM. A CSV in another encoding, such
+as GBK from Excel on Chinese Windows, stops with a message that asks you to
+convert it, for example by saving it as "CSV UTF-8" in Excel.
 The `.xlsx` reader continues to use the spatial extension. Legacy workbooks that
 cannot be opened are reported and skipped while other input files continue;
 analysis fails if no tables can be loaded.
@@ -85,14 +101,14 @@ Parsing remains strict and invalid skills stay unavailable to agents.
 
 Three retrieval tools can be configured independently in `tools[]`: document
 `knowledge_search`, published `knowledge_entries_search` through the
-[WeKnora plugin](../../examples/deerflow-extension-weknora/README.md), and
+[WeKnora plugin](https://github.com/deer-flow/deerflow-extension-weknora#readme), and
 `entity_relations_search` through the optional
-[LightRAG plugin](../../examples/deerflow-extension-lightrag/README.md). Remove a tool
+[LightRAG plugin](https://github.com/deer-flow/deerflow-extension-lightrag#readme). Remove a tool
 entry to disable it. They share scope admission, source validation, budgets and
 citation rendering. Wiki queries that return no pages retry up to four individual
 keywords within the same authorized base. Unsupported filters fail closed;
 multiple providers with different resource namespaces support only all/disabled scope. The new adapters
-have offline coverage and [local live validation](../../examples/deerflow-extension-lightrag/VALIDATION.md)
+have offline coverage and [local live validation](https://github.com/deer-flow/deerflow-extension-lightrag/blob/main/VALIDATION.md)
 with bge-m3 and GLM-5.3; see that record for coverage limits.
 
 Configure `knowledge_search` with either
@@ -134,34 +150,47 @@ Provider resource IDs are preserved up to 256 Unicode code points; longer IDs
 are rejected without truncation.
 RAGFlow keeps its existing configuration and citations, and search-only
 Providers remain usable without a catalog or management page. See the
-[offline Provider example](../../examples/deerflow-extension-knowledge/README.md)
+[offline Provider example](https://github.com/deer-flow/deerflow-extension-knowledge#readme)
 for extension registration and configuration. The installable
-[WeKnora read-only extension](../../examples/deerflow-extension-weknora/README.md)
+[WeKnora read-only extension](https://github.com/deer-flow/deerflow-extension-weknora#readme)
 targets WeKnora v0.8.3 and adds knowledge-base/document selection and shared
 retrieval citations. Configure explicit user-to-workspace credential bindings,
 or opt into shared read-only access for authenticated users without maintaining
-a user-ID list. Resource authorization remains with WeKnora. The extension directory includes
-its installation guide.
+a user-ID list. Resource authorization remains with WeKnora. Follow the independent
+repository's configuration guide after installing its PyPI package.
 
-The optional [knowledge platform extension](../../examples/deerflow-extension-knowledge-platform/README.md)
+The optional [knowledge platform extension](https://github.com/deer-flow/deerflow-extension-knowledge-platform#readme)
 adds connection policies, hierarchical spaces, members and explicit resource sharing.
 Space-routed management retains existing administrator and Provider grants. It is
 disabled by default and includes no management page or global chat retrieval ACL.
 
-The optional [knowledge center extension](../../examples/deerflow-extension-knowledge-center/README.md)
+The optional [knowledge center extension](https://github.com/deer-flow/deerflow-extension-knowledge-center#readme)
 adds an independently enabled workspace page for authorized spaces, file/URL/text
 ingestion and document processing snapshots. It consumes the platform and management
 APIs; it does not grant permissions or add entry editing, versions, graph browsing,
 complete document/task directories or Trace. Retrieval works without it.
 
-The optional [knowledge management extension](../../examples/deerflow-extension-knowledge-management/README.md)
+The optional [knowledge management extension](https://github.com/deer-flow/deerflow-extension-knowledge-management#readme)
 adds administrator-authorized file, URL and manual ingestion, processing status,
 reprocessing and cancellation through WeKnora. Parsing, indexing and optional
 Wiki/graph generation remain upstream. It is disabled by default, requires
 explicit resource/operation grants, and installs no management page. Its
 provider-independent API is covered by offline contract tests. Real ingestion,
 GLM-5.3/BGE integration, browser citation replay and observed limitations are
-recorded in the [acceptance report](../../examples/deerflow-extension-knowledge-management/VALIDATION.md).
+recorded in the [acceptance report](https://github.com/deer-flow/deerflow-extension-knowledge-management/blob/main/VALIDATION.md).
+
+Install the knowledge packages needed for your deployment from the DeerFlow
+checkout root. For a Knowledge Center deployment with document management:
+
+```bash
+make extension-install SOURCE="deerflow-extension-knowledge-management==0.1.0"
+make extension-install SOURCE="deerflow-extension-knowledge-platform==0.1.0"
+make extension-install SOURCE="deerflow-extension-knowledge-center==0.1.0"
+```
+
+Configure connections and grants using each repository's deployment instructions,
+then restart Gateway. WeKnora and LightRAG retrieval providers are installed
+separately when needed.
 
 Skills are what make DeerFlow do *almost anything*.
 
@@ -279,7 +308,9 @@ its requested issue limit; the `prs` command remains available for pull requests
 
 Users can explicitly activate an enabled skill for a single turn by starting the request with `/skill-name`, for example `/data-analysis analyze uploads/foo.csv`. DeerFlow loads that skill's `SKILL.md` as hidden current-turn context while leaving the base prompt limited to skill metadata. Slash activation respects disabled skills, custom-agent skill whitelists, and existing channel commands such as `/new` and `/help`.
 
-Data-analysis Markdown exports escape pipes and backslashes in column names and values, and render cell line breaks as `<br>` so multiline data stays within its table cell.
+Data-analysis Markdown exports escape table delimiters, inline Markdown syntax, and HTML in column names and values so the preview preserves the original text. Actual cell line breaks render as `<br>` so multiline data stays within its table cell.
+
+Data-analysis CSV and Markdown exports and the printed query table write nested LIST, STRUCT and MAP values as JSON text, with dates, times and timestamps as text and BLOBs as hex, instead of Python reprs. Non-finite floats inside those values are written as the strings `"NaN"`, `"Infinity"` and `"-Infinity"`, so every nested cell is valid JSON. Top-level BLOB columns are also written as hex, matching the JSON export (`'ab'::BLOB` is `6162`, not `b'ab'`), and a top-level NaN or infinity cell keeps DuckDB's plain text (`nan`, `inf`). NULL is an empty cell in both exports and `NULL` in the printed table. In Markdown the nested JSON text gets the same escaping as any other cell (for example `[` becomes `&#91;`), so it renders as the literal text.
 
 Data-analysis JSON exports require unique result column names. For joins that
 return repeated names such as `id`, use SQL aliases (`AS left_id`, `AS right_id`)
@@ -647,7 +678,14 @@ See [`skills/public/claude-to-deerflow/SKILL.md`](../../skills/public/claude-to-
 
 ## Script workflows (optional extension)
 
-The [script workflows extension](../../examples/deerflow-extension-workflows/README.md)
+From the DeerFlow checkout root, install the published package, then apply the
+operator configuration and restart Gateway.
+
+```bash
+make extension-install SOURCE="deerflow-extension-workflows==0.4.0"
+```
+
+The [script workflows extension](https://github.com/deer-flow/deerflow-extension-workflows#readme)
 adds inspectable JavaScript orchestration through full AgentRuns, background launch,
 bounded parallel execution, progress, retained results and cancellation. It is
 disabled by default and requires a POSIX Gateway and operator-authorized Agent
@@ -657,7 +695,7 @@ binds the exact retained output or captured file version (SHA-256); preview and
 downstream reads use the same immutable bytes. Each child retains host-generated
 assembly evidence for its resolved instructions, model, tools and Skills.
 Cancelling a recoverable workflow continues child cleanup even if the requesting browser disconnects.
-After a Gateway restart, sign in and select **Recover workflow** to recover a compatible run using retained results and exact-version approvals. Uncertain child admissions require reconciliation; they are never automatically retried. Recovery requires unchanged runtime/configuration and durable Gateway storage. The optional PostgreSQL mode supports cross-Gateway controls and session-authorized takeover after lease expiry, with fenced child admission and shared limits; see the extension deployment contract. Expired cancellations can be taken over for cleanup even at workflow admission limits. Definitive pre-admission permission/configuration rejection releases child capacity; uncertain admissions retain their reservations. SQLite remains single-Gateway. The [deployed acceptance and delivery boundary](../../examples/deerflow-extension-workflows/README.md#deployed-acceptance-and-delivery-boundary) documents real two-Gateway fault tests, session-authorized takeover, and the still-open reconciliation API/UI. There is no hard monetary budget. Workflow deadlines and child-observation timeouts are
+After a Gateway restart, sign in and select **Recover workflow** to recover a compatible run using retained results and exact-version approvals. Uncertain child admissions require reconciliation; they are never automatically retried. Recovery requires unchanged runtime/configuration and durable Gateway storage. The optional PostgreSQL mode supports cross-Gateway controls and session-authorized takeover after lease expiry, with fenced child admission and shared limits; see the extension deployment contract. Expired cancellations can be taken over for cleanup even at workflow admission limits. Definitive pre-admission permission/configuration rejection releases child capacity; uncertain admissions retain their reservations. SQLite remains single-Gateway. The [deployed acceptance and delivery boundary](https://github.com/deer-flow/deerflow-extension-workflows/blob/main/README.md#deployed-acceptance-and-delivery-boundary) documents real two-Gateway fault tests, session-authorized takeover, and the still-open reconciliation API/UI. There is no hard monetary budget. Workflow deadlines and child-observation timeouts are
 reported separately from uncertain admission. Accepted launches retain their request
 identity across inspection refresh failures, with a separate inspection retry action. A runnable example, installation steps
 and QuickJS source-build prerequisites for other Python/CPU combinations are included.

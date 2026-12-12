@@ -1,3 +1,5 @@
+import { getToolCalls } from "@/core/messages/tool-calls";
+
 import { indexToolResults } from "../messages/tool-result";
 
 export function getTabularDelimiter(
@@ -107,7 +109,7 @@ export function buildWriteFileDraftContent({
       continue;
     }
 
-    for (const toolCall of message.tool_calls ?? []) {
+    for (const toolCall of getToolCalls(message)) {
       const args = toolCall.args ?? {};
       if (
         toolCall.name !== "write_file" ||

@@ -37,9 +37,10 @@ class Session:
     def resolve_ref(self, ref: str) -> str:
         """Resolve a thread reference (id or title) to a thread id.
 
-        An exact existing id wins over a title match. The title search is bounded
-        to recent threads; checking the id independently keeps a listed id from
-        resolving to a newer thread whose title happens to equal that id.
+        An exact existing id wins over a title match. The title search covers the
+        most recently active threads, matching ``--continue``; checking the id
+        independently keeps a listed id from resolving to a newer thread whose
+        title happens to equal that id.
         """
         lookup_error = None
         try:
@@ -48,7 +49,7 @@ class Session:
         except Exception as exc:  # noqa: BLE001 - try the bounded list after a direct read failure
             lookup_error = exc
         try:
-            threads = self.client.list_threads(limit=100).get("thread_list", [])
+            threads = self.client.list_threads(limit=100, sort_by="updated_at").get("thread_list", [])
         except Exception:  # noqa: BLE001 - resolution is best-effort
             threads = []
         if any(thread.get("thread_id") == ref for thread in threads):
@@ -86,7 +87,7 @@ class Session:
             raise ValueError(f"Thread reference {ref!r} matches no existing thread and is not a valid thread id (expected 1-64 ASCII letters, digits, hyphens, or underscores).") from exc
 
     def recent_threads(self, limit: int = 20) -> list[dict]:
-        return self.client.list_threads(limit=limit).get("thread_list", [])
+        return self.client.list_threads(limit=limit, sort_by="updated_at").get("thread_list", [])
 
     def list_threads(self, limit: int = 20, *, sort_by: str = "updated_at") -> dict:
         """Return the client's thread listing, newest activity first by default."""

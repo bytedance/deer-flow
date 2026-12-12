@@ -2,6 +2,21 @@
 
 Thank you for your interest in contributing to DeerFlow! This guide will help you set up your development environment and understand our development workflow.
 
+## Propose a new extension
+
+1. Open an [Extension proposal](https://github.com/bytedance/deer-flow/issues/new?template=extension-proposal.yml) issue with the use case, proposed design, DeerFlow integration and maintenance plan.
+2. Discuss scope and compatibility with the community. If the extension needs a
+   reusable host hook, discuss that change as part of the proposal.
+3. Develop the package and its tests in an independent repository after the
+   discussion. You can request hosting under the [deer-flow organization](https://github.com/deer-flow)
+   or host the repository yourself. For organization-hosted extensions, the
+   community can help create the repository and set up and maintain its
+   integration CI and release workflows through
+   [deer-flow-devops](https://github.com/deer-flow/deer-flow-devops).
+
+See the [Extension guide](examples/README.md) for the package contract, validation
+commands and links to published extensions.
+
 ## Development Environment Setup
 
 We offer two development environments. **Docker is recommended** for the most consistent and hassle-free experience.
@@ -350,7 +365,7 @@ before review.
 python -m pip install -r tests/skills/requirements.txt
 python -m pytest tests/skills -q
 
-# Default backend tests (six parallel shards matching CI; excludes live, blocking-I/O, bundled-extension and benchmark tests)
+# Default backend tests (eight parallel shards matching CI; excludes live, blocking-I/O, bundled-extension and benchmark tests)
 cd backend
 make test
 
@@ -415,7 +430,7 @@ setup also verifies SSL and SQLite imports before launching fixture gateways.
 
 ### Test and diagnostics notes
 
-Backend `make test` runs six duration-balanced shards concurrently (matching CI) and reports
+Backend `make test` runs eight duration-balanced shards concurrently (matching CI) and reports
 failure if any shard fails. Use `make test TEST_JOBS=1` to run the shards sequentially.
 It excludes live external-API, blocking-I/O and bundled-extension coverage.
 Run `cd backend && make test-blocking-io` for strict blocking-I/O checks.

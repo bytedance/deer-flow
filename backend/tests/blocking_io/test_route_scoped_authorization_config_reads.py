@@ -84,9 +84,7 @@ async def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(config_path))
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions_path))
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
-    monkeypatch.setattr(authz, "_route_provider_cache", {})
-    monkeypatch.setattr(authz, "_route_provider_config_id", None)
-    monkeypatch.setattr(authz, "_route_provider_config_sig", None)
+    monkeypatch.setattr(authz, "_route_provider_entry", None)
     reset_app_config()
     reset_extensions_config()
     # Load once off the loop: each request then pays only the per-call

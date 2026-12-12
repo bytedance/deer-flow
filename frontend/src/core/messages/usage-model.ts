@@ -1,6 +1,7 @@
 import type { Message } from "@langchain/langgraph-sdk";
 
 import type { Translations } from "@/core/i18n/locales/types";
+import { getToolCalls } from "@/core/messages/tool-calls";
 
 import { getUsageMetadata, type TokenUsage } from "./usage";
 import { extractContentFromMessage } from "./utils";
@@ -146,7 +147,7 @@ export function buildTokenDebugSteps(
       }
     }
 
-    for (const toolCall of message.tool_calls ?? []) {
+    for (const toolCall of getToolCalls(message)) {
       const toolArgs = (toolCall.args ?? {}) as Record<string, unknown>;
 
       if (toolCall.name === "write_todos") {

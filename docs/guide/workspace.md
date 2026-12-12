@@ -64,7 +64,14 @@ messages and include archived chats. Results show matching excerpts; selecting a
 message opens its historical context, with earlier/later navigation and a **Return
 to latest messages** button. Type `>` for new chat, settings and keyboard commands.
 Title search is built in. Enable message search with the packaged
-[workspace search extension](../../examples/deerflow-extension-workspace-search/README.md).
+[workspace search extension](https://github.com/deer-flow/deerflow-extension-workspace-search#readme).
+Install from the DeerFlow checkout root, then follow the extension's configuration
+instructions and restart Gateway.
+
+```bash
+make extension-install SOURCE="deerflow-extension-workspace-search==0.1.0"
+```
+
 Its first search backfills existing history and shows progress while indexing.
 
 ### PostgreSQL upgrade
