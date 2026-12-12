@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import importlib
 import json
+import logging
 import os
 import stat
 import subprocess
@@ -242,6 +243,160 @@ def test_backend_generated_capacity_stays_out_of_the_forwarded_map(monkeypatch, 
     else:
         assert backend._environment["MAX_SHELL_SESSIONS"] == "13"
         assert backend._environment["AIO_BASH_MAX_SESSIONS"] == "50"
+
+
+def test_sandbox_config_declares_provisioner_url():
+    """A documented provisioner key must not live only in ``model_extra``."""
+    configured = SandboxConfig(
+        use="deerflow.community.aio_sandbox:AioSandboxProvider",
+        provisioner_url="http://provisioner:8002",
+    )
+
+    assert "provisioner_url" in SandboxConfig.model_fields
+    assert configured.provisioner_url == "http://provisioner:8002"
+    assert "provisioner_url" not in (configured.model_extra or {})
+
+
+@pytest.mark.parametrize("value", [False, 0, 123], ids=["bool", "int-zero", "int"])
+def test_sandbox_config_rejects_non_string_provisioner_url(value):
+    """Declaring the field rejects non-string scalars at load time.
+
+    Previously they stayed in ``model_extra`` and either selected local mode
+    (``False``/``0``) or failed later inside the remote backend.
+    """
+    with pytest.raises(ValidationError):
+        SandboxConfig(
+            use="deerflow.community.aio_sandbox:AioSandboxProvider",
+            provisioner_url=value,
+        )
+
+
+def _warned_about_missing_provisioner_url(caplog):
+    logger_name = "deerflow.community.aio_sandbox.aio_sandbox_provider"
+    return [record for record in caplog.records if record.name == logger_name and record.levelno == logging.WARNING and "provisioner_url is empty" in record.getMessage()]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"provisioner_uri": "http://provisioner:8002"}, {"provisioner_url": ""}],
+    ids=["misspelled-key", "explicit-empty-url"],
+)
+def test_create_backend_warns_when_provisioner_url_is_missing_or_misspelled(monkeypatch, caplog, overrides):
+    """A key without a usable URL usually means the URL key was misspelled."""
+    from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
+    from deerflow.community.aio_sandbox import local_backend as local_mod
+
+    app_config = SimpleNamespace(
+        sandbox=SandboxConfig(
+            use="deerflow.community.aio_sandbox:AioSandboxProvider",
+            provisioner_api_key="test-key",
+            **overrides,
+        ),
+        stream_bridge=None,
+        subagent_runtime=SimpleNamespace(max_running=3),
+    )
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: app_config)
+    monkeypatch.setattr(local_mod.LocalContainerBackend, "_detect_runtime", lambda _self: "docker")
+    provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
+    provider._config = provider._load_config()
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        backend = provider._create_backend()
+
+    assert isinstance(backend, local_mod.LocalContainerBackend)
+    warnings = _warned_about_missing_provisioner_url(caplog)
+    assert len(warnings) == 1
+    assert "provisioner_api_key" in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"provisioner_api_key": ""},
+        {"provisioner_api_key": "   "},
+        {"provisioner_api_key": "\n"},
+        {"provisioner_uri": "http://provisioner:8002"},
+    ],
+    ids=["no-key", "empty-key", "whitespace-key", "newline-key", "misspelled-key-without-api-key"],
+)
+def test_create_backend_does_not_warn_without_a_usable_api_key(monkeypatch, caplog, overrides):
+    from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
+    from deerflow.community.aio_sandbox import local_backend as local_mod
+
+    app_config = SimpleNamespace(
+        sandbox=SandboxConfig(
+            use="deerflow.community.aio_sandbox:AioSandboxProvider",
+            **overrides,
+        ),
+        stream_bridge=None,
+        subagent_runtime=SimpleNamespace(max_running=3),
+    )
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: app_config)
+    monkeypatch.setattr(local_mod.LocalContainerBackend, "_detect_runtime", lambda _self: "docker")
+    provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
+    provider._config = provider._load_config()
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        backend = provider._create_backend()
+
+    assert isinstance(backend, local_mod.LocalContainerBackend)
+    assert not _warned_about_missing_provisioner_url(caplog)
+
+
+def test_create_backend_does_not_warn_when_provisioner_url_is_set(monkeypatch, caplog):
+    from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
+    from deerflow.community.aio_sandbox import remote_backend as remote_mod
+
+    app_config = SimpleNamespace(
+        sandbox=SandboxConfig(
+            use="deerflow.community.aio_sandbox:AioSandboxProvider",
+            provisioner_url="http://provisioner:8002",
+            provisioner_api_key="test-key",
+        ),
+        stream_bridge=None,
+        subagent_runtime=SimpleNamespace(max_running=3),
+    )
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: app_config)
+    provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
+    provider._config = provider._load_config()
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        backend = provider._create_backend()
+
+    assert isinstance(backend, remote_mod.RemoteSandboxBackend)
+    assert not _warned_about_missing_provisioner_url(caplog)
+
+
+def test_quoted_whitespace_provisioner_url_keeps_launcher_mode_parity(monkeypatch, caplog):
+    """The launcher treats any quoted string as nonempty, so the provider does too.
+
+    ``health.resolve_provisioner_url`` and ``lark_cli`` strip the value and
+    disagree instead. Normalizing here would make the provider diverge from the
+    launcher, which also decides whether to mount the Docker socket; that
+    known limitation is out of scope for this change.
+    """
+    from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
+    from deerflow.community.aio_sandbox import remote_backend as remote_mod
+
+    app_config = SimpleNamespace(
+        sandbox=SandboxConfig(
+            use="deerflow.community.aio_sandbox:AioSandboxProvider",
+            provisioner_url="   ",
+            provisioner_api_key="test-key",
+        ),
+        stream_bridge=None,
+        subagent_runtime=SimpleNamespace(max_running=3),
+    )
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: app_config)
+    provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
+    provider._config = provider._load_config()
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        backend = provider._create_backend()
+
+    assert isinstance(backend, remote_mod.RemoteSandboxBackend)
+    assert not _warned_about_missing_provisioner_url(caplog)
 
 
 def test_provisioner_backend_rejects_an_unusable_environment_at_startup(monkeypatch):
