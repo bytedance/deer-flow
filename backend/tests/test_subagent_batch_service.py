@@ -2349,3 +2349,149 @@ async def test_execute_leased_item_shutdown_fence_requeues_unstarted_sqlite_clai
         assert reclaimed[0]["attempt"] == 1
     finally:
         await close_engine()
+
+
+@pytest.mark.asyncio
+async def test_start_stop_after_commit_requeues_unstarted_sqlite_claims_preserving_attempt_budget(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+    from support.subagent_batches import create_batch, item_state
+
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+    from deerflow.persistence.subagent_batches import SubagentBatchRepository
+
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    sessions = get_session_factory()
+    stop_task: asyncio.Task[None] | None = None
+    stop_scheduled = asyncio.Event()
+    armed = False
+    spawned: list[str] = []
+
+    def on_after_commit(_session) -> None:
+        nonlocal armed, stop_task
+        if not armed:
+            return
+        armed = False
+        stop_task = asyncio.create_task(service.stop())
+        stop_scheduled.set()
+
+    event.listen(Session, "after_commit", on_after_commit)
+    try:
+        repo = SubagentBatchRepository(sessions)
+        await create_batch(repo, count=1, max_live=1, max_running=1, max_attempts=1)
+
+        service = SubagentBatchService(
+            repository=repo,
+            config=SubagentBatchesConfig(lease_seconds=30, poll_interval_seconds=60),
+            runtime_config=SubagentRuntimeConfig(max_running=1),
+        )
+
+        async def fake_execute(item, *, lease_owner):
+            spawned.append(item["id"])
+
+        monkeypatch.setattr(service, "_execute_item", fake_execute)
+
+        armed = True
+        await service.start()
+        await asyncio.wait_for(stop_scheduled.wait(), timeout=2)
+        assert stop_task is not None
+        await asyncio.wait_for(stop_task, timeout=2)
+
+        assert spawned == []
+        assert service._executions == {}
+
+        items = await repo.list_items("batch-1", user_id="user-1", offset=0, limit=10)
+        assert len(items) == 1
+        item_id = items[0]["id"]
+        state = await item_state(sessions, item_id)
+        assert state["status"] == "queued"
+        assert state["attempt"] == 0
+        assert state["lease_owner"] is None
+
+        reclaimed = await repo.claim_items(
+            now=datetime.now(UTC) + timedelta(seconds=60),
+            lease_owner="worker-2",
+            lease_seconds=30,
+            limit=1,
+        )
+        assert [c["id"] for c in reclaimed] == [item_id]
+        assert reclaimed[0]["attempt"] == 1
+    finally:
+        event.remove(Session, "after_commit", on_after_commit)
+        if stop_task is not None and not stop_task.done():
+            await asyncio.gather(stop_task, return_exceptions=True)
+        await close_engine()
+
+
+@pytest.mark.asyncio
+async def test_start_stop_after_commit_releases_unstarted_sqlite_continuation(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime
+
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+    from support.subagent_batches import create_batch, finalize_item
+
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+    from deerflow.persistence.subagent_batches import SubagentBatchRepository
+
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    sessions = get_session_factory()
+    stop_task: asyncio.Task[None] | None = None
+    stop_scheduled = asyncio.Event()
+    armed = False
+    dispatched: list[str] = []
+
+    def on_after_commit(_session) -> None:
+        nonlocal armed, stop_task
+        if not armed:
+            return
+        armed = False
+        stop_task = asyncio.create_task(service.stop())
+        stop_scheduled.set()
+
+    event.listen(Session, "after_commit", on_after_commit)
+    try:
+        repo = SubagentBatchRepository(sessions)
+        await create_batch(
+            repo,
+            count=1,
+            max_live=1,
+            max_running=1,
+            max_attempts=1,
+            continuation={"mode": "auto"},
+        )
+        claimed = await repo.claim_items(now=datetime.now(UTC), lease_owner="worker-0", lease_seconds=30, limit=1)
+        assert len(claimed) == 1
+        assert await finalize_item(repo, claimed[0]["id"], owner="worker-0", succeeded=True)
+
+        async def fake_dispatch(batch):
+            dispatched.append(batch["id"])
+            return {"status": "dispatched"}
+
+        service = SubagentBatchService(
+            repository=repo,
+            config=SubagentBatchesConfig(lease_seconds=30, poll_interval_seconds=60),
+            runtime_config=SubagentRuntimeConfig(max_running=1),
+            dispatch_continuation=fake_dispatch,
+        )
+
+        armed = True
+        await service.start()
+        await asyncio.wait_for(stop_scheduled.wait(), timeout=2)
+        assert stop_task is not None
+        await asyncio.wait_for(stop_task, timeout=2)
+
+        assert dispatched == []
+        assert service._continuations == {}
+        batch = await repo.get_batch("batch-1", user_id="user-1")
+        assert batch is not None
+        assert batch["continuation_status"] == "pending"
+    finally:
+        event.remove(Session, "after_commit", on_after_commit)
+        if stop_task is not None and not stop_task.done():
+            await asyncio.gather(stop_task, return_exceptions=True)
+        await close_engine()

@@ -543,9 +543,19 @@ class SubagentBatchService:
             return
         if self._dispatch_continuation is not None:
             owner = f"{self._lease_owner[:80]}:{uuid.uuid4().hex}"
-            batches = await self._repository.claim_continuations(now=now, lease_owner=owner, lease_seconds=self._config.lease_seconds, exclude_batch_ids=tuple(self._continuations))
-            if self._stopping or self._stop.is_set():
+            batches, continuation_cancelled = await self._await_claim(
+                self._repository.claim_continuations(
+                    now=now,
+                    lease_owner=owner,
+                    lease_seconds=self._config.lease_seconds,
+                    exclude_batch_ids=tuple(self._continuations),
+                ),
+                name="subagent-batch-claim-continuations",
+            )
+            if continuation_cancelled is not None or self._stopping or self._stop.is_set():
                 await self._release_unstarted_continuations(batches, lease_owner=owner)
+                if continuation_cancelled is not None:
+                    raise continuation_cancelled
                 return
             for batch in batches:
                 batch_id = batch["id"]
@@ -561,15 +571,20 @@ class SubagentBatchService:
             return
         # A process identity is not a fence for a later claim by that process.
         claim_owner = f"{self._lease_owner[:80]}:{uuid.uuid4().hex}"
-        items = await self._repository.claim_items(
-            now=now,
-            lease_owner=claim_owner,
-            lease_seconds=self._config.lease_seconds,
-            limit=available,
-            exclude_item_ids=tuple(self._executions),
+        items, claim_cancelled = await self._await_claim(
+            self._repository.claim_items(
+                now=now,
+                lease_owner=claim_owner,
+                lease_seconds=self._config.lease_seconds,
+                limit=available,
+                exclude_item_ids=tuple(self._executions),
+            ),
+            name="subagent-batch-claim-items",
         )
-        if self._stopping or self._stop.is_set():
+        if claim_cancelled is not None or self._stopping or self._stop.is_set():
             await self._release_unstarted_claims(items, lease_owner=claim_owner)
+            if claim_cancelled is not None:
+                raise claim_cancelled
             return
         for item in items:
             item_id = item["id"]
@@ -581,6 +596,30 @@ class SubagentBatchService:
             )
             self._executions[item_id] = task
             task.add_done_callback(lambda done, current_id=item_id: self._executions.pop(current_id, None) if self._executions.get(current_id) is done else None)
+
+    async def _await_claim(
+        self,
+        coro: Coroutine[Any, Any, list[dict[str, Any]]],
+        *,
+        name: str,
+    ) -> tuple[list[dict[str, Any]], asyncio.CancelledError | None]:
+        """Let an in-flight durable claim finish so shutdown can release committed leases."""
+        claim_task = asyncio.create_task(coro, name=name)
+        cancellation: asyncio.CancelledError | None = None
+        while not claim_task.done():
+            try:
+                await asyncio.wait({claim_task})
+            except asyncio.CancelledError as error:
+                if cancellation is None:
+                    cancellation = error
+        try:
+            claimed = claim_task.result()
+        except Exception:
+            if cancellation is not None:
+                logger.warning("In-flight %s failed during shutdown", name, exc_info=True)
+                raise cancellation from None
+            raise
+        return claimed, cancellation
 
     async def _drain_unstarted_release(
         self,
