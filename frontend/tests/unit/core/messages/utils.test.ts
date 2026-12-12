@@ -2368,6 +2368,28 @@ describe("scheduled task cards and run prompts", () => {
 });
 
 describe("serialized tool calls", () => {
+  test.each([
+    { tool_calls: [{ id: "read-call" }], complete: false },
+    { tool_calls: "invalid JSON", complete: false },
+    { tool_calls: "[]", complete: true },
+  ])("gates Branch and Edit for $tool_calls", ({ tool_calls, complete }) => {
+    const human: Message = { id: "user", type: "human", content: "Read it" };
+    const reply = {
+      id: "reply",
+      type: "ai",
+      content: "Reading the file",
+      tool_calls,
+    } as unknown as Message;
+    const groups = getMessageGroups([human, reply]);
+    expect(getToolCalls(reply)).toEqual([]);
+    expect(getBranchableAssistantGroupIds(groups, false).has("reply")).toBe(
+      complete,
+    );
+    expect(getLatestEditableTurn(groups, false)?.humanMessage).toBe(
+      complete ? human : undefined,
+    );
+  });
+
   test("classifies serialized present_files and retains the matching result", () => {
     const message = {
       type: "ai",

@@ -1,6 +1,6 @@
 import type { AIMessage, Message } from "@langchain/langgraph-sdk";
 
-import { getToolCalls } from "@/core/messages/tool-calls";
+import { getToolCalls, readToolCallList } from "@/core/messages/tool-calls";
 import {
   parseScheduleToolResult,
   SCHEDULE_TASK_TOOL_NAME,
@@ -1104,7 +1104,11 @@ export function hasReasoning(message: Message) {
 }
 
 export function hasToolCalls(message: Message) {
-  return getToolCalls(message).length > 0;
+  // Only a confirmed empty list lets narration end a turn. Steps may hide
+  // malformed calls, but that does not make the message a final answer.
+  return (
+    message.type === "ai" && readToolCallList(message.tool_calls)?.length !== 0
+  );
 }
 
 export function hasPresentFiles(message: Message) {
