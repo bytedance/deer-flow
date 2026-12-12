@@ -533,6 +533,8 @@ class RunRepository(RunStore):
 
     async def start_run(self, run_id: str) -> bool:
         """Start only a still-pending run; cancelled rows must not be resurrected."""
+        from deerflow.persistence.coordination.workers import WAKEUP_KEY_PREFIX, acknowledge_started_wakeup
+
         async with self._sf() as session:
             change_seq = await self._next_change_seq(session)
             result = await session.execute(
@@ -542,9 +544,17 @@ class RunRepository(RunStore):
                     RunRow.status == "pending",
                 )
                 .values(status="running", updated_at=datetime.now(UTC), change_seq=change_seq)
+                .returning(RunRow.user_id, RunRow.idempotency_key)
             )
+            run = result.one_or_none()
+            # Avoid selecting newer columns (e.g. origin_kind) on ordinary starts
+            # so historical pre-0032 schema downgrade checks remain compatible.
+            if run is not None and (run.idempotency_key or "").startswith(WAKEUP_KEY_PREFIX):
+                origin_kind = await session.scalar(select(RunRow.origin_kind).where(RunRow.run_id == run_id))
+                if origin_kind == "coordination_wakeup":
+                    await acknowledge_started_wakeup(session, run.user_id, run.idempotency_key, run_id)
             await session.commit()
-            return result.rowcount != 0
+            return run is not None
 
     async def update_model_name(self, run_id, model_name):
         async with self._sf() as session:
@@ -1241,7 +1251,15 @@ class RunRepository(RunStore):
                 if current is None:
                     raise ConflictError("Scheduled launch claim is no longer current")
 
-            from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, THREAD_PREFIX, bind_admitted_worker
+            from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, THREAD_PREFIX, WAKEUP_PARENT_RUN_METADATA, bind_admitted_wakeup, bind_admitted_worker, latest_wakeup_parent_run
+
+            if values["origin_kind"] == "coordination_wakeup":
+                parent = await latest_wakeup_parent_run(session, thread_id, resolved_user_id)
+                expected = (metadata or {}).get(WAKEUP_PARENT_RUN_METADATA)
+                if (parent.run_id if parent else None) != expected or (parent and parent.status in ("pending", "running")):
+                    raise ConflictError("Parent conversation advanced")
+                values["metadata_json"].pop(WAKEUP_PARENT_RUN_METADATA, None)
+                await bind_admitted_wakeup(session, thread_id, resolved_user_id, idempotency_key, run_id)
 
             if thread_id.startswith(THREAD_PREFIX) and values["operation_kind"] == "run":
                 await bind_admitted_worker(session, thread_id, resolved_user_id, idempotency_key, run_id, grant_id=(metadata or {}).get(RUN_GRANT_METADATA))

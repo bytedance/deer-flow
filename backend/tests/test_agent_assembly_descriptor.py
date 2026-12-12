@@ -8,6 +8,7 @@ observation point.
 
 from pathlib import Path
 
+import pytest
 from deerflow_extension_api import AgentAssemblyDescriptor, MiddlewareDescriptor, ToolDescriptor
 
 
@@ -865,3 +866,42 @@ class TestProjectDocumentToolRegistration:
         )
         tool_names = {getattr(tool, "name", None) for tool in assembly.graph["tools"]}
         assert {"list_project_documents", "read_project_document"} <= tool_names
+
+
+@pytest.mark.parametrize("section", ["metadata", "configurable"])
+def test_coordination_turns_limit_nested_dispatch_tools(monkeypatch, section):
+    from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
+
+    from deerflow import coordination_runtime
+    from deerflow.agents.lead_agent.agent import assemble_lead_agent
+    from deerflow.subagents import batch_runtime
+
+    app_config = TestLeadAgentAssembly._isolate_from_the_ambient_config(monkeypatch)
+    monkeypatch.setattr(coordination_runtime, "_runtime", object())
+    monkeypatch.setattr(batch_runtime, "_submitter", object())
+
+    def assemble(thread_id, origin=None, *, worker=False):
+        config = {
+            "configurable": {"thread_id": thread_id, "subagent_enabled": True, coordination_runtime.COORDINATION_WORKER_CONTEXT_KEY: True},
+            "context": {AGENT_RUNS_CONTEXT_KEY: object()},
+        }
+        if worker:
+            config["context"][coordination_runtime.COORDINATION_WORKER_CONTEXT_KEY] = True
+        if origin is not None:
+            config.setdefault(section, {})["deerflow_origin"] = {"kind": origin}
+        graph = assemble_lead_agent(config, app_config=app_config).graph
+        return {tool.name for tool in graph["tools"]}, graph["system_prompt"]
+
+    ordinary, _ = assemble("coord-worker-meeting")
+    batch_tools = {"batch_task", "batch_status", "cancel_batch", "read_batch_result"}
+    worker_tools = {"start_background_task", "send_task_followup", "get_background_task", "cancel_background_task"}
+    assert {"task", *batch_tools, *worker_tools} <= ordinary
+
+    worker, prompt = assemble("coord-worker-example", worker=True)
+    assert "task" in worker
+    assert not worker & (worker_tools | batch_tools)
+    assert "batch_task" not in prompt
+
+    wakeup, prompt = assemble("parent", "coordination_wakeup")
+    assert not wakeup & {"task", *batch_tools, *worker_tools}
+    assert "batch_task" not in prompt

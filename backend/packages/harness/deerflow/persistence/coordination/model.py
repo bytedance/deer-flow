@@ -27,6 +27,7 @@ class CoordinationTaskRow(Base):
         Index("ix_coord_tasks_owner_root", "owner_id", "root_id"),
         Index("ix_coord_tasks_owner_parent", "owner_id", "parent_id"),
         Index("ix_coord_tasks_owner_created", "owner_id", "created_at", "id", sqlite_where=text("parent_id IS NULL"), postgresql_where=text("parent_id IS NULL")),
+        Index("ix_coord_tasks_owner_parent_thread", "owner_id", "parent_thread_id"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -39,7 +40,11 @@ class CoordinationTaskRow(Base):
     objective: Mapped[str] = mapped_column(Text)
     coordinator: Mapped[bool | None] = mapped_column(Boolean)
     channel_origin: Mapped[dict[str, str] | None] = mapped_column(JSON(none_as_null=True))
-    run_settings: Mapped[dict[str, int | bool] | None] = mapped_column(JSON(none_as_null=True))
+    parent_thread_id: Mapped[str | None] = mapped_column(String(64))
+    parent_run_id: Mapped[str | None] = mapped_column(String(64))
+    title: Mapped[str | None] = mapped_column(String(200))
+    wakeup_state: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    run_settings: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     status: Mapped[str] = mapped_column(String(16))
     revision: Mapped[int] = mapped_column(BigInteger)
     execution_epoch: Mapped[int] = mapped_column(BigInteger)
@@ -50,7 +55,7 @@ class CoordinationTaskRow(Base):
 
     def to_dict(self, *, exclude: set[str] | None = None) -> dict:
         # Transport identifiers stay in the host, outside public Task views.
-        return super().to_dict(exclude={"channel_origin"} | (exclude or set()))
+        return super().to_dict(exclude={"channel_origin", "wakeup_state"} | (exclude or set()))
 
 
 class CoordinationInputRow(Base):
