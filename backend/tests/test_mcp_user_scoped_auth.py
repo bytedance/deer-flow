@@ -746,12 +746,13 @@ async def test_stdio_discovery_ignores_unselected_and_disabled_servers(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_stdio_discovery_and_calls_isolate_real_user_processes(monkeypatch, tmp_path):
+@pytest.mark.parametrize("chat_mode", [False, True], ids=["work", "chat"])
+async def test_stdio_discovery_and_calls_isolate_real_user_processes(monkeypatch, tmp_path, chat_mode):
     import sys
 
     from deerflow.config.paths import Paths
     from deerflow.mcp import tools as mcp_tools
-    from deerflow.mcp_scope import mcp_scope_belongs_to_thread
+    from deerflow.mcp_scope import ChatStdioScope, mcp_scope_belongs_to_thread
 
     script = tmp_path / "stdio_server.py"
     script.write_text(
@@ -780,7 +781,10 @@ async def test_stdio_discovery_and_calls_isolate_real_user_processes(monkeypatch
         assert bob_tool.name == "shared_read_bob"
 
         def runtime(owner):
-            return SimpleNamespace(context={"user_id": owner, "thread_id": "thread", "thread_incarnation": "inc-1"}, config={})
+            context = {"user_id": owner, "thread_id": "thread", "thread_incarnation": "inc-1"}
+            if chat_mode:
+                context["mode"] = "chat"
+            return SimpleNamespace(context=context, config={})
 
         for owner, tool in (("alice", alice_tool), ("bob", bob_tool)):
             content, _artifact = await tool.coroutine(deerflow_runtime=runtime(owner))
@@ -789,6 +793,9 @@ async def test_stdio_discovery_and_calls_isolate_real_user_processes(monkeypatch
             await alice_tool.coroutine(deerflow_runtime=runtime("bob"))
 
         first_keys = set(pool._entries)
+        assert all(isinstance(key[1], ChatStdioScope) is chat_mode for key in first_keys)
+        if chat_mode:
+            assert not (tmp_path / "data").exists()
         config.mcp_servers["shared"].user_auth.users["alice"] = "rotated-secret"
         await alice_tool.coroutine(deerflow_runtime=runtime("alice"))
         assert len(set(pool._entries) - first_keys) == 1

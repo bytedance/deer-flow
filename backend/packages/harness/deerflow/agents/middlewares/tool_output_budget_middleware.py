@@ -474,8 +474,15 @@ def _build_fallback(
 # ---------------------------------------------------------------------------
 
 
+def _is_chat_request(request: ToolCallRequest | ModelRequest) -> bool:
+    context = getattr(getattr(request, "runtime", None), "context", None)
+    return isinstance(context, Mapping) and context.get("mode") == "chat"
+
+
 def _resolve_outputs_path(request: ToolCallRequest) -> str | None:
     """Best-effort extraction of the thread outputs path."""
+    if _is_chat_request(request):
+        return None
     runtime = getattr(request, "runtime", None)
     if runtime is None:
         return None
@@ -511,6 +518,8 @@ class _OutputStorage(NamedTuple):
 
 def _resolve_output_storage(request: ToolCallRequest, result: ToolMessage | Command, config: ToolOutputConfig) -> _OutputStorage:
     """Select host storage or the exact remote client needed for externalization."""
+    if _is_chat_request(request):
+        return _OutputStorage()
     runtime = getattr(request, "runtime", None)
     state = getattr(runtime, "state", None)
     sandbox_state, _ = unwrap_sandbox(state.get("sandbox") if isinstance(state, dict) else None)
@@ -933,6 +942,8 @@ def _patch_model_messages(messages: list[Any], config: ToolOutputConfig) -> list
 
 
 def _model_outputs_path(request: ModelRequest) -> str | None:
+    if _is_chat_request(request):
+        return None
     state = getattr(request, "state", None)
     if not isinstance(state, Mapping):
         return None

@@ -53,8 +53,8 @@ MODEL_LENGTH_CAPPED_STOP_REASON = "model_length_capped"
 MODEL_STREAM_INTERRUPTED_STOP_REASON = "model_stream_interrupted"
 # Stamped on the AIMessage this guard rewrote; consumers import it, not the literal.
 MODEL_LENGTH_TERMINATION_MARKER = "model_length_termination"
-_MODEL_LENGTH_CAPPED_CONTENT = "The model reached its output limit before producing a complete final response. Please continue the conversation to resume."
-_MODEL_STREAM_INTERRUPTED_CONTENT = "The model's reply was interrupted before it finished, so its tool calls were not run. Please continue the conversation to resume."
+MODEL_LENGTH_CAPPED_NOTICE = "The model reached its output limit before producing a complete final response. Please continue the conversation to resume."
+MODEL_STREAM_INTERRUPTED_NOTICE = "The model's reply was interrupted before it finished, so its tool calls were not run. Please continue the conversation to resume."
 logger = logging.getLogger(__name__)
 
 
@@ -124,8 +124,8 @@ class ModelLengthFinishReasonMiddleware(AgentMiddleware[AgentState]):
         return {
             "suppress_truncated_tool_calls": True,
             "mark_text_only_length_termination": True,
-            "length_notice_hash": canonical_hash(_MODEL_LENGTH_CAPPED_CONTENT),
-            "interrupted_notice_hash": canonical_hash(_MODEL_STREAM_INTERRUPTED_CONTENT),
+            "length_notice_hash": canonical_hash(MODEL_LENGTH_CAPPED_NOTICE),
+            "interrupted_notice_hash": canonical_hash(MODEL_STREAM_INTERRUPTED_NOTICE),
         }
 
     def _detect(self, message: AIMessage) -> ModelLengthTermination | None:
@@ -151,7 +151,7 @@ class ModelLengthFinishReasonMiddleware(AgentMiddleware[AgentState]):
 
         interrupted = termination.detector == StreamTruncatedToolCallDetector.name
         stop_reason = MODEL_STREAM_INTERRUPTED_STOP_REASON if interrupted else MODEL_LENGTH_CAPPED_STOP_REASON
-        notice = _MODEL_STREAM_INTERRUPTED_CONTENT if interrupted else _MODEL_LENGTH_CAPPED_CONTENT
+        notice = MODEL_STREAM_INTERRUPTED_NOTICE if interrupted else MODEL_LENGTH_CAPPED_NOTICE
         ctx = getattr(runtime, "context", None)
         thread_id = ctx.get("thread_id") if isinstance(ctx, dict) else None
         run_id = ctx.get("run_id") if isinstance(ctx, dict) else None

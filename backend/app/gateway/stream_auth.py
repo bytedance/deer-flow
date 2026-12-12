@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from fastapi import WebSocket
@@ -60,8 +61,14 @@ def _ws_origin_allowed(websocket: WebSocket) -> bool:
     return target_host is not None and normalized.split("://", 1)[-1] == target_host.strip().lower()
 
 
-async def authorize_owned_thread_stream(websocket: WebSocket, thread_id: str, *, required_permission: str) -> User | SimpleNamespace | None:
-    """Return the session or auth-disabled user before accept(), or close a denied handshake and return None."""
+async def authorize_owned_thread_stream(
+    websocket: WebSocket,
+    thread_id: str,
+    *,
+    required_permission: str,
+    check_thread_access: Callable[[WebSocket, str, str], Awaitable[bool]] | None = None,
+) -> User | SimpleNamespace | None:
+    """Authorize before accept(). A custom thread check enforces ownership and closes denied handshakes."""
     # Upgrades bypass the HTTP authentication and CSRF middleware.
     user = await _authenticate_ws(websocket)
     if user is None:
@@ -81,6 +88,9 @@ async def authorize_owned_thread_stream(websocket: WebSocket, thread_id: str, *,
     if required_permission not in permissions:
         await websocket.close(code=4403)
         return None
+
+    if check_thread_access is not None:
+        return user if await check_thread_access(websocket, thread_id, str(user.id)) else None
 
     thread_store = getattr(websocket.app.state, "thread_store", None)
     if thread_store is None or not await thread_owned_by(thread_store, thread_id, str(user.id)):
