@@ -30,6 +30,9 @@ class DummyTaskRepo:
         self.reconciled_stuck_once = kwargs
         return 0
 
+    async def retry_pending_startup_once_tasks(self, **_kwargs):
+        return 0
+
     async def claim_dispatch_lease(self, task_id, **_kwargs):
         return next((dict(row) for row in self.rows if row["id"] == task_id), None)
 
@@ -134,6 +137,9 @@ class DummyRunRepo:
 
     async def mark_stale_active_runs(self, *, error):
         self.stale_marked = error
+        return 0
+
+    async def retry_pending_startup_recovery(self, **_kwargs):
         return 0
 
     async def reconcile_active_runs(self, **kwargs):
