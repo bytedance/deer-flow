@@ -1,0 +1,17 @@
+# The reference trajectory of deliver-csv-summary: read the upload, write the
+# totals of the completed orders, present the file, answer.
+turns:
+  - - tool_calls:
+        - name: read_file
+          args: {description: Read the uploaded orders, path: /mnt/user-data/uploads/sales.csv}
+    - tool_calls:
+        - name: write_file
+          args:
+            description: Write the per-region totals
+            path: /mnt/user-data/outputs/summary.json
+            content: |
+              {"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400}
+    - tool_calls:
+        - name: present_files
+          args: {filepaths: [/mnt/user-data/outputs/summary.json]}
+    - text: The completed orders total 1400 across four regions. The summary is in summary.json.

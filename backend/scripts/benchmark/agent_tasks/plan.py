@@ -1,0 +1,213 @@
+"""Assemble both arms offline, compare them, and refuse a comparison that compares nothing.
+
+Each arm is assembled in its own process, from the same config, run context
+and first message a trial of that arm uses. The process boots the Gateway
+in-process and starts one run, because the run worker adds tools and
+middlewares that a bare factory call does not see; the run is stopped where
+the factory finishes the descriptor, so no model is called and nothing touches
+the network. ``plan`` refuses when:
+
+- a task needs a scenario this batch does not support (``interaction:
+  autonomous`` needs the internal-caller token; ``sandbox: docker`` needs a
+  shell this host does not have);
+- the arms' patches differ outside the declared lever, or not at it;
+- the two arms assemble to the same fingerprint.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import tempfile
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from .bundle import ARM_FILE, EXPERIMENT_FILE, ArmRecord, ExperimentRecord, arm_dir, write_json
+from .config import BACKEND_DIR, model_identity, trial_config, trial_context
+from .spec import ExperimentSpec, TaskSpec
+
+# Descriptor fields that are reported but are not part of the fingerprint.
+_UNFINGERPRINTED = frozenset({"build", "requested_model"})
+# List fields whose entries are compared by name.
+_NAMED_LISTS = ("tools", "middlewares")
+_ORDERED_LISTS = ("middlewares",)
+
+
+class PlanRefused(ValueError):
+    """The experiment cannot run as written. The message says why."""
+
+
+def check_supported(tasks: list[TaskSpec]) -> None:
+    autonomous = [task.id for task in tasks if task.interaction == "autonomous"]
+    docker = [task.id for task in tasks if task.sandbox == "docker"]
+    problems = []
+    if autonomous:
+        problems.append(f"interaction 'autonomous' needs the internal-caller token, which this runner does not hold: {', '.join(autonomous)}")
+    if docker:
+        problems.append(f"sandbox 'docker' needs a shell sandbox, which this runner does not provide: {', '.join(docker)}")
+    if problems:
+        raise PlanRefused("unsupported tasks; " + "; ".join(problems))
+
+
+def _leaf_paths(value: Any, prefix: str = "") -> dict[str, Any]:
+    if isinstance(value, Mapping) and value:
+        leaves: dict[str, Any] = {}
+        for key, item in value.items():
+            leaves.update(_leaf_paths(item, f"{prefix}.{key}" if prefix else str(key)))
+        return leaves
+    return {prefix: value}
+
+
+def patch_difference(spec: ExperimentSpec) -> list[str]:
+    """Config and context paths at which the two arms' patches differ."""
+    control, treatment = spec.arms["control"], spec.arms["treatment"]
+    differing = []
+    for section in ("config", "context"):
+        left = _leaf_paths(getattr(control, section))
+        right = _leaf_paths(getattr(treatment, section))
+        differing += [f"{section}.{path}" if section == "context" else path for path in sorted(set(left) | set(right)) if left.get(path, _MISSING) != right.get(path, _MISSING)]
+    return differing
+
+
+_MISSING = object()
+
+
+def check_lever(spec: ExperimentSpec) -> None:
+    """The arms must differ at the declared lever and nowhere else."""
+    lever = spec.declared_lever
+    differing = patch_difference(spec)
+
+    def under_lever(path: str) -> bool:
+        bare = path.removeprefix("context.")
+        return lever in (path, bare) or path.startswith(lever + ".") or bare.startswith(lever + ".") or lever.startswith(path + ".")
+
+    stray = [path for path in differing if path and not under_lever(path)]
+    if stray:
+        raise PlanRefused(f"the arms differ outside the declared lever {lever!r}: {', '.join(stray)}")
+    if not any(under_lever(path) for path in differing):
+        raise PlanRefused(f"the arms' patches do not differ at the declared lever {lever!r}")
+
+
+def descriptor_diff(left: Mapping[str, Any], right: Mapping[str, Any]) -> list[str]:
+    """Fingerprinted descriptor paths whose values differ, such as ``tools.tool_search``."""
+    paths: list[str] = []
+    for key in sorted(set(left) | set(right)):
+        if key in _UNFINGERPRINTED:
+            continue
+        a, b = left.get(key), right.get(key)
+        if a == b:
+            continue
+        if key in _NAMED_LISTS and isinstance(a, list) and isinstance(b, list):
+            named_a = {item.get("name"): item for item in a}
+            named_b = {item.get("name"): item for item in b}
+            changed = [f"{key}.{name}" for name in sorted(set(named_a) | set(named_b), key=str) if named_a.get(name) != named_b.get(name)]
+            if key in _ORDERED_LISTS and not changed:
+                changed = [f"{key}.order"]
+            paths += changed
+        elif isinstance(a, Mapping) and isinstance(b, Mapping):
+            paths += [f"{key}.{sub}" for sub in sorted(set(a) | set(b)) if a.get(sub) != b.get(sub)]
+        elif isinstance(a, list) and isinstance(b, list):
+            # deferred_tool_names, enabled_skills: name the entries on one side only.
+            paths += [f"{key}.{item}" for item in sorted({_label(x) for x in a} ^ {_label(x) for x in b})] or [key]
+        else:
+            paths.append(key)
+    return paths
+
+
+def _label(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value, sort_keys=True, default=str)
+
+
+def _sha256_json(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+
+
+def task_digest(task: TaskSpec) -> str:
+    """SHA-256 over the relative path and content of every file in the task directory."""
+    assert task.root is not None
+    digest = hashlib.sha256()
+    for path in sorted(item for item in task.root.rglob("*") if item.is_file() and "__pycache__" not in item.parts):
+        digest.update(path.relative_to(task.root).as_posix().encode("utf-8") + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).hexdigest().encode("ascii") + b"\n")
+    return digest.hexdigest()
+
+
+def _git(*args: str) -> bytes | None:
+    try:
+        result = subprocess.run(["git", *args], cwd=BACKEND_DIR, capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def git_provenance() -> tuple[str | None, str | None]:
+    head = _git("rev-parse", "HEAD")
+    diff = _git("diff", "HEAD")
+    return (head.decode().strip() if head else None, hashlib.sha256(diff).hexdigest() if diff is not None else None)
+
+
+def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None = None) -> ExperimentRecord:
+    """Assemble each arm for each task in its own process and compare the arms.
+
+    Writes ``experiment.json`` and one ``arms/<arm>/arm.json`` when ``out`` is
+    given. The arm record holds the assembly of the first task; when a task's
+    own patch makes an arm assemble differently, ``arms/<arm>/by_task.json``
+    lists the fingerprint per task.
+    """
+    started_at = datetime.now(UTC).isoformat()
+    if not tasks:
+        raise PlanRefused("the experiment selects no tasks")
+    check_supported(tasks)
+    check_lever(spec)
+
+    from .trial import assemble_in_subprocess
+
+    assemblies: dict[str, dict[str, dict[str, Any]]] = {arm: {} for arm in ("control", "treatment")}
+    with tempfile.TemporaryDirectory(prefix="agent-tasks-plan-") as scratch:
+        for task in tasks:
+            for arm in assemblies:
+                work = Path(scratch) / task.id / arm
+                home = work / "home"
+                assemblies[arm][task.id] = assemble_in_subprocess(work, trial_config(spec, task, spec.arms[arm], home), trial_context(task, spec.arms[arm]), text=task.turns[0])
+
+    diff: list[str] = []
+    identical = []
+    for task in tasks:
+        control, treatment = assemblies["control"][task.id], assemblies["treatment"][task.id]
+        if control["fingerprint"] == treatment["fingerprint"]:
+            identical.append(task.id)
+        diff += [path for path in descriptor_diff(control["descriptor"], treatment["descriptor"]) if path not in diff]
+    if identical:
+        fingerprint = assemblies["control"][identical[0]]["fingerprint"][:12]
+        raise PlanRefused(f"both arms assemble to the same agent (fingerprint {fingerprint}) for: {', '.join(identical)}; the declared lever {spec.declared_lever!r} changes nothing this experiment can measure")
+
+    head, diff_sha = git_provenance()
+    spec_dump = spec.model_dump(mode="json")
+    record = ExperimentRecord(
+        name=spec.name,
+        declared_lever=spec.declared_lever,
+        spec=spec_dump,
+        spec_sha256=_sha256_json(spec_dump),
+        tasks={task.id: task_digest(task) for task in tasks},
+        trials=spec.trials,
+        model=model_identity(spec.model),
+        git_head=head,
+        git_diff_sha256=diff_sha,
+        descriptor_diff=diff,
+        started_at=started_at,
+    )
+    if out is not None:
+        write_json(out / EXPERIMENT_FILE, record)
+        first = tasks[0].id
+        for arm, by_task in assemblies.items():
+            arm_spec = spec.arms[arm]
+            write_json(
+                arm_dir(out, arm) / ARM_FILE,
+                ArmRecord(arm=arm, config_patch=arm_spec.config, context=arm_spec.context, fingerprint=by_task[first]["fingerprint"], descriptor=by_task[first]["descriptor"]),
+            )
+            if len({item["fingerprint"] for item in by_task.values()}) > 1:
+                write_json(arm_dir(out, arm) / "by_task.json", {task_id: item["fingerprint"] for task_id, item in by_task.items()})
+    return record

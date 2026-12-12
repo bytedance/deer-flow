@@ -1,0 +1,149 @@
+"""A deterministic chat model that plays one script per task, for offline runs.
+
+Select it with the experiment's model block::
+
+    model: {name: scripted, use: scripts.benchmark.agent_tasks.scripted_model:ScriptedChatModel, model: scripted}
+
+The trial process names the script in ``$AGENT_TASKS_SCRIPT``. A script is a
+YAML file with one list of steps per turn::
+
+    turns:
+      - - tool_calls: [{name: read_file, args: {path: /mnt/user-data/uploads/a.csv}}]
+        - text: Done.
+
+A step is ``text`` (with optional ``tool_calls``), ``block: true`` (wait until
+the run is cancelled) or ``raise: <message>`` (a provider error).
+
+The position in the script is read from the conversation, never from the
+system prompt or the tool list, because those are what the arms change. Each
+response carries the id ``scripted:<turn>:<step>``; the next call continues
+after the newest such id in its input. A step past the end of the script, a
+missing script, or a call from a caller other than the lead agent raises.
+
+Usage metadata is estimated from the characters of the input, the bound tool
+schemas and the output (four characters per token), so an arm that shrinks the
+prompt or the tool list shows lower token counts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.utils.function_calling import convert_to_openai_tool
+from pydantic import PrivateAttr
+
+SCRIPT_ENV = "AGENT_TASKS_SCRIPT"
+ID_PREFIX = "scripted:"
+CHARS_PER_TOKEN = 4
+_FOREIGN_CALLER_PREFIXES = ("middleware:", "subagent:")
+
+
+class ScriptError(RuntimeError):
+    """The script cannot answer this call. Raised loudly, never papered over."""
+
+
+def load_script(path: Path) -> list[list[dict[str, Any]]]:
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    turns = data.get("turns") if isinstance(data, dict) else None
+    if not isinstance(turns, list) or not turns or not all(isinstance(turn, list) and turn for turn in turns):
+        raise ScriptError(f"{path}: a script needs 'turns', a non-empty list of non-empty step lists")
+    for turn in turns:
+        for step in turn:
+            if not isinstance(step, dict) or not ({"text", "tool_calls", "block", "raise"} & set(step)):
+                raise ScriptError(f"{path}: every step needs text, tool_calls, block or raise: {step!r}")
+    return turns
+
+
+def _tokens(text: str) -> int:
+    return math.ceil(len(text) / CHARS_PER_TOKEN)
+
+
+def _message_text(message: BaseMessage) -> str:
+    content = message.content if isinstance(message.content, str) else json.dumps(message.content, ensure_ascii=False, default=str)
+    calls = getattr(message, "tool_calls", None) or []
+    return content + (json.dumps(calls, ensure_ascii=False, default=str) if calls else "")
+
+
+def next_position(messages: list[BaseMessage], script: list[list[dict[str, Any]]]) -> tuple[int, int]:
+    """The ``(turn, step)`` that answers ``messages``."""
+    for message in reversed(messages):
+        message_id = getattr(message, "id", None)
+        if message.type == "ai" and isinstance(message_id, str) and message_id.startswith(ID_PREFIX):
+            turn, step = (int(part) for part in message_id[len(ID_PREFIX) :].split(":"))
+            if step + 1 < len(script[turn]):
+                return turn, step + 1
+            return turn + 1, 0
+    return 0, 0
+
+
+class ScriptedChatModel(BaseChatModel):
+    _script: list[list[dict[str, Any]]] | None = PrivateAttr(default=None)
+    _tool_chars: int = PrivateAttr(default=0)
+
+    def __init__(self, **kwargs: Any) -> None:
+        # The factory forwards the model block (model, max_tokens, ...); none of
+        # it changes what a script plays.
+        super().__init__(callbacks=kwargs.pop("callbacks", None))
+
+    @property
+    def _llm_type(self) -> str:
+        return "deerflow-agent-tasks-scripted"
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> ScriptedChatModel:  # type: ignore[override]
+        bound = ScriptedChatModel(callbacks=self.callbacks)
+        bound._script = self._script
+        bound._tool_chars = sum(len(json.dumps(convert_to_openai_tool(tool), ensure_ascii=False, default=str)) for tool in tools)
+        return bound
+
+    def _load(self) -> list[list[dict[str, Any]]]:
+        if self._script is None:
+            path = os.environ.get(SCRIPT_ENV)
+            if not path:
+                raise ScriptError(f"ScriptedChatModel needs ${SCRIPT_ENV}; the trial process sets it to the task's script")
+            if not Path(path).is_file():
+                raise ScriptError(f"no script at {path}")
+            self._script = load_script(Path(path))
+        return self._script
+
+    def _step(self, messages: list[BaseMessage], run_manager: Any) -> tuple[int, int, dict[str, Any]]:
+        caller = next((tag for tag in getattr(run_manager, "tags", None) or [] if isinstance(tag, str) and tag.startswith(_FOREIGN_CALLER_PREFIXES)), None)
+        if caller is not None:
+            raise ScriptError(f"the scripted model plays the lead agent only; {caller} called it")
+        script = self._load()
+        turn, step = next_position(messages, script)
+        if turn >= len(script):
+            raise ScriptError(f"the script has {len(script)} turns; a call asked for turn {turn + 1}")
+        return turn, step, script[turn][step]
+
+    def _respond(self, messages: list[BaseMessage], turn: int, step: int, spec: dict[str, Any]) -> ChatResult:
+        if "raise" in spec:
+            raise ScriptError(str(spec["raise"]))
+        calls = [{"name": call["name"], "args": call.get("args", {}), "id": f"call_{turn}_{step}_{index}", "type": "tool_call"} for index, call in enumerate(spec.get("tool_calls") or [])]
+        message = AIMessage(content=spec.get("text", ""), tool_calls=calls, id=f"{ID_PREFIX}{turn}:{step}")
+        input_tokens = _tokens("".join(_message_text(item) for item in messages)) + math.ceil(self._tool_chars / CHARS_PER_TOKEN)
+        output_tokens = max(1, _tokens(_message_text(message)))
+        message.usage_metadata = {"input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens}
+        message.response_metadata = {"model_name": "scripted", "finish_reason": "tool_calls" if calls else "stop"}
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+    def _generate(self, messages: list[BaseMessage], stop: list[str] | None = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
+        turn, step, spec = self._step(messages, run_manager)
+        if spec.get("block"):
+            raise ScriptError("a blocking step needs the async path")
+        return self._respond(messages, turn, step, spec)
+
+    async def _agenerate(self, messages: list[BaseMessage], stop: list[str] | None = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
+        turn, step, spec = self._step(messages, run_manager)
+        if spec.get("block"):
+            # Holds the run open until it is cancelled; the cancellation ends the wait.
+            await asyncio.Event().wait()
+        return self._respond(messages, turn, step, spec)
