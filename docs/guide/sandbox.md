@@ -81,8 +81,10 @@ a Docker or Apple Container runtime, so a Kubernetes gateway without one fails
 when the provider is built in a restricted network mode, or on the first sandbox
 request in open mode. The provider is built lazily on the first sandbox-backed
 path (or during startup when Redis-cluster ownership is configured), once per
-gateway process. Remove `sandbox.provisioner_api_key` if local mode is intended;
-otherwise check the spelling of `provisioner_url`.
+gateway process, and the readiness target is captured at startup. Remove
+`sandbox.provisioner_api_key` if local mode is intended; otherwise check the
+spelling of `provisioner_url`, then restart the Gateway after correcting it. For
+Docker Compose, rerun the launcher as well so it applies provisioner mode.
 
 Local AIO sandbox port allocation stops at TCP port 65535. If the remaining
 ports from the configured starting port are occupied, allocation reports

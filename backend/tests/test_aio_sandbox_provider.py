@@ -306,7 +306,10 @@ def test_create_backend_warns_when_provisioner_url_is_missing_or_misspelled(monk
     assert isinstance(backend, local_mod.LocalContainerBackend)
     warnings = _warned_about_missing_provisioner_url(caplog)
     assert len(warnings) == 1
-    assert "provisioner_api_key" in warnings[0].getMessage()
+    message = warnings[0].getMessage()
+    assert "provisioner_api_key" in message
+    assert "restart the Gateway" in message
+    assert "rerun the launcher" in message
 
 
 @pytest.mark.parametrize(

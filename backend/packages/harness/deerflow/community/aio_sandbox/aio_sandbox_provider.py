@@ -365,8 +365,10 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 "sandbox.provisioner_api_key is set but sandbox.provisioner_url is empty; "
                 "AioSandboxProvider will use local container sandboxes instead of provisioner "
                 "Pods; local sandboxes need a Docker or Apple Container runtime. If provisioner mode "
-                "was intended, check the spelling of sandbox.provisioner_url; if local "
-                "mode is intended, remove sandbox.provisioner_api_key."
+                "was intended, check the spelling of sandbox.provisioner_url, then restart the "
+                "Gateway after correcting it (rerun the launcher for Docker Compose so it "
+                "applies provisioner mode); if local mode is intended, remove "
+                "sandbox.provisioner_api_key."
             )
         if provisioner_url:
             if self.sandbox_network_mode() != "open":
