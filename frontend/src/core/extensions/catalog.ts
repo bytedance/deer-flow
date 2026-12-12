@@ -68,6 +68,11 @@ export const extensionCatalog = [
     namespace: "community.run-postmortem",
   },
   {
+    key: "trajectory",
+    package: "deerflow-extension-trajectory",
+    namespace: "community.trajectory",
+  },
+  {
     key: "context",
     package: "deerflow-extension-jev-context",
     namespace: "community.jev-context",
