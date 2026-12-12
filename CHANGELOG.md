@@ -799,6 +799,28 @@ This section accumulates work toward the **2.3.0** milestone
 
 ### Fixed
 
+- **agents:** Compaction now renders a tool exchange the way it actually
+  happened. The summarized slice of a thread can hold an unfinished tool call
+  (the user interrupted the turn) or a result whose AIMessage an earlier
+  compaction or branch already removed. The summary source used to read the
+  first as a call followed by nothing and the second as an unattributed
+  `Tool:` line, so a summary could credit work the tool never did or attach an
+  output to the wrong request. The source text now pairs each result with the
+  call that issued it, marks an unanswered call as interrupted, and leaves out
+  results whose call is not in the slice. When a provider reuses an id, a result
+  whose name selects exactly one earlier call is paired first and the remaining
+  results of a complete group fall back to storage order, so an unnamed sibling
+  cannot displace an unambiguous match and a later turn cannot change an earlier
+  pair. A partition left with only orphan results compacts without a model call;
+  every producer spelling of an absent call id is treated as the same blank id;
+  and a call in `invalid_tool_calls` is labeled in the summary with its name and
+  id while its malformed arguments stay out. A stored result that arrives after a later turn no longer
+  falls on the other side of the compaction cutoff from the call it answers,
+  including when that id is reused, so the summary does not mark a completed
+  call interrupted while its output waits in the retained tail. State and checkpoints still keep the raw messages; the repair
+  shapes the summary input only. `DanglingToolCallMiddleware` and the summarizer
+  share those pairing rules in `tool_call_pairing`. ([#9104])
+
 - **agents:** A skipped or failed compaction no longer leaves a long thread
   unable to call the model. Before a model request,
   `ContextBudgetMiddleware` compares the request's approximate token count with
@@ -20773,3 +20795,4 @@ with **180 merged pull requests** since the first 2.0 milestone tag.
 [#8870]: https://github.com/bytedance/deer-flow/pull/8870
 [#8884]: https://github.com/bytedance/deer-flow/pull/8884
 [#9099]: https://github.com/bytedance/deer-flow/issues/9099
+[#9104]: https://github.com/bytedance/deer-flow/issues/9104

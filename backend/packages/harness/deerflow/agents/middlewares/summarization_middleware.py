@@ -31,6 +31,7 @@ from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.model_length_termination_detectors import OllamaLengthDetector, default_detectors
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.middlewares.todo_middleware import TODO_REMINDER_MESSAGE_NAME
+from deerflow.agents.middlewares.tool_call_pairing import pair_tool_call_history, tool_call_result_spans
 from deerflow.config.app_config import get_app_config
 from deerflow.config.summarization_config import DEFAULT_KEEP
 from deerflow.config.task_continuity_config import TaskContinuityConfig
@@ -98,16 +99,36 @@ def _document_summary_text(block: object) -> str | None:
     return "\n" + "\n".join(["Document:", *parts]) + "\n"
 
 
+def _invalid_tool_call_label(tool_call: dict) -> str:
+    """Name a call whose arguments failed to parse, without echoing them."""
+    name = tool_call.get("name")
+    tool_name = name.strip() if isinstance(name, str) and name.strip() else "unknown tool"
+    call_id = tool_call.get("id")
+    id_text = call_id.strip() if isinstance(call_id, str) and call_id.strip() else "missing"
+    return f"[Tool call {tool_name} (id: {id_text}) had invalid arguments and did not execute.]"
+
+
 def _summary_message(message: AnyMessage) -> AnyMessage:
     """Use request-local text blocks; keep checkpoint content and call metadata."""
-    if not isinstance(message.content, list):
-        return message
-    content = []
+    content = message.content
     changed = False
-    for block in message.content:
-        text = _document_summary_text(block)
-        content.append({"type": "text", "text": text} if text is not None else block)
-        changed = changed or text is not None
+    if isinstance(content, list):
+        content = []
+        for block in message.content:
+            text = _document_summary_text(block)
+            content.append({"type": "text", "text": text} if text is not None else block)
+            changed = changed or text is not None
+
+    invalid_calls = getattr(message, "invalid_tool_calls", None)
+    if getattr(message, "type", None) == "ai" and invalid_calls:
+        labels = "\n".join(_invalid_tool_call_label(tool_call) for tool_call in invalid_calls if isinstance(tool_call, dict))
+        if labels:
+            if isinstance(content, list):
+                content = [*content, {"type": "text", "text": labels}]
+            else:
+                content = f"{content}\n{labels}" if content else labels
+            changed = True
+
     return message.model_copy(update={"content": content}) if changed else message
 
 
@@ -400,10 +421,19 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         return stripped or None
 
     def _summary_source_text(self, messages: list[AnyMessage]) -> str:
+        # Render the slice the way a provider transcript would read it: each call
+        # directly followed by the result that answers it, an interrupted call
+        # marked as such, and no result whose call the slice does not contain. A
+        # slice cut out of a longer history can hold both halves of that problem,
+        # and either one lets the summary invent or misattribute tool work. When
+        # a provider reuses ids across turns, the result stays with the turn that
+        # produced it; the request path's FIFO repair would move it to the
+        # earlier call and describe a file read that never happened.
+        paired, _, _ = pair_tool_call_history(messages, cross_turn_reuse=False)
         # Redact the complete source before splitting: an identifier spanning a
         # chunk boundary must not bypass PII screening. Input remains plain text,
         # so the chat-message human-anchor filter is neither needed nor safe.
-        return redact_text(get_buffer_string([_summary_message(message) for message in messages]), getattr(self._app_config, "pii_redaction", None))
+        return redact_text(get_buffer_string([_summary_message(message) for message in paired]), getattr(self._app_config, "pii_redaction", None))
 
     def _summarize_with(self, messages_to_summarize: list[AnyMessage], previous_summary: str | None = None, *, runtime: Runtime | None = None) -> str | None:
         """Fold every selected source fragment before committing any removal.
@@ -415,6 +445,12 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         if not messages_to_summarize:
             return "No previous conversation history."
         source = self._summary_source_text(messages_to_summarize)
+        if not source.strip():
+            # A blank carry carries no history either. Keeping it would write an
+            # empty summary_text where the no-op text states the same thing.
+            if isinstance(previous_summary, str) and previous_summary.strip():
+                return previous_summary
+            return "No previous conversation history."
         retry_key = self._summary_retry_key(runtime, messages_to_summarize, previous_summary)
         if self._summary_retry_blocked(retry_key, len(source)):
             return None
@@ -445,6 +481,12 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         if not messages_to_summarize:
             return "No previous conversation history."
         source = self._summary_source_text(messages_to_summarize)
+        if not source.strip():
+            # A blank carry carries no history either. Keeping it would write an
+            # empty summary_text where the no-op text states the same thing.
+            if isinstance(previous_summary, str) and previous_summary.strip():
+                return previous_summary
+            return "No previous conversation history."
         retry_key = self._summary_retry_key(runtime, messages_to_summarize, previous_summary)
         if self._summary_retry_blocked(retry_key, len(source)):
             return None
@@ -895,6 +937,25 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             safe = after_batch
         return max(safe, start)
 
+    @staticmethod
+    def _avoid_splitting_tool_pairs(messages: list[AnyMessage], cutoff_index: int) -> int:
+        """Advance the cutoff past a stored result instead of orphaning it.
+
+        A stored result can arrive after a later turn. If the cutoff falls
+        between a call and its result, the summary source sees an interrupted
+        call while the retained tail holds a result whose issuer is gone, and
+        the next request drops that result as an orphan. The owner rules that
+        pair the summary source decide which turn each result answers; a reused
+        id names more than one turn, and the cutoff must not separate any of
+        those pairs either.
+        """
+        spans = tool_call_result_spans(messages)
+        while True:
+            end = max((span_end for span_start, span_end in spans if span_start < cutoff_index <= span_end), default=None)
+            if end is None:
+                return cutoff_index
+            cutoff_index = end + 1
+
     def _prepare_compaction(
         self,
         state: AgentState,
@@ -927,6 +988,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         cutoff_index = self._determine_cutoff_index(messages)
         if replayed:
             cutoff_index = self._reserve_cutoff_for_replay(messages, cutoff_index, self.token_counter(replayed))
+        cutoff_index = self._avoid_splitting_tool_pairs(messages, cutoff_index)
         if cutoff_index <= 0:
             return None
 
