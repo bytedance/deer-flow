@@ -302,33 +302,34 @@ def _run_cost(
     total_output_tokens: int | None,
     token_usage_by_model: dict | None,
 ) -> float | None:
-    """Estimate one run's spend, or None when none of its models are priced.
+    """Estimate the cost of the priced portion of a run's usage.
 
-    Prefers the per-model breakdown (accurate for multi-model runs, e.g.
-    subagents on a different model); falls back to run-level totals priced at
-    ``model_name`` for legacy rows. Buckets without an input/output split are
-    skipped rather than guessed. An explicit missing-usage call makes the
-    whole run unpriceable: neither partial buckets nor legacy totals repair it.
+    If any call explicitly reports missing usage, return None for the whole run.
+    Otherwise, sum only the priced models with input or output tokens. If all
+    models with such tokens are unpriced, return None. Use the run-level totals
+    and ``model_name`` only when no model has usable token counts.
     """
     if _has_missing_usage(token_usage_by_model):
         return None
     cost = 0.0
     priced = False
+    has_model_usage = False
     if isinstance(token_usage_by_model, dict):
         for model, usage in token_usage_by_model.items():
             if not isinstance(usage, dict):
-                continue
-            price = _lookup_pricing(pricing, model)
-            if price is None:
                 continue
             input_tokens = _token_count(usage.get("input_tokens"))
             output_tokens = _token_count(usage.get("output_tokens"))
             if input_tokens == 0 and output_tokens == 0:
                 continue
+            has_model_usage = True
+            price = _lookup_pricing(pricing, model)
+            if price is None:
+                continue
             cost += _token_cost(input_tokens, output_tokens, price, _token_count(usage.get("cache_read_tokens")))
             priced = True
-    if priced:
-        return cost
+    if has_model_usage:
+        return cost if priced else None
     price = _lookup_pricing(pricing, model_name)
     if price is None:
         return None
