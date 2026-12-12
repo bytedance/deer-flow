@@ -1401,6 +1401,13 @@ def _build_pod(
             },
         ),
         spec=k8s_client.V1PodSpec(
+            # Sandbox code never calls the Kubernetes API and must not receive
+            # the namespace's default ServiceAccount token. Service-link
+            # environment variables would also expose other Services in the
+            # namespace; sandbox code receives any needed endpoint explicitly
+            # through sandbox_env.
+            automount_service_account_token=False,
+            enable_service_links=False,
             containers=[
                 k8s_client.V1Container(
                     name="sandbox",

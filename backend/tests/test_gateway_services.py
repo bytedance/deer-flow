@@ -261,6 +261,40 @@ def test_external_loop_cap_is_rejected(boundary):
 
 
 @pytest.mark.parametrize("boundary", ["run", "state"])
+def test_external_shared_thread_skill_view_is_rejected(boundary):
+    """A caller copy could make a restricted subagent reuse the lead's sandbox."""
+    from fastapi import HTTPException
+
+    from app.gateway.services import SERVER_OWNED_STATE_CHANNELS, normalize_input, strip_server_owned_state_metadata
+    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_STATE_KEY
+
+    assert SHARED_THREAD_SKILL_VIEW_STATE_KEY in SERVER_OWNED_STATE_CHANNELS
+    transform = normalize_input if boundary == "run" else strip_server_owned_state_metadata
+    with pytest.raises(HTTPException) as error:
+        transform({SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["forged-skill"]})
+
+    assert error.value.status_code == 400
+    assert error.value.detail == "External shared_thread_skill_view state is not allowed"
+
+
+@pytest.mark.parametrize("boundary", ["run", "state"])
+def test_external_shared_thread_skill_view_revision_is_rejected(boundary):
+    """A caller copy could forge the revision that gates sandbox reuse."""
+    from fastapi import HTTPException
+
+    from app.gateway.services import SERVER_OWNED_STATE_CHANNELS, normalize_input, strip_server_owned_state_metadata
+    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY
+
+    assert SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY in SERVER_OWNED_STATE_CHANNELS
+    transform = normalize_input if boundary == "run" else strip_server_owned_state_metadata
+    with pytest.raises(HTTPException) as error:
+        transform({SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: {"policy": [], "source_signature": "forged", "view_signature": "forged"}})
+
+    assert error.value.status_code == 400
+    assert error.value.detail == "External shared_thread_skill_view_revision state is not allowed"
+
+
+@pytest.mark.parametrize("boundary", ["run", "state"])
 @pytest.mark.parametrize("value", ["share", None])
 def test_external_imported_history_channel_is_rejected(boundary, value):
     """Only share import sets it; a caller could otherwise clear a copy's provenance or forge it."""

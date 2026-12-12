@@ -15,6 +15,7 @@ from deerflow.agents.thread_state import ThreadDataState, ViewedImageData
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.sandbox.download import MAX_IMAGE_BYTES as _MAX_IMAGE_BYTES
 from deerflow.tools.types import Runtime
+from deerflow.utils.image_format import IMAGE_EXTENSION_TO_MIME, detect_image_mime
 
 logger = logging.getLogger(__name__)
 
@@ -24,29 +25,10 @@ _ALLOWED_IMAGE_VIRTUAL_ROOTS = (
     f"{VIRTUAL_PATH_PREFIX}/outputs",
 )
 _ALLOWED_IMAGE_VIRTUAL_ROOTS_TEXT = ", ".join(_ALLOWED_IMAGE_VIRTUAL_ROOTS)
-_EXTENSION_TO_MIME = {
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".png": "image/png",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-}
 
 
 def _is_allowed_image_virtual_path(image_path: str) -> bool:
     return any(image_path == root or image_path.startswith(f"{root}/") for root in _ALLOWED_IMAGE_VIRTUAL_ROOTS)
-
-
-def _detect_image_mime(image_data: bytes) -> str | None:
-    if image_data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if image_data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if len(image_data) >= 12 and image_data.startswith(b"RIFF") and image_data[8:12] == b"WEBP":
-        return "image/webp"
-    if image_data.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    return None
 
 
 def _sanitize_image_error(error: Exception, thread_data: ThreadDataState | None) -> str:
@@ -186,10 +168,10 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
         )
 
     image_suffix = Path(image_path).suffix.lower()
-    expected_mime_type = _EXTENSION_TO_MIME.get(image_suffix)
+    expected_mime_type = IMAGE_EXTENSION_TO_MIME.get(image_suffix)
     if expected_mime_type is None:
         return Command(
-            update={"messages": [ToolMessage(f"Error: Unsupported image format: {image_suffix}. Supported formats: {', '.join(_EXTENSION_TO_MIME)}", tool_call_id=tool_call_id)]},
+            update={"messages": [ToolMessage(f"Error: Unsupported image format: {image_suffix}. Supported formats: {', '.join(IMAGE_EXTENSION_TO_MIME)}", tool_call_id=tool_call_id)]},
         )
 
     mime_type, _ = mimetypes.guess_type(image_path)
@@ -283,7 +265,7 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
             update={"messages": [ToolMessage(f"Error: Image file is too large: {image_size} bytes. Maximum supported size is {_MAX_IMAGE_BYTES} bytes", tool_call_id=tool_call_id)]},
         )
 
-    detected_mime_type = _detect_image_mime(image_data)
+    detected_mime_type = detect_image_mime(image_data)
     if detected_mime_type is None:
         return Command(
             update={"messages": [ToolMessage("Error: File contents do not match a supported image format", tool_call_id=tool_call_id)]},
