@@ -14,6 +14,11 @@ returns 409. Checkpoint deletion and seed publication are serialized, so a
 successful delete also removes any seed that committed first. Recreating the
 same thread ID starts with the new thread's metadata.
 
+The in-memory thread metadata store copies nested metadata on create and update
+and returns independent snapshots from create, get, and search. Python callers
+can edit their local copies without changing stored metadata or later search
+results. If a write's copy fails, the previous stored state is preserved.
+
 **Branch/regenerate checkpoint invariant**: `app/gateway/checkpoint_lineage.py`
 walks `parent_config` rather than globally ordered checkpoint history so replay
 anchors stay on the selected lineage after regenerations create sibling branches.

@@ -8,6 +8,7 @@ router for thread records.
 from __future__ import annotations
 
 import uuid
+from copy import deepcopy
 from typing import Any
 
 from langgraph.store.base import BaseStore
@@ -33,7 +34,7 @@ class MemoryThreadMetaStore(ThreadMetaStore):
         user_id: str | None | _AutoSentinel,
         method_name: str,
     ) -> dict | None:
-        """Fetch a record and verify ownership. Returns a mutable copy, or None."""
+        """Fetch a shallow copy of an owned record for internal updates."""
         resolved = resolve_user_id(user_id, method_name=method_name)
         item = await self._store.aget(THREADS_NS, thread_id)
         if item is None:
@@ -76,13 +77,16 @@ class MemoryThreadMetaStore(ThreadMetaStore):
                 "user_id": resolved_user_id,
                 "display_name": display_name,
                 "status": "idle",
-                "metadata": metadata or {},
+                "metadata": deepcopy(metadata or {}),
                 "values": {},
                 "created_at": now,
                 "updated_at": now,
             }
+            # Prepare the receipt before publishing so a copy failure leaves
+            # the previous row intact.
+            result = deepcopy(record)
             await self._store.aput(THREADS_NS, thread_id, record)
-            return record
+            return result
 
     async def claim_unowned(self, thread_id: str, owner: str) -> bool:
         async with self._thread_locks.hold(thread_id):
@@ -100,7 +104,8 @@ class MemoryThreadMetaStore(ThreadMetaStore):
         return False
 
     async def get(self, thread_id: str, *, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
-        return await self._get_owned_record(thread_id, user_id, "MemoryThreadMetaStore.get")
+        record = await self._get_owned_record(thread_id, user_id, "MemoryThreadMetaStore.get")
+        return deepcopy(record) if record is not None else None
 
     async def search(
         self,
@@ -117,8 +122,8 @@ class MemoryThreadMetaStore(ThreadMetaStore):
         """Search threads by materializing matches, then sorting in Python.
 
         The memory backend loads all matching rows in chunks before slicing so
-        it can mirror SQL's pinned-first ordering. Use the SQL store for
-        scalable paginated I/O.
+        it can mirror SQL's pinned-first ordering. Only the requested page
+        is deep-copied. Use the SQL store for scalable paginated I/O.
         """
         resolved_user_id = resolve_user_id(user_id, method_name="MemoryThreadMetaStore.search")
         if not isinstance(project_id, _ProjectFilterUnset) and project_id is not None:
@@ -155,7 +160,7 @@ class MemoryThreadMetaStore(ThreadMetaStore):
             needle = query.strip().casefold()
             records = [record for record in records if needle in (record.get("display_name") or "").casefold()]
         records.sort(key=self._sort_key, reverse=True)
-        return records[offset : offset + limit]
+        return [deepcopy(record) for record in records[offset : offset + limit]]
 
     async def check_access(self, thread_id: str, user_id: str, *, require_existing: bool = False) -> bool:
         item = await self._store.aget(THREADS_NS, thread_id)
@@ -201,7 +206,7 @@ class MemoryThreadMetaStore(ThreadMetaStore):
             if record is None:
                 return
             merged = dict(record.get("metadata") or {})
-            merged.update(metadata)
+            merged.update(deepcopy(metadata))
             record["metadata"] = merged
             if touch:
                 record["updated_at"] = now_iso()
