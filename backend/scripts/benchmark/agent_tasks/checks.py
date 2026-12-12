@@ -18,6 +18,7 @@ from typing import Any
 from . import synthetic
 from .bundle import (
     GRADES_FILE,
+    VIRTUAL_USER_DATA,
     CheckResult,
     GradeRecord,
     ProbeContext,
@@ -138,8 +139,8 @@ def _load_probe_function(probe_path: Path, func_name: str) -> tuple[Callable[[Pr
     return func, None
 
 
-def _collected_delivery_paths(events: Sequence[Mapping[str, Any]]) -> list[str]:
-    delivered: list[str] = []
+def _collected_delivery_field(events: Sequence[Mapping[str, Any]], key: str) -> list[str]:
+    found: list[str] = []
     seen: set[str] = set()
     for event in events:
         if not isinstance(event, Mapping) or event.get("event_type") != "run.delivery":
@@ -147,7 +148,7 @@ def _collected_delivery_paths(events: Sequence[Mapping[str, Any]]) -> list[str]:
         content = event.get("content")
         if not isinstance(content, Mapping):
             continue
-        raw_paths = content.get("paths")
+        raw_paths = content.get(key)
         if not isinstance(raw_paths, list):
             continue
         for item in raw_paths:
@@ -156,20 +157,21 @@ def _collected_delivery_paths(events: Sequence[Mapping[str, Any]]) -> list[str]:
             normalized = user_data_path(item)
             if normalized and normalized not in seen:
                 seen.add(normalized)
-                delivered.append(normalized)
-    return delivered
+                found.append(normalized)
+    return found
 
 
 def _run_delivered(check: CheckSpec, events: Sequence[Mapping[str, Any]]) -> CheckResult:
     expected = user_data_path(check.params["path"])
-    delivered = _collected_delivery_paths(events)
+    delivered = _collected_delivery_field(events, "paths")
+    produced = _collected_delivery_field(events, "produced_paths")
     passed = expected in delivered
     detail = "delivered" if passed else f"{expected} not listed in run.delivery"
     return CheckResult(
         id=check.id,
         kind=check.kind,
         passed=passed,
-        fields={"expected_path": expected, "delivered_paths": delivered},
+        fields={"expected_path": expected, "delivered_paths": delivered, "produced_paths": produced},
         detail=detail,
     )
 
@@ -350,8 +352,21 @@ def _events_for_tree(
     if events is not None:
         ev = events
     else:
-        paths = _output_paths_under(tree) if delivered is None else delivered
-        ev = synthetic.delivery_events(task.turns[0], paths)
+        output_paths = _output_paths_under(tree)
+        if delivered is None:
+            ev = synthetic.delivery_events(task.turns[0], output_paths)
+        else:
+            log = synthetic.EventLog()
+            log.start(task.turns[0])
+            for path in output_paths:
+                (call_id,) = log.ai(tool_calls=[{"name": "write_file", "args": {"path": f"{VIRTUAL_USER_DATA}/{path}"}}])
+                log.tool_result(call_id, "write_file", stamped=False)
+            if delivered:
+                (call_id,) = log.ai(tool_calls=[{"name": "present_files", "args": {"filepaths": [f"{VIRTUAL_USER_DATA}/{p}" for p in delivered]}}])
+                log.tool_result(call_id, None, "Successfully presented files", stamped=False)
+            log.ai("Done.")
+            log.finish(delivered=delivered, produced=output_paths)
+            ev = log.events
     runs = [synthetic.run_record(ev)] if ev else []
     return ev, runs
 

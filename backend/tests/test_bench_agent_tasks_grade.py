@@ -787,5 +787,86 @@ def test_triage_distinguishes_provider_fallback_from_agent_context_overflow(tmp_
     assert "recursion_capped" in by_key[("treatment", 2)].flags
 
 
+def test_real_run_quirks_unstamped_tool_results_none_name_missing_terminal_and_produced_not_presented(tmp_path: Path):
+    out = tmp_path / "out"
+    valid_summary = '{"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400}'
+
+    # 1. Mirrors real sample bundle: unstamped write_file & present_files, name=None on present_files,
+    #    no input_token_details in usage, and missing run.terminal event.
+    log1 = synthetic.EventLog()
+    log1.start("summarize")
+    (c1,) = log1.ai(tool_calls=[{"name": "write_file", "args": {"path": "/mnt/user-data/outputs/summary.json"}}], input_tokens=7000, output_tokens=50, cache_read=0)
+    log1.tool_result(c1, "write_file", "OK", stamped=False)
+    (c2,) = log1.ai(tool_calls=[{"name": "present_files", "args": {"filepaths": ["/mnt/user-data/outputs/summary.json"]}}], input_tokens=7100, output_tokens=30, cache_read=0)
+    log1.tool_result(c2, None, "Successfully presented files", stamped=False)
+    log1.ai("Done.", input_tokens=7200, output_tokens=20, cache_read=0)
+    log1.finish(delivered=["outputs/summary.json"])
+    # Drop run.terminal to match treatment/1 in the real sample bundle.
+    events_no_terminal = [e for e in log1.events if e["event_type"] != "run.terminal"]
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=1,
+        events=events_no_terminal,
+        files={"outputs/summary.json": valid_summary},
+    )
+
+    # 2. Written file (produced) that was never presented (delivered=[]), plus an unstamped tool error.
+    log2 = synthetic.EventLog()
+    log2.start("summarize")
+    (e1,) = log2.ai(tool_calls=[{"name": "write_file", "args": {"path": "/mnt/user-data/outputs/summary.json"}}], cache_read=0)
+    log2.tool_result(e1, "write_file", "OK", stamped=False)
+    (e2,) = log2.ai(tool_calls=[{"name": "read_file", "args": {"path": "/mnt/user-data/uploads/nope.csv"}}], cache_read=0)
+    log2.add(
+        "llm.tool.result",
+        "message",
+        {
+            "type": "tool",
+            "name": None,
+            "content": "Error: missing",
+            "tool_call_id": e2,
+            "status": "error",
+            "additional_kwargs": {},
+        },
+    )
+    log2.ai("Done without presenting.", cache_read=0)
+    log2.finish(delivered=[], produced=["outputs/summary.json"])
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="treatment",
+        rep=1,
+        events=log2.events,
+        files={"outputs/summary.json": valid_summary},
+    )
+
+    grades = grade_output(out)
+    by_arm = {g.arm: g for g in grades}
+
+    ctrl = by_arm["control"]
+    assert ctrl.triage == "behavior"
+    assert ctrl.passed is True
+    assert ctrl.metrics.llm_calls == 3
+    assert ctrl.metrics.tool_calls == 2
+    assert ctrl.metrics.tool_errors == 0
+    assert ctrl.metrics.cache_read_tokens == 0
+    assert ctrl.metrics.total_tokens == 21400
+
+    trt = by_arm["treatment"]
+    assert trt.triage == "behavior"
+    assert trt.passed is False
+    assert trt.metrics.tool_errors == 1
+    assert trt.metrics.tool_error_types == {"unknown": 1}
+    assert "no_delivery" in trt.flags
+    deliv = next(c for c in trt.checks if c.id == "delivered")
+    assert deliv.passed is False
+    assert deliv.fields["delivered_paths"] == []
+    assert deliv.fields["produced_paths"] == ["outputs/summary.json"]
+    # File itself was valid, so parses and totals still pass.
+    assert next(c for c in trt.checks if c.id == "parses").passed is True
+    assert next(c for c in trt.checks if c.id == "totals").passed is True
+
+
 def test_cli_validate_tasks_succeeds_for_committed_tasks():
     assert cli.main(["validate-tasks"]) == 0
