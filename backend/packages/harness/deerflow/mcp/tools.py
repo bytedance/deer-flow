@@ -1,4 +1,4 @@
-"""Load MCP tools using langchain-mcp-adapters with stdio session pooling."""
+"""Load MCP tools using langchain-mcp-adapters with optional session reuse."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from deerflow.mcp.client import build_server_params, build_servers_config, stdio
 from deerflow.mcp.headers import apply_header_overrides
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors, compose_tool_interceptors
 from deerflow.mcp.oauth import OAuthTokenManager, build_oauth_tool_interceptor, get_initial_oauth_headers
+from deerflow.mcp.run_http_sessions import make_run_http_session_interceptor
 from deerflow.mcp.session_pool import (
     MCPPoolDomain,
     MCPSessionPool,
@@ -1249,6 +1250,8 @@ def _prepare_server_client(
             connection.get("headers", {}),
             {"Authorization": initial_oauth_header},
         )
+    if transport == "http" and connection_scope == "deployment" and server_cfg is not None and server_cfg.reuse_http_session:
+        tool_interceptors.append(make_run_http_session_interceptor(connection, session_init_timeout=session_init_timeout))
 
     client = client_cls(
         {server_name: connection},

@@ -341,6 +341,7 @@ class McpServerConfig(BaseModel):
         default=True,
         description="Whether to prefix discovered tool names with the MCP server name to avoid cross-server collisions",
     )
+    reuse_http_session: bool = Field(default=False, strict=True, description="Reuse ordinary Streamable HTTP tool sessions within a Gateway run")
     tool_call_timeout: float | None = Field(
         default=None,
         gt=0,
@@ -353,7 +354,7 @@ class McpServerConfig(BaseModel):
         allow_inf_nan=False,
         description=(
             "Timeout in seconds for MCP server bring-up: tool discovery (subprocess spawn + initialize + tools/list) "
-            "and persistent stdio session initialization, plus ephemeral HTTP/SSE durable-task session "
+            "and pooled session initialization, plus ephemeral HTTP/SSE durable-task session "
             "initialization. Defaults to DEFAULT_MCP_SESSION_INIT_TIMEOUT so a hung server cannot block agent "
             "construction or the task poller indefinitely. None means no timeout."
         ),
@@ -371,7 +372,9 @@ class McpServerConfig(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     @model_validator(mode="after")
-    def _validate_agent_credentials(self) -> "McpServerConfig":
+    def _validate_transport_and_credentials(self) -> "McpServerConfig":
+        if self.reuse_http_session and (self.type != "http" or self.uses_browser_oauth):
+            raise ValueError("reuse_http_session requires Streamable HTTP without browser OAuth")
         if self.uses_user_scoped_stdio_auth and self.user_auth.on_missing != "deny":
             raise ValueError("stdio user_auth requires on_missing='deny'")
         if self.uses_user_scoped_stdio_auth and self.task_toolsets:

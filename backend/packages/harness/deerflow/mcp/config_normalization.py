@@ -40,6 +40,10 @@ def normalize_mcp_server_config(server: Any, *, task_runtime: bool = False) -> d
     """
     dumped = server.model_dump(mode="json")
     dumped.pop("transport", None)
+    # Keep existing tool approval digests stable when the option is off. Durable
+    # task calls always use their own transport lifecycle and ignore this option.
+    if task_runtime or dumped.get("reuse_http_session") is False:
+        dumped.pop("reuse_http_session", None)
     if task_runtime:
         for field in TASK_PRESENTATION_FIELDS:
             dumped.pop(field, None)

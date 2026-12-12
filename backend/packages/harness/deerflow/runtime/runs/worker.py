@@ -2057,40 +2057,44 @@ async def run_agent(
                 if stand_down_reason.startswith("thread_changed"):
                     final_goal_verdict.update(satisfied=False, blocker="missing_evidence", relied_on_assumption=False)
 
-        evidence_execution_started = True
-        await _stream_once(graph_input, initial_runnable_config)
-        if input_control is not None:
-            await input_control.confirm_checkpoint()
-        await detect_pending_pause()
-        while not pending_pause and not record.abort_event.is_set() and not llm_error_fallback_message and (journal is None or not journal.had_llm_error_fallback):
-            continuation_input = await _prepare_goal_continuation_input(
-                bridge=bridge,
-                accessor=accessor,
-                checkpointer=checkpointer,
-                thread_id=thread_id,
-                run_id=run_id,
-                model_name=record.model_name,
-                app_config=ctx.app_config,
-                evaluator_model_factory=_get_goal_evaluator_model,
-                abort_event=record.abort_event,
-                user_id=resolve_runtime_user_id(runtime),
-                deerflow_trace_id=deerflow_trace_id,
-                task_store=task_store,
-                extensions=extensions,
-                run_stop_reason=runtime.context.get("stop_reason") if isinstance(runtime.context, dict) else None,
-                interaction_policy=resolve_run_interaction_policy(config),
-                expected_goal=scheduled_goal,
-                verdict_callback=capture_goal_verdict,
-                participation_callback=mark_goal_participation,
-                usage_callback=journal.record_external_llm_usage_records if journal is not None else None,
-            )
-            if isinstance(continuation_input, _GoalCompletionCandidate):
-                goal_completion = continuation_input
-                break
-            if continuation_input is None or record.abort_event.is_set():
-                break
-            await _stream_once(continuation_input, _continuation_runnable_config())
+        # MCP tool loading also imports the runtime package.
+        from deerflow.mcp.run_http_sessions import run_http_session_scope
+
+        async with run_http_session_scope():
+            evidence_execution_started = True
+            await _stream_once(graph_input, initial_runnable_config)
+            if input_control is not None:
+                await input_control.confirm_checkpoint()
             await detect_pending_pause()
+            while not pending_pause and not record.abort_event.is_set() and not llm_error_fallback_message and (journal is None or not journal.had_llm_error_fallback):
+                continuation_input = await _prepare_goal_continuation_input(
+                    bridge=bridge,
+                    accessor=accessor,
+                    checkpointer=checkpointer,
+                    thread_id=thread_id,
+                    run_id=run_id,
+                    model_name=record.model_name,
+                    app_config=ctx.app_config,
+                    evaluator_model_factory=_get_goal_evaluator_model,
+                    abort_event=record.abort_event,
+                    user_id=resolve_runtime_user_id(runtime),
+                    deerflow_trace_id=deerflow_trace_id,
+                    task_store=task_store,
+                    extensions=extensions,
+                    run_stop_reason=runtime.context.get("stop_reason") if isinstance(runtime.context, dict) else None,
+                    interaction_policy=resolve_run_interaction_policy(config),
+                    expected_goal=scheduled_goal,
+                    verdict_callback=capture_goal_verdict,
+                    participation_callback=mark_goal_participation,
+                    usage_callback=journal.record_external_llm_usage_records if journal is not None else None,
+                )
+                if isinstance(continuation_input, _GoalCompletionCandidate):
+                    goal_completion = continuation_input
+                    break
+                if continuation_input is None or record.abort_event.is_set():
+                    break
+                await _stream_once(continuation_input, _continuation_runnable_config())
+                await detect_pending_pause()
 
         record.goal_verdict = final_goal_verdict
 

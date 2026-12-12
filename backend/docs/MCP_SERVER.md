@@ -346,15 +346,54 @@ prevents transport teardown and completion callbacks. Abandoned live-registry
 records can be removed by LRU eviction or explicit cleanup, but those operations
 cannot finish transport cleanup on a loop that has already closed.
 
+## Streamable HTTP session reuse
+
+Ordinary tool calls to a deployment Streamable HTTP server can share one MCP
+session during a Gateway agent run. Enable it per server in
+`extensions_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "business-tools": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "reuse_http_session": true
+    }
+  }
+}
+```
+
+The default is `false`. With reuse enabled, repeated calls with the same effective
+headers reuse the initialized session and its tool output schemas. Credentials
+are still resolved on every call. Different headers start a separate session.
+When the session receives a `tools/list_changed` notification, it refreshes the
+output schemas before validating the next successful tool result.
+The Gateway closes the sessions when graph execution completes or is cancelled.
+If the server expires a session, the failed call returns its error and the next
+call starts a new session.
+
+Effective headers that change on every call, such as a unique request ID added
+by an interceptor, prevent reuse. Each call opens a new session, and idle
+sessions can stay open until the pool evicts them or the run ends.
+
+The option applies to ordinary deployment tools in asynchronous Gateway runs.
+Browser-authorized servers, personal connections, legacy SSE, the synchronous
+embedded client, and durable background-task calls use their existing session
+lifecycles. `session_init_timeout` bounds the new session handshake.
+
+For an opted-in run, debug logs from `deerflow.mcp.run_http_sessions` record
+session acquisition, SDK tool-call duration (including output validation), and
+run-level session teardown. The logs carry server and tool names for correlation
+with the run trace and omit credentials and tool payloads.
+
 ## Server Timeouts
 
-Two independent settings bound stdio MCP servers and durable HTTP/SSE task
-calls. `session_init_timeout` covers server bring-up — tool discovery
-(subprocess spawn + `initialize` + `tools/list`) and persistent-session
-initialization — plus ephemeral HTTP/SSE task-session connection setup and
-initialization under a single deadline. This includes waiting for an SSE
-`endpoint` event. Once initialization succeeds, this deadline is disabled;
-the tool call uses its independent `tool_call_timeout`.
+`session_init_timeout` covers server bring-up, including tool discovery,
+pooled stdio and Streamable HTTP session initialization, and ephemeral HTTP/SSE
+task-session initialization. For SSE, bring-up includes waiting for the
+`endpoint` event. Once initialization succeeds, `tool_call_timeout` bounds
+individual stdio and durable-task calls.
 The initialization timeout defaults to 60s so a hung server (e.g. `npx` blocked
 on a package download, or a server that never answers `initialize`) cannot block agent construction or
 the task poller indefinitely. Set it to `null` to disable:

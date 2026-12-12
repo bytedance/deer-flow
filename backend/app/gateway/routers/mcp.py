@@ -429,6 +429,7 @@ class McpServerConfigResponse(BaseModel):
     routing: McpRoutingConfig = Field(default_factory=McpRoutingConfig, description="Soft routing hints for tools from this MCP server")
     tools: dict[str, McpToolOverride] = Field(default_factory=dict, description="Per-original-tool MCP configuration overrides")
     tool_name_prefix: bool = Field(default=True, description="Whether to prefix discovered tool names with the MCP server name")
+    reuse_http_session: bool = Field(default=False, strict=True, description="Reuse ordinary Streamable HTTP tool sessions within a Gateway run")
     tool_call_timeout: float | None = Field(
         default=None,
         description="Timeout in seconds for individual stdio MCP calls and durable-task calls on every transport",
@@ -1074,6 +1075,8 @@ def _merge_preserving_secrets(
     # Changing an ordinary field must not silently remove credential enforcement.
     if "agent_auth" not in incoming.model_fields_set:
         update["agent_auth"] = existing.agent_auth
+    if incoming.type == "http" and "reuse_http_session" not in incoming.model_fields_set:
+        update["reuse_http_session"] = existing.reuse_http_session
     if preserve_omitted_fields and "headers_from_context" not in incoming.model_fields_set:
         update["headers_from_context"] = existing.headers_from_context
     if preserve_omitted_fields and "routing" not in incoming.model_fields_set:

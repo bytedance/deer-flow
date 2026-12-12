@@ -48,8 +48,8 @@ import json
 import logging
 import threading
 from collections import OrderedDict
-from collections.abc import Collection, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -192,13 +192,14 @@ async def call_pooled_session_tool(
     arguments: dict[str, Any],
     call_kwargs: dict[str, Any],
     domain: MCPPoolDomain = "deployment",
+    additional_disconnect: Callable[[Exception], bool] | None = None,
 ) -> Any:
     """Protect a pooled tool call from LRU eviction and retire on disconnect."""
     with pool._session_call(server_name, scope_key, session, domain=domain):
         try:
             return await session.call_tool(tool_name, arguments, **call_kwargs)
         except Exception as error:
-            if _is_mcp_transport_disconnect(error):
+            if _is_mcp_transport_disconnect(error) or (additional_disconnect is not None and additional_disconnect(error)):
                 cleanup_call = pool.close_session_if_current(server_name, scope_key, session) if domain == "deployment" else pool.close_session_if_current(server_name, scope_key, session, domain=domain)
                 cleanup = asyncio.create_task(cleanup_call, name=f"mcp-disconnect-cleanup:{server_name}")
                 pool._track_owner_teardown(cleanup)
@@ -216,7 +217,8 @@ class MCPSessionPool:
     MAX_SESSIONS = 256
     SESSION_CLOSE_TIMEOUT = _MCP_DISCONNECT_CLEANUP_TIMEOUT_SECONDS  # disconnect + synchronous foreign-loop close bound
 
-    def __init__(self) -> None:
+    def __init__(self, *, session_factory: Callable[[dict[str, Any]], AbstractAsyncContextManager[ClientSession]] | None = None) -> None:
+        self._session_factory = session_factory
         # Each entry: (session, owning_loop, owner_task, close_event).
         self._entries: OrderedDict[
             tuple[str, str, asyncio.AbstractEventLoop, MCPPoolDomain],
@@ -471,6 +473,13 @@ class MCPSessionPool:
             if inflight is not None and inflight[2] is owner:
                 self._inflight.pop(key)
 
+    @staticmethod
+    def _observe_creation_result(ready: asyncio.Future[ClientSession]) -> None:
+        # The owner may fail after all shielded waiters have cancelled.
+        # Observing the exception here still lets remaining waiters raise it.
+        if not ready.cancelled():
+            ready.exception()
+
     async def _run_session(
         self,
         key: tuple[str, str, asyncio.AbstractEventLoop, MCPPoolDomain],
@@ -480,10 +489,13 @@ class MCPSessionPool:
         expected_binding: ServerBinding,
     ) -> None:
         """Own one MCP session and fence promotion against binding replacement."""
-        from langchain_mcp_adapters.sessions import create_session
-
-        cm = create_session(connection)
         try:
+            factory = self._session_factory
+            if factory is None:
+                from langchain_mcp_adapters.sessions import create_session
+
+                factory = create_session
+            cm = factory(connection)
             session = await cm.__aenter__()
         except BaseException as error:
             if not ready.done():
@@ -613,6 +625,7 @@ class MCPSessionPool:
                 # Reject before publishing an owner if there is no idle victim.
                 evicted = self._evict_idle_locked()
                 ready = current_loop.create_future()
+                ready.add_done_callback(self._observe_creation_result)
                 close_evt = asyncio.Event()
                 task = current_loop.create_task(self._run_session(key, connection, ready, close_evt, expected_binding))
                 self._inflight[key] = (current_loop, ready, task, close_evt)
