@@ -807,11 +807,14 @@ This section accumulates work toward the **2.3.0** milestone
   `Tool:` line, so a summary could credit work the tool never did or attach an
   output to the wrong request. The source text now pairs each result with the
   call that issued it, marks an unanswered call as interrupted, and leaves out
-  results whose call is not in the slice. When a provider reuses an id and
-  names cannot select one call, matching result and declaration counts keep
-  storage order, and a slice left with only orphan results compacts without a
-  model call; `missing_id` results from the sandbox audit middleware are
-  recognized too. A stored result that arrives after a later turn no longer
+  results whose call is not in the slice. When a provider reuses an id, a result
+  whose name selects exactly one earlier call is paired first and the remaining
+  results of a complete group fall back to storage order, so an unnamed sibling
+  cannot displace an unambiguous match and a later turn cannot change an earlier
+  pair. A partition left with only orphan results compacts without a model call;
+  every producer spelling of an absent call id is treated as the same blank id;
+  and a call in `invalid_tool_calls` is labeled in the summary with its name and
+  id while its malformed arguments stay out. A stored result that arrives after a later turn no longer
   falls on the other side of the compaction cutoff from the call it answers,
   including when that id is reused, so the summary does not mark a completed
   call interrupted while its output waits in the retained tail. State and checkpoints still keep the raw messages; the repair

@@ -33,10 +33,11 @@ _SYNTHETIC_TOOL_CALL_ID_PREFIX = "deerflow_synthetic_tool_call_"
 
 # Middleware producers spell an absent provider ID differently: "" is the canonical
 # spelling, but ``str(tool_call.get("id", ""))`` yields "None" once the key is present
-# with a null value, and the artifact/deferred/knowledge middlewares fall back to
-# "missing_tool_call_id" while the sandbox audit middleware uses "missing_id". They
-# all answer the same call, so pairing treats them alike.
-_ABSENT_TOOL_CALL_ID_SPELLINGS = frozenset({"None", "missing_id", "missing_tool_call_id"})
+# with a null value. The artifact/deferred/knowledge middlewares fall back to
+# "missing_tool_call_id", the sandbox audit middleware to "missing_id", and the
+# read-before-write and harness-guard middlewares to "missing-tool-call-id" and
+# "missing-id". They all answer the same call, so pairing treats them alike.
+_ABSENT_TOOL_CALL_ID_SPELLINGS = frozenset({"None", "missing_id", "missing_tool_call_id", "missing-id", "missing-tool-call-id"})
 
 
 def _canonical_tool_call_id(tool_call_id: object) -> object:
@@ -475,7 +476,7 @@ def _latest_compatible_issuer(
     for index, call_name in reversed(declarations):
         if _names_can_pair(call_name, result_name):
             return index
-    return declarations[-1][0]
+    return None
 
 
 def _claim_result_from_owning_turn(
@@ -492,20 +493,6 @@ def _claim_result_from_owning_turn(
     return None
 
 
-def _names_uniquely_select_declarations(
-    declarations: list[tuple[int, object]],
-    results: list[tuple[int, ToolMessage]],
-) -> bool:
-    """Whether every result's name selects exactly one declaring call."""
-    for _, result in results:
-        if not _valid_tool_name(result.name):
-            return False
-        matches = [call_name for _, call_name in declarations if _valid_tool_name(call_name) and call_name.strip() == result.name.strip()]
-        if len(matches) != 1:
-            return False
-    return True
-
-
 def _assign_result_owners(
     declarations: list[tuple[int, object]],
     results: list[tuple[int, ToolMessage]],
@@ -513,24 +500,53 @@ def _assign_result_owners(
     """Assign each stored result to a declaring turn without moving it across a reused id.
 
     A result can only answer a declaration that already exists in history, so
-    the fallback considers only earlier turns. When the counts line up, all
-    declarations precede all results, and names cannot pick a unique
-    declaration, the results are paired in arrival order: this is the same FIFO
-    order the request path uses, and it keeps two outputs for one reused id from
-    collapsing onto the later turn. Without that tie-break, one result stayed
-    queued, the emission pass skipped it as already re-emitted, and the earlier
-    completed call was rendered as interrupted.
+    eligibility considers only earlier turns. A name that selects exactly one
+    unclaimed declaration is locked first: one unnamed sibling must not turn the
+    whole id into FIFO and displace an unambiguous match. The remaining results
+    are paired in storage order when their count matches the remaining
+    declarations, every declaration precedes its result, and no pair contradicts
+    the tool names. That keeps appended turns from changing pairs that were
+    already complete, while keeping two outputs for one reused id from
+    collapsing onto the later turn. Otherwise the latest compatible declaration
+    keeps each result, so a reused id cannot fill an interrupted call from an
+    earlier turn. Claims are made per result, so one declaration cannot take two
+    outputs.
     """
     if not declarations:
         return [None] * len(results)
 
-    owners: list[int | None] = []
-    for result_index, result in results:
-        eligible = [declaration for declaration in declarations if declaration[0] < result_index]
-        owners.append(_latest_compatible_issuer(eligible, result.name))
+    owners: list[int | None] = [None] * len(results)
+    claimed: set[int] = set()
+    pending: list[int] = []
 
-    if len(results) == len(declarations) and max(index for index, _ in declarations) < results[0][0] and not _names_uniquely_select_declarations(declarations, results):
-        return [index for index, _ in declarations]
+    for position, (result_index, result) in enumerate(results):
+        if not _valid_tool_name(result.name):
+            pending.append(position)
+            continue
+        wanted = result.name.strip()
+        matches = [
+            declaration_position
+            for declaration_position, (declaration_index, call_name) in enumerate(declarations)
+            if declaration_index < result_index and declaration_position not in claimed and _valid_tool_name(call_name) and call_name.strip() == wanted
+        ]
+        if len(matches) == 1:
+            owners[position] = declarations[matches[0]][0]
+            claimed.add(matches[0])
+        else:
+            pending.append(position)
+
+    remaining_declarations = [declaration for declaration_position, declaration in enumerate(declarations) if declaration_position not in claimed]
+    if pending and len(pending) == len(remaining_declarations):
+        fifo = list(zip(remaining_declarations, pending, strict=True))
+        if all(declaration_index < results[position][0] and _names_can_pair(call_name, results[position][1].name) for (declaration_index, call_name), position in fifo):
+            for (declaration_index, _), position in fifo:
+                owners[position] = declaration_index
+            return owners
+
+    for position in pending:
+        result_index, result = results[position]
+        eligible = [declaration for declaration in remaining_declarations if declaration[0] < result_index]
+        owners[position] = _latest_compatible_issuer(eligible, result.name)
     return owners
 
 
@@ -584,12 +600,15 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True) -> 
     before it that declared the same id. When a reused id names different tools
     in different turns, a result that names a tool goes to the latest turn that
     declared that name, since a call whose name is unknown never ran. When the
-    names cannot decide, the latest declaring turn keeps the result so the id
-    cannot fill an interrupted call from an earlier turn. If the number of
-    results and declarations match, every declaration precedes every result,
-    and names still cannot select one call, the results are paired in storage
-    order instead: that is the request path's FIFO order and keeps two outputs
-    for one reused id from collapsing onto the later turn. An id declared by
+    names cannot decide, storage order settles a complete group and the latest
+    declaring turn keeps any other result so the id cannot fill an interrupted
+    call from an earlier turn. A name that selects exactly one unclaimed earlier
+    call is locked first, so one unnamed result cannot displace an unambiguous
+    sibling. The remaining results are paired in storage order when their count
+    matches the remaining declarations, every declaration precedes its result,
+    and no pair contradicts the tool names; that keeps two outputs for one
+    reused id from collapsing onto the later turn and keeps a later completed
+    turn from changing an earlier pair. An id declared by
     exactly one turn is unambiguous even when its result arrives after a later
     turn, and it stays with that call. The summarizer passes ``False`` because
     moving a reused id's output under an earlier call would misattribute it in
@@ -606,7 +625,8 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True) -> 
     # a later AI turn (call_1 -> user message -> call_2 -> result_1 ->
     # result_2) while still naming exactly one issuing turn. A reused id names
     # several turns; when those turns call different tools, the result's name
-    # decides, and otherwise the latest declaring turn produced it. FIFO mode
+    # decides. When the names cannot decide, storage order settles a complete
+    # group and the latest declaring turn keeps any other result. FIFO mode
     # ignores the owner; the summary path claims results through it.
     declarations_by_id: dict[str, list[tuple[int, object]]] = defaultdict(list)
     results_by_id: dict[str, list[tuple[int, ToolMessage]]] = defaultdict(list)

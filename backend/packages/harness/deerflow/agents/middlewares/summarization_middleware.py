@@ -99,16 +99,36 @@ def _document_summary_text(block: object) -> str | None:
     return "\n" + "\n".join(["Document:", *parts]) + "\n"
 
 
+def _invalid_tool_call_label(tool_call: dict) -> str:
+    """Name a call whose arguments failed to parse, without echoing them."""
+    name = tool_call.get("name")
+    tool_name = name.strip() if isinstance(name, str) and name.strip() else "unknown tool"
+    call_id = tool_call.get("id")
+    id_text = call_id.strip() if isinstance(call_id, str) and call_id.strip() else "missing"
+    return f"[Tool call {tool_name} (id: {id_text}) had invalid arguments and did not execute.]"
+
+
 def _summary_message(message: AnyMessage) -> AnyMessage:
     """Use request-local text blocks; keep checkpoint content and call metadata."""
-    if not isinstance(message.content, list):
-        return message
-    content = []
+    content = message.content
     changed = False
-    for block in message.content:
-        text = _document_summary_text(block)
-        content.append({"type": "text", "text": text} if text is not None else block)
-        changed = changed or text is not None
+    if isinstance(content, list):
+        content = []
+        for block in message.content:
+            text = _document_summary_text(block)
+            content.append({"type": "text", "text": text} if text is not None else block)
+            changed = changed or text is not None
+
+    invalid_calls = getattr(message, "invalid_tool_calls", None)
+    if getattr(message, "type", None) == "ai" and invalid_calls:
+        labels = "\n".join(_invalid_tool_call_label(tool_call) for tool_call in invalid_calls if isinstance(tool_call, dict))
+        if labels:
+            if isinstance(content, list):
+                content = [*content, {"type": "text", "text": labels}]
+            else:
+                content = f"{content}\n{labels}" if content else labels
+            changed = True
+
     return message.model_copy(update={"content": content}) if changed else message
 
 

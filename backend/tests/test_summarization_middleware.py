@@ -4,7 +4,7 @@ import contextvars
 import threading
 from types import SimpleNamespace
 from unittest import mock
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from langchain.agents import create_agent
@@ -1258,6 +1258,153 @@ def test_compaction_recognizes_the_sandbox_audit_missing_id_result() -> None:
     prompt = _summary_prompt(middleware)
     assert prompt.count("Command blocked: empty command") == 1
     assert "[Tool call was interrupted and did not return a result.]" not in prompt
+
+
+def test_compaction_reserves_an_unambiguous_name_match() -> None:
+    """A uniquely named result answers its own call even beside an unnamed sibling.
+
+    The id is reused across turns. One result names ``bash`` and the other has no
+    name; a whole-id FIFO fallback would swap both, so the unambiguous name match
+    must be locked before the rest of the group falls back to storage order.
+    """
+    middleware = _middleware(trigger=("messages", 4), keep=("messages", 2))
+    messages = [
+        HumanMessage(content="first request", id="first"),
+        AIMessage(content="reading a", id="plan-1", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "alpha"}}]),
+        HumanMessage(content="second request", id="second"),
+        AIMessage(content="running pwd", id="plan-2", tool_calls=[{"id": "call_0", "name": "bash", "args": {"command": "pwd"}}]),
+        ToolMessage(content="/workspace", tool_call_id="call_0", name="bash", id="result-1"),
+        ToolMessage(content="A_FILE_BODY", tool_call_id="call_0", name=None, id="result-2"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    assert "[Tool call was interrupted and did not return a result.]" not in prompt
+    assert prompt.count("/workspace") == 1
+    assert prompt.count("A_FILE_BODY") == 1
+    assert prompt.index("alpha") < prompt.index("A_FILE_BODY") < prompt.index("second request")
+    assert prompt.index("pwd") < prompt.index("/workspace")
+
+
+def test_compaction_labels_an_invalid_call_in_a_mixed_batch() -> None:
+    """A failed sibling call keeps its name and id in the summary source.
+
+    ``invalid_tool_calls`` are not part of ``get_buffer_string``; without a
+    projection label the only visible call appears both succeeded and failed.
+    """
+    middleware = _middleware(trigger=("messages", 4), keep=("messages", 2))
+    messages = [
+        HumanMessage(content="first request", id="first"),
+        AIMessage(
+            content="running",
+            id="plan",
+            tool_calls=[{"id": "call_1", "name": "bash", "args": {"command": "ls"}}],
+            invalid_tool_calls=[{"id": "call_2", "name": "search", "args": '{"query": BAD', "error": "Failed to parse tool arguments"}],
+        ),
+        ToolMessage(content="/workspace", tool_call_id="call_1", name="bash", id="result-1"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    assert "search" in prompt
+    assert "call_2" in prompt
+    assert "BAD" not in prompt
+    assert prompt.count("bash") == 1
+
+
+def test_compaction_keeps_every_output_when_three_turns_reuse_an_id() -> None:
+    """A later turn must not change pairs completed before it.
+
+    Three ``read_file`` turns reuse ``call_0`` and finish in order. The last
+    declaration follows the first two results, so the whole-history
+    storage-order guard no longer applies; each completed group still pairs
+    independently and every output survives once.
+    """
+    middleware = _middleware(trigger=("messages", 8), keep=("messages", 2))
+    messages = [
+        HumanMessage(content="first request", id="first"),
+        AIMessage(content="reading a", id="plan-a", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "alpha"}}]),
+        HumanMessage(content="second request", id="second"),
+        AIMessage(content="reading b", id="plan-b", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "beta"}}]),
+        ToolMessage(content="OUT_A", tool_call_id="call_0", name="read_file", id="result-a"),
+        ToolMessage(content="OUT_B", tool_call_id="call_0", name="read_file", id="result-b"),
+        HumanMessage(content="third request", id="third"),
+        AIMessage(content="reading c", id="plan-c", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "gamma"}}]),
+        ToolMessage(content="OUT_C", tool_call_id="call_0", name="read_file", id="result-c"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    assert "[Tool call was interrupted and did not return a result.]" not in prompt
+    assert prompt.count("OUT_A") == 1
+    assert prompt.count("OUT_B") == 1
+    assert prompt.count("OUT_C") == 1
+    assert prompt.index("alpha") < prompt.index("OUT_A") < prompt.index("second request")
+    assert prompt.index("beta") < prompt.index("OUT_B") < prompt.index("third request")
+    assert prompt.index("gamma") < prompt.index("OUT_C")
+
+
+def test_compaction_reserves_hyphenated_missing_id_results() -> None:
+    """Both hyphenated producer spellings answer their own blank-id call.
+
+    ``ReadBeforeWriteMiddleware`` returns ``missing-tool-call-id`` and
+    ``HarnessGuardMiddleware`` returns ``missing-id``. Both come back through a
+    restored checkpoint as ordinary ToolMessages, and the original denial or
+    syntax error must reach the summary prompt instead of an interrupted marker.
+    """
+    from langgraph.prebuilt.tool_node import ToolCallRequest
+
+    from deerflow.agents.middlewares.harness_guard_middleware import HarnessGuardMiddleware
+    from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+    from deerflow.config.harness_guard_config import HarnessGuardConfig
+    from deerflow.sandbox.exceptions import SandboxAuthorizationError
+
+    denied = ReadBeforeWriteMiddleware._authorization_error_result(
+        SimpleNamespace(tool_call={"id": "", "name": "write_file", "args": {}}),
+        SandboxAuthorizationError("sandbox not permitted for your role"),
+    )
+    assert denied.tool_call_id == "missing-tool-call-id"
+
+    guard = HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True))
+    guard_request = ToolCallRequest(
+        tool_call={"id": "", "name": "str_replace", "args": {"path": "module.py", "old_str": "return 42", "new_str": "return ("}},
+        tool=None,
+        state={"messages": []},
+        runtime=SimpleNamespace(context={"thread_id": "thread-1", "run_id": "run-1"}),
+    )
+    with patch("deerflow.agents.middlewares.harness_guard_middleware.read_current_file_content", return_value="def foo():\n    return 42\n"):
+        syntax = guard.wrap_tool_call(guard_request, lambda request: ToolMessage(content="Replaced", tool_call_id=request.tool_call["id"], name="str_replace"))
+    assert isinstance(syntax, ToolMessage)
+    assert syntax.tool_call_id == "missing-id"
+
+    for blocked, expected, call_name, call_args in (
+        (denied, "sandbox not permitted for your role", "write_file", {"path": "module.py"}),
+        (syntax, "WRITE BLOCKED", "str_replace", {"path": "module.py", "old_str": "return 42", "new_str": "return ("}),
+    ):
+        restored = ToolMessage(**blocked.model_dump())
+        middleware = _middleware(trigger=("messages", 4), keep=("messages", 2))
+        messages = [
+            HumanMessage(content="first request", id="first"),
+            AIMessage(content="editing", id="plan", tool_calls=[{"id": "", "name": call_name, "args": call_args}]),
+            restored,
+            HumanMessage(content="current request", id="current"),
+            AIMessage(content="current answer", id="current-answer"),
+        ]
+
+        middleware.before_model({"messages": messages}, _runtime())
+
+        prompt = _summary_prompt(middleware)
+        assert expected in prompt
+        assert "[Tool call was interrupted and did not return a result.]" not in prompt
 
 
 def test_cutoff_on_an_untraceable_result_still_summarizes_coherently() -> None:
