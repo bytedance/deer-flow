@@ -31,7 +31,7 @@ Design invariants:
   a re-read plus a fresh call, so the model re-emits the content anyway. The
   blocked ToolMessage carries ``WRITE_BLOCK_KEY`` and ``wrap_model_call``
   replaces the paired call's payload arguments (``content``, ``old_str``,
-  ``new_str``) with a short deterministic placeholder in the *model-bound
+  ``new_str``, including those in ``edits``) with a short deterministic placeholder in the *model-bound
   request only*. ``state["messages"]``, tool receipts, and the run journal
   keep the original arguments, and nothing is externalized to disk: handing
   the model a file reference to content it must re-derive after reading the
@@ -45,8 +45,10 @@ import logging
 import posixpath
 import threading
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import Future, InvalidStateError
+from contextlib import contextmanager
+from functools import partial
 from typing import Any, override
 
 from langchain.agents.middleware import AgentMiddleware
@@ -62,6 +64,7 @@ from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.sandbox.read_file_contract import READ_FILE_EMPTY, READ_FILE_NO_CONTENT_RESULTS, count_file_lines
 from deerflow.sandbox.tools import (
+    _BATCH_VERSION_CHECK,
     elision_placeholder_error,
     read_current_file_content,
     read_result_reports_failure,
@@ -247,6 +250,9 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
             try:
                 with sandbox_authorization_scope(request.runtime):
                     with self._lock_for(request, path):
+                        if self._is_batch(request):
+                            with self._batch_version_check(request, path):
+                                return handler(request)
                         blocked = self._check_write_gate(request)
                         if blocked is not None:
                             # Stamp deerflow_tool_meta so ToolProgressMiddleware can classify
@@ -285,6 +291,9 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
                     lock = self._lock_for(request, path)
                     await _acquire_gate_lock(lock)
                     try:
+                        if self._is_batch(request):
+                            with self._batch_version_check(request, path):
+                                return await handler(request)
                         check_task = asyncio.create_task(asyncio.to_thread(self._check_write_gate, request))
                         blocked = await _await_off_thread(check_task)
                         if blocked is not None:
@@ -353,6 +362,19 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
 
     # -- gate ----------------------------------------------------------
 
+    @staticmethod
+    def _is_batch(request: ToolCallRequest) -> bool:
+        return request.tool_call["name"] == "str_replace" and "edits" in request.tool_call["args"]
+
+    @contextmanager
+    def _batch_version_check(self, request: ToolCallRequest, path: str) -> Iterator[None]:
+        check = partial(self._check_current_version, request, path)
+        token = _BATCH_VERSION_CHECK.set((getattr(request.runtime, "tool_call_id", None), path, check))
+        try:
+            yield
+        finally:
+            _BATCH_VERSION_CHECK.reset(token)
+
     def _check_write_gate(self, request: ToolCallRequest) -> ToolMessage | None:
         tool_call = request.tool_call
         path = self._requested_path(request)
@@ -395,6 +417,11 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
             # proceeds and genuine failures surface from the tool itself.
             logger.debug("read-before-write gate got a failed read for %r; allowing the write (fail-open)", path)
             return None
+        return self._check_current_version(request, path, current)
+
+    def _check_current_version(self, request: ToolCallRequest, path: str, current: str) -> ToolMessage | None:
+        tool_call = request.tool_call
+        tool_name = str(tool_call.get("name", "write"))
         norm_path = _normalize_mark_path(path)
         if self._latest_mark_hash(request.state, norm_path) == _content_hash(current):
             return None
@@ -587,12 +614,15 @@ def _elide_args(args: dict[str, Any], tool_name: str, min_chars: int) -> dict[st
     fields = _PAYLOAD_FIELDS.get(tool_name)
     if not fields:
         return None
-    elided: dict[str, Any] | None = None
-    for field in fields:
-        value = args.get(field)
-        if not isinstance(value, str) or not value or len(value) < min_chars:
-            continue
-        if elided is None:
-            elided = dict(args)
-        elided[field] = _ELIDED_PAYLOAD_TEMPLATE.format(chars=len(value), tool_name=tool_name)
-    return elided
+
+    def elide_fields(values: dict[str, Any]) -> dict[str, Any]:
+        replacements = {field: _ELIDED_PAYLOAD_TEMPLATE.format(chars=len(value), tool_name=tool_name) for field in fields if isinstance(value := values.get(field), str) and value and len(value) >= min_chars}
+        return {**values, **replacements} if replacements else values
+
+    elided = elide_fields(args)
+    edits = args.get("edits")
+    if tool_name == "str_replace" and isinstance(edits, list):
+        elided_edits = [elide_fields(edit) if isinstance(edit, dict) else edit for edit in edits]
+        if any(before is not after for before, after in zip(edits, elided_edits)):
+            return {**elided, "edits": elided_edits}
+    return elided if elided is not args else None

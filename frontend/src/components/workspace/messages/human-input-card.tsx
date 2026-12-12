@@ -607,6 +607,36 @@ export function HumanInputCard({
   );
 }
 
+function isReplacement(
+  value: unknown,
+): value is { old_str: string; new_str: string } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "old_str" in value &&
+    typeof value.old_str === "string" &&
+    "new_str" in value &&
+    typeof value.new_str === "string"
+  );
+}
+
+function approvalReplacements(args: Record<string, unknown>) {
+  if (!("edits" in args)) return isReplacement(args) ? [args] : [];
+  if (
+    "old_str" in args ||
+    "new_str" in args ||
+    "replace_all" in args ||
+    !Array.isArray(args.edits)
+  ) {
+    return [];
+  }
+  const edits: unknown[] = args.edits;
+  return edits.every(isReplacement) &&
+    edits.every((edit) => edit.old_str !== "")
+    ? edits
+    : [];
+}
+
 export function ToolApprovalCard({
   request,
   disabled = false,
@@ -755,12 +785,10 @@ export function ToolApprovalCard({
             {request.actions.map((action) => {
               const args =
                 action.args ?? parseApprovalArgsSummary(action.args_summary);
-              const oldString = args.old_str;
-              const newString = args.new_str;
-              const hasReplacementDiff =
-                action.tool_name === "str_replace" &&
-                typeof oldString === "string" &&
-                typeof newString === "string";
+              const replacements =
+                action.tool_name === "str_replace"
+                  ? approvalReplacements(args)
+                  : [];
               return (
                 <div
                   className="border-border/70 rounded-md border p-3"
@@ -867,20 +895,28 @@ export function ToolApprovalCard({
                     name={action.tool_name}
                     pendingResultLabel={copy.waiting}
                   >
-                    {hasReplacementDiff ? (
-                      <div className="grid gap-2" data-testid="approval-diff">
-                        <pre className="bg-destructive/10 max-h-64 overflow-auto rounded p-2 font-mono text-xs whitespace-pre-wrap">
-                          {oldString
-                            .split("\n")
-                            .map((line) => `- ${line}`)
-                            .join("\n")}
-                        </pre>
-                        <pre className="bg-primary/10 max-h-64 overflow-auto rounded p-2 font-mono text-xs whitespace-pre-wrap">
-                          {newString
-                            .split("\n")
-                            .map((line) => `+ ${line}`)
-                            .join("\n")}
-                        </pre>
+                    {replacements.length > 0 ? (
+                      <div className="grid gap-2">
+                        {replacements.map(({ old_str, new_str }, index) => (
+                          <div
+                            className="grid gap-2"
+                            data-testid="approval-diff"
+                            key={index}
+                          >
+                            <pre className="bg-destructive/10 max-h-64 overflow-auto rounded p-2 font-mono text-xs whitespace-pre-wrap">
+                              {old_str
+                                .split("\n")
+                                .map((line) => `- ${line}`)
+                                .join("\n")}
+                            </pre>
+                            <pre className="bg-primary/10 max-h-64 overflow-auto rounded p-2 font-mono text-xs whitespace-pre-wrap">
+                              {new_str
+                                .split("\n")
+                                .map((line) => `+ ${line}`)
+                                .join("\n")}
+                            </pre>
+                          </div>
+                        ))}
                       </div>
                     ) : null}
                   </ToolCallDetails>

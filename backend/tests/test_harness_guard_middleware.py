@@ -789,6 +789,65 @@ def _last_tool_message(state):
     return [message for message in state["messages"] if isinstance(message, ToolMessage)][-1]
 
 
+@pytest.mark.parametrize(
+    ("source", "closing_replacement", "blocking", "expected"),
+    [
+        (b"value = (1)\n", "]", True, b"value = [1]\n"),
+        (b"value = (1)\n", "}", True, b"value = (1)\n"),
+        (b"value = (1)\n", "}", False, b"value = [1}\n"),
+        (b"value := (1)\n", "}", True, b"value := [1}\n"),
+    ],
+)
+def test_batch_syntax_guard_checks_only_the_complete_edit(tmp_path, monkeypatch, source, closing_replacement, blocking, expected):
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from langchain.agents import create_agent
+
+    from deerflow.agents.middlewares import harness_guard_middleware as guard
+    from deerflow.agents.thread_state import ThreadState
+    from deerflow.sandbox import tools
+    from deerflow.sandbox.local.local_sandbox import LocalSandbox
+
+    target = tmp_path / "test.py"
+    target.write_bytes(source)
+    sandbox = LocalSandbox("local:guard-test")
+    writes = MagicMock(wraps=sandbox.write_file)
+    syntax = MagicMock(wraps=guard.verify_content_syntax)
+    monkeypatch.setattr(sandbox, "write_file", writes)
+    monkeypatch.setattr(guard, "verify_content_syntax", syntax)
+    monkeypatch.setattr(tools, "ensure_sandbox_initialized", lambda _: sandbox)
+    path = "/mnt/user-data/workspace/test.py"
+    edits = [{"old_str": "(", "new_str": "["}, {"old_str": ")", "new_str": closing_replacement}]
+    graph = create_agent(
+        build_single_tool_call_model(tool_name="str_replace", tool_args={"path": path, "edits": edits}),
+        tools=[tools.str_replace_tool],
+        middleware=[HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=blocking))],
+        state_schema=ThreadState,
+    )
+
+    result = graph.invoke(
+        {
+            "messages": [("user", "Edit both brackets")],
+            "sandbox": {"sandbox_id": sandbox.id},
+            "thread_data": {"workspace_path": str(tmp_path)},
+        },
+        context={"thread_id": "guard-test"},
+    )
+    message = _last_tool_message(result)
+    candidate = source.decode().replace("(", "[").replace(")", closing_replacement)
+    expected_checks = [source.decode()]
+    if source == b"value = (1)\n":
+        expected_checks.append(candidate)
+    assert [call.args for call in syntax.call_args_list] == ([(path, content) for content in expected_checks] if blocking else [])
+    if source == expected:
+        assert message.status == "error"
+        assert message.additional_kwargs[HARNESS_GUARD_KEY]["reason"] == "syntax_error"
+        writes.assert_not_called()
+    else:
+        assert message.content == "OK"
+        assert writes.call_count == 1
+    assert target.read_bytes() == expected
+
+
 class TestAlternatingLoopGraph:
     @pytest.mark.asyncio
     async def test_recovery_result_reaches_state_unchanged(self):

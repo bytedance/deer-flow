@@ -20,6 +20,7 @@ from unittest.mock import ANY, AsyncMock
 import pytest
 from langchain.tools import ToolRuntime
 from langchain_core.utils.function_calling import convert_to_openai_tool
+from pydantic import ValidationError
 
 from deerflow.sandbox.tools import (
     bash_tool,
@@ -59,6 +60,7 @@ _TOOL_CASES = [
     (read_file_tool, {"description": "read", "path": "/tmp/x"}),
     (write_file_tool, {"description": "write", "path": "/tmp/x", "content": "hi"}),
     (str_replace_tool, {"description": "replace", "path": "/tmp/x", "old_str": "a", "new_str": "b"}),
+    (str_replace_tool, {"path": "/tmp/x", "edits": [{"old_str": "a", "new_str": ""}]}),
     (list_uploaded_files, {"include_outline": False, "max_results": 20}),
     (present_file_tool, {"filepaths": ["/tmp/x"], "tool_call_id": "call-1"}),
     (view_image_tool, {"image_path": "/tmp/img.png", "tool_call_id": "call-1"}),
@@ -98,8 +100,8 @@ _SANDBOX_TOOL_CASES = [
     (
         str_replace_tool,
         {"path": "/tmp/x", "old_str": "a", "new_str": "b"},
-        ("path", "old_str", "new_str"),
-        ("path", "old_str", "new_str", "description", "replace_all"),
+        ("path",),
+        ("path", "old_str", "new_str", "description", "replace_all", "edits"),
     ),
 ]
 
@@ -143,7 +145,12 @@ _SANDBOX_TOOL_FORWARDING_CASES = [
             "description": "description",
             "replace_all": True,
         },
-        ("/path", "old", "new", "description", True),
+        ("/path", "old", "new", "description", True, None),
+    ),
+    (
+        str_replace_tool,
+        {"path": "/path", "edits": [{"old_str": "old", "new_str": ""}]},
+        ("/path", None, None, "", None, [{"old_str": "old", "new_str": ""}]),
     ),
 ]
 
@@ -234,6 +241,23 @@ async def test_sandbox_tool_sync_async_signatures_and_forwarding_stay_aligned(
 
     assert await tool_obj.coroutine(runtime=runtime, **call_args_without_description) == "forwarded"
     run_sync_tool.assert_awaited_once_with(tool_obj.func, runtime, *forwarded_without_description, **forwarded_kwargs)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"edits": None},
+        {"edits": {"old_str": "a", "new_str": "b"}},
+        {"edits": [{"old_str": "a"}]},
+        {"edits": [{"old_str": "a", "new_str": 1}]},
+        {"old_str": None},
+        {"new_str": None},
+        {"replace_all": None},
+    ],
+)
+def test_str_replace_schema_rejects_malformed_batch_arguments(invalid):
+    with pytest.raises(ValidationError):
+        str_replace_tool.args_schema.model_validate({"path": "/tmp/x", "runtime": _make_runtime({"thread_id": "test"}), **invalid})
 
 
 def test_task_tool_description_is_optional_but_discoverable() -> None:

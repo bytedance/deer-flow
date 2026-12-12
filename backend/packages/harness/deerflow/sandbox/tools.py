@@ -12,10 +12,14 @@ from collections.abc import AsyncIterator, Callable, Iterator, MutableMapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from functools import lru_cache, partial
+from itertools import islice, pairwise
 from pathlib import Path
+from typing import Annotated
 
 from langchain.tools import tool
 from langchain_core.messages import ToolMessage
+from pydantic import BeforeValidator
+from typing_extensions import TypedDict
 
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.agents.thread_state import ThreadDataState
@@ -3928,27 +3932,41 @@ def _replace_keeping_line_endings(content: str, old_str: str, new_str: str, repl
         # str_replace treats an empty old_str as a no-op edit.
         return content
     count = -1 if replace_all else 1
+    exact = _exact_replacement(content, old_str, new_str)
+    if exact is not None:
+        needle, replacement = exact
+        return content.replace(needle, replacement, count) if needle in content else None
+    spans = _mixed_ending_spans(content, old_str)
+    if not replace_all:
+        spans = islice(spans, 1)
+    new_lines = new_str.replace("\r\n", "\n").split("\n")
+    return _splice_keeping_line_endings(content, ((start, stop, new_lines) for start, stop in spans))
+
+
+def _exact_replacement(content: str, old_str: str, new_str: str) -> tuple[str, str] | None:
+    """Return the literal search and replacement when per-span endings are unnecessary."""
     if "\r\n" not in content or not ("\r" in old_str or "\n" in old_str or "\n" in new_str):
         # Without CRLF in the file, or without a line break or CR on either
         # side, the rule above matches and writes exactly as str.replace.
-        return content.replace(old_str, new_str, count) if old_str in content else None
+        return old_str, new_str
     flat_old = old_str.replace("\r\n", "\n")
-    lf_new = new_str.replace("\r\n", "\n")
     if content.count("\r\n") == content.count("\n") and not flat_old.endswith("\r"):
         # Every line break is a CRLF, so the CRLF spelling of old_str finds the
         # same matches in place. Only a trailing bare "\r" could differ, by
         # matching the "\r" of a CRLF, and that case takes the general path.
-        crlf_old = flat_old.replace("\n", "\r\n")
-        return content.replace(crlf_old, lf_new.replace("\n", "\r\n"), count) if crlf_old in content else None
+        return flat_old.replace("\n", "\r\n"), new_str.replace("\r\n", "\n").replace("\n", "\r\n")
+    return None
+
+
+def _mixed_ending_spans(content: str, old_str: str, *, overlapping: bool = False) -> Iterator[tuple[int, int]]:
     if "\r\n" not in old_str:
-        spans = _flat_spans(content, flat_old)
-    else:
-        spans = _spelled_spans(content, old_str, flat_old.replace("\n", "\r\n"))
-    return _splice_keeping_line_endings(content, spans, lf_new, count)
+        return _flat_spans(content, old_str, overlapping=overlapping)
+    crlf_old = old_str.replace("\r\n", "\n").replace("\n", "\r\n")
+    return _spelled_spans(content, old_str, crlf_old, overlapping=overlapping)
 
 
-def _flat_spans(content: str, flat_old: str) -> Iterator[tuple[int, int]]:
-    """Yield, in file order and without overlap, the spans of ``content`` that read as ``flat_old`` with CRLF read as LF."""
+def _flat_spans(content: str, flat_old: str, *, overlapping: bool = False) -> Iterator[tuple[int, int]]:
+    """Yield the spans of ``content`` that read as ``flat_old`` with CRLF read as LF."""
     flat = content.replace("\r\n", "\n")
     # content[:pos] reads as flat[:flat_pos]. Matches arrive in file order, so
     # each step counts only the CRLFs since the previous one: linear time and
@@ -3971,11 +3989,15 @@ def _flat_spans(content: str, flat_old: str) -> Iterator[tuple[int, int]]:
                     break
             bounds.append(pos)
         yield bounds[0], bounds[1]
-        index = flat.find(flat_old, index + len(flat_old))
+        if overlapping:
+            # Batch uniqueness only asks for the first two matches. Resume
+            # from the previous start so a match inside its span is visible.
+            pos, flat_pos = bounds[0], index
+        index = flat.find(flat_old, index + (1 if overlapping else len(flat_old)))
 
 
-def _spelled_spans(content: str, *spellings: str) -> Iterator[tuple[int, int]]:
-    """Yield, in file order and without overlap, the spans of ``content`` spelled as one of ``spellings``."""
+def _spelled_spans(content: str, *spellings: str, overlapping: bool = False) -> Iterator[tuple[int, int]]:
+    """Yield the spans of ``content`` spelled as one of ``spellings``."""
     finders = [_crlf_safe_finder(content, spelling) for spelling in dict.fromkeys(spellings)]
     found = [find(0) for find in finders]
     while spans := [span for span in found if span is not None]:
@@ -3983,9 +4005,12 @@ def _spelled_spans(content: str, *spellings: str) -> Iterator[tuple[int, int]]:
         yield start, stop
         # Two spellings that match at the same offset match the same text:
         # elsewhere they differ where one has "\n" and the other "\r\n". A
-        # finder searches again only when its next match overlaps the one
-        # just taken, from where that ends.
-        found = [span if span is None or span[0] >= stop else find(stop) for span, find in zip(found, finders)]
+        # finder advances past the chosen span, or past just its start for
+        # batch uniqueness. A CRLF start must advance past both characters.
+        next_start = stop
+        if overlapping:
+            next_start = start + (2 if content.startswith("\r\n", start) else 1)
+        found = [span if span is None or span[0] >= next_start else find(next_start) for span, find in zip(found, finders)]
 
 
 def _crlf_safe_finder(content: str, spelling: str) -> Callable[[int], tuple[int, int] | None]:
@@ -4026,15 +4051,14 @@ def _crlf_safe_finder(content: str, spelling: str) -> Callable[[int], tuple[int,
     return find
 
 
-def _splice_keeping_line_endings(content: str, spans: Iterator[tuple[int, int]], lf_new: str, count: int) -> str | None:
-    """Replace the first ``count`` of ``spans`` (all when negative) with ``lf_new`` in their line endings."""
-    new_lines = lf_new.split("\n")
+def _splice_keeping_line_endings(content: str, spans: Iterator[tuple[int, int, list[str]]]) -> str | None:
+    """Splice ordered spans with replacement lines spelled in the matched endings."""
     out = io.StringIO()
     copied = 0
     line_end = -1
     line_crlf = False
     found = False
-    for start, stop in spans:
+    for start, stop, new_lines in spans:
         found = True
         endings: list[str] = []
         at = start
@@ -4059,45 +4083,115 @@ def _splice_keeping_line_endings(content: str, spans: Iterator[tuple[int, int]],
             out.write(endings[min(n, len(endings) - 1)])
             out.write(line)
         copied = stop
-        count -= 1
-        if not count:
-            break
     if not found:
         return None
     out.write(content[copied:])
     return out.getvalue()
 
 
+class _StringEdit(TypedDict):
+    old_str: str
+    new_str: str
+
+
+def _reject_null_str_replace_arg(value: object) -> object:
+    if value is None:
+        raise ValueError("omit the argument instead of passing null")
+    return value
+
+
+_NonNullStrReplaceArg = BeforeValidator(_reject_null_str_replace_arg)
+
+# These callbacks belong to one tool call and receive the tool's locked
+# snapshot. The middleware owns each policy and its structured error.
+_BATCH_VERSION_CHECK: ContextVar[tuple[str | None, str, Callable[[str], ToolMessage | None]] | None] = ContextVar("str_replace_batch_version_check", default=None)
+_BATCH_SYNTAX_CHECK: ContextVar[tuple[str | None, str, Callable[[str, str], ToolMessage | None]] | None] = ContextVar("str_replace_batch_syntax_check", default=None)
+
+
+def _validate_str_replace_args(old_str: str | None, new_str: str | None, replace_all: bool | None, edits: list[_StringEdit] | None) -> str | None:
+    if edits is None:
+        if old_str is None or new_str is None:
+            return "Error: Provide both old_str and new_str, or provide edits."
+        return elision_placeholder_error(new_str, argument="str_replace new_str")
+    if old_str is not None or new_str is not None or replace_all is not None:
+        return "Error: edits cannot be combined with old_str, new_str, or replace_all."
+    if not edits:
+        return "Error: edits must be a non-empty array."
+    for index, edit in enumerate(edits, 1):
+        if not edit["old_str"]:
+            return f"Error: Edit {index} requires a non-empty old_str."
+        error = elision_placeholder_error(edit["new_str"], argument=f"str_replace edit {index} new_str")
+        if error is not None:
+            return error
+    return None
+
+
+def _batch_str_replace(content: str, edits: list[_StringEdit]) -> tuple[str | None, str | None]:
+    """Locate unique anchors in the original snapshot before splicing any edit."""
+    located: list[tuple[int, int, int, list[str]]] = []
+    for index, edit in enumerate(edits, 1):
+        old_str, new_str = edit["old_str"], edit["new_str"]
+        exact = _exact_replacement(content, old_str, new_str)
+        if exact is not None:
+            needle, replacement = exact
+            start = content.find(needle)
+            span = None if start < 0 else (start, start + len(needle))
+            multiple = span is not None and content.find(needle, start + 1) >= 0
+            new_lines = [replacement]
+        else:
+            spans = _mixed_ending_spans(content, old_str, overlapping=True)
+            span = next(spans, None)
+            multiple = next(spans, None) is not None
+            new_lines = new_str.replace("\r\n", "\n").split("\n")
+        if span is None:
+            reason = elision_placeholder_error(old_str, argument=f"str_replace edit {index} old_str")
+            return None, reason or f"Error: Edit {index} anchor was not found in the original file."
+        if multiple:
+            return None, f"Error: Edit {index} anchor matches multiple locations in the original file."
+        located.append((*span, index, new_lines))
+    located.sort()
+    for (_, stop, index, _), (start, _, other, _) in pairwise(located):
+        if start < stop:
+            first, second = sorted((index, other))
+            return None, f"Error: Edit {first} overlaps edit {second} in the original file."
+    return _splice_keeping_line_endings(content, ((start, stop, lines) for start, stop, _, lines in located)), None
+
+
 @tool("str_replace", parse_docstring=True)
 def str_replace_tool(
     runtime: Runtime,
     path: str,
-    old_str: str,
-    new_str: str,
+    old_str: Annotated[str | None, _NonNullStrReplaceArg] = None,
+    new_str: Annotated[str | None, _NonNullStrReplaceArg] = None,
     description: str = "",
-    replace_all: bool = False,
+    replace_all: Annotated[bool | None, _NonNullStrReplaceArg] = None,
+    edits: Annotated[list[_StringEdit] | None, _NonNullStrReplaceArg] = None,
 ) -> str | ToolMessage:
-    """Replace a substring in a file with another substring.
-    If `replace_all` is False (default), the substring to replace must appear **exactly once** in the file.
+    """Replace text in one existing file. Use either old_str and new_str, or edits.
+
+    For multiple changes to one file, prefer one batch. Each batch anchor must
+    appear exactly once in the original file and must not overlap another
+    anchor. All edits are validated before a single write.
 
     READ-BEFORE-WRITE (issue #3857): you must have read the file's CURRENT
     version with read_file first; any write invalidates earlier reads.
 
     PLACEHOLDER GUARD (issue #8832): A framework elision placeholder is rejected
-    as ``new_str``. It can be used as ``old_str`` to replace a copy already in the
+    as any ``new_str``. It can be used as ``old_str`` to replace a copy already in the
     file. If it does not match, call read_file before retrying with the actual
     text.
 
     Args:
         path: The **absolute** path to the file to replace the substring in.
-        old_str: The substring to replace.
-        new_str: The new substring.
+        old_str: The substring to replace in a single edit.
+        new_str: The replacement for a single edit. Use an empty string to delete.
         description: Optional short explanation of this replacement shown in the UI.
         replace_all: Whether to replace all occurrences of the substring. If False, only the first occurrence will be replaced. Default is False.
+        edits: Non-empty array of {old_str, new_str} pairs with non-empty anchors. Each new_str may be empty. Omit top-level old_str, new_str, and replace_all for a batch.
     """
-    placeholder_error = elision_placeholder_error(new_str, argument="str_replace new_str")
-    if placeholder_error is not None:
-        return placeholder_error
+    error = _validate_str_replace_args(old_str, new_str, replace_all, edits)
+    if error is not None:
+        return error
     try:
         requested_path = path
         _reject_readonly_virtual_write_path(path)
@@ -4119,16 +4213,34 @@ def str_replace_tool(
                 # does not mark its failures is judged by the older prefix
                 # check, so an unmarked error string cannot be written back.
                 return content
-            if not old_str:
+            if edits is not None:
+                call = (getattr(runtime, "tool_call_id", None), requested_path)
+                version_check = _BATCH_VERSION_CHECK.get()
+                if version_check is not None and version_check[:2] == call:
+                    blocked = version_check[2](content)
+                    if blocked is not None:
+                        return blocked
+                replaced, error = _batch_str_replace(content, edits)
+                if error is not None:
+                    return error
+                assert replaced is not None
+                syntax_check = _BATCH_SYNTAX_CHECK.get()
+                if syntax_check is not None and syntax_check[:2] == call:
+                    blocked = syntax_check[2](content, replaced)
+                    if blocked is not None:
+                        return blocked
+            elif not old_str:
                 # A no-op edit. str.replace("", new_str) would insert new_str at
                 # every character boundary, so this cannot fall through.
                 return "OK"
-            replaced = _replace_keeping_line_endings(content, old_str, new_str, replace_all)
-            if replaced is None:
-                placeholder_error = elision_placeholder_error(old_str, argument="str_replace old_str")
-                if placeholder_error is not None:
-                    return placeholder_error
-                return f"Error: String to replace not found in file: {requested_path}"
+            else:
+                assert new_str is not None
+                replaced = _replace_keeping_line_endings(content, old_str, new_str, bool(replace_all))
+                if replaced is None:
+                    placeholder_error = elision_placeholder_error(old_str, argument="str_replace old_str")
+                    if placeholder_error is not None:
+                        return placeholder_error
+                    return f"Error: String to replace not found in file: {requested_path}"
             sandbox.write_file(path, replaced)
         return "OK"
     except SandboxCapacityExceededError as e:
@@ -4150,14 +4262,15 @@ def str_replace_tool(
 async def _str_replace_tool_async(
     runtime: Runtime,
     path: str,
-    old_str: str,
-    new_str: str,
+    old_str: Annotated[str | None, _NonNullStrReplaceArg] = None,
+    new_str: Annotated[str | None, _NonNullStrReplaceArg] = None,
     description: str = "",
-    replace_all: bool = False,
+    replace_all: Annotated[bool | None, _NonNullStrReplaceArg] = None,
+    edits: Annotated[list[_StringEdit] | None, _NonNullStrReplaceArg] = None,
 ) -> str | ToolMessage:
-    placeholder_error = elision_placeholder_error(new_str, argument="str_replace new_str")
-    if placeholder_error is not None:
-        return placeholder_error
+    error = _validate_str_replace_args(old_str, new_str, replace_all, edits)
+    if error is not None:
+        return error
     try:
         await run_sync_lifecycle_operation(_reject_readonly_virtual_write_path, path)
     except PermissionError:
@@ -4170,6 +4283,7 @@ async def _str_replace_tool_async(
         new_str,
         description,
         replace_all,
+        edits,
     )
 
 
