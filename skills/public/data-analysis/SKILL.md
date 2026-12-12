@@ -54,6 +54,7 @@ When a user uploads data files and requests analysis, identify:
 - **File location**: Path(s) to uploaded Excel/CSV files under `/mnt/user-data/uploads/`
 - **Analysis goal**: What insights the user wants (summary, filtering, aggregation, comparison, etc.)
 - **Output format**: How results should be presented (table, CSV export, JSON, etc.)
+- **Data documentation**: A data dictionary or notes the user provided with the data, as a separate file or as a notes sheet in a workbook
 - You don't need to check the folder under `/mnt/user-data`
 
 ### Step 2: Inspect File Structure
@@ -72,7 +73,16 @@ This returns:
 - Row count per sheet/file
 - Sample data (first 5 rows)
 
-### Step 3: Perform Analysis
+### Step 3: Read the User's Data Documentation
+
+If the user provided a data dictionary or notes with the data, read them before writing SQL. They define codes, units and business rules, such as what counts as a valid order, that `inspect` cannot show.
+
+- **Separate file** (for example `data_dictionary.md`): read it with `read_file`.
+- **Notes sheet in a workbook**: `inspect` shows only its first 5 rows, so query the whole sheet, for example `--action query --sql "SELECT * FROM Notes"`.
+
+Then check the tables and columns the question needs against the names `inspect` printed, and apply the documented definitions in your SQL. A shared dictionary may describe tables the user did not upload: ignore those entries. If an entry your query depends on does not match the data, such as a column that is missing or a code that never appears, tell the user what differs and which interpretation you used.
+
+### Step 4: Perform Analysis
 
 Based on the schema, construct SQL queries to answer the user's questions.
 
