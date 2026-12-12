@@ -119,6 +119,21 @@ def test_validate_task_rejects_broken_probe_and_invalid_check_parameters(tmp_pat
     assert problems
     assert any("includes-cancelled" in p and "totals" in p for p in problems)
 
+    # Uncovered check id (no negative case names it in fails) must be rejected.
+    uncovered_task = _make_task_dir(
+        tmp_path / "uncovered",
+        "uncovered-check",
+        checks=[
+            {"id": "delivered", "kind": "delivered", "path": "outputs/out.json"},
+            {"id": "val", "kind": "python", "fn": "probe:always_true"},
+        ],
+        probe_code="def always_true(ctx):\n    return {'passed': True, 'fields': {}, 'detail': 'ok'}\n",
+        reference_files={"outputs/out.json": "{}"},
+        negatives={"not-delivered": ({"fails": ["delivered"], "delivered": []}, {"outputs/out.json": "{}"})},
+    )
+    uncovered_problems = validate_task(uncovered_task)
+    assert any("val" in p and "negative" in p for p in uncovered_problems)
+
     # Check parameter validation rejects missing and unknown parameters.
     bad_specs = [
         CheckSpec.model_validate({"id": "c1", "kind": "delivered"}),
@@ -263,6 +278,63 @@ def test_probes_are_tolerant_of_formatting_and_grade_final_state_not_path(tmp_pa
     assert g_ctrl.metrics.lead_turns == 3
     assert by_key[("join-inventory-csv", "control", 1)].passed is True
 
+    # Probe strictness matches prompt: integer fields reject floats/booleans, and
+    # deliver-csv-summary rejects unexpected top-level keys.
+    strict_out = tmp_path / "strict"
+    ev_inc = synthetic.delivery_events("extract", ["outputs/incident.json"])
+    synthetic.write_trial(
+        strict_out,
+        task_id="extract-incident-json",
+        arm="control",
+        rep=1,
+        events=ev_inc,
+        files={
+            "outputs/incident.json": json.dumps(
+                {
+                    "incident_id": "INC-2026-041",
+                    "severity": "SEV-2",
+                    "root_cause_service": "token-cache",
+                    "affected_accounts": 18.0,
+                    "downtime_minutes": 22,
+                    "owner": "priya.nair",
+                    "resolved": True,
+                }
+            )
+        },
+    )
+    synthetic.write_trial(
+        strict_out,
+        task_id="extract-incident-json",
+        arm="control",
+        rep=2,
+        events=ev_inc,
+        files={
+            "outputs/incident.json": json.dumps(
+                {
+                    "incident_id": "INC-2026-041",
+                    "severity": "SEV-2",
+                    "root_cause_service": "token-cache",
+                    "affected_accounts": 18,
+                    "downtime_minutes": True,
+                    "owner": "priya.nair",
+                    "resolved": True,
+                }
+            )
+        },
+    )
+    synthetic.write_trial(
+        strict_out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=1,
+        events=events_a,
+        files={"outputs/summary.json": '{"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400, "extra": 1}'},
+    )
+    strict_grades = {(g.task_id, g.rep): g for g in grade_output(strict_out)}
+    assert strict_grades[("extract-incident-json", 1)].passed is False
+    assert strict_grades[("extract-incident-json", 2)].passed is False
+    assert strict_grades[("deliver-csv-summary", 1)].passed is False
+
 
 def test_probe_exception_and_invalid_shape_produce_eval_error(tmp_path: Path):
     tasks_dir = tmp_path / "tasks"
@@ -325,20 +397,38 @@ def test_triage_blocked_vs_recovered_vs_budget(tmp_path: Path):
     )
 
     # 3. Transient llm.error that RECOVERED and succeeded -> behavior (NOT blocked!)
-    rec_log = synthetic.EventLog()
-    rec_log.start("summarize")
-    rec_log.llm_error("Error code: 429 transient", error_type="RateLimitError")
-    (c1,) = rec_log.ai(tool_calls=[{"name": "present_files", "args": {"filepaths": ["/mnt/user-data/outputs/summary.json"]}}])
-    rec_log.tool_result(c1, "present_files")
-    rec_log.ai("Done.")
-    rec_log.finish(delivered=["outputs/summary.json"])
+    rec_events = synthetic.recovered_events(
+        "summarize",
+        delivered=["outputs/summary.json"],
+        error_type="ScriptedProviderError",
+        message="scripted provider failure",
+        failures=2,
+    )
     synthetic.write_trial(
         out,
         task_id="deliver-csv-summary",
         arm="control",
         rep=3,
-        events=rec_log.events,
-        runs=[synthetic.run_record(rec_log.events, status="success")],
+        events=rec_events,
+        runs=[synthetic.run_record(rec_events, status="success")],
+        files={"outputs/summary.json": valid_summary},
+    )
+
+    # 3b. Earlier recovered run.error followed by a successful AI response and run.terminal=success -> behavior (NOT blocked!)
+    rec_run_err_log = synthetic.EventLog()
+    rec_run_err_log.start("summarize")
+    rec_run_err_log.run_error("ConnectionError: reset before retry", error_type="ConnectionError")
+    (rc1,) = rec_run_err_log.ai(tool_calls=[{"name": "present_files", "args": {"filepaths": ["/mnt/user-data/outputs/summary.json"]}}])
+    rec_run_err_log.tool_result(rc1, None, "Successfully presented files", stamped=False)
+    rec_run_err_log.ai("Done.")
+    rec_run_err_log.finish(status="success", delivered=["outputs/summary.json"])
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=4,
+        events=rec_run_err_log.events,
+        runs=[synthetic.run_record(rec_run_err_log.events, status="success")],
         files={"outputs/summary.json": valid_summary},
     )
 
@@ -398,6 +488,9 @@ def test_triage_blocked_vs_recovered_vs_budget(tmp_path: Path):
     assert by_key[("control", 3)].triage == "behavior"
     assert by_key[("control", 3)].passed is True
 
+    assert by_key[("control", 4)].triage == "behavior"
+    assert by_key[("control", 4)].passed is True
+
     assert by_key[("treatment", 1)].triage == "budget"
     assert by_key[("treatment", 1)].passed is False
     assert "loop_capped" in by_key[("treatment", 1)].flags
@@ -411,8 +504,8 @@ def test_triage_blocked_vs_recovered_vs_budget(tmp_path: Path):
     assert "timeout" in by_key[("treatment", 3)].flags
 
     report = build_report(out)
-    # Inventory counts all 3 trials per arm, unpaired.
-    assert report["arms"]["control"]["trials"] == 3
+    # Inventory counts all trials per arm, unpaired.
+    assert report["arms"]["control"]["trials"] == 4
     assert report["arms"]["control"]["triage"]["blocked"] == 2
     assert report["arms"]["treatment"]["trials"] == 3
     assert report["arms"]["treatment"]["triage"]["budget"] == 3
@@ -466,7 +559,31 @@ def test_timeout_outside_run_phase_or_without_runs_is_blocked_as_harness_timeout
         runs=[],
     )
 
-    # 4. Real run-phase wall-budget cancellation with runs.json populated -> budget (counts in pass rate).
+    # 4. Timeout in phase=run with runs populated but missing run.terminal -> blocked (incomplete_evidence).
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=4,
+        status="timeout",
+        error=TrialError(phase="run", type="WallBudgetExceeded", message="turn 1 cancelled"),
+        events=[],
+        runs=[{"run_id": synthetic.RUN_ID, "status": "interrupted"}],
+    )
+
+    # 5. Parent killed hung trial in phase=run (TrialKilled) even if runs populated -> blocked (harness_timeout).
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=5,
+        status="timeout",
+        error=TrialError(phase="run", type="TrialKilled", message="trial process killed after grace period"),
+        events=ev,
+        runs=[synthetic.run_record(ev, status="interrupted")],
+    )
+
+    # 6. Real run-phase wall-budget cancellation with runs.json and run.terminal populated -> budget (counts in pass rate).
     cancelled = synthetic.cancelled_events("summarize")
     synthetic.write_trial(
         out,
@@ -482,12 +599,17 @@ def test_timeout_outside_run_phase_or_without_runs_is_blocked_as_harness_timeout
     grades = grade_output(out)
     by_key = {(g.arm, g.rep): g for g in grades}
 
-    for rep, expected_phase in ((1, "phase:setup"), (2, "phase:collect"), (3, "phase:run")):
+    for rep, expected_phase in ((1, "phase:setup"), (2, "phase:collect"), (3, "phase:run"), (5, "phase:run")):
         g = by_key[("control", rep)]
         assert g.triage == "blocked"
         assert g.passed is None
         assert "harness_timeout" in g.flags
         assert expected_phase in g.flags
+
+    g_incomplete = by_key[("control", 4)]
+    assert g_incomplete.triage == "blocked"
+    assert g_incomplete.passed is None
+    assert "incomplete_evidence" in g_incomplete.flags
 
     g_run = by_key[("treatment", 1)]
     assert g_run.triage == "budget"
@@ -497,6 +619,7 @@ def test_timeout_outside_run_phase_or_without_runs_is_blocked_as_harness_timeout
 
 
 def test_metrics_extracts_tokens_cache_tool_errors_callers_and_handles_missing_keys(tmp_path: Path):
+    # 1. Event fallback when run records omit token totals, including a malformed event with missing keys.
     log = synthetic.EventLog()
     log.start("do work")
     (c1, c2) = log.ai(
@@ -509,7 +632,7 @@ def test_metrics_extracts_tokens_cache_tool_errors_callers_and_handles_missing_k
     )
     log.tool_result(c1, "read_file", "Error: not found", error_type="not_found")
     log.tool_result(c2, "read_file", "Error: blocked", error_type="blocked_by_progress_guard")
-    # Middleware LLM call counts in llm_calls and tokens, NOT in lead_turns.
+    # Middleware LLM call counts in event-fallback totals, NOT in lead_turns or lead_input_tokens.
     log.ai(
         "summary",
         caller="middleware:summarization",
@@ -527,21 +650,22 @@ def test_metrics_extracts_tokens_cache_tool_errors_callers_and_handles_missing_k
         latency_ms=250,
     )
     log.tool_result(c3, "read_file", "Error: still missing", error_type="not_found")
-    runs = [
-        synthetic.run_record(log.events, status="success", stop_reason=None),
-        synthetic.run_record(log.events, status="success", stop_reason="token_capped"),
-    ]
     # Malformed/minimal event with missing keys must not raise in extract_metrics.
     log.add("llm.ai.response", "message", {"type": "ai"}, {})
     log.finish(delivered=[])
 
+    # Run records without token keys force event fallback, while still supplying stop_reason.
+    runs_no_tokens = [
+        {"run_id": synthetic.RUN_ID, "status": "success", "stop_reason": None},
+        {"run_id": "run_2", "status": "success", "stop_reason": "token_capped"},
+    ]
     directory = synthetic.write_trial(
-        tmp_path,
+        tmp_path / "fallback",
         task_id="deliver-csv-summary",
         arm="control",
         rep=1,
         events=log.events,
-        runs=runs,
+        runs=runs_no_tokens,
         wall_seconds=18.25,
     )
 
@@ -554,10 +678,64 @@ def test_metrics_extracts_tokens_cache_tool_errors_callers_and_handles_missing_k
     assert metrics.input_tokens == 2300
     assert metrics.output_tokens == 300
     assert metrics.total_tokens == 2600
-    assert metrics.cache_read_tokens == 900
-    assert metrics.llm_latency_ms == 750
+    assert metrics.lead_input_tokens == 1800
+    assert metrics.cache_read_tokens == 800
+    assert metrics.llm_latency_ms == 570
     assert metrics.wall_seconds == 18.25
     assert metrics.stop_reason == "token_capped"
+
+    # 2. Run records are authoritative for total/subagent/middleware tokens and llm_calls;
+    #    cache_hit_ratio divides by lead_input_tokens, and budget.max_tokens uses total_tokens.
+    sub_out = tmp_path / "subagent_exp"
+    valid_summary = '{"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400}'
+    for arm, sub_tok, mw_tok in (("control", 0, 0), ("treatment", 8000, 1000)):
+        sub_log = synthetic.EventLog()
+        sub_log.start("summarize")
+        sub_log.ai("Done.", input_tokens=1000, output_tokens=200, cache_read=500, latency_ms=200)
+        sub_log.finish(delivered=["outputs/summary.json"])
+        run_rec = synthetic.run_record(sub_log.events, status="success")
+        run_rec["total_input_tokens"] = 1000 + sub_tok + mw_tok
+        run_rec["total_output_tokens"] = 200
+        run_rec["total_tokens"] = 1200 + sub_tok + mw_tok
+        run_rec["llm_call_count"] = 1 + (4 if sub_tok else 0) + (1 if mw_tok else 0)
+        run_rec["lead_agent_tokens"] = 1200
+        run_rec["subagent_tokens"] = sub_tok
+        run_rec["middleware_tokens"] = mw_tok
+        synthetic.write_trial(
+            sub_out,
+            task_id="deliver-csv-summary",
+            arm=arm,
+            rep=1,
+            events=sub_log.events,
+            runs=[run_rec],
+            budget=Budget(wall_seconds=300, max_tokens=5000),
+            files={"outputs/summary.json": valid_summary},
+        )
+
+    sub_grades = {g.arm: g for g in grade_output(sub_out)}
+    trt = sub_grades["treatment"]
+    assert trt.metrics.llm_calls == 6
+    assert trt.metrics.lead_turns == 1
+    assert trt.metrics.input_tokens == 10000
+    assert trt.metrics.output_tokens == 200
+    assert trt.metrics.total_tokens == 10200
+    assert trt.metrics.lead_input_tokens == 1000
+    assert trt.metrics.cache_read_tokens == 500
+    assert trt.metrics.lead_agent_tokens == 1200
+    assert trt.metrics.subagent_tokens == 8000
+    assert trt.metrics.middleware_tokens == 1000
+    # Total includes subagent + middleware tokens, exceeding max_tokens=5000.
+    assert trt.triage == "budget"
+    assert "token_budget_exceeded" in trt.flags
+
+    sub_report = build_report(sub_out)
+    trt_cost = sub_report["arms"]["treatment"]["cost"]
+    assert trt_cost["mean_total_tokens"] == pytest.approx(10200.0)
+    assert trt_cost["mean_subagent_tokens"] == pytest.approx(8000.0)
+    # Cache hit ratio divides cache_read_tokens (500) by lead_input_tokens (1000), NOT input_tokens (10000).
+    assert trt_cost["cache_hit_ratio"] == pytest.approx(0.5)
+    md = (sub_out / REPORT_MD_FILE).read_text(encoding="utf-8")
+    assert "subagent" in md.lower() and "middleware" in md.lower()
 
 
 def test_report_hand_computed_three_tasks_two_arms_three_reps_with_blocked_pair(tmp_path: Path):
@@ -777,71 +955,119 @@ def test_report_copes_with_missing_experiment_json_zero_passes_and_small_delta_c
     assert any("experiment.json was absent" in c for c in caveats)
 
 
-def test_triage_distinguishes_provider_fallback_from_agent_context_overflow(tmp_path: Path):
+def test_triage_provider_failures_from_state_marker_and_missing_state_fallback(tmp_path: Path):
     out = tmp_path / "out"
 
-    # Provider auth fallback emitted by LLMErrorHandlingMiddleware -> blocked
-    auth_log = synthetic.EventLog()
-    auth_log.start("summarize")
-    auth_log.add(
-        "llm.ai.response",
-        "message",
-        {
-            "type": "ai",
-            "content": "Authentication failed",
-            "tool_calls": [],
-            "additional_kwargs": {
-                "deerflow_error_fallback": True,
-                "error_type": "AuthenticationError",
-                "error_reason": "auth",
-                "error_detail": "401 Invalid API key",
-                "error_status_code": 401,
-            },
-            "response_metadata": {},
-        },
-        {"caller": "lead_agent", "usage": {}, "latency_ms": 100, "llm_call_index": 1, "status": "fallback"},
-    )
-    auth_log.finish(status="error", error="401 Invalid API key")
+    # --- Primary authority: state.json deerflow_error_fallback marker (real Gateway shapes) ---
+    # 1. status-503: 3x llm.error (ScriptedProviderError, no status code in text) + state marker transient/503 -> blocked
+    e503 = synthetic.model_failure_events("go", error_type="ScriptedProviderError", message="upstream unavailable", attempts=3)
     synthetic.write_trial(
         out,
         task_id="deliver-csv-summary",
         arm="control",
         rep=1,
-        events=auth_log.events,
-        runs=[{"run_id": synthetic.RUN_ID, "status": "error", "error": "401 Invalid API key"}],
+        events=e503,
+        runs=[synthetic.run_record(e503, status="error")],
+        state=synthetic.fallback_state(error_reason="transient", error_type="ScriptedProviderError", error_detail="upstream unavailable", error_status_code=503),
     )
 
-    # Context overflow fallback -> NOT blocked (agent/harness context behavior)
-    ovf_log = synthetic.EventLog()
-    ovf_log.start("summarize")
-    ovf_log.add(
-        "llm.ai.response",
-        "message",
-        {
-            "type": "ai",
-            "content": "Context length exceeded",
-            "tool_calls": [],
-            "additional_kwargs": {
-                "deerflow_error_fallback": True,
-                "error_type": "BadRequestError",
-                "error_reason": "context_overflow",
-                "error_detail": "maximum context length exceeded",
-            },
-            "response_metadata": {},
-        },
-        {"caller": "lead_agent", "usage": {}, "latency_ms": 100, "llm_call_index": 1, "status": "fallback"},
+    # 2. status-401: state marker auth/401 -> blocked
+    e401 = synthetic.model_failure_events("go", error_type="ScriptedProviderError", message="invalid key")
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=2,
+        events=e401,
+        runs=[synthetic.run_record(e401, status="error")],
+        state=synthetic.fallback_state(error_reason="auth", error_type="ScriptedProviderError", error_detail="invalid key", error_status_code=401),
     )
-    ovf_log.finish(status="error", error="maximum context length exceeded")
+
+    # 3. status-429-quota: state marker quota/429 -> blocked
+    e429 = synthetic.model_failure_events("go", error_type="ScriptedProviderError", message="quota exhausted")
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=3,
+        events=e429,
+        runs=[synthetic.run_record(e429, status="error")],
+        state=synthetic.fallback_state(error_reason="quota", error_type="ScriptedProviderError", error_detail="quota exhausted", error_status_code=429, error_code="insufficient_quota"),
+    )
+
+    # 4. timeout: 3x llm.error (TimeoutError) + state marker transient -> blocked
+    eto = synthetic.model_failure_events("go", error_type="TimeoutError", message="scripted provider failure", attempts=3)
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=4,
+        events=eto,
+        runs=[synthetic.run_record(eto, status="error")],
+        state=synthetic.fallback_state(error_reason="transient", error_type="TimeoutError", error_detail="scripted provider failure"),
+    )
+
+    # 5. empty response: 2x empty llm.ai.response, NO llm.error + state marker empty_response -> blocked
+    eempty = synthetic.empty_response_events("go")
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=5,
+        events=eempty,
+        runs=[synthetic.run_record(eempty, status="error")],
+        state=synthetic.fallback_state(error_reason="empty_response", error_type="EmptyModelResponseError", error_detail="Model returned a completed response with no content", error_code="EMPTY_RESPONSE"),
+    )
+
+    # 6. circuit_open: state marker circuit_open -> blocked
+    ecb = synthetic.model_failure_events("go", error_type="CircuitBreakerOpen", message="circuit open")
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=6,
+        events=ecb,
+        runs=[synthetic.run_record(ecb, status="error")],
+        state=synthetic.fallback_state(error_reason="circuit_open", error_type="CircuitBreakerOpen", error_detail="circuit open"),
+    )
+
+    # 7. status-400: state marker generic/400 -> behavior, failed
+    e400 = synthetic.model_failure_events("go", error_type="ScriptedProviderError", message="bad request")
     synthetic.write_trial(
         out,
         task_id="deliver-csv-summary",
         arm="treatment",
         rep=1,
-        events=ovf_log.events,
-        runs=[{"run_id": synthetic.RUN_ID, "status": "error", "error": "maximum context length exceeded"}],
+        events=e400,
+        runs=[synthetic.run_record(e400, status="error")],
+        state=synthetic.fallback_state(error_reason="generic", error_type="ScriptedProviderError", error_detail="bad request", error_status_code=400),
     )
 
-    # Recursion cap -> budget (not blocked)
+    # 8. script-error: state marker generic/ScriptError -> behavior, failed
+    escript = synthetic.model_failure_events("go", error_type="ScriptError", message="script exhausted")
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="treatment",
+        rep=2,
+        events=escript,
+        runs=[synthetic.run_record(escript, status="error")],
+        state=synthetic.fallback_state(error_reason="generic", error_type="ScriptError", error_detail="script exhausted"),
+    )
+
+    # 9. context_overflow: state marker context_overflow -> behavior, failed
+    eovf = synthetic.model_failure_events("go", error_type="BadRequestError", message="maximum context length exceeded")
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="treatment",
+        rep=3,
+        events=eovf,
+        runs=[synthetic.run_record(eovf, status="error")],
+        state=synthetic.fallback_state(error_reason="context_overflow", error_type="BadRequestError", error_detail="maximum context length exceeded"),
+    )
+
+    # 10. Recursion cap -> budget (not blocked)
     rec_log = synthetic.EventLog()
     rec_log.start("summarize")
     rec_log.ai("looping")
@@ -850,24 +1076,95 @@ def test_triage_distinguishes_provider_fallback_from_agent_context_overflow(tmp_
         out,
         task_id="deliver-csv-summary",
         arm="treatment",
-        rep=2,
+        rep=4,
         events=rec_log.events,
         runs=[synthetic.run_record(rec_log.events, status="error", stop_reason="recursion_capped")],
+    )
+
+    # --- Missing state.json fallback via llm.error ---
+    fallback_cases: list[tuple[int, str, str, str, str | None]] = [
+        (7, "TimeoutError", "timed out", "blocked", "connection_error"),
+        (8, "ReadError", "socket closed", "blocked", "connection_error"),
+        (9, "StreamChunkTimeoutError", "chunk timeout", "blocked", "connection_error"),
+        (10, "EmptyModelResponseError", "empty", "blocked", "provider_error"),
+        (11, "AdmissionError", "admitted limit", "blocked", "provider_error"),
+        (12, "CircuitBreakerOpen", "open", "blocked", "provider_error"),
+        (13, "APIStatusError", "Error code: 503 - upstream unavailable", "blocked", "server_error"),
+        (14, "HTTPStatusError", "HTTP status code 502 Bad Gateway", "blocked", "server_error"),
+        (15, "ScriptedProviderError", "Error code: 503 - unavailable", "blocked", "server_error"),
+        (16, "APIStatusError", "Error code: 400 - invalid tool schema", "behavior", None),
+    ]
+    for rep, err_type, msg, _expected_triage, _expected_flag in fallback_cases:
+        ev = synthetic.model_failure_events("go", error_type=err_type, message=msg)
+        synthetic.write_trial(
+            out,
+            task_id="deliver-csv-summary",
+            arm="control",
+            rep=rep,
+            events=ev,
+            runs=[synthetic.run_record(ev, status="error")],
+        )
+
+    # Dead path check: marker on llm.ai.response and runs[-1]["error"] are NOT real Gateway shapes
+    # and must not trigger blocking on their own.
+    dead_log = synthetic.EventLog()
+    dead_log.start("go")
+    dead_log.add(
+        "llm.ai.response",
+        "message",
+        {
+            "type": "ai",
+            "content": "fallback",
+            "tool_calls": [],
+            "additional_kwargs": {"deerflow_error_fallback": True, "error_reason": "auth", "error_status_code": 401},
+        },
+        {"caller": "lead_agent", "usage": {}},
+    )
+    dead_log.finish(status="error")
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="treatment",
+        rep=5,
+        events=dead_log.events,
+        runs=[{"run_id": synthetic.RUN_ID, "status": "error", "error": "HTTP 503"}],
     )
 
     grades = grade_output(out)
     by_key = {(g.arm, g.rep): g for g in grades}
 
-    assert by_key[("control", 1)].triage == "blocked"
-    assert by_key[("control", 1)].passed is None
-    assert "auth_error" in by_key[("control", 1)].flags
+    for rep in (1, 2, 3, 4, 5, 6):
+        g = by_key[("control", rep)]
+        assert g.triage == "blocked", f"control rep {rep}: {g}"
+        assert g.passed is None
+        assert "provider_error" in g.flags
+    assert "auth_error" in by_key[("control", 2)].flags
+    assert "quota_exceeded" in by_key[("control", 3)].flags
 
-    assert by_key[("treatment", 1)].triage == "behavior"
-    assert by_key[("treatment", 1)].passed is False
+    for rep in (1, 2, 3):
+        g = by_key[("treatment", rep)]
+        assert g.triage == "behavior", f"treatment rep {rep}: {g}"
+        assert g.passed is False
+        assert "provider_error" not in g.flags
 
-    assert by_key[("treatment", 2)].triage == "budget"
-    assert by_key[("treatment", 2)].passed is False
-    assert "recursion_capped" in by_key[("treatment", 2)].flags
+    assert by_key[("treatment", 4)].triage == "budget"
+    assert by_key[("treatment", 4)].passed is False
+    assert "recursion_capped" in by_key[("treatment", 4)].flags
+
+    for rep, _err_type, _msg, expected_triage, expected_flag in fallback_cases:
+        g = by_key[("control", rep)]
+        assert g.triage == expected_triage, f"fallback rep {rep}: {g}"
+        if expected_triage == "blocked":
+            assert g.passed is None
+            assert "provider_error" in g.flags
+            assert expected_flag in g.flags
+        else:
+            assert g.passed is False
+            assert "provider_error" not in g.flags
+
+    # Dead paths must not block.
+    assert by_key[("treatment", 5)].triage == "behavior"
+    assert by_key[("treatment", 5)].passed is False
 
 
 def test_real_run_quirks_unstamped_tool_results_none_name_missing_terminal_and_produced_not_presented(tmp_path: Path):
@@ -1142,15 +1439,31 @@ def test_grade_marks_task_eval_error_when_task_changed_since_run(tmp_path: Path)
         files={"outputs/summary.json": '{"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400}'},
     )
 
-    # Before mutation: grades normally.
+    # Before mutation: grades normally and records grader_digest.
     grades_before = grade_output(out, tasks_dir=tasks_dir)
     assert grades_before[0].triage == "behavior"
     assert grades_before[0].passed is True
+    assert grades_before[0].grader_digest == original_digests["grader"]
+    assert "grader_changed" not in grades_before[0].flags
+
+    # Change probe.py only (grader digest changes, input digest unchanged):
+    # trial is still graded with the new grader_digest, flagged grader_changed, and reported in caveats.
+    probe_path = tasks_dir / "deliver-csv-summary" / "probe.py"
+    probe_path.write_text(probe_path.read_text(encoding="utf-8") + "\n# minor grader tweak\n", encoding="utf-8", newline="\n")
+    new_grader_digest = task_grader_digest(load_task(tasks_dir / "deliver-csv-summary"))
+    assert new_grader_digest != original_digests["grader"]
+    grades_regraded = grade_output(out, tasks_dir=tasks_dir)
+    assert grades_regraded[0].triage == "behavior"
+    assert grades_regraded[0].passed is True
+    assert grades_regraded[0].grader_digest == new_grader_digest
+    assert "grader_changed" in grades_regraded[0].flags
+    regraded_report = build_report(out)
+    assert any("deliver-csv-summary" in c and "grader" in c.lower() for c in regraded_report["caveats"])
 
     # Change a seed file: the agent was given something else than the task now
     # holds, so the input digest no longer matches experiment.json -> eval_error.
     seed = tasks_dir / "deliver-csv-summary" / "seed" / "uploads" / "sales.csv"
-    seed.write_text(seed.read_text(encoding="utf-8") + "9999,north,1,paid\n", encoding="utf-8", newline="\n")
+    seed.write_text(seed.read_text(encoding="utf-8") + "SYN-9999,north,1,completed\n", encoding="utf-8", newline="\n")
     grades_after = grade_output(out, tasks_dir=tasks_dir)
     assert grades_after[0].triage == "eval_error"
     assert grades_after[0].triage_reason == "task changed since the run"
@@ -1162,6 +1475,15 @@ def test_grade_marks_task_eval_error_when_task_changed_since_run(tmp_path: Path)
     grades_no_exp = grade_output(out, tasks_dir=tasks_dir)
     assert grades_no_exp[0].triage == "behavior"
     assert grades_no_exp[0].passed is True
+    assert grades_no_exp[0].grader_digest == new_grader_digest
+
+    # Corrupt task.yaml so load_task raises -> grade_output does not crash and emits eval_error.
+    (tasks_dir / "deliver-csv-summary" / "task.yaml").write_text("type: not_a_valid_type\n", encoding="utf-8", newline="\n")
+    grades_corrupt = grade_output(out, tasks_dir=tasks_dir)
+    assert grades_corrupt[0].triage == "eval_error"
+    assert grades_corrupt[0].passed is None
+    assert grades_corrupt[0].grader_digest is None
+    assert grades_corrupt[0].triage_reason
 
 
 def test_report_excludes_identical_assembly_pairs_and_copes_with_missing_trials_dir(tmp_path: Path):
@@ -1244,6 +1566,113 @@ def test_report_excludes_identical_assembly_pairs_and_copes_with_missing_trials_
     assert no_trials_report["paired"]["excluded_pairs"] == []
     assert no_trials_report["paired"]["identical_assembly_pairs"] == []
     assert no_trials_report["paired"]["pass_rate_delta_pp"] == pytest.approx(100.0)
+
+
+def test_report_plans_missing_tasks_and_pairs_from_experiment_json(tmp_path: Path):
+    out = tmp_path / "partial"
+    committed_tasks = {task.id: {"input": task_input_digest(task), "grader": task_grader_digest(task)} for task in load_tasks()}
+    write_json(
+        out / EXPERIMENT_FILE,
+        {
+            "schema_version": 1,
+            "name": "partial-ab",
+            "declared_lever": "tool_search.enabled",
+            "spec": {},
+            "spec_sha256": "0" * 64,
+            "tasks": committed_tasks,
+            "trials": 3,
+            "model": {"name": "synthetic-model"},
+            "started_at": synthetic.CLOCK,
+        },
+    )
+
+    valid_summary = '{"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400}'
+    ev = synthetic.delivery_events("summarize", ["outputs/summary.json"])
+    for rep in (1, 2, 3):
+        for arm in ("control", "treatment"):
+            synthetic.write_trial(
+                out,
+                task_id="deliver-csv-summary",
+                arm=arm,
+                rep=rep,
+                experiment="partial-ab",
+                events=ev,
+                files={"outputs/summary.json": valid_summary},
+            )
+
+    grade_output(out)
+    report = build_report(out)
+    paired = report["paired"]
+    assert paired["planned_pairs"] == 9
+    assert paired["pairs_with_trials"] == 3
+    assert paired["pairs"] == 3
+    assert len(paired["excluded_pairs"]) == 6
+    missing_excluded = [p for p in paired["excluded_pairs"] if p["control_triage"] == "missing" and p["treatment_triage"] == "missing"]
+    assert len(missing_excluded) == 6
+    assert set(report["tasks"].keys()) == {"deliver-csv-summary", "extract-incident-json", "join-inventory-csv"}
+    for missing_task in ("extract-incident-json", "join-inventory-csv"):
+        assert report["tasks"][missing_task]["pairs"] == 0
+        assert report["tasks"][missing_task]["excluded_pairs"] == 3
+    assert any("6" in c and "no trial" in c.lower() for c in report["caveats"])
+    md = (out / REPORT_MD_FILE).read_text(encoding="utf-8")
+    assert "Planned Pairs" in md and "Pairs With Trials" in md
+
+
+def test_multiturn_stop_reason_scans_all_runs_for_metrics_and_triage(tmp_path: Path):
+    out = tmp_path / "multiturn"
+    valid_summary = '{"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400}'
+
+    def _two_turn_events() -> list[dict[str, Any]]:
+        log1 = synthetic.EventLog(run_id="run-turn-1")
+        log1.start("turn 1")
+        log1.ai("step 1")
+        log1.finish(status="success", delivered=[])
+        log2 = synthetic.EventLog(run_id="run-turn-2")
+        log2.start("turn 2")
+        log2.ai("step 2")
+        log2.finish(status="success", delivered=["outputs/summary.json"])
+        return log1.events + log2.events
+
+    # 1. Turn 1 hit loop_capped, turn 2 had stop_reason=None -> budget + stop_reason=loop_capped.
+    ev1 = _two_turn_events()
+    r1a = synthetic.run_record([e for e in ev1 if e["run_id"] == "run-turn-1"], status="success", stop_reason="loop_capped")
+    r1b = synthetic.run_record([e for e in ev1 if e["run_id"] == "run-turn-2"], status="success", stop_reason=None)
+    synthetic.write_trial(out, task_id="deliver-csv-summary", arm="control", rep=1, events=ev1, runs=[r1a, r1b], files={"outputs/summary.json": valid_summary})
+
+    # 2. Turn 1 hit infra stop_reason, turn 2 hit limit stop_reason -> infra wins -> blocked.
+    ev2 = _two_turn_events()
+    r2a = synthetic.run_record([e for e in ev2 if e["run_id"] == "run-turn-1"], status="error", stop_reason="model_stream_interrupted")
+    r2b = synthetic.run_record([e for e in ev2 if e["run_id"] == "run-turn-2"], status="success", stop_reason="loop_capped")
+    synthetic.write_trial(out, task_id="deliver-csv-summary", arm="control", rep=2, events=ev2, runs=[r2a, r2b], files={"outputs/summary.json": valid_summary})
+
+    # 3. Turn 1 hit safety_capped, turn 2 had stop_reason=None -> behavior with safety_capped flag.
+    ev3 = _two_turn_events()
+    r3a = synthetic.run_record([e for e in ev3 if e["run_id"] == "run-turn-1"], status="success", stop_reason="safety_capped")
+    r3b = synthetic.run_record([e for e in ev3 if e["run_id"] == "run-turn-2"], status="success", stop_reason=None)
+    synthetic.write_trial(out, task_id="deliver-csv-summary", arm="control", rep=3, events=ev3, runs=[r3a, r3b], files={"outputs/summary.json": valid_summary})
+
+    # 4. Turn 1 had status=timeout, turn 2 had status=success -> budget with timeout flag.
+    ev4 = _two_turn_events()
+    r4a = synthetic.run_record([e for e in ev4 if e["run_id"] == "run-turn-1"], status="timeout", stop_reason=None)
+    r4b = synthetic.run_record([e for e in ev4 if e["run_id"] == "run-turn-2"], status="success", stop_reason=None)
+    synthetic.write_trial(out, task_id="deliver-csv-summary", arm="control", rep=4, events=ev4, runs=[r4a, r4b], files={"outputs/summary.json": valid_summary})
+
+    grades = {g.rep: g for g in grade_output(out)}
+    assert grades[1].metrics.stop_reason == "loop_capped"
+    assert grades[1].triage == "budget"
+    assert "loop_capped" in grades[1].flags
+
+    assert grades[2].metrics.stop_reason == "model_stream_interrupted"
+    assert grades[2].triage == "blocked"
+    assert grades[2].passed is None
+    assert "model_stream_interrupted" in grades[2].flags
+
+    assert grades[3].metrics.stop_reason == "safety_capped"
+    assert grades[3].triage == "behavior"
+    assert "safety_capped" in grades[3].flags
+
+    assert grades[4].triage == "budget"
+    assert "timeout" in grades[4].flags
 
 
 def test_cli_validate_tasks_succeeds_for_committed_tasks():

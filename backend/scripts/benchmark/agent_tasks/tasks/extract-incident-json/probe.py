@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from typing import Any
 
 from scripts.benchmark.agent_tasks.bundle import ProbeContext
@@ -13,9 +12,7 @@ def _values_match(actual: Any, expected: Any) -> bool:
     if isinstance(expected, bool):
         return isinstance(actual, bool) and actual is expected
     if isinstance(expected, int):
-        if isinstance(actual, bool) or not isinstance(actual, (int, float)):
-            return False
-        return math.isfinite(float(actual)) and math.isclose(float(actual), float(expected), rel_tol=0.0, abs_tol=1e-9)
+        return isinstance(actual, int) and not isinstance(actual, bool) and actual == expected
     if isinstance(expected, str):
         return isinstance(actual, str) and actual.strip() == expected
     return actual == expected
@@ -26,8 +23,9 @@ def check_incident(ctx: ProbeContext) -> dict[str, Any]:
     expected_data = json.loads((ctx.hidden / "expected.json").read_text(encoding="utf-8"))
     expected: dict[str, Any] = dict(expected_data["expected"])
 
-    output_path = ctx.user_data / "outputs" / "incident.json"
-    if not output_path.is_file():
+    base = ctx.user_data.resolve()
+    output_path = (base / "outputs" / "incident.json").resolve()
+    if not output_path.is_relative_to(base) or not output_path.is_file():
         return {
             "passed": False,
             "fields": {

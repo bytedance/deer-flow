@@ -27,6 +27,7 @@ from .bundle import (
     EVENTS_FILE,
     GATEWAY_LOG_FILE,
     RUNS_FILE,
+    STATE_FILE,
     TRIAL_FILE,
     USER_DATA_DIR,
     USER_DATA_MANIFEST_FILE,
@@ -225,13 +226,102 @@ def delivery_events(prompt: str, delivered: list[str], *, model: str = MODEL_NAM
     return log.events
 
 
-def model_failure_events(prompt: str, *, error_type: str = "RateLimitError", message: str = "Error code: 429 - rate limit exceeded") -> list[dict[str, Any]]:
+def model_failure_events(
+    prompt: str,
+    *,
+    error_type: str = "RateLimitError",
+    message: str = "Error code: 429 - rate limit exceeded",
+    attempts: int = 1,
+) -> list[dict[str, Any]]:
     """A run whose model call raised. Pair it with ``run_record(events, status="error")``."""
     log = EventLog()
     log.start(prompt)
-    log.llm_error(message, error_type=error_type)
+    for _ in range(attempts):
+        log.llm_error(message, error_type=error_type)
     log.finish(status="error")
     return log.events
+
+
+def empty_response_events(prompt: str, *, retries: int = 1, model: str = MODEL_NAME) -> list[dict[str, Any]]:
+    """A run where the provider returned empty AI responses and failed without ``llm.error``."""
+    log = EventLog(model=model)
+    log.start(prompt)
+    for _ in range(retries + 1):
+        log.ai("", input_tokens=1000, output_tokens=1)
+    log.finish(status="error")
+    return log.events
+
+
+def recovered_events(
+    prompt: str,
+    delivered: list[str] | None = None,
+    *,
+    error_type: str = "ScriptedProviderError",
+    message: str = "scripted provider failure",
+    failures: int = 2,
+    model: str = MODEL_NAME,
+) -> list[dict[str, Any]]:
+    """A run that hit transient ``llm.error`` attempts and then recovered to ``success``."""
+    log = EventLog(model=model)
+    log.start(prompt)
+    for _ in range(failures):
+        log.llm_error(message, error_type=error_type)
+    for path in delivered or []:
+        (call_id,) = log.ai(tool_calls=[{"name": "write_file", "args": {"path": f"{VIRTUAL_USER_DATA}/{path}"}}])
+        log.tool_result(call_id, "write_file", stamped=False)
+    if delivered:
+        (call_id,) = log.ai(tool_calls=[{"name": "present_files", "args": {"filepaths": [f"{VIRTUAL_USER_DATA}/{path}" for path in delivered]}}])
+        log.tool_result(call_id, None, "Successfully presented files", stamped=False)
+    log.ai("Done.")
+    log.finish(status="success", delivered=delivered or [])
+    return log.events
+
+
+def fallback_state(
+    prompt: str = "go",
+    *,
+    error_reason: str,
+    error_type: str = "ScriptedProviderError",
+    error_detail: str = "provider failure",
+    error_status_code: int | None = None,
+    error_code: str | None = None,
+    content: str = "The configured LLM provider failed.",
+) -> dict[str, Any]:
+    """Build a ``state.json`` snapshot whose last AI message carries the fallback marker."""
+    additional: dict[str, Any] = {
+        "deerflow_error_fallback": True,
+        "error_type": error_type,
+        "error_reason": error_reason,
+        "error_detail": error_detail,
+    }
+    if error_status_code is not None:
+        additional["error_status_code"] = error_status_code
+    if error_code is not None:
+        additional["error_code"] = error_code
+    return {
+        "values": {
+            "messages": [
+                {
+                    "type": "human",
+                    "name": "user-input",
+                    "id": "human_1",
+                    "content": prompt,
+                    "additional_kwargs": {"run_id": RUN_ID, "timestamp": CLOCK},
+                    "response_metadata": {},
+                },
+                {
+                    "type": "ai",
+                    "name": None,
+                    "id": "ai_fallback_1",
+                    "content": content,
+                    "tool_calls": [],
+                    "invalid_tool_calls": [],
+                    "additional_kwargs": additional,
+                    "response_metadata": {},
+                },
+            ]
+        }
+    }
 
 
 def cancelled_events(prompt: str) -> list[dict[str, Any]]:
@@ -288,6 +378,7 @@ def write_trial(
     wall_seconds: float = 12.5,
     budget: Budget | None = None,
     fingerprint: str | None = "",
+    state: dict[str, Any] | None = None,
 ) -> Path:
     """Write one trial directory and return it.
 
@@ -334,6 +425,8 @@ def write_trial(
     write_json(directory / TRIAL_FILE, record)
     write_json(directory / RUNS_FILE, runs)
     write_jsonl(directory / EVENTS_FILE, events)
+    if state is not None:
+        write_json(directory / STATE_FILE, state)
     write_json(directory / USER_DATA_MANIFEST_FILE, user_data_manifest(target))
     (directory / GATEWAY_LOG_FILE).write_text("", encoding="utf-8")
     return directory

@@ -10,8 +10,20 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .bundle import TrialBundle, TrialMetrics, TrialRecord
+from .triage import select_stop_reason
 
 TOOL_META_KEY = "deerflow_tool_meta"
+_RUN_USAGE_KEYS: frozenset[str] = frozenset(
+    {
+        "total_input_tokens",
+        "total_output_tokens",
+        "total_tokens",
+        "llm_call_count",
+        "lead_agent_tokens",
+        "subagent_tokens",
+        "middleware_tokens",
+    }
+)
 
 
 def _nonneg_int(value: Any) -> int:
@@ -52,16 +64,34 @@ def _extract_tokens(metadata: Mapping[str, Any]) -> tuple[int, int, int, int]:
     return input_tokens, output_tokens, total_tokens, cache_read
 
 
-def _extract_stop_reason(runs: Sequence[Any]) -> str | None:
-    if not runs:
+def _extract_run_usage(runs: Sequence[Any]) -> tuple[int, int, int, int, int, int, int] | None:
+    """Sum token totals and LLM calls across run records, or ``None`` if no run carries them."""
+    has_usage = any(isinstance(run, Mapping) and any(key in run for key in _RUN_USAGE_KEYS) for run in runs)
+    if not has_usage:
         return None
-    last = runs[-1]
-    if not isinstance(last, Mapping):
-        return None
-    stop_reason = last.get("stop_reason")
-    if isinstance(stop_reason, str) and stop_reason.strip():
-        return stop_reason.strip()
-    return None
+    llm_calls = 0
+    input_tokens = 0
+    output_tokens = 0
+    total_tokens = 0
+    lead_agent_tokens = 0
+    subagent_tokens = 0
+    middleware_tokens = 0
+    for run in runs:
+        if not isinstance(run, Mapping):
+            continue
+        llm_calls += _nonneg_int(run.get("llm_call_count"))
+        in_tok = _nonneg_int(run.get("total_input_tokens"))
+        out_tok = _nonneg_int(run.get("total_output_tokens"))
+        tot_tok = _nonneg_int(run.get("total_tokens"))
+        if tot_tok == 0 and (in_tok > 0 or out_tok > 0):
+            tot_tok = in_tok + out_tok
+        input_tokens += in_tok
+        output_tokens += out_tok
+        total_tokens += tot_tok
+        lead_agent_tokens += _nonneg_int(run.get("lead_agent_tokens"))
+        subagent_tokens += _nonneg_int(run.get("subagent_tokens"))
+        middleware_tokens += _nonneg_int(run.get("middleware_tokens"))
+    return llm_calls, input_tokens, output_tokens, total_tokens, lead_agent_tokens, subagent_tokens, middleware_tokens
 
 
 def extract_metrics_from_data(
@@ -70,14 +100,18 @@ def extract_metrics_from_data(
     record: TrialRecord | None = None,
 ) -> TrialMetrics:
     """Compute ``TrialMetrics`` from raw events, run records, and trial record."""
-    llm_calls = 0
+    event_llm_calls = 0
     lead_turns = 0
     tool_calls = 0
     tool_errors = 0
     tool_error_types: dict[str, int] = {}
-    input_tokens = 0
-    output_tokens = 0
-    total_tokens = 0
+    event_input_tokens = 0
+    event_output_tokens = 0
+    event_total_tokens = 0
+    event_lead_agent_tokens = 0
+    event_subagent_tokens = 0
+    event_middleware_tokens = 0
+    lead_input_tokens = 0
     cache_read_tokens = 0
     llm_latency_ms = 0
 
@@ -90,20 +124,29 @@ def extract_metrics_from_data(
         meta_map: Mapping[str, Any] = metadata if isinstance(metadata, Mapping) else {}
 
         if event_type == "llm.ai.response":
-            llm_calls += 1
-            if meta_map.get("caller") == "lead_agent":
-                lead_turns += 1
+            event_llm_calls += 1
+            caller = meta_map.get("caller")
+            caller_category = meta_map.get("caller_category")
             if isinstance(content, Mapping):
                 calls = content.get("tool_calls")
                 if isinstance(calls, list):
                     tool_calls += len(calls)
 
             in_tok, out_tok, tot_tok, cache_tok = _extract_tokens(meta_map)
-            input_tokens += in_tok
-            output_tokens += out_tok
-            total_tokens += tot_tok
-            cache_read_tokens += cache_tok
-            llm_latency_ms += _nonneg_int(meta_map.get("latency_ms"))
+            event_input_tokens += in_tok
+            event_output_tokens += out_tok
+            event_total_tokens += tot_tok
+
+            if caller == "lead_agent":
+                lead_turns += 1
+                lead_input_tokens += in_tok
+                cache_read_tokens += cache_tok
+                llm_latency_ms += _nonneg_int(meta_map.get("latency_ms"))
+                event_lead_agent_tokens += tot_tok
+            elif caller_category == "subagent" or (isinstance(caller, str) and caller.startswith("subagent")):
+                event_subagent_tokens += tot_tok
+            elif caller_category == "middleware" or (isinstance(caller, str) and caller.startswith("middleware:")):
+                event_middleware_tokens += tot_tok
 
         elif event_type == "llm.tool.result":
             if not isinstance(content, Mapping):
@@ -120,8 +163,20 @@ def extract_metrics_from_data(
                 tool_errors += 1
                 tool_error_types["unknown"] = tool_error_types.get("unknown", 0) + 1
 
+    run_usage = _extract_run_usage(runs)
+    if run_usage is not None:
+        llm_calls, input_tokens, output_tokens, total_tokens, lead_agent_tokens, subagent_tokens, middleware_tokens = run_usage
+    else:
+        llm_calls = event_llm_calls
+        input_tokens = event_input_tokens
+        output_tokens = event_output_tokens
+        total_tokens = event_total_tokens
+        lead_agent_tokens = event_lead_agent_tokens
+        subagent_tokens = event_subagent_tokens
+        middleware_tokens = event_middleware_tokens
+
     wall_seconds = float(record.wall_seconds) if record is not None else 0.0
-    stop_reason = _extract_stop_reason(runs)
+    stop_reason = select_stop_reason(runs)
 
     return TrialMetrics(
         llm_calls=llm_calls,
@@ -133,9 +188,13 @@ def extract_metrics_from_data(
         output_tokens=output_tokens,
         total_tokens=total_tokens,
         cache_read_tokens=cache_read_tokens,
+        lead_input_tokens=lead_input_tokens,
         llm_latency_ms=llm_latency_ms,
         wall_seconds=wall_seconds,
         stop_reason=stop_reason,
+        lead_agent_tokens=lead_agent_tokens,
+        subagent_tokens=subagent_tokens,
+        middleware_tokens=middleware_tokens,
     )
 
 

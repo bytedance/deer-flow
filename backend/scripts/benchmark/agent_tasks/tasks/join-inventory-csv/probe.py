@@ -31,8 +31,9 @@ def check_inventory(ctx: ProbeContext) -> dict[str, Any]:
     expected_by_sku = {row["sku"]: row for row in expected_rows}
     expected_order = [row["sku"] for row in expected_rows]
 
-    output_path = ctx.user_data / "outputs" / "inventory_value.csv"
-    if not output_path.is_file():
+    base = ctx.user_data.resolve()
+    output_path = (base / "outputs" / "inventory_value.csv").resolve()
+    if not output_path.is_relative_to(base) or not output_path.is_file():
         return {
             "passed": False,
             "fields": {
