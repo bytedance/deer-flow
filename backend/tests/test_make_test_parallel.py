@@ -67,7 +67,7 @@ def run_make(project: Path, *args: str, fail_group: str = "", parallel: bool = T
     }
     # Make exports command-line variables to pytest. This copied project must
     # exercise its own defaults, not the outer test runner's shard/job settings.
-    for name in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "TEST_JOBS", "SPLITS", "GROUP", "DURATIONS_FILE"):
+    for name in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "TEST_JOBS", "TEST_SPLIT", "SPLITS", "GROUP", "DURATIONS_FILE"):
         env.pop(name, None)
     return subprocess.run([MAKE, *args], cwd=project, env=env, capture_output=True, text=True, encoding="utf-8", check=False, timeout=30)
 
@@ -112,3 +112,54 @@ def test_make_test_reports_missing_durations(test_project: Path) -> None:
     assert result.returncode != 0
     assert "make test-shard-durations" in result.stdout + result.stderr
     assert not list(test_project.glob("*.started"))
+
+
+def test_file_shards_partition_before_import_and_preserve_filters(test_project: Path, monkeypatch) -> None:
+    # Exercise the real pytest hooks in a tiny checkout, including an unseen file.
+    scripts = test_project / "scripts"
+    scripts.mkdir()
+    shutil.copyfile(BACKEND_ROOT / "scripts/pytest_file_shards.py", scripts / "pytest_file_shards.py")
+    (test_project / "bin/uv").write_text('#!/bin/sh\nshift 2\nexec "$TEST_WORKER_PYTHON" -m pytest -p pytest_split.plugin "$@"\n', encoding="utf-8")
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    (test_project / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    tests = test_project / "tests"
+    (tests / "nested").mkdir(parents=True)
+    (tests / "blocking_io").mkdir()
+    (tests / "blocking_io/test_excluded.py").write_text("raise AssertionError('blocking I/O imported')", encoding="utf-8")
+    for name in ("test_a", "test_b", "test_c", "nested/new_test"):
+        (tests / f"{name}.py").write_text(
+            """from pathlib import Path
+import pytest
+
+Path(Path(__file__).stem + ".imported").touch()
+
+def test_one():
+    Path(Path(__file__).stem + ".ran").touch()
+
+@pytest.mark.live
+def test_live():
+    assert False
+""",
+            encoding="utf-8",
+        )
+
+    # A weighs 11 across two cases. The unseen file gets the median (8).
+    timings = {"tests/test_a.py::one": 6, "tests/test_a.py::two": 5, "tests/test_b.py::one": 8, "tests/test_c.py::one": 4, "tests/gone.py::old": 99}
+    baseline = json.dumps(timings)
+    (test_project / "custom.json").write_text(baseline, encoding="utf-8")
+    for group, expected in enumerate(({"test_a", "test_c"}, {"test_b", "new_test"}), start=1):
+        result = run_make(test_project, "test-shard", "TEST_SPLIT=files", "SPLITS=2", f"GROUP={group}", "DURATIONS_FILE=custom.json")
+        assert result.returncode == 0, result.stdout + result.stderr
+        for suffix in ("imported", "ran"):
+            markers = list(test_project.glob(f"*.{suffix}"))
+            assert {path.stem for path in markers} == expected
+            for path in markers:
+                path.unlink()
+    assert (test_project / "custom.json").read_text(encoding="utf-8") == baseline
+
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--splits 2 --group 1")
+    result = run_make(test_project, "test-shard", "TEST_SPLIT=files", "SPLITS=2", "GROUP=1")
+    assert result.returncode != 0
+    assert "cannot be split again" in result.stderr
+    assert not list(test_project.glob("*.imported"))

@@ -433,6 +433,14 @@ setup also verifies SSL and SQLite imports before launching fixture gateways.
 Backend `make test` runs eight duration-balanced shards concurrently (matching CI) and reports
 failure if any shard fails. Use `make test TEST_JOBS=1` to run the shards sequentially.
 It excludes live external-API, blocking-I/O and bundled-extension coverage.
+
+To try assigning whole files before collection, run `make test TEST_SPLIT=files`
+from `backend/` or enable **Assign whole files before pytest collection** in a manual
+**Unit Tests** workflow run. Each worker uses the same read-only `.test_durations`
+baseline and estimates new files at the median measured file duration. Compare
+the slowest shard and the full set of outcomes on the same commit. Push and PR
+runs continue to balance individual cases.
+
 Run `cd backend && make test-blocking-io` for strict blocking-I/O checks.
 Maintainers can run the real `DeerFlowClient` suite with `cd backend && make test-live`.
 This command requires a valid root `config.yaml` and API credentials.
