@@ -40,6 +40,7 @@ from deerflow.config.app_config import AppConfig
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.models import create_chat_model
+from deerflow.runtime.runs.schemas import stop_reason_priority
 from deerflow.runtime.runs.stream_cleanup import close_agent_stream
 from deerflow.runtime.user_context import DEFAULT_USER_ID
 from deerflow.skills.types import Skill
@@ -56,6 +57,7 @@ from deerflow.subagents.report_contract import (
     build_report_contract_section,
     render_acceptance_criteria_block,
 )
+from deerflow.subagents.status_contract import SUBAGENT_STOP_REASON_VALUES, SubagentStopReasonValue
 from deerflow.subagents.step_events import capture_new_step_messages
 from deerflow.subagents.token_collector import SubagentTokenCollector
 from deerflow.subagents.turn_budget import find_jumping_hooks, resolve_recursion_limit
@@ -1144,14 +1146,7 @@ class SubagentExecutor:
         # build the prompt. Runtime skill activation middleware receives
         # this exact set so a subagent cannot activate an undisclosed skill.
         self._available_skill_names: set[str] = set()
-        # Guard middlewares that expose ``consume_stop_reason`` (currently
-        # ``TokenBudgetMiddleware``, ``LoopDetectionMiddleware`` and
-        # ``ModelLengthFinishReasonMiddleware``), captured in ``_create_agent``
-        # so ``_aexecute`` can read each after the run and surface whichever
-        # cap fired (token_capped / loop_capped / model_length_capped / ...) to the lead
-        # (#3875 Phase 2). Collected as a list — every guard must be checked,
-        # not just the first — because the v2 contract advertises more than one
-        # cap reason.
+        # Guard reason caches to drain alongside the stop reason in runtime context.
         self._stop_reason_middlewares: list[Any] = []
         self._return_direct_tools: set[str] = set()
         # The one skill-authorization context for this execution, resolved
@@ -1355,13 +1350,7 @@ class SubagentExecutor:
             state_schema = get_thread_state_schema("delta")
             middlewares = normalize_middleware_state_schemas(middlewares, "delta")
 
-        # Collect every guard middleware that exposes ``consume_stop_reason``
-        # (TokenBudgetMiddleware, LoopDetectionMiddleware,
-        # ModelLengthFinishReasonMiddleware) so _aexecute can read
-        # each after the run and surface whichever cap fired. Duck-typed
-        # (``hasattr``) so this file needs no import of the middleware classes;
-        # a list (not ``next(...)``) so every guard is checked and a later one
-        # is picked up automatically.
+        # Collect the guards whose cached stop reasons must be drained after the run.
         self._stop_reason_middlewares = [m for m in middlewares if hasattr(m, "consume_stop_reason")]
         self._recursion_limit = self._resolve_recursion_limit(middlewares)
 
@@ -1518,26 +1507,22 @@ class SubagentExecutor:
         self.assembly_descriptor = descriptor
         notify_agent_assembled(descriptor, extensions)
 
-    def _consume_guard_stop_reason(self) -> str | None:
-        """Pop and return the guard-cap stop reason set during the last run.
+    def _consume_guard_stop_reason(self, context: dict[str, Any] | None) -> SubagentStopReasonValue | None:
+        """Return the highest-priority reportable reason and drain every guard cache.
 
-        Checks every guard middleware that exposes ``consume_stop_reason``
-        (collected in :meth:`_create_agent`) and returns the first non-``None``
-        reason — ``"token_capped"`` when the token-budget hard stop fired,
-        ``"loop_capped"`` when loop detection forced a stop,
-        ``"model_length_capped"`` when the provider cut the response at its
-        output limit, ``"model_stream_interrupted"`` when a streamed tool-call
-        reply ended unfinished, otherwise ``None``.
-        Each guard's cap does not raise (the run still completes with a final
-        answer), so this is how the executor learns a completion was actually
-        capped. Typically at most one guard fires per run, but checking all of
-        them keeps the contract's full cap vocabulary reachable.
+        The context carries the first stamp at its priority and includes guards
+        without a cache, such as the safety guard. It wins ties with cached
+        reasons. Ties between cached reasons keep the first one encountered.
         """
+        stamped = context.get("stop_reason") if context is not None else None
+        selected = stamped if stamped in SUBAGENT_STOP_REASON_VALUES else None
+        selected_priority = stop_reason_priority(selected)
         for mw in self._stop_reason_middlewares:
             reason = mw.consume_stop_reason(self.run_id)
-            if reason is not None:
-                return reason
-        return None
+            if reason in SUBAGENT_STOP_REASON_VALUES and (priority := stop_reason_priority(reason)) > selected_priority:
+                selected = reason
+                selected_priority = priority
+        return selected
 
     async def _load_skills(self) -> list[Skill]:
         """Load enabled skill metadata based on config.skills."""
@@ -2223,15 +2208,7 @@ class SubagentExecutor:
                         tool_receipts=terminal_receipts(),
                     )
                     return result
-                # A guard hard-stop (token budget or loop detection) does not raise
-                # — it strips tool_calls so the run completes with a final answer.
-                # ``consume_stop_reason`` on each guard tells us whether that
-                # happened so we can mark the completed result with the cap reason
-                # (token_capped / loop_capped) for the lead (#3875 Phase 2). It
-                # pops the reason, so keep it on the branch that consumes it — a
-                # fallback carries no tool_calls, so no guard hard-stop can have
-                # co-occurred on the FAILED branch anyway.
-                stop_reason = self._consume_guard_stop_reason()
+                stop_reason = self._consume_guard_stop_reason(execution_context)
                 result.try_set_terminal(
                     SubagentStatus.COMPLETED,
                     result=final_result,
@@ -2261,7 +2238,7 @@ class SubagentExecutor:
             max_turns = self.config.max_turns
             logger.warning(f"[trace={self.trace_id}] Subagent {self.config.name} reached max_turns={max_turns} (GraphRecursionError); recovering partial result")
             records = collector.snapshot_records() if collector is not None else None
-            stop_reason = self._consume_guard_stop_reason() or "turn_capped"
+            stop_reason = self._consume_guard_stop_reason(execution_context) or "turn_capped"
 
             # A handled LLM provider failure (#4042) carries non-empty
             # user-facing text on its terminal ``AIMessage`` just like genuine

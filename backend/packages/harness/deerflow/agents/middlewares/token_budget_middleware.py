@@ -60,6 +60,7 @@ from deerflow.agents.middlewares._bounded_dict import BoundedDict
 from deerflow.agents.middlewares.model_response import is_empty_stop_response, last_ai_message
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
 from deerflow.config.token_budget_config import TokenBudgetConfig
+from deerflow.runtime.runs.schemas import should_stamp_stop_reason
 
 logger = logging.getLogger(__name__)
 
@@ -373,7 +374,7 @@ class TokenBudgetMiddleware(AgentMiddleware[AgentState]):
                 # Also write to runtime.context so the lead worker can read it
                 # without needing a reference to this middleware instance (#4176).
                 ctx = getattr(runtime, "context", None)
-                if isinstance(ctx, dict):
+                if should_stamp_stop_reason(ctx, "token_capped"):
                     ctx["stop_reason"] = "token_capped"
                 stop_text = _BUDGET_EXCEEDED_MSG.format(reason=trigger_reason, used=trigger_used, budget=trigger_budget)
                 completed_call_ids = pending.completed_call_ids if confirmed and pending is not None else frozenset()

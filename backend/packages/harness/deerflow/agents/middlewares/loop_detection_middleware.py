@@ -96,6 +96,7 @@ from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.agents.middlewares.tool_transform_meta import tool_content_fingerprint, tool_result_source_digest
 from deerflow.runtime.events.catalog import MIDDLEWARE_LOOP_DETECTION_TAG
+from deerflow.runtime.runs.schemas import should_stamp_stop_reason
 
 if TYPE_CHECKING:
     from deerflow.config.loop_detection_config import LoopDetectionConfig
@@ -918,7 +919,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             # Also write to runtime.context so the lead worker can read it
             # without needing a reference to this middleware instance (#4176).
             ctx = getattr(runtime, "context", None)
-            if isinstance(ctx, dict):
+            if should_stamp_stop_reason(ctx, "loop_capped"):
                 ctx["stop_reason"] = "loop_capped"
             # Strip tool calls from every provider surface of the last
             # AIMessage (structured, raw, and content blocks) to force text
