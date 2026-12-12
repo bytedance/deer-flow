@@ -14,7 +14,7 @@ from __future__ import annotations
 import copy
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -51,10 +51,52 @@ PINS: dict[str, Any] = {
     "title": {"enabled": False},
 }
 
-# Environment variables a trial process sets for itself. Every other variable
-# with one of these prefixes is removed, so the developer's shell cannot point
-# a trial at their own config, home or memory.
-_ISOLATED_PREFIXES = ("DEER_FLOW_", "DEERFLOW_", "DEERMEM_")
+# The host variables a trial process inherits. Everything else is dropped, so a
+# variable DeerFlow starts reading later (tracing, deployment, auth, dotenv
+# switches) cannot reach a trial unless it is added here. The process also gets
+# every ``$NAME`` its merged config references (``env_references``) and the
+# variables ``isolated_env`` sets itself.
+INHERITED_ENV: frozenset[str] = frozenset(
+    {
+        # Executables, and what Python needs to start.
+        "PATH",
+        "VIRTUAL_ENV",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        # Locale.
+        "LANG",
+        "LANGUAGE",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_COLLATE",
+        "LC_MESSAGES",
+        "LC_NUMERIC",
+        "LC_TIME",
+        # Temporary files.
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        # Proxies and CA bundles, for live provider calls behind a proxy.
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        # uv, when a trial command goes through it.
+        "UV_CACHE_DIR",
+        "UV_PYTHON",
+        "UV_PROJECT_ENVIRONMENT",
+    }
+)
 
 
 def deep_merge(base: Mapping[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
@@ -90,11 +132,42 @@ def trial_context(task: TaskSpec, arm: ArmSpec) -> dict[str, Any]:
 
 
 def trial_budget(spec: ExperimentSpec, task: TaskSpec) -> Budget:
+    """The experiment's budget, or the task's.
+
+    ``run`` enforces only ``wall_seconds``. ``max_tokens`` is recorded and not
+    enforced during the run in this batch: the grader marks an over-budget
+    trial as ``budget`` afterwards. A live cap comes with the spend cap.
+    """
     return spec.budget or task.budget
 
 
 def is_scripted(model: Mapping[str, Any]) -> bool:
     return model.get("use") == SCRIPTED_MODEL_USE
+
+
+def merged_models(spec: ExperimentSpec, tasks: list[TaskSpec]) -> list[tuple[str, str, int, dict[str, Any]]]:
+    """``(task_id, arm, index, model)`` for every model block of every trial config.
+
+    A task or arm patch may replace ``models``, so ``spec.model`` alone does not
+    say which models a trial can call.
+    """
+    found = []
+    for task in tasks:
+        for arm, arm_spec in spec.arms.items():
+            for index, model in enumerate(trial_config(spec, task, arm_spec, Path("home")).get("models") or []):
+                found.append((task.id, arm, index, dict(model) if isinstance(model, Mapping) else {"use": model}))
+    return found
+
+
+def env_references(value: Any) -> set[str]:
+    """Names of the ``$NAME`` values in a config, which ``AppConfig`` reads from the environment."""
+    if isinstance(value, str):
+        return {value[1:]} if value.startswith("$") and len(value) > 1 else set()
+    if isinstance(value, Mapping):
+        return set().union(*(env_references(item) for item in value.values())) if value else set()
+    if isinstance(value, list):
+        return set().union(*(env_references(item) for item in value)) if value else set()
+    return set()
 
 
 def model_identity(model: Mapping[str, Any]) -> dict[str, Any]:
@@ -120,13 +193,16 @@ def prepare_home(home: Path, config: Mapping[str, Any]) -> dict[str, Path]:
     return paths
 
 
-def isolated_env(paths: Mapping[str, Path], *, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+def isolated_env(paths: Mapping[str, Path], *, references: Iterable[str] = (), extra: Mapping[str, str] | None = None) -> dict[str, str]:
     """The environment of a trial process whose home was written by ``prepare_home``.
 
-    ``HOME`` points into the trial too, so a library default below ``~`` (such
-    as ``~/.deermem``) cannot reach the developer's files.
+    Built from ``INHERITED_ENV`` and the ``references`` of the trial config
+    (``env_references``), never by stripping the host environment. ``HOME``
+    points into the trial too, so a library default below ``~`` (such as
+    ``~/.deermem``) cannot reach the developer's files.
     """
-    env = {key: value for key, value in os.environ.items() if not key.startswith(_ISOLATED_PREFIXES)}
+    allowed = INHERITED_ENV | set(references)
+    env = {key: value for key, value in os.environ.items() if key in allowed}
     home = paths["home"]
     env.update(
         {
@@ -137,7 +213,7 @@ def isolated_env(paths: Mapping[str, Path], *, extra: Mapping[str, str] | None =
             "DEER_FLOW_EXTENSIONS_CONFIG_PATH": str(paths["extensions"]),
             "DEER_FLOW_ENV_FILE": str(paths["env_file"]),
             "DEERMEM_DATA_DIR": str(paths["deermem"]),
-            "PYTHONPATH": os.pathsep.join([str(BACKEND_DIR), *([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])]),
+            "PYTHONPATH": str(BACKEND_DIR),
             "PYTHONUNBUFFERED": "1",
         }
     )

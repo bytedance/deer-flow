@@ -26,10 +26,14 @@ from pathlib import Path
 from typing import Any
 
 from .bundle import ARM_FILE, EXPERIMENT_FILE, ArmRecord, ExperimentRecord, arm_dir, write_json
-from .config import BACKEND_DIR, model_identity, trial_config, trial_context
+from .config import BACKEND_DIR, merged_models, model_identity, trial_config, trial_context
 from .spec import ExperimentSpec, TaskSpec
 
 # Descriptor fields that are reported but are not part of the fingerprint.
+BY_TASK_FILE = "by_task.json"
+# Key names of model-block values that must be environment references.
+_SECRET_KEY_PARTS = ("key", "token", "secret", "password")
+
 _UNFINGERPRINTED = frozenset({"build", "requested_model"})
 # List fields whose entries are compared by name.
 _NAMED_LISTS = ("tools", "middlewares")
@@ -38,6 +42,38 @@ _ORDERED_LISTS = ("middlewares",)
 
 class PlanRefused(ValueError):
     """The experiment cannot run as written. The message says why."""
+
+
+def literal_secrets(value: Any, path: str = "") -> list[str]:
+    """Paths of string values under a secret-like key that are not ``$NAME`` references.
+
+    Only strings are checked: a literal credential is always a string, and
+    numeric fields such as ``max_tokens`` share the key words.
+    """
+    found: list[str] = []
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            where = f"{path}.{key}" if path else str(key)
+            if isinstance(item, str) and item and not item.startswith("$") and any(part in str(key).lower() for part in _SECRET_KEY_PARTS):
+                found.append(where)
+            else:
+                found += literal_secrets(item, where)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found += literal_secrets(item, f"{path}[{index}]")
+    return found
+
+
+def check_credentials(spec: ExperimentSpec, tasks: list[TaskSpec]) -> None:
+    """Refuse literal credentials: ``experiment.json`` and every trial's ``config.yaml`` are written to disk."""
+    found = [f"model.{path}" for path in literal_secrets(spec.model)]
+    # The models each trial really gets, after the task and arm patches.
+    found += [f"tasks.{task_id}.arms.{arm}.models[{index}].{path}" for task_id, arm, index, model in merged_models(spec, tasks) for path in literal_secrets(model)]
+    found += [f"arms.{arm}.config.{path}" for arm, arm_spec in spec.arms.items() for path in literal_secrets(arm_spec.config)]
+    found += [f"tasks.{task.id}.config.{path}" for task in tasks for path in literal_secrets(task.config)]
+    found = list(dict.fromkeys(found))
+    if found:
+        raise PlanRefused(f"credentials must be environment references such as $OPENAI_API_KEY, not literal values: {', '.join(found)}")
 
 
 def check_supported(tasks: list[TaskSpec]) -> None:
@@ -53,7 +89,11 @@ def check_supported(tasks: list[TaskSpec]) -> None:
 
 
 def _leaf_paths(value: Any, prefix: str = "") -> dict[str, Any]:
-    if isinstance(value, Mapping) and value:
+    """Dotted paths of the leaves of a patch. Lists and empty dicts below the top are leaves."""
+    if isinstance(value, Mapping):
+        if not value:
+            # An empty top-level patch sets nothing; an empty dict below it replaces a value.
+            return {prefix: value} if prefix else {}
         leaves: dict[str, Any] = {}
         for key, item in value.items():
             leaves.update(_leaf_paths(item, f"{prefix}.{key}" if prefix else str(key)))
@@ -62,7 +102,11 @@ def _leaf_paths(value: Any, prefix: str = "") -> dict[str, Any]:
 
 
 def patch_difference(spec: ExperimentSpec) -> list[str]:
-    """Config and context paths at which the two arms' patches differ."""
+    """Config and context paths at which the two arms' patches differ.
+
+    Config paths are bare (``tool_search.enabled``) and context paths carry a
+    ``context.`` prefix (``context.subagent_enabled``).
+    """
     control, treatment = spec.arms["control"], spec.arms["treatment"]
     differing = []
     for section in ("config", "context"):
@@ -76,19 +120,39 @@ _MISSING = object()
 
 
 def check_lever(spec: ExperimentSpec) -> None:
-    """The arms must differ at the declared lever and nowhere else."""
+    """The arms must differ at the declared lever and nowhere else.
+
+    A lever names a config path (``tool_search.enabled``) or a run context key
+    (``subagent_enabled`` or ``context.subagent_enabled``). A path counts as the
+    lever only when it is the lever or lies below it: a patch that replaces a
+    parent (a whole list, or a mapping set to ``None``) changes the lever's
+    siblings too, so it is a stray difference. The lever must change in one
+    place, config or context, not in both.
+    """
     lever = spec.declared_lever
-    differing = patch_difference(spec)
+    key = lever.removeprefix("context.")
+    if not key or lever == "context" or key.startswith(".") or key.endswith("."):
+        raise PlanRefused(f"the declared lever {lever!r} does not name one config path or context key")
+    context_only = lever.startswith("context.")
 
     def under_lever(path: str) -> bool:
-        bare = path.removeprefix("context.")
-        return lever in (path, bare) or path.startswith(lever + ".") or bare.startswith(lever + ".") or lever.startswith(path + ".")
+        if path.startswith("context."):
+            bare = path.removeprefix("context.")
+        elif context_only:
+            return False
+        else:
+            bare = path
+        return bare == key or bare.startswith(key + ".")
 
-    stray = [path for path in differing if path and not under_lever(path)]
+    differing = patch_difference(spec)
+    stray = [path for path in differing if not under_lever(path)]
     if stray:
         raise PlanRefused(f"the arms differ outside the declared lever {lever!r}: {', '.join(stray)}")
-    if not any(under_lever(path) for path in differing):
+    if not differing:
         raise PlanRefused(f"the arms' patches do not differ at the declared lever {lever!r}")
+    sections = {"context" if path.startswith("context.") else "config" for path in differing}
+    if len(sections) > 1:
+        raise PlanRefused(f"the declared lever {lever!r} differs in both config and run context: {', '.join(differing)}; change it in one place")
 
 
 def descriptor_diff(left: Mapping[str, Any], right: Mapping[str, Any]) -> list[str]:
@@ -135,31 +199,47 @@ def task_digest(task: TaskSpec) -> str:
     return digest.hexdigest()
 
 
-def _git(*args: str) -> bytes | None:
+def _git(root: Path, *args: str) -> bytes | None:
     try:
-        result = subprocess.run(["git", *args], cwd=BACKEND_DIR, capture_output=True, timeout=30)
+        result = subprocess.run(["git", *args], cwd=root, capture_output=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return result.stdout if result.returncode == 0 else None
 
 
-def git_provenance() -> tuple[str | None, str | None]:
-    head = _git("rev-parse", "HEAD")
-    diff = _git("diff", "HEAD")
-    return (head.decode().strip() if head else None, hashlib.sha256(diff).hexdigest() if diff is not None else None)
+def git_provenance(root: Path = BACKEND_DIR) -> tuple[str | None, str | None]:
+    """``HEAD`` and a hash of every local change below ``root``.
+
+    The hash covers ``git diff HEAD`` and the path and content hash of each
+    untracked, non-ignored file, so a tree with new uncommitted modules never
+    hashes like a clean one.
+    """
+    head = _git(root, "rev-parse", "HEAD")
+    diff = _git(root, "diff", "HEAD")
+    untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", ".")
+    if diff is None or untracked is None:
+        return (head.decode().strip() if head else None, None)
+    digest = hashlib.sha256(diff)
+    for name in sorted(item for item in untracked.decode("utf-8", "surrogateescape").split("\0") if item):
+        path = root / name
+        content = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "-"
+        digest.update(f"\0untracked\0{name}\0{content}".encode("utf-8", "surrogateescape"))
+    return (head.decode().strip() if head else None, digest.hexdigest())
 
 
 def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None = None) -> ExperimentRecord:
     """Assemble each arm for each task in its own process and compare the arms.
 
     Writes ``experiment.json`` and one ``arms/<arm>/arm.json`` when ``out`` is
-    given. The arm record holds the assembly of the first task; when a task's
-    own patch makes an arm assemble differently, ``arms/<arm>/by_task.json``
-    lists the fingerprint per task.
+    given. The arm record holds the assembly of the first task. A task's own
+    patch can make an arm assemble differently, so ``arms/<arm>/by_task.json``
+    lists the fingerprint of every task, and each trial is checked against the
+    fingerprint of its own task.
     """
     started_at = datetime.now(UTC).isoformat()
     if not tasks:
         raise PlanRefused("the experiment selects no tasks")
+    check_credentials(spec, tasks)
     check_supported(tasks)
     check_lever(spec)
 
@@ -208,6 +288,5 @@ def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | 
                 arm_dir(out, arm) / ARM_FILE,
                 ArmRecord(arm=arm, config_patch=arm_spec.config, context=arm_spec.context, fingerprint=by_task[first]["fingerprint"], descriptor=by_task[first]["descriptor"]),
             )
-            if len({item["fingerprint"] for item in by_task.values()}) > 1:
-                write_json(arm_dir(out, arm) / "by_task.json", {task_id: item["fingerprint"] for task_id, item in by_task.items()})
+            write_json(arm_dir(out, arm) / BY_TASK_FILE, {task_id: item["fingerprint"] for task_id, item in by_task.items()})
     return record
