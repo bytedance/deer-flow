@@ -1194,7 +1194,7 @@ class SubagentExecutor:
         """Create the agent instance.
 
         ``deferred_setup`` (assembled in ``_build_initial_state``) carries the
-        deferred MCP tool names + catalog hash so the subagent gets the same
+        deferred tool names + catalog hash so the subagent gets the same
         DeferredToolFilterMiddleware the lead agent has. ``None`` is a no-op.
 
         Async because the middleware-declared-tool decision below calls the
@@ -1698,7 +1698,7 @@ class SubagentExecutor:
 
         # Assemble deferred tool_search after the subagent's name allow/deny and
         # authorization filters, mirroring the lead path so subagents stop
-        # binding full MCP schemas.
+        # binding full deferred schemas upfront.
         # The generated tool_search helper is intentionally not subject to the
         # subagent's name-level allow/deny (config.tools / disallowed_tools):
         # its catalog is built from that already-filtered list. The catalog remains
@@ -1760,7 +1760,7 @@ class SubagentExecutor:
                 )
             if skills_section:
                 system_parts.append(skills_section)
-        # Name the deferred MCP tools in the prompt; their schemas stay withheld
+        # Name the deferred tools in the prompt; their schemas stay withheld
         # until tool_search promotes them. Empty set -> "" -> appends nothing.
         deferred_section = get_deferred_tools_prompt_section(deferred_names=deferred_setup.deferred_names)
         if deferred_section:

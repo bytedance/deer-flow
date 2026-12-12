@@ -1825,6 +1825,67 @@ class TestEnsureAgent:
         assert mock_build_middlewares.call_args.kwargs["memory_enabled"] is expected_memory_enabled
         assert mock_apply_prompt.call_args.kwargs["memory_enabled"] is expected_memory_enabled
 
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_deferred_plugin_tools_in_embedded_graph(self, client, monkeypatch, tmp_path, enabled):
+        from deerflow_extension_api import ModelTool, PluginContribution
+        from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+
+        from deerflow.config.app_config import AppConfig
+        from deerflow.config.sandbox_config import SandboxConfig
+        from deerflow.extensions import bind_agent_build_extensions
+        from deerflow.extensions.plugin_tools import plugin_tool_name
+        from deerflow.extensions.registry import ExtensionRegistry
+
+        calls = []
+
+        async def read(payload, context):
+            calls.append(context.principal.user_id)
+            return "report"
+
+        name = plugin_tool_name("reports", "read")
+        registry = ExtensionRegistry()
+        declaration = ModelTool("read", "Read a report", {"type": "object", "properties": {}}, read, deferred=True)
+        with registry.attributed_to("test"):
+            registry.plugin(PluginContribution(namespace="reports", title="Reports", enabled=True, tools=(declaration,)))
+
+        app_config = AppConfig(
+            models=[{"name": "offline", "use": "langchain_openai:ChatOpenAI", "model": "offline"}],
+            tools=[],
+            sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        )
+        app_config.tool_search.enabled = enabled
+        app_config.memory.enabled = False
+        client._app_config = app_config
+        monkeypatch.setattr("deerflow.config.app_config._app_config", app_config)
+        monkeypatch.setattr("deerflow.config.app_config._app_config_is_custom", True)
+        monkeypatch.setattr("deerflow.config.paths._paths", Paths(tmp_path))
+        bound_names = []
+
+        class RecordingModel(GenericFakeChatModel):
+            def bind_tools(self, tools, **kwargs):
+                bound_names.append({tool.name for tool in tools})
+                return self
+
+        messages = [
+            AIMessage(content="", tool_calls=[{"name": name, "args": {}, "id": "read"}]),
+            AIMessage(content="Done"),
+        ]
+        if enabled:
+            messages.insert(0, AIMessage(content="", tool_calls=[{"name": "tool_search", "args": {"query": f"select:{name}"}, "id": "discover"}]))
+
+        with (
+            bind_agent_build_extensions(registry.build()),
+            patch("deerflow.client.create_chat_model", return_value=RecordingModel(messages=iter(messages), disable_streaming=True)),
+            patch.object(ExtensionsConfig, "from_file", return_value=ExtensionsConfig()),
+            patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
+        ):
+            assert client.chat("Read a report", thread_id="deferred-plugin", user_id="reader") == "Done"
+
+        assert calls == ["reader"]
+        assert ("tool_search" in bound_names[0]) is enabled
+        assert (name in bound_names[0]) is not enabled
+        assert all(name in names for names in bound_names[1:])
+
     @pytest.mark.parametrize(("tool_names", "expected"), [(["read_file", "write_file", "bash"], True), (["read_file", "write_file"], False)])
     def test_tells_the_prompt_whether_bash_is_bound(self, client, tool_names, expected):
         config = client._get_runnable_config("t1")

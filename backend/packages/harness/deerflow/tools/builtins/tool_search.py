@@ -12,8 +12,8 @@ Contains:
 The agent sees deferred tool names in <available-deferred-tools> but cannot
 call them until it fetches their full schema via the tool_search tool. The
 deferred set rides on a build-time closure and promotion lives in per-thread
-graph state — there is no ContextVar. Source-agnostic: a tool is "deferred"
-when it carries the ``deerflow_mcp`` metadata tag.
+graph state. When enabled, discovery covers MCP tools and extension plugin
+tools that declare ``deferred=True``.
 """
 
 import hashlib
@@ -35,6 +35,7 @@ from langchain_core.utils.function_calling import convert_to_openai_function
 from langgraph.types import Command
 
 from deerflow.tools.mcp_metadata import get_mcp_routing, get_mcp_source, is_mcp_tool
+from deerflow.tools.tool_provenance import get_plugin_source, is_deferred_plugin_tool
 
 if TYPE_CHECKING:
     from langchain.agents.middleware import AgentMiddleware
@@ -93,9 +94,12 @@ def _catalog_searchable(t: BaseTool) -> str:
             # Names and source labels are external data; keep diagnostics bounded
             # even when the name itself is the oversized field.
             tool_label = repr(t.name[:128]) + (" (truncated)" if len(t.name) > 128 else "")
-            source = get_mcp_source(t)
-            server_name = source["server_name"][:128] if source else None
-            logger.warning("Deferred tool regex field limit: tool=%s field=%s length=%d limit=%d server=%r", tool_label, field, len(value), MAX_REGEX_FIELD_CHARS, server_name)
+            source_label = None
+            if is_mcp_tool(t) and (mcp := get_mcp_source(t)):
+                source_label = f"mcp:{mcp['server_name'][:128]}"
+            elif is_deferred_plugin_tool(t) and (plugin := get_plugin_source(t)):
+                source_label = f"plugin:{plugin['namespace'][:128]}"
+            logger.warning("Deferred tool regex field limit: tool=%s field=%s length=%d limit=%d source=%r", tool_label, field, len(value), MAX_REGEX_FIELD_CHARS, source_label)
             raise ToolSearchLimitError(
                 f"Tool {tool_label} {field} has {len(value)} characters, exceeding the {MAX_REGEX_FIELD_CHARS}-character regex search budget.",
                 retry_hint="Use keywords: for literal search or select: with exact tool names from <available-deferred-tools>.",
@@ -214,9 +218,8 @@ class DeferredToolSetup:
 
     The three fields move as a unit, so callers branch on ``tool_search_tool``:
 
-    - **Empty** ``(None, frozenset(), None)``: deferral is disabled, or no MCP
-      tool is present in the candidate list. Nothing is deferred — bind tools
-      as-is.
+    - **Empty** ``(None, frozenset(), None)``: deferral is disabled or no
+      candidate qualifies for deferral. Bind the candidate tools as-is.
     - **Populated**: ``tool_search_tool`` is appended to the agent's tools,
       ``deferred_names`` are withheld from the model until promoted, and
       ``catalog_hash`` scopes those promotions in graph state.
@@ -275,25 +278,23 @@ def build_tool_search_tool(catalog: DeferredToolCatalog) -> BaseTool:
     return tool_search
 
 
+def is_deferrable_tool(tool: BaseTool) -> bool:
+    """Check whether a tool participates in deferred schema discovery."""
+    return is_mcp_tool(tool) or is_deferred_plugin_tool(tool)
+
+
 def build_deferred_tool_setup(candidate_tools: list[BaseTool], *, enabled: bool) -> DeferredToolSetup:
     """Build deferred-tool setup from one agent build's candidate tools.
 
-    Lead agents and subagents pass their authorized tool list. Skill
-    `allowed-tools` declarations are compatibility metadata and never filter
-    this assembly; agent assembly/execution authorization owns the ceiling.
-    The downstream deferred-schema middleware still hides unpromoted MCP
-    schemas in either case.
-
-    Returns an empty setup (see :class:`DeferredToolSetup`) in two distinct
-    cases: deferral is disabled, or it is enabled but no MCP tool survived
-    the caller's build-time selection.
+    Callers pass their authorized tools. The deferred-schema middleware hides
+    unpromoted schemas. The setup is empty when deferral is disabled or none
+    of the authorized tools qualifies for deferral.
     """
     if not enabled:
         # Deferral disabled: defer nothing; the model binds every tool as before.
         return DeferredToolSetup(None, frozenset(), None)
-    deferred = [t for t in candidate_tools if is_mcp_tool(t)]
+    deferred = [t for t in candidate_tools if is_deferrable_tool(t)]
     if not deferred:
-        # Enabled, but no MCP tool to defer: same empty result, different reason.
         return DeferredToolSetup(None, frozenset(), None)
     catalog = DeferredToolCatalog(tuple(deferred))
     return DeferredToolSetup(build_tool_search_tool(catalog), catalog.names, catalog.hash)
@@ -302,8 +303,8 @@ def build_deferred_tool_setup(candidate_tools: list[BaseTool], *, enabled: bool)
 def assemble_deferred_tools(candidate_tools: list[BaseTool], *, enabled: bool) -> tuple[list[BaseTool], DeferredToolSetup]:
     """Build the final tool list and deferred setup from candidate tools.
 
-    Fail closed on deferral assembly itself: if tool_search is enabled and MCP
-    candidates exist but no deferred set was recovered, raise rather than silently
+    Fail closed on deferral assembly itself: if tool_search is enabled and
+    deferrable candidates exist but no deferred set was recovered, raise rather than silently
     binding their full schemas to the model. Agent authorization (provider
     filtering plus runtime Guardrails) owns the permission ceiling; skill
     `allowed-tools` is compatibility metadata and does not participate.
@@ -312,8 +313,8 @@ def assemble_deferred_tools(candidate_tools: list[BaseTool], *, enabled: bool) -
     all get the same fail-closed guarantee from one place.
     """
     deferred_setup = build_deferred_tool_setup(candidate_tools, enabled=enabled)
-    if enabled and not deferred_setup.deferred_names and any(is_mcp_tool(t) for t in candidate_tools):
-        raise RuntimeError("tool_search enabled and MCP candidates exist, but no deferred set was recovered - refusing to bind MCP schemas (fail-closed).")
+    if enabled and not deferred_setup.deferred_names and any(is_deferrable_tool(t) for t in candidate_tools):
+        raise RuntimeError("tool_search is enabled and deferrable candidates exist, but no deferred set was recovered (fail-closed).")
     final_tools = list(candidate_tools)
     if deferred_setup.tool_search_tool:
         final_tools.append(deferred_setup.tool_search_tool)
@@ -386,9 +387,8 @@ def get_deferred_tools_prompt_section(*, deferred_names: frozenset[str] = frozen
 
     Lists only names so the agent knows what exists and can use tool_search to
     load them. Returns empty string when there are no deferred tools. The set is
-    computed at agent build time and passed in. Lead-agent sets contain the full
-    configured MCP catalog; subagent sets may already have been narrowed by the
-    subagent's tool configuration and authorization.
+    computed at agent build time from the tools that survive the caller's
+    authorization and tool selection.
 
     Lives here, next to the assembly that produces ``deferred_names``, so every
     agent-build path (lead, embedded client, subagent) renders the section the
@@ -396,9 +396,8 @@ def get_deferred_tools_prompt_section(*, deferred_names: frozenset[str] = frozen
     """
     if not deferred_names:
         return ""
-    # Names come verbatim from external MCP servers; escape so a crafted tool
-    # name cannot close this block and forge a framework tag. Mirrors
-    # get_skill_index_prompt_section.
+    # Escape deferred tool names to keep them inside the framework block.
+    # This mirrors get_skill_index_prompt_section.
     names = "\n".join(html.escape(name, quote=False) for name in sorted(deferred_names))
     return f"<available-deferred-tools>\n{names}\n</available-deferred-tools>"
 

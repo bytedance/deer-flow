@@ -524,7 +524,7 @@ def build_middlewares(
             shared by slash activation, skill-read canonicalization and the
             lead-owned sandbox projection. Its container root must match
             ``app_config.skills.container_path``.
-        deferred_setup: Optional deferred-MCP-tool setup that attaches
+        deferred_setup: Optional deferred-tool setup that attaches
             ``DeferredToolFilterMiddleware`` when ``tool_search`` is enabled.
         mcp_routing_middleware: Compatibility middleware for advisory MCP
             capability metadata; schema selection requires tool_search.
@@ -705,13 +705,12 @@ def build_middlewares(
             )
         )
 
-    # Auto-promote deferred MCP schemas from PR1 routing metadata before the
-    # deferred filter decides which schemas to hide for this model call.
+    # Apply advisory MCP routing before filtering deferred schemas for this call.
     if mcp_routing_middleware is not None:
         middlewares.append(mcp_routing_middleware)
 
     # Hide deferred tool schemas from model binding until tool_search promotes them.
-    # The lead deferred set + catalog hash come from the full build-time MCP
+    # The lead deferred set + catalog hash come from the authorized deferred tool
     # catalog. Skill `allowed-tools` is compatibility metadata only; agent
     # assembly/execution authorization owns the permission ceiling.
     if deferred_setup is not None and deferred_setup.deferred_names:

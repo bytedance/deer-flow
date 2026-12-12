@@ -244,6 +244,38 @@ class TestLeadAgentAssembly:
         assert assembly.effective_model == assembly.descriptor.effective_model
         assert assembly.descriptor.fingerprint
 
+    def test_deferred_plugin_opt_in_changes_the_assembly_fingerprint(self, monkeypatch):
+        from dataclasses import replace
+
+        from deerflow_extension_api import ModelTool, PluginContribution
+
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.extensions import bind_agent_build_extensions
+        from deerflow.extensions.plugin_tools import plugin_tool_name
+        from deerflow.extensions.registry import ExtensionRegistry
+
+        async def read(payload, context):
+            return "report"
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        app_config.tool_search.enabled = True
+        name = plugin_tool_name("reports", "read")
+
+        def assemble(deferred):
+            registry = ExtensionRegistry()
+            declaration = ModelTool("read", "Read reports", {"type": "object", "properties": {}}, read, deferred=deferred)
+            with registry.attributed_to("test"):
+                registry.plugin(PluginContribution(namespace="reports", title="Reports", enabled=True, tools=(declaration,)))
+            with bind_agent_build_extensions(replace(self._extensions_with_an_agent_assembly_observer(), plugins=registry.build().plugins)):
+                return assemble_lead_agent({"configurable": {"thread_id": "plugin-tools"}})
+
+        eager = assemble(False)
+        deferred = assemble(True)
+        section = f"<available-deferred-tools>\n{name}\n</available-deferred-tools>"
+        assert section not in eager.graph["system_prompt"]
+        assert section in deferred.graph["system_prompt"]
+        assert eager.descriptor.fingerprint != deferred.descriptor.fingerprint
+
     def test_descriptor_hashes_the_same_scoped_prompt_passed_to_the_graph(self, monkeypatch):
         from deerflow_extension_api import canonical_hash
 

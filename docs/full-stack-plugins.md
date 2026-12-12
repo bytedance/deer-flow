@@ -61,6 +61,7 @@ the existing positional rollback and source attribution.
   an async handler with a `ToolContext` that additionally carries the thread ID.
   Object schemas must be inline: reference resolution is rejected. Tools enter the
   ordinary host tool assembly, including group filtering and later authorization.
+  See [Deferred tool discovery](#deferred-tool-discovery) to load tool schemas on demand.
 - `SettingsField` describes a non-secret deployment value. There is no online override
   store or settings write API. Browser clients see only `enabled` and explicitly
   listed public fields. Plugin code remains responsible for business authorization.
@@ -69,6 +70,20 @@ Tool names are namespace-derived and collision-checked. Tool inputs are bounded 
 256 KiB, outputs to 64 KiB and execution to 30 seconds. Backend actions accept object
 inputs up to 256 KiB and have a 30-second timeout. Cancellation does not guarantee
 rollback of external effects or already-running worker-thread operations.
+
+### Deferred tool discovery
+
+Declare `ModelTool(..., deferred=True)` to opt into schema discovery with
+`deerflow-extension-api>=0.2.14`. With `tool_search.enabled: true`, the lead
+agent, subagents and embedded client list authorized deferred tools by name.
+The model calls `tool_search` to retrieve a tool's schema and enable calls to
+that tool for the current user turn. The next user turn starts with its schema
+hidden again.
+
+`deferred` is a keyword-only boolean that defaults to `False`. Tools bind
+directly when it is `False` or when `tool_search.enabled` is disabled. Plugin
+enablement, assembly authorization, subagent tool policies and execution-time
+checks still apply.
 
 ### Structured tool artifacts
 

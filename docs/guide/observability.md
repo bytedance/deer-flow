@@ -48,7 +48,7 @@ empty snapshot.
 
 When `tool_progress.enabled` is true, the same run event history also records
 result-quality guard phase changes. It records loop-detection decisions and
-deferred MCP tool promotions for both the lead agent and ordinary task
+deferred tool promotions for both the lead agent and ordinary task
 subagents. Promotion
 events identify deferred-tool names selected by `tool_search`, without copying the search query, routing keywords,
 schemas, arguments, results, or catalog hash into the promotion event itself.
