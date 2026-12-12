@@ -150,19 +150,22 @@ def _match_provider_error(text: str, *, error_type: str = "") -> str | None:
     """Classify provider/transport error evidence conservatively.
 
     Order of trust (after structured ``deerflow_error_fallback`` fields):
-    1. Explicit ``error_type`` or leading exception class name in ``text``.
-    2. Provider HTTP status code immediately preceded by HTTP/status/error-code context.
+    1. When ``error_type`` is present, decide on ``error_type`` alone so a
+       class name or HTTP code inside free-text ``text`` cannot override an
+       explicit non-provider exception class (such as ``ScriptError``).
+    2. When ``error_type`` is absent, match a leading provider/transport
+       exception class name in ``text``.
+    3. When ``error_type`` is absent, match a provider HTTP status code only
+       when paired with explicit HTTP/status/error-code context.
 
-    Bare numbers (e.g. ``expected 500 rows``) and loose words in free text never match.
+    Bare numbers (e.g. ``expected 500 rows``) and loose words never match.
     """
     combined = f"{error_type} {text}".strip()
     if not combined or _NON_BLOCKING_ERROR_PATTERN.search(combined):
         return None
 
     if error_type:
-        flag = _match_exception_name(error_type)
-        if flag is not None:
-            return flag
+        return _match_exception_name(error_type)
 
     if text:
         flag = _match_exception_name(text)
@@ -272,6 +275,13 @@ def _add_flag(flags: list[str], flag: str) -> None:
         flags.append(flag)
 
 
+def _missing_terminal_runs(record: TrialRecord, events: Sequence[Any]) -> list[str]:
+    if not record.run_ids:
+        return []
+    terminal_run_ids = {event.get("run_id") for event in events if isinstance(event, Mapping) and event.get("event_type") == "run.terminal" and isinstance(event.get("run_id"), str)}
+    return [run_id for run_id in record.run_ids if run_id not in terminal_run_ids]
+
+
 def check_blocked(
     record: TrialRecord,
     runs: Sequence[Any],
@@ -290,6 +300,20 @@ def check_blocked(
             reason = "harness_error"
         return TriageDecision(triage="blocked", reason=reason, flags=flags)
 
+    # A timeout counts as ``budget`` only when the wall budget stopped a run
+    # that actually started and produced run records; every other timeout
+    # (e.g. a killed hung process in setup/seed/collect or no runs) is a
+    # harness failure and must stay out of the pass rate.
+    if record.status == "timeout":
+        if not (record.error is not None and record.error.phase == "run" and bool(runs)):
+            _add_flag(flags, "harness_timeout")
+            if record.error is not None:
+                _add_flag(flags, f"phase:{record.error.phase}")
+                reason = f"harness timeout ({record.error.phase}): {record.error.type}: {record.error.message}"
+            else:
+                reason = "harness timeout without run evidence"
+            return TriageDecision(triage="blocked", reason=reason, flags=flags)
+
     if metrics.stop_reason in INFRA_STOP_REASONS:
         _add_flag(flags, metrics.stop_reason)
         return TriageDecision(triage="blocked", reason=f"infrastructure stop_reason: {metrics.stop_reason}", flags=flags)
@@ -300,6 +324,16 @@ def check_blocked(
         _add_flag(flags, "provider_error")
         _add_flag(flags, flag)
         return TriageDecision(triage="blocked", reason=reason, flags=flags)
+
+    if record.status == "completed":
+        missing_terminal = _missing_terminal_runs(record, events)
+        if missing_terminal:
+            _add_flag(flags, "incomplete_evidence")
+            return TriageDecision(
+                triage="blocked",
+                reason=f"completed trial missing run.terminal event for run(s): {', '.join(missing_terminal)}",
+                flags=flags,
+            )
 
     return None
 

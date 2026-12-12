@@ -17,6 +17,7 @@ from typing import Any
 
 from . import synthetic
 from .bundle import (
+    EXPERIMENT_FILE,
     GRADES_FILE,
     VIRTUAL_USER_DATA,
     CheckResult,
@@ -29,7 +30,7 @@ from .bundle import (
     write_jsonl,
 )
 from .metrics import extract_metrics
-from .spec import TASKS_DIR, CheckSpec, TaskSpec, load_task
+from .spec import TASKS_DIR, CheckSpec, TaskSpec, load_task, task_digest
 from .triage import check_blocked, triage_trial
 
 _ALLOWED_PARAMS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
@@ -515,20 +516,57 @@ def grade_trial(bundle: TrialBundle, task: TaskSpec | None) -> GradeRecord:
     )
 
 
+def _recorded_task_digests(out: Path) -> dict[str, str]:
+    exp_path = out / EXPERIMENT_FILE
+    if not exp_path.is_file():
+        return {}
+    raw = read_json(exp_path)
+    if not isinstance(raw, Mapping):
+        return {}
+    tasks = raw.get("tasks")
+    if not isinstance(tasks, Mapping):
+        return {}
+    return {k: v for k, v in tasks.items() if isinstance(k, str) and isinstance(v, str)}
+
+
 def grade_output(out: Path, *, tasks_dir: Path = TASKS_DIR) -> list[GradeRecord]:
     """Grade every trial under ``out`` and write ``grades.jsonl``."""
+    recorded_digests = _recorded_task_digests(out)
     task_cache: dict[str, TaskSpec | None] = {}
+    changed_tasks: set[str] = set()
     grades: list[GradeRecord] = []
 
     for bundle in iter_trials(out):
-        task_id = bundle.record.task_id
+        record = bundle.record
+        task_id = record.task_id
         if task_id not in task_cache:
             task_dir = tasks_dir / task_id
             if (task_dir / "task.yaml").is_file():
-                task_cache[task_id] = load_task(task_dir)
+                loaded = load_task(task_dir)
+                task_cache[task_id] = loaded
+                expected_digest = recorded_digests.get(task_id)
+                if expected_digest is not None and task_digest(loaded) != expected_digest:
+                    changed_tasks.add(task_id)
             else:
                 task_cache[task_id] = None
-        grades.append(grade_trial(bundle, task_cache[task_id]))
+
+        if task_id in changed_tasks:
+            grades.append(
+                GradeRecord(
+                    experiment=record.experiment,
+                    task_id=record.task_id,
+                    arm=record.arm,
+                    rep=record.rep,
+                    triage="eval_error",
+                    triage_reason="task changed since the run",
+                    passed=None,
+                    checks=[],
+                    metrics=extract_metrics(bundle),
+                    flags=["task_changed"],
+                )
+            )
+        else:
+            grades.append(grade_trial(bundle, task_cache[task_id]))
 
     write_jsonl(out / GRADES_FILE, grades)
     return grades

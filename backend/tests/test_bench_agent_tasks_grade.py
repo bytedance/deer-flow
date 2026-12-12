@@ -26,7 +26,7 @@ from scripts.benchmark.agent_tasks.bundle import (
 from scripts.benchmark.agent_tasks.checks import grade_output, run_check, validate_check_spec, validate_task
 from scripts.benchmark.agent_tasks.metrics import extract_metrics
 from scripts.benchmark.agent_tasks.report import build_report
-from scripts.benchmark.agent_tasks.spec import Budget, CheckSpec, TaskSpec, load_task, load_tasks
+from scripts.benchmark.agent_tasks.spec import Budget, CheckSpec, TaskSpec, load_task, load_tasks, task_digest
 
 pytestmark = pytest.mark.benchmark
 
@@ -303,18 +303,15 @@ def test_triage_blocked_vs_recovered_vs_budget(tmp_path: Path):
     out = tmp_path / "out"
     valid_summary = '{"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400}'
 
-    # 1. Provider rate limit ending the run -> blocked, passed=None
-    rl_log = synthetic.EventLog()
-    rl_log.start("summarize")
-    rl_log.llm_error("RateLimitError: 429 Too Many Requests")
-    rl_log.finish(status="error", error="RateLimitError: 429 Too Many Requests")
+    # 1. Real model failure shape (llm.error with metadata.error_type, run.end, run.terminal error, no run.error) -> blocked
+    rl_events = synthetic.model_failure_events("summarize", error_type="RateLimitError", message="Error code: 429 - rate limit exceeded")
     synthetic.write_trial(
         out,
         task_id="deliver-csv-summary",
         arm="control",
         rep=1,
-        events=rl_log.events,
-        runs=[synthetic.run_record(rl_log.events, status="error")],
+        events=rl_events,
+        runs=[synthetic.run_record(rl_events, status="error")],
     )
 
     # 2. Harness error -> blocked, passed=None
@@ -330,7 +327,7 @@ def test_triage_blocked_vs_recovered_vs_budget(tmp_path: Path):
     # 3. Transient llm.error that RECOVERED and succeeded -> behavior (NOT blocked!)
     rec_log = synthetic.EventLog()
     rec_log.start("summarize")
-    rec_log.llm_error("RateLimitError: 429 transient")
+    rec_log.llm_error("Error code: 429 transient", error_type="RateLimitError")
     (c1,) = rec_log.ai(tool_calls=[{"name": "present_files", "args": {"filepaths": ["/mnt/user-data/outputs/summary.json"]}}])
     rec_log.tool_result(c1, "present_files")
     rec_log.ai("Done.")
@@ -374,18 +371,17 @@ def test_triage_blocked_vs_recovered_vs_budget(tmp_path: Path):
         files={"outputs/summary.json": valid_summary},
     )
 
-    # 6. Wall timeout -> budget, graded normally (fails here)
-    to_log = synthetic.EventLog()
-    to_log.start("summarize")
-    to_log.ai("working...")
+    # 6. Real wall-budget cancellation shape (phase=run, runs non-empty, cancelled_events, status=interrupted) -> budget
+    to_events = synthetic.cancelled_events("summarize")
     synthetic.write_trial(
         out,
         task_id="deliver-csv-summary",
         arm="treatment",
         rep=3,
         status="timeout",
-        events=to_log.events,
-        runs=[synthetic.run_record(to_log.events, status="timeout")],
+        error=TrialError(phase="run", type="WallBudgetExceeded", message="turn 1 was still running after 20s; the run was cancelled"),
+        events=to_events,
+        runs=[synthetic.run_record(to_events, status="interrupted")],
     )
 
     grades = grade_output(out)
@@ -415,15 +411,89 @@ def test_triage_blocked_vs_recovered_vs_budget(tmp_path: Path):
     assert "timeout" in by_key[("treatment", 3)].flags
 
     report = build_report(out)
-    # Control has 2 blocked and 1 included passing -> pass_rate = 1.0, blocked excluded.
-    assert report["arms"]["control"]["included"] == 1
+    # Inventory counts all 3 trials per arm, unpaired.
+    assert report["arms"]["control"]["trials"] == 3
     assert report["arms"]["control"]["triage"]["blocked"] == 2
-    assert report["arms"]["control"]["pass_rate"] == 1.0
-    # Treatment has 3 budget trials (1 passed, 2 failed) -> all 3 count in pass_rate = 1/3.
-    assert report["arms"]["treatment"]["included"] == 3
+    assert report["arms"]["treatment"]["trials"] == 3
     assert report["arms"]["treatment"]["triage"]["budget"] == 3
-    assert report["arms"]["treatment"]["passed"] == 1
-    assert report["arms"]["treatment"]["pass_rate"] == pytest.approx(1 / 3)
+    # Only rep 3 is an included pair (reps 1 & 2 had blocked control); both arms compared on rep 3 only.
+    assert report["paired"]["pairs"] == 1
+    assert report["arms"]["control"]["included_pairs"] == 1
+    assert report["arms"]["control"]["passed"] == 1
+    assert report["arms"]["control"]["pass_rate"] == 1.0
+    assert report["arms"]["control"]["budget_trials"] == 0
+    assert report["arms"]["treatment"]["included_pairs"] == 1
+    assert report["arms"]["treatment"]["budget_trials"] == 1
+    assert report["arms"]["treatment"]["passed"] == 0
+    assert report["arms"]["treatment"]["pass_rate"] == 0.0
+
+
+def test_timeout_outside_run_phase_or_without_runs_is_blocked_as_harness_timeout(tmp_path: Path):
+    out = tmp_path / "out"
+
+    # 1. Hung in setup and killed by parent -> blocked with harness_timeout (not budget).
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=1,
+        status="timeout",
+        error=TrialError(phase="setup", type="TrialKilled", message="trial process hung in setup"),
+    )
+
+    # 2. Hung in collect and killed by parent even though runs exist -> blocked with harness_timeout.
+    ev = synthetic.delivery_events("summarize", ["outputs/summary.json"])
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=2,
+        status="timeout",
+        error=TrialError(phase="collect", type="TrialKilled", message="trial process hung in collect"),
+        events=ev,
+        runs=[synthetic.run_record(ev, status="success")],
+    )
+
+    # 3. Wall budget expired in phase=run before any turn started (runs=[]) -> blocked with harness_timeout.
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=3,
+        status="timeout",
+        error=TrialError(phase="run", type="WallBudgetExceeded", message="wall budget expired before turn 1"),
+        events=[],
+        runs=[],
+    )
+
+    # 4. Real run-phase wall-budget cancellation with runs.json populated -> budget (counts in pass rate).
+    cancelled = synthetic.cancelled_events("summarize")
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="treatment",
+        rep=1,
+        status="timeout",
+        error=TrialError(phase="run", type="WallBudgetExceeded", message="turn 1 cancelled"),
+        events=cancelled,
+        runs=[synthetic.run_record(cancelled, status="interrupted")],
+    )
+
+    grades = grade_output(out)
+    by_key = {(g.arm, g.rep): g for g in grades}
+
+    for rep, expected_phase in ((1, "phase:setup"), (2, "phase:collect"), (3, "phase:run")):
+        g = by_key[("control", rep)]
+        assert g.triage == "blocked"
+        assert g.passed is None
+        assert "harness_timeout" in g.flags
+        assert expected_phase in g.flags
+
+    g_run = by_key[("treatment", 1)]
+    assert g_run.triage == "budget"
+    assert g_run.passed is False
+    assert "timeout" in g_run.flags
+    assert "harness_timeout" not in g_run.flags
 
 
 def test_metrics_extracts_tokens_cache_tool_errors_callers_and_handles_missing_keys(tmp_path: Path):
@@ -492,6 +562,7 @@ def test_metrics_extracts_tokens_cache_tool_errors_callers_and_handles_missing_k
 
 def test_report_hand_computed_three_tasks_two_arms_three_reps_with_blocked_pair(tmp_path: Path):
     out = tmp_path / "exp"
+    committed_tasks = {task.id: task_digest(task) for task in load_tasks()}
     write_json(
         out / EXPERIMENT_FILE,
         {
@@ -500,11 +571,7 @@ def test_report_hand_computed_three_tasks_two_arms_three_reps_with_blocked_pair(
             "declared_lever": "tool_search.enabled",
             "spec": {},
             "spec_sha256": "0" * 64,
-            "tasks": {
-                "deliver-csv-summary": "a" * 64,
-                "extract-incident-json": "b" * 64,
-                "join-inventory-csv": "c" * 64,
-            },
+            "tasks": committed_tasks,
             "trials": 3,
             "model": {"name": "synthetic-model"},
             "descriptor_diff": ["middlewares.ToolSearchMiddleware"],
@@ -546,7 +613,8 @@ def test_report_hand_computed_three_tasks_two_arms_three_reps_with_blocked_pair(
         ("deliver-csv-summary", "treatment", 2): "pass",
         ("deliver-csv-summary", "control", 3): "pass",
         ("deliver-csv-summary", "treatment", 3): "pass",
-        # Task B: rep 2 treatment blocked; reps 1 & 3 treatment-only wins -> treatment-saturated, flaky
+        # Task B: rep 2 treatment blocked while control passed with huge cost; excluded pair must NOT
+        # pollute control's pass_rate, mean cost, or Task B's labels (0/2 vs 2/2 -> treatment-saturated only).
         ("extract-incident-json", "control", 1): "fail",
         ("extract-incident-json", "treatment", 1): "pass",
         ("extract-incident-json", "control", 2): "pass",
@@ -564,25 +632,29 @@ def test_report_hand_computed_three_tasks_two_arms_three_reps_with_blocked_pair(
 
     for (task_id, arm, rep), outcome in sorted(outcomes.items()):
         rel_path, good_text = good_files[task_id]
-        log = synthetic.EventLog()
-        log.start("task")
 
         if outcome == "blocked":
-            log.llm_error("ServiceUnavailableError: 503")
-            log.finish(status="error", error="ServiceUnavailableError: 503")
+            fail_events = synthetic.model_failure_events("task", error_type="ServiceUnavailableError", message="HTTP 503")
             synthetic.write_trial(
                 out,
                 task_id=task_id,
                 arm=arm,
                 rep=rep,
                 experiment="tool-search-ab",
-                events=log.events,
-                runs=[synthetic.run_record(log.events, status="error")],
+                events=fail_events,
+                runs=[synthetic.run_record(fail_events, status="error")],
                 wall_seconds=99.0,
             )
             continue
 
-        if arm == "control":
+        log = synthetic.EventLog()
+        log.start("task")
+        if task_id == "extract-incident-json" and arm == "control" and rep == 2:
+            # Partner of blocked pair: give extreme cost/turns/wall to verify exclusion from all compared stats.
+            log.ai("done", input_tokens=90000, output_tokens=9999, cache_read=0)
+            log.ai("extra", input_tokens=1, output_tokens=0, cache_read=0)
+            wall = 88.0
+        elif arm == "control":
             # 1 lead turn, 1000 input, 200 output, 1200 total, 250 cache_read, wall 10.0s
             log.ai("done", input_tokens=1000, output_tokens=200, cache_read=250)
             wall = 10.0
@@ -618,26 +690,28 @@ def test_report_hand_computed_three_tasks_two_arms_three_reps_with_blocked_pair(
     assert set(report.keys()) == {"experiment", "arms", "paired", "tasks", "caveats"}
     assert (out / REPORT_MD_FILE).is_file()
 
-    # Verify per-arm counts, pass rates, and costs against hand-computed values.
+    # Verify per-arm inventory (unpaired) and compared outcomes/cost (included pairs only).
     ctrl = report["arms"]["control"]
     assert ctrl["trials"] == 9
-    assert ctrl["included"] == 9
-    assert ctrl["passed"] == 5
-    assert ctrl["pass_rate"] == pytest.approx(5 / 9)
     assert ctrl["triage"] == {"behavior": 9, "budget": 0, "blocked": 0, "eval_error": 0}
-    assert ctrl["cost"]["total_tokens"] == 10800
-    assert ctrl["cost"]["tokens_per_solved_task"] == pytest.approx(2160.0)
+    assert ctrl["included_pairs"] == 8
+    assert ctrl["budget_trials"] == 0
+    assert ctrl["passed"] == 4
+    assert ctrl["pass_rate"] == pytest.approx(0.5)
+    assert ctrl["cost"]["mean_total_tokens"] == pytest.approx(1200.0)
+    assert ctrl["cost"]["tokens_per_solved_task"] == pytest.approx(2400.0)
     assert ctrl["cost"]["cache_hit_ratio"] == pytest.approx(0.25)
     assert ctrl["cost"]["mean_lead_turns"] == pytest.approx(1.0)
     assert ctrl["cost"]["mean_wall_seconds"] == pytest.approx(10.0)
 
     trt = report["arms"]["treatment"]
     assert trt["trials"] == 9
-    assert trt["included"] == 8
+    assert trt["triage"] == {"behavior": 7, "budget": 1, "blocked": 1, "eval_error": 0}
+    assert trt["included_pairs"] == 8
+    assert trt["budget_trials"] == 1
     assert trt["passed"] == 5
     assert trt["pass_rate"] == pytest.approx(5 / 8)
-    assert trt["triage"] == {"behavior": 7, "budget": 1, "blocked": 1, "eval_error": 0}
-    assert trt["cost"]["total_tokens"] == 14400
+    assert trt["cost"]["mean_total_tokens"] == pytest.approx(1800.0)
     assert trt["cost"]["tokens_per_solved_task"] == pytest.approx(2880.0)
     assert trt["cost"]["cache_hit_ratio"] == pytest.approx(0.5)
     assert trt["cost"]["mean_lead_turns"] == pytest.approx(2.0)
@@ -669,11 +743,15 @@ def test_report_hand_computed_three_tasks_two_arms_three_reps_with_blocked_pair(
         }
     ]
 
-    # Verify per-task labels.
+    # Verify per-task counts and labels are strictly over included pairs.
+    task_b = report["tasks"]["extract-incident-json"]
+    assert task_b["pairs"] == 2
+    assert task_b["arms"]["control"]["passed"] == 0
+    assert task_b["arms"]["treatment"]["passed"] == 2
     assert report["tasks"]["deliver-csv-summary"]["labels"] == ["no-lift", "control-saturated", "treatment-saturated"]
-    assert report["tasks"]["extract-incident-json"]["labels"] == ["treatment-saturated", "flaky"]
+    assert task_b["labels"] == ["treatment-saturated"]
     assert report["tasks"]["join-inventory-csv"]["labels"] == ["negative-delta", "flaky"]
-    assert report["caveats"]
+    assert any("budget-stopped" in c and "treatment: 1" in c for c in report["caveats"])
 
 
 def test_report_copes_with_missing_experiment_json_zero_passes_and_small_delta_caveats(tmp_path: Path):
@@ -693,7 +771,10 @@ def test_report_copes_with_missing_experiment_json_zero_passes_and_small_delta_c
     assert report["arms"]["control"]["cost"]["tokens_per_solved_task"] is None
     assert report["arms"]["treatment"]["cost"]["tokens_per_solved_task"] is None
     assert report["paired"]["pass_rate_delta_pp"] == 0.0
-    assert len(report["caveats"]) >= 3
+    caveats = report["caveats"]
+    assert any("Fewer than 3 included repetitions" in c and "deliver-csv-summary" in c for c in caveats)
+    assert any("under 3 percentage points" in c and "+0.00 pp" in c for c in caveats)
+    assert any("experiment.json was absent" in c for c in caveats)
 
 
 def test_triage_distinguishes_provider_fallback_from_agent_context_overflow(tmp_path: Path):
@@ -793,8 +874,8 @@ def test_real_run_quirks_unstamped_tool_results_none_name_missing_terminal_and_p
     out = tmp_path / "out"
     valid_summary = '{"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400}'
 
-    # 1. Mirrors real sample bundle: unstamped write_file & present_files, name=None on present_files,
-    #    no input_token_details in usage, and missing run.terminal event.
+    # 1. Clean real-run shape: unstamped write_file & present_files, name=None on present_files,
+    #    no input_token_details in usage, WITH run.terminal -> behavior, passed=True.
     log1 = synthetic.EventLog()
     log1.start("summarize")
     (c1,) = log1.ai(tool_calls=[{"name": "write_file", "args": {"path": "/mnt/user-data/outputs/summary.json"}}], input_tokens=7000, output_tokens=50, cache_read=0)
@@ -803,18 +884,27 @@ def test_real_run_quirks_unstamped_tool_results_none_name_missing_terminal_and_p
     log1.tool_result(c2, None, "Successfully presented files", stamped=False)
     log1.ai("Done.", input_tokens=7200, output_tokens=20, cache_read=0)
     log1.finish(delivered=["outputs/summary.json"])
-    # Drop run.terminal to match treatment/1 in the real sample bundle.
-    events_no_terminal = [e for e in log1.events if e["event_type"] != "run.terminal"]
     synthetic.write_trial(
         out,
         task_id="deliver-csv-summary",
         arm="control",
         rep=1,
+        events=log1.events,
+        files={"outputs/summary.json": valid_summary},
+    )
+
+    # 2. Completed trial missing run.terminal -> blocked with incomplete_evidence.
+    events_no_terminal = [e for e in log1.events if e["event_type"] != "run.terminal"]
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=2,
         events=events_no_terminal,
         files={"outputs/summary.json": valid_summary},
     )
 
-    # 2. Written file (produced) that was never presented (delivered=[]), plus an unstamped tool error.
+    # 3. Written file (produced) that was never presented (delivered=[]), plus an unstamped tool error.
     log2 = synthetic.EventLog()
     log2.start("summarize")
     (e1,) = log2.ai(tool_calls=[{"name": "write_file", "args": {"path": "/mnt/user-data/outputs/summary.json"}}], cache_read=0)
@@ -844,18 +934,23 @@ def test_real_run_quirks_unstamped_tool_results_none_name_missing_terminal_and_p
     )
 
     grades = grade_output(out)
-    by_arm = {g.arm: g for g in grades}
+    by_key = {(g.arm, g.rep): g for g in grades}
 
-    ctrl = by_arm["control"]
-    assert ctrl.triage == "behavior"
-    assert ctrl.passed is True
-    assert ctrl.metrics.llm_calls == 3
-    assert ctrl.metrics.tool_calls == 2
-    assert ctrl.metrics.tool_errors == 0
-    assert ctrl.metrics.cache_read_tokens == 0
-    assert ctrl.metrics.total_tokens == 21400
+    ctrl1 = by_key[("control", 1)]
+    assert ctrl1.triage == "behavior"
+    assert ctrl1.passed is True
+    assert ctrl1.metrics.llm_calls == 3
+    assert ctrl1.metrics.tool_calls == 2
+    assert ctrl1.metrics.tool_errors == 0
+    assert ctrl1.metrics.cache_read_tokens == 0
+    assert ctrl1.metrics.total_tokens == 21400
 
-    trt = by_arm["treatment"]
+    ctrl2 = by_key[("control", 2)]
+    assert ctrl2.triage == "blocked"
+    assert ctrl2.passed is None
+    assert "incomplete_evidence" in ctrl2.flags
+
+    trt = by_key[("treatment", 1)]
     assert trt.triage == "behavior"
     assert trt.passed is False
     assert trt.metrics.tool_errors == 1
@@ -870,7 +965,7 @@ def test_real_run_quirks_unstamped_tool_results_none_name_missing_terminal_and_p
     assert next(c for c in trt.checks if c.id == "totals").passed is True
 
 
-def test_triage_does_not_block_on_bare_numbers_loose_words_or_tool_result_text(tmp_path: Path):
+def test_triage_does_not_block_on_bare_numbers_loose_words_tool_text_or_non_provider_error_type(tmp_path: Path):
     out = tmp_path / "out"
 
     # 1. Reproduction from Review 1: bare 500 inside a ValueError must be behavior (not blocked).
@@ -917,20 +1012,37 @@ def test_triage_does_not_block_on_bare_numbers_loose_words_or_tool_result_text(t
         runs=[synthetic.run_record(tool_503_log.events, status="error")],
     )
 
-    # 4. Leading provider exception with HTTP error code -> blocked.
-    rl_log = synthetic.EventLog()
-    rl_log.start("summarize")
-    rl_log.finish(status="error", error="RateLimitError: Error code: 429")
+    # 4. Explicit non-provider metadata.error_type decides alone even if message starts with a provider class.
+    script_err_events = synthetic.model_failure_events(
+        "summarize",
+        error_type="ScriptError",
+        message="RateLimitError: Error code: 429 - rate limit exceeded",
+    )
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=4,
+        events=script_err_events,
+        runs=[synthetic.run_record(script_err_events, status="error")],
+    )
+
+    # 5. Explicit provider metadata.error_type on real model_failure_events -> blocked.
+    rl_events = synthetic.model_failure_events(
+        "summarize",
+        error_type="RateLimitError",
+        message="Error code: 429 - rate limit exceeded",
+    )
     synthetic.write_trial(
         out,
         task_id="deliver-csv-summary",
         arm="treatment",
         rep=1,
-        events=rl_log.events,
-        runs=[synthetic.run_record(rl_log.events, status="error")],
+        events=rl_events,
+        runs=[synthetic.run_record(rl_events, status="error")],
     )
 
-    # 5. Explicit HTTP context next to status code -> blocked.
+    # 6. Explicit HTTP context next to status code when no metadata.error_type is present -> blocked.
     http_log = synthetic.EventLog()
     http_log.start("summarize")
     http_log.finish(status="error", error="Upstream call failed with HTTP 503")
@@ -946,7 +1058,7 @@ def test_triage_does_not_block_on_bare_numbers_loose_words_or_tool_result_text(t
     grades = grade_output(out)
     by_key = {(g.arm, g.rep): g for g in grades}
 
-    for rep in (1, 2, 3):
+    for rep in (1, 2, 3, 4):
         assert by_key[("control", rep)].triage == "behavior"
         assert by_key[("control", rep)].passed is False
         assert "provider_error" not in by_key[("control", rep)].flags
@@ -974,18 +1086,82 @@ def test_safety_capped_is_triaged_as_behavior_with_flag_and_counts_in_pass_rate(
         events=log.events,
         runs=[synthetic.run_record(log.events, status="success", stop_reason="safety_capped")],
     )
+    ev_pass = synthetic.delivery_events("summarize", ["outputs/summary.json"])
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="treatment",
+        rep=1,
+        events=ev_pass,
+        files={"outputs/summary.json": '{"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400}'},
+    )
 
     grades = grade_output(out)
-    assert len(grades) == 1
-    grade = grades[0]
-    assert grade.triage == "behavior"
-    assert grade.passed is False
-    assert "safety_capped" in grade.flags
+    ctrl_grade = next(g for g in grades if g.arm == "control")
+    assert ctrl_grade.triage == "behavior"
+    assert ctrl_grade.passed is False
+    assert "safety_capped" in ctrl_grade.flags
 
     report = build_report(out)
-    assert report["arms"]["control"]["included"] == 1
+    assert report["arms"]["control"]["included_pairs"] == 1
     assert report["arms"]["control"]["triage"]["behavior"] == 1
     assert report["arms"]["control"]["pass_rate"] == 0.0
+    assert report["arms"]["treatment"]["pass_rate"] == 1.0
+
+
+def test_grade_marks_task_eval_error_when_task_changed_since_run(tmp_path: Path):
+    tasks_dir = tmp_path / "tasks"
+    src = next(task for task in load_tasks() if task.id == "deliver-csv-summary").root
+    assert src is not None
+    shutil.copytree(src, tasks_dir / "deliver-csv-summary")
+    original_digest = task_digest(load_task(tasks_dir / "deliver-csv-summary"))
+
+    out = tmp_path / "out"
+    write_json(
+        out / EXPERIMENT_FILE,
+        {
+            "schema_version": 1,
+            "name": "digest-check",
+            "declared_lever": "tool_search.enabled",
+            "spec": {},
+            "spec_sha256": "0" * 64,
+            "tasks": {"deliver-csv-summary": original_digest},
+            "trials": 1,
+            "model": {"name": "synthetic-model"},
+            "started_at": synthetic.CLOCK,
+        },
+    )
+    ev = synthetic.delivery_events("summarize", ["outputs/summary.json"])
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="control",
+        rep=1,
+        events=ev,
+        files={"outputs/summary.json": '{"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400}'},
+    )
+
+    # Before mutation: grades normally.
+    grades_before = grade_output(out, tasks_dir=tasks_dir)
+    assert grades_before[0].triage == "behavior"
+    assert grades_before[0].passed is True
+
+    # Mutate hidden/expected.json: task digest no longer matches experiment.json -> eval_error.
+    write_json(
+        tasks_dir / "deliver-csv-summary" / "hidden" / "expected.json",
+        {"synthetic": True, "totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1401},
+    )
+    grades_after = grade_output(out, tasks_dir=tasks_dir)
+    assert grades_after[0].triage == "eval_error"
+    assert grades_after[0].triage_reason == "task changed since the run"
+    assert grades_after[0].passed is None
+    assert "task_changed" in grades_after[0].flags
+
+    # Without experiment.json, grades normally against current task files.
+    (out / EXPERIMENT_FILE).unlink()
+    grades_no_exp = grade_output(out, tasks_dir=tasks_dir)
+    assert grades_no_exp[0].triage == "behavior"
+    assert grades_no_exp[0].passed is False
 
 
 def test_report_excludes_identical_assembly_pairs_and_copes_with_missing_trials_dir(tmp_path: Path):
