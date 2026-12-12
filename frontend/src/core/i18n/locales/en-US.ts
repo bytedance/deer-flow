@@ -417,6 +417,96 @@ export const enUS: Translations = {
       "Live browser connection failed or closed. Check your connection and access permissions, then turn Live off and on to retry.",
   },
 
+  computerUse: {
+    panel: {
+      title: "Desktop",
+      controller: {
+        idle: "Idle",
+        agent: "Agent is acting",
+        you: "You have control",
+        human: "A person has control",
+        unknown: "Status unknown",
+      },
+      leaseRemaining: (time: string) => `Lease ends in ${time}`,
+      takeOver: "Take over",
+      takingOver: "Taking over…",
+      release: "Release",
+      endSession: "End session",
+      ending: "Ending…",
+      sessionEndedToast: "Desktop session ended",
+      endFailed: "Could not end the desktop session. Try again.",
+      expand: "Show live desktop",
+      collapse: "Hide live desktop",
+      connecting: "Connecting to the desktop…",
+      waitingForFrame: "Waiting for the first frame…",
+      reconnect: "Reconnect",
+      retrying: "Retrying…",
+      handshakeTimeout:
+        "The live desktop connection timed out. Check your network or proxy, then reconnect.",
+      connectionFailed:
+        "The live desktop connection failed or closed. Only one viewer can watch a desktop at a time; close other tabs showing it, then reconnect.",
+      sessionEnded: "The desktop session has ended.",
+      unavailableTitle: "Live view unavailable",
+      unavailableLocal:
+        "This desktop runs on the DeerFlow host. Watch it and take over on that machine directly.",
+      unavailableStream:
+        "The live desktop stream is not enabled for this session. The agent can still use the desktop.",
+      viewOnly: "This desktop is view-only and does not accept takeover.",
+      takeOverHint:
+        "Take over to use your pointer and keyboard on the desktop.",
+      controlHint:
+        "Your pointer and keyboard go to the desktop. Press Shift+Esc to move focus out, and Release when you are finished.",
+      stageLabel: "Remote desktop",
+      frameAlt: "Live desktop",
+      pasteTooLong: (max: number) =>
+        `Paste up to ${max.toLocaleString()} characters at a time.`,
+      dismiss: "Dismiss",
+      rejected: {
+        CONTROLLER_BUSY:
+          "The desktop is busy. The agent may be acting; try again in a moment.",
+        NOT_CONTROLLER: "You no longer have control of the desktop.",
+        NO_FRAME: "Wait for the first frame before using the pointer.",
+        INVALID: "That input could not be sent to the desktop.",
+        BACKEND_ERROR: "The desktop did not accept that input.",
+        UNSUPPORTED: "This desktop does not accept takeover or input.",
+      },
+    },
+    takeover: {
+      title: "Desktop takeover requested",
+      instructions:
+        "Take over the desktop, finish the step, release control, then choose Done.",
+      instructionsUnavailable:
+        "Live view is unavailable for this desktop. Finish the step on the DeerFlow host directly, then choose Done.",
+      instructionsStreamDisabled:
+        "The live desktop stream is off, so this desktop cannot be taken over from the browser. Choose Cancel, or ask an administrator to enable the stream.",
+      sessionInactive:
+        "The desktop session is no longer active. Choose Done or Cancel to tell the agent.",
+      youHaveControl: "You have control of the desktop.",
+      takeOver: "Take over",
+      release: "Release",
+      done: "Done",
+      cancel: "Cancel",
+      answeredDone: "Marked as done",
+      answeredCancel: "Cancelled",
+    },
+    tools: {
+      setupStatus: "Check desktop setup",
+      sessionStart: "Start a desktop session",
+      install: "Install the desktop driver",
+      observe: "Look at the desktop",
+      click: "Click on the desktop",
+      type: "Type on the desktop",
+      key: (key: string) => `Press ${key} on the desktop`,
+      keyGeneric: "Press a key on the desktop",
+      scroll: "Scroll on the desktop",
+      drag: "Drag on the desktop",
+      requestTakeover: "Ask you to take over the desktop",
+      sessionClose: "End the desktop session",
+      generic: "Use the desktop",
+      showLiveDesktop: "Show live desktop",
+    },
+  },
+
   skillUsage: {
     used: "Skills used",
     title: "Skills",

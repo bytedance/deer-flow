@@ -25,6 +25,76 @@
           "additionalProperties": false
         }
       }
+    },
+    "computerUse": {
+      "type": "object",
+      "properties": {
+        "desktop": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "image": { "type": "string" },
+            "imagePullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "runAsUser": { "$ref": "#/definitions/nonRootId" },
+            "runAsGroup": { "$ref": "#/definitions/nonRootId" },
+            "fsGroup": { "$ref": "#/definitions/nonRootId" },
+            "readOnlyRootFilesystem": { "type": "boolean" },
+            "writablePaths": { "type": "array", "items": { "type": "string", "pattern": "^/[^/]" } },
+            "writableSizeLimit": { "type": "string", "minLength": 1 },
+            "shmSizeLimit": { "type": "string", "minLength": 1 },
+            "resources": {
+              "type": "object",
+              "properties": {
+                "requests": { "$ref": "#/definitions/sandboxResourceQuantities" },
+                "limits": { "$ref": "#/definitions/sandboxResourceQuantities" }
+              },
+              "required": ["requests", "limits"],
+              "additionalProperties": false
+            },
+            "token": {
+              "type": "object",
+              "properties": {
+                "secretName": { "type": "string" },
+                "secretKey": { "type": "string", "pattern": "^[-._A-Za-z0-9]+$" },
+                "envName": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" }
+              },
+              "required": ["secretKey", "envName"],
+              "additionalProperties": false
+            },
+            "env": { "type": "array", "items": { "type": "object", "required": ["name"] } },
+            "service": {
+              "type": "object",
+              "properties": {
+                "type": { "enum": ["ClusterIP", "NodePort"] }
+              },
+              "additionalProperties": false
+            },
+            "networkPolicy": {
+              "type": "object",
+              "properties": {
+                "extraBlockedCIDRs": { "$ref": "#/definitions/cidrList" },
+                "dns": {
+                  "type": "object",
+                  "properties": {
+                    "namespace": { "type": "string", "minLength": 1 },
+                    "podSelector": { "type": "object", "minProperties": 1, "additionalProperties": { "type": "string" } },
+                    "cidrs": { "$ref": "#/definitions/cidrList" }
+                  },
+                  "required": ["namespace", "podSelector"],
+                  "additionalProperties": false
+                },
+                "ingressCIDRs": { "$ref": "#/definitions/cidrList" }
+              },
+              "additionalProperties": false
+            },
+            "nodeSelector": { "type": "object" },
+            "tolerations": { "type": "array" },
+            "affinity": { "type": "object" }
+          },
+          "additionalProperties": false
+        }
+      }
     }
   },
   "definitions": {
@@ -36,6 +106,12 @@
         "ephemeral-storage": {}
       },
       "additionalProperties": false
-    }
+    },
+    "nonRootId": { "type": "integer", "minimum": 1 },
+    "cidr": {
+      "type": "string",
+      "pattern": "^(([0-9]{1,3}\\.){3}[0-9]{1,3}/([1-9]|[12][0-9]|3[0-2])|[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*/([1-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))$"
+    },
+    "cidrList": { "type": "array", "items": { "$ref": "#/definitions/cidr" } }
   }
 }

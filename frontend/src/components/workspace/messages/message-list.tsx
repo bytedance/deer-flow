@@ -15,6 +15,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
   type MouseEvent,
   type ReactNode,
 } from "react";
@@ -37,6 +38,10 @@ import {
   createKnowledgeSourceReader,
   type RetrievalSource,
 } from "@/core/citations/sources";
+import {
+  countComputerToolActivity,
+  extractComputerTakeoverRequests,
+} from "@/core/computer/takeover";
 import { useI18n } from "@/core/i18n/hooks";
 import { getArtifactArchiveCandidatesByGroupIndex } from "@/core/messages/artifact-archive";
 import {
@@ -98,6 +103,7 @@ import {
   getSkillUsageByGroupIndex,
   type SkillUsage,
 } from "@/core/skills/usage";
+import { isStaticWebsiteOnly } from "@/core/static-mode";
 import type { Subtask } from "@/core/tasks";
 import { useUpdateSubtask } from "@/core/tasks/context";
 import {
@@ -110,11 +116,17 @@ import { cn } from "@/lib/utils";
 
 import { ArtifactFileList } from "../artifacts/artifact-file-list";
 import { useMaybeBrowserView } from "../browser-view";
+import {
+  ComputerSessionPanel,
+  ComputerViewProvider,
+  useComputerHeldByYou,
+} from "../computer";
 import { CopyButton } from "../copy-button";
 import { useMaybeSidecar } from "../sidecar/context";
 import { SkillUsageMenu } from "../skill-usage/skill-usage-menu";
 import { Tooltip } from "../tooltip";
 
+import { ComputerTakeoverCard } from "./computer-takeover-card";
 import { ConversationOutline } from "./conversation-outline";
 import {
   HumanInputCard,
@@ -326,7 +338,45 @@ function LoadMoreHistoryIndicator({
   );
 }
 
-export function MessageList({
+/**
+ * The conversation of one thread. It owns the thread's desktop session view so
+ * the takeover cards and the live panel share one stream connection.
+ */
+export function MessageList(props: ComponentProps<typeof MessageListContent>) {
+  const messages = props.thread.messages;
+  const computerToolActivity = useMemo(
+    () => countComputerToolActivity(messages),
+    [messages],
+  );
+  // Only the primary surface attaches to the desktop: the Gateway allows one
+  // viewer per session, and the sidecar shows a different thread. A thread
+  // without Computer Use activity sends no status request.
+  const computerViewEnabled =
+    !props.sidecarSurface && !isStaticWebsiteOnly() && computerToolActivity > 0;
+  return (
+    <ComputerViewProvider
+      activityKey={computerToolActivity}
+      enabled={computerViewEnabled}
+      threadId={props.threadId}
+    >
+      <MessageListContent {...props} />
+    </ComputerViewProvider>
+  );
+}
+
+/**
+ * The jump-to-bottom button floats over the conversation. While this browser
+ * controls the desktop it would sit on top of the live frame and swallow
+ * clicks meant for the desktop, so it steps aside until control is released.
+ */
+function MessageListScrollButton(
+  props: ComponentProps<typeof ConversationScrollButton>,
+) {
+  const heldByYou = useComputerHeldByYou();
+  return heldByYou ? null : <ConversationScrollButton {...props} />;
+}
+
+function MessageListContent({
   archiveDownloadsEnabled = true,
   className,
   testId,
@@ -1340,6 +1390,39 @@ export function MessageList({
       </div>
     );
   };
+  const renderComputerTakeoverCards = (groupMessages: Message[]) => {
+    const requests = extractComputerTakeoverRequests(groupMessages);
+    if (requests.length === 0) {
+      return null;
+    }
+    return requests.map((request) => {
+      const answeredResponse =
+        humanInputState.answeredResponses.get(request.request_id) ?? null;
+      const pending = pendingHumanInputRequestIds.has(request.request_id);
+      return (
+        <div className="mt-4" key={request.request_id}>
+          <ComputerTakeoverCard
+            answeredResponse={answeredResponse}
+            disabled={
+              thread.isLoading ||
+              pending ||
+              Boolean(answeredResponse) ||
+              humanInputState.latestOpenRequestId !== request.request_id ||
+              !onSubmitHumanInput
+            }
+            pending={pending}
+            request={request}
+            threadId={threadId}
+            onSubmit={
+              onSubmitHumanInput
+                ? (response) => handleSubmitHumanInput(request, response)
+                : undefined
+            }
+          />
+        </div>
+      );
+    });
+  };
   const renderTaskEventLines = (
     events: readonly ScheduledTaskEvent[] | undefined,
     className?: string,
@@ -1814,6 +1897,9 @@ export function MessageList({
                         groupIndex === lastGroupIndex
                       }
                     />
+                    {/* The takeover result stays in its processing group, so
+                        its card renders after the group's steps. */}
+                    {renderComputerTakeoverCards(group.messages)}
                   </MessageArtifactPathsContext.Provider>
                   {renderTokenUsage({
                     messages: group.messages,
@@ -1867,6 +1953,7 @@ export function MessageList({
             </p>
           ) : null}
           {renderTaskEventLines(placedTaskEvents?.tail)}
+          <ComputerSessionPanel />
           {thread.isLoading && !hasActiveAssistantText && (
             <div className="w-full">
               <RunActivity startTime={turnStartTime} />
@@ -1877,7 +1964,7 @@ export function MessageList({
             style={{ height: `${paddingBottom + pinSpacerHeight}px` }}
           />
         </ConversationContent>
-        <ConversationScrollButton
+        <MessageListScrollButton
           aria-label={t.common.scrollToBottom}
           className="z-10"
           // The jump button is explicit user intent that originates outside

@@ -83,6 +83,57 @@ describe("MessageGroup web search reconciliation", () => {
     expect(link.getAttribute("href")).toBe(url);
   });
 });
+
+describe("MessageGroup computer steps", () => {
+  function computerGroup(name: string, args: Record<string, unknown>) {
+    const messages: Message[] = [
+      {
+        id: `ai-${name}`,
+        type: "ai",
+        content: "",
+        tool_calls: [{ id: `${name}-call`, name, args }],
+      } as Message,
+      {
+        id: `${name}-result`,
+        type: "tool",
+        name,
+        tool_call_id: `${name}-call`,
+        content: JSON.stringify({ ok: true }),
+      } as Message,
+    ];
+    return createElement(
+      I18nContext.Provider,
+      { value: { locale: "en-US", setLocale: () => undefined, t: enUS } },
+      createElement(MessageGroup, { messages }),
+    );
+  }
+
+  it("labels a typing step without putting the typed text in the label", () => {
+    render(
+      computerGroup("computer_type", {
+        snapshot_id: "snap-1",
+        text: "TYPED_TEXT_SENTINEL",
+      }),
+    );
+    expect(screen.getByText(enUS.computerUse.tools.type)).toBeTruthy();
+    expect(screen.queryByText(/TYPED_TEXT_SENTINEL/)).toBeNull();
+    // Without a live session there is nothing to reveal.
+    expect(
+      screen.queryByRole("button", {
+        name: enUS.computerUse.tools.showLiveDesktop,
+      }),
+    ).toBeNull();
+  });
+
+  it("names the pressed key and labels unknown desktop tools generically", () => {
+    render(computerGroup("computer_key", { snapshot_id: "s", key: "return" }));
+    expect(screen.getByText(enUS.computerUse.tools.key("return"))).toBeTruthy();
+    cleanup();
+    render(computerGroup("computer_future_tool", {}));
+    expect(screen.getByText(enUS.computerUse.tools.generic)).toBeTruthy();
+  });
+});
+
 function searchGroup(results: unknown[]) {
   const messages: Message[] = [
     {

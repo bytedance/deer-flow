@@ -4,6 +4,7 @@ import { fetch } from "@/core/api/fetcher";
 import { useAuth } from "@/core/auth/AuthProvider";
 import { getBackendBaseURL } from "@/core/config";
 
+import { CapabilityRequestError } from "./errors";
 import type { InstallationList, PluginManifest } from "./types";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -12,14 +13,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     init,
   );
   if (!response.ok) {
-    const error = (await response.json().catch(() => null)) as {
-      detail?: unknown;
-    } | null;
-    throw new Error(
-      typeof error?.detail === "string"
-        ? error.detail
-        : `Capability request failed (${response.status})`,
-    );
+    const body: unknown = await response.json().catch(() => null);
+    const detail =
+      body !== null &&
+      typeof body === "object" &&
+      "detail" in body &&
+      typeof body.detail === "string"
+        ? body.detail
+        : null;
+    throw new CapabilityRequestError(response.status, detail);
   }
   return response.json() as Promise<T>;
 }
@@ -37,15 +39,21 @@ export function useCapabilityInstallations(adapter: string) {
 export function useInstallCapability() {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (body: {
+    mutationFn: ({
+      signal,
+      ...body
+    }: {
       plugin_id: string;
       name: string;
       configuration: Record<string, unknown>;
+      /** Lets a closing dialog stop waiting; the Gateway may still finish the write. */
+      signal?: AbortSignal;
     }) =>
       request<InstallationList>("installations", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...body, scope: "user" }),
+        signal,
       }),
     onSuccess: async () => {
       await Promise.all([

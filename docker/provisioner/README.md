@@ -232,6 +232,57 @@ For persistent dependencies, build an image that extends the default `all-in-one
 
 See [Building a Custom AIO Sandbox Image](../../backend/docs/CONFIGURATION.md#building-a-custom-aio-sandbox-image) for the runtime contract and a minimal Dockerfile example.
 
+### Computer Use desktop manifests
+
+`desktop.py` renders the unprivileged desktop that the Gateway's `remote_cua`
+Computer Use backend connects to: a single-replica Deployment, its Service, a
+mandatory egress NetworkPolicy that blocks cluster-internal ranges and an
+ingress NetworkPolicy that admits only the Gateway. It does not use the
+provisioner API: run it once and apply the output. The Helm chart renders the
+same objects from `computerUse.desktop`. Read
+[Kubernetes desktop template](../../docs/guide/computer-use.md#kubernetes-desktop-template)
+for the security model and the Gateway configuration.
+
+```bash
+docker exec -e DESKTOP_IMAGE=registry.example.com/my-desktop:1.0 \
+  -e DESKTOP_TOKEN_SECRET=deer-flow-desktop-token \
+  deer-flow-provisioner python desktop.py > desktop.yaml
+kubectl apply --dry-run=server -f desktop.yaml && kubectl apply -f desktop.yaml
+```
+
+Validate on the server first: `kubectl apply` keeps going after one object
+fails, so a rejected NetworkPolicy would leave the desktop running without
+isolation. A Gateway in Docker Compose is outside the cluster, so use
+`DESKTOP_SERVICE_TYPE=NodePort` with `DESKTOP_INGRESS_CIDRS` set to the node
+addresses, and `base_url: http://<NODE_HOST>:<nodePort>`.
+
+The command prints the matching `computer_use.remote.base_url` on stderr, and
+any invalid setting stops it before it prints a manifest. Desktop Pods are
+labelled `app=deer-flow-desktop` and never `app=deer-flow-sandbox`, so the
+sandbox orphan sweep leaves them alone.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DESKTOP_IMAGE` | none | **Required.** The operator-supplied desktop runtime image. DeerFlow ships none and never defaults to an FSL-1.1-MIT image such as `cua-spacesd` |
+| `DESKTOP_TOKEN_SECRET` | none | **Required.** Secret that holds the bearer token the Gateway sends as `computer_use.remote.token` |
+| `DESKTOP_TOKEN_SECRET_KEY` / `DESKTOP_TOKEN_ENV` | `CUA_ENV_TOKEN` / `CUA_ENV_TOKEN` | Key in that Secret, and the variable the image reads it from |
+| `K8S_NAMESPACE` | `deer-flow` | Namespace of every rendered object |
+| `DESKTOP_NAME` | `deer-flow-desktop` | Name of the Deployment and Service, and the prefix of the NetworkPolicies |
+| `DESKTOP_PORT` | `3211` | Port the image serves MCP-over-HTTP on |
+| `DESKTOP_IMAGE_PULL_POLICY` / `DESKTOP_IMAGE_PULL_SECRETS` | `IfNotPresent` / empty | Pull policy and comma-separated pull Secret names |
+| `DESKTOP_RUN_AS_USER` / `DESKTOP_RUN_AS_GROUP` / `DESKTOP_FS_GROUP` | `1000` | Non-root ids; `0` is refused |
+| `DESKTOP_READ_ONLY_ROOT_FILESYSTEM` | `true` | Set `false` only for an image that cannot run read-only |
+| `DESKTOP_WRITABLE_PATHS` | `/tmp,/var/tmp,/run` | Comma-separated paths that each get an `emptyDir`; add the image's HOME |
+| `DESKTOP_WRITABLE_SIZE_LIMIT` / `DESKTOP_SHM_SIZE_LIMIT` | `1Gi` / `1Gi` | Size of each writable `emptyDir` and of the memory-backed `/dev/shm` |
+| `DESKTOP_{CPU,MEMORY,EPHEMERAL_STORAGE}_{REQUEST,LIMIT}` | `500m`/`2`, `1Gi`/`4Gi`, `1Gi`/`4Gi` | Container requests and limits |
+| `DESKTOP_SERVICE_TYPE` | `ClusterIP` | `NodePort` only for a Gateway outside the cluster |
+| `DESKTOP_GATEWAY_POD_LABELS` | `app.kubernetes.io/component=gateway` | Labels of the Gateway Pods the ingress policy admits; empty admits only `DESKTOP_INGRESS_CIDRS` |
+| `DESKTOP_GATEWAY_NAMESPACE` | empty (same namespace) | Namespace of those Gateway Pods |
+| `DESKTOP_INGRESS_CIDRS` | empty | Extra ingress sources, for a Gateway outside the cluster |
+| `DESKTOP_EGRESS_BLOCKED_CIDRS` | empty | Destinations blocked on top of the built-in internal ranges, such as the cluster Pod and Service CIDRs |
+| `DESKTOP_DNS_NAMESPACE` / `DESKTOP_DNS_POD_LABELS` | `kube-system` / `k8s-app=kube-dns` | The DNS Pods the desktop may query on port 53 |
+| `DESKTOP_DNS_CIDRS` | empty | Extra DNS server addresses reachable on port 53 only, such as a NodeLocal DNSCache address |
+
 ### Lark CLI sandbox runtime (Pattern A)
 
 Agents run `lark-cli` **inside** the sandbox, so the binary must exist in the

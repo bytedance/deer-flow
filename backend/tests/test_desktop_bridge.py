@@ -1,0 +1,391 @@
+"""Desktop bridge (`docker/desktop-bridge/bridge.py`): the pure-MIT `remote_cua` runtime."""
+
+from __future__ import annotations
+
+import base64
+import importlib.util
+import json
+import logging
+import struct
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import yaml
+
+from deerflow.community.cua.driver_calls import ALLOWED_DRIVER_TOOLS
+from deerflow.community.cua.installer import PINNED_CUA_DRIVER_VERSION, PINNED_WHEELS
+from deerflow.community.cua.remote_backend import CuaRemoteBackend
+from deerflow.computer.backend import ActionRequest, HumanInputEvent, ObserveRequest
+from deerflow.computer.errors import ComputerError, ComputerErrorCode
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BRIDGE_DIR = REPO_ROOT / "docker" / "desktop-bridge"
+TOKEN = "t" * 40
+AUTH = {"authorization": f"Bearer {TOKEN}"}
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + struct.pack(">II", 1280, 800) + b"\x08\x02\x00\x00\x00"
+
+
+@pytest.fixture(scope="module")
+def bridge_module():
+    spec = importlib.util.spec_from_file_location("desktop_bridge_under_test", BRIDGE_DIR / "bridge.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+        yield module
+    finally:
+        sys.modules.pop(spec.name, None)
+
+
+class FakeDriver:
+    """Stands in for `cua-driver serve`: records what reaches it and answers like it."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.methods: list[str] = []
+        self.headers: list[httpx.Headers] = []
+        self.fail_next: list[str] = []
+        self.tool_errors: set[str] = set()
+        self.snapshot = 0
+        self.down = False
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            raise httpx.ConnectError("refused", request=request)
+        if request.method != "POST":
+            return httpx.Response(405)
+        body = json.loads(request.content)
+        method = body["method"]
+        self.methods.append(method)
+        self.headers.append(request.headers)
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if self.fail_next and self.fail_next[0] == method:
+            self.fail_next.pop(0)
+            raise httpx.ReadError("connection lost", request=request)
+
+        def reply(result: Any, **headers: str) -> httpx.Response:
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result}, headers=headers)
+
+        if method == "initialize":
+            return reply({"protocolVersion": "2025-03-26", "capabilities": {"tools": {}, "resources": {}}, "instructions": "driver"}, **{"mcp-session-id": f"sid-{len(self.methods)}"})
+        if method == "tools/list":
+            names = [*sorted(ALLOWED_DRIVER_TOOLS), "launch_app", "kill_app", "clipboard_read", "run_script", "install_extension"]
+            return reply({"tools": [{"name": name} for name in names]})
+        name, arguments = body["params"]["name"], body["params"]["arguments"]
+        self.calls.append((name, arguments))
+        if name in self.tool_errors:
+            return reply({"isError": True, "content": [{"type": "text", "text": "refused"}], "structuredContent": {"code": "background_unavailable"}})
+        if name == "list_windows":
+            return reply({"content": [], "structuredContent": {"windows": [{"window_id": 7, "pid": 42, "app_name": "firefox-esr", "title": "Home", "is_on_screen": True}]}})
+        if name == "get_window_state":
+            self.snapshot += 1
+            snapshot_id = f"s{self.snapshot:08d}"
+            return reply({"content": [{"type": "text", "text": f"snapshot_id={snapshot_id}"}], "structuredContent": {"snapshot_id": snapshot_id, "tree_markdown": '- [3] entry "Search"', "returned_element_count": 1}})
+        if name == "get_desktop_state":
+            return reply({"content": [{"type": "image", "mimeType": "image/png", "data": base64.b64encode(PNG).decode()}], "structuredContent": {"screenshot_width": 1280, "screenshot_height": 800}})
+        return reply({"content": [{"type": "text", "text": "done"}], "structuredContent": {"effect": "unverifiable"}})
+
+
+def _settings(bridge_module, **overrides: Any):
+    return bridge_module.BridgeSettings(**{"token": TOKEN, "upstream_token": "inner-token", **overrides})
+
+
+def _client(bridge_module, driver: FakeDriver, **overrides: Any) -> httpx.AsyncClient:
+    app = bridge_module.create_app(_settings(bridge_module, **overrides), transport=httpx.MockTransport(driver))
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://bridge")
+    client.bridge = app.state.bridge  # type: ignore[attr-defined]
+    return client
+
+
+async def _rpc(client: httpx.AsyncClient, method: str, params: Any = None, *, label: str = "df-lease", request_id: int = 1) -> httpx.Response:
+    body: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id, "method": method}
+    if params is not None:
+        body["params"] = params
+    return await client.post("/mcp", json=body, headers={**AUTH, "x-cua-agent-session": label})
+
+
+async def _call(client: httpx.AsyncClient, name: str, arguments: dict[str, Any], *, label: str = "df-lease") -> dict[str, Any]:
+    response = await _rpc(client, "tools/call", {"name": name, "arguments": arguments}, label=label)
+    assert response.status_code == 200
+    return response.json()
+
+
+def test_settings_refuse_an_unsafe_bridge(bridge_module):
+    with pytest.raises(bridge_module.BridgeConfigError, match="at least 32"):
+        bridge_module.BridgeSettings(token="short")
+    with pytest.raises(bridge_module.BridgeConfigError, match="at least 32"):
+        bridge_module.BridgeSettings.from_env({})
+    with pytest.raises(bridge_module.BridgeConfigError, match="DESKTOP_BRIDGE_TOKEN_TYPE"):
+        bridge_module.BridgeSettings.from_env({"CUA_ENV_TOKEN": TOKEN, "DESKTOP_BRIDGE_TOKEN_TYPE": "typo"})
+    with pytest.raises(bridge_module.BridgeConfigError, match="must be a number"):
+        bridge_module.BridgeSettings.from_env({"CUA_ENV_TOKEN": TOKEN, "DESKTOP_BRIDGE_IDLE_SECONDS": "soon"})
+
+    settings = bridge_module.BridgeSettings.from_env({"CUA_ENV_TOKEN": TOKEN, "DESKTOP_DRIVER_PORT": "7001", "DESKTOP_DRIVER_TOKEN": "inner", "DESKTOP_BRIDGE_RESET_COMMAND": "/usr/local/bin/desktop-reset --now"})
+    assert settings.token == TOKEN
+    assert settings.upstream_url == "http://127.0.0.1:7001"
+    assert settings.reset_command == ("/usr/local/bin/desktop-reset", "--now")
+    assert bridge_module.BridgeSettings.from_env({"DESKTOP_BRIDGE_TOKEN": "b" * 32, "CUA_ENV_TOKEN": TOKEN}).token == "b" * 32
+    assert TOKEN not in repr(settings) and "inner" not in repr(settings)
+
+
+@pytest.mark.asyncio
+async def test_bearer_token_guards_mcp_and_health_reports_the_driver(bridge_module):
+    driver = FakeDriver()
+    async with _client(bridge_module, driver) as client:
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        assert (await client.post("/mcp", json=body)).status_code == 401
+        assert (await client.post("/mcp", json=body, headers={"authorization": "Bearer " + "x" * 40})).status_code == 401
+        assert (await client.post("/mcp", json=body, headers={"authorization": "Bearer inner-token"})).status_code == 401
+        assert (await client.delete("/mcp")).status_code == 401
+        assert driver.methods == []
+
+        assert (await client.post("/mcp", json=body, headers={**AUTH, "x-cua-agent-session": "bad label"})).status_code == 400
+        assert (await client.post("/mcp", content=b"{", headers=AUTH)).status_code == 400
+        assert (await client.post("/mcp", content=b"x" * (bridge_module.MAX_REQUEST_BYTES + 1), headers=AUTH)).status_code == 413
+
+        assert (await client.get("/health")).status_code == 200
+        driver.down = True
+        assert (await client.get("/health")).status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_only_deerflow_tools_and_arguments_reach_the_driver(bridge_module):
+    driver = FakeDriver()
+    async with _client(bridge_module, driver) as client:
+        listed = (await _rpc(client, "tools/list")).json()["result"]["tools"]
+        assert {tool["name"] for tool in listed} == set(bridge_module.ALLOWED_ARGUMENTS) == set(ALLOWED_DRIVER_TOOLS)
+
+        initialized = (await _rpc(client, "initialize", {"protocolVersion": "2025-03-26"})).json()["result"]
+        assert initialized["capabilities"] == {"tools": {}}
+
+        for tool in ("launch_app", "run_script", "clipboard_read", "install_extension", "end_session"):
+            refused = await _call(client, tool, {})
+            assert refused["error"]["code"] == -32601
+        for tool, arguments in (
+            ("get_window_state", {"pid": 42, "window_id": 7, "screenshot_out_file": "/tmp/x.png"}),
+            ("get_desktop_state", {"session": "df-other"}),
+            ("click", {"x": 1, "y": 2, "delivery_mode": "background"}),
+            ("type_text", {"text": "a", "delay_ms": 5}),
+        ):
+            refused = await _call(client, tool, arguments)
+            assert refused["error"]["code"] == -32602
+        assert (await _rpc(client, "resources/list")).json()["error"]["code"] == -32601
+        assert driver.calls == []
+        assert all(headers["authorization"] == "Bearer inner-token" for headers in driver.headers)
+
+
+@pytest.mark.asyncio
+async def test_actions_run_in_the_foreground_and_reads_are_untouched(bridge_module):
+    driver = FakeDriver()
+    async with _client(bridge_module, driver) as client:
+        await _call(client, "list_windows", {})
+        await _call(client, "get_desktop_state", {"max_image_dimension": 1280})
+        await _call(client, "press_key", {"key": "a", "modifiers": ["ctrl"], "pid": 42, "window_id": 7})
+        await _call(client, "click", {"scope": "desktop", "x": 5, "y": 6, "button": "left", "count": 1})
+        await _call(client, "scroll", {"pid": 42, "window_id": 7, "direction": "down", "by": "line", "amount": 3})
+        await _call(client, "drag", {"pid": 42, "window_id": 7, "from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4})
+
+    assert driver.calls[0] == ("list_windows", {})
+    assert driver.calls[1] == ("get_desktop_state", {"max_image_dimension": 1280})
+    assert [arguments["delivery_mode"] for _name, arguments in driver.calls[2:]] == ["foreground"] * 4
+    assert driver.calls[3][1]["scope"] == "desktop"
+
+
+@pytest.mark.asyncio
+async def test_typing_by_element_token_clicks_the_element_then_types_real_keys(bridge_module):
+    driver = FakeDriver()
+    async with _client(bridge_module, driver) as client:
+        await _call(client, "get_window_state", {"pid": 42, "window_id": 7, "tree_format": "markdown"})
+        typed = await _call(client, "type_text", {"text": "hello", "element_token": "s00000001:3"})
+        assert typed["id"] == 1 and typed["result"]["structuredContent"]["effect"] == "unverifiable"
+        assert driver.calls[1:] == [
+            ("click", {"element_token": "s00000001:3", "button": "left", "delivery_mode": "foreground"}),
+            ("type_text", {"text": "hello", "pid": 42, "window_id": 7, "delivery_mode": "foreground"}),
+        ]
+
+        # A token the bridge never saw goes through unchanged, so the driver reports it stale.
+        await _call(client, "type_text", {"text": "x", "element_token": "s99999999:1"})
+        assert driver.calls[-1] == ("type_text", {"text": "x", "element_token": "s99999999:1", "delivery_mode": "foreground"})
+
+        # Another label cannot use this label's snapshot.
+        await _call(client, "type_text", {"text": "x", "element_token": "s00000001:3"}, label="df-other")
+        assert driver.calls[-1][1].get("element_token") == "s00000001:3"
+
+        # When the element cannot be clicked, nothing is typed anywhere.
+        driver.tool_errors.add("click")
+        before = len(driver.calls)
+        failed = await _call(client, "type_text", {"text": "secret", "element_token": "s00000001:3"})
+        assert failed["result"]["isError"] is True
+        assert [name for name, _arguments in driver.calls[before:]] == ["click"]
+
+    passthrough = FakeDriver()
+    async with _client(bridge_module, passthrough, token_type_mode="passthrough") as client:
+        await _call(client, "get_window_state", {"pid": 42, "window_id": 7})
+        await _call(client, "type_text", {"text": "hello", "element_token": "s00000001:3"})
+        assert passthrough.calls[-1] == ("type_text", {"text": "hello", "element_token": "s00000001:3", "delivery_mode": "foreground"})
+
+
+@pytest.mark.asyncio
+async def test_each_label_keeps_its_own_driver_session_until_deleted(bridge_module):
+    driver = FakeDriver()
+    async with _client(bridge_module, driver) as client:
+        bridge = client.bridge  # type: ignore[attr-defined]
+        await _call(client, "list_windows", {}, label="df-a")
+        await _call(client, "list_windows", {}, label="df-a")
+        await _call(client, "get_desktop_state", {}, label="df-a-v")
+        assert driver.methods.count("initialize") == 2
+        agent, viewer = bridge._sessions["df-a"], bridge._sessions["df-a-v"]
+        assert agent.client is not viewer.client
+        assert agent.mcp_session_id != viewer.mcp_session_id
+        sent = [headers.get("mcp-session-id") for headers, method in zip(driver.headers, driver.methods) if method == "tools/call"]
+        assert sent == [agent.mcp_session_id, agent.mcp_session_id, viewer.mcp_session_id]
+
+        assert (await client.delete("/mcp", headers={**AUTH, "x-cua-agent-session": "df-a"})).status_code == 204
+        assert agent.client.is_closed and "df-a" not in bridge._sessions
+        assert (await client.delete("/mcp", headers={**AUTH, "x-cua-agent-session": "df-a"})).status_code == 204
+        await _call(client, "list_windows", {}, label="df-a")
+        assert driver.methods.count("initialize") == 3
+
+        for index in range(bridge_module.MAX_SESSIONS):
+            await _rpc(client, "ping", label=f"df-extra-{index}")
+        assert (await _rpc(client, "ping", label="df-one-too-many")).status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_a_lost_connection_retries_reads_but_never_repeats_an_action(bridge_module, caplog: pytest.LogCaptureFixture):
+    caplog.set_level(logging.DEBUG)
+    driver = FakeDriver()
+    async with _client(bridge_module, driver) as client:
+        await _call(client, "get_window_state", {"pid": 42, "window_id": 7})
+        driver.fail_next = ["tools/call"]
+        windows = await _call(client, "list_windows", {})
+        assert "windows" in windows["result"]["structuredContent"]
+        assert driver.methods.count("initialize") == 2
+        # The driver forgot the old session with its connection, so the bridge forgets its snapshots.
+        assert client.bridge._sessions["df-lease"].snapshots == {}  # type: ignore[attr-defined]
+
+        driver.fail_next = ["tools/call"]
+        before = len(driver.methods)
+        response = await _rpc(client, "tools/call", {"name": "type_text", "arguments": {"text": "p4ss-w0rd-typed", "pid": 42, "window_id": 7}})
+        assert response.status_code == 502
+        assert driver.methods[before:].count("tools/call") == 1
+
+        driver.down = True
+        assert (await _rpc(client, "tools/call", {"name": "list_windows", "arguments": {}})).status_code == 502
+        assert (await _rpc(client, "initialize", {}, label="df-new")).status_code == 502
+    assert "p4ss-w0rd-typed" not in caplog.text
+    assert TOKEN not in caplog.text and "inner-token" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_desktop_resets_once_after_a_conversation_closes(bridge_module, tmp_path: Path):
+    marker = tmp_path / "resets"
+    command = (sys.executable, "-c", f"open({str(marker)!r}, 'a').write('x')")
+    driver = FakeDriver()
+    async with _client(bridge_module, driver, reset_command=command) as client:
+        bridge = client.bridge  # type: ignore[attr-defined]
+
+        # A label that never touched the desktop leaves it alone.
+        await _rpc(client, "initialize", {}, label="df-probe")
+        await client.delete("/mcp", headers={**AUTH, "x-cua-agent-session": "df-probe"})
+        assert bridge._reset_task is None
+
+        await _call(client, "list_windows", {}, label="df-a")
+        await _call(client, "get_desktop_state", {}, label="df-a-v")
+        await client.delete("/mcp", headers={**AUTH, "x-cua-agent-session": "df-a"})
+        assert bridge._reset_task is None  # the viewer label is still open
+        await client.delete("/mcp", headers={**AUTH, "x-cua-agent-session": "df-a-v"})
+        # The next conversation waits for the reset instead of seeing the old state.
+        await _call(client, "list_windows", {}, label="df-b")
+        assert marker.read_text() == "x"
+
+        # A caller that vanished without DELETE is closed by the idle reaper.
+        bridge._sessions["df-b"].last_used = time.monotonic() - bridge._settings.idle_seconds - 1
+        await bridge.reap_idle()
+        assert "df-b" not in bridge._sessions
+        await bridge._reset_task
+        assert marker.read_text() == "xx"
+
+
+@pytest.mark.asyncio
+async def test_cua_remote_backend_drives_the_bridge(bridge_module):
+    driver = FakeDriver()
+    app = bridge_module.create_app(_settings(bridge_module), transport=httpx.MockTransport(driver))
+    backend = CuaRemoteBackend(
+        base_url="http://bridge:3211",
+        token=TOKEN,
+        timeout_seconds=5.0,
+        session_label="df-lease9",
+        transport=httpx.ASGITransport(app=app),
+    )
+    await backend.open()
+    assert backend.capabilities.stream is True and backend.capabilities.human_input is True
+
+    windows = await backend.observe(ObserveRequest(window_id=None, query=None, since_latest=False, include_screenshot=False, max_elements=50, max_image_dimension=1024))
+    assert "window_id=7" in windows.text
+    observed = await backend.observe(ObserveRequest(window_id=7, query="Search", since_latest=True, include_screenshot=True, max_elements=50, max_image_dimension=1024))
+    assert observed.backend_ref == "s00000001" and observed.element_count == 1
+
+    outcome = await backend.act(ActionRequest(kind="type", window_id=7, backend_ref=observed.backend_ref, element_index=3, text="hello"))
+    assert outcome.effect == "unverifiable"
+    assert [name for name, _arguments in driver.calls[-2:]] == ["click", "type_text"]
+    assert driver.calls[-1][1] == {"text": "hello", "pid": 42, "window_id": 7, "delivery_mode": "foreground"}
+
+    frame = await backend.capture_frame()
+    assert (frame.width, frame.height) == (1280, 800)
+    await backend.dispatch_human_input(HumanInputEvent(kind="key", key="enter"))
+    assert driver.calls[-1] == ("press_key", {"scope": "desktop", "key": "enter", "modifiers": [], "delivery_mode": "foreground"})
+
+    driver.tool_errors.add("press_key")
+    with pytest.raises(ComputerError) as refused:
+        await backend.act(ActionRequest(kind="key", window_id=7, backend_ref=None, key="a"))
+    assert refused.value.code is not ComputerErrorCode.BACKEND_UNAVAILABLE
+
+    bridge = app.state.bridge
+    assert set(bridge._sessions) == {"df-lease9", "df-lease9-v"}
+    await backend.close()
+    assert bridge._sessions == {}
+    await bridge.aclose()
+
+    wrong = CuaRemoteBackend(base_url="http://bridge:3211", token="w" * 40, timeout_seconds=5.0, session_label="df-x", transport=httpx.ASGITransport(app=app))
+    with pytest.raises(ComputerError) as denied:
+        await wrong.open()
+    assert denied.value.code is ComputerErrorCode.BACKEND_UNAVAILABLE
+
+
+def test_image_pins_the_same_driver_as_the_installer_and_stays_mit_only():
+    requirements = (BRIDGE_DIR / "requirements.txt").read_text()
+    assert f"cua-driver=={PINNED_CUA_DRIVER_VERSION}" in requirements
+    assert f"cua-driver=={PINNED_CUA_DRIVER_VERSION}" in (BRIDGE_DIR / "requirements.in").read_text()
+    for platform_key in (("linux", "x86_64"), ("linux", "aarch64")):
+        assert f"sha256:{PINNED_WHEELS[platform_key].sha256}" in requirements
+    # Every requirement line carries a hash, so pip's --require-hashes holds.
+    pins = [line for line in requirements.splitlines() if line and not line.startswith((" ", "#"))]
+    assert pins and all("==" in line and line.rstrip().endswith("\\") for line in pins)
+
+    dockerfile = (BRIDGE_DIR / "Dockerfile").read_text()
+    assert "--require-hashes" in dockerfile
+    assert "USER 1000:1000" in dockerfile
+    shipped = "\n".join(path.read_text() for path in BRIDGE_DIR.iterdir() if path.is_file() and path.suffix != ".md").lower()
+    for forbidden in ("spacesd", "cua-relay", "cua-perception", "cua-som", "omniparser", "cua-sandbox"):
+        assert forbidden not in shipped
+
+
+def test_compose_overlay_keeps_the_desktop_unprivileged_and_unpublished():
+    overlay = yaml.safe_load((REPO_ROOT / "docker" / "docker-compose.desktop-bridge.yaml").read_text())
+    assert list(overlay["services"]) == ["desktop-bridge"]
+    service = overlay["services"]["desktop-bridge"]
+    # Only the Compose network reaches the bridge; a published port would expose desktop control.
+    assert "ports" not in service
+    assert service["read_only"] is True
+    assert service["cap_drop"] == ["ALL"]
+    assert "no-new-privileges:true" in service["security_opt"]
+    assert service["build"]["context"] == "./desktop-bridge"
+    # The token has no default: Compose refuses to start the desktop without one.
+    assert service["environment"]["CUA_ENV_TOKEN"].startswith("${CUA_ENV_TOKEN:?")
