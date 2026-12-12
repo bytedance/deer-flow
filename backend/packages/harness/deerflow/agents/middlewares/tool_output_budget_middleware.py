@@ -34,7 +34,7 @@ import shlex
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace as dc_replace
-from typing import TYPE_CHECKING, Any, NamedTuple, override
+from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple, override
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
@@ -222,57 +222,110 @@ def _build_externalized_filename(*, tool_name: str, tool_call_id: str, content: 
 
 # A mounted sandbox owns its outputs directory and everything below it, so it
 # can replace ``outputs`` or ``outputs/<storage_subdir>`` with a symlink to any
-# path on the Gateway host. Host writes open both levels without following a
-# link and create files relative to that descriptor, so a link planted after
-# the check cannot redirect them either. Windows has no ``dir_fd`` support and
-# refuses links and junctions by path instead. ``os.supports_dir_fd`` never
-# lists ``os.replace``; it uses the same ``renameat`` as ``os.rename``.
+# path on the Gateway host. Host reads, writes and cleanup open both levels
+# without following a link and name files relative to that descriptor, so a
+# link planted after the check cannot redirect them either. Windows has no
+# ``dir_fd`` support and refuses links and junctions by path instead.
+# ``os.supports_dir_fd`` never lists ``os.replace``; it uses the same
+# ``renameat`` as ``os.rename``.
 _STORAGE_DIR_FD = os.name == "posix" and {os.open, os.mkdir, os.rename, os.unlink} <= os.supports_dir_fd
-_STORAGE_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+# O_PATH (Linux) and O_SEARCH (macOS) open a directory for lookups only, so
+# write and search permission suffices, as it does for path-based writes.
+# Elsewhere O_RDONLY also needs read (list) permission on the directory.
+_STORAGE_DIR_FLAGS = (getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+_STORAGE_FILE_READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
 
 
-def _open_storage_dir(storage_dir: str) -> int | None:
-    """Create and open ``<outputs>/<storage_subdir>`` without following links.
+def _refuse_link(path: str) -> None:
+    if os.path.islink(path) or os.path.isjunction(path):
+        raise OSError(errno.ELOOP, "Refusing to use tool output storage through a link", path)
 
-    Returns a directory descriptor that the caller closes, or ``None`` where
-    ``dir_fd`` is unsupported and the caller writes by path. Raises ``OSError``
-    when either level is a link or not a directory.
+
+class _StorageDir:
+    """``<outputs>/<storage_subdir>``, opened without following a link at either level.
+
+    With ``dir_fd`` support, every entry is named relative to the held
+    descriptor. Without it (Windows), entries are full paths, after both levels
+    were checked by path and refused when they are links or junctions.
     """
-    outputs_dir, name = os.path.split(storage_dir)
-    os.makedirs(outputs_dir, exist_ok=True)
-    if not _STORAGE_DIR_FD:
-        os.makedirs(storage_dir, exist_ok=True)
-        for path in (outputs_dir, storage_dir):
-            if os.path.islink(path) or os.path.isjunction(path):
-                raise OSError(errno.ELOOP, "Refusing to write tool output through a link", path)
-        return None
-    parent = os.open(outputs_dir, _STORAGE_DIR_FLAGS)
-    try:
+
+    def __init__(self, path: str, fd: int | None) -> None:
+        self.path = path
+        self.fd = fd
+
+    @classmethod
+    def open(cls, path: str, *, create: bool) -> _StorageDir:
+        """Open *path*, creating both levels when *create* is set.
+
+        Raises ``FileNotFoundError`` when a level is missing and *create* is
+        not set, and another ``OSError`` when a level is a link or not a
+        directory.
+        """
+        outputs_dir, name = os.path.split(path)
+        if create:
+            os.makedirs(outputs_dir, exist_ok=True)
+        if not _STORAGE_DIR_FD:
+            # Check each level before creating or using anything below it.
+            _refuse_link(outputs_dir)
+            if create:
+                try:
+                    os.mkdir(path)
+                except FileExistsError:
+                    pass
+            _refuse_link(path)
+            if not os.path.isdir(path):
+                if os.path.lexists(path):
+                    raise NotADirectoryError(errno.ENOTDIR, "Tool output storage is not a directory", path)
+                raise FileNotFoundError(errno.ENOENT, "Tool output storage is missing", path)
+            return cls(path, None)
+        parent = os.open(outputs_dir, _STORAGE_DIR_FLAGS)
         try:
-            os.mkdir(name, dir_fd=parent)
-        except FileExistsError:
-            pass
-        return os.open(name, _STORAGE_DIR_FLAGS, dir_fd=parent)
-    finally:
-        os.close(parent)
+            if create:
+                try:
+                    os.mkdir(name, dir_fd=parent)
+                except FileExistsError:
+                    pass
+            return cls(path, os.open(name, _STORAGE_DIR_FLAGS, dir_fd=parent))
+        finally:
+            os.close(parent)
 
+    def close(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
 
-def _storage_entry(storage_dir: str, dir_fd: int | None, name: str) -> str:
-    """Name *name* relative to *dir_fd*, or by full path without one."""
-    return name if dir_fd is not None else os.path.join(storage_dir, name)
+    def entry(self, name: str) -> str:
+        """Name *name* relative to the descriptor, or by full path without one."""
+        return name if self.fd is not None else os.path.join(self.path, name)
 
+    def at(self) -> dict[str, int]:
+        return {} if self.fd is None else {"dir_fd": self.fd}
 
-def _storage_kwargs(dir_fd: int | None, *, rename: bool = False) -> dict[str, int]:
-    if dir_fd is None:
-        return {}
-    return {"src_dir_fd": dir_fd, "dst_dir_fd": dir_fd} if rename else {"dir_fd": dir_fd}
+    def rename_at(self) -> dict[str, int]:
+        return {} if self.fd is None else {"src_dir_fd": self.fd, "dst_dir_fd": self.fd}
 
+    def opener(self) -> Callable[[str, int], int] | None:
+        """Create files relative to the descriptor with ``open()``'s default ``0o666`` mode."""
+        fd = self.fd
+        if fd is None:
+            return None
+        return lambda name, flags: os.open(name, flags, 0o666, dir_fd=fd)
 
-def _storage_opener(dir_fd: int | None) -> Callable[[str, int], int] | None:
-    """Create files relative to *dir_fd* with ``open()``'s default ``0o666`` mode."""
-    if dir_fd is None:
-        return None
-    return lambda name, flags: os.open(name, flags, 0o666, dir_fd=dir_fd)
+    def open_read(self, name: str) -> BinaryIO:
+        """Open *name* for reading without following a final link."""
+        if self.fd is None:
+            filepath = os.path.join(self.path, name)
+            _refuse_link(filepath)
+            return open(filepath, "rb")
+        fd = os.open(name, _STORAGE_FILE_READ_FLAGS, dir_fd=self.fd)
+        try:
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def unlink(self, name: str) -> None:
+        os.unlink(self.entry(name), **self.at())
 
 
 def _externalize(
@@ -288,7 +341,7 @@ def _externalize(
         return None
     storage_dir = os.path.join(outputs_path, storage_subdir)
     try:
-        dir_fd = _open_storage_dir(storage_dir)
+        storage = _StorageDir.open(storage_dir, create=True)
     except OSError:
         logger.warning("Tool output storage %s is not a plain directory; keeping the output inline", storage_dir, exc_info=True)
         return None
@@ -308,20 +361,19 @@ def _externalize(
         # unlike NamedTemporaryFile's fixed 0600 mode on mounted outputs.
         # newline="" keeps the bytes equal to the stamped blob ref; Windows
         # text mode would write CRLF and restore would discard the file.
-        with open(_storage_entry(storage_dir, dir_fd, candidate_name), "x", encoding="utf-8", newline="", opener=_storage_opener(dir_fd)) as f:
+        with open(storage.entry(candidate_name), "x", encoding="utf-8", newline="", opener=storage.opener()) as f:
             tmp_name = candidate_name
             f.write(content)
-        os.replace(_storage_entry(storage_dir, dir_fd, tmp_name), _storage_entry(storage_dir, dir_fd, filename), **_storage_kwargs(dir_fd, rename=True))
+        os.replace(storage.entry(tmp_name), storage.entry(filename), **storage.rename_at())
     except (OSError, UnicodeEncodeError):
         if tmp_name is not None:
             try:
-                os.unlink(_storage_entry(storage_dir, dir_fd, tmp_name), **_storage_kwargs(dir_fd))
+                storage.unlink(tmp_name)
             except OSError:
                 pass
         return None
     finally:
-        if dir_fd is not None:
-            os.close(dir_fd)
+        storage.close()
 
     return f"{_VIRTUAL_OUTPUTS_BASE}/{storage_subdir}/{filename}"
 
@@ -346,25 +398,15 @@ def _host_path_for_externalized_output(
     if posixpath.normpath(virtual_path) != virtual_path or posixpath.dirname(virtual_path) != virtual_dir:
         return None
     filename = posixpath.basename(virtual_path)
-    if not filename or filename in {".", ".."}:
+    if not filename or filename in {".", ".."} or "\\" in filename or "\0" in filename:
         return None
 
-    # realpath alone would follow a sandbox-planted link at either level: a
-    # linked outputs directory moves the containment root along with it.
-    outputs_dir = os.path.normpath(os.path.abspath(outputs_path))
-    if os.path.islink(outputs_dir) or os.path.islink(os.path.join(outputs_dir, storage_subdir)):
-        return None
-    outputs_root = os.path.realpath(outputs_dir)
-    storage_root = os.path.realpath(os.path.join(outputs_root, storage_subdir))
-    candidate = os.path.realpath(os.path.join(storage_root, filename))
-    try:
-        if os.path.commonpath([outputs_root, storage_root]) != outputs_root:
-            return None
-        if os.path.commonpath([storage_root, candidate]) != storage_root:
-            return None
-    except ValueError:
-        return None
-    if os.path.dirname(candidate) != storage_root:
+    # Stay anchored at the thread's own outputs directory. Resolving links here
+    # would move the root along with a sandbox-planted link; _StorageDir opens
+    # both levels without following one instead.
+    storage_dir = os.path.join(os.path.normpath(os.path.abspath(outputs_path)), storage_subdir)
+    candidate = os.path.join(storage_dir, filename)
+    if os.path.dirname(candidate) != storage_dir or os.path.basename(candidate) != filename:
         return None
     return candidate
 
@@ -1013,48 +1055,49 @@ def _has_tool_output_blob_refs(messages: list[Any]) -> bool:
     return any(isinstance(message, ToolMessage) and isinstance(getattr(message, "additional_kwargs", None), dict) and TOOL_OUTPUT_BLOB_KEY in message.additional_kwargs for message in messages)
 
 
-def _write_restored_output(filepath: str, data: bytes) -> bool:
+def _write_restored_output(filepath: str, data: bytes, *, storage: _StorageDir | None = None) -> bool:
     """Atomically publish restored bytes without exposing a partial file.
 
-    *filepath* was resolved and confined before this call; the write still
-    opens its directory without following links, because the sandbox can
-    swap one in between that check and this write.
+    Pass the *storage* handle that inspected the local copy, so the write
+    lands in that same directory; without one, the directory is opened (and
+    created) here.
     """
     directory, filename = os.path.split(filepath)
-    dir_fd: int | None = None
+    owned: _StorageDir | None = None
     tmp_name: str | None = None
     try:
-        dir_fd = _open_storage_dir(directory)
+        if storage is None:
+            storage = owned = _StorageDir.open(directory, create=True)
         candidate_name = f".tool-output-{uuid.uuid4().hex}.tmp"
         # Match initial publication's creation permissions for mounted sandbox
         # readers, while retaining the recovering Gateway's restrictive umask.
-        with open(_storage_entry(directory, dir_fd, candidate_name), "xb", opener=_storage_opener(dir_fd)) as handle:
+        with open(storage.entry(candidate_name), "xb", opener=storage.opener()) as handle:
             tmp_name = candidate_name
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(_storage_entry(directory, dir_fd, tmp_name), _storage_entry(directory, dir_fd, filename), **_storage_kwargs(dir_fd, rename=True))
+        os.replace(storage.entry(tmp_name), storage.entry(filename), **storage.rename_at())
         tmp_name = None
         return True
     except OSError:
         logger.warning("Failed to restore externalized tool output on this Gateway", exc_info=True)
         return False
     finally:
-        if tmp_name is not None:
+        if tmp_name is not None and storage is not None:
             try:
-                os.unlink(_storage_entry(directory, dir_fd, tmp_name), **_storage_kwargs(dir_fd))
+                storage.unlink(tmp_name)
             except FileNotFoundError:
                 pass
             except OSError:
                 logger.warning("Failed to clean up tool-output restore temp file", exc_info=True)
-        if dir_fd is not None:
-            os.close(dir_fd)
+        if owned is not None:
+            owned.close()
 
 
-def _discard_mismatched_output(filepath: str) -> None:
+def _discard_mismatched_output(storage: _StorageDir, filename: str) -> None:
     """Do not leave known-wrong bytes behind a trusted read_file reference."""
     try:
-        os.unlink(filepath)
+        storage.unlink(filename)
     except FileNotFoundError:
         pass
     except OSError:
@@ -1096,46 +1139,59 @@ def _restore_tool_output_blobs(messages: list[Any], *, outputs_path: str) -> Non
         )
         if filepath is None:
             continue
-
-        local_mismatch = False
+        directory, filename = os.path.split(filepath)
+        # One handle covers inspection, restoration and mismatch cleanup, so a
+        # link swapped in between them cannot redirect any of the three.
         try:
-            if os.stat(filepath).st_size != ref.size:
-                local_mismatch = True
-            else:
-                with open(filepath, "rb") as handle:
-                    if ref.matches(handle.read()):
-                        continue
-                    local_mismatch = True
+            storage = _StorageDir.open(directory, create=False)
         except FileNotFoundError:
-            pass
+            storage = None
         except OSError:
-            logger.warning("Failed to inspect local externalized tool output", exc_info=True)
+            logger.warning("Tool output storage %s is not a plain directory; skipping restore", directory, exc_info=True)
+            continue
 
-        if not store_resolved:
-            blob_store = get_blob_store_if_enabled()
-            store_resolved = True
-        if blob_store is None:
-            if local_mismatch:
-                _discard_mismatched_output(filepath)
-            continue
         try:
-            data = blob_store.get_bytes(ref)
-        except BlobStoreError:
-            logger.warning(
-                "Failed to resolve externalized tool output blob %s",
-                ref.sha256[:12],
-                exc_info=True,
-            )
-            if local_mismatch:
-                _discard_mismatched_output(filepath)
-            continue
-        if not ref.matches(data):
-            logger.warning("Blob backend returned mismatched tool output %s", ref.sha256[:12])
-            if local_mismatch:
-                _discard_mismatched_output(filepath)
-            continue
-        if not _write_restored_output(filepath, data) and local_mismatch:
-            _discard_mismatched_output(filepath)
+            local_mismatch = False
+            if storage is not None:
+                try:
+                    with storage.open_read(filename) as handle:
+                        if os.fstat(handle.fileno()).st_size != ref.size or not ref.matches(handle.read()):
+                            local_mismatch = True
+                        else:
+                            continue
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    logger.warning("Failed to inspect local externalized tool output", exc_info=True)
+
+            if not store_resolved:
+                blob_store = get_blob_store_if_enabled()
+                store_resolved = True
+            if blob_store is None:
+                if storage is not None and local_mismatch:
+                    _discard_mismatched_output(storage, filename)
+                continue
+            try:
+                data = blob_store.get_bytes(ref)
+            except BlobStoreError:
+                logger.warning(
+                    "Failed to resolve externalized tool output blob %s",
+                    ref.sha256[:12],
+                    exc_info=True,
+                )
+                if storage is not None and local_mismatch:
+                    _discard_mismatched_output(storage, filename)
+                continue
+            if not ref.matches(data):
+                logger.warning("Blob backend returned mismatched tool output %s", ref.sha256[:12])
+                if storage is not None and local_mismatch:
+                    _discard_mismatched_output(storage, filename)
+                continue
+            if not _write_restored_output(filepath, data, storage=storage) and storage is not None and local_mismatch:
+                _discard_mismatched_output(storage, filename)
+        finally:
+            if storage is not None:
+                storage.close()
 
 
 # ---------------------------------------------------------------------------

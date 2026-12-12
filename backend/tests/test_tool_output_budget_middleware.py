@@ -390,21 +390,32 @@ class TestExternalizePathTraversal:
 _needs_symlinks = pytest.mark.skipif(os.name == "nt", reason="creating symlinks needs privileges on Windows")
 
 
+_needs_search_only_dir_handle = pytest.mark.skipif(
+    os.name == "nt" or not (hasattr(os, "O_PATH") or hasattr(os, "O_SEARCH")) or os.geteuid() == 0,
+    reason="needs POSIX permission bits, O_PATH or O_SEARCH, and a non-root user",
+)
+
+
+def _swap_storage_dir_for_link(storage: pathlib.Path, target: pathlib.Path) -> pathlib.Path:
+    moved = storage.rename(storage.with_name("moved-by-sandbox"))
+    storage.symlink_to(target)
+    return moved
+
+
 def _swap_in_link_after_open(monkeypatch, target: pathlib.Path) -> list[pathlib.Path]:
-    """Replace the storage dir with a link right after the writer opened it."""
+    """Replace the storage dir with a link right after the Gateway opened it."""
     from deerflow.agents.middlewares import tool_output_budget_middleware as mod
 
-    real_open_storage_dir = mod._open_storage_dir
+    real_open = mod._StorageDir.open
     moved: list[pathlib.Path] = []
 
-    def open_then_swap(storage_dir: str):
-        dir_fd = real_open_storage_dir(storage_dir)
-        storage = pathlib.Path(storage_dir)
-        moved.append(storage.rename(storage.with_name("moved-by-sandbox")))
-        storage.symlink_to(target)
-        return dir_fd
+    def open_then_swap(path: str, *, create: bool):
+        storage = real_open(path, create=create)
+        if not moved:
+            moved.append(_swap_storage_dir_for_link(pathlib.Path(path), target))
+        return storage
 
-    monkeypatch.setattr(mod, "_open_storage_dir", open_then_swap)
+    monkeypatch.setattr(mod._StorageDir, "open", staticmethod(open_then_swap))
     return moved
 
 
@@ -454,29 +465,50 @@ class TestExternalizeStorageLinks:
         assert list(target.iterdir()) == []
         assert (moved[0] / path.rsplit("/", 1)[1]).read_text(encoding="utf-8") == "sandbox output"
 
-    @pytest.mark.parametrize("linked", ["storage-dir", "outputs-dir"])
+    @pytest.mark.parametrize("linked", ["storage-dir", "outputs-dir", "outputs-junction"])
     def test_path_fallback_refuses_links(self, tmp_path, monkeypatch, linked):
-        """Without dir_fd support (Windows), links are refused by path."""
+        """Without dir_fd support (Windows), links and junctions are refused by path."""
         from deerflow.agents.middlewares import tool_output_budget_middleware as mod
 
         monkeypatch.setattr(mod, "_STORAGE_DIR_FD", False)
         target = tmp_path / "host-dir"
         target.mkdir()
+        outputs = tmp_path / "outputs"
         if linked == "outputs-dir":
-            outputs = tmp_path / "outputs"
             outputs.symlink_to(target)
-            link = outputs
         else:
-            outputs = self._thread_outputs(tmp_path, "t1")
-            link = outputs / ".tool-results"
-            link.symlink_to(target)
-        assert _externalize("sandbox output", tool_name="bash", tool_call_id="call-1", outputs_path=str(outputs), storage_subdir=".tool-results") is None
-        assert [p for p in target.rglob("*") if p.is_file()] == []
-
-        link.unlink()
-        if linked == "outputs-dir":
             outputs.mkdir()
+        if linked == "storage-dir":
+            (outputs / ".tool-results").symlink_to(target)
+        real_isjunction = os.path.isjunction
+        if linked == "outputs-junction":
+            monkeypatch.setattr(os.path, "isjunction", lambda path: os.fspath(path) == str(outputs) or real_isjunction(path))
+
+        assert _externalize("sandbox output", tool_name="bash", tool_call_id="call-1", outputs_path=str(outputs), storage_subdir=".tool-results") is None
+        # Nothing is created through the link, not even the storage directory.
+        assert list(target.rglob("*")) == []
+        if linked == "outputs-junction":
+            assert list(outputs.iterdir()) == []
+
+        if linked == "outputs-dir":
+            outputs.unlink()
+            outputs.mkdir()
+        elif linked == "storage-dir":
+            (outputs / ".tool-results").unlink()
+        else:
+            monkeypatch.setattr(os.path, "isjunction", real_isjunction)
         path = _externalize("sandbox output", tool_name="bash", tool_call_id="call-1", outputs_path=str(outputs), storage_subdir=".tool-results")
+        assert path is not None
+        assert (outputs / ".tool-results" / path.rsplit("/", 1)[1]).read_text(encoding="utf-8") == "sandbox output"
+
+    @_needs_search_only_dir_handle
+    def test_outputs_dir_without_list_permission_still_persists(self, tmp_path):
+        outputs = self._thread_outputs(tmp_path, "t1")
+        outputs.chmod(0o300)
+        try:
+            path = _externalize("sandbox output", tool_name="bash", tool_call_id="call-1", outputs_path=str(outputs), storage_subdir=".tool-results")
+        finally:
+            outputs.chmod(0o700)
         assert path is not None
         assert (outputs / ".tool-results" / path.rsplit("/", 1)[1]).read_text(encoding="utf-8") == "sandbox output"
 
@@ -1924,7 +1956,7 @@ class TestToolOutputBlobRestore:
         assert reads == [ref]
 
     @_needs_symlinks
-    @pytest.mark.parametrize("linked", ["storage-dir", "outputs-dir", "swapped-after-check"])
+    @pytest.mark.parametrize("linked", ["storage-dir", "outputs-dir", "swapped-after-check", "output-file"])
     def test_restore_does_not_follow_sandbox_links(self, monkeypatch, tmp_path, linked):
         from deerflow.agents.middlewares import tool_output_budget_middleware as mod
 
@@ -1938,6 +1970,12 @@ class TestToolOutputBlobRestore:
             outputs.mkdir()
         if linked == "storage-dir":
             (outputs / ".tool-results").symlink_to(target)
+        if linked == "output-file":
+            # Even a host file with the expected bytes is not taken as the output.
+            host_copy = tmp_path / "host-copy"
+            host_copy.write_bytes(data)
+            (outputs / ".tool-results").mkdir()
+            (outputs / ".tool-results" / "remote_executor-tc-1.txt").symlink_to(host_copy)
         moved = _swap_in_link_after_open(monkeypatch, target) if linked == "swapped-after-check" else []
         request, _ = self._request(outputs, data)
 
@@ -1949,9 +1987,118 @@ class TestToolOutputBlobRestore:
 
         ToolOutputBudgetMiddleware().wrap_model_call(request, lambda prepared: [])
 
-        assert [p for p in target.rglob("*") if p.is_file()] == []
+        assert list(target.rglob("*")) == []
         if moved:
             assert (moved[0] / "remote_executor-tc-1.txt").read_bytes() == data
+        if linked == "output-file":
+            # The link itself is replaced; its target is never written.
+            restored = outputs / ".tool-results" / "remote_executor-tc-1.txt"
+            assert not restored.is_symlink()
+            assert restored.read_bytes() == data
+
+    @_needs_symlinks
+    @pytest.mark.parametrize("store", ["fails", "returns-other-bytes", "succeeds"])
+    def test_restore_stays_in_the_inspected_directory(self, monkeypatch, tmp_path, store):
+        """A link swapped in while the blob is read redirects neither cleanup nor the write."""
+        from deerflow.agents.middlewares import tool_output_budget_middleware as mod
+
+        data = b"restored output"
+        storage = tmp_path / "outputs" / ".tool-results"
+        storage.mkdir(parents=True)
+        (storage / "remote_executor-tc-1.txt").write_bytes(b"stale output")
+        target = tmp_path / "host-dir"
+        target.mkdir()
+        victim = target / "remote_executor-tc-1.txt"
+        victim.write_bytes(b"host file")
+        request, _ = self._request(tmp_path / "outputs", data)
+        moved: list[pathlib.Path] = []
+
+        class SwappingStore:
+            def get_bytes(self, requested: BlobRef) -> bytes:
+                moved.append(_swap_storage_dir_for_link(storage, target))
+                if store == "fails":
+                    raise BlobReadError("unavailable")
+                return data if store == "succeeds" else b"other bytes"
+
+        monkeypatch.setattr(mod, "get_blob_store_if_enabled", lambda: SwappingStore())
+
+        ToolOutputBudgetMiddleware().wrap_model_call(request, lambda prepared: [])
+
+        assert victim.read_bytes() == b"host file"
+        assert sorted(p.name for p in target.iterdir()) == ["remote_executor-tc-1.txt"]
+        restored = moved[0] / "remote_executor-tc-1.txt"
+        if store == "succeeds":
+            assert restored.read_bytes() == data
+        else:
+            assert not restored.exists()
+
+    @_needs_symlinks
+    @pytest.mark.parametrize("linked", ["outputs-dir", "outputs-junction", "storage-dir", "output-file"])
+    def test_restore_path_fallback_refuses_links(self, monkeypatch, tmp_path, linked):
+        """Without dir_fd support (Windows), recovery refuses links and junctions by path."""
+        from deerflow.agents.middlewares import tool_output_budget_middleware as mod
+
+        monkeypatch.setattr(mod, "_STORAGE_DIR_FD", False)
+        data = b"restored output"
+        target = tmp_path / "host-dir"
+        target.mkdir()
+        victim = target / "remote_executor-tc-1.txt"
+        victim.write_bytes(b"host file")
+        outputs = tmp_path / "outputs"
+        if linked == "outputs-dir":
+            outputs.symlink_to(target)
+        else:
+            (outputs / ".tool-results").mkdir(parents=True)
+        if linked == "outputs-junction":
+            real_isjunction = os.path.isjunction
+            monkeypatch.setattr(os.path, "isjunction", lambda path: os.fspath(path) == str(outputs) or real_isjunction(path))
+        if linked == "storage-dir":
+            (outputs / ".tool-results").rmdir()
+            (outputs / ".tool-results").symlink_to(target)
+        if linked == "output-file":
+            # Even a host file with the expected bytes is not taken as the output.
+            host_copy = tmp_path / "host-copy"
+            host_copy.write_bytes(data)
+            (outputs / ".tool-results" / "remote_executor-tc-1.txt").symlink_to(host_copy)
+        request, _ = self._request(outputs, data)
+
+        class SharedStore:
+            def get_bytes(self, requested: BlobRef) -> bytes:
+                return data
+
+        monkeypatch.setattr(mod, "get_blob_store_if_enabled", lambda: SharedStore())
+
+        ToolOutputBudgetMiddleware().wrap_model_call(request, lambda prepared: [])
+
+        assert victim.read_bytes() == b"host file"
+        assert sorted(p.name for p in target.iterdir()) == ["remote_executor-tc-1.txt"]
+        if linked == "output-file":
+            # The link itself is replaced; its target is never written.
+            restored = outputs / ".tool-results" / "remote_executor-tc-1.txt"
+            assert not restored.is_symlink()
+            assert restored.read_bytes() == data
+
+    @_needs_search_only_dir_handle
+    def test_restore_into_outputs_dir_without_list_permission(self, monkeypatch, tmp_path):
+        from deerflow.agents.middlewares import tool_output_budget_middleware as mod
+
+        data = b"restored output"
+        outputs = tmp_path / "outputs"
+        outputs.mkdir()
+        request, _ = self._request(outputs, data)
+
+        class SharedStore:
+            def get_bytes(self, requested: BlobRef) -> bytes:
+                return data
+
+        monkeypatch.setattr(mod, "get_blob_store_if_enabled", lambda: SharedStore())
+        outputs.chmod(0o300)
+        try:
+            ToolOutputBudgetMiddleware().wrap_model_call(request, lambda prepared: [])
+        finally:
+            outputs.chmod(0o700)
+
+        assert (outputs / ".tool-results" / "remote_executor-tc-1.txt").read_bytes() == data
 
     def test_digest_matching_local_file_avoids_blob_store(self, monkeypatch, tmp_path):
         from deerflow.agents.middlewares import tool_output_budget_middleware as mod
