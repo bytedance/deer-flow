@@ -7,6 +7,7 @@ import secrets
 from collections.abc import Awaitable, Callable, Iterable
 from typing import TYPE_CHECKING, override
 
+from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain.agents.middleware.types import ModelCallResult
@@ -260,10 +261,18 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             )
             existing = dict(message.additional_kwargs or {})
             existing[SKILL_CONTEXT_DENIED_KEY] = True
+            # The body was served even though activation was denied, so it still
+            # occupies the model's context and belongs to the skill bucket in the
+            # context-composition snapshot.
+            existing.update(provenance_kwargs(ContentKind.SKILL_BODY, "skill_read"))
             message.additional_kwargs = existing
             return message
         existing = dict(message.additional_kwargs or {})
         existing[SKILL_CONTEXT_ENTRY_KEY] = dict(entry)
+        # Provenance tells the context-composition reader these tokens are a
+        # skill body, not ordinary tool output. The durable skill_context entry
+        # above is a separate, activation-scoped fact.
+        existing.update(provenance_kwargs(ContentKind.SKILL_BODY, "skill_read"))
         args = request.tool_call.get("args") or {}
         usage = build_skill_usage(
             path,
@@ -296,6 +305,7 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             # skill evidence after checking the configured producer and path.
             existing = dict(message.additional_kwargs or {})
             existing.pop(SKILL_CONTEXT_ENTRY_KEY, None)
+            existing.pop(SKILL_CONTEXT_DENIED_KEY, None)
             existing.pop(SKILL_USAGE_KEY, None)
             message.additional_kwargs = existing
             if tool_call_id is None or str(message.tool_call_id) == tool_call_id:
@@ -354,6 +364,7 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             # skill evidence after checking the configured producer and path.
             existing = dict(message.additional_kwargs or {})
             existing.pop(SKILL_CONTEXT_ENTRY_KEY, None)
+            existing.pop(SKILL_CONTEXT_DENIED_KEY, None)
             existing.pop(SKILL_USAGE_KEY, None)
             message.additional_kwargs = existing
             if tool_call_id is None or str(message.tool_call_id) == tool_call_id:

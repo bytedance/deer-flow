@@ -1296,6 +1296,8 @@ def test_skill_read_stamp_gates_on_activate_decision():
     """A completed SKILL.md read only records a skill_context entry when the
     action-scoped skill:activate decision allows it; a denied read gets the
     denial marker instead (no durable context, tool policy, or secrets)."""
+    from deerflow_extension_api import ContentKind, read_provenance
+
     from deerflow.agents.middlewares.skill_context import SKILL_CONTEXT_DENIED_KEY, SKILL_CONTEXT_ENTRY_KEY
     from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
 
@@ -1307,11 +1309,19 @@ def test_skill_read_stamp_gates_on_activate_decision():
     stamped = middleware._stamp_skill_read_metadata(message, request, tool_name="read_file")
     assert SKILL_CONTEXT_ENTRY_KEY not in stamped.additional_kwargs
     assert stamped.additional_kwargs.get(SKILL_CONTEXT_DENIED_KEY) is True
+    denied_provenance = read_provenance(stamped)
+    assert denied_provenance is not None
+    assert denied_provenance.content_kind == ContentKind.SKILL_BODY
+    assert denied_provenance.producer_kind == "skill_read"
 
     request_ok, message_ok = _read_call_and_message("/mnt/skills/public/other-skill/SKILL.md")
     stamped_ok = middleware._stamp_skill_read_metadata(message_ok, request_ok, tool_name="read_file")
     assert SKILL_CONTEXT_DENIED_KEY not in stamped_ok.additional_kwargs
     assert SKILL_CONTEXT_ENTRY_KEY in stamped_ok.additional_kwargs
+    allowed_provenance = read_provenance(stamped_ok)
+    assert allowed_provenance is not None
+    assert allowed_provenance.content_kind == ContentKind.SKILL_BODY
+    assert allowed_provenance.producer_kind == "skill_read"
 
 
 def test_extract_skills_skips_denied_reads_without_warning(caplog):
@@ -1559,6 +1569,8 @@ def test_async_stamp_path_uses_aauthorize():
 def test_async_stamp_path_denies_via_aauthorize():
     import asyncio
 
+    from deerflow_extension_api import ContentKind, read_provenance
+
     from deerflow.agents.middlewares.skill_context import SKILL_CONTEXT_DENIED_KEY, SKILL_CONTEXT_ENTRY_KEY
     from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
 
@@ -1575,6 +1587,10 @@ def test_async_stamp_path_denies_via_aauthorize():
     assert provider.async_calls == ["demo-skill"]
     assert SKILL_CONTEXT_ENTRY_KEY not in stamped.additional_kwargs
     assert stamped.additional_kwargs.get(SKILL_CONTEXT_DENIED_KEY) is True
+    provenance = read_provenance(stamped)
+    assert provenance is not None
+    assert provenance.content_kind == ContentKind.SKILL_BODY
+    assert provenance.producer_kind == "skill_read"
 
 
 def test_describe_async_uses_aauthorize():
