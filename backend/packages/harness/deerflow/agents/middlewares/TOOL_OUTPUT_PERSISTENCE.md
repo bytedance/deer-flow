@@ -41,6 +41,28 @@ path: a concurrent publisher may already have replaced it and durably
 checkpointed that content. Remove published files only as part of inactive
 thread-data maintenance.
 
+## Sandbox-owned storage directory
+
+A mounted sandbox can replace `outputs` or `outputs/<storage_subdir>` with a
+symlink to any path on the Gateway host. On POSIX, `_StorageDir` opens both
+directory levels with `O_NOFOLLOW` and names every file relative to that
+descriptor, so a link planted after the check cannot redirect the operation.
+The handle is search-only (`O_PATH` on Linux, `O_SEARCH` on macOS), so an
+outputs directory with write and search permission but no read permission
+(mode `0300`) still works, as it does for path-based writes.
+
+- Publication: a refused link makes `_externalize` return `None` (inline
+  fallback).
+- Recovery: the restore path stays anchored at the thread's own outputs path
+  and is never resolved through links. One handle covers inspection, the
+  restored write and mismatch cleanup, so a link swapped in while the blob is
+  read redirects none of them. A refused directory skips recovery. A link at
+  the output file itself is never read; the restored file replaces the link.
+
+Windows has no `dir_fd` support. It refuses links and junctions by path at each
+level before creating or using anything below it, which leaves a check-to-use
+window there.
+
 ## Structured tool results
 
 `type=json` payloads count toward the configured text budget, including results
