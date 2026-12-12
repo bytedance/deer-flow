@@ -162,13 +162,22 @@ the Gateway logs one warning per such revision.
 
 ### Recursion Limits
 
-Gateway runs use the top-level `recursion_limit` as their LangGraph super-step
-budget when the request does not include an explicit value. It defaults to
-`100`; raise it for deployments whose normal tasks need longer agent loops.
-Valid request values take precedence, while invalid values fall back to the
-configured default. `max_recursion_limit` (default `1000`) caps both sources to
-limit runaway LLM cost. Both settings are read per run, so changes apply to the
-next request without a Gateway restart.
+Gateway runs can use a step budget (`recursion_limit`) or a model-turn
+budget (`max_turns`). DeerFlow translates turns to LangGraph super-steps using
+the middleware chain assembled for each graph invocation. The priority is:
+
+1. A valid request turn budget in `context.max_turns` or `config.configurable.max_turns`.
+2. A valid, explicit request `config.recursion_limit`.
+3. The custom agent's `max_turns`, then the global `max_turns` in `config.yaml`.
+4. The configured step budget (default `100` for Gateway API requests). The web
+   client retains its legacy fallback of `1000` by setting
+   `context.recursion_limit_is_fallback: true`.
+
+Invalid request budgets are ignored. The server clamps the resulting step
+budget to `max_recursion_limit` (default `1000`). Hooks that can jump between
+graph nodes, including Plan Mode completion reminders, make the turn
+translation approximate. These settings apply to the next request without a
+Gateway restart.
 
 A run that reaches its limit ends with status `error` and
 `stop_reason: recursion_capped`. Its error message lists up to five outputs it
@@ -180,6 +189,8 @@ channel's `session.config` (for all channels, one channel or one user) takes
 precedence. The GitHub channel instead uses `250`, or a higher
 `session.config` value, unless the agent sets `github.recursion_limit`.
 Embedded `DeerFlowClient` runs retain their own defaults and per-call options.
+The graph-only `make_lead_agent` factory uses the step limit supplied to
+LangGraph. Turn-budget translation for the lead graph happens in Gateway runs.
 
 ### Models
 

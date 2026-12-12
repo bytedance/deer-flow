@@ -1371,7 +1371,10 @@ async def test_persist_goal_evaluation_no_race_uses_caller_count():
 
 
 @pytest.mark.asyncio
-async def test_run_agent_strips_branch_checkpoint_for_goal_continuation(monkeypatch):
+@pytest.mark.parametrize("assembly_limit", [None, 37], ids=["raw-limit", "translated-limit"])
+async def test_run_agent_strips_branch_checkpoint_for_goal_continuation(monkeypatch, assembly_limit):
+    from deerflow.agents.lead_agent.agent import LeadAgentAssembly
+
     class FakeAgent:
         def __init__(self) -> None:
             self.calls = []
@@ -1383,7 +1386,7 @@ async def test_run_agent_strips_branch_checkpoint_for_goal_continuation(monkeypa
 
         def astream(self, input_payload, **kwargs):
             configurable = dict(kwargs["config"].get("configurable", {}))
-            self.calls.append((input_payload, configurable))
+            self.calls.append((input_payload, configurable, kwargs["config"]["recursion_limit"]))
 
             async def _gen():
                 yield {"messages": []}
@@ -1450,19 +1453,21 @@ async def test_run_agent_strips_branch_checkpoint_for_goal_continuation(monkeypa
         FakeRunManager(),
         record,
         ctx=worker.RunContext(checkpointer=None),
-        agent_factory=lambda config: fake_agent,
+        agent_factory=lambda config: LeadAgentAssembly(graph=fake_agent, descriptor=None, recursion_limit=assembly_limit),
         graph_input={"messages": [HumanMessage(content="start")]},
         config={
+            "recursion_limit": 90,
             "configurable": {
                 "thread_id": "thread-branch-continuation",
                 "checkpoint_ns": "branch",
                 "checkpoint_id": "old-checkpoint",
                 "checkpoint_map": {"": "old-checkpoint"},
-            }
+            },
         },
     )
 
     assert len(fake_agent.calls) == 2
+    assert [limit for _, _, limit in fake_agent.calls] == [assembly_limit or 90] * 2
     first_config = fake_agent.calls[0][1]
     second_config = fake_agent.calls[1][1]
     assert first_config["checkpoint_ns"] == "branch"

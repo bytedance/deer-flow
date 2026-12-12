@@ -438,6 +438,8 @@ export function buildRunContext({
     ...(conversationReferences?.length
       ? { conversation_references: [...conversationReferences] }
       : {}),
+    // The legacy Web step budget applies only when no turn budget is set.
+    recursion_limit_is_fallback: true,
     mode_default_fields: modeDefaultFields,
     thinking_enabled: explicitThinking ?? settings.mode !== "flash",
     is_plan_mode: settings.mode === "pro" || settings.mode === "ultra",

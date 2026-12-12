@@ -255,6 +255,8 @@ async def test_run_agent_streams_from_the_linearized_delta_resume(tmp_path):
     stale ``RunnableConfig`` built before linearization. This exercises the
     production boundary that hands the rewritten config to ``agent.astream``.
     """
+    from deerflow.agents.lead_agent.agent import LeadAgentAssembly
+
     db_path = tmp_path / "worker-branch.sqlite3"
     async with AsyncSqliteSaver.from_conn_string(str(db_path)) as checkpointer:
         await checkpointer.setup()
@@ -296,12 +298,20 @@ async def test_run_agent_streams_from_the_linearized_delta_resume(tmp_path):
             update_status=AsyncMock(),
         )
         created_graphs: list[Any] = []
+        observed_limits: list[int] = []
 
         def agent_factory(*, config):
             del config
             graph = _build_answer_graph(_DeltaChannelState, checkpointer, "a2-new")
             created_graphs.append(graph)
-            return graph
+            original_stream = graph.astream
+
+            def stream(input, *, config, **kwargs):
+                observed_limits.append(config["recursion_limit"])
+                return original_stream(input, config=config, **kwargs)
+
+            graph.astream = stream
+            return LeadAgentAssembly(graph=graph, descriptor=None, recursion_limit=37)
 
         await asyncio.wait_for(
             run_agent(
@@ -314,13 +324,14 @@ async def test_run_agent_streams_from_the_linearized_delta_resume(tmp_path):
                     "messages": [HumanMessage(content="q2", id="h2")],
                     "title": "User renamed title",
                 },
-                config=_run_config("worker-branch", base.config["configurable"]["checkpoint_id"]),
+                config={**_run_config("worker-branch", base.config["configurable"]["checkpoint_id"]), "recursion_limit": 90},
                 stream_modes=["values"],
             ),
             timeout=5,
         )
 
         assert record.status == RunStatus.success
+        assert observed_limits == [37]
         final_accessor = CheckpointStateAccessor.bind(created_graphs[-1], checkpointer, mode="delta")
         final = await final_accessor.aget(_run_config("worker-branch"))
         assert _ids(final) == ["h1", "a1", "h2", "a2-new"]
