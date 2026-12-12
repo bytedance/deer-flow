@@ -67,6 +67,9 @@ class ClaudeChatModel(ChatAnthropic):
     prompt_cache_size: int = 3
     auto_thinking_budget: bool = True
     retry_max_attempts: int = MAX_RETRIES
+    # False pins the model to its configured api_key: an empty or placeholder key is an
+    # error instead of falling back to Claude Code CLI credentials (managed profiles).
+    allow_cli_credentials: bool = True
     _is_oauth: bool = PrivateAttr(default=False)
     _oauth_access_token: str = PrivateAttr(default="")
 
@@ -104,10 +107,12 @@ class ClaudeChatModel(ChatAnthropic):
 
         # Try the explicit Claude Code OAuth handoff sources if no valid key.
         if not current_key or current_key in ("your-anthropic-api-key",):
+            if not self.allow_cli_credentials:
+                raise ValueError("An Anthropic API key is required; Claude Code CLI credentials are not used for this model")
             cred = load_claude_code_credential()
             if cred:
                 current_key = cred.access_token
-                logger.info(f"Using Claude Code CLI credential (source: {cred.source})")
+                logger.warning(f"No usable Anthropic API key configured; using Claude Code CLI credential (source: {cred.source}), prompt caching is disabled")
             else:
                 logger.warning("No Anthropic API key or explicit Claude Code OAuth credential found.")
 
