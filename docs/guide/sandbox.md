@@ -504,6 +504,8 @@ Each anchor must occur exactly once in the original file. Adjacent anchors are a
 
 When read-before-write is enabled, first use `read_file` to inspect the anchors. The tool checks the read mark against the file it opens for editing. Re-read and rebuild the batch if the file changes, including while approval is pending. Approval covers the whole batch. With HarnessGuard syntax blocking enabled, the guard checks the combined result for Python and JSON files whose original syntax is valid. Invalid arguments, a failed read or version check, rejected approval, and failed anchor or syntax checks all stop before writing. A successful batch makes one provider write and follows the provider's existing guarantees for I/O failures and concurrent external writers.
 
+An invalid parameter edit keeps the approval pending so you can correct it in the same card. To delete text, use an empty string for `new_str`. With syntax blocking enabled, deleting the entire contents of a valid JSON document is blocked.
+
 Deeply nested JSON returned by tools, including `read_file`, keeps its original content when result analysis reaches the JSON parser's depth limit. Explicit tool failures remain errors with an unknown category when depth prevents analysis.
 Tool-call arguments and clarification options nested past the JSON parser's recursion limit are treated as unusable opaque values instead of aborting the run.
 

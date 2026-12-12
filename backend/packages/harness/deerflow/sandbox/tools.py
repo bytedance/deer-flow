@@ -14,11 +14,13 @@ from contextvars import ContextVar
 from functools import lru_cache, partial
 from itertools import islice, pairwise
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Self
 
 from langchain.tools import tool
 from langchain_core.messages import ToolMessage
-from pydantic import BeforeValidator
+from langchain_core.tools import BaseTool, StructuredTool
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, model_validator, with_config
+from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import TypedDict
 
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
@@ -3740,9 +3742,10 @@ _ELISION_PLACEHOLDERS: tuple[tuple[str, str], ...] = (
 
 def _placeholder_pattern(template: str) -> str:
     """Return a regex matching any rendering of ``template``."""
-    pattern = re.escape(template)
-    pattern = pattern.replace(re.escape("{chars}"), r"[0-9]+")
-    return pattern.replace(re.escape("{tool_name}"), r"(?:write_file|str_replace)")
+    # Escape regex metacharacters in both Python and JSON Schema.
+    pattern = re.sub(r"([\\.^$|?*+(){}\[\]])", r"\\\1", template)
+    pattern = pattern.replace(r"\{chars\}", r"[0-9]+")
+    return pattern.replace(r"\{tool_name\}", r"(?:write_file|str_replace)")
 
 
 def elision_placeholder_error(value: str, *, argument: str = "write_file content") -> str | None:
@@ -4089,9 +4092,15 @@ def _splice_keeping_line_endings(content: str, spans: Iterator[tuple[int, int, l
     return out.getvalue()
 
 
+_REPLACEMENT_TEXT_SCHEMA = {
+    "not": {"anyOf": [{"pattern": rf"^\s*{_placeholder_pattern(template)}\s*$"} for template, _ in _ELISION_PLACEHOLDERS]},
+}
+
+
+@with_config(ConfigDict(extra="forbid"))
 class _StringEdit(TypedDict):
-    old_str: str
-    new_str: str
+    old_str: Annotated[str, Field(min_length=1)]
+    new_str: Annotated[str, Field(json_schema_extra=_REPLACEMENT_TEXT_SCHEMA)]
 
 
 def _reject_null_str_replace_arg(value: object) -> object:
@@ -4101,6 +4110,11 @@ def _reject_null_str_replace_arg(value: object) -> object:
 
 
 _NonNullStrReplaceArg = BeforeValidator(_reject_null_str_replace_arg)
+
+
+def _omitted_str_replace_arg() -> None:
+    return None
+
 
 # These callbacks belong to one tool call and receive the tool's locked
 # snapshot. The middleware owns each policy and its structured error.
@@ -4124,6 +4138,48 @@ def _validate_str_replace_args(old_str: str | None, new_str: str | None, replace
         if error is not None:
             return error
     return None
+
+
+class _StrReplaceArgs(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "oneOf": [
+                {"required": ["old_str", "new_str"], "not": {"required": ["edits"]}},
+                {"required": ["edits"], "not": {"anyOf": [{"required": [name]} for name in ("old_str", "new_str", "replace_all")]}},
+            ],
+        },
+    )
+
+    path: str = Field(description="The absolute path to the file to edit.")
+    old_str: Annotated[str | SkipJsonSchema[None], _NonNullStrReplaceArg] = Field(default_factory=_omitted_str_replace_arg, description="The substring to replace in a single edit.")
+    new_str: Annotated[str | SkipJsonSchema[None], _NonNullStrReplaceArg] = Field(
+        default_factory=_omitted_str_replace_arg, description="The replacement for a single edit. Use an empty string to delete.", json_schema_extra=_REPLACEMENT_TEXT_SCHEMA
+    )
+    description: str = Field(default="", description="Optional short explanation of this replacement shown in the UI.")
+    replace_all: Annotated[StrictBool | SkipJsonSchema[None], _NonNullStrReplaceArg] = Field(default_factory=_omitted_str_replace_arg, description="Replace all occurrences in a single edit. If omitted or false, replace only the first.")
+    edits: Annotated[Annotated[list[_StringEdit], Field(min_length=1)] | SkipJsonSchema[None], _NonNullStrReplaceArg] = Field(
+        default_factory=_omitted_str_replace_arg, description="A non-empty batch of edits. Omit old_str, new_str, and replace_all at the top level."
+    )
+
+    @model_validator(mode="after")
+    def _validate_edit(self) -> Self:
+        if error := _validate_str_replace_args(self.old_str, self.new_str, self.replace_all, self.edits):
+            raise ValueError(error)
+        return self
+
+
+class _StrReplaceInput(_StrReplaceArgs):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    runtime: Runtime
+
+
+class _StrReplaceTool(StructuredTool):
+    @property
+    def tool_call_schema(self) -> type[BaseModel]:
+        # LangChain's projected input model omits model-level schema and validation.
+        return _StrReplaceArgs
 
 
 def _batch_str_replace(content: str, edits: list[_StringEdit]) -> tuple[str | None, str | None]:
@@ -4157,15 +4213,14 @@ def _batch_str_replace(content: str, edits: list[_StringEdit]) -> tuple[str | No
     return _splice_keeping_line_endings(content, ((start, stop, lines) for start, stop, _, lines in located)), None
 
 
-@tool("str_replace", parse_docstring=True)
-def str_replace_tool(
+def _str_replace_tool_sync(
     runtime: Runtime,
     path: str,
-    old_str: Annotated[str | None, _NonNullStrReplaceArg] = None,
-    new_str: Annotated[str | None, _NonNullStrReplaceArg] = None,
+    old_str: str | None = None,
+    new_str: str | None = None,
     description: str = "",
-    replace_all: Annotated[bool | None, _NonNullStrReplaceArg] = None,
-    edits: Annotated[list[_StringEdit] | None, _NonNullStrReplaceArg] = None,
+    replace_all: bool | None = None,
+    edits: list[_StringEdit] | None = None,
 ) -> str | ToolMessage:
     """Replace text in one existing file. Use either old_str and new_str, or edits.
 
@@ -4180,14 +4235,6 @@ def str_replace_tool(
     as any ``new_str``. It can be used as ``old_str`` to replace a copy already in the
     file. If it does not match, call read_file before retrying with the actual
     text.
-
-    Args:
-        path: The **absolute** path to the file to replace the substring in.
-        old_str: The substring to replace in a single edit.
-        new_str: The replacement for a single edit. Use an empty string to delete.
-        description: Optional short explanation of this replacement shown in the UI.
-        replace_all: Whether to replace all occurrences of the substring. If False, only the first occurrence will be replaced. Default is False.
-        edits: Non-empty array of {old_str, new_str} pairs with non-empty anchors. Each new_str may be empty. Omit top-level old_str, new_str, and replace_all for a batch.
     """
     error = _validate_str_replace_args(old_str, new_str, replace_all, edits)
     if error is not None:
@@ -4262,11 +4309,11 @@ def str_replace_tool(
 async def _str_replace_tool_async(
     runtime: Runtime,
     path: str,
-    old_str: Annotated[str | None, _NonNullStrReplaceArg] = None,
-    new_str: Annotated[str | None, _NonNullStrReplaceArg] = None,
+    old_str: str | None = None,
+    new_str: str | None = None,
     description: str = "",
-    replace_all: Annotated[bool | None, _NonNullStrReplaceArg] = None,
-    edits: Annotated[list[_StringEdit] | None, _NonNullStrReplaceArg] = None,
+    replace_all: bool | None = None,
+    edits: list[_StringEdit] | None = None,
 ) -> str | ToolMessage:
     error = _validate_str_replace_args(old_str, new_str, replace_all, edits)
     if error is not None:
@@ -4287,4 +4334,8 @@ async def _str_replace_tool_async(
     )
 
 
-str_replace_tool.coroutine = _str_replace_tool_async
+str_replace_tool = _StrReplaceTool.from_function(_str_replace_tool_sync, coroutine=_str_replace_tool_async, name="str_replace", args_schema=_StrReplaceInput)
+
+
+def _uses_locked_str_replace_batch(tool: BaseTool | None, args: object) -> bool:
+    return tool is str_replace_tool and isinstance(args, dict) and "edits" in args

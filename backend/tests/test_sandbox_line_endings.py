@@ -19,6 +19,7 @@ import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 from langchain.tools import ToolRuntime
+from pydantic import ValidationError
 from support.scaling import LINEAR_LIMIT, growth
 
 import deerflow.sandbox.local.local_sandbox as local_sandbox
@@ -66,24 +67,20 @@ def _str_replace(tmp_path, monkeypatch, source: bytes, *, old_str: str, new_str:
 
 
 @pytest.mark.parametrize(
-    ("source", "edits", "extra_args", "expected", "error"),
+    ("source", "edits", "expected", "error"),
     [
-        (b"a\r\nb\nc\r\nd", [{"old_str": "c\nd", "new_str": "C\nD"}, {"old_str": "a\nb", "new_str": "A\nB"}], {}, b"A\r\nB\nC\r\nD", None),
-        (b"abcd", [{"old_str": "cd", "new_str": ""}, {"old_str": "ab", "new_str": "AB"}], {}, b"AB", None),
-        (b"abc", [], {}, b"abc", "non-empty"),
-        (b"abc", [{"old_str": "a", "new_str": "x"}], {"replace_all": False}, b"abc", "cannot be combined"),
-        (b"abc", [{"old_str": "a", "new_str": "x"}], {"old_str": "", "new_str": ""}, b"abc", "cannot be combined"),
-        (b"abc", [{"old_str": "", "new_str": "x"}], {}, b"abc", "Edit 1"),
-        (b"abc", [{"old_str": "a", "new_str": "x"}, {"old_str": "x", "new_str": "y"}], {}, b"abc", "Edit 2"),
-        (b"banana", [{"old_str": "ana", "new_str": "x"}], {}, b"banana", "multiple"),
-        (b"a\r\na\na\r\n", [{"old_str": "a\na", "new_str": "x"}], {}, b"a\r\na\na\r\n", "multiple"),
-        (b"a\r\na\r\na\n", [{"old_str": "a\r\na", "new_str": "x"}], {}, b"a\r\na\r\na\n", "multiple"),
-        (b"abc", [{"old_str": "bc", "new_str": "x"}, {"old_str": "ab", "new_str": "y"}], {}, b"abc", "Edit 1 overlaps edit 2"),
-        (None, [{"old_str": "a", "new_str": "x"}], {}, None, "File not found"),
-        (b"ok\xff", [{"old_str": "ok", "new_str": "x"}], {}, b"ok\xff", "UTF-8"),
+        (b"a\r\nb\nc\r\nd", [{"old_str": "c\nd", "new_str": "C\nD"}, {"old_str": "a\nb", "new_str": "A\nB"}], b"A\r\nB\nC\r\nD", None),
+        (b"abcd", [{"old_str": "cd", "new_str": ""}, {"old_str": "ab", "new_str": "AB"}], b"AB", None),
+        (b"abc", [{"old_str": "a", "new_str": "x"}, {"old_str": "x", "new_str": "y"}], b"abc", "Edit 2"),
+        (b"banana", [{"old_str": "ana", "new_str": "x"}], b"banana", "multiple"),
+        (b"a\r\na\na\r\n", [{"old_str": "a\na", "new_str": "x"}], b"a\r\na\na\r\n", "multiple"),
+        (b"a\r\na\r\na\n", [{"old_str": "a\r\na", "new_str": "x"}], b"a\r\na\r\na\n", "multiple"),
+        (b"abc", [{"old_str": "bc", "new_str": "x"}, {"old_str": "ab", "new_str": "y"}], b"abc", "Edit 1 overlaps edit 2"),
+        (None, [{"old_str": "a", "new_str": "x"}], None, "File not found"),
+        (b"ok\xff", [{"old_str": "ok", "new_str": "x"}], b"ok\xff", "UTF-8"),
     ],
 )
-def test_str_replace_batch_uses_one_snapshot_and_one_write(tmp_path, monkeypatch, source, edits, extra_args, expected, error):
+def test_str_replace_batch_uses_one_snapshot_and_one_write(tmp_path, monkeypatch, source, edits, expected, error):
     runtime = _local_runtime(tmp_path)
     target = tmp_path / "outputs" / "file.txt"
     if source is not None:
@@ -97,7 +94,6 @@ def test_str_replace_batch_uses_one_snapshot_and_one_write(tmp_path, monkeypatch
             "path": "/mnt/user-data/outputs/file.txt",
             "runtime": ToolRuntime(state=runtime.state, context=runtime.context, config={}, stream_writer=lambda _: None, tool_call_id=None, store=None, tools=[]),
             "edits": edits,
-            **extra_args,
         },
     )
 
@@ -128,8 +124,10 @@ async def test_batch_rejects_elided_new_text_before_sandbox_acquisition(monkeypa
         "edits": [{"old_str": "first", "new_str": "valid"}, {"old_str": "second", "new_str": placeholder}],
     }
 
-    for result in (str_replace_tool.invoke(payload), await str_replace_tool.ainvoke(payload)):
-        assert "edit 2 new_str" in result
+    with pytest.raises(ValidationError, match="edit 2 new_str"):
+        str_replace_tool.invoke(payload)
+    with pytest.raises(ValidationError, match="edit 2 new_str"):
+        await str_replace_tool.ainvoke(payload)
     sync_init.assert_not_called()
     async_init.assert_not_awaited()
 

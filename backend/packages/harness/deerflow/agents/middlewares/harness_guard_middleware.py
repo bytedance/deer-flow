@@ -37,7 +37,7 @@ from deerflow.agents.middlewares.tool_result_meta import (
 )
 from deerflow.agents.middlewares.tool_transform_meta import append_tool_transform
 from deerflow.config.harness_guard_config import HarnessGuardConfig
-from deerflow.sandbox.tools import _BATCH_SYNTAX_CHECK, _replace_keeping_line_endings, read_current_file_content
+from deerflow.sandbox.tools import _BATCH_SYNTAX_CHECK, _replace_keeping_line_endings, _uses_locked_str_replace_batch, read_current_file_content
 
 logger = logging.getLogger(__name__)
 
@@ -167,7 +167,7 @@ def classify_tool_error(content: str) -> ErrorSignature | None:
 
 def verify_content_syntax(file_path: str, content: str) -> str | None:
     """Validate content syntax for known formats. Returns error message if invalid."""
-    if not file_path or not content:
+    if not file_path:
         return None
 
     if file_path.endswith(".py"):
@@ -283,8 +283,7 @@ class HarnessGuardMiddleware(AgentMiddleware):
 
     @contextmanager
     def _batch_syntax_check(self, request: ToolCallRequest) -> Iterator[bool]:
-        args = request.tool_call.get("args")
-        batch = request.tool_call.get("name") == "str_replace" and isinstance(args, dict) and "edits" in args
+        batch = _uses_locked_str_replace_batch(request.tool, request.tool_call.get("args"))
         path = self._syntax_path(request) if batch else None
         if path is None:
             yield batch

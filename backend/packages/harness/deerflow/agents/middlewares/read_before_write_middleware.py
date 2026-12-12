@@ -65,6 +65,7 @@ from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.sandbox.read_file_contract import READ_FILE_EMPTY, READ_FILE_NO_CONTENT_RESULTS, count_file_lines
 from deerflow.sandbox.tools import (
     _BATCH_VERSION_CHECK,
+    _uses_locked_str_replace_batch,
     elision_placeholder_error,
     read_current_file_content,
     read_result_reports_failure,
@@ -250,7 +251,7 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
             try:
                 with sandbox_authorization_scope(request.runtime):
                     with self._lock_for(request, path):
-                        if self._is_batch(request):
+                        if _uses_locked_str_replace_batch(request.tool, request.tool_call.get("args")):
                             with self._batch_version_check(request, path):
                                 return handler(request)
                         blocked = self._check_write_gate(request)
@@ -291,7 +292,7 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
                     lock = self._lock_for(request, path)
                     await _acquire_gate_lock(lock)
                     try:
-                        if self._is_batch(request):
+                        if _uses_locked_str_replace_batch(request.tool, request.tool_call.get("args")):
                             with self._batch_version_check(request, path):
                                 return await handler(request)
                         check_task = asyncio.create_task(asyncio.to_thread(self._check_write_gate, request))
@@ -361,10 +362,6 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
         return "global"
 
     # -- gate ----------------------------------------------------------
-
-    @staticmethod
-    def _is_batch(request: ToolCallRequest) -> bool:
-        return request.tool_call["name"] == "str_replace" and "edits" in request.tool_call["args"]
 
     @contextmanager
     def _batch_version_check(self, request: ToolCallRequest, path: str) -> Iterator[None]:

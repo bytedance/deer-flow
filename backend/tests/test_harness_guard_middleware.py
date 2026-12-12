@@ -848,6 +848,53 @@ def test_batch_syntax_guard_checks_only_the_complete_edit(tmp_path, monkeypatch,
     assert target.read_bytes() == expected
 
 
+@pytest.mark.parametrize("delete_document", [True, False], ids=["empty-json", "valid-json"])
+def test_batch_syntax_guard_preserves_valid_json(tmp_path, monkeypatch, delete_document):
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from langchain.agents import create_agent
+
+    from deerflow.agents.thread_state import ThreadState
+    from deerflow.sandbox import tools
+    from deerflow.sandbox.local.local_sandbox import LocalSandbox
+
+    target = tmp_path / "test.json"
+    source = b'{\r\n  "first": 1,\r\n  "second": 2\r\n}\r\n'
+    target.write_bytes(source)
+    edits = (
+        [{"old_str": '{\r\n  "first": 1,\r\n', "new_str": ""}, {"old_str": '  "second": 2\r\n}\r\n', "new_str": ""}]
+        if delete_document
+        else [{"old_str": '"first": 1', "new_str": '"first": 3'}, {"old_str": '"second": 2', "new_str": '"second": 4'}]
+    )
+    sandbox = LocalSandbox("local:guard-json-test")
+    writes = MagicMock(wraps=sandbox.write_file)
+    monkeypatch.setattr(sandbox, "write_file", writes)
+    monkeypatch.setattr(tools, "ensure_sandbox_initialized", lambda _: sandbox)
+    graph = create_agent(
+        build_single_tool_call_model(tool_name="str_replace", tool_args={"path": "/mnt/user-data/workspace/test.json", "edits": edits}),
+        tools=[tools.str_replace_tool],
+        middleware=[HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True))],
+        state_schema=ThreadState,
+    )
+    result = graph.invoke(
+        {
+            "messages": [("user", "Apply both edits")],
+            "sandbox": {"sandbox_id": sandbox.id},
+            "thread_data": {"workspace_path": str(tmp_path)},
+        },
+        context={"thread_id": "guard-json-test"},
+    )
+    message = _last_tool_message(result)
+    if delete_document:
+        assert message.status == "error"
+        assert message.additional_kwargs[HARNESS_GUARD_KEY]["reason"] == "syntax_error"
+        writes.assert_not_called()
+        assert target.read_bytes() == source
+    else:
+        assert message.content == "OK"
+        assert writes.call_count == 1
+        assert target.read_bytes() == b'{\r\n  "first": 3,\r\n  "second": 4\r\n}\r\n'
+
+
 class TestAlternatingLoopGraph:
     @pytest.mark.asyncio
     async def test_recovery_result_reaches_state_unchanged(self):

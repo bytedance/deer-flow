@@ -18,10 +18,13 @@ import warnings
 from unittest.mock import ANY, AsyncMock
 
 import pytest
+from jsonschema import Draft202012Validator
 from langchain.tools import ToolRuntime
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import ValidationError
 
+from deerflow.approvals.policy import tool_descriptor
+from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.sandbox.tools import (
     bash_tool,
     glob_tool,
@@ -244,20 +247,47 @@ async def test_sandbox_tool_sync_async_signatures_and_forwarding_stay_aligned(
 
 
 @pytest.mark.parametrize(
-    "invalid",
+    ("args", "valid"),
     [
-        {"edits": None},
-        {"edits": {"old_str": "a", "new_str": "b"}},
-        {"edits": [{"old_str": "a"}]},
-        {"edits": [{"old_str": "a", "new_str": 1}]},
-        {"old_str": None},
-        {"new_str": None},
-        {"replace_all": None},
+        ({"old_str": "a", "new_str": ""}, True),
+        ({"old_str": "", "new_str": "b", "replace_all": False}, True),
+        ({"old_str": "a", "new_str": "b", "replace_all": True}, True),
+        ({"edits": [{"old_str": "a", "new_str": ""}]}, True),
+        ({"edits": [{"old_str": "a", "new_str": "Note: " + WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=12)}]}, True),
+        ({}, False),
+        ({"edits": None}, False),
+        ({"edits": []}, False),
+        ({"edits": {"old_str": "a", "new_str": "b"}}, False),
+        ({"edits": [{"old_str": "a"}]}, False),
+        ({"edits": [{"old_str": "", "new_str": "b"}]}, False),
+        ({"edits": [{"old_str": "a", "new_str": 1}]}, False),
+        ({"edits": [{"old_str": "a", "new_str": "b", "replace_all": True}]}, False),
+        ({"edits": [{"old_str": "a", "new_str": "b"}], "old_str": "a"}, False),
+        ({"edits": [{"old_str": "a", "new_str": "b"}], "new_str": "b"}, False),
+        ({"edits": [{"old_str": "a", "new_str": "b"}], "replace_all": False}, False),
+        ({"old_str": "a"}, False),
+        ({"old_str": None, "new_str": "b"}, False),
+        ({"old_str": "a", "new_str": None}, False),
+        ({"old_str": "a", "new_str": "b", "replace_all": None}, False),
+        ({"old_str": "a", "new_str": "b", "replace_all": "true"}, False),
+        ({"old_str": "a", "new_str": "b", "unknown": True}, False),
+        ({"old_str": "a", "new_str": WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=12)}, False),
+        ({"edits": [{"old_str": "a", "new_str": "\t" + READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=12, tool_name="str_replace") + "\n"}]}, False),
     ],
 )
-def test_str_replace_schema_rejects_malformed_batch_arguments(invalid):
-    with pytest.raises(ValidationError):
-        str_replace_tool.args_schema.model_validate({"path": "/tmp/x", "runtime": _make_runtime({"thread_id": "test"}), **invalid})
+def test_str_replace_argument_contract_matches_model_approval_and_execution(args, valid):
+    payload = {"path": "/tmp/x", **args}
+    model_schema = convert_to_openai_tool(str_replace_tool)["function"]["parameters"]
+    approval_schema = tool_descriptor(str_replace_tool)["schema"]
+    assert Draft202012Validator(model_schema).is_valid(payload) is valid
+    assert Draft202012Validator(approval_schema).is_valid(payload) is valid
+
+    execution_payload = {**payload, "runtime": _make_runtime({"thread_id": "test"})}
+    if valid:
+        assert str_replace_tool.args_schema.model_validate(execution_payload).model_dump(exclude_unset=True, exclude={"runtime"}) == payload
+    else:
+        with pytest.raises(ValidationError):
+            str_replace_tool.args_schema.model_validate(execution_payload)
 
 
 def test_task_tool_description_is_optional_but_discoverable() -> None:

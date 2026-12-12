@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from _agent_e2e_helpers import FakeToolCallingModel
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -424,6 +425,80 @@ def test_invalid_resume_is_422_and_does_not_create_run(isolated_app):
         assert {run["run_id"] for run in client.get(f"/api/threads/{tid}/runs").json()} == {rid}
         good = _resume(client, csrf, tid, "approve")
         assert good.status_code == 200, good.text
+
+
+@pytest.mark.parametrize(
+    ("replacement", "invalid_args", "expected"),
+    [
+        pytest.param(
+            {"old_str": "old", "new_str": "new", "replace_all": True},
+            [{"old_str": "old", "new_str": "new", "replace_all": None}, {"old_str": "old"}],
+            b"new first\r\nnew second\n",
+            id="single",
+        ),
+        pytest.param(
+            {"edits": [{"old_str": "old first", "new_str": "new first"}, {"old_str": "old second", "new_str": "edited second"}]},
+            [
+                {"edits": [], "replace_all": None},
+                {"edits": []},
+                {"edits": [{"old_str": "", "new_str": "new"}]},
+                {"edits": [{"old_str": "old first", "new_str": "new"}], "replace_all": False},
+            ],
+            b"new first\r\nedited second\n",
+            id="batch",
+        ),
+    ],
+)
+def test_invalid_str_replace_edit_keeps_the_original_approval(isolated_app, tmp_path, replacement, invalid_args, expected):
+    from deerflow.config.paths import get_paths
+    from deerflow.config.tool_config import ToolConfig
+
+    cfg = get_app_config()
+    cfg.hitl_approval.enabled = True
+    cfg.hitl_approval.tools = ["str_replace"]
+    cfg.tools = [
+        ToolConfig(name="read_file", use="deerflow.sandbox.tools:read_file_tool", group="file:read"),
+        ToolConfig(name="str_replace", use="deerflow.sandbox.tools:str_replace_tool", group="file:write"),
+    ]
+    path = "/mnt/user-data/workspace/approval.txt"
+    source = b"old first\r\nold second\n"
+    model = FakeToolCallingModel(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"path": path}, "id": "read"}]),
+            AIMessage(content="", tool_calls=[{"name": "str_replace", "args": {"path": path, "old_str": "old first", "new_str": "proposed"}, "id": "replace"}]),
+            AIMessage(content="done"),
+        ]
+    )
+    with patch(_MODEL_PATCH, return_value=model), TestClient(isolated_app) as client:
+        csrf = _register_user(client)
+        tid = _create_thread(client, csrf)
+        user_id = client.get("/api/v1/auth/me").json()["id"]
+        workspace = get_paths().sandbox_work_dir(tid, user_id=user_id)
+        assert workspace.is_relative_to(tmp_path)
+        workspace.mkdir(parents=True, exist_ok=True)
+        target = workspace / "approval.txt"
+        target.write_bytes(source)
+        initial = _run(client, csrf, tid, _run_body(input={"messages": [{"role": "user", "content": "edit the file"}]}))
+        assert initial.status_code == 200, initial.text
+        rid = initial.json()["run_id"]
+        assert _wait_run_status(client, tid, rid, "waiting_for_input")["status"] == "waiting_for_input"
+        request_id = _approval_request_id(client, tid, "replace")
+
+        def edit(args):
+            response = {"option_id": "edit", "tool_call_id": "replace", "request_id": request_id, "args": {"path": path, **args}}
+            return _run(client, csrf, tid, {"command": {"resume": {"responses": [response]}}})
+
+        for invalid in invalid_args:
+            bad = edit(invalid)
+            assert bad.status_code == 422, bad.text
+            assert bad.json()["detail"]["code"] == "invalid_approval_arguments"
+            assert {run["run_id"] for run in client.get(f"/api/threads/{tid}/runs").json()} == {rid}
+            assert target.read_bytes() == source
+        assert _approval_request_id(client, tid, "replace") == request_id
+        good = edit(replacement)
+        assert good.status_code == 200, good.text
+        assert _wait_run_terminal(client, tid, good.json()["run_id"])["status"] == "success"
+        assert target.read_bytes() == expected
 
 
 def test_stale_request_id_cannot_approve_reused_tool_call(isolated_app):

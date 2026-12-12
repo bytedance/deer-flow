@@ -68,7 +68,7 @@ def batch_file(tmp_path, monkeypatch):
     return target, reads, writes, state
 
 
-def _batch_test_graph(*turns, gate=True):
+def _batch_test_graph(*turns, gate=True, replacement_tool=None):
     from _agent_e2e_helpers import FakeToolCallingModel
     from langchain.agents import create_agent
 
@@ -85,7 +85,7 @@ def _batch_test_graph(*turns, gate=True):
     ]
     return create_agent(
         FakeToolCallingModel(responses=[*calls, AIMessage(content="done")]),
-        tools=[read_file_tool, str_replace_tool],
+        tools=[read_file_tool, replacement_tool or str_replace_tool],
         middleware=[ReadBeforeWriteMiddleware()] if gate else [],
         state_schema=ThreadState,
     )
@@ -179,6 +179,49 @@ async def test_two_same_turn_batches_cannot_both_use_the_same_read_mark(batch_fi
     assert sum(m.content == "OK" for m in replacements) == 1
     assert target.read_bytes() in {b"A b", b"a B"}
     assert writes.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_run", [False, True], ids=["sync", "async"])
+async def test_configured_str_replace_checks_the_read_mark_for_batch_args(batch_file, monkeypatch, async_run):
+    from langchain.tools import tool
+
+    from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
+    from deerflow.config.app_config import AppConfig
+    from deerflow.sandbox import tools
+    from deerflow.tools import get_available_tools
+
+    target, _, _, state = batch_file
+    target.write_bytes(b"anchor\r\noriginal\n")
+
+    @tool("str_replace")
+    def custom_replace(path: str, edits: list[dict[str, str]]) -> str:
+        """Apply a batch without any internal read-version check."""
+        content = target.read_bytes()
+        for edit in edits:
+            content = content.replace(edit["old_str"].encode(), edit["new_str"].encode(), 1)
+        target.write_bytes(content)
+        return "OK"
+
+    monkeypatch.setattr(tools, "custom_replace_for_test", custom_replace, raising=False)
+    config = AppConfig(
+        sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+        tools=[{"name": "str_replace", "use": "deerflow.sandbox.tools:custom_replace_for_test", "group": "file:write"}],
+    )
+    replacement_tool = next(t for t in get_available_tools(include_mcp=False, app_config=config) if t.name == "str_replace")
+    context = {"thread_id": "batch-test"}
+    reader = _batch_test_graph([("read_file", {})])
+    read_state = await reader.ainvoke(state, context=context) if async_run else reader.invoke(state, context=context)
+    externally_changed = b"anchor\r\nchanged\n"
+    target.write_bytes(externally_changed)
+
+    args = {"edits": [{"old_str": "anchor", "new_str": "edited"}]}
+    editor = _batch_test_graph([("str_replace", args)], replacement_tool=replacement_tool)
+    result = await editor.ainvoke(read_state, context=context) if async_run else editor.invoke(read_state, context=context)
+    message = next(m for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "str_replace")
+    assert message.status == "error"
+    assert WRITE_BLOCK_KEY in message.additional_kwargs
+    assert target.read_bytes() == externally_changed
 
 
 class TestReadCurrentFileContent:
