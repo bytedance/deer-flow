@@ -10,13 +10,15 @@ from __future__ import annotations
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import yaml
+from langchain.agents import create_agent
+from langgraph.checkpoint.memory import InMemorySaver
 
 import deerflow.config.app_config as app_config_module
 from deerflow.client import DeerFlowClient
-from deerflow.config.acp_config import load_acp_config_from_dict
 from deerflow.config.agents_api_config import load_agents_api_config_from_dict
 from deerflow.config.app_config import (
     AppConfig,
@@ -29,6 +31,7 @@ from deerflow.config.checkpointer_config import load_checkpointer_config_from_di
 from deerflow.config.extensions_config import reset_extensions_config
 from deerflow.config.guardrails_config import load_guardrails_config_from_dict
 from deerflow.config.memory_config import load_memory_config_from_dict
+from deerflow.config.paths import Paths
 from deerflow.config.stream_bridge_config import load_stream_bridge_config_from_dict
 from deerflow.config.subagents_config import load_subagents_config_from_dict
 from deerflow.config.summarization_config import load_summarization_config_from_dict
@@ -50,14 +53,13 @@ def _reset_singletons() -> None:
     load_guardrails_config_from_dict({})
     load_checkpointer_config_from_dict(None)
     load_stream_bridge_config_from_dict(None)
-    load_acp_config_from_dict({})
     reset_checkpointer()
     reset_store()
     reset_blob_store()
     reset_app_config()
 
 
-def _write_config(path: Path, *, model_name: str) -> None:
+def _write_config(path: Path, *, model_name: str, **sections) -> None:
     path.write_text(
         yaml.safe_dump(
             {
@@ -69,6 +71,7 @@ def _write_config(path: Path, *, model_name: str) -> None:
                         "model": "gpt-test",
                     }
                 ],
+                **sections,
             }
         ),
         encoding="utf-8",
@@ -122,6 +125,38 @@ def test_client_config_path_works_with_no_default_config(isolated_project: Path)
     client = DeerFlowClient(config_path=str(custom))
     assert _model_names(client._app_config) == ["custom-model"]
     assert _model_names(get_app_config()) == ["custom-model"]
+
+
+@pytest.mark.parametrize(("initial", "replacement"), [("alpha", None), (None, "beta"), ("alpha", "beta")])
+def test_client_acp_tool_and_prompt_use_the_same_snapshot(isolated_project: Path, monkeypatch: pytest.MonkeyPatch, initial: str | None, replacement: str | None) -> None:
+    monkeypatch.setattr("deerflow.config.paths._paths", Paths(isolated_project))
+    monkeypatch.setenv("DEER_FLOW_SKILLS_PATH", str(isolated_project / "skills"))
+    monkeypatch.setenv("OPENAI_API_KEY", "offline")
+    extensions = isolated_project / "extensions_config.json"
+    extensions.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
+    path = isolated_project / "config.yaml"
+
+    def write_agents(name: str | None) -> None:
+        agents = {name: {"command": "unused", "description": "Offline agent"}} if name else {}
+        _write_config(path, model_name="offline", acp_agents=agents)
+
+    write_agents(initial)
+    client = DeerFlowClient(config_path=str(path), checkpointer=InMemorySaver())
+    # Force a real reload before the client builds its graph for the first time.
+    write_agents(replacement)
+    assert list(get_app_config().acp_agents) == ([replacement] if replacement else [])
+    with patch("deerflow.client.create_agent", wraps=create_agent) as assemble:
+        client._ensure_agent(client._get_runnable_config("acp"))
+
+    args = assemble.call_args.kwargs
+    tool = next((tool for tool in args["tools"] if tool.name == "invoke_acp_agent"), None)
+    assert ("invoke_acp_agent" in args["system_prompt"]) == bool(initial)
+    if initial is None:
+        assert tool is None
+    else:
+        assert tool is not None
+        assert initial in tool.description
 
 
 def test_explicit_pin_revalidates_edits_and_clears_on_reset(isolated_project: Path) -> None:

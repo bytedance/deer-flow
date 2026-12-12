@@ -202,7 +202,7 @@ def test_apply_prompt_template_threads_explicit_app_config_without_global_config
         skill_evolution=SimpleNamespace(enabled=False),
         tool_search=SimpleNamespace(enabled=False),
         memory=SimpleNamespace(enabled=False, injection_enabled=True, max_injection_tokens=2000),
-        acp_agents={},
+        acp_agents={"codex": object()},
     )
 
     def fail_get_app_config():
@@ -221,6 +221,8 @@ def test_apply_prompt_template_threads_explicit_app_config_without_global_config
 
     assert "`/home/user/shared`" in prompt
     assert "Custom Mounted Directories" in prompt
+    assert "invoke_acp_agent" in prompt
+    assert "/mnt/acp-workspace/" in prompt
 
 
 def test_apply_prompt_template_threads_explicit_app_config_to_subagents_without_global_config(monkeypatch):
@@ -434,18 +436,14 @@ def test_apply_prompt_template_single_subagent_limit_matches_middleware(monkeypa
     assert "Multi-batch example" not in prompt
 
 
-def test_build_acp_section_uses_explicit_app_config_without_global_config(monkeypatch):
-    explicit_config = SimpleNamespace(acp_agents={"codex": object()})
+def test_apply_prompt_template_uses_current_acp_agents(monkeypatch):
+    config = _make_minimal_app_config()
+    config.acp_agents = {"codex": object()}
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
 
-    def fail_get_acp_agents():
-        raise AssertionError("ambient get_acp_agents() must not be used when app_config is explicit")
+    prompt = prompt_module.apply_prompt_template(agent_soul="", skill_names=frozenset())
 
-    monkeypatch.setattr("deerflow.config.acp_config.get_acp_agents", fail_get_acp_agents)
-
-    section = prompt_module._build_acp_section(app_config=explicit_config)
-
-    assert "ACP Agent Tasks" in section
-    assert "/mnt/acp-workspace/" in section
+    assert "invoke_acp_agent" in prompt
 
 
 def test_get_memory_context_uses_explicit_app_config_without_global_config(monkeypatch):
