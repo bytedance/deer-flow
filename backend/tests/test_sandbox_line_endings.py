@@ -19,7 +19,6 @@ import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 from langchain.tools import ToolRuntime
-from pydantic import ValidationError
 from support.scaling import LINEAR_LIMIT, growth
 
 import deerflow.sandbox.local.local_sandbox as local_sandbox
@@ -124,10 +123,8 @@ async def test_batch_rejects_elided_new_text_before_sandbox_acquisition(monkeypa
         "edits": [{"old_str": "first", "new_str": "valid"}, {"old_str": "second", "new_str": placeholder}],
     }
 
-    with pytest.raises(ValidationError, match="edit 2 new_str"):
-        str_replace_tool.invoke(payload)
-    with pytest.raises(ValidationError, match="edit 2 new_str"):
-        await str_replace_tool.ainvoke(payload)
+    for result in (str_replace_tool.invoke(payload), await str_replace_tool.ainvoke(payload)):
+        assert "edit 2 new_str" in result
     sync_init.assert_not_called()
     async_init.assert_not_awaited()
 

@@ -19,7 +19,7 @@ from typing import Annotated, Self
 from langchain.tools import tool
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, model_validator, with_config
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, ValidationError, model_validator, with_config
 from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import TypedDict
 
@@ -4334,7 +4334,23 @@ async def _str_replace_tool_async(
     )
 
 
-str_replace_tool = _StrReplaceTool.from_function(_str_replace_tool_sync, coroutine=_str_replace_tool_async, name="str_replace", args_schema=_StrReplaceInput)
+def _str_replace_validation_message(error: ValidationError) -> str:
+    # Preserve the tool's recovery hint for validation involving multiple fields.
+    detail = error.errors(include_url=False, include_context=False, include_input=False)[0]
+    message = detail["msg"].removeprefix("Value error, ")
+    if message.startswith("Error:"):
+        return message
+    field = ".".join(map(str, detail["loc"])) or "str_replace arguments"
+    return f"Error: Invalid {field}: {message}"
+
+
+str_replace_tool = _StrReplaceTool.from_function(
+    _str_replace_tool_sync,
+    coroutine=_str_replace_tool_async,
+    name="str_replace",
+    args_schema=_StrReplaceInput,
+    handle_validation_error=_str_replace_validation_message,
+)
 
 
 def _uses_locked_str_replace_batch(tool: BaseTool | None, args: object) -> bool:
