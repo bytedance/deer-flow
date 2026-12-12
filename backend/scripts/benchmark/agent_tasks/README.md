@@ -177,3 +177,11 @@ pins in `config.py`.
   not gated.
 - A killed or interrupted trial takes its whole process group with it on POSIX.
   On Windows only the trial process is killed.
+- Two readings depend on DeerFlow internals and not on a public contract: the
+  assembly descriptor, which the trial captures while the agent is built, and
+  the fallback marker on the last message of the thread state, which says why a
+  model call failed. A change to the first fails loudly in `plan`. A change to
+  the second is silent: a provider failure then carries no marker and most such
+  trials are graded as failed attempts. The tests that fail a model call on a
+  real Gateway assert the marker, so run `make test-benchmark` after a change to
+  the model error handling.
