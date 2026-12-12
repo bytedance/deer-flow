@@ -65,6 +65,15 @@ def generate_ppt(
         with Image.open(image_path) as img:
             img = ImageOps.exif_transpose(img)
             image_format = "JPEG"
+            if img.mode.startswith("I;16"):
+                # JPEG is 8-bit and convert() clamps instead of scaling.
+                key = img.info.pop("transparency", None)
+                wide = img.convert("I")
+                img = wide.point(lambda value: value * (1 / 256)).convert("L")
+                if key is not None:
+                    # The key is a 16-bit value, so match it before scaling.
+                    alpha = [255 * (value != key) for value in range(65536)]
+                    img.putalpha(wide.point(alpha, "L"))
             if "A" in img.getbands() or "transparency" in img.info:
                 img = img.convert("RGBA")
                 image_format = "PNG"
