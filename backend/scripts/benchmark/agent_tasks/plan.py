@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from .bundle import ARM_FILE, EXPERIMENT_FILE, ArmRecord, ExperimentRecord, arm_dir, write_json
-from .config import BACKEND_DIR, model_identity, trial_config, trial_context
+from .config import BACKEND_DIR, merged_models, model_identity, trial_config, trial_context
 from .spec import ExperimentSpec, TaskSpec
 
 # Descriptor fields that are reported but are not part of the fingerprint.
@@ -67,8 +67,11 @@ def literal_secrets(value: Any, path: str = "") -> list[str]:
 def check_credentials(spec: ExperimentSpec, tasks: list[TaskSpec]) -> None:
     """Refuse literal credentials: ``experiment.json`` and every trial's ``config.yaml`` are written to disk."""
     found = [f"model.{path}" for path in literal_secrets(spec.model)]
+    # The models each trial really gets, after the task and arm patches.
+    found += [f"tasks.{task_id}.arms.{arm}.models[{index}].{path}" for task_id, arm, index, model in merged_models(spec, tasks) for path in literal_secrets(model)]
     found += [f"arms.{arm}.config.{path}" for arm, arm_spec in spec.arms.items() for path in literal_secrets(arm_spec.config)]
     found += [f"tasks.{task.id}.config.{path}" for task in tasks for path in literal_secrets(task.config)]
+    found = list(dict.fromkeys(found))
     if found:
         raise PlanRefused(f"credentials must be environment references such as $OPENAI_API_KEY, not literal values: {', '.join(found)}")
 
@@ -86,7 +89,11 @@ def check_supported(tasks: list[TaskSpec]) -> None:
 
 
 def _leaf_paths(value: Any, prefix: str = "") -> dict[str, Any]:
-    if isinstance(value, Mapping) and value:
+    """Dotted paths of the leaves of a patch. Lists and empty dicts below the top are leaves."""
+    if isinstance(value, Mapping):
+        if not value:
+            # An empty top-level patch sets nothing; an empty dict below it replaces a value.
+            return {prefix: value} if prefix else {}
         leaves: dict[str, Any] = {}
         for key, item in value.items():
             leaves.update(_leaf_paths(item, f"{prefix}.{key}" if prefix else str(key)))
@@ -95,7 +102,11 @@ def _leaf_paths(value: Any, prefix: str = "") -> dict[str, Any]:
 
 
 def patch_difference(spec: ExperimentSpec) -> list[str]:
-    """Config and context paths at which the two arms' patches differ."""
+    """Config and context paths at which the two arms' patches differ.
+
+    Config paths are bare (``tool_search.enabled``) and context paths carry a
+    ``context.`` prefix (``context.subagent_enabled``).
+    """
     control, treatment = spec.arms["control"], spec.arms["treatment"]
     differing = []
     for section in ("config", "context"):
@@ -109,19 +120,39 @@ _MISSING = object()
 
 
 def check_lever(spec: ExperimentSpec) -> None:
-    """The arms must differ at the declared lever and nowhere else."""
+    """The arms must differ at the declared lever and nowhere else.
+
+    A lever names a config path (``tool_search.enabled``) or a run context key
+    (``subagent_enabled`` or ``context.subagent_enabled``). A path counts as the
+    lever only when it is the lever or lies below it: a patch that replaces a
+    parent (a whole list, or a mapping set to ``None``) changes the lever's
+    siblings too, so it is a stray difference. The lever must change in one
+    place, config or context, not in both.
+    """
     lever = spec.declared_lever
-    differing = patch_difference(spec)
+    key = lever.removeprefix("context.")
+    if not key or lever == "context" or key.startswith(".") or key.endswith("."):
+        raise PlanRefused(f"the declared lever {lever!r} does not name one config path or context key")
+    context_only = lever.startswith("context.")
 
     def under_lever(path: str) -> bool:
-        bare = path.removeprefix("context.")
-        return lever in (path, bare) or path.startswith(lever + ".") or bare.startswith(lever + ".") or lever.startswith(path + ".")
+        if path.startswith("context."):
+            bare = path.removeprefix("context.")
+        elif context_only:
+            return False
+        else:
+            bare = path
+        return bare == key or bare.startswith(key + ".")
 
-    stray = [path for path in differing if path and not under_lever(path)]
+    differing = patch_difference(spec)
+    stray = [path for path in differing if not under_lever(path)]
     if stray:
         raise PlanRefused(f"the arms differ outside the declared lever {lever!r}: {', '.join(stray)}")
-    if not any(under_lever(path) for path in differing):
+    if not differing:
         raise PlanRefused(f"the arms' patches do not differ at the declared lever {lever!r}")
+    sections = {"context" if path.startswith("context.") else "config" for path in differing}
+    if len(sections) > 1:
+        raise PlanRefused(f"the declared lever {lever!r} differs in both config and run context: {', '.join(differing)}; change it in one place")
 
 
 def descriptor_diff(left: Mapping[str, Any], right: Mapping[str, Any]) -> list[str]:

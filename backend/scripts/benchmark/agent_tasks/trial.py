@@ -46,7 +46,7 @@ from .bundle import (
     write_json,
     write_jsonl,
 )
-from .config import BACKEND_DIR, is_scripted, isolated_env, prepare_home, trial_budget, trial_config, trial_context
+from .config import BACKEND_DIR, env_references, is_scripted, isolated_env, merged_models, prepare_home, trial_budget, trial_config, trial_context
 from .scripted_model import SCRIPT_ENV
 from .spec import ROOT, Budget, ExperimentSpec, TaskSpec
 
@@ -119,9 +119,12 @@ def run_experiment(
     """Plan, then run every trial one at a time. Returns the trial records in order."""
     from .plan import BY_TASK_FILE, plan_experiment
 
-    scripted = is_scripted(spec.model)
-    if not scripted and not live:
-        raise ValueError(f"model {spec.model.get('name')!r} ({spec.model.get('use')}) calls a provider; pass live=True (--live) to allow that")
+    # Every model a trial can call, after the task and arm patches, not only spec.model.
+    models = merged_models(spec, tasks)
+    providers = sorted({f"{model.get('name')!r} ({model.get('use')}) in {task_id}/{arm}" for task_id, arm, _, model in models if not is_scripted(model)})
+    if providers and not live:
+        raise ValueError(f"these models call a provider; pass live=True (--live) to allow that: {', '.join(providers)}")
+    scripted = any(is_scripted(model) for _, _, _, model in models)
     scripts_dir = scripts_dir or SCRIPTS_DIR
     scripts: dict[str, Path] = {}
     if scripted:
@@ -188,7 +191,9 @@ def run_trial(
     directory = trial_dir(out, task.id, arm, rep)
     directory.mkdir(parents=True, exist_ok=True)
     home = directory / HOME_DIR
-    paths = prepare_home(home, trial_config(spec, task, spec.arms[arm], home))
+    config = trial_config(spec, task, spec.arms[arm], home)
+    paths = prepare_home(home, config)
+    references = env_references(config)
     budget = trial_budget(spec, task)
     started_at = _now()
     started = time.time()
@@ -211,7 +216,7 @@ def run_trial(
             "started_epoch": started,
         },
     )
-    env = isolated_env(paths, extra={**({SCRIPT_ENV: str(script)} if script else {}), **(extra_env or {})})
+    env = isolated_env(paths, references=references, extra={**({SCRIPT_ENV: str(script)} if script else {}), **(extra_env or {})})
     killed = False
     with (directory / "gateway.log").open("wb") as log:
         process = subprocess.Popen(_module_command("trial", str(directory)), cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -295,28 +300,55 @@ def _inject_fault(phase: str) -> None:
     raise RuntimeError(f"injected fault {fault}")
 
 
-def _capture_descriptors(*, stop: bool = False) -> list[Any]:
-    """Record every descriptor the lead-agent factory builds in this process.
+LEAD_TEMPLATE = "deerflow-lead-agent-v1"
+
+
+class _Captured:
+    """The descriptors built in this process, lead agent and subagents apart."""
+
+    def __init__(self) -> None:
+        self.lead: list[Any] = []
+        self.subagents: list[Any] = []
+
+
+def _is_lead(descriptor: Any) -> bool:
+    policies = getattr(descriptor, "effective_policies", None) or {}
+    return policies.get("prompt_template_id", LEAD_TEMPLATE) == LEAD_TEMPLATE
+
+
+def _capture_descriptors(*, stop: bool = False) -> _Captured:
+    """Record every descriptor built in this process.
 
     The run metadata carries only a keyed digest of the descriptor, and the key
     is random per process, so the process reads the descriptor where it is
-    built. A trial only observes: the result is returned unchanged. With
-    ``stop`` the assembly raises after the descriptor is recorded.
+    built. The subagent executor builds descriptors with the same function and
+    its own prompt template; those are kept apart, because the arm is the lead
+    agent. A trial only observes: the result is returned unchanged. With
+    ``stop`` the lead assembly raises after the descriptor is recorded.
     """
     from deerflow.agents import assembly_descriptor
 
-    captured: list[Any] = []
+    captured = _Captured()
     build = assembly_descriptor.build_assembly_descriptor
 
     def recording_build(*args: Any, **kwargs: Any) -> Any:
         descriptor = build(*args, **kwargs)
-        captured.append(descriptor)
+        if not _is_lead(descriptor):
+            captured.subagents.append(descriptor)
+            return descriptor
+        captured.lead.append(descriptor)
         if stop:
             raise AssemblyCaptured("plan stops the run at the end of assembly")
         return descriptor
 
     assembly_descriptor.build_assembly_descriptor = recording_build
     return captured
+
+
+class GatewayHTTPError(RuntimeError):
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class _Gateway:
@@ -330,7 +362,7 @@ class _Gateway:
     def call(self, method: str, path: str, **kwargs: Any) -> Any:
         response = self.client.request(method, path, headers=self.headers, **kwargs)
         if response.status_code >= 400:
-            raise RuntimeError(f"Gateway HTTP {response.status_code}: {method} {path}: {response.text[:500]}")
+            raise GatewayHTTPError(response.status_code, f"Gateway HTTP {response.status_code}: {method} {path}: {response.text[:500]}")
         return response.json() if response.content else None
 
     def login(self) -> None:
@@ -383,6 +415,9 @@ class _Gateway:
     def state(self, thread_id: str) -> Any:
         return self.call("GET", f"/api/threads/{thread_id}/state")
 
+    def has_terminal_event(self, thread_id: str, run_id: str) -> bool:
+        return bool(self.call("GET", f"/api/threads/{thread_id}/runs/{run_id}/events", params={"event_types": "run.terminal"}))
+
 
 def _wait_terminal(gateway: _Gateway, thread_id: str, run_id: str, deadline: float) -> dict[str, Any] | None:
     """The run record once it leaves pending/running, or ``None`` at the deadline."""
@@ -404,7 +439,7 @@ def _wait_terminal_event(gateway: _Gateway, thread_id: str, run_id: str, timeout
     """
     deadline = time.monotonic() + timeout
     while True:
-        if gateway.call("GET", f"/api/threads/{thread_id}/runs/{run_id}/events", params={"event_types": "run.terminal"}):
+        if gateway.has_terminal_event(thread_id, run_id):
             return True
         if time.monotonic() >= deadline:
             return False
@@ -422,6 +457,65 @@ def _copy_user_data(source: Path, target: Path) -> None:
             (target / part).mkdir()
 
 
+def _cancel_at_deadline(gateway: _Gateway, thread_id: str, run_id: str) -> dict[str, Any] | None:
+    """Cancel a run that outlived the wall budget.
+
+    Returns ``None`` when the run was cancelled. A run can finish between the
+    last poll and the cancel; the Gateway then answers 409, and the run's own
+    final record is returned, because the agent did finish.
+    """
+    try:
+        gateway.cancel(thread_id, run_id)
+        return None
+    except GatewayHTTPError as exc:
+        if exc.status_code != 409:
+            raise
+        record = gateway.run(thread_id, run_id)
+        if record["status"] in ACTIVE_RUN_STATUSES:
+            raise
+        return record
+
+
+def _run_turns(gateway: _Gateway, progress: _Progress, inputs: dict[str, Any], deadline: float, wall_seconds: float) -> tuple[TrialStatus, TrialError | None]:
+    """Run the task's turns one after another until one does not end in ``success``.
+
+    Every started run must confirm ``run.terminal``: until then its token
+    totals and ``run.delivery`` may be missing, so the trial is a harness error
+    rather than evidence about the agent.
+    """
+    for index, text in enumerate(inputs["turns"]):
+        if time.monotonic() >= deadline:
+            return "timeout", TrialError(phase="run", type="WallBudgetExceeded", message=f"the wall budget of {wall_seconds}s ran out before turn {index + 1} started")
+        run_id = gateway.start_run(progress.thread_id, text, inputs["context"])
+        progress.run_ids.append(run_id)
+        progress.save()
+        record = _wait_terminal(gateway, progress.thread_id, run_id, deadline)
+        cancelled = False
+        if record is None:
+            record = _cancel_at_deadline(gateway, progress.thread_id, run_id)
+            cancelled = record is None
+        if not _wait_terminal_event(gateway, progress.thread_id, run_id, EVIDENCE_WAIT_SECONDS):
+            return "harness_error", TrialError(phase="collect", type="IncompleteEvidence", message=f"run {run_id} (turn {index + 1}) has no run.terminal event after {EVIDENCE_WAIT_SECONDS}s; its token totals and delivery may be incomplete")
+        if cancelled:
+            return "timeout", TrialError(phase="run", type="WallBudgetExceeded", message=f"turn {index + 1} was still running after {wall_seconds}s; the run was cancelled")
+        assert record is not None
+        if record["status"] != "success":
+            # The grader reads this run's status; a later turn would hide it.
+            break
+    return "completed", None
+
+
+def _assembly_verdict(status: TrialStatus, error: TrialError | None, planned: str | None, lead_fingerprints: list[str], ran: bool) -> tuple[TrialStatus, TrialError | None]:
+    """Turn a trial whose lead agent is not the planned one into a harness error.
+
+    This overrides a timeout too: a budget stop of the wrong agent says nothing
+    about the arm either.
+    """
+    if planned is None or not ran or status == "harness_error" or lead_fingerprints == [planned]:
+        return status, error
+    return "harness_error", TrialError(phase="run", type="AssemblyMismatch", message=f"plan assembled {planned[:12]} for this arm, the Gateway assembled {[item[:12] for item in lead_fingerprints]}; see {ASSEMBLY_FILE}")
+
+
 def _trial_main(directory: Path) -> int:
     inputs = read_json(directory / INPUT_FILE)
     budget = Budget.model_validate(inputs["budget"])
@@ -429,7 +523,7 @@ def _trial_main(directory: Path) -> int:
     progress = _Progress(directory)
     status: TrialStatus = "completed"
     error: TrialError | None = None
-    descriptors: list[Any] = []
+    captured = _Captured()
 
     def fail(exc: BaseException) -> None:
         nonlocal status, error
@@ -440,7 +534,7 @@ def _trial_main(directory: Path) -> int:
 
     try:
         _inject_fault("setup")
-        descriptors = _capture_descriptors()
+        captured = _capture_descriptors()
         from starlette.testclient import TestClient
 
         from app.gateway.app import create_app
@@ -453,19 +547,7 @@ def _trial_main(directory: Path) -> int:
                 progress.enter("seed")
                 gateway.upload(progress.thread_id, [Path(path) for path in inputs["seed_uploads"]])
                 progress.enter("run")
-                for text in inputs["turns"]:
-                    run_id = gateway.start_run(progress.thread_id, text, inputs["context"])
-                    progress.run_ids.append(run_id)
-                    progress.save()
-                    finished = _wait_terminal(gateway, progress.thread_id, run_id, deadline) is not None
-                    if not finished:
-                        gateway.cancel(progress.thread_id, run_id)
-                        status = "timeout"
-                        error = TrialError(phase="run", type="WallBudgetExceeded", message=f"turn {len(progress.run_ids)} was still running after {budget.wall_seconds}s; the run was cancelled")
-                    if not _wait_terminal_event(gateway, progress.thread_id, run_id, EVIDENCE_WAIT_SECONDS):
-                        print(f"agent-tasks: run {run_id} has no run.terminal event after {EVIDENCE_WAIT_SECONDS}s", file=sys.stderr, flush=True)
-                    if not finished:
-                        break
+                status, error = _run_turns(gateway, progress, inputs, deadline, budget.wall_seconds)
             except Exception as exc:
                 fail(exc)
             try:
@@ -478,13 +560,9 @@ def _trial_main(directory: Path) -> int:
         fail(exc)
 
     planned = inputs.get("planned_fingerprint")
-    _write_assembly(directory, descriptors, planned)
-    fingerprints = sorted({descriptor.fingerprint for descriptor in descriptors})
-    if planned is not None and progress.run_ids and fingerprints != [planned] and error is None:
-        # The agent that ran is not the agent plan compared, so this trial
-        # says nothing about the arm. assembly.json holds both descriptors.
-        status = "harness_error"
-        error = TrialError(phase="run", type="AssemblyMismatch", message=f"plan assembled {planned[:12]} for this arm, the Gateway assembled {[item[:12] for item in fingerprints]}; see {ASSEMBLY_FILE}")
+    _write_assembly(directory, captured, planned)
+    lead_fingerprints = sorted({descriptor.fingerprint for descriptor in captured.lead})
+    status, error = _assembly_verdict(status, error, planned, lead_fingerprints, bool(progress.run_ids))
     record = TrialRecord(
         experiment=inputs["experiment"],
         task_id=inputs["task_id"],
@@ -497,7 +575,7 @@ def _trial_main(directory: Path) -> int:
         run_ids=progress.run_ids,
         interaction=inputs["interaction"],
         model_name=inputs["model_name"],
-        assembly_fingerprint=fingerprints[0] if len(fingerprints) == 1 else None,
+        assembly_fingerprint=lead_fingerprints[0] if len(lead_fingerprints) == 1 else None,
         budget=budget,
         started_at=inputs["started_at"],
         finished_at=_now(),
@@ -508,18 +586,28 @@ def _trial_main(directory: Path) -> int:
 
 
 def _collect(gateway: _Gateway, directory: Path, progress: _Progress) -> None:
+    """Write the evidence, the files first: they are what the grader needs most.
+
+    ``state.json`` is optional in the bundle, so a failing state read is logged
+    and does not fail the trial.
+    """
     from deerflow.config.paths import get_paths
 
     thread_id = progress.thread_id
     assert thread_id is not None
+    source = get_paths().sandbox_user_data_dir(thread_id, user_id=gateway.user_id)
+    _copy_user_data(source, directory / USER_DATA_DIR)
+    write_json(directory / USER_DATA_MANIFEST_FILE, user_data_manifest(directory / USER_DATA_DIR))
     runs = [gateway.run(thread_id, run_id) for run_id in progress.run_ids]
     write_json(directory / RUNS_FILE, runs)
     events = [event for run_id in progress.run_ids for event in gateway.events(thread_id, run_id)]
     write_jsonl(directory / EVENTS_FILE, events)
-    write_json(directory / STATE_FILE, gateway.state(thread_id))
-    source = get_paths().sandbox_user_data_dir(thread_id, user_id=gateway.user_id)
-    _copy_user_data(source, directory / USER_DATA_DIR)
-    write_json(directory / USER_DATA_MANIFEST_FILE, user_data_manifest(directory / USER_DATA_DIR))
+    try:
+        state = gateway.state(thread_id)
+    except Exception as exc:
+        print(f"agent-tasks: thread state not collected: {exc}", file=sys.stderr, flush=True)
+    else:
+        write_json(directory / STATE_FILE, state)
 
 
 def descriptor_dict(descriptor: Any) -> dict[str, Any]:
@@ -528,14 +616,17 @@ def descriptor_dict(descriptor: Any) -> dict[str, Any]:
     return json.loads(json.dumps(dataclasses.asdict(descriptor), default=str))
 
 
-def _write_assembly(directory: Path, descriptors: list[Any], planned: str | None) -> None:
+def _write_assembly(directory: Path, captured: _Captured, planned: str | None) -> None:
+    """The lead-agent descriptors the Gateway built, checked against the plan, and any subagent descriptors."""
     write_json(
         directory / ASSEMBLY_FILE,
         {
             "planned_fingerprint": planned,
-            "fingerprints": [descriptor.fingerprint for descriptor in descriptors],
-            "matches_plan": bool(descriptors) and all(descriptor.fingerprint == planned for descriptor in descriptors),
-            "descriptors": [descriptor_dict(descriptor) for descriptor in descriptors],
+            "fingerprints": [descriptor.fingerprint for descriptor in captured.lead],
+            "matches_plan": bool(captured.lead) and all(descriptor.fingerprint == planned for descriptor in captured.lead),
+            "descriptors": [descriptor_dict(descriptor) for descriptor in captured.lead],
+            "subagent_fingerprints": [descriptor.fingerprint for descriptor in captured.subagents],
+            "subagent_descriptors": [descriptor_dict(descriptor) for descriptor in captured.subagents],
         },
     )
 
@@ -558,7 +649,8 @@ def _assemble_main(directory: Path) -> int:
     raises there. The run ends in an error and the model is never called.
     """
     inputs = read_json(directory / INPUT_FILE)
-    descriptors = _capture_descriptors(stop=True)
+    captured = _capture_descriptors(stop=True)
+    descriptors = captured.lead
     from starlette.testclient import TestClient
 
     from app.gateway.app import create_app
@@ -589,7 +681,7 @@ def assemble_in_subprocess(directory: Path, config: dict[str, Any], context: dic
         result = subprocess.run(
             _module_command("assemble", str(directory)),
             cwd=paths["home"],
-            env=isolated_env(paths),
+            env=isolated_env(paths, references=env_references(config)),
             capture_output=True,
             text=True,
             timeout=timeout + 60,

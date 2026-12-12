@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -29,7 +30,7 @@ from scripts.benchmark.agent_tasks.bundle import (
     user_data_path,
 )
 from scripts.benchmark.agent_tasks.cli import main as cli_main
-from scripts.benchmark.agent_tasks.config import PINS, SCRIPTED_MODEL_USE, deep_merge, trial_budget, trial_config, trial_context
+from scripts.benchmark.agent_tasks.config import INHERITED_ENV, PINS, SCRIPTED_MODEL_USE, deep_merge, env_references, isolated_env, prepare_home, trial_budget, trial_config, trial_context
 from scripts.benchmark.agent_tasks.plan import BY_TASK_FILE, PlanRefused, check_lever, check_supported, descriptor_diff, git_provenance, literal_secrets, plan_experiment
 from scripts.benchmark.agent_tasks.scripted_model import ID_PREFIX
 from scripts.benchmark.agent_tasks.spec import Budget, ExperimentSpec, load_experiment, load_task, load_tasks, resolve_experiment
@@ -152,8 +153,16 @@ def test_provider_model_without_live_is_refused_before_any_process(tmp_path: Pat
     monkeypatch.setattr(trial_module.subprocess, "run", lambda *a, **k: started.append(a))
     spec = _spec(model={"name": "gpt", "use": "langchain_openai:ChatOpenAI", "model": "gpt-5", "api_key": "$OPENAI_API_KEY"})
 
-    with pytest.raises(ValueError, match="calls a provider.*live"):
+    with pytest.raises(ValueError, match="call a provider.*live.*'gpt'"):
         run_experiment(spec, load_tasks(["deliver-csv-summary"]), out=tmp_path / "out")
+    # spec.model is scripted, but a task or arm patch replaces the models.
+    provider = [{"name": "gpt", "use": "langchain_openai:ChatOpenAI", "model": "gpt-5", "api_key": "$OPENAI_API_KEY"}]
+    task_patched = load_task(_write_task(tmp_path / "tasks", "patched", config={"models": provider}))
+    with pytest.raises(ValueError, match="call a provider.*'gpt'.*in patched/control"):
+        run_experiment(_spec(), [task_patched], out=tmp_path / "out", scripts_dir=tmp_path)
+    arm_patched = _spec(arms={"control": {"config": {"tool_search": {"enabled": False}}}, "treatment": {"config": {"tool_search": {"enabled": True}, "models": provider}}})
+    with pytest.raises(ValueError, match="call a provider.*in deliver-csv-summary/treatment"):
+        run_experiment(arm_patched, load_tasks(["deliver-csv-summary"]), out=tmp_path / "out")
 
     assert started == []
     assert not (tmp_path / "out").exists()
@@ -184,6 +193,9 @@ def test_literal_credentials_are_refused_before_any_process(tmp_path: Path, monk
         plan_experiment(spec, tasks, out=tmp_path / "plan")
     with pytest.raises(PlanRefused, match="literal values"):
         run_experiment(spec, tasks, out=tmp_path / "run", live=True)
+    task_secret = load_task(_write_task(tmp_path / "tasks", "secret", config={"models": [{"name": "x", "use": "a:b", "api_key": "plain"}]}))
+    with pytest.raises(PlanRefused, match=r"tasks.secret.arms.control.models\[0\].api_key"):
+        plan_experiment(_spec(), [task_secret])
     arm_secret = _spec(arms={"control": {"config": {"tool_search": {"enabled": False}}}, "treatment": {"config": {"tool_search": {"enabled": True}, "models": [{"name": "x", "api_key": "plain"}]}}})
     with pytest.raises(PlanRefused, match=r"arms.treatment.config.models\[0\].api_key"):
         plan_experiment(arm_secret, tasks)
@@ -215,6 +227,224 @@ def test_provenance_hash_counts_untracked_files(tmp_path: Path):
     assert git_provenance(tmp_path)[1] not in (clean, with_new), "the content of an untracked file counts"
 
 
+@pytest.mark.parametrize(
+    ("lever", "arms", "refusal"),
+    [
+        # A whole list swapped under a narrower lever.
+        ("tools.max_results", {"control": {"config": {"tools": [{"name": "ls", "use": "a:b"}]}}, "treatment": {"config": {"tools": [{"name": "bash", "use": "c:d"}]}}}, "outside.*: tools$"),
+        # A parent mapping wiped in one arm.
+        ("tool_search.enabled", {"control": {"config": {"tool_search": None}}, "treatment": {"config": {"tool_search": {"enabled": True}}}}, "outside.*: tool_search$"),
+        # The same key changed in config and in the run context.
+        (
+            "subagent_enabled",
+            {"control": {"config": {"subagent_enabled": False}, "context": {"subagent_enabled": False}}, "treatment": {"config": {"subagent_enabled": True}, "context": {"subagent_enabled": True}}},
+            "both config and run context",
+        ),
+        # "context" names every context key.
+        ("context", {"control": {"context": {"a": 1}}, "treatment": {"context": {"b": 2}}}, "does not name one"),
+        # A context-only lever does not cover a config path of the same name.
+        ("context.subagent_enabled", {"control": {"config": {"subagent_enabled": False}}, "treatment": {"config": {"subagent_enabled": True}}}, "outside.*: subagent_enabled$"),
+    ],
+)
+def test_lever_guard_refuses_parent_overrides_and_split_levers(lever: str, arms: dict, refusal: str):
+    with pytest.raises(PlanRefused, match=refusal):
+        check_lever(_spec(declared_lever=lever, arms=arms))
+
+
+def test_lever_guard_accepts_an_empty_patch_against_a_context_lever():
+    check_lever(_spec(declared_lever="subagent_enabled", arms={"control": {}, "treatment": {"context": {"subagent_enabled": True}}}))
+    check_lever(_spec(declared_lever="context.subagent_enabled", arms={"control": {"context": {}}, "treatment": {"context": {"subagent_enabled": True}}}))
+    check_lever(_spec(declared_lever="tool_search", arms={"control": {"config": {}}, "treatment": {"config": {"tool_search": {"enabled": True}}}}))
+
+
+def test_trial_environment_is_an_allowlist_plus_the_config_references(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    hostile = {
+        "LANGSMITH_TRACING": "true",
+        "LANGSMITH_API_KEY": "ls-secret",
+        "LANGFUSE_SECRET_KEY": "lf",
+        "GATEWAY_WORKERS": "4",
+        "WEB_CONCURRENCY": "4",
+        "ENVIRONMENT": "production",
+        "PYTHON_DOTENV_DISABLED": "1",
+        "AUTH_JWT_SECRET": "jwt",
+        "DEER_FLOW_CONFIG_PATH": "/host/config.yaml",
+        "DEERMEM_DATA_DIR": "/host/deermem",
+        "PYTHONPATH": "/host/site",
+        "SOME_FUTURE_DEERFLOW_SWITCH": "on",
+    }
+    for key, value in {**hostile, "OPENAI_API_KEY": "sk-from-env", "HTTPS_PROXY": "http://proxy:1", "PATH": "/usr/bin"}.items():
+        monkeypatch.setenv(key, value)
+    config = trial_config(_spec(model={"name": "gpt", "use": "x:y", "api_key": "$OPENAI_API_KEY", "base_url": "$OPENAI_BASE_URL"}), load_tasks(["deliver-csv-summary"])[0], _spec().arms["control"], tmp_path / "home")
+    paths = prepare_home(tmp_path / "home", config)
+
+    assert env_references(config) == {"OPENAI_API_KEY", "OPENAI_BASE_URL"}
+    env = isolated_env(paths, references=env_references(config))
+
+    assert (set(hostile) - {"DEER_FLOW_CONFIG_PATH", "DEERMEM_DATA_DIR", "PYTHONPATH"}) & set(env) == set()
+    assert env["OPENAI_API_KEY"] == "sk-from-env" and "OPENAI_BASE_URL" not in env, "an unset reference stays unset"
+    assert env["HTTPS_PROXY"] == "http://proxy:1" and env["PATH"] == "/usr/bin"
+    assert env["DEER_FLOW_CONFIG_PATH"] == str(paths["config"]) and env["DEERMEM_DATA_DIR"] == str(paths["deermem"])
+    assert env["PYTHONPATH"] == str(trial_module.BACKEND_DIR)
+    own = {"HOME", "DEER_FLOW_HOME", "DEER_FLOW_PROJECT_ROOT", "DEER_FLOW_CONFIG_PATH", "DEER_FLOW_EXTENSIONS_CONFIG_PATH", "DEER_FLOW_ENV_FILE", "DEERMEM_DATA_DIR", "PYTHONPATH", "PYTHONUNBUFFERED"}
+    assert set(env) <= INHERITED_ENV | own | {"OPENAI_API_KEY"}
+
+
+# --------------------------------------------------------------------------
+# The trial process against a fake Gateway: turns, cancel, evidence, assembly
+# --------------------------------------------------------------------------
+
+
+class _FakeGateway:
+    """Runs whose statuses are scripted per run: a list of statuses ``run`` returns in turn."""
+
+    def __init__(self, runs: list[list[str]], *, terminal_event: bool = True, cancel_conflict: bool = False, state_error: bool = False):
+        self.plans = runs
+        self.started: list[str] = []
+        self.polls: dict[str, list[str]] = {}
+        self.cancelled: list[str] = []
+        self.terminal_event = terminal_event
+        self.cancel_conflict = cancel_conflict
+        self.state_error = state_error
+        self.user_id = "u"
+
+    def start_run(self, thread_id: str, text: str, context: dict) -> str:
+        run_id = f"r{len(self.started) + 1}"
+        self.polls[run_id] = list(self.plans[len(self.started)])
+        self.started.append(run_id)
+        return run_id
+
+    def run(self, thread_id: str, run_id: str) -> dict:
+        polls = self.polls[run_id]
+        status = polls.pop(0) if len(polls) > 1 else polls[0]
+        return {"run_id": run_id, "thread_id": thread_id, "status": status}
+
+    def cancel(self, thread_id: str, run_id: str) -> None:
+        if self.cancel_conflict:
+            self.polls[run_id] = ["success"]
+            raise trial_module.GatewayHTTPError(409, "not_cancellable")
+        self.cancelled.append(run_id)
+        self.polls[run_id] = ["interrupted"]
+
+    def has_terminal_event(self, thread_id: str, run_id: str) -> bool:
+        return self.terminal_event
+
+    def events(self, thread_id: str, run_id: str) -> list:
+        return [{"seq": 1, "event_type": "run.terminal", "run_id": run_id}]
+
+    def state(self, thread_id: str) -> dict:
+        if self.state_error:
+            raise trial_module.GatewayHTTPError(500, "state failed")
+        return {"values": {}}
+
+
+def _turns(tmp_path: Path, gateway: _FakeGateway, turns: list[str], *, seconds: float = 30) -> tuple:
+    progress = trial_module._Progress(tmp_path)
+    progress.thread_id = "t"
+    deadline = trial_module.time.monotonic() + seconds
+    return trial_module._run_turns(gateway, progress, {"turns": turns, "context": {}}, deadline, seconds), progress
+
+
+@pytest.fixture
+def fast_polls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trial_module, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(trial_module, "EVIDENCE_WAIT_SECONDS", 0.05)
+
+
+def test_a_run_that_finishes_as_the_budget_runs_out_is_not_a_harness_error(tmp_path: Path, fast_polls: None):
+    # The run is still "running" at the deadline, then finishes before the cancel lands: 409.
+    gateway = _FakeGateway([["running"] * 1000], cancel_conflict=True)
+
+    (status, error), progress = _turns(tmp_path, gateway, ["go"], seconds=0.05)
+
+    assert (status, error) == ("completed", None)
+    assert gateway.cancelled == [] and progress.run_ids == ["r1"]
+
+
+def test_a_cancel_that_fails_for_another_reason_still_raises(tmp_path: Path, fast_polls: None):
+    gateway = _FakeGateway([["running"] * 1000], cancel_conflict=True)
+    gateway.run = lambda thread_id, run_id: {"status": "running"}  # still active after the 409
+
+    with pytest.raises(trial_module.GatewayHTTPError):
+        _turns(tmp_path, gateway, ["go"], seconds=0.05)
+
+
+def test_a_finished_run_without_its_terminal_event_is_incomplete_evidence(tmp_path: Path, fast_polls: None):
+    (status, error), _ = _turns(tmp_path, _FakeGateway([["success"]], terminal_event=False), ["go"])
+
+    assert status == "harness_error"
+    assert error is not None and (error.phase, error.type) == ("collect", "IncompleteEvidence")
+
+
+def test_turns_stop_after_a_turn_that_does_not_succeed_and_when_the_budget_is_spent(tmp_path: Path, fast_polls: None, monkeypatch: pytest.MonkeyPatch):
+    gateway = _FakeGateway([["error"], ["success"]])
+    (status, error), progress = _turns(tmp_path / "a", gateway, ["one", "two"])
+    assert (status, error) == ("completed", None)
+    assert progress.run_ids == ["r1"], "the second turn would hide the first turn's error"
+
+    gateway = _FakeGateway([["success"], ["success"]])
+    clock = iter([0.0, 100.0, 100.0, 100.0])
+    (tmp_path / "b").mkdir()
+    progress = trial_module._Progress(tmp_path / "b")
+    progress.thread_id = "t"
+    monkeypatch.setattr(trial_module.time, "monotonic", lambda: next(clock, 100.0))
+    status, error = trial_module._run_turns(gateway, progress, {"turns": ["one", "two"], "context": {}}, 50.0, 50)
+    assert status == "timeout" and error is not None and error.type == "WallBudgetExceeded" and "before turn 2" in error.message
+    assert gateway.started == ["r1"]
+
+
+def test_collect_keeps_the_files_when_the_thread_state_cannot_be_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import deerflow.config.paths as paths_module
+    from scripts.benchmark.agent_tasks.bundle import EVENTS_FILE, RUNS_FILE, STATE_FILE
+
+    source = tmp_path / "sandbox"
+    (source / "outputs").mkdir(parents=True)
+    (source / "outputs" / "summary.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(paths_module, "get_paths", lambda: SimpleNamespace(sandbox_user_data_dir=lambda thread_id, user_id=None: source))
+    out = tmp_path / "trial"
+    out.mkdir()
+    progress = trial_module._Progress(out)
+    progress.thread_id, progress.run_ids = "t", ["r1"]
+
+    gateway = _FakeGateway([["success"]], state_error=True)
+    gateway.start_run("t", "go", {})
+
+    trial_module._collect(gateway, out, progress)
+
+    assert (out / "user-data" / "outputs" / "summary.json").is_file()
+    assert read_json(out / USER_DATA_MANIFEST_FILE)["files"]
+    assert (out / RUNS_FILE).is_file() and (out / EVENTS_FILE).is_file()
+    assert not (out / STATE_FILE).exists()
+
+
+def test_subagent_assemblies_are_kept_apart_from_the_lead_agent(monkeypatch: pytest.MonkeyPatch):
+    from deerflow.agents import assembly_descriptor
+
+    def fake_build(**kwargs):
+        template = kwargs.get("prompt_template_id", "deerflow-lead-agent-v1")
+        return SimpleNamespace(fingerprint=kwargs["fingerprint"], effective_policies={"prompt_template_id": template})
+
+    monkeypatch.setattr(assembly_descriptor, "build_assembly_descriptor", fake_build)
+    captured = trial_module._capture_descriptors()
+    assembly_descriptor.build_assembly_descriptor(fingerprint="lead")
+    assembly_descriptor.build_assembly_descriptor(fingerprint="sub", prompt_template_id="deerflow-subagent-v1")
+
+    assert [d.fingerprint for d in captured.lead] == ["lead"]
+    assert [d.fingerprint for d in captured.subagents] == ["sub"]
+    lead = sorted({d.fingerprint for d in captured.lead})
+    assert trial_module._assembly_verdict("completed", None, "lead", lead, True) == ("completed", None)
+
+
+def test_the_wrong_agent_is_a_harness_error_even_when_the_trial_timed_out():
+    from scripts.benchmark.agent_tasks.bundle import TrialError
+
+    timeout = TrialError(phase="run", type="WallBudgetExceeded", message="m")
+
+    status, error = trial_module._assembly_verdict("timeout", timeout, "planned", ["other"], True)
+    assert status == "harness_error" and error is not None and error.type == "AssemblyMismatch"
+    assert trial_module._assembly_verdict("timeout", timeout, "planned", ["planned"], True) == ("timeout", timeout)
+    assert trial_module._assembly_verdict("timeout", timeout, "planned", [], False) == ("timeout", timeout), "no run, no assembly to check"
+
+
 # --------------------------------------------------------------------------
 # Real assembly and real Gateway trials
 # --------------------------------------------------------------------------
@@ -243,7 +473,11 @@ def test_plan_cli_refuses_arms_that_assemble_to_the_same_agent(tmp_path: Path, c
     assert not (tmp_path / "out" / EXPERIMENT_FILE).exists()
 
 
-def test_scripted_experiment_runs_both_arms_through_the_gateway_and_writes_the_contract(tmp_path: Path):
+def test_scripted_experiment_runs_both_arms_through_the_gateway_and_writes_the_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # Host variables that break or redirect a Gateway that inherits them: the
+    # trial and plan processes must not see them.
+    for key, value in {"GATEWAY_WORKERS": "4", "PYTHON_DOTENV_DISABLED": "1", "LANGSMITH_TRACING": "true", "LANGSMITH_API_KEY": "ls-x", "ENVIRONMENT": "production"}.items():
+        monkeypatch.setenv(key, value)
     spec = load_experiment(resolve_experiment("smoke"))
     # A second task whose own config patch drops tools, so each arm assembles
     # a different agent for it than for the first task. Its trials must be
