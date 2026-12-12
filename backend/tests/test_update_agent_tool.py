@@ -90,6 +90,16 @@ def patched_paths(tmp_path: Path):
             yield paths_mock
 
 
+@pytest.fixture(autouse=True)
+def _default_app_config():
+    """Give tests a readable policy; individual tests override it."""
+    fake = MagicMock()
+    fake.agents_api.self_update_enabled = True
+    fake.get_model_config.return_value = object()
+    with patch("deerflow.tools.builtins.update_agent_tool.get_app_config", return_value=fake):
+        yield fake
+
+
 @pytest.fixture()
 def stub_app_config():
     """Stub get_app_config so model validation accepts only known names."""
@@ -100,6 +110,67 @@ def stub_app_config():
 
 
 # --- Validation tests ---
+
+
+def test_update_agent_fails_closed_when_policy_cannot_be_read(patched_paths):
+    """An unreadable operator policy must not authorize a write."""
+
+    class _Unreadable:
+        @property
+        def agents_api(self):
+            raise RuntimeError("config unavailable")
+
+    store = MagicMock()
+    runtime = _DummyRuntime(
+        context={"agent_name": "test-agent", "app_config": _Unreadable()},
+        tool_call_id="call_1",
+    )
+    with patch("deerflow.tools.builtins.update_agent_tool.get_agent_store", return_value=store):
+        result = update_agent.func(runtime=runtime, soul="new soul")
+
+    msg = result.update["messages"][0]
+    assert "Cannot resolve agents_api.self_update_enabled" in msg.content
+    store.update.assert_not_called()
+
+
+def test_update_agent_prefers_trusted_run_config_snapshot(patched_paths):
+    """The run snapshot wins over the process-global config."""
+    snapshot = MagicMock()
+    snapshot.agents_api.self_update_enabled = False
+    enabled_global = MagicMock()
+    enabled_global.agents_api.self_update_enabled = True
+    runtime = _DummyRuntime(
+        context={"agent_name": "test-agent", "app_config": snapshot},
+        tool_call_id="call_1",
+    )
+    store = MagicMock()
+    with patch(
+        "deerflow.tools.builtins.update_agent_tool.get_app_config",
+        return_value=enabled_global,
+    ):
+        with patch("deerflow.tools.builtins.update_agent_tool.get_agent_store", return_value=store):
+            result = update_agent.func(runtime=runtime, soul="new soul")
+
+    msg = result.update["messages"][0]
+    assert "disabled by the operator" in msg.content
+    store.update.assert_not_called()
+
+
+def test_update_agent_rejects_when_operator_disabled(patched_paths):
+    """The operator switch holds even if a custom factory re-attaches the tool."""
+    disabled = MagicMock()
+    disabled.agents_api.self_update_enabled = False
+    store = MagicMock()
+    runtime = _DummyRuntime(
+        context={"agent_name": "test-agent", "app_config": disabled},
+        tool_call_id="call_1",
+    )
+    with patch("deerflow.tools.builtins.update_agent_tool.get_agent_store", return_value=store):
+        result = update_agent.func(runtime=runtime, soul="new soul")
+
+    msg = result.update["messages"][0]
+    assert "disabled by the operator" in msg.content
+    store.update.assert_not_called()
 
 
 def test_update_agent_rejects_missing_agent_name(patched_paths):
