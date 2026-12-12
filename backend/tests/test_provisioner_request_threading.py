@@ -188,6 +188,13 @@ def test_sandbox_pod_resource_overrides(monkeypatch, request):
     assert resources.limits == {"cpu": ".5", "memory": "1Gi", "ephemeral-storage": "1Gi"}
 
 
+def test_sandbox_pod_disables_default_service_account_token_and_service_links(provisioner_module):
+    """Sandbox code must not receive cluster identity or Service-link environment variables."""
+    spec = provisioner_module.k8s_client.ApiClient().sanitize_for_serialization(provisioner_module._build_pod("sandbox-1", "thread-1"))["spec"]
+    assert spec["automountServiceAccountToken"] is False
+    assert spec["enableServiceLinks"] is False
+
+
 @pytest.mark.parametrize(
     "variable,value",
     [

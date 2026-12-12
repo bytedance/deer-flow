@@ -266,6 +266,30 @@ class TestReadFileRangeKey:
         assert hard_stop["messages"][0].tool_calls == []
         assert mw.consume_stop_reason("test-run") == "loop_capped"
 
+    def test_six_column_pages_on_one_line_are_distinct(self) -> None:
+        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5)
+        runtime = _make_runtime()
+
+        for column in (1, 50_000, 100_000, 150_000, 200_000, 250_000):
+            call = self._read_call(start_line=12, end_line=12, start_column=column)
+            assert mw._apply(_make_state(tool_calls=[call]), runtime) is None
+        assert mw.consume_stop_reason("test-run") is None
+
+    @pytest.mark.parametrize("column", [1, 50_000])
+    def test_repeating_a_column_page_still_hard_stops(self, column: int) -> None:
+        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5)
+        runtime = _make_runtime()
+        first = self._read_call(start_line=12, end_line=12, **({} if column == 1 else {"start_column": column}))
+        explicit = self._read_call(start_line=12, end_line=12, start_column=column)
+        assert mw._apply(_make_state(tool_calls=[first]), runtime) is None
+        for _ in range(3):
+            assert mw._apply(_make_state(tool_calls=[explicit]), runtime) is None
+
+        hard_stop = mw._apply(_make_state(tool_calls=[explicit]), runtime)
+        assert hard_stop is not None
+        assert hard_stop["messages"][0].tool_calls == []
+        assert mw.consume_stop_reason("test-run") == "loop_capped"
+
     def test_rereading_the_same_page_counts_even_between_new_pages(self):
         """Interleaving fresh pages must not hide a repeated read: the window counts by key."""
         mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=3)
