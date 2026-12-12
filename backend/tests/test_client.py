@@ -3142,34 +3142,40 @@ class TestSkillsManagement:
             with pytest.raises(ValueError, match="not found"):
                 client.update_skill("nonexistent", enabled=True)
 
-    def test_install_skill(self, client, allow_skill_security_scan):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
+    @pytest.mark.parametrize("deferred", [False, True])
+    def test_install_skill(self, client, allow_skill_security_scan, tmp_path, deferred):
+        """A successful install is discoverable on the next turn of a warm client."""
+        from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
 
-            # Create a valid .skill archive
-            skill_dir = tmp_path / "my-skill"
-            skill_dir.mkdir()
-            (skill_dir / "SKILL.md").write_text("---\nname: my-skill\ndescription: A skill\n---\nContent")
+        archive_path = tmp_path / "fresh-skill.skill"
+        with zipfile.ZipFile(archive_path, "w") as zf:
+            zf.writestr("fresh-skill/SKILL.md", "---\nname: fresh-skill\ndescription: A skill\n---\nContent")
 
-            archive_path = tmp_path / "my-skill.skill"
-            with zipfile.ZipFile(archive_path, "w") as zf:
-                zf.write(skill_dir / "SKILL.md", "my-skill/SKILL.md")
-
-            skills_root = tmp_path / "skills"
-            (skills_root / "custom").mkdir(parents=True)
-
-            from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
-
-            local_storage = LocalSkillStorage(host_path=str(skills_root))
-            with (
-                patch("deerflow.skills.storage._default_skill_storage", local_storage),
-                patch("deerflow.client.get_or_new_user_skill_storage", lambda user_id, **kwargs: local_storage),
-            ):
-                result = client.install_skill(archive_path)
-
+        storage = LocalSkillStorage(host_path=str(tmp_path / "skills"))
+        client._app_config.skills.deferred_discovery = deferred
+        client._app_config.lead_prompt_overlay = None
+        config = client._get_runnable_config("t1")
+        with (
+            patch("deerflow.client.get_or_new_user_skill_storage", return_value=storage),
+            patch("deerflow.agents.lead_agent.prompt.get_or_new_user_skill_storage", return_value=storage),
+            patch("deerflow.client.create_chat_model"),
+            patch("deerflow.client.create_agent", side_effect=lambda **kwargs: kwargs),
+            patch("deerflow.client.build_middlewares", return_value=[]),
+            patch.object(client, "_get_tools", return_value=[]),
+            patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
+        ):
+            before, _ = client._ensure_agent(config)
+            assert "fresh-skill" not in before["system_prompt"]
+            result = client.install_skill(archive_path)
             assert result["success"] is True
-            assert result["skill_name"] == "my-skill"
-            assert (skills_root / "custom" / "my-skill").exists()
+            assert result["skill_name"] == "fresh-skill"
+            assert storage.custom_skill_exists("fresh-skill")
+            after, _ = client._ensure_agent(config)
+            assert "fresh-skill" in after["system_prompt"]
+            if deferred:
+                describe = next(tool for tool in after["tools"] if tool.name == "describe_skill")
+                response = describe.invoke({"name": "describe_skill", "args": {"name": "select:fresh-skill"}, "id": "call-1", "type": "tool_call"})
+                assert "A skill" in response.update["messages"][0].content
 
     def test_install_skill_not_found(self, client):
         with pytest.raises(FileNotFoundError):
