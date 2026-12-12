@@ -134,6 +134,11 @@ class TaskSpec(_Model):
 
         ``expect.json`` holds ``{"fails": ["<check id>", ...]}``: the checks that
         must reject the tree. Every other check must still accept it.
+
+        Validation assumes a clean run that presented every file under
+        ``outputs/``. Two optional keys change that: ``delivered`` lists the
+        user-data paths that were presented (``[]`` for a file that was written
+        and never presented), and ``events`` replaces the event stream.
         """
         return self._dir("negative")
 

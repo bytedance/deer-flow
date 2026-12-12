@@ -18,6 +18,7 @@ Three things a reader must not assume, because real runs break them:
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 from pathlib import Path
 from typing import Any
@@ -259,13 +260,17 @@ def write_trial(
     files: dict[str, str | bytes] | None = None,
     wall_seconds: float = 12.5,
     budget: Budget | None = None,
-    fingerprint: str | None = "0" * 64,
+    fingerprint: str | None = "",
 ) -> Path:
     """Write one trial directory and return it.
 
     ``user_data`` copies an existing tree. ``files`` adds or replaces files by
     user-data path. With neither ``events`` nor ``runs`` the trial has no run.
+    ``fingerprint`` defaults to a value that depends only on the arm, as in a
+    valid experiment; pass the same value for both arms to model identical arms.
     """
+    if fingerprint == "":
+        fingerprint = hashlib.sha256(arm.encode("utf-8")).hexdigest()
     directory = trial_dir(out, task_id, arm, rep)
     target = directory / USER_DATA_DIR
     if target.exists():
