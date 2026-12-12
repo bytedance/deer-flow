@@ -15,6 +15,7 @@ No dependencies beyond the Python stdlib are required.
 import argparse
 import base64
 import json
+import math
 import mimetypes
 import re
 import sys
@@ -53,11 +54,23 @@ def get_mime_type(path: Path) -> str:
     return mime or "application/octet-stream"
 
 
+def _run_sort_key(run: dict) -> tuple[int, int | float | str, str]:
+    """Order finite numeric eval IDs first, non-numeric IDs second, and unset IDs last."""
+    eval_id = run.get("eval_id")
+    if not isinstance(eval_id, bool) and (
+        isinstance(eval_id, int) or (isinstance(eval_id, float) and math.isfinite(eval_id))
+    ):
+        return (0, eval_id, run["id"])
+    if eval_id is None:
+        return (2, "", run["id"])
+    return (1, str(eval_id), run["id"])
+
+
 def find_runs(workspace: Path) -> list[dict]:
     """Recursively find directories that contain an outputs/ subdirectory."""
     runs: list[dict] = []
     _find_runs_recursive(workspace, workspace, runs)
-    runs.sort(key=lambda r: (r.get("eval_id", float("inf")), r["id"]))
+    runs.sort(key=_run_sort_key)
     return runs
 
 
