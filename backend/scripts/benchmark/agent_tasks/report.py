@@ -1,0 +1,382 @@
+"""Build paired comparison reports (``report.json`` and ``report.md``) from ``grades.jsonl``."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+from .bundle import (
+    EXPERIMENT_FILE,
+    GRADES_FILE,
+    REPORT_JSON_FILE,
+    REPORT_MD_FILE,
+    GradeRecord,
+    read_grades,
+    read_json,
+    write_json,
+)
+
+TRIAGE_CLASSES: tuple[str, ...] = ("behavior", "budget", "blocked", "eval_error")
+INCLUDED_TRIAGES: frozenset[str] = frozenset({"behavior", "budget"})
+MIN_REPS_FOR_EVIDENCE = 3
+MIN_DELTA_PP_FOR_EVIDENCE = 3.0
+
+
+def _ordered_arm_names(grades: list[GradeRecord]) -> list[str]:
+    seen = {grade.arm for grade in grades}
+    ordered = [arm for arm in ("control", "treatment") if arm in seen]
+    ordered.extend(sorted(seen - set(ordered)))
+    return ordered
+
+
+def _is_included(grade: GradeRecord) -> bool:
+    return grade.triage in INCLUDED_TRIAGES and grade.passed is not None
+
+
+def _round_opt(value: float | None, digits: int = 6) -> float | None:
+    return round(value, digits) if value is not None else None
+
+
+def _summarize_arm(grades: list[GradeRecord]) -> dict[str, Any]:
+    triage_counts = {name: 0 for name in TRIAGE_CLASSES}
+    for grade in grades:
+        if grade.triage in triage_counts:
+            triage_counts[grade.triage] += 1
+
+    included = [grade for grade in grades if _is_included(grade)]
+    n_included = len(included)
+    n_passed = sum(1 for grade in included if grade.passed is True)
+    pass_rate = (n_passed / n_included) if n_included > 0 else None
+
+    total_tokens = sum(grade.metrics.total_tokens for grade in included)
+    input_tokens = sum(grade.metrics.input_tokens for grade in included)
+    output_tokens = sum(grade.metrics.output_tokens for grade in included)
+    cache_read_tokens = sum(grade.metrics.cache_read_tokens for grade in included)
+
+    tokens_per_solved = (total_tokens / n_passed) if n_passed > 0 else None
+    cache_hit_ratio = (cache_read_tokens / input_tokens) if input_tokens > 0 else None
+    mean_lead_turns = (sum(grade.metrics.lead_turns for grade in included) / n_included) if n_included > 0 else None
+    mean_wall_seconds = (sum(grade.metrics.wall_seconds for grade in included) / n_included) if n_included > 0 else None
+
+    return {
+        "trials": len(grades),
+        "included": n_included,
+        "passed": n_passed,
+        "pass_rate": _round_opt(pass_rate, 6),
+        "triage": triage_counts,
+        "cost": {
+            "total_tokens": total_tokens,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cache_read_tokens": cache_read_tokens,
+            "tokens_per_solved_task": _round_opt(tokens_per_solved, 2),
+            "cache_hit_ratio": _round_opt(cache_hit_ratio, 6),
+            "mean_lead_turns": _round_opt(mean_lead_turns, 4),
+            "mean_wall_seconds": _round_opt(mean_wall_seconds, 4),
+        },
+    }
+
+
+def _build_paired(grades: list[GradeRecord]) -> tuple[dict[str, Any], dict[str, list[tuple[GradeRecord, GradeRecord]]], dict[str, int]]:
+    by_key: dict[tuple[str, str, int], GradeRecord] = {}
+    pair_keys: set[tuple[str, int]] = set()
+    for grade in grades:
+        by_key[(grade.task_id, grade.arm, grade.rep)] = grade
+        pair_keys.add((grade.task_id, grade.rep))
+
+    included_pairs: list[tuple[GradeRecord, GradeRecord]] = []
+    pairs_by_task: dict[str, list[tuple[GradeRecord, GradeRecord]]] = defaultdict(list)
+    excluded_by_task: dict[str, int] = defaultdict(int)
+    excluded_pairs: list[dict[str, Any]] = []
+
+    both_passed = 0
+    both_failed = 0
+    control_only: list[dict[str, Any]] = []
+    treatment_only: list[dict[str, Any]] = []
+
+    for task_id, rep in sorted(pair_keys):
+        ctrl = by_key.get((task_id, "control", rep))
+        trt = by_key.get((task_id, "treatment", rep))
+        if ctrl is None or trt is None or not _is_included(ctrl) or not _is_included(trt):
+            reasons: list[str] = []
+            if ctrl is None:
+                reasons.append("control=missing")
+            elif not _is_included(ctrl):
+                reasons.append(f"control={ctrl.triage}")
+            if trt is None:
+                reasons.append("treatment=missing")
+            elif not _is_included(trt):
+                reasons.append(f"treatment={trt.triage}")
+            excluded_pairs.append(
+                {
+                    "task_id": task_id,
+                    "rep": rep,
+                    "control_triage": ctrl.triage if ctrl is not None else "missing",
+                    "treatment_triage": trt.triage if trt is not None else "missing",
+                    "reason": ", ".join(reasons),
+                }
+            )
+            excluded_by_task[task_id] += 1
+            continue
+
+        included_pairs.append((ctrl, trt))
+        pairs_by_task[task_id].append((ctrl, trt))
+        if ctrl.passed and trt.passed:
+            both_passed += 1
+        elif not ctrl.passed and not trt.passed:
+            both_failed += 1
+        elif ctrl.passed and not trt.passed:
+            control_only.append({"task_id": task_id, "rep": rep})
+        else:
+            treatment_only.append({"task_id": task_id, "rep": rep})
+
+    n_pairs = len(included_pairs)
+    ctrl_passes = sum(1 for ctrl, _ in included_pairs if ctrl.passed)
+    trt_passes = sum(1 for _, trt in included_pairs if trt.passed)
+    ctrl_rate = (ctrl_passes / n_pairs) if n_pairs > 0 else None
+    trt_rate = (trt_passes / n_pairs) if n_pairs > 0 else None
+    delta_pp = ((trt_rate - ctrl_rate) * 100.0) if (ctrl_rate is not None and trt_rate is not None) else None
+
+    paired = {
+        "pairs": n_pairs,
+        "control_passes": ctrl_passes,
+        "treatment_passes": trt_passes,
+        "control_pass_rate": _round_opt(ctrl_rate, 6),
+        "treatment_pass_rate": _round_opt(trt_rate, 6),
+        "pass_rate_delta_pp": _round_opt(delta_pp, 4),
+        "concordant": {
+            "both_passed": both_passed,
+            "both_failed": both_failed,
+        },
+        "discordant": {
+            "control_only": control_only,
+            "treatment_only": treatment_only,
+            "control_only_count": len(control_only),
+            "treatment_only_count": len(treatment_only),
+        },
+        "excluded_pairs": excluded_pairs,
+    }
+    return paired, pairs_by_task, excluded_by_task
+
+
+def _build_tasks(
+    grades: list[GradeRecord],
+    arms_order: list[str],
+    pairs_by_task: dict[str, list[tuple[GradeRecord, GradeRecord]]],
+    excluded_by_task: dict[str, int],
+) -> dict[str, dict[str, Any]]:
+    by_task: dict[str, list[GradeRecord]] = defaultdict(list)
+    for grade in grades:
+        by_task[grade.task_id].append(grade)
+
+    tasks_report: dict[str, dict[str, Any]] = {}
+    for task_id in sorted(by_task):
+        task_grades = by_task[task_id]
+        per_arm: dict[str, dict[str, Any]] = {}
+        for arm in arms_order:
+            arm_grades = [g for g in task_grades if g.arm == arm]
+            included = [g for g in arm_grades if _is_included(g)]
+            n_inc = len(included)
+            n_pass = sum(1 for g in included if g.passed is True)
+            per_arm[arm] = {
+                "trials": len(arm_grades),
+                "included": n_inc,
+                "passed": n_pass,
+                "failed": n_inc - n_pass,
+                "pass_rate": _round_opt(n_pass / n_inc if n_inc > 0 else None, 6),
+            }
+
+        task_pairs = pairs_by_task.get(task_id, [])
+        n_pairs = len(task_pairs)
+        paired_ctrl_passes = sum(1 for ctrl, _ in task_pairs if ctrl.passed)
+        paired_trt_passes = sum(1 for _, trt in task_pairs if trt.passed)
+        paired_delta_pp = ((paired_trt_passes - paired_ctrl_passes) / n_pairs * 100.0) if n_pairs > 0 else None
+
+        labels: list[str] = []
+        if n_pairs > 0:
+            if paired_trt_passes == paired_ctrl_passes:
+                labels.append("no-lift")
+            elif paired_trt_passes < paired_ctrl_passes:
+                labels.append("negative-delta")
+
+        ctrl_stats = per_arm.get("control")
+        trt_stats = per_arm.get("treatment")
+        if ctrl_stats and ctrl_stats["included"] > 0 and ctrl_stats["passed"] == ctrl_stats["included"]:
+            labels.append("control-saturated")
+        if trt_stats and trt_stats["included"] > 0 and trt_stats["passed"] == trt_stats["included"]:
+            labels.append("treatment-saturated")
+        if any(0 < stats["passed"] < stats["included"] for stats in per_arm.values()):
+            labels.append("flaky")
+
+        tasks_report[task_id] = {
+            "arms": per_arm,
+            "pairs": n_pairs,
+            "excluded_pairs": excluded_by_task.get(task_id, 0),
+            "paired_control_passes": paired_ctrl_passes,
+            "paired_treatment_passes": paired_trt_passes,
+            "paired_delta_pp": _round_opt(paired_delta_pp, 4),
+            "labels": labels,
+        }
+    return tasks_report
+
+
+def _load_experiment_info(out: Path, grades: list[GradeRecord]) -> tuple[dict[str, Any], bool]:
+    exp_path = out / EXPERIMENT_FILE
+    if exp_path.is_file():
+        raw = read_json(exp_path)
+        if isinstance(raw, dict):
+            return raw, True
+    reps = max((grade.rep for grade in grades), default=0)
+    experiment_name = grades[0].experiment if grades else None
+    return {
+        "name": experiment_name,
+        "declared_lever": None,
+        "trials": reps,
+        "tasks": sorted({grade.task_id for grade in grades}),
+    }, False
+
+
+def _build_caveats(
+    experiment: dict[str, Any],
+    has_experiment_file: bool,
+    paired: dict[str, Any],
+    tasks: dict[str, dict[str, Any]],
+) -> list[str]:
+    caveats = ["Fewer than 3 repetitions per task or a paired pass-rate difference under 3 percentage points is not evidence of a difference; no statistical significance tests are computed."]
+    declared_trials = experiment.get("trials")
+    low_rep_tasks = [task_id for task_id, info in tasks.items() if info["pairs"] < MIN_REPS_FOR_EVIDENCE]
+    if (isinstance(declared_trials, int) and declared_trials < MIN_REPS_FOR_EVIDENCE) or low_rep_tasks:
+        detail = f" ({', '.join(low_rep_tasks)})" if low_rep_tasks else ""
+        caveats.append(f"Fewer than {MIN_REPS_FOR_EVIDENCE} included repetitions on at least one task{detail}; treat differences as exploratory only.")
+
+    delta_pp = paired.get("pass_rate_delta_pp")
+    if delta_pp is not None and abs(delta_pp) < MIN_DELTA_PP_FOR_EVIDENCE:
+        caveats.append(f"Paired pass-rate difference ({delta_pp:+.2f} pp) is under {MIN_DELTA_PP_FOR_EVIDENCE:.0f} percentage points and is not evidence of a difference.")
+
+    excluded = paired.get("excluded_pairs") or []
+    if excluded:
+        caveats.append(f"{len(excluded)} pair(s) were excluded because at least one arm was missing, blocked, or eval_error.")
+
+    if not has_experiment_file:
+        caveats.append("experiment.json was absent; experiment metadata was inferred from grades.jsonl.")
+
+    return caveats
+
+
+def _fmt_pct(value: float | None) -> str:
+    return "n/a" if value is None else f"{value * 100:.1f}%"
+
+
+def _fmt_float(value: float | None, digits: int = 2) -> str:
+    return "n/a" if value is None else f"{value:.{digits}f}"
+
+
+def _fmt_delta(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:+.2f} pp"
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    """Render ``report`` into readable Markdown tables."""
+    exp = report["experiment"]
+    arms = report["arms"]
+    paired = report["paired"]
+    tasks = report["tasks"]
+    caveats = report["caveats"]
+
+    lines: list[str] = []
+    name = exp.get("name") or "(unnamed)"
+    lever = exp.get("declared_lever") or "(not specified)"
+    lines.append(f"# Agent Task Eval Report: {name}")
+    lines.append("")
+    lines.append(f"- **Declared lever**: `{lever}`")
+    lines.append(f"- **Planned repetitions**: {exp.get('trials', 'n/a')}")
+    lines.append(f"- **Tasks**: {len(tasks)}")
+    lines.append("")
+
+    lines.append("## Arms Summary")
+    lines.append("")
+    lines.append("| Arm | Trials | Included | Behavior | Budget | Blocked | Eval Error | Passed | Pass Rate |")
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for arm, data in arms.items():
+        tri = data["triage"]
+        lines.append(f"| {arm} | {data['trials']} | {data['included']} | {tri['behavior']} | {tri['budget']} | {tri['blocked']} | {tri['eval_error']} | {data['passed']} | {_fmt_pct(data['pass_rate'])} |")
+    lines.append("")
+
+    lines.append("## Cost Per Arm (Included Trials)")
+    lines.append("")
+    lines.append("| Arm | Total Tokens | Tokens / Solved | Cache Hit Ratio | Mean Lead Turns | Mean Wall (s) |")
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
+    for arm, data in arms.items():
+        cost = data["cost"]
+        lines.append(f"| {arm} | {cost['total_tokens']} | {_fmt_float(cost['tokens_per_solved_task'], 1)} | {_fmt_pct(cost['cache_hit_ratio'])} | {_fmt_float(cost['mean_lead_turns'], 2)} | {_fmt_float(cost['mean_wall_seconds'], 2)} |")
+    lines.append("")
+
+    lines.append("## Paired Comparison")
+    lines.append("")
+    disc = paired["discordant"]
+    conc = paired["concordant"]
+    lines.append("| Included Pairs | Control Pass Rate | Treatment Pass Rate | Delta | Both Passed | Both Failed | Control Only | Treatment Only | Excluded Pairs |")
+    lines.append("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append(
+        f"| {paired['pairs']} | {_fmt_pct(paired['control_pass_rate'])} | {_fmt_pct(paired['treatment_pass_rate'])} "
+        f"| {_fmt_delta(paired['pass_rate_delta_pp'])} | {conc['both_passed']} | {conc['both_failed']} "
+        f"| {disc['control_only_count']} | {disc['treatment_only_count']} | {len(paired['excluded_pairs'])} |"
+    )
+    lines.append("")
+
+    if paired["excluded_pairs"]:
+        lines.append("### Excluded Pairs")
+        lines.append("")
+        lines.append("| Task | Rep | Control | Treatment | Reason |")
+        lines.append("| --- | ---: | --- | --- | --- |")
+        for pair in paired["excluded_pairs"]:
+            lines.append(f"| {pair['task_id']} | {pair['rep']} | {pair['control_triage']} | {pair['treatment_triage']} | {pair['reason']} |")
+        lines.append("")
+
+    lines.append("## Per-Task Breakdown")
+    lines.append("")
+    lines.append("| Task | Control Passes | Treatment Passes | Pairs | Paired Delta | Labels |")
+    lines.append("| --- | ---: | ---: | ---: | ---: | --- |")
+    for task_id, data in tasks.items():
+        ctrl = data["arms"].get("control")
+        trt = data["arms"].get("treatment")
+        ctrl_str = f"{ctrl['passed']}/{ctrl['included']}" if ctrl else "0/0"
+        trt_str = f"{trt['passed']}/{trt['included']}" if trt else "0/0"
+        labels = ", ".join(data["labels"]) if data["labels"] else "-"
+        lines.append(f"| {task_id} | {ctrl_str} | {trt_str} | {data['pairs']} | {_fmt_delta(data['paired_delta_pp'])} | {labels} |")
+    lines.append("")
+
+    lines.append("## Caveats")
+    lines.append("")
+    for caveat in caveats:
+        lines.append(f"- {caveat}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def build_report(out: Path) -> dict[str, Any]:
+    """Read ``grades.jsonl``, write ``report.json`` and ``report.md``, and return the report dict."""
+    grades_path = out / GRADES_FILE
+    if not grades_path.is_file():
+        raise ValueError(f"grades file not found: {grades_path}")
+
+    grades = read_grades(out)
+    experiment, has_experiment_file = _load_experiment_info(out, grades)
+    arms_order = _ordered_arm_names(grades)
+
+    arms = {arm: _summarize_arm([grade for grade in grades if grade.arm == arm]) for arm in arms_order}
+    paired, pairs_by_task, excluded_by_task = _build_paired(grades)
+    tasks = _build_tasks(grades, arms_order, pairs_by_task, excluded_by_task)
+    caveats = _build_caveats(experiment, has_experiment_file, paired, tasks)
+
+    report = {
+        "experiment": experiment,
+        "arms": arms,
+        "paired": paired,
+        "tasks": tasks,
+        "caveats": caveats,
+    }
+    write_json(out / REPORT_JSON_FILE, report)
+    (out / REPORT_MD_FILE).write_text(render_markdown(report), encoding="utf-8", newline="\n")
+    return report
