@@ -1,9 +1,16 @@
+import asyncio
 import copy
 import logging
 import os
+from collections.abc import Callable
 from urllib.parse import urlsplit
 
+import httpx
 from langchain.chat_models import BaseChatModel
+from langchain_core.language_models.base import LanguageModelInput
+from langchain_core.messages import BaseMessage
+from langchain_core.rate_limiters import BaseRateLimiter
+from langchain_core.runnables import RunnableConfig
 from langchain_openai import ChatOpenAI
 from langchain_openai.chat_models.base import BaseChatOpenAI
 
@@ -14,6 +21,7 @@ from deerflow.models.openai_response import GuardedChatOpenAI
 from deerflow.models.reasoning import ReasoningContract, ReasoningPolicyError, resolve_reasoning_contract, resolve_reasoning_request
 from deerflow.reflection import resolve_class
 from deerflow.tracing import build_tracing_callbacks
+from deerflow.utils.assembly_io import run_assembly
 
 logger = logging.getLogger(__name__)
 
@@ -615,7 +623,39 @@ def _is_reasoning_effort_none(model_settings: dict) -> bool:
     return isinstance(reasoning, dict) and reasoning.get("effort") == "none"
 
 
-def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *, app_config: AppConfig | None = None, attach_tracing: bool = True, model_overrides: dict | None = None, **kwargs) -> BaseChatModel:
+def _apply_request_timeout_limit(model_class: type[BaseChatModel], settings: dict, timeout_limit: float) -> None:
+    fields = model_class.model_fields
+    timeout_field = next((name for name in ("request_timeout", "default_request_timeout", "timeout") if name in fields), None)
+    if timeout_field is None:
+        return
+
+    timeout_option = fields[timeout_field].alias or timeout_field
+    configured = settings.pop(timeout_field, fields[timeout_field].default)
+    configured = settings.get(timeout_option, configured)
+    if configured is None and model_class.__name__ == "MindIEChatModel":
+        # MindIE supplies separate phase defaults in its constructor.
+        settings["request_timeout_limit"] = timeout_limit
+    elif isinstance(configured, httpx.Timeout | tuple):
+        phases = httpx.Timeout(configured).as_dict()
+        settings[timeout_option] = httpx.Timeout(**{phase: timeout_limit if value is None else min(value, timeout_limit) for phase, value in phases.items()})
+    else:
+        settings[timeout_option] = timeout_limit if configured is None else min(float(configured), timeout_limit)
+
+    # The asyncio deadline cannot cancel SDK retries running in LangChain's worker.
+    if model_class._agenerate is BaseChatModel._agenerate and "max_retries" in fields:
+        settings["max_retries"] = 0
+
+
+def create_chat_model(
+    name: str | None = None,
+    thinking_enabled: bool = False,
+    *,
+    app_config: AppConfig | None = None,
+    attach_tracing: bool = True,
+    model_overrides: dict | None = None,
+    request_timeout_limit: float | None = None,
+    **kwargs,
+) -> BaseChatModel:
     """Create a chat model instance from the config.
 
     Args:
@@ -628,6 +668,8 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
             never clobbers a profile value. Applied before the thinking / Codex
             transforms so provider-specific normalization (e.g. Codex dropping
             ``max_tokens``) still governs an overridden value.
+        request_timeout_limit: Upper limit in seconds for supported provider timeouts.
+            LangChain's synchronous executor fallback makes one SDK attempt.
         attach_tracing: When True (default), attach tracing callbacks (Langfuse,
             LangSmith) directly to the model instance. Standalone callers — anything
             that invokes the model outside a LangGraph run that already wires tracing
@@ -643,6 +685,54 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     Returns:
         A chat model instance.
     """
+    _, build_model = _prepare_chat_model(name, thinking_enabled, app_config=app_config, attach_tracing=attach_tracing, model_overrides=model_overrides, **kwargs)
+    return build_model(request_timeout_limit)
+
+
+async def ainvoke_chat_model_before_deadline(
+    messages: LanguageModelInput,
+    *,
+    deadline: float,
+    app_config: AppConfig,
+    attach_tracing: bool,
+    config: RunnableConfig,
+    name: str | None = None,
+) -> BaseMessage:
+    """Admit one request before setting its SDK timeout. The caller owns deadline cancellation."""
+    clock = asyncio.get_running_loop().time
+
+    def remaining_timeout() -> float:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise TimeoutError
+        return remaining
+
+    limiter, build_model = await run_assembly(_prepare_chat_model, name, False, app_config=app_config, attach_tracing=attach_tracing)
+    if limiter is not None:
+        remaining_timeout()
+        await limiter.aacquire(blocking=True)
+
+    def build_for_request() -> BaseChatModel:
+        model = build_model(remaining_timeout())
+        if limiter is not None:
+            # The provider sees the limiter during setup. This request already has its permit.
+            model.rate_limiter = None
+        return model
+
+    model = await run_assembly(build_for_request)
+    remaining_timeout()
+    return await model.ainvoke(messages, config=config)
+
+
+def _prepare_chat_model(
+    name: str | None,
+    thinking_enabled: bool,
+    *,
+    app_config: AppConfig | None,
+    attach_tracing: bool,
+    model_overrides: dict | None = None,
+    **kwargs,
+) -> tuple[BaseRateLimiter | None, Callable[[float | None], BaseChatModel]]:
     config = app_config or get_app_config()
     if name is None:
         name = config.models[0].name
@@ -815,22 +905,28 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
         # The locked SDK only applies these sampling restrictions to GPT-5.
         for key in ("temperature", "top_p", "top_logprobs"):
             effective_model_settings.pop(key, None)
-    model_instance = model_class(**effective_model_settings)
 
-    if translate_context_window:
-        # Applied *after* construction and merged into the provider's inferred
-        # profile: passing ``profile`` to the constructor would REPLACE the whole
-        # inferred metadata (tool_calling, structured_output, io capabilities,
-        # output limits) with just this one key. The declared window wins on
-        # max_input_tokens itself — the operator set it precisely because the
-        # inferred (or absent) value doesn't match their gateway.
-        inferred_profile = getattr(model_instance, "profile", None)
-        model_instance.profile = {**(inferred_profile or {}), "max_input_tokens": model_config.context_window}
+    def build_model(request_timeout_limit: float | None) -> BaseChatModel:
+        if request_timeout_limit is not None:
+            _apply_request_timeout_limit(model_class, effective_model_settings, request_timeout_limit)
+        model_instance = model_class(**effective_model_settings)
 
-    if attach_tracing:
-        callbacks = build_tracing_callbacks()
-        if callbacks:
-            existing_callbacks = model_instance.callbacks or []
-            model_instance.callbacks = [*existing_callbacks, *callbacks]
-            logger.debug(f"Tracing attached to model '{name}' with providers={len(callbacks)}")
-    return model_instance
+        if translate_context_window:
+            # Applied *after* construction and merged into the provider's inferred
+            # profile: passing ``profile`` to the constructor would REPLACE the whole
+            # inferred metadata (tool_calling, structured_output, io capabilities,
+            # output limits) with just this one key. The declared window wins on
+            # max_input_tokens itself — the operator set it precisely because the
+            # inferred (or absent) value doesn't match their gateway.
+            inferred_profile = getattr(model_instance, "profile", None)
+            model_instance.profile = {**(inferred_profile or {}), "max_input_tokens": model_config.context_window}
+
+        if attach_tracing:
+            callbacks = build_tracing_callbacks()
+            if callbacks:
+                existing_callbacks = model_instance.callbacks or []
+                model_instance.callbacks = [*existing_callbacks, *callbacks]
+                logger.debug(f"Tracing attached to model '{name}' with providers={len(callbacks)}")
+        return model_instance
+
+    return effective_model_settings.get("rate_limiter"), build_model
