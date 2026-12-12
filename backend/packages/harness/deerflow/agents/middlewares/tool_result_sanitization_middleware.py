@@ -17,11 +17,8 @@ network tools, so a fetched ``<system-reminder>`` is escaped to
 deliberately targets only the remote-content tools: local tool output (bash,
 file reads) is left untouched so legitimate code/log content is never mangled.
 
-Scope: the built-in network tools are matched by name
-(``_REMOTE_CONTENT_TOOL_NAMES``), and MCP-sourced tools are matched by their
-``deerflow_mcp`` metadata tag (third-party remote code, untrusted by default).
-Local tool output (bash, file reads) is left untouched so legitimate code/log
-content is never mangled.
+The built-in web tools match by name, the host resource reader by object
+identity, and MCP-sourced tools by their ``deerflow_mcp`` metadata tag.
 """
 
 from __future__ import annotations
@@ -133,6 +130,10 @@ def _sanitize_result(result: ToolMessage | Command) -> ToolMessage | Command:
 class ToolResultSanitizationMiddleware(AgentMiddleware[AgentState]):
     """Escape injection/framework tags in remote tool results before the model sees them.
 
+    Mirrors the user-input guardrail for built-in web tools, the host resource
+    reader, and MCP-sourced tools. Neutralization only touches structural control
+    tokens so benign MCP content passes through unchanged.
+
     Results of the first-party network tools (``web_fetch`` / ``web_search`` /
     ``image_search`` / ``web_capture``) and of the browser tools that return
     page content are rewritten; every other tool's output is returned
@@ -147,9 +148,16 @@ class ToolResultSanitizationMiddleware(AgentMiddleware[AgentState]):
     """
 
     def _should_sanitize(self, request: ToolCallRequest) -> bool:
-        if request.tool_call.get("name") in _REMOTE_CONTENT_TOOL_NAMES:
+        name = request.tool_call.get("name")
+        if name in _REMOTE_CONTENT_TOOL_NAMES:
             return True
-        return is_mcp_tool(getattr(request, "tool", None))
+        tool = getattr(request, "tool", None)
+        if name == "read_mcp_resource":
+            from deerflow.tools.mcp_resources import read_mcp_resource
+
+            if tool is read_mcp_resource:
+                return True
+        return is_mcp_tool(tool)
 
     @override
     def wrap_tool_call(

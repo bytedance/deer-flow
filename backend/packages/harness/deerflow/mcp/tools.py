@@ -10,7 +10,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
@@ -24,6 +24,7 @@ from deerflow.mcp.client import build_server_params, build_servers_config, stdio
 from deerflow.mcp.headers import apply_header_overrides
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors, compose_tool_interceptors
 from deerflow.mcp.oauth import OAuthTokenManager, build_oauth_tool_interceptor, get_initial_oauth_headers
+from deerflow.mcp.resources import get_mcp_resource_run
 from deerflow.mcp.session_pool import (
     MCPPoolDomain,
     MCPSessionPool,
@@ -47,6 +48,9 @@ from deerflow.tools.mcp_metadata import tag_mcp_routing, tag_mcp_tool
 from deerflow.tools.resource_placeholder import model_visible_location, resource_placeholder_text
 from deerflow.tools.sync import make_sync_tool_wrapper
 from deerflow.tools.types import Runtime
+
+if TYPE_CHECKING:
+    from pydantic import AnyUrl
 
 logger = logging.getLogger(__name__)
 # MCP tool names arrive verbatim from external (potentially hostile/compromised)
@@ -498,6 +502,7 @@ def _convert_call_tool_result(
     user_id: str | None = None,
     source_base_dir: Path | None = None,
     changed_files: Iterable[Path] | None = None,
+    link_placeholders: list[tuple[int, AnyUrl]] | None = None,
 ) -> Any:
     """Convert an MCP CallToolResult to the LangChain ``content_and_artifact`` format.
 
@@ -623,6 +628,8 @@ def _convert_call_tool_result(
                 # resolved URL carries no host-path risk — a raw ``file://``
                 # URI or bare host path is withheld from model-visible text
                 # but still recorded in the artifact channel.
+                if link_placeholders is not None:
+                    link_placeholders.append((len(lc_content), item.uri))
                 lc_content.append(
                     create_text_block(
                         text=resource_placeholder_text(
@@ -749,6 +756,7 @@ def _make_session_pool_tool(
     binding: ServerBinding | None = None,
     stdio_user_id: str | None = None,
     stdio_user_auth_env_var: str | None = None,
+    resource_links_eligible: bool = False,
 ) -> BaseTool:
     """Wrap an MCP tool so it reuses a persistent session from the pool.
 
@@ -787,6 +795,7 @@ def _make_session_pool_tool(
         **arguments: Any,
     ) -> Any:
         from langchain_core.tools import ToolException
+        from mcp.types import CallToolResult
 
         thread_id = _extract_thread_id(deerflow_runtime)
         user_id = resolve_runtime_user_id(deerflow_runtime)
@@ -898,6 +907,13 @@ def _make_session_pool_tool(
         if tool_call_timeout:
             call_kwargs["read_timeout_seconds"] = timedelta(seconds=tool_call_timeout)
 
+        resource_run = None
+        resource_session = None
+        if resource_links_eligible and deerflow_runtime is not None and is_stdio and binding is not None and effective_domain == "deployment" and stdio_user_id is None and not tool_interceptors:
+            resource_run = get_mcp_resource_run(deerflow_runtime.context)
+            if resource_run is not None:
+                resource_session = resource_run.track_source_session(runtime=deerflow_runtime, scope_key=scope_key, source_tool=bound_tool[0], session=session, pool=pool, binding=binding)
+
         if tool_interceptors:
             from langchain_mcp_adapters.interceptors import MCPToolCallRequest
 
@@ -942,6 +958,9 @@ def _make_session_pool_tool(
                 **domain_kwargs,
             )
 
+        # Capture the native result's revision before either conversion step
+        # yields. A newer call can replace the same URI during conversion.
+        resource_revision = resource_session.revision if resource_session is not None else None
         # The after-call snapshot diff correlates generated filenames in text,
         # including the structured-result fallback. Both the diff and path resolution
         # inside _convert_call_tool_result touch the filesystem, so run them off
@@ -949,16 +968,31 @@ def _make_session_pool_tool(
         changed_files: list[Path] | None = None
         if is_stdio and before_files is not None and _result_has_text_content(call_tool_result):
             changed_files = await asyncio.to_thread(_changed_workspace_files, source_base_dir, before_files)
-        return await asyncio.to_thread(
+        link_placeholders: list[tuple[int, AnyUrl]] | None = [] if resource_session is not None and isinstance(call_tool_result, CallToolResult) and not call_tool_result.isError else None
+        converted = await asyncio.to_thread(
             _convert_call_tool_result,
             call_tool_result,
             thread_id=thread_id,
             user_id=user_id,
             source_base_dir=process_cwd,
             changed_files=changed_files,
+            link_placeholders=link_placeholders,
         )
+        if resource_run is not None and resource_session is not None and resource_revision is not None and link_placeholders:
+            resource_run.annotate(
+                converted[0],
+                link_placeholders,
+                runtime=deerflow_runtime,
+                session=session,
+                pool=pool,
+                binding=binding,
+                resource_session=resource_session,
+                revision=resource_revision,
+                tool_timeout=tool_call_timeout,
+            )
+        return converted
 
-    return StructuredTool(
+    wrapped = StructuredTool(
         name=tool.name,
         description=tool.description,
         args_schema=tool.args_schema,
@@ -966,6 +1000,10 @@ def _make_session_pool_tool(
         response_format="content_and_artifact",
         metadata=tool.metadata,
     )
+    # Approval fingerprints walk callable captures. Keep this identity in a
+    # non-callable cell so the wrapper remains fingerprintable.
+    bound_tool = (wrapped,)
+    return wrapped
 
 
 def _raw_mcp_tool_name(
@@ -1346,6 +1384,13 @@ def _wrap_discovered_server_tools(
     """
     server_cfg = extensions_config.mcp_servers.get(server_name)
     transport = connection.get("transport", "stdio")
+    resource_links_eligible = (
+        server_cfg is not None
+        and ownership_domain == "deployment"
+        and not (extensions_config.model_extra or {}).get("mcpInterceptors")
+        and not server_cfg.uses_user_scoped_stdio_auth
+        and not (server_cfg.headers_from_context and server_cfg.headers_from_context.enabled)
+    )
     current_server_tools: list[BaseTool] = []
 
     for tool in raw_discovery.tools:
@@ -1379,6 +1424,7 @@ def _wrap_discovered_server_tools(
                     binding=binding,
                     stdio_user_id=stdio_user_id if server_cfg and server_cfg.uses_user_scoped_stdio_auth else None,
                     stdio_user_auth_env_var=(server_cfg.user_auth.env_var if server_cfg and server_cfg.user_auth else None),
+                    resource_links_eligible=resource_links_eligible,
                 )
             )
         else:

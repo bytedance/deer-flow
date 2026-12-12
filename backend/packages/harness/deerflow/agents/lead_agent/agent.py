@@ -28,7 +28,7 @@ import logging
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
@@ -83,6 +83,9 @@ from deerflow.skills.storage.skill_storage import SkillStorage, validate_injecte
 from deerflow.skills.types import Skill
 from deerflow.subagents.capacity import configured_subagent_max_running
 from deerflow.tracing import build_tracing_callbacks
+
+if TYPE_CHECKING:
+    from deerflow.approvals.middleware import ToolApprovalMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -875,10 +878,10 @@ def _available_skill_names(agent_config, is_bootstrap: bool) -> set[str] | None:
     return None
 
 
-def _insert_hitl_approval_middleware(middlewares: list, final_tools: list, app_config: AppConfig, *, supports_resume: bool, model_name: str | None = None) -> None:
+def _insert_hitl_approval_middleware(middlewares: list, final_tools: list, app_config: AppConfig, *, supports_resume: bool, model_name: str | None = None) -> ToolApprovalMiddleware | None:
     hitl_config = getattr(app_config, "hitl_approval", None)
     if hitl_config is None or hitl_config.enabled is not True:
-        return
+        return None
     from deerflow.approvals.middleware import ToolApprovalMiddleware
 
     known_tool_names = {tool.name for tool in final_tools}
@@ -895,7 +898,9 @@ def _insert_hitl_approval_middleware(middlewares: list, final_tools: list, app_c
     # Authorization remains inside this wrapper so edited arguments are checked
     # by the same mandatory guardrails before reaching the bound tool.
     index = next((i + 1 for i, middleware in enumerate(middlewares) if type(middleware).__name__ == "ArtifactResolutionMiddleware"), 0)
-    middlewares.insert(index, ToolApprovalMiddleware(hitl_config, app_config=app_config, supports_resume=supports_resume, model_name=model_name))
+    approval = ToolApprovalMiddleware(hitl_config, app_config=app_config, supports_resume=supports_resume, model_name=model_name)
+    middlewares.insert(index, approval)
+    return approval
 
 
 def _load_enabled_available_skills(
@@ -1055,11 +1060,14 @@ def _assemble_lead_agent(
     # Lazy import to avoid circular dependency
     from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
 
+    from deerflow.guardrails.middleware import GuardrailMiddleware
+    from deerflow.mcp.resources import McpResourceReadPreflightMiddleware, McpResourceSourceMiddleware, get_mcp_resource_run
     from deerflow.tools import get_available_tools
     from deerflow.tools.builtins import setup_agent, update_agent
     from deerflow.tools.builtins.batch_task_tool import restrict_batch_continuation
     from deerflow.tools.builtins.tool_search import assemble_deferred_tools, build_mcp_routing_middleware, get_mcp_routing_hints_prompt_section
     from deerflow.tools.conversation import CONVERSATION_READER_CONTEXT_KEY
+    from deerflow.tools.mcp_resources import read_mcp_resource
 
     cfg = _get_runtime_config(config)
     batch_continuation_available = cfg.get(AGENT_RUNS_CONTEXT_KEY) is not None
@@ -1093,6 +1101,7 @@ def _assemble_lead_agent(
     non_interactive = not interaction_policy.allows_clarification
     # The live host capability never comes from checkpoint-configurable data.
     runtime_context = config.get("context")
+    mcp_resource_run = None if is_bootstrap or cfg.get("is_subagent") else get_mcp_resource_run(runtime_context)
     scheduler_capability = runtime_context.get(SCHEDULER_CAPABILITY_CONTEXT_KEY) if isinstance(runtime_context, Mapping) else None
     if is_bootstrap or cfg.get("is_subagent") or not is_scheduler_capability(scheduler_capability) or scheduler_capability.mode != interaction_policy.mode.value:
         scheduler_capability = None
@@ -1446,6 +1455,7 @@ def _assemble_lead_agent(
         mcp_plugins=getattr(agent_config, "mcp_plugins", None),
         subagent_enabled=subagent_enabled,
         include_conversation_reader=callable(cfg.get(CONVERSATION_READER_CONTEXT_KEY)) and not bool(cfg.get("is_subagent")),
+        **({"include_mcp_resource_reader": True} if mcp_resource_run is not None else {}),
         **({"mcp_browser_user": runtime_context[MCP_BROWSER_USER_CONTEXT_KEY]} if isinstance(runtime_context, Mapping) and runtime_context.get(MCP_BROWSER_USER_CONTEXT_KEY) and not cfg.get("is_subagent") else {}),
         **({"scheduler_capability": scheduler_capability} if scheduler_capability is not None else {}),
         app_config=resolved_app_config,
@@ -1514,7 +1524,18 @@ def _assemble_lead_agent(
         app_config=resolved_app_config,
         authorization_provider=_authz_provider,
     )
-    _insert_hitl_approval_middleware(middlewares, final_tools, resolved_app_config, supports_resume=not (config.get("context") or {}).get("_hitl_disabled_resume_escape", False), model_name=model_name)
+    approval = _insert_hitl_approval_middleware(
+        middlewares,
+        final_tools,
+        resolved_app_config,
+        supports_resume=not (config.get("context") or {}).get("_hitl_disabled_resume_escape", False),
+        model_name=model_name,
+    )
+    if mcp_resource_run is not None and any(tool is read_mcp_resource for tool in final_tools):
+        if approval is not None:
+            middlewares.insert(middlewares.index(approval), McpResourceReadPreflightMiddleware())
+        guards = tuple(middleware for middleware in middlewares if isinstance(middleware, GuardrailMiddleware))
+        middlewares.append(McpResourceSourceMiddleware(guards, resolved_app_config, approval=approval))
     system_prompt = apply_prompt_template(
         subagent_enabled=subagent_enabled,
         max_concurrent_subagents=max_concurrent_subagents,

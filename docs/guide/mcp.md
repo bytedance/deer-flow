@@ -50,6 +50,49 @@ For stdio MCP servers, per-tool call timeouts can be configured with `tool_call_
 A zero-byte embedded binary resource from a stdio tool is shown as an empty-resource text notice, preserving the rest of the successful result. When those notices are the only content, structured JSON output remains visible to the model alongside them. Non-empty resources keep their normal file/image content blocks, and server-reported errors remain errors.
 Durable background-task status and cancellation calls renew their claims while they run, so a slow response can still be saved after the original lease duration. If ownership is lost or renewal cannot be confirmed, the worker stops its local call and leaves recovery to the durable state. See [control-call leases](../../backend/docs/mcp-control-leases.md) for recovery and shutdown behavior.
 The persistent stdio session pool evicts only idle sessions at capacity. If every pooled session is executing a tool, a new session request fails with a capacity error and can be retried after a call finishes.
+
+To let the Gateway lead agent read MCP resource links during a run, add the
+following entry to `tools` in `config.yaml` and allow `read_mcp_resource` in
+the existing tool policy. Include the `mcp` group if the agent uses a tool
+group allowlist. If tool approval is enabled, both the source tool and
+`read_mcp_resource` need a policy that permits direct execution, such as
+listing both in `hitl_approval.allow_tools`.
+
+```yaml
+- name: read_mcp_resource
+  group: mcp
+  use: deerflow.tools.mcp_resources:read_mcp_resource
+```
+
+A deployment stdio server that advertises resources can return a native MCP
+resource link with a custom URI scheme. An eligible synchronous result includes
+a handle alongside its usual link text. When the agent needs the body, it can
+pass the handle to `read_mcp_resource`. The host rechecks the source tool's
+authorization and configuration, then reads from the same MCP session.
+
+A run can hold up to 64 current handles. A handle belongs to one source call.
+If any tool on the issuing connection returns the same URI again, the previous
+handle expires. A read accepts one non-empty UTF-8 text item for
+the requested URI, including Markdown or JSON, up to 32 KiB. Waiting for the
+connection and reading the resource share a deadline of 15 seconds or the
+server's shorter `tool_call_timeout`.
+
+Handles expire when the run exits, the issuing session leaves the pool, or its
+configuration changes. If a tool call on the issuing connection raises an error
+or returns a result other than a successful MCP tool result, all handles from
+that connection expire, including handles for unrelated URIs. An expired handle
+returns an error before tool approval.
+A new execution resumed from a checkpoint has no resource capability. When a
+tracked tool RPC times out or is cancelled, the host retires the connection so
+an eligible source call can get a fresh handle on retry. After a resource read
+timeout, the agent can retry the same handle while its session is still current.
+An explicit guardrail denial of the source call blocks the read. If the guardrail
+provider errors during the source recheck, the read follows `guardrails.fail_closed`.
+Denials and provider errors each record a guardrail event with the read call and
+source call IDs. Personal MCP, HTTP/SSE, per-user or per-request credentials,
+custom MCP interceptors, durable task results, and calls requiring human or model
+approval keep their usual link text.
+
 For stdio file outputs, a bare filename is linked to a uniquely matching file created or changed by that call. Filenames embedded in unrelated paths, including Windows backslash paths, are left intact. Explicit remote URLs (`scheme://...`) retain their original query parameters and fragments even when these contain a generated file's name or path, including URLs with backslash-escaped quotes or markup delimiters; local references outside the URL still translate normally.
 For HTTP/SSE background-task calls, `session_init_timeout` separately bounds connection setup (including the SSE endpoint event) and MCP initialization together; it stops applying once the tool call begins. Initialization deadline errors identify the server and configured time limit.
 Ordinary `task` subagents retain the parent run's captured thread incarnation for MCP calls, including legacy threads, so delegation preserves the same lifecycle scope.

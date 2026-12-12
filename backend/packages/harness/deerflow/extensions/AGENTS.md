@@ -105,10 +105,7 @@ hook directory, so they never run a developer's or CI's Git hooks.
 
 ## Extension-first exceptions
 
-A feature that ships in core although an extension hook could express it is
-recorded here with the reason.
-
-- **Project-shelf summaries** (`projects/summaries.py`). The summary column, the
-  `<documents>` index and the shelf tool output are core-owned, and a split design
-  would have to enforce the sanitization invariants across a public write
-  interface.
+- **Project-shelf summaries** stay in core so the summary column, `<documents>`
+  index and tool output share sanitization without a public write interface.
+- **MCP resource reads** (`mcp/resources.py`) stay in the tool loop, which owns
+  the authenticated run, native result and issuing MCP session.
