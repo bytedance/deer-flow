@@ -90,6 +90,12 @@ def trial_context(task: TaskSpec, arm: ArmSpec) -> dict[str, Any]:
 
 
 def trial_budget(spec: ExperimentSpec, task: TaskSpec) -> Budget:
+    """The experiment's budget, or the task's.
+
+    ``run`` enforces only ``wall_seconds``. ``max_tokens`` is recorded and not
+    enforced during the run in this batch: the grader marks an over-budget
+    trial as ``budget`` afterwards. A live cap comes with the spend cap.
+    """
     return spec.budget or task.budget
 
 

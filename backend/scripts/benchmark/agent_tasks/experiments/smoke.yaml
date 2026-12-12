@@ -1,7 +1,10 @@
 # Offline smoke run of the whole pipeline: the scripted model plays each task,
-# so no provider is called. The lever is tool search, which changes the tool
-# list and the middleware stack the arms assemble.
-description: Offline pipeline check with the scripted model; tool search off versus on.
+# so no provider is called. The lever is tool search; without MCP tools it only
+# changes the deferred-tools policy entry, which is enough for plan to accept it.
+description: >-
+  Offline pipeline check with the scripted model; tool search off versus on.
+  It measures nothing: with no MCP tools configured, tool search defers no
+  tool, so the arms differ only in a policy entry and use the same tokens.
 declared_lever: tool_search.enabled
 model:
   name: scripted

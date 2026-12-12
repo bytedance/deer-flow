@@ -30,6 +30,10 @@ from .config import BACKEND_DIR, model_identity, trial_config, trial_context
 from .spec import ExperimentSpec, TaskSpec
 
 # Descriptor fields that are reported but are not part of the fingerprint.
+BY_TASK_FILE = "by_task.json"
+# Key names of model-block values that must be environment references.
+_SECRET_KEY_PARTS = ("key", "token", "secret", "password")
+
 _UNFINGERPRINTED = frozenset({"build", "requested_model"})
 # List fields whose entries are compared by name.
 _NAMED_LISTS = ("tools", "middlewares")
@@ -38,6 +42,35 @@ _ORDERED_LISTS = ("middlewares",)
 
 class PlanRefused(ValueError):
     """The experiment cannot run as written. The message says why."""
+
+
+def literal_secrets(value: Any, path: str = "") -> list[str]:
+    """Paths of string values under a secret-like key that are not ``$NAME`` references.
+
+    Only strings are checked: a literal credential is always a string, and
+    numeric fields such as ``max_tokens`` share the key words.
+    """
+    found: list[str] = []
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            where = f"{path}.{key}" if path else str(key)
+            if isinstance(item, str) and item and not item.startswith("$") and any(part in str(key).lower() for part in _SECRET_KEY_PARTS):
+                found.append(where)
+            else:
+                found += literal_secrets(item, where)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found += literal_secrets(item, f"{path}[{index}]")
+    return found
+
+
+def check_credentials(spec: ExperimentSpec, tasks: list[TaskSpec]) -> None:
+    """Refuse literal credentials: ``experiment.json`` and every trial's ``config.yaml`` are written to disk."""
+    found = [f"model.{path}" for path in literal_secrets(spec.model)]
+    found += [f"arms.{arm}.config.{path}" for arm, arm_spec in spec.arms.items() for path in literal_secrets(arm_spec.config)]
+    found += [f"tasks.{task.id}.config.{path}" for task in tasks for path in literal_secrets(task.config)]
+    if found:
+        raise PlanRefused(f"credentials must be environment references such as $OPENAI_API_KEY, not literal values: {', '.join(found)}")
 
 
 def check_supported(tasks: list[TaskSpec]) -> None:
@@ -135,31 +168,47 @@ def task_digest(task: TaskSpec) -> str:
     return digest.hexdigest()
 
 
-def _git(*args: str) -> bytes | None:
+def _git(root: Path, *args: str) -> bytes | None:
     try:
-        result = subprocess.run(["git", *args], cwd=BACKEND_DIR, capture_output=True, timeout=30)
+        result = subprocess.run(["git", *args], cwd=root, capture_output=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return result.stdout if result.returncode == 0 else None
 
 
-def git_provenance() -> tuple[str | None, str | None]:
-    head = _git("rev-parse", "HEAD")
-    diff = _git("diff", "HEAD")
-    return (head.decode().strip() if head else None, hashlib.sha256(diff).hexdigest() if diff is not None else None)
+def git_provenance(root: Path = BACKEND_DIR) -> tuple[str | None, str | None]:
+    """``HEAD`` and a hash of every local change below ``root``.
+
+    The hash covers ``git diff HEAD`` and the path and content hash of each
+    untracked, non-ignored file, so a tree with new uncommitted modules never
+    hashes like a clean one.
+    """
+    head = _git(root, "rev-parse", "HEAD")
+    diff = _git(root, "diff", "HEAD")
+    untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", ".")
+    if diff is None or untracked is None:
+        return (head.decode().strip() if head else None, None)
+    digest = hashlib.sha256(diff)
+    for name in sorted(item for item in untracked.decode("utf-8", "surrogateescape").split("\0") if item):
+        path = root / name
+        content = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "-"
+        digest.update(f"\0untracked\0{name}\0{content}".encode("utf-8", "surrogateescape"))
+    return (head.decode().strip() if head else None, digest.hexdigest())
 
 
 def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None = None) -> ExperimentRecord:
     """Assemble each arm for each task in its own process and compare the arms.
 
     Writes ``experiment.json`` and one ``arms/<arm>/arm.json`` when ``out`` is
-    given. The arm record holds the assembly of the first task; when a task's
-    own patch makes an arm assemble differently, ``arms/<arm>/by_task.json``
-    lists the fingerprint per task.
+    given. The arm record holds the assembly of the first task. A task's own
+    patch can make an arm assemble differently, so ``arms/<arm>/by_task.json``
+    lists the fingerprint of every task, and each trial is checked against the
+    fingerprint of its own task.
     """
     started_at = datetime.now(UTC).isoformat()
     if not tasks:
         raise PlanRefused("the experiment selects no tasks")
+    check_credentials(spec, tasks)
     check_supported(tasks)
     check_lever(spec)
 
@@ -208,6 +257,5 @@ def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | 
                 arm_dir(out, arm) / ARM_FILE,
                 ArmRecord(arm=arm, config_patch=arm_spec.config, context=arm_spec.context, fingerprint=by_task[first]["fingerprint"], descriptor=by_task[first]["descriptor"]),
             )
-            if len({item["fingerprint"] for item in by_task.values()}) > 1:
-                write_json(arm_dir(out, arm) / "by_task.json", {task_id: item["fingerprint"] for task_id, item in by_task.items()})
+            write_json(arm_dir(out, arm) / BY_TASK_FILE, {task_id: item["fingerprint"] for task_id, item in by_task.items()})
     return record

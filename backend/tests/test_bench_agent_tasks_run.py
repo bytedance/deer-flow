@@ -30,7 +30,7 @@ from scripts.benchmark.agent_tasks.bundle import (
 )
 from scripts.benchmark.agent_tasks.cli import main as cli_main
 from scripts.benchmark.agent_tasks.config import PINS, SCRIPTED_MODEL_USE, deep_merge, trial_budget, trial_config, trial_context
-from scripts.benchmark.agent_tasks.plan import PlanRefused, check_lever, check_supported, descriptor_diff
+from scripts.benchmark.agent_tasks.plan import BY_TASK_FILE, PlanRefused, check_lever, check_supported, descriptor_diff, git_provenance, literal_secrets, plan_experiment
 from scripts.benchmark.agent_tasks.scripted_model import ID_PREFIX
 from scripts.benchmark.agent_tasks.spec import Budget, ExperimentSpec, load_experiment, load_task, load_tasks, resolve_experiment
 from scripts.benchmark.agent_tasks.trial import ASSEMBLY_FILE, FAULT_ENV, run_experiment, run_trial, schedule
@@ -170,6 +170,51 @@ def test_scripted_run_without_a_script_is_refused_before_any_process(tmp_path: P
     assert started == []
 
 
+def test_literal_credentials_are_refused_before_any_process(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    started: list[object] = []
+    monkeypatch.setattr(trial_module.subprocess, "Popen", lambda *a, **k: started.append(a))
+    monkeypatch.setattr(trial_module.subprocess, "run", lambda *a, **k: started.append(a))
+    model = {"name": "gpt", "use": "langchain_openai:ChatOpenAI", "model": "gpt-5", "api_key": "sk-live-123", "max_tokens": 4096, "default_headers": {"X-Auth-Token": "abc"}}
+    spec = _spec(model=model)
+    tasks = load_tasks(["deliver-csv-summary"])
+
+    assert literal_secrets(model) == ["api_key", "default_headers.X-Auth-Token"]
+    assert literal_secrets({"api_key": "$OPENAI_API_KEY", "max_tokens": 4096, "access_token": ""}) == []
+    with pytest.raises(PlanRefused, match="model.api_key, model.default_headers.X-Auth-Token"):
+        plan_experiment(spec, tasks, out=tmp_path / "plan")
+    with pytest.raises(PlanRefused, match="literal values"):
+        run_experiment(spec, tasks, out=tmp_path / "run", live=True)
+    arm_secret = _spec(arms={"control": {"config": {"tool_search": {"enabled": False}}}, "treatment": {"config": {"tool_search": {"enabled": True}, "models": [{"name": "x", "api_key": "plain"}]}}})
+    with pytest.raises(PlanRefused, match=r"arms.treatment.config.models\[0\].api_key"):
+        plan_experiment(arm_secret, tasks)
+
+    assert started == []
+    assert not (tmp_path / "plan").exists() and not (tmp_path / "run" / EXPERIMENT_FILE).exists()
+
+
+def test_provenance_hash_counts_untracked_files(tmp_path: Path):
+    import subprocess
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / ".gitignore").write_text("ignored.py\n", encoding="utf-8")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-q", "-m", "init")
+    head, clean = git_provenance(tmp_path)
+    assert head and clean == hashlib.sha256(b"").hexdigest()
+
+    (tmp_path / "ignored.py").write_text("ignored\n", encoding="utf-8")
+    assert git_provenance(tmp_path)[1] == clean, "ignored files are not part of the tree"
+    (tmp_path / "new_module.py").write_text("y = 2\n", encoding="utf-8")
+    with_new = git_provenance(tmp_path)[1]
+    assert with_new != clean
+    (tmp_path / "new_module.py").write_text("y = 3\n", encoding="utf-8")
+    assert git_provenance(tmp_path)[1] not in (clean, with_new), "the content of an untracked file counts"
+
+
 # --------------------------------------------------------------------------
 # Real assembly and real Gateway trials
 # --------------------------------------------------------------------------
@@ -200,18 +245,36 @@ def test_plan_cli_refuses_arms_that_assemble_to_the_same_agent(tmp_path: Path, c
 
 def test_scripted_experiment_runs_both_arms_through_the_gateway_and_writes_the_contract(tmp_path: Path):
     spec = load_experiment(resolve_experiment("smoke"))
-    tasks = load_tasks(spec.tasks)
+    # A second task whose own config patch drops tools, so each arm assembles
+    # a different agent for it than for the first task. Its trials must be
+    # checked against their own task's plan, not against arm.json.
+    patched = load_task(_write_task(tmp_path / "tasks", "say-hello", config={"tools": [{"name": "ls", "group": "file:read", "use": "deerflow.sandbox.tools:ls_tool"}]}))
+    tasks = [*load_tasks(spec.tasks), patched]
+    scripts = tmp_path / "scripts"
+    _write_script(scripts, "say-hello", [[{"text": "Hello."}]])
+    (scripts / "deliver-csv-summary.yaml").write_bytes(trial_module.script_path(tasks[0], trial_module.SCRIPTS_DIR).read_bytes())
     out = tmp_path / "out"
 
-    records = run_experiment(spec, tasks, out=out)
+    records = run_experiment(spec, tasks, out=out, scripts_dir=scripts)
 
-    assert [(record.arm, record.order, record.status) for record in records] == [("control", 0, "completed"), ("treatment", 1, "completed")]
+    assert [(record.task_id, record.arm, record.order, record.status) for record in records] == [
+        ("deliver-csv-summary", "control", 0, "completed"),
+        ("deliver-csv-summary", "treatment", 1, "completed"),
+        ("say-hello", "control", 2, "completed"),
+        ("say-hello", "treatment", 3, "completed"),
+    ]
     experiment = ExperimentRecord.model_validate(read_json(out / EXPERIMENT_FILE))
     assert experiment.descriptor_diff, "the smoke arms must assemble differently"
     arms = {arm: ArmRecord.model_validate(read_json(arm_dir(out, arm) / ARM_FILE)) for arm in ("control", "treatment")}
     assert arms["control"].fingerprint != arms["treatment"].fingerprint
+    by_task = {arm: read_json(arm_dir(out, arm) / BY_TASK_FILE) for arm in arms}
+    for arm, arm_record in arms.items():
+        assert by_task[arm]["deliver-csv-summary"] == arm_record.fingerprint
+        assert by_task[arm]["say-hello"] != arm_record.fingerprint, "the task patch must change the assembly"
+    for record in records[2:]:
+        assert record.assembly_fingerprint == by_task[record.arm]["say-hello"]
 
-    bundles = {bundle.key.arm: bundle for bundle in iter_trials(out)}
+    bundles = {bundle.key.arm: bundle for bundle in iter_trials(out) if bundle.key.task_id == "deliver-csv-summary"}
     assert set(bundles) == {"control", "treatment"}
     for arm, bundle in bundles.items():
         record = bundle.record

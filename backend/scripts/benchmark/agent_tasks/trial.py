@@ -29,14 +29,12 @@ from pathlib import Path
 from typing import Any
 
 from .bundle import (
-    ARM_FILE,
     EVENTS_FILE,
     RUNS_FILE,
     STATE_FILE,
     TRIAL_FILE,
     USER_DATA_DIR,
     USER_DATA_MANIFEST_FILE,
-    ArmRecord,
     TrialError,
     TrialPhase,
     TrialRecord,
@@ -119,7 +117,7 @@ def run_experiment(
     kill_grace_seconds: float = KILL_GRACE_SECONDS,
 ) -> list[TrialRecord]:
     """Plan, then run every trial one at a time. Returns the trial records in order."""
-    from .plan import plan_experiment
+    from .plan import BY_TASK_FILE, plan_experiment
 
     scripted = is_scripted(spec.model)
     if not scripted and not live:
@@ -135,7 +133,8 @@ def run_experiment(
         raise ValueError(f"{out} already holds trials; choose a new output directory")
 
     plan_experiment(spec, tasks, out=out)
-    fingerprints = {arm: ArmRecord.model_validate(read_json(arm_dir(out, arm) / ARM_FILE)).fingerprint for arm in spec.arms}
+    # Each trial is checked against the assembly of its own task.
+    fingerprints = {arm: read_json(arm_dir(out, arm) / BY_TASK_FILE) for arm in spec.arms}
 
     records = []
     for order, (task, arm, rep) in enumerate(schedule(spec, tasks)):
@@ -148,7 +147,7 @@ def run_experiment(
                 rep,
                 order=order,
                 out=out,
-                planned_fingerprint=fingerprints[arm],
+                planned_fingerprint=fingerprints[arm][task.id],
                 script=scripts.get(task.id),
                 kill_grace_seconds=kill_grace_seconds,
             )
