@@ -1,5 +1,6 @@
 """Tests for the read-before-write gate (issue #3857, output layer)."""
 
+import base64
 import hashlib
 import posixpath
 from types import SimpleNamespace
@@ -327,11 +328,12 @@ class TestWriteGate:
         lossy = original.decode("utf-8", errors="replace")
         box = BoxliteBox("box-id", box=object(), run=lambda _coro, timeout=None: None)
 
-        def _fake_exec(*argv: str):
-            if argv[0] == "base64":
-                return types.SimpleNamespace(exit_code=127, stdout="", stderr="base64: not found")
-            assert argv == ("cat", "--", path)
-            return types.SimpleNamespace(exit_code=0, stdout=lossy, stderr="")
+        def _fake_exec(*argv: str, **_kwargs):
+            script = argv[-1]
+            assert "head -c " in script and path in script
+            if script.endswith("| base64"):
+                return types.SimpleNamespace(exit_code=127, stdout="", stderr="sh: base64: not found")
+            return types.SimpleNamespace(exit_code=0, stdout=f"{lossy}\n__DF_READ_STATUS__:0\n", stderr="")
 
         monkeypatch.setattr(box, "_exec", _fake_exec)
         monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda _runtime: box)
@@ -360,12 +362,13 @@ class TestWriteGate:
         box = BoxliteBox("box-id", box=object(), run=lambda _coro, timeout=None: None)
 
         def _fake_exec(*argv: str, **_kwargs):
-            if argv[0] == "base64":
-                return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"base64: {path}: No such file or directory")
-            if argv[0] == "cat":
-                return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"cat: '{path}': No such file or directory")
-            assert argv[0] == "sh" and "test -e" in argv[2]
-            return types.SimpleNamespace(exit_code=1, stdout="", stderr="")
+            script = argv[-1]
+            if script.startswith("test -e "):
+                return types.SimpleNamespace(exit_code=1, stdout="", stderr="")
+            assert "head -c " in script and script.endswith("| base64")
+            # The read ran and head failed; its status follows the empty payload.
+            stdout = base64.b64encode(b"\n__DF_READ_STATUS__:1\n").decode("ascii")
+            return types.SimpleNamespace(exit_code=0, stdout=stdout, stderr=f"head: '{path}': No such file or directory")
 
         monkeypatch.setattr(box, "_exec", _fake_exec)
         monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda _runtime: box)
