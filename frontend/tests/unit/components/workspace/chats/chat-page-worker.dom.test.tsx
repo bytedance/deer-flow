@@ -1,0 +1,859 @@
+import type { Message } from "@langchain/langgraph-sdk";
+import { afterEach, expect, it, rs } from "@rstest/core";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import type { ReactNode } from "react";
+import { toast } from "sonner";
+
+import { PromptInputProvider } from "@/components/ai-elements/prompt-input";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import ChatPage from "@/components/workspace/chats/chat-page";
+import type { InputBoxSubmitOptions } from "@/components/workspace/input-box";
+import { referenceToken } from "@/components/workspace/mentions/inline-references";
+import { MessageList } from "@/components/workspace/messages/message-list";
+import {
+  COORDINATION_TASKS_QUERY_KEY,
+  type TaskSummary,
+} from "@/core/coordination";
+import { I18nProvider } from "@/core/i18n/context";
+import { enUS } from "@/core/i18n/locales/en-US";
+import type { HitlApprovalRequest } from "@/core/messages/human-input";
+import type { MessageGroup } from "@/core/messages/utils";
+import { stageProjectAttachment } from "@/core/projects/composer-attach";
+import {
+  buildComposerDraftKey,
+  readComposerDraft,
+  writeComposerDraft,
+} from "@/core/threads/composer-draft";
+
+const mocks = rs.hoisted(() => ({
+  fetch: rs.fn<(url: string, init: RequestInit) => Promise<Response>>(),
+  sendMessage: rs.fn<
+    (
+      threadId: string,
+      message: unknown,
+      context: unknown,
+      options?: InputBoxSubmitOptions,
+    ) => Promise<void>
+  >(async () => undefined),
+  sendInput: rs.fn(async () => undefined),
+  stop: rs.fn(async () => undefined),
+  replace: rs.fn(),
+  onStreamOptions:
+    rs.fn<
+      (options: {
+        onFinish: (state: { title: string; messages: Message[] }) => void;
+      }) => void
+    >(),
+  metadata: undefined as null | undefined,
+  messages: undefined as Message[] | undefined,
+  approvalRequests: [] as HitlApprovalRequest[],
+  prepareModel: rs.fn(async () => undefined),
+  streaming: false,
+  threadId: "",
+  permissions: ["runs:read", "runs:create"],
+  search: new URLSearchParams(),
+}));
+
+rs.mock("next/navigation", () => ({
+  useParams: () => ({ thread_id: mocks.threadId }),
+  usePathname: () => `/workspace/chats/${mocks.threadId}`,
+  useSearchParams: () => mocks.search,
+  useRouter: () => ({ replace: mocks.replace }),
+}));
+rs.mock("@/core/auth/AuthProvider", () => ({
+  useAuth: () => ({ user: { id: "owner", permissions: mocks.permissions } }),
+}));
+rs.mock("@/core/api/fetcher", () => ({
+  fetch: async (url: string, init: RequestInit) => {
+    if (url.startsWith("/api/coordination/")) return mocks.fetch(url, init);
+    if (url === "/api/skills") return Response.json({ skills: [] });
+    if (url === "/api/features") {
+      return Response.json({
+        conversation_references: { enabled: true, max_references: 3 },
+      });
+    }
+    return new Response(null, { status: 404 });
+  },
+}));
+rs.mock("@/core/features", () => ({
+  useBrowserControlEnabled: () => ({ enabled: false }),
+  useKnowledgeBaseEnabled: () => ({ scopeSelectionEnabled: false }),
+}));
+rs.mock("@/core/models/hooks", () => ({
+  useModels: () => ({ models: [], tokenUsageEnabled: false }),
+}));
+rs.mock("@/core/models/use-model-control", () => ({
+  useModelControl: () => ({ busy: false, prepare: mocks.prepareModel }),
+}));
+rs.mock("@/core/scheduled-tasks/events", () => ({
+  useThreadScheduledTaskEvents: () => ({ data: [] }),
+}));
+rs.mock("@/core/scheduled-tasks/hooks", () => ({
+  useScheduleToolResultRefresh: () => undefined,
+}));
+rs.mock("@/core/threads/hooks", () => {
+  const messages: Message[] = [
+    { id: "question", type: "human", content: "Make a plan" },
+    { id: "answer", type: "ai", content: "Here is the plan." },
+  ];
+  return {
+    threadHistoryQueryKey: (id: string) => ["thread-messages", id],
+    useThreadStream: (options: Parameters<typeof mocks.onStreamOptions>[0]) => {
+      mocks.onStreamOptions(options);
+      return {
+        thread: {
+          messages: mocks.messages ?? messages,
+          values: {},
+          isLoading: mocks.streaming,
+          stop: mocks.stop,
+          getMessagesMetadata: () => undefined,
+        },
+        approvalRequests: mocks.approvalRequests,
+        hasPendingApproval: mocks.approvalRequests.length > 0,
+        isStreamActive: mocks.streaming,
+        runInputs: [],
+        canSendInput: mocks.streaming,
+        sendMessage: mocks.sendMessage,
+        sendInput: mocks.sendInput,
+      };
+    },
+    useThreadMetadata: () => ({ data: mocks.metadata }),
+    useThreadTokenUsage: () => ({}),
+    useBranchThread: () => ({ isPending: false }),
+    useInfiniteThreads: () => ({
+      data: {
+        pages: [
+          [
+            {
+              thread_id: "meeting",
+              values: { title: "Meeting notes" },
+            },
+          ],
+        ],
+      },
+    }),
+  };
+});
+rs.mock("@/components/workspace/chats/chat-box", () => ({
+  ChatBox: ({ children }: { children: ReactNode }) => children,
+}));
+rs.mock("@/components/workspace/artifacts", () => ({
+  ArtifactTrigger: () => null,
+  useArtifacts: () => ({ autoOpen: false, autoSelect: false }),
+}));
+rs.mock("@/components/workspace/coordination/session-relations-card", () => ({
+  ThreadWorkersTrigger: () => null,
+}));
+rs.mock("@/components/workspace/sidecar", () => ({
+  SidecarProvider: ({ children }: { children: ReactNode }) => children,
+  SidecarTrigger: () => null,
+  useMaybeSidecar: () => null,
+}));
+rs.mock("@/components/workspace/workspace-sidebar-trigger", () => ({
+  WorkspaceSidebarTrigger: () => null,
+}));
+rs.mock("@/components/workspace/thread-archive-status", () => ({
+  ThreadArchiveStatus: () => null,
+}));
+rs.mock("@/components/workspace/thread-background-tasks", () => ({
+  ThreadBackgroundTasks: () => null,
+}));
+rs.mock("@/components/workspace/thread-subagent-batches", () => ({
+  ThreadSubagentBatches: () => null,
+}));
+rs.mock("@/components/workspace/thread-scheduled-tasks-button", () => ({
+  ThreadScheduledTasksButton: () => null,
+}));
+rs.mock("@/components/workspace/thread-extension-actions", () => ({
+  ThreadExtensionActions: () => null,
+}));
+rs.mock("@/components/workspace/chats/use-mark-open-thread-read", () => ({
+  useMarkOpenThreadRead: () => () => undefined,
+}));
+rs.mock("@/components/workspace/search-message-window", () => ({
+  SearchableMessageList: (props: React.ComponentProps<typeof MessageList>) => (
+    <MessageList {...props} />
+  ),
+}));
+rs.mock("@/components/workspace/messages/virtual-message-list", () => ({
+  VirtualMessageList: ({
+    groups,
+    renderGroup,
+  }: {
+    groups: MessageGroup[];
+    renderGroup: (group: MessageGroup, index: number) => ReactNode;
+  }) => groups.map(renderGroup),
+}));
+rs.mock("@/components/workspace/messages/markdown-content", () => ({
+  MarkdownContent: () => null,
+}));
+afterEach(() => {
+  cleanup();
+  window.sessionStorage.clear();
+  mocks.fetch.mockReset();
+  mocks.sendMessage.mockClear();
+  mocks.sendInput.mockClear();
+  mocks.stop.mockClear();
+  mocks.replace.mockClear();
+  mocks.onStreamOptions.mockClear();
+  mocks.prepareModel.mockClear();
+  mocks.metadata = undefined;
+  mocks.messages = undefined;
+  mocks.approvalRequests = [];
+  mocks.streaming = false;
+  mocks.permissions = ["runs:read", "runs:create"];
+});
+
+function showChat(
+  threadId: string,
+  client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  }),
+) {
+  mocks.threadId = threadId;
+  return render(
+    <QueryClientProvider client={client}>
+      <I18nProvider initialLocale="en-US">
+        <TooltipProvider>
+          <PromptInputProvider>
+            <ChatPage />
+          </PromptInputProvider>
+        </TooltipProvider>
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+}
+
+function task(
+  threadId: string,
+  authorizationRequired = false,
+  status: TaskSummary["task"]["status"] = authorizationRequired
+    ? "running"
+    : "succeeded",
+): TaskSummary {
+  return {
+    task: {
+      id: "review",
+      parent_thread_id: "parent",
+      parent_run_id: "parent-run",
+      title: "Review",
+      objective: "Review the plan",
+      status,
+      revision: 1,
+      updated_at: "2026-12-04T00:00:00Z",
+    },
+    assignment: { thread_id: threadId, assistant_id: "lead_agent" },
+    execution: null,
+    waiting_for_input: false,
+    authorization_required: authorizationRequired,
+  };
+}
+
+function expectReplayHidden() {
+  expect(
+    screen.queryByRole("button", { name: enUS.common.editAndRerun }),
+  ).toBeNull();
+  expect(
+    screen.queryByRole("button", { name: enUS.common.regenerate }),
+  ).toBeNull();
+  expect(screen.queryByTestId("message-edit-locked")).toBeNull();
+}
+
+function composer() {
+  return screen.getByPlaceholderText<HTMLTextAreaElement>(
+    enUS.inputBox.placeholder,
+  );
+}
+
+function send() {
+  return screen.getByRole<HTMLButtonElement>("button", {
+    name: enUS.inputBox.send,
+  });
+}
+
+function workerThreadQueryKeys(threadId: string) {
+  return [
+    COORDINATION_TASKS_QUERY_KEY,
+    ["thread", threadId],
+    ["thread", "metadata", threadId],
+    ["thread-messages", threadId],
+  ];
+}
+
+function tryFileInputs(container: HTMLElement, input: HTMLTextAreaElement) {
+  const file = new File(["notes"], "notes.txt", { type: "text/plain" });
+  fireEvent.drop(input, { dataTransfer: { types: ["Files"], files: [file] } });
+  fireEvent.paste(input, {
+    clipboardData: { items: [{ kind: "file", getAsFile: () => file }] },
+  });
+  const picker = container.querySelector('input[type="file"]');
+  if (picker) fireEvent.change(picker, { target: { files: [file] } });
+  expect(
+    screen.queryByRole("button", {
+      name: enUS.uploads.removeAttachment(file.name),
+    }),
+  ).toBeNull();
+}
+
+it("hides replay actions while looking up a worker and after confirming a managed thread", async () => {
+  const threadId = "coord-worker-review";
+  mocks.fetch.mockResolvedValueOnce(Response.json(task(threadId)));
+  showChat(threadId);
+  expectReplayHidden();
+  await screen.findByRole("link", { name: "Back to parent conversation" });
+  expectReplayHidden();
+  expect(send().disabled).toBe(false);
+});
+
+it("sends literal text from the settled worker composer without attachments or references", async () => {
+  const threadId = "coord-worker-review";
+  mocks.fetch.mockResolvedValueOnce(Response.json(task(threadId)));
+  const { container } = showChat(threadId);
+  await screen.findByRole("link", { name: "Back to parent conversation" });
+  const input = composer();
+  expect(
+    screen.queryByRole("button", { name: enUS.inputBox.addAttachments }),
+  ).toBeNull();
+  expect(
+    screen.queryByRole("button", { name: enUS.inputBox.mentionPicker }),
+  ).toBeNull();
+  tryFileInputs(container, input);
+  fireEvent.focus(input);
+  fireEvent.change(input, { target: { value: "@meeting", selectionStart: 8 } });
+  expect(screen.queryByRole("listbox")).toBeNull();
+  fireEvent.change(input, {
+    target: { value: "/goal Review @meeting", selectionStart: 21 },
+  });
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(screen.getByText("Sending will reopen this worker")).toBeDefined();
+  fireEvent.click(send());
+  await waitFor(() =>
+    expect(mocks.sendMessage).toHaveBeenCalledExactlyOnceWith(
+      threadId,
+      { text: "/goal Review @meeting", files: [] },
+      expect.anything(),
+      expect.objectContaining({ onSent: expect.any(Function) }),
+    ),
+  );
+  expect(mocks.prepareModel).not.toHaveBeenCalled();
+});
+
+it("keeps a saved draft available when its references and project files block a worker send", async () => {
+  const threadId = "coord-worker-draft";
+  mocks.fetch.mockResolvedValueOnce(Response.json(task(threadId)));
+  writeComposerDraft(
+    window.sessionStorage,
+    buildComposerDraftKey({ userId: "owner", threadId }),
+    {
+      text: "Consider this",
+      skillName: null,
+      conversationReferences: [{ threadId: "meeting", title: "Meeting notes" }],
+    },
+  );
+  stageProjectAttachment(threadId, {
+    filename: "notes.txt",
+    size_bytes: 5,
+    virtual_path: "/mnt/user-data/uploads/notes.txt",
+    artifact_url: "/notes.txt",
+  });
+  showChat(threadId);
+  await screen.findByTestId("conversation-reference-chip");
+  const editor = screen.getByRole("textbox", {
+    name: enUS.inputBox.placeholder,
+  });
+
+  editor.textContent = "Consider this";
+  fireEvent.input(editor);
+  await act(async () => fireEvent.click(send()));
+  expect(mocks.sendMessage).not.toHaveBeenCalled();
+  expect(editor.textContent).toBe("Consider this");
+
+  fireEvent.click(
+    screen.getByRole("button", { name: enUS.inputBox.removeProjectAttachment }),
+  );
+  await act(async () => fireEvent.click(send()));
+  await waitFor(() =>
+    expect(mocks.sendMessage).toHaveBeenCalledExactlyOnceWith(
+      threadId,
+      { text: "Consider this", files: [] },
+      expect.anything(),
+      expect.anything(),
+    ),
+  );
+});
+
+it("queues only text from the active managed worker composer", async () => {
+  const threadId = "coord-worker-review";
+  mocks.streaming = true;
+  mocks.fetch.mockResolvedValueOnce(
+    Response.json(task(threadId, false, "running")),
+  );
+  const { container } = showChat(threadId);
+  await screen.findByRole("link", { name: "Back to parent conversation" });
+  expect(
+    screen.queryByRole("button", { name: enUS.inputBox.runInputMode }),
+  ).toBeNull();
+  expect(
+    screen.queryByRole("button", { name: enUS.inputBox.addAttachments }),
+  ).toBeNull();
+  const input = composer();
+  tryFileInputs(container, input);
+  const queue = screen.getByRole<HTMLButtonElement>("button", {
+    name: enUS.inputBox.queueMode,
+  });
+  expect(queue.disabled).toBe(true);
+  fireEvent.change(input, { target: { value: "Include 2025" } });
+  fireEvent.click(queue);
+  await waitFor(() =>
+    expect(mocks.sendInput).toHaveBeenCalledExactlyOnceWith(
+      "Include 2025",
+      "queue",
+      [],
+    ),
+  );
+  await waitFor(() => expect(input.value).toBe(""));
+  expect(mocks.sendMessage).not.toHaveBeenCalled();
+});
+
+it("restores attachments, mentions, and Steer and Queue after a worker lookup returns 404", async () => {
+  const threadId = "coord-worker-meeting";
+  mocks.streaming = true;
+  mocks.fetch.mockResolvedValueOnce(
+    Response.json({ detail: "Task not found" }, { status: 404 }),
+  );
+  showChat(threadId);
+  expect(
+    await screen.findByRole("button", { name: enUS.inputBox.addAttachments }),
+  ).toBeDefined();
+  fireEvent.click(
+    screen.getByRole("button", { name: enUS.inputBox.mentionPicker }),
+  );
+  expect(
+    await screen.findByRole("listbox", { name: enUS.inputBox.mentionPicker }),
+  ).toBeDefined();
+  expect(
+    await screen.findByRole("option", { name: "Meeting notes" }),
+  ).toBeDefined();
+  const mode = screen.getByRole("button", { name: enUS.inputBox.runInputMode });
+  fireEvent.keyDown(mode, { key: "Enter" });
+  expect(await screen.findByRole("menuitem", { name: /^Queue/ })).toBeDefined();
+  const steer = screen.getByRole("menuitem", { name: /^Steer/ });
+  fireEvent.click(steer);
+  fireEvent.change(composer(), { target: { value: "Change course" } });
+  fireEvent.click(
+    screen.getByRole("button", { name: enUS.inputBox.runInputSend }),
+  );
+  await waitFor(() =>
+    expect(mocks.sendInput).toHaveBeenCalledExactlyOnceWith(
+      "Change course",
+      "steer",
+      [],
+    ),
+  );
+});
+
+it("restores ordinary replay actions after a worker-prefixed thread returns 404", async () => {
+  const threadId = "coord-worker-meeting";
+  mocks.fetch
+    .mockResolvedValueOnce(
+      Response.json({ detail: "Task not found" }, { status: 404 }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({ tasks: [], total: 0, limit: 100, offset: 0 }),
+    );
+  showChat(threadId);
+  expectReplayHidden();
+  for (const name of [enUS.common.editAndRerun, enUS.common.regenerate]) {
+    const action = await screen.findByRole<HTMLButtonElement>("button", {
+      name,
+    });
+    expect(action.disabled).toBe(false);
+  }
+  expect(mocks.fetch).toHaveBeenCalledWith(
+    `/api/coordination/tasks/by-thread/${threadId}`,
+    expect.anything(),
+  );
+});
+
+it("renews authorization in the expanded worker chat and re-enables follow-up", async () => {
+  const threadId = "coord-worker-review";
+  mocks.fetch
+    .mockResolvedValueOnce(Response.json(task(threadId, true)))
+    .mockResolvedValueOnce(Response.json(task(threadId)))
+    .mockResolvedValueOnce(Response.json(task(threadId)));
+  showChat(threadId);
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "This worker’s authorization has expired.",
+  );
+  expect(composer().disabled).toBe(true);
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", {
+      name: enUS.inputBox.startTurnUnavailable,
+    }).disabled,
+  ).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Renew authorization" }));
+  await waitFor(() => {
+    expect(composer().disabled).toBe(false);
+    expect(send().disabled).toBe(false);
+  });
+  expect(
+    mocks.fetch.mock.calls.map(([url, init]) => [url, init.method ?? "GET"]),
+  ).toEqual([
+    [`/api/coordination/tasks/by-thread/${threadId}`, "GET"],
+    ["/api/coordination/tasks/review/authorization", "PUT"],
+    [`/api/coordination/tasks/by-thread/${threadId}`, "GET"],
+  ]);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expectReplayHidden();
+});
+
+it("keeps renewal unavailable when the expanded worker is read-only", async () => {
+  const threadId = "coord-worker-review";
+  mocks.permissions = ["runs:read"];
+  mocks.fetch.mockResolvedValueOnce(Response.json(task(threadId, true)));
+  showChat(threadId);
+  await screen.findByRole("alert");
+  expect(
+    screen.queryByRole("button", { name: "Renew authorization" }),
+  ).toBeNull();
+  expect(composer().disabled).toBe(true);
+});
+
+it.each(["queued", "admitting", "admission_failed"] as const)(
+  "keeps an expanded %s worker without thread metadata open",
+  async (status) => {
+    const threadId = "coord-worker-review";
+    const item = task(
+      threadId,
+      false,
+      status === "queued"
+        ? "queued"
+        : status === "admitting"
+          ? "running"
+          : "failed",
+    );
+    if (status !== "queued") {
+      item.execution = {
+        id: "execution",
+        status,
+        run_id: null,
+        pause_kind: null,
+      };
+    }
+    mocks.metadata = null;
+    mocks.messages = [];
+    mocks.fetch.mockResolvedValueOnce(Response.json(item));
+    showChat(threadId);
+    await screen.findByRole("link", { name: "Back to parent conversation" });
+    expect(mocks.replace).not.toHaveBeenCalled();
+  },
+);
+
+it("redirects a worker-prefixed URL with no task or thread", async () => {
+  mocks.metadata = null;
+  mocks.messages = [];
+  mocks.fetch.mockResolvedValueOnce(new Response(null, { status: 404 }));
+  showChat("coord-worker-missing");
+  expect(mocks.replace).not.toHaveBeenCalled();
+  await waitFor(() =>
+    expect(mocks.replace).toHaveBeenCalledWith("/workspace/chats/new"),
+  );
+});
+
+it.each([true, false])(
+  "stops an expanded worker through task cancellation (task already loaded: %s)",
+  async (loaded) => {
+    const threadId = "coord-worker-review";
+    const item = task(threadId, false, "running");
+    item.task.revision = 7;
+    const client = new QueryClient();
+    const invalidate = rs.spyOn(client, "invalidateQueries");
+    mocks.permissions.push("runs:cancel");
+    mocks.streaming = true;
+    if (!loaded) {
+      mocks.fetch.mockImplementationOnce(() => new Promise(() => undefined));
+    }
+    mocks.fetch.mockImplementation(async (url) =>
+      Response.json(url.endsWith("/cancel") ? item.task : item),
+    );
+    showChat(threadId, client);
+    if (loaded) {
+      await screen.findByRole("link", { name: "Back to parent conversation" });
+    }
+    fireEvent.click(
+      screen.getByRole("button", { name: enUS.inputBox.stopRun }),
+    );
+    await waitFor(() => {
+      expect(mocks.fetch).toHaveBeenCalledWith(
+        "/api/coordination/tasks/review/cancel",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({ expected_revision: 7 }),
+        }),
+      );
+      for (const queryKey of workerThreadQueryKeys(threadId)) {
+        expect(invalidate).toHaveBeenCalledWith({ queryKey });
+      }
+    });
+    expect(mocks.stop).not.toHaveBeenCalled();
+    if (!loaded) {
+      expect(mocks.fetch.mock.calls.slice(0, 3).map(([url]) => url)).toEqual([
+        `/api/coordination/tasks/by-thread/${threadId}`,
+        `/api/coordination/tasks/by-thread/${threadId}`,
+        "/api/coordination/tasks/review/cancel",
+      ]);
+    }
+  },
+);
+
+it("reports a failed task cancellation and still refreshes the worker", async () => {
+  const threadId = "coord-worker-review";
+  const client = new QueryClient();
+  const invalidate = rs.spyOn(client, "invalidateQueries");
+  const toastError = rs.spyOn(toast, "error");
+  mocks.permissions.push("runs:cancel");
+  mocks.streaming = true;
+  mocks.fetch.mockImplementation(async (url) =>
+    url.endsWith("/cancel")
+      ? new Response(null, { status: 409 })
+      : Response.json(task(threadId, false, "running")),
+  );
+  showChat(threadId, client);
+  await screen.findByRole("link", { name: "Back to parent conversation" });
+  fireEvent.click(screen.getByRole("button", { name: enUS.inputBox.stopRun }));
+  await waitFor(() => {
+    expect(toastError).toHaveBeenCalledWith(
+      enUS.coordinationTasks.actionFailed,
+    );
+    for (const queryKey of workerThreadQueryKeys(threadId)) {
+      expect(invalidate).toHaveBeenCalledWith({ queryKey });
+    }
+  });
+  expect(mocks.stop).not.toHaveBeenCalled();
+  toastError.mockRestore();
+});
+
+it("shows the worker execution error above the composer", async () => {
+  const threadId = "coord-worker-review";
+  const item = task(threadId, false, "failed");
+  item.execution = {
+    id: "execution",
+    status: "admission_failed",
+    run_id: null,
+    pause_kind: null,
+    error: "Worker could not be admitted",
+  };
+  mocks.fetch.mockResolvedValueOnce(Response.json(item));
+  showChat(threadId);
+  const error = await screen.findByRole("alert");
+  expect(error.textContent).toBe("Worker could not be admitted");
+  expect(
+    error.compareDocumentPosition(composer()) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+});
+
+it.each(["interrupt", "clarification"] as const)(
+  "resumes an expanded worker %s with a stable retry request ID",
+  async (kind) => {
+    const threadId = "coord-worker-review";
+    const item = task(threadId, false, "running");
+    item.waiting_for_input = true;
+    item.execution = {
+      id: "execution",
+      status: "waiting_for_input",
+      run_id: "run",
+      pause_kind: kind === "clarification" ? kind : null,
+      pending_input:
+        kind === "interrupt"
+          ? {
+              kind,
+              interrupt_id: "interrupt",
+              prompt: "  ",
+              raw_value: { choices: ["West"] },
+            }
+          : { kind, request: { request_id: "interrupt" } },
+    };
+    const client = new QueryClient();
+    const invalidate = rs.spyOn(client, "invalidateQueries");
+    const resume = rs
+      .fn<(init: RequestInit) => Promise<Response>>()
+      .mockRejectedValueOnce(new Error("Connection lost"))
+      .mockResolvedValueOnce(Response.json(item));
+    mocks.fetch.mockImplementation(async (url, init) =>
+      url.endsWith("/resume") ? resume(init) : Response.json(item),
+    );
+    showChat(threadId, client);
+    await screen.findByRole("link", { name: "Back to parent conversation" });
+    if (kind === "interrupt") {
+      expect(screen.getByText(/"choices":/).textContent).toContain('"West"');
+    }
+
+    const value = "West";
+    fireEvent.change(composer(), { target: { value } });
+    await act(async () => fireEvent.click(send()));
+    await waitFor(() => expect(resume).toHaveBeenCalledOnce());
+    expect(composer().value).toBe(value);
+    for (const queryKey of workerThreadQueryKeys(threadId)) {
+      expect(invalidate).toHaveBeenCalledWith({ queryKey });
+    }
+    invalidate.mockClear();
+    fireEvent.click(send());
+    await waitFor(() => expect(composer().value).toBe(""));
+    expect(resume).toHaveBeenCalledTimes(2);
+    const [first] = resume.mock.calls[0]!;
+    const [second] = resume.mock.calls[1]!;
+    expect(JSON.parse(first.body as string)).toEqual({
+      request_id: expect.any(String),
+      expected_execution_id: "execution",
+      expected_interrupt_id: "interrupt",
+      value,
+    });
+    expect(second.body).toBe(first.body);
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+    for (const queryKey of workerThreadQueryKeys(threadId)) {
+      expect(invalidate).toHaveBeenCalledWith({ queryKey });
+    }
+  },
+);
+
+it("refreshes the coordination task when a normal worker follow-up is sent and finishes", async () => {
+  const threadId = "coord-worker-review";
+  const client = new QueryClient();
+  const invalidate = rs.spyOn(client, "invalidateQueries");
+  mocks.fetch.mockImplementation(async () => Response.json(task(threadId)));
+  showChat(threadId, client);
+  await screen.findByRole("link", { name: "Back to parent conversation" });
+  fireEvent.change(composer(), { target: { value: "Check the numbers" } });
+  fireEvent.click(send());
+  await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledOnce());
+  const onSent = mocks.sendMessage.mock.lastCall?.[3]?.onSent;
+  expect(onSent).toBeDefined();
+  await act(async () => onSent?.());
+  expect(invalidate).toHaveBeenCalledWith({
+    queryKey: COORDINATION_TASKS_QUERY_KEY,
+  });
+  invalidate.mockClear();
+  await act(async () =>
+    mocks.onStreamOptions.mock.lastCall?.[0].onFinish({
+      title: "Review",
+      messages: [],
+    }),
+  );
+  expect(invalidate).toHaveBeenCalledWith({
+    queryKey: COORDINATION_TASKS_QUERY_KEY,
+  });
+});
+
+it("polls an expanded worker while its stream is inactive", async () => {
+  const threadId = "coord-worker-review";
+  mocks.fetch
+    .mockResolvedValueOnce(Response.json(task(threadId, false, "queued")))
+    .mockResolvedValueOnce(Response.json(task(threadId)));
+  showChat(threadId);
+  await screen.findByRole("link", { name: "Back to parent conversation" });
+  expect(screen.queryByText("Sending will reopen this worker")).toBeNull();
+  await screen.findByText(
+    "Sending will reopen this worker",
+    {},
+    { timeout: 4000 },
+  );
+  expect(mocks.fetch).toHaveBeenCalledTimes(2);
+});
+
+it("preserves a saved suggestion placeholder at its original worker draft offset", async () => {
+  const threadId = "coord-worker-review";
+  const key = buildComposerDraftKey({ userId: "owner", threadId });
+  const placeholder = "[topic]";
+  const text = `${referenceToken("conversation", threadId, "Review")} ${placeholder}`;
+  const draft = {
+    text,
+    skillName: null,
+    suggestionPlaceholder: {
+      text: placeholder,
+      start: text.indexOf(placeholder),
+      end: text.length,
+    },
+  };
+  writeComposerDraft(window.sessionStorage, key, draft);
+  mocks.fetch.mockResolvedValueOnce(Response.json(task(threadId)));
+  showChat(threadId);
+  await screen.findByTestId("conversation-reference-chip");
+  window.sessionStorage.removeItem(key);
+  await waitFor(() =>
+    expect(readComposerDraft(window.sessionStorage, key)).toMatchObject(draft),
+  );
+});
+
+it("disables approval and clarification card submission when runs cannot be created", async () => {
+  const threadId = "coord-worker-review";
+  mocks.permissions = ["runs:read"];
+  mocks.messages = [
+    {
+      id: "ask",
+      type: "ai",
+      content: "",
+      tool_calls: [{ id: "clarify", name: "ask_clarification", args: {} }],
+    },
+    {
+      id: "question",
+      type: "tool",
+      name: "ask_clarification",
+      tool_call_id: "clarify",
+      content: "Which region?",
+      artifact: {
+        human_input: {
+          version: 1,
+          kind: "human_input_request",
+          source: "ask_clarification",
+          request_id: "question",
+          question: "Which region?",
+          input_mode: "free_text",
+        },
+      },
+    } as Message,
+  ];
+  mocks.approvalRequests = [
+    {
+      version: 1,
+      kind: "hitl_approval",
+      request_id: "approval",
+      actions: [
+        {
+          tool_call_id: "call",
+          tool_name: "write_file",
+          args_summary: "Save the review",
+          request_id: "approval",
+        },
+      ],
+      allowed_decisions: ["approve", "reject"],
+      pending_tool_call_ids: ["call"],
+    },
+  ];
+  mocks.fetch.mockResolvedValueOnce(
+    Response.json(task(threadId, false, "running")),
+  );
+  showChat(threadId);
+  await screen.findByRole("link", { name: "Back to parent conversation" });
+  const clarification = within(screen.getByTestId("human-input-card"));
+  const approval = within(screen.getByTestId("tool-approval-card"));
+  expect(
+    clarification.getByRole<HTMLButtonElement>("button", {
+      name: enUS.humanInput.submit,
+    }).disabled,
+  ).toBe(true);
+  expect(
+    approval.getByRole<HTMLButtonElement>("button", {
+      name: enUS.humanInput.approval.approveAll,
+    }).disabled,
+  ).toBe(true);
+});
