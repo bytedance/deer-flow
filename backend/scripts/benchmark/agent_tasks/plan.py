@@ -32,9 +32,15 @@ from .spec import ExperimentSpec, TaskSpec, task_grader_digest, task_input_diges
 
 # Descriptor fields that are reported but are not part of the fingerprint.
 BY_TASK_FILE = "by_task.json"
-# Key-name parts that mark a credential. A string under such a key, or in a
-# list under it, must be a ``$NAME`` reference.
-_SECRET_KEY_PARTS = ("key", "token", "secret", "password", "authorization", "auth", "cookie", "credential", "bearer", "jwt")
+# Words in a key name that mark a credential. A string under such a key, or in
+# a list under it, must be a ``$NAME`` reference.
+_SECRET_WORDS = frozenset({"key", "token", "secret", "password", "passwd", "authorization", "auth", "cookie", "credential", "bearer", "jwt"})
+# A key that ends in one of these words describes a credential and does not hold
+# one: ``api_key_env`` names a variable, ``token_url`` an endpoint and
+# ``token_counting`` a strategy. Without this list such settings could not be
+# patched by an experiment.
+_DESCRIBING_LAST_WORDS = frozenset({"env", "name", "names", "url", "uri", "endpoint", "method", "type", "mode", "strategy", "counting", "count", "usage", "limit", "budget", "path", "file", "dir", "header", "prefix", "ttl", "id", "enabled"})
+_KEY_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z0-9]+")
 # ``scheme://user:password@host``: a credential inside a URL, under any key.
 _URL_USERINFO = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/?#@\s]*:[^/?#@\s]*@")
 # ``Bearer <token>``, under any key.
@@ -51,7 +57,15 @@ class PlanRefused(ValueError):
 
 
 def _secret_key(key: Any) -> bool:
-    return any(part in str(key).lower() for part in _SECRET_KEY_PARTS)
+    """Whether a key name says its value is a credential.
+
+    The name is split into words (``X-Auth-Token``, ``apiKey`` and ``api_keys``
+    all split), so ``author`` and ``keywords`` do not match ``auth`` and ``key``.
+    """
+    words = [word.lower() for word in _KEY_WORD.findall(str(key))]
+    if not words or words[-1] in _DESCRIBING_LAST_WORDS:
+        return False
+    return any(word in _SECRET_WORDS or word.removesuffix("s") in _SECRET_WORDS for word in words)
 
 
 def literal_secrets(value: Any, path: str = "", *, secret: bool = False) -> list[str]:

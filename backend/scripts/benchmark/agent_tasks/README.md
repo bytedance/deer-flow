@@ -34,23 +34,34 @@ make test-benchmark
 
 `smoke` uses the scripted model and calls no provider. It checks the pipeline
 and measures nothing. An experiment in which any trial would call a provider
-needs `run --live`. Credentials are environment references such as
-`$OPENAI_API_KEY`; `plan` refuses a literal secret, because the config of every
-trial is written to the output directory.
+needs `run --live`.
+
+Credentials are environment references such as `$OPENAI_API_KEY`, because the
+config and the run context of every trial are written to the output directory.
+`plan` refuses a literal string under a key that names a credential (also in a
+list), a `Bearer ...` value and a URL with user info, in the model block, every
+config patch and every run context. DeerFlow resolves a `$NAME` only when it is
+the whole value, so the variable holds the whole header or the whole URL.
 
 A trial process does not inherit the shell environment. It gets the variables
 listed in `config.INHERITED_ENV` (path, locale, temporary directory, proxy) and
 the `$NAME` references of its own config, so tracing keys, deployment switches
 and a developer's DeerFlow settings cannot change a trial.
 
-The output directory must be new. Keep it out of Git: it holds prompts, model
-output and the files the agent wrote.
+`plan --out` and `run --out` refuse a directory that exists and is not empty,
+so the files of two experiments never mix. Keep the output out of Git: it holds
+prompts, model output and the files the agent wrote.
+
+Ctrl-C during `run` ends the running trial's whole process group, records that
+trial as a harness error and stops; the command exits with 130. The trials that
+never started have no record, and the report lists their pairs as planned and
+not run.
 
 ## Stages
 
 | Stage | What it does | Calls a model |
 | --- | --- | --- |
-| `validate-tasks` | Runs each task's checks over its `reference/` tree, which must pass, and its `negative/` trees, which must fail the checks they name | no |
+| `validate-tasks` | Runs each task's checks over its `reference/` tree, which must pass, and its `negative/` trees, which must fail the checks they name; every check must be named by at least one negative tree | no |
 | `plan` | Assembles both arms as a run would, records what each arm built, and refuses when the arms differ outside the declared lever or assemble to the same agent | no |
 | `run` | Plans, then runs the trials one at a time, each in its own process with its own home, config and database; checks that each trial ran the agent `plan` assembled; collects the evidence | yes |
 | `grade` | Triage, checks and metrics for every trial, from the evidence alone | no |
@@ -58,6 +69,12 @@ output and the files the agent wrote.
 
 `run` and `grade` share only the files in the output directory (`bundle.py`
 describes them), so a finished run can be graded again after a check changes.
+`plan` records two digests per task. One covers what the agent was given: the
+turns, the scenario and the seed files. When it differs at grading time the
+evidence answers another question, and the task's trials become `eval_error`.
+The other covers the checks, `probe.py` and `hidden/`. When it differs the
+trials are graded with the current checks, each grade carries the flag
+`grader_changed`, and the report names the task in a caveat.
 
 The two arms of a pair run back to back, and the arm that goes first alternates
 between repetitions, so provider drift over time does not line up with one arm.
@@ -68,25 +85,42 @@ A check looks at the final state: the files in the thread's user data and the
 delivery the run recorded. How the agent got there (turns, tool errors, tokens,
 cache reads, wall time) is reported per arm and never decides a pass.
 
+Token and call totals come from the Gateway's run records, so they include
+subagents and middleware, whose calls are not in the lead agent's event stream.
+The cache hit ratio is the lead agent's own: cache reads over the lead agent's
+input tokens.
+
 Before a trial is scored it is triaged:
 
 | Triage | Meaning | In the pass rate |
 | --- | --- | --- |
 | `behavior` | The agent had a fair attempt | yes |
 | `budget` | The run was stopped at the wall budget or on a turn, token or loop limit, or it used more than `budget.max_tokens` | yes |
-| `blocked` | The provider or the harness prevented a fair attempt: a provider error, a harness error, a trial process that had to be killed, or evidence that lacks its terminal event | no |
-| `eval_error` | A check failed to run, or the task changed after the run | no |
+| `blocked` | The provider or the harness prevented a fair attempt: a provider failure, a harness error, an interrupted or killed trial process, an interrupted model stream, or evidence that is incomplete | no |
+| `eval_error` | A check failed to run, the task no longer loads, or what the agent was given changed after the run | no |
 
 A `budget` trial is graded by its checks like any other, on the state it left
-behind. A model error counts as `blocked` only when the event names a provider
-failure; any other failed run is a failed attempt.
+behind. A trial with several turns stops after a turn that hit a limit or was
+interrupted, and that turn decides its class.
+
+A failed model call is `blocked` when DeerFlow's own model error handling
+classified it as a provider failure: authentication, quota, rate limit, a
+transient or transport error, an empty response, admission, or an open circuit
+breaker. That classification is the marker on the last message of the thread
+state, which the trial collects. A context overflow and an unclassified error
+stay failed attempts. A failure that a retry recovered excludes nothing. When
+the state of a failed run was not collected, the events decide only for a known
+provider or transport error; otherwise the trial is `blocked` as incomplete
+evidence, because the failure cannot be attributed.
 
 A pair is excluded when either side is `blocked`, `eval_error` or missing, or
 when both arms ran the same assembled agent. Every number that compares the arms
 (pass rates, mean cost per trial, the per-task counts and labels) is computed
 over the included pairs only, so both arms are measured on the same tasks and
 repetitions. The trial inventory at the top counts all trials and compares
-nothing.
+nothing. The report takes the planned pairs from `experiment.json`: a pair with
+no trial on either arm is an excluded pair and is named in a caveat, so a run
+that stopped early does not read as a complete one.
 
 Each task carries labels: `no-lift`, `negative-delta`, `control-saturated`
 (control passed every repetition, so the task cannot show an improvement),
@@ -109,10 +143,12 @@ tasks/<id>/
 ```
 
 State the output path and shape exactly in the prompt, so a correct agent
-cannot fail on a guess. Give every task at least a wrong value, a malformed file
-and a missing file among its negative cases, and run `validate-tasks`. Label
-synthetic data as synthetic. To run a task with the scripted model, add
-`scripted/<id>.yaml`.
+cannot fail on a guess, and make a probe as strict as the prompt and no
+stricter. Give every task at least a wrong value, a malformed file and a
+missing file among its negative cases, name every check in at least one of
+them, and run `validate-tasks`. Label synthetic data as synthetic. To run a task
+with the scripted model, add `scripted/<id>.yaml`. A script step can also fail
+the way a provider does; `scripted_model.py` lists the forms.
 
 ## Add an experiment
 
@@ -130,6 +166,14 @@ pins in `config.py`.
 - The three tasks are artifact deliveries with synthetic inputs. A capable model
   is likely to pass them in both arms, which the report labels as saturated.
   They exercise the pipeline; they are not yet a measure of the agent.
-- No committed task has more than one turn, a subagent or a skill, so those
-  paths are covered by unit tests of the runner only.
-- A live run has not been exercised.
+- No committed task has more than one turn, a subagent or a skill. A two-turn
+  run is covered by a test on a real Gateway. The scripted model plays the lead
+  agent only, so subagent and middleware usage is covered with synthetic run
+  records.
+- A live run has not been exercised. The provider-failure triage is tested on
+  failures the scripted model raises through the real Gateway, not on a real
+  provider's errors.
+- `--live` gates model calls. A tool or MCP server that reaches the network is
+  not gated.
+- A killed or interrupted trial takes its whole process group with it on POSIX.
+  On Windows only the trial process is killed.

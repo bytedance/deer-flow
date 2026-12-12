@@ -28,6 +28,7 @@ from scripts.benchmark.agent_tasks import trial as trial_module
 from scripts.benchmark.agent_tasks.bundle import (
     ARM_FILE,
     EXPERIMENT_FILE,
+    STATE_FILE,
     USER_DATA_MANIFEST_FILE,
     ArmRecord,
     ExperimentRecord,
@@ -286,6 +287,11 @@ def test_credentials_are_refused_in_headers_lists_urls_bearer_values_and_context
         "url (a URL with user info; put the whole URL in a variable)",
     ]
     assert literal_secrets({"Authorization": "$AUTH_HEADER", "url": "$DATABASE_URL", "base_url": "https://api.example.com", "auth": {"enabled": True}}) == []
+    # A key is read word by word, and a key that describes a credential holds none.
+    described = {"api_key_env": "OPENAI_API_KEY", "token_counting": "tiktoken", "token_url": "https://idp.example/token", "token_endpoint_auth_method": "client_secret_post", "auth_type": "oauth"}
+    assert literal_secrets(described | {"author": "someone", "keywords": "a,b", "oauth_scope": "read", "tokenizer": "cl100k"}) == []
+    held = {"apiKey": "v", "X-Api-Key": "v", "client_secret": "v", "access_tokens": ["v"], "Proxy-Authorization": "v", "db_passwd": "v", "private_key_pem": "v"}
+    assert literal_secrets(held) == ["apiKey", "X-Api-Key", "client_secret", "access_tokens[0]", "Proxy-Authorization", "db_passwd", "private_key_pem"]
 
 
 def test_plan_and_run_refuse_an_output_directory_that_is_not_empty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
@@ -865,6 +871,23 @@ def test_scripted_experiment_runs_both_arms_through_the_gateway_and_writes_the_c
     assert {arm: summary["included_pairs"] for arm, summary in report["arms"].items()} == {"control": 2, "treatment": 2}
     assert (out / "report.md").read_text(encoding="utf-8").startswith("# Agent Task Eval Report: smoke")
 
+    # The plan's record is what the grader and the report compare against: the
+    # checks are the planned ones, and every planned pair has its trials.
+    assert all(grade.grader_digest == experiment.tasks[grade.task_id].grader and "grader_changed" not in grade.flags for grade in grades.values())
+    assert (paired["planned_pairs"], paired["pairs_with_trials"]) == (2, 2)
+    assert not [caveat for caveat in report["caveats"] if "planned" in caveat or "grader" in caveat]
+
+    # A run that stopped after the first task: the second pair is planned and
+    # has no trial, and the report says so instead of shrinking its scope.
+    for arm in spec.arms:
+        shutil.rmtree(trial_dir(out, "say-hello", arm, 1))
+    grade_output(out, tasks_dir=tmp_path / "tasks")
+    stopped = build_report(out)
+    assert (stopped["paired"]["planned_pairs"], stopped["paired"]["pairs_with_trials"], stopped["paired"]["pairs"]) == (2, 1, 1)
+    assert [(pair["task_id"], pair["rep"], pair["control_triage"], pair["treatment_triage"]) for pair in stopped["paired"]["excluded_pairs"]] == [("say-hello", 1, "missing", "missing")]
+    assert sorted(stopped["tasks"]) == ["deliver-csv-summary", "say-hello"]
+    assert "1 planned pair(s) have no trial on either arm." in stopped["caveats"]
+
 
 def test_wall_budget_cancels_the_run_and_still_writes_the_evidence(tmp_path: Path):
     task = load_task(_write_task(tmp_path / "tasks", "slow"))
@@ -914,6 +937,15 @@ def test_a_provider_failure_on_a_real_gateway_ends_the_run_in_error_with_the_fal
     fallback = bundle.state["values"]["messages"][-1]["additional_kwargs"]
     assert fallback["deerflow_error_fallback"] is True and fallback["error_status_code"] == 503
 
+    # The grader reads the same marker: the provider's failure is not the agent's.
+    (grade,) = grade_output(tmp_path / "out", tasks_dir=tmp_path / "tasks")
+    assert (grade.triage, grade.passed) == ("blocked", None) and {"provider_error", "server_error"} <= set(grade.flags)
+    # The events alone carry no status. Without the collected state the failure
+    # cannot be attributed, so it is still kept out of the pass rate.
+    (bundle.directory / STATE_FILE).unlink()
+    (grade,) = grade_output(tmp_path / "out", tasks_dir=tmp_path / "tasks")
+    assert (grade.triage, grade.passed) == ("blocked", None) and {"incomplete_evidence", "state_missing"} <= set(grade.flags)
+
 
 def test_a_two_turn_trial_recovers_from_a_provider_failure_on_a_real_gateway(tmp_path: Path):
     task = load_task(_write_task(tmp_path / "tasks", "two-turns", turns=["one", "two"]))
@@ -929,6 +961,13 @@ def test_a_two_turn_trial_recovers_from_a_provider_failure_on_a_real_gateway(tmp
     assert [event["event_type"] for event in first if event["event_type"].startswith("llm.") and event["event_type"] != "llm.human.input"] == ["llm.error", "llm.error", "llm.ai.response"]
     assert [event["content"]["id"] for event in second if event["event_type"] == "llm.ai.response"] == [f"{ID_PREFIX}1:0"]
     assert all(events[-1]["event_type"] == "run.terminal" and events[-1]["content"] == {"status": "success"} for events in (first, second))
+
+    # A failure the retry recovered does not exclude the trial, and the metrics
+    # cover both turns.
+    (grade,) = grade_output(tmp_path / "out", tasks_dir=tmp_path / "tasks")
+    assert (grade.triage, grade.passed, grade.flags) == ("behavior", True, [])
+    assert (grade.metrics.llm_calls, grade.metrics.lead_turns, grade.metrics.stop_reason) == (2, 2, None)
+    assert grade.metrics.total_tokens == sum(run["total_tokens"] for run in bundle.runs) > 0
 
 
 @pytest.mark.parametrize(
@@ -991,6 +1030,8 @@ def test_an_interrupted_trial_ends_its_process_group_and_leaves_a_record(tmp_pat
         run_trial(_spec(), task, "control", 1, order=0, out=tmp_path / "a", planned_fingerprint=None, script=None, extra_env={FAULT_ENV: "setup:hang"})
     record = TrialBundle(trial_dir(tmp_path / "a", task.id, "control", 1)).record
     assert record.status == "harness_error" and record.error is not None and (record.error.phase, record.error.type) == ("setup", "Interrupted")
+    (grade,) = grade_output(tmp_path / "a")
+    assert (grade.triage, grade.passed) == ("blocked", None)
 
     # A process that leaves a grandchild and writes no progress: the group ends, the phase defaults to run.
     child = "import subprocess, sys, time; c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)']); print(f'grandchild {c.pid}', flush=True); time.sleep(600)"
