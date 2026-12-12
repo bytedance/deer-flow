@@ -26,7 +26,7 @@ from scripts.benchmark.agent_tasks.bundle import (
 from scripts.benchmark.agent_tasks.checks import grade_output, run_check, validate_check_spec, validate_task
 from scripts.benchmark.agent_tasks.metrics import extract_metrics
 from scripts.benchmark.agent_tasks.report import build_report
-from scripts.benchmark.agent_tasks.spec import Budget, CheckSpec, TaskSpec, load_task, load_tasks, task_digest
+from scripts.benchmark.agent_tasks.spec import Budget, CheckSpec, TaskSpec, load_task, load_tasks, task_grader_digest, task_input_digest
 
 pytestmark = pytest.mark.benchmark
 
@@ -562,7 +562,7 @@ def test_metrics_extracts_tokens_cache_tool_errors_callers_and_handles_missing_k
 
 def test_report_hand_computed_three_tasks_two_arms_three_reps_with_blocked_pair(tmp_path: Path):
     out = tmp_path / "exp"
-    committed_tasks = {task.id: task_digest(task) for task in load_tasks()}
+    committed_tasks = {task.id: {"input": task_input_digest(task), "grader": task_grader_digest(task)} for task in load_tasks()}
     write_json(
         out / EXPERIMENT_FILE,
         {
@@ -1114,7 +1114,8 @@ def test_grade_marks_task_eval_error_when_task_changed_since_run(tmp_path: Path)
     src = next(task for task in load_tasks() if task.id == "deliver-csv-summary").root
     assert src is not None
     shutil.copytree(src, tasks_dir / "deliver-csv-summary")
-    original_digest = task_digest(load_task(tasks_dir / "deliver-csv-summary"))
+    planned = load_task(tasks_dir / "deliver-csv-summary")
+    original_digests = {"input": task_input_digest(planned), "grader": task_grader_digest(planned)}
 
     out = tmp_path / "out"
     write_json(
@@ -1125,7 +1126,7 @@ def test_grade_marks_task_eval_error_when_task_changed_since_run(tmp_path: Path)
             "declared_lever": "tool_search.enabled",
             "spec": {},
             "spec_sha256": "0" * 64,
-            "tasks": {"deliver-csv-summary": original_digest},
+            "tasks": {"deliver-csv-summary": original_digests},
             "trials": 1,
             "model": {"name": "synthetic-model"},
             "started_at": synthetic.CLOCK,
@@ -1146,11 +1147,10 @@ def test_grade_marks_task_eval_error_when_task_changed_since_run(tmp_path: Path)
     assert grades_before[0].triage == "behavior"
     assert grades_before[0].passed is True
 
-    # Mutate hidden/expected.json: task digest no longer matches experiment.json -> eval_error.
-    write_json(
-        tasks_dir / "deliver-csv-summary" / "hidden" / "expected.json",
-        {"synthetic": True, "totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1401},
-    )
+    # Change a seed file: the agent was given something else than the task now
+    # holds, so the input digest no longer matches experiment.json -> eval_error.
+    seed = tasks_dir / "deliver-csv-summary" / "seed" / "uploads" / "sales.csv"
+    seed.write_text(seed.read_text(encoding="utf-8") + "9999,north,1,paid\n", encoding="utf-8", newline="\n")
     grades_after = grade_output(out, tasks_dir=tasks_dir)
     assert grades_after[0].triage == "eval_error"
     assert grades_after[0].triage_reason == "task changed since the run"
@@ -1161,7 +1161,7 @@ def test_grade_marks_task_eval_error_when_task_changed_since_run(tmp_path: Path)
     (out / EXPERIMENT_FILE).unlink()
     grades_no_exp = grade_output(out, tasks_dir=tasks_dir)
     assert grades_no_exp[0].triage == "behavior"
-    assert grades_no_exp[0].passed is False
+    assert grades_no_exp[0].passed is True
 
 
 def test_report_excludes_identical_assembly_pairs_and_copes_with_missing_trials_dir(tmp_path: Path):

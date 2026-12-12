@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
 from pathlib import Path
 
 import pytest
@@ -23,7 +24,7 @@ from scripts.benchmark.agent_tasks.bundle import (
     write_jsonl,
 )
 from scripts.benchmark.agent_tasks.cli import build_parser
-from scripts.benchmark.agent_tasks.spec import ExperimentSpec, TaskSpec, load_experiment, load_tasks
+from scripts.benchmark.agent_tasks.spec import ExperimentSpec, TaskSpec, load_experiment, load_task, load_tasks, task_grader_digest, task_input_digest
 
 pytestmark = pytest.mark.benchmark
 
@@ -70,8 +71,82 @@ def test_experiment_needs_exactly_control_and_treatment(tmp_path: Path):
         ExperimentSpec.model_validate(EXPERIMENT | {"arms": {"control": {}, "candidate": {}}})
 
     path = tmp_path / "from-file.yaml"
-    path.write_text("declared_lever: x\nmodel: {name: m}\ntasks: ['*']\narms: {control: {}, treatment: {}}\n", encoding="utf-8")
+    path.write_text("declared_lever: x\nmodel: {name: m}\ntasks: ['*']\narms: {control: {}, treatment: {}}\n", encoding="utf-8", newline="\n")
     assert load_experiment(path).name == "from-file"
+
+
+def test_a_task_listed_twice_is_refused():
+    # Both copies would be written into the same trial directory.
+    with pytest.raises(ValidationError, match="more than once: deliver-csv-summary"):
+        ExperimentSpec.model_validate(EXPERIMENT | {"tasks": ["deliver-csv-summary", "join-inventory-csv", "deliver-csv-summary"]})
+    with pytest.raises(ValueError, match="more than once: deliver-csv-summary"):
+        load_tasks(["deliver-csv-summary", "deliver-csv-summary"])
+
+
+def _edit(path: Path, suffix: str) -> None:
+    path.write_text(path.read_text(encoding="utf-8") + suffix, encoding="utf-8", newline="\n")
+
+
+@pytest.mark.parametrize(
+    ("change", "input_changes", "grader_changes"),
+    [
+        (lambda root: _edit(root / "seed/uploads/sales.csv", "9999,north,1,paid\n"), True, False),
+        (lambda root: (root / "seed/uploads/extra.txt").write_text("more", encoding="utf-8"), True, False),
+        (lambda root: _edit(root / "task.yaml", "budget: {wall_seconds: 30}\n"), True, False),
+        (lambda root: _edit(root / "probe.py", "\n# a fixed check\n"), False, True),
+        (lambda root: _edit(root / "hidden/expected.json", "\n"), False, True),
+        # The description, the validation fixtures and files an editor leaves
+        # behind change neither what the agent is given nor how it is graded.
+        (lambda root: _edit(root / "task.yaml", "tier: regression\n"), False, False),
+        (lambda root: _edit(root / "reference/outputs/summary.json", "\n"), False, False),
+        (lambda root: _edit(root / "negative/missing-file/expect.json", "\n"), False, False),
+        (lambda root: (root / "seed/uploads/.DS_Store").write_bytes(b"\0"), False, False),
+        (lambda root: (root / "hidden/.DS_Store").write_bytes(b"\0"), False, False),
+    ],
+)
+def test_the_two_task_digests_cover_the_agent_input_and_the_grader_apart(tmp_path: Path, change, input_changes: bool, grader_changes: bool):
+    source = load_tasks(["deliver-csv-summary"])[0].root
+    assert source is not None
+    root = tmp_path / "deliver-csv-summary"
+    shutil.copytree(source, root, ignore=shutil.ignore_patterns("__pycache__"))
+    before = load_task(root)
+    digests = task_input_digest(before), task_grader_digest(before)
+    assert digests == (task_input_digest(load_tasks(["deliver-csv-summary"])[0]), task_grader_digest(load_tasks(["deliver-csv-summary"])[0]))
+
+    change(root)
+
+    after = load_task(root)
+    assert (task_input_digest(after) != digests[0], task_grader_digest(after) != digests[1]) == (input_changes, grader_changes)
+
+
+def test_changing_a_check_in_task_yaml_changes_only_the_grader_digest():
+    task = load_tasks(["deliver-csv-summary"])[0]
+    edited = task.model_copy(update={"checks": [check.model_copy(update={"id": f"{check.id}-2"}) for check in task.checks]})
+    reworded = task.model_copy(update={"turns": [task.turns[0] + " Please."]})
+
+    assert (task_input_digest(edited), task_grader_digest(edited) != task_grader_digest(task)) == (task_input_digest(task), True)
+    assert (task_input_digest(reworded) != task_input_digest(task), task_grader_digest(reworded)) == (True, task_grader_digest(task))
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        ("/mnt/user-data/outputs/a.json", "outputs/a.json"),
+        ("outputs/a.json", "outputs/a.json"),
+        ("./outputs//a.json", "outputs/a.json"),
+        ("outputs/sub/../a.json", "outputs/a.json"),
+        # Paths that name nothing in the user data keep a form no file there has.
+        ("/etc/passwd", "/etc/passwd"),
+        ("/mnt/user-data-other/a.json", "/mnt/user-data-other/a.json"),
+        ("/mnt/user-data/../etc/passwd", "../etc/passwd"),
+        ("outputs/../../a.json", "../a.json"),
+        ("/mnt/user-data", ""),
+        (".", ""),
+        ("  ", ""),
+    ],
+)
+def test_user_data_path_normalizes_and_never_maps_an_outside_path_inside(given: str, expected: str):
+    assert user_data_path(given) == expected
 
 
 def test_synthetic_trial_round_trips_through_the_bundle_reader(tmp_path: Path):

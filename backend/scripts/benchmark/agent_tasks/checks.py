@@ -30,7 +30,7 @@ from .bundle import (
     write_jsonl,
 )
 from .metrics import extract_metrics
-from .spec import TASKS_DIR, CheckSpec, TaskSpec, load_task, task_digest
+from .spec import TASKS_DIR, CheckSpec, TaskSpec, load_task, task_input_digest
 from .triage import check_blocked, triage_trial
 
 _ALLOWED_PARAMS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
@@ -48,7 +48,7 @@ _EXPECT_KEYS = frozenset({"fails", "delivered", "events"})
 
 def _is_safe_relative_user_path(raw: str) -> bool:
     rel = user_data_path(raw)
-    if not rel:
+    if not rel or rel.startswith("/"):
         return False
     parts = Path(rel).parts
     return bool(parts) and ".." not in parts
@@ -516,7 +516,7 @@ def grade_trial(bundle: TrialBundle, task: TaskSpec | None) -> GradeRecord:
     )
 
 
-def _recorded_task_digests(out: Path) -> dict[str, str]:
+def _recorded_input_digests(out: Path) -> dict[str, str]:
     exp_path = out / EXPERIMENT_FILE
     if not exp_path.is_file():
         return {}
@@ -526,12 +526,12 @@ def _recorded_task_digests(out: Path) -> dict[str, str]:
     tasks = raw.get("tasks")
     if not isinstance(tasks, Mapping):
         return {}
-    return {k: v for k, v in tasks.items() if isinstance(k, str) and isinstance(v, str)}
+    return {k: v["input"] for k, v in tasks.items() if isinstance(k, str) and isinstance(v, Mapping) and isinstance(v.get("input"), str)}
 
 
 def grade_output(out: Path, *, tasks_dir: Path = TASKS_DIR) -> list[GradeRecord]:
     """Grade every trial under ``out`` and write ``grades.jsonl``."""
-    recorded_digests = _recorded_task_digests(out)
+    recorded_digests = _recorded_input_digests(out)
     task_cache: dict[str, TaskSpec | None] = {}
     changed_tasks: set[str] = set()
     grades: list[GradeRecord] = []
@@ -545,7 +545,7 @@ def grade_output(out: Path, *, tasks_dir: Path = TASKS_DIR) -> list[GradeRecord]
                 loaded = load_task(task_dir)
                 task_cache[task_id] = loaded
                 expected_digest = recorded_digests.get(task_id)
-                if expected_digest is not None and task_digest(loaded) != expected_digest:
+                if expected_digest is not None and task_input_digest(loaded) != expected_digest:
                     changed_tasks.add(task_id)
             else:
                 task_cache[task_id] = None

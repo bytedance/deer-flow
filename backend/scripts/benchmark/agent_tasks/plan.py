@@ -25,9 +25,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .bundle import ARM_FILE, EXPERIMENT_FILE, ArmRecord, ExperimentRecord, arm_dir, write_json
+from .bundle import ARM_FILE, EXPERIMENT_FILE, ArmRecord, ExperimentRecord, TaskDigests, arm_dir, write_json
 from .config import BACKEND_DIR, merged_models, model_identity, trial_config, trial_context
-from .spec import ExperimentSpec, TaskSpec, task_digest
+from .spec import ExperimentSpec, TaskSpec, task_grader_digest, task_input_digest
 
 # Descriptor fields that are reported but are not part of the fingerprint.
 BY_TASK_FILE = "by_task.json"
@@ -261,7 +261,7 @@ def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | 
         declared_lever=spec.declared_lever,
         spec=spec_dump,
         spec_sha256=_sha256_json(spec_dump),
-        tasks={task.id: task_digest(task) for task in tasks},
+        tasks={task.id: TaskDigests(input=task_input_digest(task), grader=task_grader_digest(task)) for task in tasks},
         trials=spec.trials,
         model=model_identity(spec.model),
         git_head=head,

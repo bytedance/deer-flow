@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -124,13 +125,25 @@ class ArmRecord(_Record):
     descriptor: dict[str, Any]
 
 
+class TaskDigests(BaseModel):
+    """The two digests ``plan`` records for one task. See ``spec.py``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # ``task_input_digest``: what the agent was given.
+    input: str
+    # ``task_grader_digest``: the checks that were in place when the run was planned.
+    grader: str
+
+
 class ExperimentRecord(_Record):
     name: str
     declared_lever: str
     spec: dict[str, Any]
     spec_sha256: str
-    # Task id to the SHA-256 of the task directory's content.
-    tasks: dict[str, str]
+    # Every planned task. With ``trials`` it is the list of pairs a complete
+    # run holds, so a reader can tell which pairs never ran.
+    tasks: dict[str, TaskDigests]
     trials: int
     # Non-secret identity of the model block: ``name``, ``use``, ``model``.
     model: dict[str, Any]
@@ -157,7 +170,16 @@ class CheckResult(BaseModel):
 
 
 class TrialMetrics(BaseModel):
-    """Cost and trajectory facts. They are reported and never decide a pass."""
+    """Cost and trajectory facts. They are reported and never decide a pass.
+
+    ``llm_calls`` and the token totals cover every model call the Gateway
+    charged to the trial's runs: the lead agent, its subagents and middleware.
+    The run records hold those totals. Only the lead agent's own calls are also
+    ``llm.ai.response`` events, so the events alone miss the rest; they are the
+    source only for a trial that has no run record. The three ``*_tokens``
+    fields at the end split ``total_tokens`` by caller. ``lead_turns`` counts
+    the lead agent's responses.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -172,7 +194,12 @@ class TrialMetrics(BaseModel):
     cache_read_tokens: int = 0
     llm_latency_ms: int = 0
     wall_seconds: float = 0
+    # The reason that decided the trial's class. A multi-turn trial has one
+    # run per turn, and a limit or an interruption in an earlier turn counts.
     stop_reason: str | None = None
+    lead_agent_tokens: int = 0
+    subagent_tokens: int = 0
+    middleware_tokens: int = 0
 
 
 class GradeRecord(_Record):
@@ -199,6 +226,9 @@ class GradeRecord(_Record):
     metrics: TrialMetrics = Field(default_factory=TrialMetrics)
     # Short failure labels such as ``no_delivery`` or ``loop_capped``.
     flags: list[str] = Field(default_factory=list)
+    # ``task_grader_digest`` of the checks that produced this grade. ``None``
+    # when the task could not be loaded.
+    grader_digest: str | None = None
 
 
 class ProbeContext(BaseModel):
@@ -232,11 +262,21 @@ def arm_dir(out: Path, arm: str) -> Path:
 
 
 def user_data_path(virtual_or_relative: str) -> str:
-    """Map ``/mnt/user-data/outputs/a.json`` to ``outputs/a.json``."""
+    """Map ``/mnt/user-data/outputs/a.json`` to ``outputs/a.json``.
+
+    A relative path is normalized, so ``./outputs//a.json`` gives the same
+    result. Two kinds of path name nothing in the user data and are returned in
+    a form no file there can have: an absolute path outside ``/mnt/user-data``
+    stays absolute, and a path that climbs out keeps its leading ``..``. The
+    user-data root itself gives ``""``.
+    """
     text = virtual_or_relative.strip()
-    if text.startswith(VIRTUAL_USER_DATA + "/"):
-        text = text[len(VIRTUAL_USER_DATA) + 1 :]
-    return text.lstrip("/")
+    if text == VIRTUAL_USER_DATA or text.startswith(VIRTUAL_USER_DATA + "/"):
+        text = text[len(VIRTUAL_USER_DATA) :].lstrip("/")
+    if not text:
+        return ""
+    normalized = posixpath.normpath(text)
+    return "" if normalized == "." else normalized
 
 
 def write_json(path: Path, value: Any) -> None:

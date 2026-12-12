@@ -11,6 +11,7 @@ patch per arm, the tasks it runs and how often. A trial is one
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 from typing import Any, Literal
 
@@ -173,22 +174,66 @@ class ExperimentSpec(_Model):
             raise ValueError("an experiment has exactly the arms 'control' and 'treatment'")
         if "name" not in self.model:
             raise ValueError("model needs a 'name'")
+        _refuse_repeated(self.tasks)
         return self
 
 
-def task_digest(task: TaskSpec) -> str:
-    """SHA-256 over the relative path and content of every file of the task.
+def _refuse_repeated(task_ids: list[str]) -> None:
+    """A task listed twice would write both copies into one trial directory."""
+    repeated = sorted({task_id for task_id in task_ids if task_ids.count(task_id) > 1})
+    if repeated:
+        raise ValueError(f"tasks listed more than once: {', '.join(repeated)}")
 
-    ``plan`` records it per task in ``experiment.json``; ``grade`` compares it,
-    so evidence is never graded against a task that changed after the run.
+
+# The fields of ``task.yaml`` that decide what the agent is given.
+_INPUT_FIELDS = frozenset({"id", "interaction", "sandbox", "turns", "context", "config", "budget"})
+
+
+def _digest(task: TaskSpec, fields: dict[str, Any], trees: tuple[str, ...]) -> str:
+    """SHA-256 over ``fields`` and over the path and content of every file in ``trees``.
+
+    Dot files and ``__pycache__`` are skipped: an editor or the interpreter
+    writes them, and they are no part of the task.
     """
     if task.root is None:
         raise ValueError("task was not loaded from a directory")
     digest = hashlib.sha256()
-    for path in sorted(item for item in task.root.rglob("*") if item.is_file() and "__pycache__" not in item.parts):
-        digest.update(path.relative_to(task.root).as_posix().encode("utf-8") + b"\0")
-        digest.update(hashlib.sha256(path.read_bytes()).hexdigest().encode("ascii") + b"\n")
+    digest.update(json.dumps(fields, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
+    for name in trees:
+        base = task.root / name
+        paths = [base] if base.is_file() else sorted(item for item in base.rglob("*") if item.is_file())
+        for path in paths:
+            relative = path.relative_to(task.root)
+            if any(part == "__pycache__" or part.startswith(".") for part in relative.parts):
+                continue
+            digest.update(relative.as_posix().encode("utf-8") + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).hexdigest().encode("ascii") + b"\n")
     return digest.hexdigest()
+
+
+def task_input_digest(task: TaskSpec) -> str:
+    """SHA-256 over what the agent is given.
+
+    It covers the turns, the scenario's context, config patch, budget,
+    interaction mode and sandbox, and every file under ``seed/``. ``plan``
+    records it in ``experiment.json``. When it differs at grading time the
+    evidence answers a different question, and ``grade`` refuses the trial.
+    """
+    return _digest(task, task.model_dump(mode="json", include=set(_INPUT_FIELDS)), ("seed",))
+
+
+def task_grader_digest(task: TaskSpec) -> str:
+    """SHA-256 over what grades the result.
+
+    It covers the checks in ``task.yaml``, ``probe.py`` and every file under
+    ``hidden/``. A finished run may be graded again after a check is fixed, so
+    a difference here does not refuse the trial: ``grade`` records the digest it
+    graded with, and ``report`` says when it is not the planned one.
+
+    ``reference/`` and ``negative/`` are in neither digest. They test the
+    checks and take no part in grading a trial.
+    """
+    return _digest(task, {"checks": [check.model_dump(mode="json") for check in task.checks]}, ("probe.py", "hidden"))
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -213,6 +258,7 @@ def load_tasks(ids: list[str] | None = None, *, tasks_dir: Path = TASKS_DIR) -> 
     """Load the named tasks in the given order, or every task sorted by id."""
     if ids is None or ids == ["*"]:
         ids = sorted(path.parent.name for path in tasks_dir.glob("*/task.yaml"))
+    _refuse_repeated(ids)
     missing = [task_id for task_id in ids if not (tasks_dir / task_id / "task.yaml").is_file()]
     if missing:
         raise ValueError(f"unknown tasks: {', '.join(missing)}")
