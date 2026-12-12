@@ -108,7 +108,7 @@ def trim_messages_to_budget(messages: list[Any], *, target_tokens: int, digest_t
     The leading system messages and the trailing request (from the last user
     message to the end) always stay. Older tool outputs are digested first, then
     the oldest remaining units are dropped. Returns None when the request cannot
-    be reduced (the tail alone already fills the budget, or nothing is
+    be reduced (the protected messages exceed the budget, or nothing is
     droppable), so callers surface or retry instead of sending a request they
     know will fail.
     """
