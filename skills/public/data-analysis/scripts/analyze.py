@@ -553,7 +553,13 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
         print(msg)
         return msg
 
-    rows = [["NULL" if v is None else _text_cell(v) for v in row] for row in rows]
+    # Keep each console row on one line and measure the visible escapes.
+    escapes = str.maketrans({"\r": r"\r", "\n": r"\n"})
+    columns = [str(c).translate(escapes) for c in columns]
+    rows = [
+        ["NULL" if v is None else _text_cell(v).translate(escapes) for v in row]
+        for row in rows
+    ]
 
     # Calculate column widths
     col_widths = [len(str(c)) for c in columns]
