@@ -23,6 +23,9 @@ TOOL_OUTPUT_SYNOPSIS_CHARS = 400
 
 _MAX_CONTEXT_LENGTH_RE = re.compile(r"maximum context length(?: is| of)?[: ]+(\d+)", re.IGNORECASE)
 _CONTEXT_WINDOW_OF_RE = re.compile(r"context window of[: ]+(\d+)", re.IGNORECASE)
+_REQUESTED_SPLIT_RE = re.compile(r"\((\d+) in the messages, (\d+) in the completion\)", re.IGNORECASE)
+_REQUESTED_OUTPUT_RE = re.compile(r"requested (\d+) output tokens and your prompt contains at least (\d+) input tokens", re.IGNORECASE)
+_MESSAGES_RESULTED_RE = re.compile(r"your messages resulted in (\d+) tokens", re.IGNORECASE)
 _OVERFLOW_KEEP_RATIO = 0.6
 
 
@@ -36,22 +39,58 @@ def parse_provider_limit(exc: BaseException, detail: str) -> int | None:
     return None
 
 
+def parse_provider_usage(exc: BaseException, detail: str) -> tuple[int | None, int | None]:
+    """Return the prompt and completion token counts a rejection reports, if any.
+
+    vLLM, DeepSeek and OpenAI-compatible servers say "you requested N tokens
+    (P in the messages, C in the completion)"; newer vLLM says "you requested C
+    output tokens and your prompt contains at least P input tokens"; OpenAI's
+    older wording is "your messages resulted in P tokens". These are the
+    provider's own token counts.
+    """
+    text = f"{detail} {exc}"
+    match = _REQUESTED_SPLIT_RE.search(text)
+    if match is not None:
+        return int(match.group(1)), int(match.group(2))
+    match = _REQUESTED_OUTPUT_RE.search(text)
+    if match is not None:
+        return int(match.group(2)), int(match.group(1))
+    match = _MESSAGES_RESULTED_RE.search(text)
+    if match is not None:
+        return int(match.group(1)), None
+    return None, None
+
+
 def overflow_target_tokens(exc: BaseException, detail: str, current_tokens: int, *, output_reserve_tokens: int | None = None) -> int:
     """Estimate the input budget to trim toward after a provider overflow.
 
+    The result is in the units of ``current_tokens`` (the approximate count of
+    the rejected request), not in provider tokens.
+
     The provider usually states its own limit ("maximum context length is N");
-    use 90% of it so the retry leaves room for framing tokens it adds. A model
-    that declares an output cap larger than that margin gets the cap reserved
-    instead, because the limit covers prompt and completion together. Without a
-    number, keep 60% of the rejected request.
+    aim for 90% of it so the retry leaves room for framing tokens it adds. The
+    limit covers prompt and completion together, so the completion the request
+    asks for (the model's output cap, or the size the provider reports) is
+    reserved when it is larger than that margin. The provider's tokens are not
+    the estimator's: Chinese text is about one provider token per character but
+    four characters per estimated token. When the rejection reports the
+    provider's prompt count, the target is scaled by it; when it does not and
+    the estimate already sits under the target, the estimate is wrong for this
+    content and the retry keeps 60% of the rejected request, as without a limit.
     """
     limit = parse_provider_limit(exc, detail)
-    if limit is not None:
-        margin = int(limit * 0.9)
-        if isinstance(output_reserve_tokens, int) and output_reserve_tokens > 0:
-            margin = min(margin, limit - output_reserve_tokens)
-        return max(1, margin)
-    return max(1, int(current_tokens * _OVERFLOW_KEEP_RATIO))
+    if limit is None:
+        return max(1, int(current_tokens * _OVERFLOW_KEEP_RATIO))
+    reported_prompt, reported_completion = parse_provider_usage(exc, detail)
+    reserves = [value for value in (output_reserve_tokens, reported_completion) if isinstance(value, int) and value > 0]
+    allowed = int(limit * 0.9)
+    if reserves:
+        allowed = min(allowed, limit - max(reserves))
+    if reported_prompt is not None and reported_prompt > 0 and current_tokens > 0:
+        return max(1, int(current_tokens * allowed / reported_prompt))
+    if allowed >= current_tokens:
+        return max(1, int(current_tokens * _OVERFLOW_KEEP_RATIO))
+    return max(1, allowed)
 
 
 def message_units(messages: list[Any]) -> list[list[Any]]:
