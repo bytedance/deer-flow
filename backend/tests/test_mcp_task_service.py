@@ -4021,6 +4021,7 @@ def test_failing_release_does_not_leak_unretrieved_shield_exception(tmp_path):
                     "consecutive_poll_error_count": 0,
                 }
                 self.claimed = False
+                self.release_error = None
 
             async def claim_due_tasks(self, **_kw):
                 if self.claimed:
@@ -4028,7 +4029,11 @@ def test_failing_release_does_not_leak_unretrieved_shield_exception(tmp_path):
                 self.claimed = True
                 return [dict(self.row)]
 
+            async def renew_control_claim(self, task_id, **kw):
+                return task_id == self.row["id"] and kw["lease_token"] == self.row["lease_token"]
+
             async def release_claim(self, task_id, **kw):
+                self.release_error = kw["error"]
                 raise RuntimeError("release db down")
 
         class Driver:
@@ -4039,8 +4044,15 @@ def test_failing_release_does_not_leak_unretrieved_shield_exception(tmp_path):
             repo = Repo()
             drivers = McpTaskDriverRegistry()
             drivers.register("fake", Driver())
-            service = _task_service(repo, drivers)
+            service = McpTaskService(
+                repository=repo,
+                drivers=drivers,
+                poll_interval_seconds=5,
+                lease_seconds=120,
+                max_concurrent_polls=3,
+            )
             await service.run_once(now=datetime.now(UTC))
+            assert repo.release_error == "poll down", repo.release_error
             del service, repo, drivers
             for _ in range(20):
                 gc.collect()
@@ -4065,6 +4077,7 @@ def test_failing_release_does_not_leak_unretrieved_shield_exception(tmp_path):
         cwd=backend_dir,
         env=env,
     )
+    assert result.returncode == 0, result.stderr
     assert "UNRETRIEVED" not in result.stdout, result.stderr
 
 
