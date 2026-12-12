@@ -22,6 +22,7 @@ import types
 import pytest
 from pydantic import ValidationError
 
+from deerflow.community.boxlite import box as box_module
 from deerflow.community.boxlite.box import BoxliteBox
 from deerflow.community.boxlite.provider import BoxliteProvider, _import_simplebox
 from deerflow.config.sandbox_config import SandboxConfig
@@ -221,6 +222,28 @@ def test_execute_command_preserves_sdk_wait_failure_exit_code(error_message: str
     assert box.execute_command("sleep 9999", timeout=5) == "partial output\nExit Code: -1"
 
 
+def _read_kind(argv: tuple[str, ...]) -> str:
+    """Name the shell step read_file ran: the base64 read, the plain read, or the probe."""
+    assert argv[:2] == ("sh", "-lc"), argv
+    script = argv[2]
+    if script.startswith("test -e "):
+        return "probe"
+    assert "__DF_READ_STATUS__" in script and "head -c " in script, script
+    return "base64" if script.endswith("| base64") else "plain"
+
+
+def _read_result(payload: bytes | str, *, status: str = "0", stderr: str = "", encode: bool = True) -> types.SimpleNamespace:
+    """Reply as the bounded read script does: payload, then the read status."""
+    if encode:
+        raw = (payload if isinstance(payload, bytes) else payload.encode("utf-8")) + f"\n__DF_READ_STATUS__:{status}\n".encode("ascii")
+        return types.SimpleNamespace(exit_code=0, stdout=base64.b64encode(raw).decode("ascii"), stderr=stderr)
+    text = payload.decode("utf-8", errors="replace") if isinstance(payload, bytes) else payload
+    return types.SimpleNamespace(exit_code=0, stdout=f"{text}\n__DF_READ_STATUS__:{status}\n", stderr=stderr)
+
+
+_BASE64_MISSING = types.SimpleNamespace(exit_code=127, stdout="", stderr="sh: base64: not found")
+
+
 def test_read_file_supports_optional_line_ranges(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, ...]] = []
 
@@ -228,13 +251,9 @@ def test_read_file_supports_optional_line_ranges(monkeypatch: pytest.MonkeyPatch
 
     def _fake_exec(*argv: str, **_kwargs):
         calls.append(argv)
-        return types.SimpleNamespace(
-            exit_code=0,
-            # The adapter reads bytes through base64: SimpleBox.exec would
-            # otherwise decode stdout with errors="replace".
-            stdout=base64.b64encode(b"line 1\nline 2\nline 3\nline 4\nline 5").decode("ascii"),
-            stderr="",
-        )
+        # The adapter reads bytes through base64: SimpleBox.exec would
+        # otherwise decode stdout with errors="replace".
+        return _read_result(b"line 1\nline 2\nline 3\nline 4\nline 5")
 
     monkeypatch.setattr(box, "_exec", _fake_exec)
 
@@ -247,7 +266,7 @@ def test_read_file_supports_optional_line_ranges(monkeypatch: pytest.MonkeyPatch
     assert box.read_file("/mnt/user-data/workspace/range.txt", start_line=99) == ""
     assert box.read_file("/mnt/user-data/workspace/range.txt", start_line=-1) == "line 1\nline 2\nline 3\nline 4\nline 5"
     assert box.read_file("/mnt/user-data/workspace/range.txt", end_line=-1) == ""
-    assert all(call == ("base64", "--", "/mnt/user-data/workspace/range.txt") for call in calls)
+    assert all(_read_kind(call) == "base64" and "/mnt/user-data/workspace/range.txt" in call[2] for call in calls)
 
 
 def test_read_file_raises_on_non_utf8_bytes() -> None:
@@ -258,12 +277,9 @@ def test_read_file_raises_on_non_utf8_bytes() -> None:
 
     class _Base64Box(_FakeBox):
         async def exec(self, *argv, env=None, timeout=None):
-            assert argv == ("base64", "--", "/mnt/user-data/workspace/gbk.csv")
-            return types.SimpleNamespace(
-                exit_code=0,
-                stdout=base64.b64encode(payload).decode("ascii"),
-                stderr="",
-            )
+            assert _read_kind(argv) == "base64" and "/mnt/user-data/workspace/gbk.csv" in argv[2]
+            assert timeout == box_module._READ_TIMEOUT_SECONDS
+            return _read_result(payload)
 
     box = BoxliteBox("box-id", box=_Base64Box(name="box-id"), run=_fake_run)
 
@@ -307,16 +323,16 @@ def test_read_file_falls_back_to_cat_when_base64_is_missing(monkeypatch: pytest.
 
     def _fake_exec(*argv: str, **_kwargs):
         calls.append(argv)
-        if argv[0] == "base64":
-            return types.SimpleNamespace(exit_code=127, stdout="", stderr="base64: not found")
-        assert argv == ("cat", "--", path)
-        return types.SimpleNamespace(exit_code=0, stdout=text, stderr="")
+        if _read_kind(argv) == "base64":
+            return _BASE64_MISSING
+        assert _read_kind(argv) == "plain" and path in argv[2]
+        return _read_result(text, encode=False)
 
     monkeypatch.setattr(box, "_exec", _fake_exec)
 
     assert box.read_file(path) == text
     assert box.read_file(path, start_line=2, end_line=2) == "广东,深圳"
-    assert calls[0] == ("base64", "--", path)
+    assert [_read_kind(call) for call in calls[:2]] == ["base64", "plain"]
 
 
 def test_read_file_cat_fallback_rejects_non_utf8_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -326,9 +342,9 @@ def test_read_file_cat_fallback_rejects_non_utf8_bytes(monkeypatch: pytest.Monke
     box = BoxliteBox("box-id", box=object(), run=_fake_run)
 
     def _fake_exec(*argv: str, **_kwargs):
-        if argv[0] == "base64":
-            return types.SimpleNamespace(exit_code=127, stdout="", stderr="base64: not found")
-        return types.SimpleNamespace(exit_code=0, stdout=lossy, stderr="")
+        if _read_kind(argv) == "base64":
+            return _BASE64_MISSING
+        return _read_result(lossy, encode=False)
 
     monkeypatch.setattr(box, "_exec", _fake_exec)
 
@@ -343,21 +359,21 @@ def test_read_file_cat_fallback_missing_file_raises_file_not_found(monkeypatch: 
 
     def _fake_exec(*argv: str, **_kwargs):
         calls.append(argv)
-        if argv[0] == "base64":
-            return types.SimpleNamespace(exit_code=127, stdout="", stderr="base64: not found")
-        if argv[0] == "cat":
-            return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"cat: {path}: No such file or directory")
-        assert argv[0] == "sh" and "test -e" in argv[2]
+        kind = _read_kind(argv)
+        if kind == "base64":
+            return _BASE64_MISSING
+        if kind == "plain":
+            return _read_result("", status="1", stderr=f"head: {path}: No such file or directory", encode=False)
         return types.SimpleNamespace(exit_code=1, stdout="", stderr="")
 
     monkeypatch.setattr(box, "_exec", _fake_exec)
 
     with pytest.raises(FileNotFoundError):
         box.read_file(path)
-    assert [call[0] for call in calls] == ["base64", "cat", "sh"]
+    assert [_read_kind(call) for call in calls] == ["base64", "plain", "probe"]
 
 
-def test_read_file_reads_utf8_when_exec_raises_missing_base64_errno(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_read_file_falls_back_when_the_base64_read_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     path = "/mnt/user-data/workspace/a.csv"
     text = "hello 你好\n"
     calls: list[tuple[str, ...]] = []
@@ -365,16 +381,15 @@ def test_read_file_reads_utf8_when_exec_raises_missing_base64_errno(monkeypatch:
 
     def _fake_exec(*argv: str, **_kwargs):
         calls.append(argv)
-        if argv[0] == "base64":
-            # Missing command reported as an errno, not a "not found" string.
+        if _read_kind(argv) == "base64":
+            # An exec failure reported as an errno, not a "not found" string.
             raise FileNotFoundError("[Errno 2] No such file or directory: 'base64'")
-        assert argv == ("cat", "--", path)
-        return types.SimpleNamespace(exit_code=0, stdout=text, stderr="")
+        return _read_result(text, encode=False)
 
     monkeypatch.setattr(box, "_exec", _fake_exec)
 
     assert box.read_file(path) == text
-    assert [call[0] for call in calls] == ["base64", "cat"]
+    assert [_read_kind(call) for call in calls] == ["base64", "plain"]
 
 
 def test_read_file_reads_utf8_when_exec_reports_execvp_missing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -385,37 +400,33 @@ def test_read_file_reads_utf8_when_exec_reports_execvp_missing(monkeypatch: pyte
 
     def _fake_exec(*argv: str, **_kwargs):
         calls.append(argv)
-        if argv[0] == "base64":
+        if _read_kind(argv) == "base64":
             # execvp's diagnostic names no command at all.
             return types.SimpleNamespace(exit_code=1, stdout="", stderr="failed to execvp: No such file or directory")
-        assert argv == ("cat", "--", path)
-        return types.SimpleNamespace(exit_code=0, stdout=text, stderr="")
+        return _read_result(text, encode=False)
 
     monkeypatch.setattr(box, "_exec", _fake_exec)
 
     assert box.read_file(path) == text
-    assert [call[0] for call in calls] == ["base64", "cat"]
+    assert [_read_kind(call) for call in calls] == ["base64", "plain"]
 
 
-def test_read_file_missing_file_classifies_after_cat_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_read_file_missing_file_classifies_from_the_read_status(monkeypatch: pytest.MonkeyPatch) -> None:
     path = "/mnt/user-data/workspace/missing.csv"
     calls: list[tuple[str, ...]] = []
     box = BoxliteBox("box-id", box=object(), run=_fake_run)
 
     def _fake_exec(*argv: str, **_kwargs):
         calls.append(argv)
-        if argv[0] == "base64":
-            return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"base64: {path}: No such file or directory")
-        if argv[0] == "cat":
-            return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"cat: {path}: No such file or directory")
-        assert argv[0] == "sh" and "test -e" in argv[2]
+        if _read_kind(argv) == "base64":
+            return _read_result(b"", status="1", stderr=f"head: {path}: No such file or directory")
         return types.SimpleNamespace(exit_code=1, stdout="", stderr="")
 
     monkeypatch.setattr(box, "_exec", _fake_exec)
 
     with pytest.raises(FileNotFoundError):
         box.read_file(path)
-    assert [call[0] for call in calls] == ["base64", "cat", "sh"]
+    assert [_read_kind(call) for call in calls] == ["base64", "probe"]
 
 
 def test_read_file_missing_path_containing_permission_denied_is_creatable(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -425,18 +436,15 @@ def test_read_file_missing_path_containing_permission_denied_is_creatable(monkey
 
     def _fake_exec(*argv: str, **_kwargs):
         calls.append(argv)
-        if argv[0] == "base64":
-            return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"base64: {path}: No such file or directory")
-        if argv[0] == "cat":
-            return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"cat: '{path}': No such file or directory")
-        assert argv[0] == "sh" and "test -e" in argv[2]
+        if _read_kind(argv) == "base64":
+            return _read_result(b"", status="1", stderr=f"head: '{path}': No such file or directory")
         return types.SimpleNamespace(exit_code=1, stdout="", stderr="")
 
     monkeypatch.setattr(box, "_exec", _fake_exec)
 
     with pytest.raises(FileNotFoundError):
         box.read_file(path)
-    assert [call[0] for call in calls] == ["base64", "cat", "sh"]
+    assert [_read_kind(call) for call in calls] == ["base64", "probe"]
 
 
 def test_read_file_real_permission_denied_with_path_phrase_still_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -446,14 +454,14 @@ def test_read_file_real_permission_denied_with_path_phrase_still_blocks(monkeypa
 
     def _fake_exec(*argv: str, **_kwargs):
         calls.append(argv)
-        assert argv[0] in ("base64", "cat"), "real permission errors need no probe"
-        return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"{argv[0]}: '{path}': Permission denied")
+        assert _read_kind(argv) == "base64", "real permission errors need no probe"
+        return _read_result(b"", status="1", stderr=f"head: '{path}': Permission denied")
 
     monkeypatch.setattr(box, "_exec", _fake_exec)
 
     with pytest.raises(PermissionError):
         box.read_file(path)
-    assert [call[0] for call in calls] == ["base64", "cat"]
+    assert [_read_kind(call) for call in calls] == ["base64"]
 
 
 def test_read_file_ambiguous_missing_error_probes_existing_file(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -461,10 +469,9 @@ def test_read_file_ambiguous_missing_error_probes_existing_file(monkeypatch: pyt
     box = BoxliteBox("box-id", box=object(), run=_fake_run)
 
     def _fake_exec(*argv: str, **_kwargs):
-        if argv[0] in ("base64", "cat"):
+        if _read_kind(argv) != "probe":
             # execvp's missing command also says "No such file or directory".
             return types.SimpleNamespace(exit_code=1, stdout="", stderr="failed to execvp: No such file or directory")
-        assert argv[0] == "sh" and "test -e" in argv[2]
         return types.SimpleNamespace(exit_code=0, stdout="", stderr="")
 
     monkeypatch.setattr(box, "_exec", _fake_exec)
@@ -480,9 +487,8 @@ def test_read_file_ambiguous_missing_error_probes_absent_file(monkeypatch: pytes
     box = BoxliteBox("box-id", box=object(), run=_fake_run)
 
     def _fake_exec(*argv: str, **_kwargs):
-        if argv[0] in ("base64", "cat"):
+        if _read_kind(argv) != "probe":
             return types.SimpleNamespace(exit_code=1, stdout="", stderr="failed to execvp: No such file or directory")
-        assert argv[0] == "sh" and "test -e" in argv[2]
         return types.SimpleNamespace(exit_code=1, stdout="", stderr="")
 
     monkeypatch.setattr(box, "_exec", _fake_exec)
@@ -498,14 +504,14 @@ def test_read_file_maps_permission_denied_to_permission_error(monkeypatch: pytes
 
     def _fake_exec(*argv: str, **_kwargs):
         calls.append(argv)
-        assert argv[0] in ("base64", "cat"), "permission errors need no probe"
-        return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"{argv[0]}: {path}: Permission denied")
+        assert _read_kind(argv) == "base64", "permission errors need no probe"
+        return _read_result(b"", status="1", stderr=f"head: {path}: Permission denied")
 
     monkeypatch.setattr(box, "_exec", _fake_exec)
 
     with pytest.raises(PermissionError):
         box.read_file(path)
-    assert [call[0] for call in calls] == ["base64", "cat"]
+    assert [_read_kind(call) for call in calls] == ["base64"]
 
 
 def test_read_file_decodes_wrapped_base64_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -514,12 +520,140 @@ def test_read_file_decodes_wrapped_base64_stdout(monkeypatch: pytest.MonkeyPatch
     box = BoxliteBox("box-id", box=object(), run=_fake_run)
 
     def _fake_exec(*argv: str, **_kwargs):
-        assert argv == ("base64", "--", path)
-        return types.SimpleNamespace(exit_code=0, stdout=base64.encodebytes(payload).decode("ascii"), stderr="")
+        assert _read_kind(argv) == "base64"
+        wrapped = base64.encodebytes(payload + b"\n__DF_READ_STATUS__:0\n").decode("ascii")
+        return types.SimpleNamespace(exit_code=0, stdout=wrapped, stderr="")
 
     monkeypatch.setattr(box, "_exec", _fake_exec)
 
     assert box.read_file(path) == payload.decode("utf-8")
+
+
+@pytest.mark.parametrize("encode", [True, False], ids=["base64", "plain"])
+def test_read_file_refuses_a_file_past_the_cap(monkeypatch: pytest.MonkeyPatch, encode: bool) -> None:
+    # The read asks for one byte past the cap; getting it back means the file
+    # is larger, and only a raised error makes the write gate block an edit.
+    monkeypatch.setattr(box_module, "_MAX_READ_FILE_SIZE", 8)
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+    scripts: list[str] = []
+
+    def _fake_exec(*argv: str, **_kwargs):
+        scripts.append(argv[2])
+        if _read_kind(argv) == "base64" and not encode:
+            return _BASE64_MISSING
+        return _read_result(b"x" * 9, encode=encode)
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(OSError, match="read part of it with bash") as excinfo:
+        box.read_file("/mnt/user-data/workspace/big.log")
+    assert excinfo.value.errno == errno.EFBIG
+    assert all("head -c 9 -- " in script for script in scripts)
+
+
+@pytest.mark.parametrize("encode", [True, False], ids=["base64", "plain"])
+def test_read_file_refuses_a_file_the_box_reports_past_the_cap(monkeypatch: pytest.MonkeyPatch, encode: bool) -> None:
+    # The size check in the box refuses the file before any payload is sent.
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        if _read_kind(argv) == "base64" and not encode:
+            return _BASE64_MISSING
+        assert _read_kind(argv) != "probe"
+        return _read_result(b"", status="too-large", encode=encode)
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(OSError, match="read part of it with bash") as excinfo:
+        box.read_file("/mnt/user-data/workspace/sparse.log")
+    assert excinfo.value.errno == errno.EFBIG
+
+
+def test_bounded_read_script_keeps_a_relative_path_an_operand_of_find() -> None:
+    # find takes no "--", so "-delete" would run as an action on the cwd.
+    script = box_module._bounded_read_script("-delete", 8, encode=False)
+
+    assert "find -H ./-delete -prune -size +8c" in script
+    assert "head -c 9 -- -delete" in script
+
+
+def test_read_file_plain_fallback_reports_a_cut_multibyte_character_as_oversized(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The cap can cut a multibyte character, which SimpleBox decodes to U+FFFD;
+    # the size decides first so a large UTF-8 file is not reported as binary.
+    monkeypatch.setattr(box_module, "_MAX_READ_FILE_SIZE", 8)
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        if _read_kind(argv) == "base64":
+            return _BASE64_MISSING
+        return _read_result(b"abcdefg" + "你".encode()[:2], encode=False)
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(OSError) as excinfo:
+        box.read_file("/mnt/user-data/workspace/big.txt")
+    assert excinfo.value.errno == errno.EFBIG
+
+
+@pytest.mark.parametrize("encode", [True, False], ids=["base64", "plain"])
+def test_read_file_refuses_a_special_file(monkeypatch: pytest.MonkeyPatch, encode: bool) -> None:
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        if _read_kind(argv) == "base64" and not encode:
+            return _BASE64_MISSING
+        assert _read_kind(argv) != "probe", "a special file needs no probe"
+        return _read_result(b"", status="not-regular", encode=encode)
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(OSError, match="Not a regular file") as excinfo:
+        box.read_file("/mnt/user-data/workspace/pipe")
+    assert excinfo.value.errno == errno.EINVAL
+
+
+def test_read_file_times_out_without_a_second_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The loop bridge raises TimeoutError at the deadline. The plain fallback
+    # would wait a second deadline on the same file, so the timeout ends the read.
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+    timeouts: list[float | None] = []
+
+    def _fake_exec(*argv: str, env=None, timeout=None):
+        timeouts.append(timeout)
+        raise TimeoutError()
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(TimeoutError) as excinfo:
+        box.read_file("/mnt/user-data/workspace/pipe")
+    assert excinfo.value.errno == errno.ETIMEDOUT
+    assert timeouts == [box_module._READ_TIMEOUT_SECONDS]
+
+
+def test_download_file_refuses_a_file_the_box_reports_past_the_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+    monkeypatch.setattr(box, "_exec", lambda *argv, **_kwargs: _read_result(b"", status="too-large"))
+
+    with pytest.raises(OSError, match="maximum download size of 16 bytes") as excinfo:
+        box.download_file("/mnt/user-data/outputs/sparse.bin", max_bytes=16)
+    assert excinfo.value.errno == errno.EFBIG
+
+
+def test_download_file_bounds_the_read_time_and_refuses_a_special_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+    timeouts: list[float | None] = []
+
+    def _fake_exec(*argv: str, env=None, timeout=None):
+        timeouts.append(timeout)
+        assert _read_kind(argv) == "base64"
+        return _read_result(b"", status="not-regular")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(OSError, match="Not a regular file") as excinfo:
+        box.download_file("/mnt/user-data/outputs/pipe")
+    assert excinfo.value.errno == errno.EINVAL
+    assert timeouts == [box_module._READ_TIMEOUT_SECONDS]
 
 
 def test_grep_always_prints_filename_for_single_file_paths() -> None:
@@ -1991,7 +2125,9 @@ def _rs_box(tmp_path, monkeypatch, failing: str | None = None) -> BoxliteBox:
 
     def sh(script: str, env=None, timeout=None):
         # ``sh -c`` (not ``-lc``) keeps a login profile from overriding the fake PATH.
-        proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=shell_env, check=False)
+        # SimpleBox.exec decodes with errors="replace"; the host timeout only
+        # turns a regression that blocks into a failure instead of a hung run.
+        proc = subprocess.run(["sh", "-c", script], capture_output=True, encoding="utf-8", errors="replace", env=shell_env, check=False, timeout=30)
         return types.SimpleNamespace(stdout=proc.stdout, stderr=proc.stderr, exit_code=proc.returncode)
 
     monkeypatch.setattr(box, "_sh", sh)
@@ -2203,3 +2339,102 @@ def test_event_loop_thread_timeout_cancels_submitted_coroutine() -> None:
             loop_thread._loop.call_soon_threadsafe(release.set)
         finished.wait(1.0)
         loop_thread.close()
+
+
+# ── Bounded read_file / download_file against a real POSIX sh ─────────────────
+
+_READ_POSIX = pytest.mark.skipif(
+    os.name == "nt" or not hasattr(os, "mkfifo") or any(shutil.which(tool) is None for tool in ("sh", "head", "base64")),
+    reason="POSIX sh, head, base64 and mkfifo required",
+)
+
+
+def _special_file(tmp_path, kind: str) -> str:
+    target = tmp_path / kind
+    if kind == "fifo":
+        # No writer ever opens it: a read that opens it waits forever.
+        os.mkfifo(target)
+    else:
+        os.symlink("/dev/zero", target)
+    return str(target)
+
+
+@_READ_POSIX
+@pytest.mark.parametrize("failing", [None, "base64"], ids=["base64", "plain"])
+@pytest.mark.parametrize("kind", ["fifo", "dev-zero"])
+def test_read_file_refuses_special_files_in_a_real_shell(tmp_path, monkeypatch, failing, kind) -> None:
+    box = _rs_box(tmp_path, monkeypatch, failing=failing)
+
+    with pytest.raises(OSError, match="Not a regular file") as excinfo:
+        box.read_file(_special_file(tmp_path, kind))
+    assert excinfo.value.errno == errno.EINVAL
+
+
+@_READ_POSIX
+@pytest.mark.parametrize("failing", [None, "base64"], ids=["base64", "plain"])
+def test_read_file_reads_up_to_the_cap_in_a_real_shell(tmp_path, monkeypatch, failing) -> None:
+    monkeypatch.setattr(box_module, "_MAX_READ_FILE_SIZE", 8)
+    box = _rs_box(tmp_path, monkeypatch, failing=failing)
+    (tmp_path / "fits.txt").write_bytes(b"12345678")
+    (tmp_path / "big.txt").write_bytes(b"123456789")
+    (tmp_path / "dir").mkdir()
+
+    assert box.read_file(str(tmp_path / "fits.txt")) == "12345678"
+    with pytest.raises(OSError, match="read part of it with bash") as excinfo:
+        box.read_file(str(tmp_path / "big.txt"))
+    assert excinfo.value.errno == errno.EFBIG
+    with pytest.raises(FileNotFoundError):
+        box.read_file(str(tmp_path / "missing.txt"))
+    with pytest.raises(IsADirectoryError):
+        box.read_file(str(tmp_path / "dir"))
+
+
+@_READ_POSIX
+@pytest.mark.parametrize("kind", ["fifo", "dev-zero"])
+def test_download_file_refuses_special_files_in_a_real_shell(tmp_path, monkeypatch, kind) -> None:
+    monkeypatch.setattr(box_module, "VIRTUAL_PATH_PREFIX", str(tmp_path))
+    box = _rs_box(tmp_path, monkeypatch)
+
+    with pytest.raises(OSError, match="Not a regular file") as excinfo:
+        box.download_file(_special_file(tmp_path, kind))
+    assert excinfo.value.errno == errno.EINVAL
+
+
+@_READ_POSIX
+def test_download_file_keeps_its_byte_cap_in_a_real_shell(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(box_module, "VIRTUAL_PATH_PREFIX", str(tmp_path))
+    box = _rs_box(tmp_path, monkeypatch)
+    (tmp_path / "report.bin").write_bytes(b"\x00\xff" * 8)
+
+    assert box.download_file(str(tmp_path / "report.bin"), max_bytes=16) == b"\x00\xff" * 8
+    with pytest.raises(OSError) as excinfo:
+        box.download_file(str(tmp_path / "report.bin"), max_bytes=15)
+    assert excinfo.value.errno == errno.EFBIG
+    (tmp_path / "dir").mkdir()
+    with pytest.raises(IsADirectoryError):
+        box.download_file(str(tmp_path / "dir"))
+
+
+@_READ_POSIX
+@pytest.mark.parametrize("failing", [None, "base64"], ids=["base64", "plain"])
+def test_read_file_refuses_a_huge_file_without_sending_it_in_a_real_shell(tmp_path, monkeypatch, failing) -> None:
+    # A sparse file claims gigabytes; the size check refuses it in the box, so
+    # the Gateway never receives the payload that head would have capped.
+    box = _rs_box(tmp_path, monkeypatch, failing=failing)
+    sent: list[int] = []
+    run_sh = box._sh
+
+    def sh(script: str, env=None, timeout=None):
+        result = run_sh(script, env=env, timeout=timeout)
+        sent.append(len(result.stdout))
+        return result
+
+    monkeypatch.setattr(box, "_sh", sh)
+    sparse = tmp_path / "sparse.log"
+    with open(sparse, "wb") as handle:
+        handle.truncate(box_module._MAX_READ_FILE_SIZE + 1)
+
+    with pytest.raises(OSError, match="read part of it with bash") as excinfo:
+        box.read_file(str(sparse))
+    assert excinfo.value.errno == errno.EFBIG
+    assert max(sent) < 1024, sent
