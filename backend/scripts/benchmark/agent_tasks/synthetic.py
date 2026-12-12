@@ -277,6 +277,42 @@ def recovered_events(
     return log.events
 
 
+def thread_data_paths(thread_id: str = THREAD_ID, *, user_id: str = USER_ID) -> dict[str, str]:
+    """``values.thread_data`` matching the path layout ``ThreadDataMiddleware`` writes."""
+    base = f"/tmp/synthetic/.deer-flow/users/{user_id}/threads/{thread_id}/user-data"
+    return {
+        "workspace_path": f"{base}/workspace",
+        "uploads_path": f"{base}/uploads",
+        "outputs_path": f"{base}/outputs",
+    }
+
+
+def thread_state(
+    prompt: str = "go",
+    *,
+    thread_id: str = THREAD_ID,
+    run_id: str = RUN_ID,
+    messages: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build a ``state.json`` snapshot tied to ``thread_id`` and ``run_id`` with no fallback marker."""
+    default_messages = [
+        {
+            "type": "human",
+            "name": "user-input",
+            "id": "human_1",
+            "content": prompt,
+            "additional_kwargs": {"run_id": run_id, "timestamp": CLOCK},
+            "response_metadata": {},
+        }
+    ]
+    return {
+        "values": {
+            "messages": default_messages if messages is None else messages,
+            "thread_data": thread_data_paths(thread_id),
+        }
+    }
+
+
 def fallback_state(
     prompt: str = "go",
     *,
@@ -286,6 +322,8 @@ def fallback_state(
     error_status_code: int | None = None,
     error_code: str | None = None,
     content: str = "The configured LLM provider failed.",
+    thread_id: str = THREAD_ID,
+    run_id: str = RUN_ID,
 ) -> dict[str, Any]:
     """Build a ``state.json`` snapshot whose last AI message carries the fallback marker."""
     additional: dict[str, Any] = {
@@ -306,7 +344,7 @@ def fallback_state(
                     "name": "user-input",
                     "id": "human_1",
                     "content": prompt,
-                    "additional_kwargs": {"run_id": RUN_ID, "timestamp": CLOCK},
+                    "additional_kwargs": {"run_id": run_id, "timestamp": CLOCK},
                     "response_metadata": {},
                 },
                 {
@@ -319,7 +357,8 @@ def fallback_state(
                     "additional_kwargs": additional,
                     "response_metadata": {},
                 },
-            ]
+            ],
+            "thread_data": thread_data_paths(thread_id),
         }
     }
 
