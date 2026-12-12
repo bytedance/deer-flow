@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import importlib
 import json
+import logging
 import os
 import stat
 import subprocess
@@ -242,6 +243,163 @@ def test_backend_generated_capacity_stays_out_of_the_forwarded_map(monkeypatch, 
     else:
         assert backend._environment["MAX_SHELL_SESSIONS"] == "13"
         assert backend._environment["AIO_BASH_MAX_SESSIONS"] == "50"
+
+
+def test_sandbox_config_declares_provisioner_url():
+    """A documented provisioner key must not live only in ``model_extra``."""
+    configured = SandboxConfig(
+        use="deerflow.community.aio_sandbox:AioSandboxProvider",
+        provisioner_url="http://provisioner:8002",
+    )
+
+    assert "provisioner_url" in SandboxConfig.model_fields
+    assert configured.provisioner_url == "http://provisioner:8002"
+    assert "provisioner_url" not in (configured.model_extra or {})
+
+
+@pytest.mark.parametrize("value", [False, 0, 123], ids=["bool", "int-zero", "int"])
+def test_sandbox_config_rejects_non_string_provisioner_url(value):
+    """Declaring the field rejects non-string scalars at load time.
+
+    Previously they stayed in ``model_extra`` and either selected local mode
+    (``False``/``0``) or failed later inside the remote backend.
+    """
+    with pytest.raises(ValidationError):
+        SandboxConfig(
+            use="deerflow.community.aio_sandbox:AioSandboxProvider",
+            provisioner_url=value,
+        )
+
+
+def _warned_about_missing_provisioner_url(caplog):
+    logger_name = "deerflow.community.aio_sandbox.aio_sandbox_provider"
+    return [record for record in caplog.records if record.name == logger_name and record.levelno == logging.WARNING and "provisioner_url is empty" in record.getMessage()]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"provisioner_uri": "http://provisioner:8002"}, {"provisioner_url": ""}],
+    ids=["misspelled-key", "explicit-empty-url"],
+)
+def test_create_backend_warns_when_provisioner_url_is_missing_or_misspelled(monkeypatch, caplog, overrides):
+    """A key without a usable URL usually means the URL key was misspelled."""
+    from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
+    from deerflow.community.aio_sandbox import local_backend as local_mod
+
+    app_config = SimpleNamespace(
+        sandbox=SandboxConfig(
+            use="deerflow.community.aio_sandbox:AioSandboxProvider",
+            provisioner_api_key="test-key",
+            **overrides,
+        ),
+        stream_bridge=None,
+        subagent_runtime=SimpleNamespace(max_running=3),
+    )
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: app_config)
+    monkeypatch.setattr(local_mod.LocalContainerBackend, "_detect_runtime", lambda _self: "docker")
+    provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
+    provider._config = provider._load_config()
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        backend = provider._create_backend()
+
+    assert isinstance(backend, local_mod.LocalContainerBackend)
+    warnings = _warned_about_missing_provisioner_url(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "provisioner_api_key" in message
+    assert "restart the Gateway" in message
+    assert "rerun the launcher" in message
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"provisioner_api_key": ""},
+        {"provisioner_api_key": "   "},
+        {"provisioner_api_key": "\n"},
+        {"provisioner_uri": "http://provisioner:8002"},
+    ],
+    ids=["no-key", "empty-key", "whitespace-key", "newline-key", "misspelled-key-without-api-key"],
+)
+def test_create_backend_does_not_warn_without_a_usable_api_key(monkeypatch, caplog, overrides):
+    from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
+    from deerflow.community.aio_sandbox import local_backend as local_mod
+
+    app_config = SimpleNamespace(
+        sandbox=SandboxConfig(
+            use="deerflow.community.aio_sandbox:AioSandboxProvider",
+            **overrides,
+        ),
+        stream_bridge=None,
+        subagent_runtime=SimpleNamespace(max_running=3),
+    )
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: app_config)
+    monkeypatch.setattr(local_mod.LocalContainerBackend, "_detect_runtime", lambda _self: "docker")
+    provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
+    provider._config = provider._load_config()
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        backend = provider._create_backend()
+
+    assert isinstance(backend, local_mod.LocalContainerBackend)
+    assert not _warned_about_missing_provisioner_url(caplog)
+
+
+def test_create_backend_does_not_warn_when_provisioner_url_is_set(monkeypatch, caplog):
+    from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
+    from deerflow.community.aio_sandbox import remote_backend as remote_mod
+
+    app_config = SimpleNamespace(
+        sandbox=SandboxConfig(
+            use="deerflow.community.aio_sandbox:AioSandboxProvider",
+            provisioner_url="http://provisioner:8002",
+            provisioner_api_key="test-key",
+        ),
+        stream_bridge=None,
+        subagent_runtime=SimpleNamespace(max_running=3),
+    )
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: app_config)
+    provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
+    provider._config = provider._load_config()
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        backend = provider._create_backend()
+
+    assert isinstance(backend, remote_mod.RemoteSandboxBackend)
+    assert not _warned_about_missing_provisioner_url(caplog)
+
+
+def test_quoted_whitespace_provisioner_url_keeps_launcher_mode_parity(monkeypatch, caplog):
+    """The launcher treats any quoted string as nonempty, so the provider does too.
+
+    ``health.resolve_provisioner_url`` and ``lark_cli`` strip the value and
+    disagree instead. Normalizing here would make the provider diverge from the
+    launcher, which also decides whether to mount the Docker socket; that
+    known limitation is out of scope for this change.
+    """
+    from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
+    from deerflow.community.aio_sandbox import remote_backend as remote_mod
+
+    app_config = SimpleNamespace(
+        sandbox=SandboxConfig(
+            use="deerflow.community.aio_sandbox:AioSandboxProvider",
+            provisioner_url="   ",
+            provisioner_api_key="test-key",
+        ),
+        stream_bridge=None,
+        subagent_runtime=SimpleNamespace(max_running=3),
+    )
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: app_config)
+    provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
+    provider._config = provider._load_config()
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        backend = provider._create_backend()
+
+    assert isinstance(backend, remote_mod.RemoteSandboxBackend)
+    assert not _warned_about_missing_provisioner_url(caplog)
 
 
 def test_provisioner_backend_rejects_an_unusable_environment_at_startup(monkeypatch):
@@ -3291,6 +3449,143 @@ def test_acquire_keeps_cached_sandbox_when_health_check_errors(tmp_path):
     sandbox.close.assert_not_called()
     provider._backend.destroy.assert_not_called()
     assert provider._sandboxes["sandbox-transient"] is sandbox
+
+
+def test_indeterminate_provisioner_status_only_defers_after_reported_failure(failure_recovery_lifecycle, monkeypatch):
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+
+    provider, sandbox, _, info = failure_recovery_lifecycle
+    backend = MagicMock(spec=RemoteSandboxBackend)
+    backend.probe_instance.return_value = "unknown"
+    provider._backend = backend
+    monkeypatch.setattr(provider, "_check_tracked_sandbox_alive", lambda *_args: None)
+
+    assert provider._check_reusable_instance(info) == (True, None)
+    assert provider.get(info.sandbox_id) is sandbox
+    backend.probe_instance.assert_not_called()
+
+    provider.report_failure(SandboxInstanceRef(info.sandbox_id, sandbox), SandboxFailureEvidence.SUSPECT)
+    info.requires_replacement = True
+    provider._quarantine_store().mark(info)
+    with pytest.raises(SandboxRecoveryDeferredError):
+        provider._check_reusable_instance(info)
+    backend.probe_instance.assert_called_once_with(info)
+    backend.destroy.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_acquire", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("pod_state", ["same-generation", "replacement", "unknown-generation"])
+async def test_remote_acquire_retries_partial_crash_loop_teardown(failure_recovery_lifecycle, monkeypatch, async_acquire, pod_state):
+    import requests
+
+    from deerflow.community.aio_sandbox import remote_backend as remote_mod
+
+    provider, _, _, old = failure_recovery_lifecycle
+    provider._backend = remote_mod.RemoteSandboxBackend("http://provisioner.test")
+    provider_mod = importlib.import_module(type(provider).__module__)
+    monkeypatch.delattr(provider, "_check_tracked_sandbox_alive")
+    monkeypatch.setattr(provider, "_get_extra_mounts", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(provider, "_lark_integration_active", lambda _uid: False)
+    monkeypatch.setattr(provider_mod, "wait_for_sandbox_ready", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(provider_mod, "wait_for_sandbox_ready_async", AsyncMock(return_value=True))
+    monkeypatch.setattr(remote_mod, "user_should_see_legacy_skills", lambda _uid: False)
+    sid = old.sandbox_id
+    store = provider._quarantine_store()
+    generation = old.generation
+    replacement = "replacement-pod"
+    service_exists = True
+    pod_exists = True
+    deleted = []
+
+    def response(status, payload):
+        result = requests.Response()
+        result.status_code = status
+        result._content = json.dumps(payload).encode()
+        return result
+
+    def get(url, **_kwargs):
+        if url.endswith("/presence"):
+            return response(200, {"sandbox_id": sid, "exists": pod_exists, "container_id": generation})
+        assert url.endswith(f"/api/sandboxes/{sid}")
+        if not service_exists:
+            return response(404, {})
+        return response(200, {"sandbox_id": sid, "container_id": generation, "sandbox_url": old.sandbox_url, "status": "Running", "sandbox_crash_looping": True})
+
+    def delete(url, **_kwargs):
+        nonlocal service_exists, pod_exists, generation
+        assert url.endswith(f"/api/sandboxes/{sid}/recovery")
+        assert _kwargs["params"] == {"pod_uid": old.generation}
+        lease = provider._ownership._leases[sid]
+        assert lease.owner_id == provider._owner_id and lease.destroying
+        assert sid in provider._local_teardown and store.contains_generation(old)
+        assert generation == old.generation
+        deleted.append(generation)
+        service_exists = False
+        if len(deleted) == 1:
+            return response(500, {"detail": "Pod deletion temporarily failed"})
+        pod_exists = False
+        generation = None
+        return response(200, {})
+
+    def post(url, **_kwargs):
+        nonlocal generation
+        assert url.endswith("/api/sandboxes")
+        assert not pod_exists or generation == replacement
+        assert not store.contains_generation(old)
+        generation = replacement
+        return response(200, {"sandbox_id": sid, "container_id": generation, "sandbox_url": old.sandbox_url, "lark_cli_broker": False})
+
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(requests, "delete", delete)
+    monkeypatch.setattr(requests, "post", post)
+
+    async def acquire():
+        if async_acquire:
+            return await provider.acquire_async("thread-failure-recovery", user_id="alice")
+        return await asyncio.to_thread(provider.acquire, "thread-failure-recovery", user_id="alice")
+
+    with pytest.raises(RuntimeError, match="Provisioner recovery delete failed"):
+        await acquire()
+    assert not service_exists and pod_exists
+    assert deleted == [old.generation]
+    assert provider._sandbox_infos[sid] is old
+    assert provider.get(sid) is None and store.contains_generation(old)
+
+    if pod_state == "unknown-generation":
+        generation = None
+        with pytest.raises(SandboxRecoveryDeferredError):
+            await acquire()
+        assert deleted == [old.generation]
+        assert store.contains_generation(old)
+    else:
+        if pod_state == "replacement":
+            generation = replacement
+        assert await acquire() == sid
+        assert deleted == [old.generation] * (2 if pod_state == "same-generation" else 1)
+        assert provider._sandbox_infos[sid].generation == replacement
+        assert not store.contains_generation(old)
+
+
+def test_failed_health_retirement_keeps_the_generation_fenced(failure_recovery_lifecycle):
+    provider, sandbox, _, info = failure_recovery_lifecycle
+    running = _observe_destroy_target(provider, info)
+    provider._backend.probe_instance = MagicMock(return_value="stopped")
+    provider.report_failure(SandboxInstanceRef(info.sandbox_id, sandbox), SandboxFailureEvidence.SUSPECT)
+    provider._backend.destroy.side_effect = OSError("runtime unavailable")
+
+    with pytest.raises(OSError, match="runtime unavailable"):
+        provider._drop_unhealthy_sandbox(info.sandbox_id, "stopped", expected_info=info)
+    assert provider.get(info.sandbox_id) is None
+    assert provider._quarantine_store().contains(info)
+
+    provider._backend.destroy.side_effect = lambda current: running.pop(current.sandbox_id)
+    provider._drop_unhealthy_sandbox(info.sandbox_id, "stopped", expected_info=info)
+    provider._drop_unhealthy_sandbox(info.sandbox_id, "stopped", expected_info=info)
+
+    assert provider.get(info.sandbox_id) is None
+    assert not provider._quarantine_store().contains(info)
+    assert provider._backend.destroy.call_count == 2
 
 
 @pytest.fixture

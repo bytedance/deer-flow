@@ -37,6 +37,7 @@ from deerflow.config.paths import Paths
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+from deerflow.sandbox.read_failure import ReadFailureText
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Fakes for the e2b SDK
@@ -283,6 +284,8 @@ def _make_provider(
     provider._warm_pool = OrderedDict()
     provider._eviction_tombstones = set()
     provider._evictions_in_progress = set()
+    provider._eviction_attempts = {}
+    provider._eviction_attempt_seq = 0
     provider._remote_ops_in_progress = set()
     provider._unowned_remote_ops_in_progress = set()
     provider._reserved_slots = 0
@@ -3191,6 +3194,69 @@ def test_evict_oldest_warm_releases_destroy_lease_after_kill_failure(monkeypatch
     assert p._ownership.owner("sb-warm") is None
 
 
+def test_evict_oldest_warm_gives_another_warm_entry_a_turn_after_an_uncertain_kill(monkeypatch):
+    """An unconfirmed eviction must not starve the rest of the warm pool.
+
+    The uncertain VM stays charged as a tombstone, but the next attempt picks the
+    other warm entry instead of retrying the same unkillable sandbox.
+    """
+    p = _make_provider()
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    survivor = FakeClient(sandbox_id="sb-survivor")
+
+    def connect(sandbox_id, **_kw):
+        if sandbox_id == "sb-uncertain":
+            raise RuntimeError("unknown reconnect failure")
+        return survivor
+
+    fake_cls.connect_factory = connect
+    p._warm_pool["sb-uncertain"] = ("seed", 1.0)
+    p._warm_pool["sb-survivor"] = ("seed", 2.0)
+
+    assert p._evict_oldest_warm() is None
+    assert p._eviction_tombstones == {"sb-uncertain"}
+
+    assert p._evict_oldest_warm() == "sb-survivor"
+    assert p._eviction_tombstones == {"sb-uncertain"}
+    assert "sb-survivor" not in p._warm_pool
+    assert survivor.closed is True
+
+    # This call prunes the id that has left the pool, then retries the tombstone.
+    assert p._evict_oldest_warm() is None
+    assert "sb-survivor" not in p._eviction_attempts
+
+
+def test_evict_oldest_warm_queues_a_new_warm_entry_behind_a_pending_retry(monkeypatch):
+    """A released replacement must not keep a tombstone from being retried.
+
+    Under create/release churn every eviction is followed by a newly warmed
+    entry.  If a fresh entry outranked the pending tombstone, the tombstone would
+    never be examined again and its transitioning slot would stay charged.
+    """
+    p = _make_provider()
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    connect_calls: list[str] = []
+
+    def connect(sandbox_id, **_kw):
+        connect_calls.append(sandbox_id)
+        if sandbox_id == "sb-uncertain":
+            raise RuntimeError("unknown reconnect failure")
+        return FakeClient(sandbox_id=sandbox_id)
+
+    fake_cls.connect_factory = connect
+    p._warm_pool["sb-uncertain"] = ("seed", 1.0)
+
+    assert p._evict_oldest_warm() is None
+    assert p._eviction_tombstones == {"sb-uncertain"}
+
+    p._warm_pool["sb-replacement"] = ("seed", 2.0)
+    connect_calls.clear()
+
+    assert p._evict_oldest_warm() is None
+    assert connect_calls == ["sb-uncertain"]
+    assert "sb-replacement" in p._warm_pool
+
+
 def test_evict_oldest_warm_uses_kill_helper_and_closes_client(monkeypatch):
     p = _make_provider()
     fake_cls = _install_fake_sdk(monkeypatch, p)
@@ -4217,7 +4283,10 @@ def test_read_file_returns_error_for_missing_file():
     client = FakeClient(files=FakeFilesAPI())
     sb = _make_sandbox(client, sandbox_id="sb-read-missing")
 
-    assert sb.read_file("/mnt/user-data/workspace/missing.txt").startswith("Error:")
+    content = sb.read_file("/mnt/user-data/workspace/missing.txt")
+
+    assert content.startswith("Error:")
+    assert isinstance(content, ReadFailureText)
 
 
 def _outputs_dir(tmp_path):

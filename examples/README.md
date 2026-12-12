@@ -1,21 +1,54 @@
-# Develop an extension from an existing example
+# DeerFlow extensions
 
-Start with the smallest example that covers your extension. Each directory is an
-independent Python package using the public `deerflow-extension-api` contract.
+Use the [reference extension](deerflow-extension-example/README.md) for backend
+contributions and the [conversation bookmarks example](deerflow-extension-bookmarks/README.md)
+for full-stack contributions. Both use the public `deerflow-extension-api` contract.
 
-| Start here                                                       | What it demonstrates                                                                                                           |
-| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| [Extension example](deerflow-extension-example/README.md)        | Middleware, task lifecycle, model observations, services, and HTTP routes. Start here for backend extensions.                  |
-| [Conversation bookmarks](deerflow-extension-bookmarks/README.md) | A browser page, conversation action, backend actions, packaged resources, and a model tool. Start here for full-stack plugins. |
-| [Agent teams](deerflow-extension-agent-teams/README.md)          | Full Agent orchestration. Use this after the basic contribution and lifecycle patterns are familiar.                           |
+To contribute a new extension, start with an [Extension proposal](https://github.com/bytedance/deer-flow/issues/new?template=extension-proposal.yml).
+After discussion, develop the package in an independent repository. See the
+[contribution process](../CONTRIBUTING.md#propose-a-new-extension) for hosting and
+community support.
 
-Additional examples cover [Office file previews](deerflow-extension-office-preview/README.md),
-[text-list classification](deerflow-extension-jev-classify/README.md),
-[context pruning](deerflow-extension-jev-context/README.md),
-[advisory screening of fetched content](deerflow-extension-jev-screening/README.md),
-[sectioned long-form report writing](deerflow-extension-report-sections/README.md),
-[evidence-gated skill self-evolution](deerflow-extension-skill-evolution/README.md), and
-[run postmortems from sealed evidence](deerflow-extension-run-postmortem/README.md).
+## Published extensions
+
+Each independent repository documents compatibility, configuration and validation.
+Use the version supported by your DeerFlow deployment.
+
+| Repository | PyPI package | What it does |
+| --- | --- | --- |
+| [agent-teams](https://github.com/deer-flow/deerflow-extension-agent-teams#readme) | [`deerflow-extension-agent-teams`](https://pypi.org/project/deerflow-extension-agent-teams/) | Coordinate independent Custom Agents in teams. |
+| [jev-classify](https://github.com/deer-flow/deerflow-extension-jev-classify#readme) | [`deerflow-extension-jev-classify`](https://pypi.org/project/deerflow-extension-jev-classify/) | Classify text lists for agent workflows. |
+| [jev-context](https://github.com/deer-flow/deerflow-extension-jev-context#readme) | [`deerflow-extension-jev-context`](https://pypi.org/project/deerflow-extension-jev-context/) | Prune old read-only tool results. |
+| [jev-screening](https://github.com/deer-flow/deerflow-extension-jev-screening#readme) | [`deerflow-extension-jev-screening`](https://pypi.org/project/deerflow-extension-jev-screening/) | Flag potentially unsafe instructions in fetched content. |
+| [knowledge](https://github.com/deer-flow/deerflow-extension-knowledge#readme) | [`deerflow-extension-knowledge`](https://pypi.org/project/deerflow-extension-knowledge/) | Try a synthetic read-only knowledge provider. |
+| [knowledge-center](https://github.com/deer-flow/deerflow-extension-knowledge-center#readme) | [`deerflow-extension-knowledge-center`](https://pypi.org/project/deerflow-extension-knowledge-center/) | Browse authorized knowledge spaces and submit documents. |
+| [knowledge-management](https://github.com/deer-flow/deerflow-extension-knowledge-management#readme) | [`deerflow-extension-knowledge-management`](https://pypi.org/project/deerflow-extension-knowledge-management/) | Ingest and manage knowledge documents. |
+| [knowledge-platform](https://github.com/deer-flow/deerflow-extension-knowledge-platform#readme) | [`deerflow-extension-knowledge-platform`](https://pypi.org/project/deerflow-extension-knowledge-platform/) | Manage knowledge connections, spaces, policies and sharing. |
+| [lightrag](https://github.com/deer-flow/deerflow-extension-lightrag#readme) | [`deerflow-extension-lightrag`](https://pypi.org/project/deerflow-extension-lightrag/) | Retrieve LightRAG documents and entity relations. |
+| [office-preview](https://github.com/deer-flow/deerflow-extension-office-preview#readme) | [`deerflow-extension-office-preview`](https://pypi.org/project/deerflow-extension-office-preview/) | Preview Word, Excel and PowerPoint artifacts. |
+| [report-sections](https://github.com/deer-flow/deerflow-extension-report-sections#readme) | [`deerflow-extension-report-sections`](https://pypi.org/project/deerflow-extension-report-sections/) | Write and assemble long reports by section. |
+| [retrieval](https://github.com/deer-flow/deerflow-extension-retrieval#readme) | [`deerflow-extension-retrieval`](https://pypi.org/project/deerflow-extension-retrieval/) | Try offline scoped retrieval and tool artifacts. |
+| [run-postmortem](https://github.com/deer-flow/deerflow-extension-run-postmortem#readme) | [`deerflow-extension-run-postmortem`](https://pypi.org/project/deerflow-extension-run-postmortem/) | Generate reports from completed-run evidence. |
+| [skill-evolution](https://github.com/deer-flow/deerflow-extension-skill-evolution#readme) | [`deerflow-extension-skill-evolution`](https://pypi.org/project/deerflow-extension-skill-evolution/) | Evaluate and apply evidence-gated skill changes. |
+| [weknora](https://github.com/deer-flow/deerflow-extension-weknora#readme) | [`deerflow-extension-weknora`](https://pypi.org/project/deerflow-extension-weknora/) | Retrieve from WeKnora with dataset and document scoping. |
+| [workflows](https://github.com/deer-flow/deerflow-extension-workflows#readme) | [`deerflow-extension-workflows`](https://pypi.org/project/deerflow-extension-workflows/) | Orchestrate AgentRuns with JavaScript workflows. |
+| [workspace-search](https://github.com/deer-flow/deerflow-extension-workspace-search#readme) | [`deerflow-extension-workspace-search`](https://pypi.org/project/deerflow-extension-workspace-search/) | Search visible conversation message text. |
+
+## Install a published extension
+
+From the root of your DeerFlow checkout, use the extension manager with a version
+listed on PyPI. For example:
+
+```bash
+make extension-install SOURCE="deerflow-extension-report-sections==0.1.1"
+make extension-list
+```
+
+Follow the independent repository's configuration instructions and restart Gateway.
+Rebuild the Gateway image with `make up` when using the production Docker setup.
+Use `make extension-upgrade SOURCE="package-name==version"` to install a newer
+compatible version. See [extension manager commands](../docs/guide/knowledge-retrieval.md)
+for Git and local development sources.
 
 ## Describe the extension
 

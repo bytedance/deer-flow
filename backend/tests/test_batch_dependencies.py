@@ -121,6 +121,30 @@ async def test_failed_prerequisite_blocks_descendants_but_keeps_independent_work
 
 
 @pytest.mark.asyncio
+async def test_items_and_dependencies_inserted_across_chunks_keep_order_and_edges(repo, monkeypatch):
+    # Large batches are inserted in chunks so the event loop is not held for
+    # the whole batch; a chunk boundary must not lose, reorder or detach rows.
+    from deerflow.persistence.subagent_batches import sql
+
+    monkeypatch.setattr(sql, "_ITEM_INSERT_CHUNK", 2)
+    items = [{"key": "s0", "prompt": "Start", "acceptance_criteria": ["file:/mnt/user-data/outputs/s0.md non-empty"]}]
+    items += [{"key": f"s{n}", "prompt": f"Step {n}", "depends_on": [f"s{n - 1}"]} for n in range(1, 5)]
+    items.append({"key": "end", "prompt": "Combine", "depends_on": ["s2", "s3", "s4"]})
+    batch = await create(repo, items)
+    assert batch["total_items"] == 6
+    assert batch["counts"]["pending"] == 6
+    rows = await repo.list_items("batch", user_id="owner")
+    assert [(item["position"], item["item_key"]) for item in rows] == list(enumerate(item["key"] for item in items))
+    assert rows[0]["acceptance_criteria"] == ["file:/mnt/user-data/outputs/s0.md non-empty"]
+    assert rows[1]["acceptance_criteria"] is None
+    for step in [f"s{n}" for n in range(5)]:
+        ready = await claim(repo)
+        assert [item["item_key"] for item in ready] == [step]
+        await finish(repo, ready[0])
+    assert [item["item_key"] for item in await claim(repo)] == ["end"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("dependencies", [["missing"], ["a"], ["b"]])
 async def test_invalid_dependencies_are_rejected_before_any_batch_is_saved(repo, dependencies):
     items = [{"key": "a", "prompt": "A", "depends_on": dependencies}, {"key": "b", "prompt": "B", "depends_on": ["a"]}]
