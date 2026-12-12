@@ -13,7 +13,7 @@ from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from deerflow.persistence.coordination.model import TASK_NOTIFICATION_SOURCE, CoordinationInputRow, CoordinationTaskRow, TaskStatus
+from deerflow.persistence.coordination.model import TASK_NOTIFICATION_SOURCE, WAITING_FOR_CLARIFICATION, CoordinationInputRow, CoordinationTaskRow, TaskStatus
 from deerflow.persistence.notification_deliveries import NotificationDeliveryRepository
 from deerflow.persistence.user.im_notifications import ImNotificationPreferencesRepository
 from deerflow.utils.time import coerce_iso
@@ -200,13 +200,17 @@ class CoordinationTaskRepository:
             task = await self._lock_tree(session, owner_id, task_id)
             if (receipt := await self._matching_input(session, task_id, request_id, content)) is not None:
                 return receipt
-            if task.status not in _OPEN:
-                raise TaskConflict("Task is closed to new input")
-            task.latest_input_seq += 1
-            _touch(task)
-            row = CoordinationInputRow(task_id=task_id, sequence=task.latest_input_seq, request_id=request_id, content=content, created_at=task.updated_at)
-            session.add(row)
-            return _snapshot(row)
+            return self._append_new_input(session, task, request_id, content)
+
+    @staticmethod
+    def _append_new_input(session, task, request_id, content):
+        if task.status not in _OPEN:
+            raise TaskConflict("Task is closed to new input")
+        task.latest_input_seq += 1
+        _touch(task)
+        row = CoordinationInputRow(task_id=task.id, sequence=task.latest_input_seq, request_id=request_id, content=content, created_at=task.updated_at)
+        session.add(row)
+        return _snapshot(row)
 
     async def list_inputs(self, owner_id: str, task_id: str, *, after: int = 0, limit: int = 100) -> list[dict]:
         if after < 0 or not 1 <= limit <= 100:
@@ -363,4 +367,6 @@ class CoordinationTaskRepository:
 
         ids = [row.id for row in rows if row.status == TaskStatus.CANCELLING]
         if ids:
-            await session.execute(update(CoordinationExecutionRow).where(CoordinationExecutionRow.task_id.in_(ids), CoordinationExecutionRow.status.in_(("admitting", "running", "waiting_for_input"))).values(status="cancelled"))
+            await session.execute(
+                update(CoordinationExecutionRow).where(CoordinationExecutionRow.task_id.in_(ids), CoordinationExecutionRow.status.in_(("admitting", "running", "waiting_for_input", WAITING_FOR_CLARIFICATION))).values(status="cancelled")
+            )

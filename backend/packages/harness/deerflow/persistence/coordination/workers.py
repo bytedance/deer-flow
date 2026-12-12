@@ -8,11 +8,11 @@ from sqlalchemy import case, or_, select
 from sqlalchemy.orm import aliased
 
 from deerflow.persistence.clock import db_now
+from deerflow.persistence.coordination.model import WAITING_FOR_CLARIFICATION, CoordinationInputRow, CoordinationTaskRow, TaskStatus
 from deerflow.persistence.coordination.model import CoordinationArtifactRow as Artifact
 from deerflow.persistence.coordination.model import CoordinationAssignmentRow as Assignment
 from deerflow.persistence.coordination.model import CoordinationExecutionRow as Execution
 from deerflow.persistence.coordination.model import CoordinationGrantRow as Grant
-from deerflow.persistence.coordination.model import CoordinationInputRow, CoordinationTaskRow, TaskStatus
 from deerflow.persistence.coordination.sql import CoordinationTaskRepository, TaskConflict, TaskNotFound, _touch
 
 THREAD_PREFIX = "coord-worker-"
@@ -364,33 +364,55 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 session.add(execution)
             return worker.to_dict(), execution.to_dict(), task.project_id
 
+    async def _response_turn(self, session, task, previous, *, key, payload, required_status):
+        execution = await session.scalar(select(Execution).filter_by(task_id=task.id, resume_key=key))
+        if execution is not None:
+            if any(execution.frozen_input.get(k) != v for k, v in payload.items()):
+                raise TaskConflict("Request ID was already used with a different response")
+        else:
+            if previous is None or previous.status != required_status:
+                return None
+            if task.status != TaskStatus.RUNNING:
+                raise TaskConflict("Task is closed")
+            execution = Execution(
+                id=uuid4().hex,
+                task_id=task.id,
+                turn=previous.turn + 1,
+                epoch=task.execution_epoch,
+                covered_seq=previous.covered_seq,
+                frozen_input={**payload, **({"collect_result": True} if previous.frozen_input.get("collect_result") else {})},
+                status="admitting",
+                resume_key=key,
+            )
+            session.add(execution)
+        worker = await session.get(Assignment, (task.id, execution.epoch))
+        return worker.to_dict(), execution.to_dict(), task.project_id
+
     async def resume(self, owner, task_id, *, key, value):
         async with self._write() as session:
             task = await self._lock_tree(session, owner, task_id)
-            payload = {"command": {"resume": value}}
-            execution = await session.scalar(select(Execution).filter_by(task_id=task_id, resume_key=key))
-            if execution is not None:
-                if execution.frozen_input.get("command") != payload["command"]:
-                    raise TaskConflict("Request ID was already used with a different response")
-            else:
+            previous = await session.scalar(self._latest(task_id))
+            turn = await self._response_turn(session, task, previous, key=key, payload={"command": {"resume": value}}, required_status="waiting_for_input")
+            if turn is None:
                 if task.status != TaskStatus.RUNNING:
                     raise TaskConflict("Task is closed")
-                previous = await session.scalar(self._latest(task_id))
-                if previous is None or previous.status != "waiting_for_input":
-                    raise TaskConflict("Worker has no pending interrupt")
-                execution = Execution(
-                    id=uuid4().hex,
-                    task_id=task_id,
-                    turn=previous.turn + 1,
-                    epoch=task.execution_epoch,
-                    covered_seq=previous.covered_seq,
-                    frozen_input={**payload, **({"collect_result": True} if previous.frozen_input.get("collect_result") else {})},
-                    status="admitting",
-                    resume_key=key,
-                )
-                session.add(execution)
-            worker = await session.get(Assignment, (task_id, execution.epoch))
-            return worker.to_dict(), execution.to_dict(), task.project_id
+                raise TaskConflict("Worker has no pending interrupt")
+            return turn
+
+    async def accept_chat(self, owner, task_id, *, key, content, question_execution):
+        """Accept a chat once, either as an explicit reply or as an ordered inbox entry."""
+        async with self._write() as session:
+            task = await self._lock_tree(session, owner, task_id)
+            if receipt := await self._matching_input(session, task_id, key, content):
+                return None, receipt["sequence"]
+            previous = await session.scalar(self._latest(task_id)) if question_execution else None
+            if previous is not None and previous.id != question_execution:
+                previous = None
+            turn = await self._response_turn(session, task, previous, key=key, payload={"messages": [{"role": "user", "content": content}]}, required_status=WAITING_FOR_CLARIFICATION)
+            if turn is not None:
+                return turn, None
+            receipt = self._append_new_input(session, task, key, content)
+            return None, receipt["sequence"]
 
     async def recover_checkpoint(self, owner, task_id, execution_id, run_id, checkpoint_id):
         """Freeze a single successor for a known stopped run and pinned checkpoint."""
@@ -442,7 +464,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 status = "success" if execution.decision is not None and all(child == TaskStatus.SUCCEEDED for child in child_statuses) else "error"
             for path, digest, content in artifacts:
                 session.add(Artifact(id=uuid4().hex, execution_id=execution.id, path=path, sha256=digest, size=len(content), content=content))
-            if status == "waiting_for_input":
+            if status in ("waiting_for_input", WAITING_FOR_CLARIFICATION):
                 execution.status = status
                 return True
             if execution.covered_seq < task.latest_input_seq:

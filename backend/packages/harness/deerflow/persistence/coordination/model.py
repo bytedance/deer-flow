@@ -9,6 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from deerflow.persistence.base import Base
 
 TASK_NOTIFICATION_SOURCE = "coordination_task"
+WAITING_FOR_CLARIFICATION = "waiting_for_clarification"
 
 
 class TaskStatus(StrEnum):

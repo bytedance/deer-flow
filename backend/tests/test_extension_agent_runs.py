@@ -1302,40 +1302,65 @@ async def test_queued_attachment_publication_failure_leaves_input_actionable(wor
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("clarify_on", ["wait", "Draft the report"])
-async def test_queued_message_cannot_answer_a_later_clarification(worker_gateway, clarify_on):
+@pytest.mark.parametrize(
+    ("clarify_on", "with_attachment"),
+    [("wait", False), ("Draft the report", False), ("competing turn", False), ("competing turn", True)],
+    ids=["initial", "queued-turn", "competing-turn", "competing-turn-with-file"],
+)
+async def test_queued_message_cannot_answer_a_later_clarification(worker_gateway, clarify_on, with_attachment, monkeypatch, caplog):
     import asyncio
+    import json
 
     from deerflow.agents.human_input import extract_unanswered_human_input_request
 
     client, runs, state, entered, owner = worker_gateway
+    caplog.set_level("INFO", logger="app.gateway.run_inputs")
     state.clarify_on = clarify_on
     thread = await runs.create_thread()
     first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "wait"}]})
     url = f"/api/threads/{thread}/runs/{first.run_id}/inputs"
+    if clarify_on == "competing turn":
+        dispatch = type(runs).dispatch_input
+
+        async def admit_competitor(handle, **kwargs):
+            other = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": clarify_on}]})
+            assert (await runs.wait(thread_id=thread, run_id=other.run_id)).status == "success"
+            return await dispatch(handle, **kwargs)
+
+        monkeypatch.setattr(type(runs), "dispatch_input", admit_competitor)
     try:
         await asyncio.wait_for(entered.wait(), 5)
-        if clarify_on != "wait":
+        if clarify_on == "Draft the report":
             (await client.post(url, json={"mode": "queue", "request_id": "draft", "text": clarify_on})).raise_for_status()
         followup = "Format the result as a table"
-        receipt = (await client.post(url, json={"mode": "queue", "request_id": "format", "text": followup})).raise_for_status().json()
-        assert receipt["status"] == "pending"
+        body = {"mode": "queue", "request_id": "format", "text": followup}
+        if with_attachment:
+            receipt = await client.post(url, data={"input": json.dumps(body)}, files={"files": ("notes.txt", b"notes", "text/plain")})
+        else:
+            receipt = await client.post(url, json=body)
+        assert receipt.raise_for_status().json()["status"] == "pending"
     finally:
         state.release_worker.set()
     source = await state.run_manager.get(first.run_id, user_id=owner)
     await asyncio.wait_for(asyncio.shield(source.task), 10)
     items = (await runs.list_inputs(thread_id=thread))["items"]
-    assert [(item["id"], item["status"]) for item in items] == ([("draft", "applied")] if clarify_on != "wait" else []) + [("format", "not_applied")]
+    assert [(item["id"], item["status"]) for item in items] == ([("draft", "applied")] if clarify_on == "Draft the report" else []) + [("format", "not_applied")]
     messages = (await runs.get_state(thread_id=thread))["values"]["messages"]
     assert extract_unanswered_human_input_request(messages)["question"] == "Which quarter?"
     assert followup not in [message["content"] for message in messages]
+    assert any("unanswered question" in record.getMessage() and first.run_id in record.getMessage() for record in caplog.records)
+    if with_attachment:
+        assert items[-1]["files"] == [{"filename": "notes.txt", "size": 5}]
 
     answer = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "Q2"}]})
     assert (await runs.wait(thread_id=thread, run_id=answer.run_id)).status == "success"
     retry = (await client.post(f"{url}/format/retry")).raise_for_status().json()
     assert (await runs.wait(thread_id=thread, run_id=retry["run_id"])).status == "success"
     messages = (await runs.get_state(thread_id=thread))["values"]["messages"]
-    assert [message["content"] for message in messages if message["type"] == "human"][-2:] == ["Q2", followup]
+    human = [message for message in messages if message["type"] == "human"]
+    assert [message["content"] for message in human[-2:]] == ["Q2", followup]
+    if with_attachment:
+        assert [item["filename"] for item in human[-1]["additional_kwargs"]["files"]] == ["notes.txt"]
 
 
 @pytest.mark.asyncio
@@ -1372,6 +1397,93 @@ async def test_queued_report_keeps_its_relative_attachment_reference(worker_gate
     assert files["report.md"].parent / "chart.png" == files["chart.png"]
     assert (uploads / files["report.md"].name).read_text(encoding="utf-8") == report_text
     assert (uploads / files["chart.png"].name).read_bytes() == chart
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply_timing", ["after_recovery", "during_settlement"])
+async def test_managed_worker_keeps_queued_text_until_clarification_is_answered(worker_gateway, monkeypatch, reply_timing):
+    import asyncio
+
+    from deerflow.agents.human_input import extract_unanswered_human_input_request
+
+    client, runs, state, entered, owner = worker_gateway
+    state.clarify_on = "wait"
+    first = (await client.post("/api/coordination/tasks", json={"request_id": "clarify", "objective": "wait"})).raise_for_status().json()
+    task_id = first["task"]["id"]
+    thread = first["assignment"]["thread_id"]
+    run_id = first["execution"]["run_id"]
+    url = f"/api/threads/{thread}"
+    followup = "Format the result as a table"
+    workers = state.coordination_workers
+    at_settlement, allow_settlement = asyncio.Event(), asyncio.Event()
+    if reply_timing == "during_settlement":
+        settle = workers.repo.settle
+
+        async def gated_settle(*args, **kwargs):
+            if args[3] == run_id:
+                at_settlement.set()
+                await allow_settlement.wait()
+            return await settle(*args, **kwargs)
+
+        monkeypatch.setattr(workers.repo, "settle", gated_settle)
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        queued = await client.post(f"{url}/runs/{run_id}/inputs", json={"mode": "queue", "request_id": "format", "text": followup})
+        assert queued.raise_for_status().json()["status"] == "pending"
+        driver = state.coordination_workers._drivers[owner, task_id]
+    finally:
+        state.release_worker.set()
+    answer = {"input": {"messages": [{"role": "user", "content": "Q2"}]}}
+
+    async def send_answer():
+        return await client.post(f"{url}/runs", json=answer, headers={"Idempotency-Key": "answer"})
+
+    if reply_timing == "during_settlement":
+        # Release the driver only after the request has seen this run's question.
+        try:
+            await asyncio.wait_for(at_settlement.wait(), 10)
+            read_question = type(runs).coordination_awaiting_reply
+
+            async def unblock_after_read(handle, **kwargs):
+                waiting = await read_question(handle, **kwargs)
+                if waiting:
+                    allow_settlement.set()
+                return waiting
+
+            monkeypatch.setattr(type(runs), "coordination_awaiting_reply", unblock_after_read)
+            response = (await asyncio.wait_for(send_answer(), 10)).raise_for_status()
+            assert allow_settlement.is_set()
+        finally:
+            allow_settlement.set()
+    else:
+        await asyncio.wait_for(asyncio.shield(driver), 10)
+        (receipt,) = (await client.get(f"{url}/inputs")).raise_for_status().json()["items"]
+        assert receipt["status"] == "pending" and "run_id" not in receipt
+        messages = (await runs.get_state(thread_id=thread))["values"]["messages"]
+        assert extract_unanswered_human_input_request(messages)["question"] == "Which quarter?"
+        await _restart_coordination(state)
+        response = (await send_answer()).raise_for_status()
+    await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    replay = (await send_answer()).raise_for_status()
+    assert response.json()["run_id"] == replay.json()["run_id"]
+    (receipt,) = (await client.get(f"{url}/inputs")).raise_for_status().json()["items"]
+    assert receipt["status"] == "applied" and receipt["run_id"] != response.json()["run_id"]
+    runs, _ = await state.coordination_workers.authority(owner, task_id)
+    messages = (await runs.get_state(thread_id=thread))["values"]["messages"]
+    assert [message["content"] for message in messages if message["type"] == "human"] == ["wait", "Q2", followup]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_worker_clarification_closes_its_execution(worker_gateway):
+    client, _, state, _, _ = worker_gateway
+    state.clarify_on = "Draft the report"
+    url = "/api/coordination/tasks"
+    created = (await client.post(url, json={"request_id": "clarify-cancel", "objective": state.clarify_on})).raise_for_status().json()
+    task_id = created["task"]["id"]
+    waiting = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_clarification")
+    (await client.post(f"{url}/{task_id}/cancel", json={"expected_revision": waiting["task"]["revision"]})).raise_for_status()
+    stopped = await _wait_for_worker(client, task_id, "task", "status", "cancelled")
+    assert stopped["execution"]["status"] == "cancelled"
 
 
 @pytest.mark.asyncio
