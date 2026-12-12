@@ -56,6 +56,10 @@ python /path/to/skill/scripts/github_api.py <owner> <repo> tree
 - prs
 - releases
 
+When calling `GitHubAPI.get_tree()` from Python, pass the raw branch, tag, or
+commit reference. The client URL-encodes it, including literal `#` and `%`
+characters; do not pre-encode the reference.
+
 The `issues` command returns repository issues only, excluding pull requests. It follows additional pages when needed to fill the requested issue limit; use `prs` to research pull requests separately.
 The `tree` command marks results truncated by GitHub or by its own output limit; inspect subdirectories separately before drawing conclusions from an incomplete tree.
 
