@@ -15,8 +15,11 @@ cache as soon as a tool batch touched the artifact registry. The block after
 the system prompt is therefore a frozen snapshot rendered once into
 ``durable_context_snapshot``. Its projection is byte-stable under an unchanged
 PII policy and skill-visibility decision set once the authority contract exists.
-The first durable field on a fresh thread inserts that contract and is an
-intentional cache reset. Later changes are hidden messages appended after the latest turn,
+Requests with bound tools carry that contract from the first call, because a
+tool result can create the first durable field mid-run and Anthropic rejects
+earlier thinking blocks once the system prompt changes. On a tool-free thread
+the first durable field inserts the contract and is an intentional cache reset.
+Later changes are hidden messages appended after the latest turn,
 superseding the fields they restate. Consecutive model requests then share the whole previous
 request as a prefix. Updates never re-key an existing message: the identity,
 injection-guard and artifact-occurrence consumers key on message ids, and the
@@ -24,8 +27,9 @@ tool-message ordering contract forbids inserting between an assistant tool-call
 message and its results. The authority contract itself stays a request-time
 SystemMessage: it is text-stable across calls, and SystemMessages are coalesced
 into the leading prompt, so a persisted one would move the whole system block
-whenever it changed. It is only sent once any durable block exists, so threads
-that never use durable state keep their original prompt.
+whenever it changed. It is sent with bound tools or once any durable block
+exists, so tool-free threads that never use durable state keep their original
+prompt.
 """
 
 from __future__ import annotations
@@ -764,10 +768,11 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         The frozen block is rendered once per session, then projected under the
         current PII and skill-visibility policy after the system prompt. With a
         stable authority contract and policies, its byte-stable prefix lets a
-        provider reuse the cached prompt (#7320). The first durable field inserts
-        the authority contract and intentionally resets that prefix. Anything
-        that changes afterwards is a new hidden message appended after the whole
-        latest turn, so the request stream keeps growing instead of diverging.
+        provider reuse the cached prompt (#7320). Without bound tools, the first
+        durable field inserts the authority contract and intentionally resets
+        that prefix. Anything that changes afterwards is a new hidden message
+        appended after the whole latest turn, so the request stream keeps
+        growing instead of diverging.
         """
         sections = self._durable_sections(state, runtime)
         digests = {name: _section_digest(text) for name, text in sections.items()}
@@ -884,15 +889,18 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             # Clear the chain on this request so it sends the projected history.
             projected_history = [without_response_chain_id(message) for message in projected_history]
         placed = _apply_to_history(projected_history, [project(message) for message in pending])
-        # The authority contract rides only when durable content exists on the
-        # wire (a frozen anchor, a pending update, or an earlier data message):
-        # sending it on every request would change the effective system prompt
-        # of threads that never use durable state, for a fixed token cost each
-        # call (#7334 review). The first durable block therefore causes an
-        # intentional cache reset. Once the contract exists it stays static, so
-        # stable PII and skill visibility preserve the prefix on later calls.
+        # The authority contract rides when tools are bound or durable content
+        # exists on the wire (a frozen anchor, a pending update, or an earlier
+        # data message). A tool result can create the first durable field
+        # mid-run (an artifact, a delegation, a skill read), and a system prompt
+        # that changes after that tool call invalidates the signatures of the
+        # earlier Anthropic thinking blocks in the same request. Tool-free
+        # requests on threads that never use durable state keep their original
+        # prompt and skip the fixed token cost (#7334 review). Once the contract
+        # exists it stays static, so stable PII and skill visibility preserve
+        # the prefix on later calls.
         contract = None
-        if projected_anchor is not None or pending or any(is_durable_context_data(message) for message in placed):
+        if request.tools or projected_anchor is not None or pending or any(is_durable_context_data(message) for message in placed):
             contract = SystemMessage(
                 content=self._contract_text(goal_present=self._goal_present_for_contract(state, placed, projected_anchor)),
                 additional_kwargs=provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "durable_context"),
