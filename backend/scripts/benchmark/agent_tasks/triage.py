@@ -138,9 +138,11 @@ _EXCEPTION_CLASS_TO_FLAG: dict[str, str] = {name.casefold(): flag for flag, name
 
 _LEADING_EXCEPTION_RE = re.compile(r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_][A-Za-z0-9_]*)(?:\s*[:(\[]|\s*$)")
 
-# Tier 3: HTTP status codes only when paired with explicit HTTP/status/error-code context.
+# Tier 3: HTTP status codes only when paired with explicit HTTP/status/error-code
+# or httpx Client/Server error context.
 _HTTP_STATUS_CONTEXT_RE = re.compile(
-    r"\b(?:HTTP(?:/\d(?:\.\d)?)?(?:\s+(?:status|error)(?:\s+code)?)?|status[_\s-]?code|error[_\s-]?code)\s*[:=#]?\s*(401|403|408|429|500|502|503|504|529)\b",
+    r"\b(?:HTTP(?:/\d(?:\.\d)?)?(?:\s+(?:status|error)(?:\s+code)?)?|status[_\s-]?code|error[_\s-]?code)\s*[:=#]?\s*(401|403|408|429|500|502|503|504|529)\b"
+    r"|\b(?:client|server)\s+error\s+['\"]?(401|403|408|429|500|502|503|504|529)\b",
     re.IGNORECASE,
 )
 
@@ -236,7 +238,7 @@ def _match_provider_error(text: str, *, error_type: str = "") -> str | None:
         if err_cls in _HTTP_WRAPPER_EXCEPTION_CLASSES and text:
             status_match = _HTTP_STATUS_CONTEXT_RE.search(text)
             if status_match is not None:
-                return _status_to_flag(int(status_match.group(1)))
+                return _status_to_flag(int(status_match.group(1) or status_match.group(2)))
         return None
 
     if text:
@@ -246,7 +248,7 @@ def _match_provider_error(text: str, *, error_type: str = "") -> str | None:
 
         status_match = _HTTP_STATUS_CONTEXT_RE.search(text)
         if status_match is not None:
-            return _status_to_flag(int(status_match.group(1)))
+            return _status_to_flag(int(status_match.group(1) or status_match.group(2)))
 
     return None
 
@@ -284,6 +286,32 @@ def _last_state_ai_message(state: Mapping[str, Any] | None) -> Mapping[str, Any]
     return None
 
 
+def _tail_events_after_last_lead_response(events: Sequence[Any]) -> Sequence[Any]:
+    last_lead_ai_index = -1
+    for idx, event in enumerate(events):
+        if not isinstance(event, Mapping) or event.get("event_type") != "llm.ai.response":
+            continue
+        meta = event.get("metadata")
+        caller = meta.get("caller") if isinstance(meta, Mapping) else None
+        if caller in (None, "lead_agent"):
+            last_lead_ai_index = idx
+    return events[last_lead_ai_index + 1 :]
+
+
+def _has_non_blocking_error_event(events: Sequence[Any]) -> bool:
+    """Return True if terminal error events positively show an agent-owned error."""
+    for event in reversed(_tail_events_after_last_lead_response(events)):
+        if not isinstance(event, Mapping) or event.get("event_type") not in {"llm.error", "run.error"}:
+            continue
+        meta = event.get("metadata")
+        err_type = str(meta.get("error_type") or "").strip() if isinstance(meta, Mapping) else ""
+        content_text = str(event.get("content") or "").strip()
+        combined = f"{err_type} {content_text}".strip()
+        if combined and _NON_BLOCKING_ERROR_PATTERN.search(combined):
+            return True
+    return False
+
+
 def _detect_terminal_provider_error(
     runs: Sequence[Any],
     events: Sequence[Any],
@@ -319,16 +347,7 @@ def _detect_terminal_provider_error(
     # 2. Fallback when ``state.json`` is missing or carries no fallback marker:
     #    inspect ``llm.error`` and ``run.error`` events after the last successful
     #    lead-agent ``llm.ai.response`` so earlier recovered errors do not block.
-    last_lead_ai_index = -1
-    for idx, event in enumerate(events):
-        if not isinstance(event, Mapping) or event.get("event_type") != "llm.ai.response":
-            continue
-        meta = event.get("metadata")
-        caller = meta.get("caller") if isinstance(meta, Mapping) else None
-        if caller in (None, "lead_agent"):
-            last_lead_ai_index = idx
-
-    tail_events = events[last_lead_ai_index + 1 :]
+    tail_events = _tail_events_after_last_lead_response(events)
     for event in reversed(tail_events):
         if not isinstance(event, Mapping) or event.get("event_type") != "llm.error":
             continue
@@ -421,6 +440,18 @@ def check_blocked(
         _add_flag(flags, "provider_error")
         _add_flag(flags, flag)
         return TriageDecision(triage="blocked", reason=reason, flags=flags)
+
+    # A real failed run always writes state.json unless state collection failed.
+    # When state is absent and the events neither identify a provider error nor
+    # positively show an agent-owned error, the failure cannot be attributed.
+    if state is None and _run_ended_in_error(runs, events) and not _has_non_blocking_error_event(events):
+        _add_flag(flags, "incomplete_evidence")
+        _add_flag(flags, "state_missing")
+        return TriageDecision(
+            triage="blocked",
+            reason="run ended in error and final thread state was not collected; failure cannot be attributed",
+            flags=flags,
+        )
 
     if record.status in {"completed", "timeout"}:
         missing_terminal = _missing_terminal_runs(record, runs, events)

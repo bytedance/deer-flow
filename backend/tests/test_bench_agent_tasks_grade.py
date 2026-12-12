@@ -1092,7 +1092,8 @@ def test_triage_provider_failures_from_state_marker_and_missing_state_fallback(t
         (13, "APIStatusError", "Error code: 503 - upstream unavailable", "blocked", "server_error"),
         (14, "HTTPStatusError", "HTTP status code 502 Bad Gateway", "blocked", "server_error"),
         (15, "ScriptedProviderError", "Error code: 503 - unavailable", "blocked", "server_error"),
-        (16, "APIStatusError", "Error code: 400 - invalid tool schema", "behavior", None),
+        (16, "HTTPStatusError", "Server error '503 Service Unavailable' for url 'https://api.example.com/v1/chat'", "blocked", "server_error"),
+        (17, "HTTPStatusError", "Client error '429 Too Many Requests' for url 'https://api.example.com/v1/chat'", "blocked", "rate_limited"),
     ]
     for rep, err_type, msg, _expected_triage, _expected_flag in fallback_cases:
         ev = synthetic.model_failure_events("go", error_type=err_type, message=msg)
@@ -1105,8 +1106,59 @@ def test_triage_provider_failures_from_state_marker_and_missing_state_fallback(t
             runs=[synthetic.run_record(ev, status="error")],
         )
 
+    # --- Missing state.json on real failed shapes whose events cannot classify the cause -> blocked (incomplete_evidence, state_missing) ---
+    unattributable_cases = [
+        (18, synthetic.model_failure_events("go", error_type="ScriptedProviderError", message="upstream unavailable", attempts=3)),
+        (19, synthetic.model_failure_events("go", error_type="ScriptedProviderError", message="bad key")),
+        (20, synthetic.model_failure_events("go", error_type="ScriptedProviderError", message="quota")),
+        (21, synthetic.empty_response_events("go")),
+    ]
+    for rep, ev in unattributable_cases:
+        synthetic.write_trial(
+            out,
+            task_id="deliver-csv-summary",
+            arm="control",
+            rep=rep,
+            events=ev,
+            runs=[synthetic.run_record(ev, status="error")],
+        )
+
+    # Missing state.json when events positively show an agent-owned error (context overflow) -> behavior (not blocked).
+    ev_ovf_no_state = synthetic.model_failure_events("go", error_type="BadRequestError", message="maximum context length exceeded")
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="treatment",
+        rep=6,
+        events=ev_ovf_no_state,
+        runs=[synthetic.run_record(ev_ovf_no_state, status="error")],
+    )
+
+    # State present with no fallback marker: wrapper 400 errors stay behavior (not state_missing).
+    empty_state: dict[str, Any] = {"values": {"messages": []}}
+    ev_400_wrapper = synthetic.model_failure_events("go", error_type="APIStatusError", message="Error code: 400 - invalid tool schema")
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="treatment",
+        rep=7,
+        events=ev_400_wrapper,
+        runs=[synthetic.run_record(ev_400_wrapper, status="error")],
+        state=empty_state,
+    )
+    ev_400_httpx = synthetic.model_failure_events("go", error_type="HTTPStatusError", message="Client error '400 Bad Request' for url 'https://api.example.com/v1/chat'")
+    synthetic.write_trial(
+        out,
+        task_id="deliver-csv-summary",
+        arm="treatment",
+        rep=8,
+        events=ev_400_httpx,
+        runs=[synthetic.run_record(ev_400_httpx, status="error")],
+        state=empty_state,
+    )
+
     # Dead path check: marker on llm.ai.response and runs[-1]["error"] are NOT real Gateway shapes
-    # and must not trigger blocking on their own.
+    # and must not trigger blocking on their own (when state is collected without a fallback marker).
     dead_log = synthetic.EventLog()
     dead_log.start("go")
     dead_log.add(
@@ -1128,6 +1180,7 @@ def test_triage_provider_failures_from_state_marker_and_missing_state_fallback(t
         rep=5,
         events=dead_log.events,
         runs=[{"run_id": synthetic.RUN_ID, "status": "error", "error": "HTTP 503"}],
+        state=empty_state,
     )
 
     grades = grade_output(out)
@@ -1141,11 +1194,12 @@ def test_triage_provider_failures_from_state_marker_and_missing_state_fallback(t
     assert "auth_error" in by_key[("control", 2)].flags
     assert "quota_exceeded" in by_key[("control", 3)].flags
 
-    for rep in (1, 2, 3):
+    for rep in (1, 2, 3, 6, 7, 8):
         g = by_key[("treatment", rep)]
         assert g.triage == "behavior", f"treatment rep {rep}: {g}"
         assert g.passed is False
         assert "provider_error" not in g.flags
+        assert "state_missing" not in g.flags
 
     assert by_key[("treatment", 4)].triage == "budget"
     assert by_key[("treatment", 4)].passed is False
@@ -1154,13 +1208,18 @@ def test_triage_provider_failures_from_state_marker_and_missing_state_fallback(t
     for rep, _err_type, _msg, expected_triage, expected_flag in fallback_cases:
         g = by_key[("control", rep)]
         assert g.triage == expected_triage, f"fallback rep {rep}: {g}"
-        if expected_triage == "blocked":
-            assert g.passed is None
-            assert "provider_error" in g.flags
-            assert expected_flag in g.flags
-        else:
-            assert g.passed is False
-            assert "provider_error" not in g.flags
+        assert g.passed is None
+        assert "provider_error" in g.flags
+        assert expected_flag in g.flags
+
+    for rep, _ev in unattributable_cases:
+        g = by_key[("control", rep)]
+        assert g.triage == "blocked", f"unattributable rep {rep}: {g}"
+        assert g.passed is None
+        assert "incomplete_evidence" in g.flags
+        assert "state_missing" in g.flags
+        assert "provider_error" not in g.flags
+        assert "state" in g.triage_reason.lower()
 
     # Dead paths must not block.
     assert by_key[("treatment", 5)].triage == "behavior"
@@ -1264,6 +1323,9 @@ def test_real_run_quirks_unstamped_tool_results_none_name_missing_terminal_and_p
 
 def test_triage_does_not_block_on_bare_numbers_loose_words_tool_text_or_non_provider_error_type(tmp_path: Path):
     out = tmp_path / "out"
+    # Present state without a fallback marker exercises the event-only classifier path
+    # (a real failed run always carries state.json; missing state.json is incomplete_evidence).
+    no_marker_state: dict[str, Any] = {"values": {"messages": []}}
 
     # 1. Reproduction from Review 1: bare 500 inside a ValueError must be behavior (not blocked).
     val_err_log = synthetic.EventLog()
@@ -1277,6 +1339,7 @@ def test_triage_does_not_block_on_bare_numbers_loose_words_tool_text_or_non_prov
         rep=1,
         events=val_err_log.events,
         runs=[synthetic.run_record(val_err_log.events, status="error")],
+        state=no_marker_state,
     )
 
     # 2. Loose words without provider exception or HTTP status context -> behavior.
@@ -1291,6 +1354,7 @@ def test_triage_does_not_block_on_bare_numbers_loose_words_tool_text_or_non_prov
         rep=2,
         events=loose_log.events,
         runs=[synthetic.run_record(loose_log.events, status="error")],
+        state=no_marker_state,
     )
 
     # 3. Tool result text containing 503 (or HTTP 503) must never block the trial.
@@ -1307,6 +1371,7 @@ def test_triage_does_not_block_on_bare_numbers_loose_words_tool_text_or_non_prov
         rep=3,
         events=tool_503_log.events,
         runs=[synthetic.run_record(tool_503_log.events, status="error")],
+        state=no_marker_state,
     )
 
     # 4. Explicit non-provider metadata.error_type decides alone even if message starts with a provider class.
@@ -1322,6 +1387,7 @@ def test_triage_does_not_block_on_bare_numbers_loose_words_tool_text_or_non_prov
         rep=4,
         events=script_err_events,
         runs=[synthetic.run_record(script_err_events, status="error")],
+        state=no_marker_state,
     )
 
     # 5. Explicit provider metadata.error_type on real model_failure_events -> blocked.
