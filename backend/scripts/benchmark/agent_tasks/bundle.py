@@ -125,7 +125,10 @@ class ArmRecord(_Record):
     arm: str
     config_patch: dict[str, Any]
     context: dict[str, Any]
-    # ``AgentAssemblyDescriptor.fingerprint`` and the descriptor it hashes.
+    # The descriptor with every referenced value replaced by its ``$NAME``, and
+    # its fingerprint (``trial.assembly_fingerprint``): the Gateway's own
+    # fingerprint function applied to the redacted descriptor, so a published
+    # fingerprint is never the hash of a secret.
     fingerprint: str
     descriptor: dict[str, Any]
 

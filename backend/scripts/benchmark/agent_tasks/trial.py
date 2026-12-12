@@ -9,7 +9,10 @@ the harness keep process-wide state, so a process never runs a second trial
 and never assembles a second arm.
 
 A trial that times out or whose process dies still gets a ``trial.json``: the
-trial process writes it when it can, the parent when it cannot.
+trial process writes it when it can, the parent when it cannot. The parent
+accepts the trial process's record only when it names the trial the parent
+started. Every file the trial leaves is redacted (``config.redact_tree``)
+before the parent returns.
 """
 
 from __future__ import annotations
@@ -47,9 +50,9 @@ from .bundle import (
     write_json,
     write_jsonl,
 )
-from .config import BACKEND_DIR, env_references, is_scripted, isolated_env, merged_models, prepare_home, trial_budget, trial_config, trial_context, trial_model_name
+from .config import BACKEND_DIR, env_references, is_scripted, isolated_env, merged_models, prepare_home, redact, redact_text, redact_tree, referenced_values, trial_budget, trial_config, trial_context, trial_model_name
 from .scripted_model import SCRIPT_ENV
-from .spec import ROOT, Budget, ExperimentSpec, TaskSpec
+from .spec import ROOT, Budget, ExperimentSpec, TaskSpec, require_unique_tasks, task_input_digest
 
 SCRIPTS_DIR = ROOT / "scripted"
 
@@ -59,11 +62,19 @@ INPUT_FILE = "trial-input.json"
 PROGRESS_FILE = "progress.json"
 ASSEMBLY_FILE = "assembly.json"
 HOME_DIR = "home"
+# The task scripts of a run, copied into the output directory when it starts.
+RUN_SCRIPTS_DIR = "scripts"
+_PHASES: frozenset[str] = frozenset({"setup", "seed", "run", "collect"})
 
 # Set to ``<phase>:raise``, ``<phase>:exit`` or ``<phase>:hang`` to make the
 # trial process fail at the start of that phase. Tests use it; the process logs
 # every injection before it acts.
 FAULT_ENV = "AGENT_TASKS_FAULT"
+# Set to ``1`` to count the wall budget from the start of the run phase instead
+# of from the parent's start. Tests use it, so that a slow interpreter or
+# Gateway start cannot spend a short budget before the run begins; the process
+# logs that it is set.
+BUDGET_FROM_RUN_ENV = "AGENT_TASKS_BUDGET_FROM_RUN"
 
 # The parent kills a trial process this long after its wall budget, which
 # leaves the process time to cancel its run and collect the evidence.
@@ -82,6 +93,10 @@ USER_DATA_PARTS = ("uploads", "workspace", "outputs")
 
 
 # The clock of the trial loop; tests replace both with a controlled clock.
+# Durations are monotonic. The parent hands its ``time.monotonic()`` reading to
+# the trial process, which compares it with its own: CPython's monotonic clock
+# is system-wide on Linux, macOS and Windows, so the two readings share an
+# origin. Wall-clock time is used for the timestamps only.
 _monotonic = time.monotonic
 _sleep = time.sleep
 
@@ -127,29 +142,49 @@ def run_experiment(
     scripts_dir: Path | None = None,
     kill_grace_seconds: float = KILL_GRACE_SECONDS,
 ) -> list[TrialRecord]:
-    """Plan, then run every trial one at a time. Returns the trial records in order."""
-    from .plan import BY_TASK_FILE, plan_experiment, require_new_output
+    """Plan, then run every trial one at a time. Returns the trial records in order.
 
+    Before each trial the task's input digest is computed again: a task whose
+    files or ``task.yaml`` changed during the run would give the two arms
+    different inputs, so the run stops with an error that names it. The
+    scripts are copied into the output directory when the run starts, and every
+    trial plays its copy.
+    """
+    from .plan import BY_TASK_FILE, check_experiment, check_patches, claim_output, plan_claimed, require_new_output
+
+    out = Path(out).absolute()
+    scripts_dir = Path(scripts_dir or SCRIPTS_DIR).absolute()
     require_new_output(out)
+    require_unique_tasks(tasks)
+    check_patches(spec, tasks)
     # Every model a trial can call, after the task and arm patches, not only spec.model.
     models = merged_models(spec, tasks)
     providers = sorted({f"{model.get('name')!r} ({model.get('use')}) in {task_id}/{arm}" for task_id, arm, _, model in models if not is_scripted(model)})
     if providers and not live:
         raise ValueError(f"these models call a provider; pass live=True (--live) to allow that: {', '.join(providers)}")
     scripted = any(is_scripted(model) for _, _, _, model in models)
-    scripts_dir = scripts_dir or SCRIPTS_DIR
-    scripts: dict[str, Path] = {}
     if scripted:
         missing = [task.id for task in tasks if not script_path(task, scripts_dir).is_file()]
         if missing:
             raise ValueError(f"the scripted model has no script for: {', '.join(missing)} (looked in {scripts_dir})")
-        scripts = {task.id: script_path(task, scripts_dir) for task in tasks}
-    plan_experiment(spec, tasks, out=out)
+    check_experiment(spec, tasks)
+    claim_output(out)
+    scripts: dict[str, Path] = {}
+    if scripted:
+        (out / RUN_SCRIPTS_DIR).mkdir()
+        for task in tasks:
+            scripts[task.id] = shutil.copyfile(script_path(task, scripts_dir), script_path(task, out / RUN_SCRIPTS_DIR))
+    experiment = plan_claimed(spec, tasks, out=out)
     # Each trial is checked against the assembly of its own task.
     fingerprints = {arm: read_json(arm_dir(out, arm) / BY_TASK_FILE) for arm in spec.arms}
+    from .plan import trial_references
+
+    names = sorted(trial_references(spec, tasks))
 
     records = []
     for order, (task, arm, rep) in enumerate(schedule(spec, tasks)):
+        if task_input_digest(task) != experiment.tasks[task.id].input:
+            raise ValueError(f"task {task.id} changed during the run: its input digest is no longer the planned one, so the arms would not get the same input; the run stops here")
         print(f"[{order + 1}] {task.id} {arm} rep {rep}", file=sys.stderr, flush=True)
         records.append(
             run_trial(
@@ -162,6 +197,7 @@ def run_experiment(
                 planned_fingerprint=fingerprints[arm][task.id],
                 script=scripts.get(task.id),
                 kill_grace_seconds=kill_grace_seconds,
+                redact_names=names,
             )
         )
     _refuse_identical_pairs(records)
@@ -195,19 +231,33 @@ def run_trial(
     script: Path | None,
     kill_grace_seconds: float = KILL_GRACE_SECONDS,
     extra_env: dict[str, str] | None = None,
+    redact_names: list[str] | None = None,
 ) -> TrialRecord:
-    """Run one trial process and return its record, writing one if the process could not."""
+    """Run one trial process and return its record, writing one if the process could not.
+
+    ``out`` and ``script`` are made absolute here: the trial process runs in
+    its own home, where a relative path names another place. A trial directory
+    that already holds files is refused, so a trial never writes over another.
+    ``redact_names`` adds variables to the ones this trial's config references;
+    their values are replaced by ``$NAME`` in every file the trial leaves.
+    """
+    out = Path(out).absolute()
+    script = Path(script).absolute() if script is not None else None
     directory = trial_dir(out, task.id, arm, rep)
+    if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
+        raise ValueError(f"{directory} already holds files; a trial never writes over another trial")
     directory.mkdir(parents=True, exist_ok=True)
     home = directory / HOME_DIR
     config = trial_config(spec, task, spec.arms[arm], home)
     paths = prepare_home(home, config)
     references = env_references(config)
+    names = sorted(references | set(redact_names or ()))
+    values = referenced_values(names)
     context = trial_context(task, spec.arms[arm])
     model_name = trial_model_name(config, context) or spec.model["name"]
     budget = trial_budget(spec, task)
     started_at = _now()
-    started = time.time()
+    started = time.monotonic()
     write_json(
         directory / INPUT_FILE,
         {
@@ -223,47 +273,67 @@ def run_trial(
             "turns": task.turns,
             "seed_uploads": [str(path) for path in task.seed_uploads()],
             "planned_fingerprint": planned_fingerprint,
+            "redact_names": names,
             "started_at": started_at,
-            "started_epoch": started,
+            "started_monotonic": started,
         },
     )
     env = isolated_env(paths, references=references, extra={**({SCRIPT_ENV: str(script)} if script else {}), **(extra_env or {})})
     killed = False
     interrupted: KeyboardInterrupt | None = None
     returncode: int | None = None
-    with (directory / "gateway.log").open("wb") as log:
-        process = subprocess.Popen(_module_command("trial", str(directory)), cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT, **_new_process_group())
+    not_started: OSError | None = None
+    log_path = directory / "gateway.log"
+    with log_path.open("wb") as log:
         try:
+            process = subprocess.Popen(_module_command("trial", str(directory)), cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT, **_new_process_group())
+        except OSError as exc:
+            not_started = exc
+        else:
             try:
-                returncode = process.wait(timeout=budget.wall_seconds + kill_grace_seconds)
-            except subprocess.TimeoutExpired:
-                killed = True
-        except KeyboardInterrupt as exc:
-            interrupted = exc
-        finally:
-            # Every exit path ends the whole group, so no Gateway, MCP server
-            # or other grandchild outlives its trial.
-            _end_process_group(process)
-            if returncode is None:
-                returncode = process.wait()
+                try:
+                    returncode = process.wait(timeout=budget.wall_seconds + kill_grace_seconds)
+                except subprocess.TimeoutExpired:
+                    killed = True
+            except KeyboardInterrupt as exc:
+                interrupted = exc
+            finally:
+                # Every exit path ends the whole group, so no Gateway, MCP server
+                # or other grandchild outlives its trial.
+                _end_process_group(process)
+                if returncode is None:
+                    returncode = process.wait()
 
+    identity = {"experiment": spec.name, "task_id": task.id, "arm": arm, "rep": rep}
     record_path = directory / TRIAL_FILE
-    if record_path.is_file() and not killed and interrupted is None:
-        try:
-            return TrialRecord.model_validate(read_json(record_path))
-        except ValueError:
-            pass
-    progress = read_json(directory / PROGRESS_FILE) if (directory / PROGRESS_FILE).is_file() else {}
-    phase: TrialPhase = progress.get("phase", "setup")
-    if interrupted is not None:
+    notes: list[str] = []
+    if not_started is None and not killed and interrupted is None:
+        accepted, note = _child_record(record_path, identity)
+        if accepted is not None:
+            if returncode != 0:
+                # The evidence was collected before the record was written, so the record stands.
+                _append_log(log_path, f"agent-tasks: the trial process exited with code {returncode} after writing {TRIAL_FILE}; the record stands")
+            return _finish(directory, values, accepted)
+        if note:
+            notes.append(note)
+    progress, progress_note = _read_progress(directory / PROGRESS_FILE)
+    if progress_note:
+        notes.append(progress_note)
+    phase: TrialPhase = progress["phase"] or "setup"
+    if not_started is not None:
         status: TrialStatus = "harness_error"
-        error = TrialError(phase=progress.get("phase", "run"), type="Interrupted", message="the experiment was interrupted while this trial ran; its process group was ended")
+        error = TrialError(phase="setup", type="TrialNotStarted", message=f"the trial process could not be started: {type(not_started).__name__}: {not_started}")
+    elif interrupted is not None:
+        status = "harness_error"
+        error = TrialError(phase=progress["phase"] or "run", type="Interrupted", message="the experiment was interrupted while this trial ran; its process group was ended")
     elif killed:
         status = "timeout"
         error = TrialError(phase=phase, type="TrialKilled", message=f"the trial process outlived its wall budget of {budget.wall_seconds}s by {kill_grace_seconds}s and was killed")
     else:
         status = "harness_error"
-        error = TrialError(phase=phase, type="TrialProcessExited", message=f"the trial process exited with code {returncode} without writing {TRIAL_FILE}; see gateway.log")
+        error = TrialError(phase=phase, type="TrialProcessExited", message=f"the trial process exited with code {returncode} without writing an acceptable {TRIAL_FILE}; see gateway.log")
+    if notes:
+        error = error.model_copy(update={"message": f"{error.message} ({'; '.join(notes)})"})
     record = TrialRecord(
         experiment=spec.name,
         task_id=task.id,
@@ -272,20 +342,79 @@ def run_trial(
         order=order,
         status=status,
         error=error,
-        thread_id=progress.get("thread_id"),
-        run_ids=progress.get("run_ids", []),
+        thread_id=progress["thread_id"],
+        run_ids=progress["run_ids"],
         interaction=task.interaction,
         model_name=model_name,
         assembly_fingerprint=None,
         budget=budget,
         started_at=started_at,
         finished_at=_now(),
-        wall_seconds=round(time.time() - started, 3),
+        wall_seconds=round(max(0.0, time.monotonic() - started), 3),
     )
     write_json(record_path, record)
+    record = _finish(directory, values, record)
     if interrupted is not None:
         raise interrupted
     return record
+
+
+def _child_record(path: Path, identity: dict[str, Any]) -> tuple[TrialRecord | None, str | None]:
+    """The trial process's record, when it is readable and names the trial the parent started."""
+    if not path.is_file():
+        return None, None
+    try:
+        record = TrialRecord.model_validate(read_json(path))
+    except (OSError, ValueError) as exc:
+        return None, f"its {TRIAL_FILE} could not be read: {type(exc).__name__}"
+    found = {key: getattr(record, key) for key in identity}
+    if found != identity:
+        return None, f"its {TRIAL_FILE} names another trial: {found}"
+    return record, None
+
+
+def _read_progress(path: Path) -> tuple[dict[str, Any], str | None]:
+    """What the trial process reached, read defensively: a torn or foreign file reads as nothing."""
+    empty: dict[str, Any] = {"phase": None, "thread_id": None, "run_ids": []}
+    try:
+        data = read_json(path)
+    except FileNotFoundError:
+        return empty, None
+    except (OSError, ValueError) as exc:
+        return empty, f"{PROGRESS_FILE} could not be read: {type(exc).__name__}"
+    if not isinstance(data, dict):
+        return empty, f"{PROGRESS_FILE} does not hold a mapping"
+    phase = data.get("phase")
+    thread_id = data.get("thread_id")
+    run_ids = data.get("run_ids")
+    return {
+        "phase": phase if phase in _PHASES else None,
+        "thread_id": thread_id if isinstance(thread_id, str) else None,
+        "run_ids": [item for item in run_ids if isinstance(item, str)] if isinstance(run_ids, list) else [],
+    }, None
+
+
+def _append_log(path: Path, line: str) -> None:
+    with path.open("a", encoding="utf-8") as log:
+        log.write(line + "\n")
+
+
+def _finish(directory: Path, values: dict[str, str], record: TrialRecord) -> TrialRecord:
+    """Redact every file of the trial and return its record as it now stands on disk.
+
+    When a file of the user data changed, the manifest is written again, so it
+    describes the files that are there.
+    """
+    touched = redact_tree(directory, values)
+    user_data = directory / USER_DATA_DIR
+    if any(user_data in path.parents for path in touched) and user_data.is_dir():
+        write_json(directory / USER_DATA_MANIFEST_FILE, user_data_manifest(user_data))
+    for path in touched:
+        if not path.exists():
+            _append_log(directory / "gateway.log", f"agent-tasks: removed {path.relative_to(directory)}: a binary file that held a referenced value")
+    if not touched:
+        return record
+    return TrialRecord.model_validate(read_json(directory / TRIAL_FILE))
 
 
 def _new_process_group() -> dict[str, Any]:
@@ -470,9 +599,10 @@ def _wait_terminal(gateway: _Gateway, thread_id: str, run_id: str, deadline: flo
         record = gateway.run(thread_id, run_id)
         if record["status"] not in ACTIVE_RUN_STATUSES:
             return record
-        if _monotonic() >= deadline:
+        now = _monotonic()
+        if now >= deadline:
             return None
-        _sleep(POLL_SECONDS)
+        _sleep(min(POLL_SECONDS, deadline - now))
 
 
 def _wait_terminal_event(gateway: _Gateway, thread_id: str, run_id: str, timeout: float) -> bool:
@@ -538,24 +668,28 @@ def _cancel_at_deadline(gateway: _Gateway, thread_id: str, run_id: str) -> dict[
         return record
 
 
-def _start_turn(gateway: _Gateway, progress: _Progress, text: str, context: dict[str, Any], *, later: bool) -> str:
-    """Start one turn's run.
+def _start_turn(gateway: _Gateway, progress: _Progress, text: str, context: dict[str, Any], *, later: bool, deadline: float) -> str | None:
+    """Start one turn's run, or return ``None`` when the trial's deadline passes first.
 
     A later turn can find the previous run still finalizing: the worker
     confirms ``run.terminal`` before it seals the evidence and clears the
     flag, and the Gateway answers 409 until then. Such a 409 is retried for
-    ``FINALIZING_WAIT_SECONDS``; the first turn has no previous run, so its
-    409 is an error.
+    ``FINALIZING_WAIT_SECONDS`` and never past ``deadline``, the trial's one
+    wall deadline: no run starts after it and no wait runs past it. The first
+    turn has no previous run, so its 409 is an error.
     """
-    deadline = _monotonic() + FINALIZING_WAIT_SECONDS
+    finalizing = _monotonic() + FINALIZING_WAIT_SECONDS
     while True:
+        now = _monotonic()
+        if now >= deadline:
+            return None
         try:
             return gateway.start_run(progress.thread_id, text, context)
         except GatewayHTTPError as exc:
-            if not later or exc.status_code != 409 or _monotonic() >= deadline:
+            if not later or exc.status_code != 409 or _monotonic() >= finalizing:
                 raise
             print(f"agent-tasks: the previous run is still finalizing; retrying the next turn ({exc})", file=sys.stderr, flush=True)
-            _sleep(POLL_SECONDS)
+            _sleep(max(0.0, min(POLL_SECONDS, deadline - _monotonic(), finalizing - _monotonic())))
 
 
 def _run_turns(gateway: _Gateway, progress: _Progress, inputs: dict[str, Any], deadline: float, wall_seconds: float) -> tuple[TrialStatus, TrialError | None]:
@@ -568,12 +702,15 @@ def _run_turns(gateway: _Gateway, progress: _Progress, inputs: dict[str, Any], d
 
     Every started run must confirm ``run.terminal``: until then its token
     totals and ``run.delivery`` may be missing, so the trial is a harness error
-    rather than evidence about the agent.
+    rather than evidence about the agent. That wait is the evidence grace and
+    is the one wait that may outlast ``deadline``; it starts no work.
     """
     for index, text in enumerate(inputs["turns"]):
         if _monotonic() >= deadline:
             return "timeout", TrialError(phase="run", type="WallBudgetExceeded", message=f"the wall budget of {wall_seconds}s ran out before turn {index + 1} started")
-        run_id = _start_turn(gateway, progress, text, inputs["context"], later=index > 0)
+        run_id = _start_turn(gateway, progress, text, inputs["context"], later=index > 0, deadline=deadline)
+        if run_id is None:
+            return "timeout", TrialError(phase="run", type="WallBudgetExceeded", message=f"the wall budget of {wall_seconds}s ran out while turn {index + 1} waited for the previous run to finish finalizing")
         progress.run_ids.append(run_id)
         progress.save()
         record = _wait_terminal(gateway, progress.thread_id, run_id, deadline)
@@ -605,7 +742,9 @@ def _assembly_verdict(status: TrialStatus, error: TrialError | None, planned: st
 def _trial_main(directory: Path) -> int:
     inputs = read_json(directory / INPUT_FILE)
     budget = Budget.model_validate(inputs["budget"])
-    deadline = _monotonic() + max(0.0, budget.wall_seconds - (time.time() - inputs["started_epoch"]))
+    started = float(inputs["started_monotonic"])
+    deadline = _monotonic() + max(0.0, budget.wall_seconds - max(0.0, time.monotonic() - started))
+    values = referenced_values(inputs.get("redact_names") or [])
     progress = _Progress(directory)
     status: TrialStatus = "completed"
     error: TrialError | None = None
@@ -638,11 +777,15 @@ def _trial_main(directory: Path) -> int:
         with TestClient(create_app()) as client:
             gateway = _Gateway(client)
             try:
+                check_pins()
                 gateway.login()
                 progress.thread_id = gateway.create_thread()
                 progress.enter("seed")
                 gateway.upload(progress.thread_id, [Path(path) for path in inputs["seed_uploads"]])
                 progress.enter("run")
+                if os.environ.get(BUDGET_FROM_RUN_ENV) == "1":
+                    print(f"agent-tasks: {BUDGET_FROM_RUN_ENV} is set; the wall budget starts now", file=sys.stderr, flush=True)
+                    deadline = _monotonic() + budget.wall_seconds
                 status, error = _run_turns(gateway, progress, inputs, deadline, budget.wall_seconds)
             except Exception as exc:
                 fail(exc)
@@ -656,8 +799,9 @@ def _trial_main(directory: Path) -> int:
         fail(exc)
 
     planned = inputs.get("planned_fingerprint")
-    _write_assembly(directory, captured, planned)
-    lead_fingerprints = sorted({descriptor.fingerprint for descriptor in captured.lead})
+    lead = [redact(descriptor_dict(descriptor), values) for descriptor in captured.lead]
+    _write_assembly(directory, lead, [redact(descriptor_dict(descriptor), values) for descriptor in captured.subagents], planned)
+    lead_fingerprints = sorted({assembly_fingerprint(descriptor) for descriptor in lead})
     status, error = _assembly_verdict(status, error, planned, lead_fingerprints, bool(progress.run_ids))
     record = TrialRecord(
         experiment=inputs["experiment"],
@@ -675,7 +819,7 @@ def _trial_main(directory: Path) -> int:
         budget=budget,
         started_at=inputs["started_at"],
         finished_at=_now(),
-        wall_seconds=round(time.time() - inputs["started_epoch"], 3),
+        wall_seconds=round(max(0.0, time.monotonic() - started), 3),
     )
     write_json(directory / TRIAL_FILE, record)
     return 0
@@ -712,17 +856,65 @@ def descriptor_dict(descriptor: Any) -> dict[str, Any]:
     return json.loads(json.dumps(dataclasses.asdict(descriptor), default=str))
 
 
-def _write_assembly(directory: Path, captured: _Captured, planned: str | None) -> None:
-    """The lead-agent descriptors the Gateway built, checked against the plan, and any subagent descriptors."""
+def assembly_fingerprint(descriptor: dict[str, Any]) -> str:
+    """The fingerprint of a redacted descriptor, the same function in ``plan`` and in a trial.
+
+    It is ``AgentAssemblyDescriptor.fingerprint`` of the descriptor rebuilt
+    from ``descriptor`` (``descriptor_dict`` after ``config.redact``), so it
+    covers the same fields as the Gateway's own fingerprint and is never a
+    hash of a credential.
+    """
+    from deerflow_extension_api.assembly import AgentAssemblyDescriptor, MiddlewareDescriptor, ToolDescriptor
+
+    fields = dict(descriptor)
+    fields["tools"] = tuple(ToolDescriptor(**tool) for tool in fields["tools"])
+    fields["middlewares"] = tuple(MiddlewareDescriptor(**middleware) for middleware in fields["middlewares"])
+    fields["deferred_tool_names"] = tuple(fields["deferred_tool_names"])
+    fields["enabled_skills"] = tuple(fields["enabled_skills"])
+    return AgentAssemblyDescriptor(**fields).fingerprint
+
+
+# The pins whose effect a trial checks on the configuration the Gateway loaded:
+# a pin that never reached the Gateway (an environment override, a renamed
+# field) would otherwise pass unseen.
+_LOADED_PINS: dict[str, Any] = {
+    "memory.enabled": False,
+    "memory.injection_enabled": False,
+    "title.enabled": False,
+    "run_events.backend": "db",
+    "run_events.track_token_usage": True,
+    "guardrails.enabled": False,
+}
+
+
+def check_pins() -> None:
+    """Raise when the configuration the Gateway loaded differs from a pin in ``_LOADED_PINS``."""
+    from deerflow.config.app_config import get_app_config
+
+    config: Any = get_app_config()
+    wrong = []
+    for dotted, expected in _LOADED_PINS.items():
+        value = config
+        for key in dotted.split("."):
+            value = getattr(value, key)
+        if value != expected:
+            wrong.append(f"{dotted}={value!r} (pinned {expected!r})")
+    if wrong:
+        raise RuntimeError(f"the Gateway did not load the runner's pins: {', '.join(wrong)}")
+
+
+def _write_assembly(directory: Path, lead: list[dict[str, Any]], subagents: list[dict[str, Any]], planned: str | None) -> None:
+    """The lead-agent descriptors the Gateway built, checked against the plan, and any subagent descriptors. All redacted."""
+    fingerprints = [assembly_fingerprint(descriptor) for descriptor in lead]
     write_json(
         directory / ASSEMBLY_FILE,
         {
             "planned_fingerprint": planned,
-            "fingerprints": [descriptor.fingerprint for descriptor in captured.lead],
-            "matches_plan": bool(captured.lead) and all(descriptor.fingerprint == planned for descriptor in captured.lead),
-            "descriptors": [descriptor_dict(descriptor) for descriptor in captured.lead],
-            "subagent_fingerprints": [descriptor.fingerprint for descriptor in captured.subagents],
-            "subagent_descriptors": [descriptor_dict(descriptor) for descriptor in captured.subagents],
+            "fingerprints": fingerprints,
+            "matches_plan": bool(lead) and all(fingerprint == planned for fingerprint in fingerprints),
+            "descriptors": lead,
+            "subagent_fingerprints": [assembly_fingerprint(descriptor) for descriptor in subagents],
+            "subagent_descriptors": subagents,
         },
     )
 
@@ -745,6 +937,7 @@ def _assemble_main(directory: Path) -> int:
     raises there. The run ends in an error and the model is never called.
     """
     inputs = read_json(directory / INPUT_FILE)
+    values = referenced_values(inputs.get("redact_names") or [])
     captured = _capture_descriptors(stop=True)
     descriptors = captured.lead
     from starlette.testclient import TestClient
@@ -763,16 +956,21 @@ def _assemble_main(directory: Path) -> int:
         raise RuntimeError(f"expected one lead-agent assembly, saw {len(descriptors)}; run status {record['status']}")
     if record.get("llm_call_count"):
         raise RuntimeError(f"the plan run reached the model ({record['llm_call_count']} calls)")
-    descriptor = descriptors[0]
-    write_json(directory / ASSEMBLY_FILE, {"fingerprint": descriptor.fingerprint, "descriptor": descriptor_dict(descriptor)})
+    descriptor = redact(descriptor_dict(descriptors[0]), values)
+    write_json(directory / ASSEMBLY_FILE, {"fingerprint": assembly_fingerprint(descriptor), "descriptor": descriptor})
     return 0
 
 
-def assemble_in_subprocess(directory: Path, config: dict[str, Any], context: dict[str, Any], *, text: str, timeout: float = 300) -> dict[str, Any]:
-    """Assemble one arm in a fresh process whose home is ``directory/home``."""
+def assemble_in_subprocess(directory: Path, config: dict[str, Any], context: dict[str, Any], *, text: str, timeout: float = 300, redact_names: list[str] | None = None) -> dict[str, Any]:
+    """Assemble one arm in a fresh process whose home is ``directory/home``.
+
+    The descriptor comes back redacted and fingerprinted by ``assembly_fingerprint``.
+    """
+    directory = Path(directory).absolute()
     directory.mkdir(parents=True, exist_ok=True)
     paths = prepare_home(directory / HOME_DIR, config)
-    write_json(directory / INPUT_FILE, {"context": context, "text": text, "timeout": timeout})
+    names = sorted(env_references(config) | set(redact_names or ()))
+    write_json(directory / INPUT_FILE, {"context": context, "text": text, "timeout": timeout, "redact_names": names})
     try:
         result = subprocess.run(
             _module_command("assemble", str(directory)),
@@ -786,7 +984,7 @@ def assemble_in_subprocess(directory: Path, config: dict[str, Any], context: dic
         raise RuntimeError(f"assembling the agent did not finish within {timeout + 60}s") from exc
     if result.returncode != 0 or not (directory / ASSEMBLY_FILE).is_file():
         tail = "\n".join((result.stdout + result.stderr).strip().splitlines()[-30:])
-        raise RuntimeError(f"assembling the agent failed with exit code {result.returncode}:\n{tail}")
+        raise RuntimeError(redact_text(f"assembling the agent failed with exit code {result.returncode}:\n{tail}", referenced_values(names)))
     return read_json(directory / ASSEMBLY_FILE)
 
 
