@@ -12,13 +12,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import subprocess
+import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import yaml
 
+from scripts.benchmark.agent_tasks import scripted_model
 from scripts.benchmark.agent_tasks import trial as trial_module
 from scripts.benchmark.agent_tasks.bundle import (
     ARM_FILE,
@@ -35,10 +40,10 @@ from scripts.benchmark.agent_tasks.bundle import (
 )
 from scripts.benchmark.agent_tasks.checks import grade_output
 from scripts.benchmark.agent_tasks.cli import main as cli_main
-from scripts.benchmark.agent_tasks.config import INHERITED_ENV, PINS, SCRIPTED_MODEL_USE, deep_merge, env_references, isolated_env, prepare_home, trial_budget, trial_config, trial_context
+from scripts.benchmark.agent_tasks.config import INHERITED_ENV, PINS, SCRIPTED_MODEL_USE, deep_merge, env_references, isolated_env, prepare_home, trial_budget, trial_config, trial_context, trial_model_name
 from scripts.benchmark.agent_tasks.plan import BY_TASK_FILE, PlanRefused, check_lever, check_supported, descriptor_diff, git_provenance, literal_secrets, plan_experiment
 from scripts.benchmark.agent_tasks.report import build_report
-from scripts.benchmark.agent_tasks.scripted_model import ID_PREFIX
+from scripts.benchmark.agent_tasks.scripted_model import ID_PREFIX, SCRIPT_ENV, ScriptedChatModel, ScriptedProviderError, ScriptError, load_script
 from scripts.benchmark.agent_tasks.spec import Budget, ExperimentSpec, load_experiment, load_task, load_tasks, resolve_experiment
 from scripts.benchmark.agent_tasks.trial import ASSEMBLY_FILE, FAULT_ENV, run_experiment, run_trial, schedule
 
@@ -70,6 +75,35 @@ def _write_script(root: Path, task_id: str, turns: list) -> Path:
 
 def _log(directory: Path) -> str:
     return (directory / "gateway.log").read_text(encoding="utf-8", errors="replace")
+
+
+def _wait_for(condition, what: str, timeout: float = 120.0) -> None:
+    """Wait for a condition another process makes true. The timeout only bounds a broken run."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        time.sleep(0.05)
+
+
+def _wait_for_log_then(monkeypatch: pytest.MonkeyPatch, log: Path, marker: str, *, interrupt: bool = False) -> None:
+    """Make ``run_trial``'s wait start only once the trial process logged ``marker``.
+
+    A trial's kill timer then starts after the child is known to be up, so a
+    slow interpreter start cannot decide the test. With ``interrupt`` the wait
+    raises ``KeyboardInterrupt`` instead, as Ctrl-C in the parent does.
+    """
+    real_popen = subprocess.Popen
+
+    class Popen(real_popen):  # type: ignore[misc, valid-type]
+        def wait(self, timeout: float | None = None) -> int:
+            if timeout is not None:
+                _wait_for(lambda: log.is_file() and marker in log.read_text(encoding="utf-8", errors="replace"), marker)
+                if interrupt:
+                    raise KeyboardInterrupt
+            return super().wait(timeout)
+
+    monkeypatch.setattr(trial_module.subprocess, "Popen", Popen)
 
 
 # --------------------------------------------------------------------------
@@ -210,27 +244,106 @@ def test_literal_credentials_are_refused_before_any_process(tmp_path: Path, monk
     assert not (tmp_path / "plan").exists() and not (tmp_path / "run" / EXPERIMENT_FILE).exists()
 
 
-def test_provenance_hash_counts_untracked_files(tmp_path: Path):
-    import subprocess
+def test_credentials_are_refused_in_headers_lists_urls_bearer_values_and_context(tmp_path: Path):
+    hidden = ["sk-live-header", "sk-in-list", "hunter2", "sk-bearer", "sk-ctx", "pw-task", "cookie-val", "jwt-val"]
+    model = {
+        "name": "gpt",
+        "use": "langchain_openai:ChatOpenAI",
+        "api_key": "$OPENAI_API_KEY",
+        "max_tokens": 4096,
+        "streaming": True,
+        "default_headers": {"Authorization": "Bearer sk-live-header", "X-Session-Cookie": "cookie-val"},
+        "api_keys": ["sk-in-list", "$SECOND_KEY"],
+        "base_url": "https://user:hunter2@api.example.com/v1",
+    }
+    arms = {
+        "control": {"config": {"tool_search": {"enabled": False}}, "context": {"note": "Bearer sk-bearer", "credentials": {"jwt": "jwt-val"}}},
+        "treatment": {"config": {"tool_search": {"enabled": True}}, "context": {"session_token": "sk-ctx"}},
+    }
+    task = load_task(_write_task(tmp_path / "tasks", "ctx", context={"db_password": "pw-task"}))
+
+    with pytest.raises(PlanRefused) as refused:
+        plan_experiment(_spec(model=model, arms=arms), [task], out=tmp_path / "out")
+
+    message = str(refused.value)
+    for path in (
+        "model.default_headers.Authorization (a bearer token",
+        "model.default_headers.X-Session-Cookie",
+        "model.api_keys[0]",
+        "model.base_url (a URL with user info",
+        "arms.control.context.note (a bearer token",
+        "arms.control.context.credentials.jwt",
+        "arms.treatment.context.session_token",
+        "tasks.ctx.context.db_password",
+    ):
+        assert path in message
+    assert "model.api_keys[1]" not in message and "max_tokens" not in message and "streaming" not in message
+    assert not any(value in message for value in hidden), "a refusal never repeats the value"
+    assert not (tmp_path / "out").exists()
+    # The loader resolves only a whole-value $NAME, so an embedded reference is refused too.
+    assert literal_secrets({"Authorization": "Bearer $TOKEN", "url": "postgresql://u:$PW@db/x"}) == [
+        "Authorization (a bearer token; put the whole header value in a variable)",
+        "url (a URL with user info; put the whole URL in a variable)",
+    ]
+    assert literal_secrets({"Authorization": "$AUTH_HEADER", "url": "$DATABASE_URL", "base_url": "https://api.example.com", "auth": {"enabled": True}}) == []
+
+
+def test_plan_and_run_refuse_an_output_directory_that_is_not_empty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    started: list[object] = []
+    monkeypatch.setattr(trial_module.subprocess, "Popen", lambda *a, **k: started.append(a))
+    monkeypatch.setattr(trial_module.subprocess, "run", lambda *a, **k: started.append(a))
+    used = tmp_path / "used"
+    used.mkdir()
+    (used / "grades.jsonl").write_text('{"stale": true}\n', encoding="utf-8", newline="\n")
+    a_file = tmp_path / "file"
+    a_file.write_text("x", encoding="utf-8", newline="\n")
+
+    for target in (used, a_file):
+        assert cli_main(["plan", "smoke", "--out", str(target)]) == 2
+        assert "must be new or empty" in capsys.readouterr().err
+        assert cli_main(["run", "smoke", "--out", str(target)]) == 2
+        assert "must be new or empty" in capsys.readouterr().err
+
+    assert started == []
+    assert sorted(path.name for path in used.iterdir()) == ["grades.jsonl"]
+
+
+def test_provenance_hash_counts_untracked_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # The developer's git config (signing, a global ignore file, identity) must not reach the test.
+    home = tmp_path / "git-home"
+    home.mkdir()
+    for key, value in {
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / "xdg"),
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+    }.items():
+        monkeypatch.setenv(key, value)
+    repo = tmp_path / "repo"
+    repo.mkdir()
 
     def git(*args: str) -> None:
-        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=tmp_path, check=True, capture_output=True)
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
 
     git("init", "-q")
-    (tmp_path / ".gitignore").write_text("ignored.py\n", encoding="utf-8")
-    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("ignored.py\n", encoding="utf-8", newline="\n")
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8", newline="\n")
     git("add", ".")
     git("commit", "-q", "-m", "init")
-    head, clean = git_provenance(tmp_path)
+    head, clean = git_provenance(repo)
     assert head and clean == hashlib.sha256(b"").hexdigest()
 
-    (tmp_path / "ignored.py").write_text("ignored\n", encoding="utf-8")
-    assert git_provenance(tmp_path)[1] == clean, "ignored files are not part of the tree"
-    (tmp_path / "new_module.py").write_text("y = 2\n", encoding="utf-8")
-    with_new = git_provenance(tmp_path)[1]
+    (repo / "ignored.py").write_text("ignored\n", encoding="utf-8", newline="\n")
+    assert git_provenance(repo)[1] == clean, "ignored files are not part of the tree"
+    (repo / "new_module.py").write_text("y = 2\n", encoding="utf-8", newline="\n")
+    with_new = git_provenance(repo)[1]
     assert with_new != clean
-    (tmp_path / "new_module.py").write_text("y = 3\n", encoding="utf-8")
-    assert git_provenance(tmp_path)[1] not in (clean, with_new), "the content of an untracked file counts"
+    (repo / "new_module.py").write_text("y = 3\n", encoding="utf-8", newline="\n")
+    assert git_provenance(repo)[1] not in (clean, with_new), "the content of an untracked file counts"
 
 
 @pytest.mark.parametrize(
@@ -250,6 +363,8 @@ def test_provenance_hash_counts_untracked_files(tmp_path: Path):
         ("context", {"control": {"context": {"a": 1}}, "treatment": {"context": {"b": 2}}}, "does not name one"),
         # A context-only lever does not cover a config path of the same name.
         ("context.subagent_enabled", {"control": {"config": {"subagent_enabled": False}}, "treatment": {"config": {"subagent_enabled": True}}}, "outside.*: subagent_enabled$"),
+        # 1 and True are different settings, so this stray difference counts.
+        ("tool_search.enabled", {"control": {"config": {"tool_search": {"enabled": False}, "title": {"enabled": 1}}}, "treatment": {"config": {"tool_search": {"enabled": True}, "title": {"enabled": True}}}}, "outside.*: title.enabled$"),
     ],
 )
 def test_lever_guard_refuses_parent_overrides_and_split_levers(lever: str, arms: dict, refusal: str):
@@ -258,6 +373,8 @@ def test_lever_guard_refuses_parent_overrides_and_split_levers(lever: str, arms:
 
 
 def test_lever_guard_accepts_an_empty_patch_against_a_context_lever():
+    # 0 and False differ in type, so the arms differ at the lever.
+    check_lever(_spec(arms={"control": {"config": {"tool_search": {"enabled": 0}}}, "treatment": {"config": {"tool_search": {"enabled": False}}}}))
     check_lever(_spec(declared_lever="subagent_enabled", arms={"control": {}, "treatment": {"context": {"subagent_enabled": True}}}))
     check_lever(_spec(declared_lever="context.subagent_enabled", arms={"control": {"context": {}}, "treatment": {"context": {"subagent_enabled": True}}}))
     check_lever(_spec(declared_lever="tool_search", arms={"control": {"config": {}}, "treatment": {"config": {"tool_search": {"enabled": True}}}}))
@@ -300,20 +417,46 @@ def test_trial_environment_is_an_allowlist_plus_the_config_references(tmp_path: 
 # --------------------------------------------------------------------------
 
 
-class _FakeGateway:
-    """Runs whose statuses are scripted per run: a list of statuses ``run`` returns in turn."""
+class _Clock:
+    """The trial loop's clock: ``sleep`` advances it, nothing waits."""
 
-    def __init__(self, runs: list[list[str]], *, terminal_event: bool = True, cancel_conflict: bool = False, state_error: bool = False):
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    fake = _Clock()
+    monkeypatch.setattr(trial_module, "_monotonic", fake.monotonic)
+    monkeypatch.setattr(trial_module, "_sleep", fake.sleep)
+    return fake
+
+
+class _FakeGateway:
+    """Runs scripted per turn: the statuses ``run`` returns poll by poll, and the run's stop reason."""
+
+    def __init__(self, runs: list[list[str]], *, stop_reasons: list[str | None] | None = None, terminal_event: bool = True, cancel_conflict: bool = False, state_error: bool = False, start_conflicts: int = 0):
         self.plans = runs
+        self.stop_reasons = stop_reasons or [None] * len(runs)
         self.started: list[str] = []
         self.polls: dict[str, list[str]] = {}
         self.cancelled: list[str] = []
         self.terminal_event = terminal_event
         self.cancel_conflict = cancel_conflict
         self.state_error = state_error
+        self.start_conflicts = start_conflicts
         self.user_id = "u"
 
     def start_run(self, thread_id: str, text: str, context: dict) -> str:
+        if self.start_conflicts:
+            self.start_conflicts -= 1
+            raise trial_module.GatewayHTTPError(409, "Thread t already has an active run")
         run_id = f"r{len(self.started) + 1}"
         self.polls[run_id] = list(self.plans[len(self.started)])
         self.started.append(run_id)
@@ -322,7 +465,7 @@ class _FakeGateway:
     def run(self, thread_id: str, run_id: str) -> dict:
         polls = self.polls[run_id]
         status = polls.pop(0) if len(polls) > 1 else polls[0]
-        return {"run_id": run_id, "thread_id": thread_id, "status": status}
+        return {"run_id": run_id, "thread_id": thread_id, "status": status, "stop_reason": self.stop_reasons[int(run_id[1:]) - 1]}
 
     def cancel(self, thread_id: str, run_id: str) -> None:
         if self.cancel_conflict:
@@ -343,59 +486,101 @@ class _FakeGateway:
         return {"values": {}}
 
 
-def _turns(tmp_path: Path, gateway: _FakeGateway, turns: list[str], *, seconds: float = 30) -> tuple:
-    progress = trial_module._Progress(tmp_path)
+def _turns(directory: Path, gateway: _FakeGateway, turns: list[str], *, seconds: float = 30) -> tuple:
+    directory.mkdir(parents=True, exist_ok=True)
+    progress = trial_module._Progress(directory)
     progress.thread_id = "t"
-    deadline = trial_module.time.monotonic() + seconds
+    deadline = trial_module._monotonic() + seconds
     return trial_module._run_turns(gateway, progress, {"turns": turns, "context": {}}, deadline, seconds), progress
 
 
-@pytest.fixture
-def fast_polls(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(trial_module, "POLL_SECONDS", 0.01)
-    monkeypatch.setattr(trial_module, "EVIDENCE_WAIT_SECONDS", 0.05)
+def test_a_run_that_finishes_as_the_budget_runs_out_is_not_a_harness_error(tmp_path: Path, clock: _Clock):
+    # Still "running" at the deadline, then finished before the cancel lands: 409.
+    gateway = _FakeGateway([["running"]], cancel_conflict=True)
 
-
-def test_a_run_that_finishes_as_the_budget_runs_out_is_not_a_harness_error(tmp_path: Path, fast_polls: None):
-    # The run is still "running" at the deadline, then finishes before the cancel lands: 409.
-    gateway = _FakeGateway([["running"] * 1000], cancel_conflict=True)
-
-    (status, error), progress = _turns(tmp_path, gateway, ["go"], seconds=0.05)
+    (status, error), progress = _turns(tmp_path / "a", gateway, ["go"], seconds=1)
 
     assert (status, error) == ("completed", None)
     assert gateway.cancelled == [] and progress.run_ids == ["r1"]
+    assert clock.now == pytest.approx(1.0)
 
-
-def test_a_cancel_that_fails_for_another_reason_still_raises(tmp_path: Path, fast_polls: None):
-    gateway = _FakeGateway([["running"] * 1000], cancel_conflict=True)
-    gateway.run = lambda thread_id, run_id: {"status": "running"}  # still active after the 409
-
+    # A 409 while the run is still active is not that race.
+    gateway = _FakeGateway([["running"]], cancel_conflict=True)
+    gateway.run = lambda thread_id, run_id: {"status": "running"}
     with pytest.raises(trial_module.GatewayHTTPError):
-        _turns(tmp_path, gateway, ["go"], seconds=0.05)
+        _turns(tmp_path / "b", gateway, ["go"], seconds=1)
 
 
-def test_a_finished_run_without_its_terminal_event_is_incomplete_evidence(tmp_path: Path, fast_polls: None):
+def test_a_finished_run_without_its_terminal_event_is_incomplete_evidence(tmp_path: Path, clock: _Clock):
     (status, error), _ = _turns(tmp_path, _FakeGateway([["success"]], terminal_event=False), ["go"])
 
     assert status == "harness_error"
     assert error is not None and (error.phase, error.type) == ("collect", "IncompleteEvidence")
+    assert clock.now >= trial_module.EVIDENCE_WAIT_SECONDS
 
 
-def test_turns_stop_after_a_turn_that_does_not_succeed_and_when_the_budget_is_spent(tmp_path: Path, fast_polls: None, monkeypatch: pytest.MonkeyPatch):
-    gateway = _FakeGateway([["error"], ["success"]])
-    (status, error), progress = _turns(tmp_path / "a", gateway, ["one", "two"])
-    assert (status, error) == ("completed", None)
-    assert progress.run_ids == ["r1"], "the second turn would hide the first turn's error"
+@pytest.mark.parametrize(
+    ("status", "stop_reason"),
+    [("error", None), ("interrupted", None), ("waiting_for_input", None), ("success", "loop_capped"), ("success", "model_stream_interrupted")],
+)
+def test_turns_stop_after_a_turn_that_did_not_end_normally(tmp_path: Path, clock: _Clock, status: str, stop_reason: str | None):
+    gateway = _FakeGateway([[status], ["success"]], stop_reasons=[stop_reason, None])
 
-    gateway = _FakeGateway([["success"], ["success"]])
-    clock = iter([0.0, 100.0, 100.0, 100.0])
-    (tmp_path / "b").mkdir()
-    progress = trial_module._Progress(tmp_path / "b")
-    progress.thread_id = "t"
-    monkeypatch.setattr(trial_module.time, "monotonic", lambda: next(clock, 100.0))
-    status, error = trial_module._run_turns(gateway, progress, {"turns": ["one", "two"], "context": {}}, 50.0, 50)
+    result, progress = _turns(tmp_path, gateway, ["one", "two"])
+
+    assert result == ("completed", None)
+    assert progress.run_ids == ["r1"], "a second turn would bury the first turn's outcome"
+
+
+def test_no_turn_starts_once_the_wall_budget_is_spent(tmp_path: Path, clock: _Clock):
+    # Turn 1 finishes on the poll at which the budget runs out.
+    polls_to_deadline = round(1.0 / trial_module.POLL_SECONDS)
+    gateway = _FakeGateway([["running"] * polls_to_deadline + ["success"], ["success"]])
+
+    (status, error), progress = _turns(tmp_path, gateway, ["one", "two"], seconds=1)
+
     assert status == "timeout" and error is not None and error.type == "WallBudgetExceeded" and "before turn 2" in error.message
-    assert gateway.started == ["r1"]
+    assert gateway.started == ["r1"] and progress.run_ids == ["r1"]
+
+
+def test_a_later_turn_waits_for_the_previous_run_to_finish_finalizing(tmp_path: Path, clock: _Clock):
+    gateway = _FakeGateway([["success"], ["success"]])
+    progress = trial_module._Progress(tmp_path)
+    progress.thread_id = "t"
+    assert trial_module._start_turn(gateway, progress, "one", {}, later=False) == "r1"
+
+    gateway.start_conflicts = 3
+    assert trial_module._start_turn(gateway, progress, "two", {}, later=True) == "r2"
+    assert clock.now == pytest.approx(3 * trial_module.POLL_SECONDS)
+
+    # The first turn has no previous run, so its 409 is an error; a later turn gives up after the wait.
+    gateway.start_conflicts = 1
+    with pytest.raises(trial_module.GatewayHTTPError):
+        trial_module._start_turn(gateway, progress, "one", {}, later=False)
+    gateway.start_conflicts = 10**6
+    with pytest.raises(trial_module.GatewayHTTPError):
+        trial_module._start_turn(gateway, progress, "three", {}, later=True)
+    assert clock.now >= trial_module.FINALIZING_WAIT_SECONDS
+
+
+def test_events_are_read_page_by_page(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(trial_module, "EVENTS_PAGE", 2)
+
+    class Client:
+        def __init__(self, count: int):
+            self.events = [{"seq": seq, "event_type": "x"} for seq in range(1, count + 1)]
+            self.requests: list[dict] = []
+
+        def request(self, method: str, path: str, headers: dict, params: dict) -> SimpleNamespace:
+            self.requests.append(dict(params))
+            after = params.get("after_seq", 0)
+            page = [event for event in self.events if event["seq"] > after][: params["limit"]]
+            return SimpleNamespace(status_code=200, content=b"x", json=lambda: page, text="")
+
+    for count, afters in ((5, [None, 2, 4]), (4, [None, 2, 4]), (0, [None])):
+        client = Client(count)
+        assert [event["seq"] for event in trial_module._Gateway(client).events("t", "r")] == list(range(1, count + 1))
+        assert [request.get("after_seq") for request in client.requests] == afters
 
 
 def test_collect_keeps_the_files_when_the_thread_state_cannot_be_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -404,7 +589,7 @@ def test_collect_keeps_the_files_when_the_thread_state_cannot_be_read(tmp_path: 
 
     source = tmp_path / "sandbox"
     (source / "outputs").mkdir(parents=True)
-    (source / "outputs" / "summary.json").write_text("{}", encoding="utf-8")
+    (source / "outputs" / "summary.json").write_text("{}", encoding="utf-8", newline="\n")
     monkeypatch.setattr(paths_module, "get_paths", lambda: SimpleNamespace(sandbox_user_data_dir=lambda thread_id, user_id=None: source))
     out = tmp_path / "trial"
     out.mkdir()
@@ -449,6 +634,117 @@ def test_the_wrong_agent_is_a_harness_error_even_when_the_trial_timed_out():
     assert status == "harness_error" and error is not None and error.type == "AssemblyMismatch"
     assert trial_module._assembly_verdict("timeout", timeout, "planned", ["planned"], True) == ("timeout", timeout)
     assert trial_module._assembly_verdict("timeout", timeout, "planned", [], False) == ("timeout", timeout), "no run, no assembly to check"
+
+
+def test_user_data_is_copied_without_following_symbolic_links(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    host = tmp_path / "host_secret.txt"
+    host.write_text("TOP_SECRET", encoding="utf-8", newline="\n")
+    source = tmp_path / "user-data"
+    (source / "outputs" / "nested").mkdir(parents=True)
+    (source / "workspace").mkdir()
+    (source / "outputs" / "real.json").write_text("{}", encoding="utf-8", newline="\n")
+    (source / "outputs" / "leak.txt").symlink_to(host)
+    (source / "outputs" / "inside.json").symlink_to(source / "outputs" / "real.json")
+    (source / "outputs" / "nested" / "dir-link").symlink_to(tmp_path)
+    (source / "uploads").symlink_to(tmp_path)
+    target = tmp_path / "copy"
+
+    trial_module._copy_user_data(source, target)
+
+    copied = sorted(path.relative_to(target).as_posix() for path in target.rglob("*"))
+    assert copied == ["outputs", "outputs/nested", "outputs/real.json", "uploads", "workspace"]
+    assert not any(path.is_symlink() for path in target.rglob("*"))
+    log = capsys.readouterr().err
+    for link in ("outputs/leak.txt", "outputs/inside.json", "outputs/nested/dir-link", "uploads"):
+        assert f"skipped symbolic link {source / link}" in log
+
+
+def test_the_trial_records_the_model_a_task_patch_selects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    patched = [{"name": "other-scripted", "use": SCRIPTED_MODEL_USE, "model": "scripted"}, SCRIPTED]
+    task = load_task(_write_task(tmp_path / "tasks", "patched", config={"models": patched}))
+    assert trial_model_name({"models": patched}, {}) == "other-scripted"
+    assert trial_model_name({"models": patched}, {"model_name": "scripted"}) == "scripted"
+    assert trial_model_name({"models": patched}, {"model_name": "absent"}) == "other-scripted", "an unknown model falls back to the first"
+    # A trial process that dies at once: the parent writes the record.
+    monkeypatch.setattr(trial_module, "_module_command", lambda *args: [sys.executable, "-c", "raise SystemExit(3)"])
+
+    record = run_trial(_spec(), task, "control", 1, order=0, out=tmp_path / "out", planned_fingerprint=None, script=None)
+
+    assert record.status == "harness_error" and record.error is not None and record.error.type == "TrialProcessExited"
+    assert record.model_name == "other-scripted"
+    assert read_json(trial_dir(tmp_path / "out", "patched", "control", 1) / trial_module.INPUT_FILE)["model_name"] == "other-scripted"
+
+
+def _script_file(tmp_path: Path, name: str, data: object) -> Path:
+    path = tmp_path / f"{name}.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8", newline="\n")
+    return path
+
+
+def _scripted(monkeypatch: pytest.MonkeyPatch, path: Path | None) -> ScriptedChatModel:
+    if path is None:
+        monkeypatch.delenv(SCRIPT_ENV, raising=False)
+    else:
+        monkeypatch.setenv(SCRIPT_ENV, str(path))
+    return ScriptedChatModel()
+
+
+def test_scripted_model_fails_loudly_and_plays_every_raise_form(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    monkeypatch.setattr(scripted_model, "_FAILED_CALLS", {})
+    hello = [HumanMessage("go")]
+
+    with pytest.raises(ScriptError, match=f"needs \\${SCRIPT_ENV}"):
+        _scripted(monkeypatch, None).invoke(hello)
+    with pytest.raises(ScriptError, match="no script at"):
+        _scripted(monkeypatch, tmp_path / "missing.yaml").invoke(hello)
+
+    plain = _script_file(tmp_path, "plain", {"turns": [[{"text": "Hi."}]]})
+    for tag in ("middleware:summarize", "subagent:general"):
+        with pytest.raises(ScriptError, match=f"lead agent only; {tag}"):
+            _scripted(monkeypatch, plain).invoke(hello, config={"tags": [tag]})
+    with pytest.raises(ScriptError, match="the script has 1 turns; a call asked for turn 2"):
+        _scripted(monkeypatch, plain).invoke([*hello, AIMessage("Hi.", id=f"{ID_PREFIX}0:0"), HumanMessage("again")])
+
+    with pytest.raises(ScriptError, match="script says no"):
+        _scripted(monkeypatch, _script_file(tmp_path, "message", {"turns": [[{"raise": "script says no"}]]})).invoke(hello)
+    with pytest.raises(ScriptedProviderError, match="busy") as provider:
+        _scripted(monkeypatch, _script_file(tmp_path, "status", {"turns": [[{"raise": {"status": 503, "code": "overloaded", "message": "busy"}}]]})).invoke(hello)
+    assert (provider.value.status_code, provider.value.code) == (503, "overloaded")
+    with pytest.raises(TimeoutError):
+        _scripted(monkeypatch, _script_file(tmp_path, "timeout", {"turns": [[{"raise": {"error": "timeout"}}]]})).invoke(hello)
+    with pytest.raises(ConnectionError):
+        _scripted(monkeypatch, _script_file(tmp_path, "connection", {"turns": [[{"raise": {"error": "connection"}}]]})).invoke(hello)
+
+    # The failure count is per process, keyed by position; a trial process plays one script.
+    scripted_model._FAILED_CALLS.clear()
+    model = _scripted(monkeypatch, _script_file(tmp_path, "times", {"turns": [[{"raise": {"status": 429, "times": 2}, "text": "Recovered."}]]}))
+    for _ in range(2):
+        with pytest.raises(ScriptedProviderError):
+            model.invoke(hello)
+    answer = model.invoke(hello)
+    assert (answer.content, answer.id) == ("Recovered.", f"{ID_PREFIX}0:0")
+
+
+@pytest.mark.parametrize(
+    ("data", "refusal"),
+    [
+        ([], "needs 'turns'"),
+        ({"turns": []}, "needs 'turns'"),
+        ({"turns": [[]]}, "needs 'turns'"),
+        ({"turns": [[{"note": "x"}]]}, "needs text, tool_calls, block or raise"),
+        ({"turns": [[{"raise": {"message": "x"}}]]}, "integer 'status' or 'error'"),
+        ({"turns": [[{"raise": {"status": True}}]]}, "integer 'status' or 'error'"),
+        ({"turns": [[{"raise": {"error": "dns"}}]]}, "integer 'status' or 'error'"),
+        ({"turns": [[{"raise": {"status": 503, "times": 1}}]]}, "'times' is a positive integer"),
+        ({"turns": [[{"raise": {"status": 503, "times": 0}, "text": "x"}]]}, "'times' is a positive integer"),
+        ({"turns": [[{"raise": {"status": 503, "times": True}, "text": "x"}]]}, "'times' is a positive integer"),
+    ],
+)
+def test_load_script_refuses_malformed_scripts(tmp_path: Path, data: object, refusal: str):
+    with pytest.raises(ScriptError, match=refusal):
+        load_script(_script_file(tmp_path, "bad", data))
 
 
 # --------------------------------------------------------------------------
@@ -589,9 +885,60 @@ def test_wall_budget_cancels_the_run_and_still_writes_the_evidence(tmp_path: Pat
     assert grade.triage == "budget" and "timeout" in grade.flags
 
 
+def test_a_collect_failure_after_the_wall_budget_is_a_harness_error(tmp_path: Path):
+    task = load_task(_write_task(tmp_path / "tasks", "slow"))
+    script = _write_script(tmp_path / "scripts", "slow", [[{"block": True}]])
+
+    record = run_trial(_spec(budget={"wall_seconds": 10}), task, "control", 1, order=0, out=tmp_path / "out", planned_fingerprint=None, script=script, extra_env={FAULT_ENV: "collect:raise"})
+
+    assert "agent-tasks: injected fault collect:raise" in _log(trial_dir(tmp_path / "out", "slow", "control", 1))
+    assert record.status == "harness_error"
+    assert record.error is not None and (record.error.phase, record.error.type) == ("collect", "RuntimeError")
+    assert "after the wall budget was exceeded" in record.error.message and "was cancelled" in record.error.message
+
+
+def test_a_provider_failure_on_a_real_gateway_ends_the_run_in_error_with_the_fallback(tmp_path: Path):
+    task = load_task(_write_task(tmp_path / "tasks", "unavailable", turns=["go"]))
+    script = _write_script(tmp_path / "scripts", "unavailable", [[{"raise": {"status": 503, "message": "upstream unavailable"}}]])
+
+    record = run_trial(_spec(), task, "control", 1, order=0, out=tmp_path / "out", planned_fingerprint=None, script=script)
+
+    assert (record.status, record.error) == ("completed", None)
+    bundle = TrialBundle(trial_dir(tmp_path / "out", "unavailable", "control", 1))
+    (run,) = bundle.runs
+    assert (run["status"], run["llm_call_count"], run["total_tokens"]) == ("error", 0, 0)
+    assert [event["event_type"] for event in bundle.events] == ["run.start", "llm.human.input", "llm.error", "llm.error", "llm.error", "run.end", "run.delivery", "run.terminal"]
+    errors = [event for event in bundle.events if event["event_type"] == "llm.error"]
+    assert all(event["metadata"]["error_type"] == "ScriptedProviderError" and event["content"] == "upstream unavailable" for event in errors)
+    assert bundle.events[-1]["content"] == {"status": "error"}
+    fallback = bundle.state["values"]["messages"][-1]["additional_kwargs"]
+    assert fallback["deerflow_error_fallback"] is True and fallback["error_status_code"] == 503
+
+
+def test_a_two_turn_trial_recovers_from_a_provider_failure_on_a_real_gateway(tmp_path: Path):
+    task = load_task(_write_task(tmp_path / "tasks", "two-turns", turns=["one", "two"]))
+    script = _write_script(tmp_path / "scripts", "two-turns", [[{"raise": {"status": 503, "times": 2}, "text": "One."}], [{"text": "Two."}]])
+
+    record = run_trial(_spec(), task, "control", 1, order=0, out=tmp_path / "out", planned_fingerprint=None, script=script)
+
+    assert (record.status, record.error) == ("completed", None)
+    bundle = TrialBundle(trial_dir(tmp_path / "out", "two-turns", "control", 1))
+    assert [run["status"] for run in bundle.runs] == ["success", "success"] and record.run_ids == [run["run_id"] for run in bundle.runs]
+    by_run = {run_id: [event for event in bundle.events if event["run_id"] == run_id] for run_id in record.run_ids}
+    first, second = (by_run[run_id] for run_id in record.run_ids)
+    assert [event["event_type"] for event in first if event["event_type"].startswith("llm.") and event["event_type"] != "llm.human.input"] == ["llm.error", "llm.error", "llm.ai.response"]
+    assert [event["content"]["id"] for event in second if event["event_type"] == "llm.ai.response"] == [f"{ID_PREFIX}1:0"]
+    assert all(events[-1]["event_type"] == "run.terminal" and events[-1]["content"] == {"status": "success"} for events in (first, second))
+
+
 @pytest.mark.parametrize(
     ("fault", "status", "error_type"),
-    [("seed:raise", "harness_error", "RuntimeError"), ("run:exit", "harness_error", "TrialProcessExited")],
+    [
+        ("setup:raise", "harness_error", "RuntimeError"),
+        ("seed:raise", "harness_error", "RuntimeError"),
+        ("run:exit", "harness_error", "TrialProcessExited"),
+        ("collect:raise", "harness_error", "RuntimeError"),
+    ],
 )
 def test_a_failing_trial_process_leaves_a_record_with_its_phase(tmp_path: Path, fault: str, status: str, error_type: str):
     task = load_tasks(["deliver-csv-summary"])[0]
@@ -602,14 +949,15 @@ def test_a_failing_trial_process_leaves_a_record_with_its_phase(tmp_path: Path, 
     directory = trial_dir(tmp_path, task.id, "treatment", 1)
     assert f"agent-tasks: injected fault {fault}" in _log(directory)
     assert (record.status, record.order, record.error.phase, record.error.type) == (status, 3, fault.split(":")[0], error_type)
-    assert record.thread_id is not None, "the thread was created before the fault"
+    assert (record.thread_id is not None) == (fault != "setup:raise"), "the thread is created after setup"
     assert TrialBundle(directory).record == record
     (grade,) = grade_output(tmp_path)
     assert (grade.triage, grade.passed) == ("blocked", None)
 
 
-def test_a_hung_trial_process_is_killed_and_recorded_as_a_timeout(tmp_path: Path):
+def test_a_hung_trial_process_is_killed_and_recorded_as_a_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     task = load_tasks(["deliver-csv-summary"])[0]
+    _wait_for_log_then(monkeypatch, trial_dir(tmp_path, task.id, "control", 1) / "gateway.log", "injected fault setup:hang")
 
     record = run_trial(_spec(budget={"wall_seconds": 1}), task, "control", 1, order=0, out=tmp_path, planned_fingerprint=None, script=None, kill_grace_seconds=1, extra_env={FAULT_ENV: "setup:hang"})
 
@@ -621,6 +969,48 @@ def test_a_hung_trial_process_is_killed_and_recorded_as_a_timeout(tmp_path: Path
     # The agent never ran, so the trial is excluded instead of counted as a failure.
     (grade,) = grade_output(tmp_path)
     assert (grade.triage, grade.passed) == ("blocked", None) and "harness_timeout" in grade.flags
+
+
+def test_the_cli_reports_an_interrupted_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(trial_module, "run_experiment", interrupted)
+
+    assert cli_main(["run", "smoke", "--out", str(tmp_path / "out")]) == 130
+    assert "interrupted" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX")
+def test_an_interrupted_trial_ends_its_process_group_and_leaves_a_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    task = load_tasks(["deliver-csv-summary"])[0]
+
+    # A real trial process, interrupted in setup: the record keeps the phase.
+    _wait_for_log_then(monkeypatch, trial_dir(tmp_path / "a", task.id, "control", 1) / "gateway.log", "injected fault setup:hang", interrupt=True)
+    with pytest.raises(KeyboardInterrupt):
+        run_trial(_spec(), task, "control", 1, order=0, out=tmp_path / "a", planned_fingerprint=None, script=None, extra_env={FAULT_ENV: "setup:hang"})
+    record = TrialBundle(trial_dir(tmp_path / "a", task.id, "control", 1)).record
+    assert record.status == "harness_error" and record.error is not None and (record.error.phase, record.error.type) == ("setup", "Interrupted")
+
+    # A process that leaves a grandchild and writes no progress: the group ends, the phase defaults to run.
+    child = "import subprocess, sys, time; c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)']); print(f'grandchild {c.pid}', flush=True); time.sleep(600)"
+    monkeypatch.setattr(trial_module, "_module_command", lambda *args: [sys.executable, "-c", child])
+    log = trial_dir(tmp_path / "b", task.id, "control", 1) / "gateway.log"
+    _wait_for_log_then(monkeypatch, log, "grandchild", interrupt=True)
+    with pytest.raises(KeyboardInterrupt):
+        run_trial(_spec(), task, "control", 1, order=0, out=tmp_path / "b", planned_fingerprint=None, script=None)
+    record = TrialBundle(log.parent).record
+    assert record.error is not None and (record.error.phase, record.error.type) == ("run", "Interrupted")
+    grandchild = int(log.read_text(encoding="utf-8").split("grandchild ")[1].split()[0])
+
+    def gone() -> bool:
+        try:
+            os.kill(grandchild, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    _wait_for(gone, f"grandchild {grandchild} to end")
 
 
 def test_an_agent_that_differs_from_the_plan_makes_the_trial_a_harness_error(tmp_path: Path):
