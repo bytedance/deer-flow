@@ -41,6 +41,52 @@ sys.modules["deerflow.subagents.executor"] = _executor_mock
 
 
 @pytest.fixture
+def run_lease_clock(monkeypatch):
+    """Control run lease timestamps without changing SQLite or PostgreSQL server time."""
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from deerflow.persistence.run import sql as run_sql
+    from deerflow.runtime.runs import manager as run_manager
+    from deerflow.runtime.runs.store import memory
+    from deerflow.utils import time as runtime_time
+
+    class ClockType(type):
+        def __instancecheck__(cls, instance):
+            return isinstance(instance, datetime)
+
+    # Preserve ordinary datetimes when serializing rows and binding SQL values.
+    class Clock(datetime, metaclass=ClockType):
+        current = datetime.now(UTC)
+        fromisoformat = staticmethod(datetime.fromisoformat)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.replace(tzinfo=None) if tz is None else cls.current.astimezone(tz)
+
+        @classmethod
+        def track_loop(cls):
+            # Opt in only for deadline tests. Real time keeps ticking so a stalled
+            # worker still times out, even when the test stops advancing the clock.
+            loop = asyncio.get_running_loop()
+            real_time = loop.time
+            start = cls.current
+            monkeypatch.setattr(loop, "time", lambda: real_time() + (cls.current - start).total_seconds())
+
+        @classmethod
+        async def advance_past(cls, deadline):
+            cls.current = deadline + timedelta(milliseconds=50)
+            # Queue behind all timers due at the original deadline.
+            elapsed = asyncio.Event()
+            asyncio.get_running_loop().call_later(0, elapsed.set)
+            await elapsed.wait()
+
+    for module in (run_manager, memory, run_sql, runtime_time):
+        monkeypatch.setattr(module, "datetime", Clock)
+    return Clock
+
+
+@pytest.fixture
 def set_launch_db_time(monkeypatch):
     """Advance the database clock for launch leases independently of the poll timestamp."""
     from datetime import timedelta
