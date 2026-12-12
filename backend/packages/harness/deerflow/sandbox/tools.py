@@ -4213,7 +4213,7 @@ def _batch_str_replace(content: str, edits: list[_StringEdit]) -> tuple[str | No
     return _splice_keeping_line_endings(content, ((start, stop, lines) for start, stop, _, lines in located)), None
 
 
-def _str_replace_tool_sync(
+def str_replace_tool(
     runtime: Runtime,
     path: str,
     old_str: str | None = None,
@@ -4345,7 +4345,7 @@ def _str_replace_validation_message(error: ValidationError) -> str:
 
 
 str_replace_tool = _StrReplaceTool.from_function(
-    _str_replace_tool_sync,
+    str_replace_tool,
     coroutine=_str_replace_tool_async,
     name="str_replace",
     args_schema=_StrReplaceInput,
