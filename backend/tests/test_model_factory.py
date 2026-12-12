@@ -2128,6 +2128,322 @@ def test_api_base_reaches_real_minimax_constructor_as_base_url(monkeypatch):
     assert "api_base" not in (instance.model_kwargs or {})
 
 
+@pytest.mark.parametrize(
+    ("endpoint_kwargs", "expected_base"),
+    [
+        ({"base_url": "https://api.moonshot.cn/v1"}, "https://api.moonshot.cn/v1"),
+        ({"openai_api_base": "https://api.moonshot.cn/v1"}, "https://api.moonshot.cn/v1"),
+        (
+            {"base_url": "https://api.moonshot.cn/v1", "openai_api_base": "https://ignored.example/v1"},
+            "https://api.moonshot.cn/v1",
+        ),
+    ],
+    ids=["base_url", "openai_api_base", "base_url_overrides_openai_api_base"],
+)
+def test_base_url_normalized_to_api_base_for_real_deepseek_wire_request(
+    monkeypatch,
+    endpoint_kwargs,
+    expected_base,
+):
+    """End-to-end wire test: base_url/openai_api_base on PatchedChatDeepSeek must route to that host, not api.deepseek.com."""
+    import json
+
+    import httpx
+    import langsmith
+    from langchain_core.messages import HumanMessage
+
+    monkeypatch.delenv("OPENAI_PROXY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_BASE", raising=False)
+    monkeypatch.delenv("LC_OUTPUT_VERSION", raising=False)
+
+    cfg = _make_app_config(
+        [
+            _make_model_with_extras(
+                "kimi-k3.1-pro",
+                use="deerflow.models.patched_deepseek:PatchedChatDeepSeek",
+                api_key="sk-moonshot-test",
+                temperature=0.7,
+                **endpoint_kwargs,
+            )
+        ]
+    )
+
+    captured: list[tuple[httpx.Request, dict]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured.append((request, json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-kimi-test",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "kimi-k3.1-pro",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            },
+        )
+
+    http_client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        instance = factory_module.create_chat_model(
+            name="kimi-k3.1-pro",
+            app_config=cfg,
+            attach_tracing=False,
+            http_client=http_client,
+        )
+        with langsmith.tracing_context(enabled=False):
+            instance.invoke([HumanMessage(content="hi")])
+    finally:
+        http_client.close()
+
+    assert instance.api_base == expected_base
+    assert len(captured) == 1
+    request, wire = captured[0]
+    assert request.url.host == "api.moonshot.cn"
+    assert request.headers.get("authorization") == "Bearer sk-moonshot-test"
+    assert "temperature" not in wire
+
+
+def test_api_base_wins_over_base_url_for_deepseek_with_warning(monkeypatch, caplog):
+    """When both api_base and base_url are set on PatchedChatDeepSeek, api_base wins and aliases are dropped."""
+    import logging
+
+    from deerflow.models.patched_deepseek import PatchedChatDeepSeek
+
+    cfg = _make_app_config(
+        [
+            _make_model_with_extras(
+                "ds",
+                use="deerflow.models.patched_deepseek:PatchedChatDeepSeek",
+                api_base="https://api.moonshot.cn/v1",
+                base_url="https://wrong.example/v1",
+                openai_api_base="https://also-wrong.example/v1",
+            )
+        ]
+    )
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(PatchedChatDeepSeek, captured))
+
+    with caplog.at_level(logging.WARNING, logger=factory_module.__name__):
+        factory_module.create_chat_model(name="ds")
+
+    assert captured.get("api_base") == "https://api.moonshot.cn/v1"
+    assert "base_url" not in captured
+    assert "openai_api_base" not in captured
+    assert any("api_base" in rec.message for rec in caplog.records)
+
+
+def test_gpt6_on_deepseek_subclass_with_base_url_not_rerouted_to_responses(monkeypatch):
+    """Normalizing base_url -> api_base must not cause _apply_openai_responses_api_default to treat it as official OpenAI."""
+    from deerflow.models.patched_deepseek import PatchedChatDeepSeek
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+
+    cfg = _make_app_config(
+        [
+            _make_model_with_extras(
+                "gpt-6-astra",
+                use="deerflow.models.patched_deepseek:PatchedChatDeepSeek",
+                base_url="https://my-gateway.example/v1",
+            )
+        ]
+    )
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(PatchedChatDeepSeek, captured))
+
+    factory_module.create_chat_model(name="gpt-6-astra")
+
+    assert captured.get("api_base") == "https://my-gateway.example/v1"
+    assert "base_url" not in captured
+    assert "use_responses_api" not in captured
+
+
+def test_caller_base_url_kwarg_overrides_deepseek_config_endpoint(monkeypatch):
+    """Caller-supplied base_url kwarg on PatchedChatDeepSeek must normalize to api_base and override config."""
+    import httpx
+    import langsmith
+    from langchain_core.messages import HumanMessage
+
+    monkeypatch.delenv("OPENAI_PROXY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_BASE", raising=False)
+    monkeypatch.delenv("LC_OUTPUT_VERSION", raising=False)
+
+    cfg = _make_app_config(
+        [
+            _make_model_with_extras(
+                "kimi-k3.1-pro",
+                use="deerflow.models.patched_deepseek:PatchedChatDeepSeek",
+                api_key="sk-config",
+                base_url="https://config-host.example/v1",
+            )
+        ]
+    )
+
+    captured: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-override",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "kimi-k3.1-pro",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            },
+        )
+
+    http_client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        instance = factory_module.create_chat_model(
+            name="kimi-k3.1-pro",
+            app_config=cfg,
+            attach_tracing=False,
+            http_client=http_client,
+            base_url="https://api.moonshot.cn/v1",
+            api_key="sk-caller-secret",
+        )
+        with langsmith.tracing_context(enabled=False):
+            instance.invoke([HumanMessage(content="hi")])
+    finally:
+        http_client.close()
+
+    assert instance.api_base == "https://api.moonshot.cn/v1"
+    assert len(captured) == 1
+    assert captured[0].url.host == "api.moonshot.cn"
+    assert captured[0].headers.get("authorization") == "Bearer sk-caller-secret"
+
+
+def test_empty_base_url_preserves_deepseek_env_fallback(monkeypatch):
+    """An empty base_url string on PatchedChatDeepSeek must not clobber DEEPSEEK_API_BASE fallback."""
+    monkeypatch.setenv("DEEPSEEK_API_BASE", "https://env-gateway.example/v1")
+    monkeypatch.delenv("OPENAI_PROXY", raising=False)
+
+    cfg = _make_app_config(
+        [
+            _make_model_with_extras(
+                "ds-env",
+                use="deerflow.models.patched_deepseek:PatchedChatDeepSeek",
+                api_key="sk-env",
+                base_url="",
+            )
+        ]
+    )
+
+    instance = factory_module.create_chat_model(name="ds-env", app_config=cfg, attach_tracing=False)
+
+    assert instance.api_base == "https://env-gateway.example/v1"
+
+
+def test_null_base_url_in_thinking_template_does_not_enable_responses_on_deepseek(monkeypatch):
+    """A null base_url from when_thinking_disabled must not trigger Responses API injection on PatchedChatDeepSeek."""
+    from deerflow.models.patched_deepseek import PatchedChatDeepSeek
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setenv("DEEPSEEK_API_BASE", "https://env-gateway.example/v1")
+
+    cfg = _make_app_config(
+        [
+            _make_model_with_extras(
+                "gpt-6-astra",
+                use="deerflow.models.patched_deepseek:PatchedChatDeepSeek",
+                when_thinking_disabled={"base_url": None},
+            )
+        ]
+    )
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(PatchedChatDeepSeek, captured))
+
+    factory_module.create_chat_model(name="gpt-6-astra", thinking_enabled=False)
+
+    assert "use_responses_api" not in captured
+    assert "base_url" not in captured
+
+
+@pytest.mark.parametrize("alias_key", ["base_url", "openai_api_base"])
+def test_non_string_deepseek_endpoint_alias_still_fails_validation(monkeypatch, alias_key):
+    """Malformed non-string base_url/openai_api_base must fail Pydantic validation instead of falling back to DEEPSEEK_API_BASE."""
+    from pydantic import ValidationError
+
+    monkeypatch.setenv("DEEPSEEK_API_BASE", "https://env-gateway.example/v1")
+    monkeypatch.delenv("OPENAI_PROXY", raising=False)
+
+    cfg = _make_app_config(
+        [
+            _make_model_with_extras(
+                "ds-malformed",
+                use="deerflow.models.patched_deepseek:PatchedChatDeepSeek",
+                api_key="sk-env",
+                **{alias_key: ["https://bad-list.example/v1"]},
+            )
+        ]
+    )
+
+    with pytest.raises(ValidationError):
+        factory_module.create_chat_model(name="ds-malformed", app_config=cfg, attach_tracing=False)
+
+
+def test_caller_api_base_kwarg_prevents_gpt6_responses_default_on_chat_openai(monkeypatch):
+    """Caller-supplied api_base on a GPT-6 ChatOpenAI profile must suppress Responses API default injection."""
+    from langchain_openai import ChatOpenAI
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+
+    cfg = _make_app_config(
+        [
+            _make_model_with_extras(
+                "gpt-6-astra",
+                use="langchain_openai:ChatOpenAI",
+                api_key="sk-test",
+            )
+        ]
+    )
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
+
+    factory_module.create_chat_model(
+        name="gpt-6-astra",
+        api_base="https://custom-gateway.example/v1",
+    )
+
+    assert captured.get("base_url") == "https://custom-gateway.example/v1"
+    assert "api_base" not in captured
+    assert "use_responses_api" not in captured
+    assert "output_version" not in captured
+
+
+def test_caller_use_responses_api_false_prevents_gpt6_output_version_injection(monkeypatch):
+    """Caller-supplied use_responses_api=False on a GPT-6 ChatOpenAI profile must not inject output_version."""
+    from langchain_openai import ChatOpenAI
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+
+    cfg = _make_app_config(
+        [
+            _make_model_with_extras(
+                "gpt-6-astra",
+                use="langchain_openai:ChatOpenAI",
+                api_key="sk-test",
+            )
+        ]
+    )
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
+
+    factory_module.create_chat_model(
+        name="gpt-6-astra",
+        use_responses_api=False,
+    )
+
+    assert captured.get("use_responses_api") is False
+    assert "output_version" not in captured
+
+
 # ---------------------------------------------------------------------------
 # Per-agent model_overrides (issue #4336)
 # ---------------------------------------------------------------------------
