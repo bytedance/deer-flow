@@ -127,7 +127,7 @@ def trim_messages_to_budget(messages: list[Any], *, target_tokens: int, digest_t
     head = list(messages[:head_end])
     protected = list(messages[tail_start:])
     protected_tokens = count_tokens_approximately(head) + count_tokens_approximately(protected)
-    if protected_tokens >= target_tokens:
+    if protected_tokens > target_tokens:
         return None
 
     history = list(messages[head_end:tail_start])
