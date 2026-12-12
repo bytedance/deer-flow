@@ -1,10 +1,26 @@
-"""Native generateContent compatibility for Gemini 3.8 Flash."""
+"""Native generateContent compatibility for Gemini."""
 
+from collections.abc import Sequence
 from typing import Any
 
-from google.genai.types import Content
+from google.genai.types import Content, FunctionDeclaration, Tool
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
+
+from deerflow.sandbox.tools import str_replace_tool
+
+
+def _str_replace_declaration() -> Tool:
+    # The provider's OpenAPI Schema conversion drops the argument alternatives.
+    return Tool(
+        function_declarations=[
+            FunctionDeclaration(
+                name=str_replace_tool.name,
+                description=str_replace_tool.description,
+                parameters_json_schema=str_replace_tool.tool_call_schema.model_json_schema(),
+            ),
+        ],
+    )
 
 
 def _restore_tool_call_ids(messages: list[BaseMessage], contents: list[Content]) -> None:
@@ -32,7 +48,23 @@ def _restore_tool_call_ids(messages: list[BaseMessage], contents: list[Content])
                 response.name = result_names[call_id]
 
 
-class Gemini38FlashChatModel(ChatGoogleGenerativeAI):
+class GeminiChatModel(ChatGoogleGenerativeAI):
+    def bind_tools(self, tools: Sequence[Any], tool_config=None, *, tool_choice=None, **kwargs: Any):
+        if all(tool is not str_replace_tool for tool in tools):
+            return super().bind_tools(tools, tool_config, tool_choice=tool_choice, **kwargs)
+
+        other_tools = [tool for tool in tools if tool is not str_replace_tool]
+        binding = super().bind_tools(other_tools, tool_config, tool_choice=tool_choice, **kwargs)
+        # Bind the native Tool object after LangChain formats the other tools.
+        return binding.bind(tools=[*binding.kwargs["tools"], _str_replace_declaration()])
+
+    def _format_tools(self, tools=None, functions=None):
+        if tools and any(tool is str_replace_tool for tool in tools):
+            tools = [_str_replace_declaration() if tool is str_replace_tool else tool for tool in tools]
+        return super()._format_tools(tools, functions)
+
+
+class Gemini38FlashChatModel(GeminiChatModel):
     def _prepare_request(self, messages: list[BaseMessage], **kwargs: Any) -> dict[str, Any]:
         request = super()._prepare_request(messages, **kwargs)
         config = request["config"]

@@ -167,7 +167,7 @@ def classify_tool_error(content: str) -> ErrorSignature | None:
 
 def verify_content_syntax(file_path: str, content: str) -> str | None:
     """Validate content syntax for known formats. Returns error message if invalid."""
-    if not file_path:
+    if not file_path or not content:
         return None
 
     if file_path.endswith(".py"):
@@ -288,7 +288,7 @@ class HarnessGuardMiddleware(AgentMiddleware):
         if path is None:
             yield batch
             return
-        check = partial(self._check_spliced_syntax, request, path)
+        check = partial(self._check_spliced_syntax, request, path, reject_empty_json=True)
         token = _BATCH_SYNTAX_CHECK.set((getattr(request.runtime, "tool_call_id", None), path, check))
         try:
             yield batch
@@ -313,10 +313,13 @@ class HarnessGuardMiddleware(AgentMiddleware):
                 pass
         return None
 
-    def _check_spliced_syntax(self, request: ToolCallRequest, file_path: str, current: str, spliced: str) -> ToolMessage | None:
+    def _check_spliced_syntax(self, request: ToolCallRequest, file_path: str, current: str, spliced: str, *, reject_empty_json: bool = False) -> ToolMessage | None:
         if verify_content_syntax(file_path, current) is not None:
             return None
-        err = verify_content_syntax(file_path, spliced)
+        if reject_empty_json and not spliced and file_path.endswith(".json"):
+            err = "Invalid JSON format: empty document"
+        else:
+            err = verify_content_syntax(file_path, spliced)
         if err:
             tool_name = str(request.tool_call.get("name") or "")
             tool_call_id = str(request.tool_call.get("id") or "missing-id")
