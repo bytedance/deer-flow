@@ -785,6 +785,33 @@ def test_find_runs_sorts_missing_null_and_non_numeric_eval_ids_after_numeric(
     ]
 
 
+def test_find_runs_sorts_finite_floats_numerically_and_non_finite_as_strings(
+    tmp_path, review_script
+):
+    for name, eval_id in [
+        ("two", 2),
+        ("fraction", 1.5),
+        ("one", 1),
+        ("nan", float("nan")),
+        ("positive-infinity", float("inf")),
+        ("negative-infinity", float("-inf")),
+        ("text", "alpha"),
+    ]:
+        _write_viewer_run(tmp_path, name, eval_metadata={"eval_id": eval_id})
+
+    runs = review_script["find_runs"](tmp_path)
+
+    assert [run["id"] for run in runs] == [
+        "one",
+        "fraction",
+        "two",
+        "negative-infinity",
+        "text",
+        "positive-infinity",
+        "nan",
+    ]
+
+
 def test_generate_review_static_handles_missing_eval_id_with_numeric_evals(tmp_path):
     _write_viewer_run(
         tmp_path, "eval-1", eval_metadata={"eval_id": 1, "prompt": "numbered"}
