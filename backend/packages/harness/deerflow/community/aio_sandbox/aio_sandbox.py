@@ -25,7 +25,7 @@ from deerflow.sandbox.command_scope import (
 )
 from deerflow.sandbox.download import DEFAULT_DOWNLOAD_LIMIT as _MAX_DOWNLOAD_SIZE
 from deerflow.sandbox.download import download_limit, read_download_stream
-from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError, SandboxSharedReadLimitError
 from deerflow.sandbox.read_failure import ReadFailureText
 from deerflow.sandbox.read_file_contract import slice_file_lines
 from deerflow.sandbox.recovery import SandboxFailureEvidence
@@ -1482,7 +1482,7 @@ class AioSandbox(Sandbox):
                 # error makes the read-before-write gate block writes to this
                 # file. An "Error: ..." string is treated as uninspectable and
                 # fails open, so a write could replace the file unread.
-                raise OSError(errno.EFBIG, f"File is larger than {_MAX_DOWNLOAD_SIZE // (1024 * 1024)} MB; read part of it with bash (head, tail or sed -n)", path) from None
+                raise SandboxSharedReadLimitError(errno.EFBIG, f"File is larger than {_MAX_DOWNLOAD_SIZE // (1024 * 1024)} MB; read part of it with bash (head, tail or sed -n)", path) from None
             logger.error(f"Failed to read file in sandbox: {e}")
             return ReadFailureText(f"Error: {e}")
         except Exception as e:
