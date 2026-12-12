@@ -15,7 +15,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from .bundle import REPORT_MD_FILE
+from .bundle import REPORT_MD_FILE, stray_trial_directories
 from .spec import ExperimentSpec, TaskSpec, load_experiment, load_tasks, resolve_experiment
 
 
@@ -53,6 +53,8 @@ def _grade(args: argparse.Namespace) -> int:
     from .checks import grade_output
 
     grades = grade_output(args.out)
+    for stray in stray_trial_directories(args.out):
+        print(f"ignored {stray}: not a trial directory (trials/<task>/<arm>/<repetition>)", file=sys.stderr)
     counts: dict[str, int] = {}
     for grade in grades:
         counts[grade.triage] = counts.get(grade.triage, 0) + 1

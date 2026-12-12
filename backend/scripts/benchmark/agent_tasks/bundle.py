@@ -104,6 +104,8 @@ class TrialRecord(_Record):
     thread_id: str | None = None
     run_ids: list[str] = Field(default_factory=list)
     interaction: Literal["interactive", "autonomous"]
+    # The model this trial's config selects, as the config writes it: a name
+    # given as ``$NAME`` is recorded as that reference, never as its value.
     model_name: str
     # The fingerprint of the lead agent as this trial's run assembled it. ``run``
     # compares it with what ``plan`` assembled for the same arm and task, and
@@ -402,14 +404,37 @@ class TrialBundle:
         return self.directory / GATEWAY_LOG_FILE
 
 
-def iter_trials(out: Path) -> Iterator[TrialBundle]:
-    """Every trial that has a ``trial.json``, ordered by task, arm, repetition."""
+def repetition_of(name: str) -> int | None:
+    """The repetition a trial directory is named for, or ``None`` for any other name.
+
+    The runner names the directory with the plain decimal number, so ``01``,
+    ``+1`` and ``1.bak`` name no trial.
+    """
+    return int(name) if name.isascii() and name.isdigit() and not name.startswith("0") else None
+
+
+def _record_directories(out: Path) -> list[Path]:
     root = out / "trials"
-    if not root.is_dir():
-        return
-    found = [path.parent for path in root.glob(f"*/*/*/{TRIAL_FILE}")]
-    for directory in sorted(found, key=lambda item: (item.parent.parent.name, item.parent.name, int(item.name))):
+    return [path.parent for path in root.glob(f"*/*/*/{TRIAL_FILE}")] if root.is_dir() else []
+
+
+def iter_trials(out: Path) -> Iterator[TrialBundle]:
+    """Every trial directory that has a ``trial.json``, ordered by task, arm, repetition.
+
+    A directory that is not named for a repetition is not a trial directory,
+    whatever it holds: a copy someone left beside a trial must not be graded as
+    a second trial, and must not stop the grading of the others.
+    ``stray_trial_directories`` lists those.
+    """
+    found = [(directory, repetition_of(directory.name)) for directory in _record_directories(out)]
+    trials = [(directory.parent.parent.name, directory.parent.name, rep, directory) for directory, rep in found if rep is not None]
+    for _, _, _, directory in sorted(trials):
         yield TrialBundle(directory)
+
+
+def stray_trial_directories(out: Path) -> list[Path]:
+    """Directories below ``trials/`` that hold a ``trial.json`` and are not named for a repetition."""
+    return sorted(directory for directory in _record_directories(out) if repetition_of(directory.name) is None)
 
 
 def read_grades(out: Path) -> list[GradeRecord]:

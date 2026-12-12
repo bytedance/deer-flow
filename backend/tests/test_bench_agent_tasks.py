@@ -27,6 +27,7 @@ from scripts.benchmark.agent_tasks.bundle import (
     read_experiment,
     read_grades,
     read_json,
+    stray_trial_directories,
     trial_dir,
     user_data_path,
     write_json,
@@ -322,6 +323,21 @@ def test_a_plan_that_cannot_be_read_is_an_error_and_a_missing_one_is_not(tmp_pat
     (tmp_path / EXPERIMENT_FILE).write_text("{", encoding="utf-8")
     with pytest.raises(ValueError, match="not an experiment record this version can read"):
         read_experiment(tmp_path)
+
+
+def test_a_directory_that_is_not_named_for_a_repetition_is_not_a_trial(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    first = synthetic.write_trial(tmp_path, task_id="deliver-csv-summary", arm="control", rep=1, status="harness_error", error=TrialError(phase="setup", type="RuntimeError", message="x"))
+    # Copies someone left beside the trial: a backup, a zero-padded name, a signed one.
+    for name in ("1.bak", "01", "+1", "0"):
+        shutil.copytree(first, first.parent / name)
+
+    assert [bundle.directory.name for bundle in iter_trials(tmp_path)] == ["1"]
+    assert [path.name for path in stray_trial_directories(tmp_path)] == ["+1", "0", "01", "1.bak"]
+    # Grading goes on with the one trial, and the command names what it left out.
+    assert cli.main(["grade", str(tmp_path)]) == 0
+    captured = capsys.readouterr()
+    assert "1 trials graded: 1 blocked" in captured.out
+    assert captured.err.count("not a trial directory") == 4 and str(first.parent / "1.bak") in captured.err
 
 
 def test_a_trial_bundle_gives_the_manifest_written_at_collection(tmp_path: Path):

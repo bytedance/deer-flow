@@ -29,6 +29,7 @@ from scripts.benchmark.agent_tasks import scripted_model
 from scripts.benchmark.agent_tasks import trial as trial_module
 from scripts.benchmark.agent_tasks.bundle import (
     ARM_FILE,
+    EVENTS_FILE,
     EXPERIMENT_FILE,
     STATE_FILE,
     USER_DATA_MANIFEST_FILE,
@@ -39,6 +40,7 @@ from scripts.benchmark.agent_tasks.bundle import (
     iter_trials,
     read_json,
     trial_dir,
+    user_data_manifest,
     user_data_path,
 )
 from scripts.benchmark.agent_tasks.checks import grade_output
@@ -1007,7 +1009,14 @@ def test_a_referenced_value_the_trial_process_prints_is_redacted_from_every_file
         f"record = json.loads(open({str(template)!r}).read())\n"
         "record['error'] = {'phase': 'run', 'type': 'ConnectError', 'message': 'cannot reach ' + value}\n"
         "open('../trial.json', 'w').write(json.dumps(record))\n"
-        "open('db/store.bin', 'wb').write(b'\\xff\\x00' + value.encode())\n",
+        "open('db/store.bin', 'wb').write(b'\\xff\\x00' + value.encode())\n"
+        # A file the agent wrote, and the manifest collection wrote for it.
+        "import hashlib\n"
+        "note = ('see ' + value + '\\r\\n').encode()\n"
+        "os.makedirs('../user-data/outputs')\n"
+        "open('../user-data/outputs/note.txt', 'wb').write(note)\n"
+        "manifest = {'files': [{'path': 'outputs/note.txt', 'bytes': len(note), 'sha256': hashlib.sha256(note).hexdigest()}]}\n"
+        "open('../user-data.manifest.json', 'w').write(json.dumps(manifest))\n",
     )
 
     result = run_trial(spec, task, "control", 1, order=0, out=tmp_path / "out", planned_fingerprint=None, script=None)
@@ -1016,6 +1025,11 @@ def test_a_referenced_value_the_trial_process_prints_is_redacted_from_every_file
     assert result.error is not None and result.error.message == "cannot reach $AGENT_TASKS_CANARY_BASE"
     assert "connection error to $AGENT_TASKS_CANARY_BASE" in _log(directory)
     assert not (directory / trial_module.HOME_DIR / "db" / "store.bin").exists() and "removed home/db/store.bin" in _log(directory)
+    # The agent's file is redacted byte for byte around the value, and the
+    # manifest describes the file that is there, which is what the grader checks.
+    bundle = TrialBundle(directory)
+    assert (bundle.user_data / "outputs" / "note.txt").read_bytes() == b"see $AGENT_TASKS_CANARY_BASE\r\n"
+    assert bundle.manifest == user_data_manifest(bundle.user_data)
     assert "proxy $HTTPS_PROXY refused; credentials $HTTPS_PROXY_USER_INFO password $HTTPS_PROXY_PASSWORD" in _log(directory)
     assert [path for path in (tmp_path / "out").rglob("*") if path.is_file() and (b"CANARY-LOG" in path.read_bytes() or b"CANARY-PROXY" in path.read_bytes())] == []
 
@@ -1254,6 +1268,26 @@ def test_scripted_experiment_runs_both_arms_through_the_gateway_and_writes_the_c
     assert all(grade.grader_digest == experiment.tasks[grade.task_id].grader and "grader_changed" not in grade.flags for grade in grades.values())
     assert (paired["planned_pairs"], paired["pairs_with_trials"]) == (2, 2)
     assert not [caveat for caveat in report["caveats"] if "planned" in caveat or "grader" in caveat]
+    # A real run's records agree with its events, so every included pair has
+    # its cost, every row is a planned one, and neither arm lost a trial.
+    assert all(grade.metrics.usage_complete and "usage_incomplete" not in grade.flags for grade in grades.values())
+    assert (paired["cost_pairs"], paired["cost_excluded_pairs"], report["unexpected_rows"]) == (2, 0, [])
+    assert {arm: lost["total"] for arm, lost in paired["excluded_trials_by_arm"].items()} == {"control": 0, "treatment": 0}
+
+    # What the grader requires of a run is what the runner collects. Take the
+    # delivery receipt out of one real trial: it is no longer scored, its pair
+    # is excluded, and the report says that the arms lost different numbers.
+    damaged = tmp_path / "damaged"
+    shutil.copytree(out, damaged)
+    events_file = trial_dir(damaged, "deliver-csv-summary", "control", 1) / EVENTS_FILE
+    kept = [line for line in events_file.read_text(encoding="utf-8").splitlines() if json.loads(line)["event_type"] != "run.delivery"]
+    events_file.write_text("\n".join(kept) + "\n", encoding="utf-8", newline="\n")
+    regraded = {(grade.task_id, grade.arm): grade for grade in grade_output(damaged, tasks_dir=tmp_path / "tasks")}
+    assert regraded["deliver-csv-summary", "control"].triage == "blocked" and {"incomplete_evidence", "missing_delivery_receipt"} <= set(regraded["deliver-csv-summary", "control"].flags)
+    assert {key: grade.triage for key, grade in regraded.items() if key != ("deliver-csv-summary", "control")} == {key: "behavior" for key in grades if key != ("deliver-csv-summary", "control")}
+    uneven = build_report(damaged)
+    assert (uneven["paired"]["pairs"], uneven["paired"]["excluded_trials_by_arm"]["control"]["total"], uneven["paired"]["excluded_trials_by_arm"]["treatment"]["total"]) == (1, 1, 0)
+    assert [caveat for caveat in uneven["caveats"] if "Uneven trial exclusion" in caveat]
 
     # A run that stopped after the first task: the second pair is planned and
     # has no trial, and the report says so instead of shrinking its scope.
@@ -1323,6 +1357,15 @@ def test_a_provider_failure_on_a_real_gateway_ends_the_run_in_error_with_the_fal
     # The grader reads the same marker: the provider's failure is not the agent's.
     (grade,) = grade_output(tmp_path / "out", tasks_dir=tmp_path / "tasks")
     assert (grade.triage, grade.passed) == ("blocked", None) and {"provider_error", "server_error"} <= set(grade.flags)
+    # The state is evidence for its own thread only. The real state names the
+    # thread in the paths of its thread data; with another thread's paths it is
+    # not read, and the failure cannot be attributed.
+    state = read_json(bundle.directory / STATE_FILE)
+    assert all(f"/threads/{record.thread_id}/user-data/" in path for path in state["values"]["thread_data"].values())
+    foreign = json.loads(json.dumps(state).replace(record.thread_id, "00000000-0000-4000-8000-000000000000"))
+    (bundle.directory / STATE_FILE).write_text(json.dumps(foreign), encoding="utf-8", newline="\n")
+    (grade,) = grade_output(tmp_path / "out", tasks_dir=tmp_path / "tasks")
+    assert (grade.triage, grade.passed) == ("blocked", None) and {"incomplete_evidence", "state_thread_mismatch"} <= set(grade.flags)
     # The events alone carry no status. Without the collected state the failure
     # cannot be attributed, so it is still kept out of the pass rate.
     (bundle.directory / STATE_FILE).unlink()
