@@ -12,7 +12,7 @@ import {
   LoaderCircleIcon,
   RotateCcwIcon,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -290,6 +290,19 @@ function BatchItems({
     polling: workerRunning,
   });
   const retry = useRetrySubagentBatchItem(threadId, batch.id);
+  const nextPageInFlight = useRef(false);
+
+  async function loadNextPage() {
+    // A second click can arrive before the query observer disables the button.
+    if (nextPageInFlight.current) return;
+    nextPageInFlight.current = true;
+    try {
+      await query.fetchNextPage();
+    } finally {
+      nextPageInFlight.current = false;
+    }
+  }
+
   if (query.isLoading) {
     return (
       <div className="text-muted-foreground mt-3 border-t pt-3 text-xs">
@@ -297,7 +310,7 @@ function BatchItems({
       </div>
     );
   }
-  if (query.isError) {
+  if (query.isError && !query.data) {
     return (
       <div className="text-destructive mt-3 border-t pt-3 text-xs">
         {t.subagentBatches.itemsFailed}: {query.error.message}
@@ -318,6 +331,11 @@ function BatchItems({
           onRetry={() => retry.mutate(item.id)}
         />
       ))}
+      {query.isError && (
+        <p role="alert" className="text-destructive text-sm">
+          {t.subagentBatches.itemsFailed}: {query.error.message}
+        </p>
+      )}
       {query.hasNextPage && (
         <Button
           type="button"
@@ -325,7 +343,7 @@ function BatchItems({
           variant="outline"
           className="w-full"
           disabled={query.isFetchingNextPage}
-          onClick={() => void query.fetchNextPage()}
+          onClick={() => void loadNextPage()}
         >
           {query.isFetchingNextPage && (
             <LoaderCircleIcon className="animate-spin" />
