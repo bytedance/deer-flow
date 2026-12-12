@@ -99,7 +99,9 @@ class TrialRecord(_Record):
     run_ids: list[str] = Field(default_factory=list)
     interaction: Literal["interactive", "autonomous"]
     model_name: str
-    # Equals the ``fingerprint`` in the arm's ``arm.json``.
+    # The fingerprint of the lead agent as this trial's run assembled it. ``run``
+    # compares it with what ``plan`` assembled for the same arm and task, and
+    # the two arms of a pair must differ in it.
     assembly_fingerprint: str | None = None
     budget: Budget
     started_at: str
@@ -108,7 +110,11 @@ class TrialRecord(_Record):
 
 
 class ArmRecord(_Record):
-    """The agent that one arm assembled, built offline before any model call."""
+    """The lead agent one arm assembles, taken from a run that is stopped
+    before its first model call. It is the assembly for the experiment's first
+    task; a task whose own config patch changes the assembly is listed per task
+    in ``by_task.json`` beside this record.
+    """
 
     arm: str
     config_patch: dict[str, Any]
