@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import importlib
 import importlib.util
@@ -6617,7 +6618,7 @@ def test_append_binary_preimage_through_real_filesystem(monkeypatch):
 def test_read_file_raises_on_non_utf8_bytes():
     # read_file used to fetch the text format (httpx r.text, errors="replace")
     # and hand U+FFFD to the model as a successful read; str_replace then wrote
-    # it back. Both the full and the ranged read must request bytes and raise.
+    # it back. Both the full and the ranged read must stream bytes and raise.
     files = FakeFilesAPI(store={"/home/user/outputs/report.bin": b"binary\xff\xfepayload"})
     sb = _make_sandbox(FakeClient(files=files))
 
@@ -6625,13 +6626,28 @@ def test_read_file_raises_on_non_utf8_bytes():
         with pytest.raises(UnicodeDecodeError):
             sb.read_file("/mnt/user-data/outputs/report.bin", **kwargs)
 
-    assert all(call == ("/home/user/outputs/report.bin", "bytes") for call in files.read_calls)
+    assert all(call == ("/home/user/outputs/report.bin", "stream") for call in files.read_calls)
+    assert files.streams and all(stream.closed for stream in files.streams)
 
 
 def test_read_file_non_utf8_through_real_filesystem(monkeypatch):
     # Put the double below the SDK, as the append pre-image test above does:
-    # the real Filesystem must return raw bytes for format="bytes", and the
+    # the real Filesystem must return the raw bytes it streams, and the
     # adapter must reject them instead of decoding with U+FFFD.
+    import httpx
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["path"] == "/home/user/workspace/report.bin"
+        return httpx.Response(200, content=b"binary\xff\xfepayload")
+
+    files, http = _real_filesystem(monkeypatch, handle)
+    with http:
+        with pytest.raises(UnicodeDecodeError):
+            _make_sandbox(FakeClient(files=files)).read_file("/mnt/user-data/workspace/report.bin")  # type: ignore[arg-type]
+
+
+def _real_filesystem(monkeypatch, handle):
+    """Build the SDK's sync Filesystem over an httpx mock transport."""
     import inspect
 
     import httpx
@@ -6639,21 +6655,62 @@ def test_read_file_non_utf8_through_real_filesystem(monkeypatch):
     from e2b.sandbox_sync.filesystem.filesystem import Filesystem
     from packaging.version import Version
 
-    def handle(request: httpx.Request) -> httpx.Response:
-        assert request.url.params["path"] == "/home/user/workspace/report.bin"
-        return httpx.Response(200, content=b"binary\xff\xfepayload")
-
     config = ConnectionConfig(api_key="test", domain="e2b.app", validate_api_key=False)
-    takes_envd_api = "envd_api" in inspect.signature(Filesystem.__init__).parameters
-    with httpx.Client(base_url="https://sandbox.invalid", transport=httpx.MockTransport(handle)) as http:
-        if takes_envd_api:
-            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config, http)
-            files._envd_api_download = http
-        else:
-            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config)
-            monkeypatch.setattr(files, "_create_envd_api", lambda: http)
-        with pytest.raises(UnicodeDecodeError):
-            _make_sandbox(FakeClient(files=files)).read_file("/mnt/user-data/workspace/report.bin")  # type: ignore[arg-type]
+    http = httpx.Client(base_url="https://sandbox.invalid", transport=httpx.MockTransport(handle))
+    if "envd_api" in inspect.signature(Filesystem.__init__).parameters:
+        files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config, http)
+        files._envd_api_download = http
+    else:
+        files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config)
+        monkeypatch.setattr(files, "_create_envd_api", lambda: http)
+    return files, http
+
+
+def test_read_file_stops_a_huge_file_at_the_cap_through_real_filesystem(monkeypatch):
+    # A sparse file can claim gigabytes; envd streams it as a regular file.
+    # format="bytes" buffered the whole body before any check, so the read must
+    # stream and stop one chunk past the cap instead.
+    import httpx
+
+    from deerflow.community.e2b_sandbox import e2b_sandbox as e2b_sb_mod
+
+    chunk = b"\0" * (1024 * 1024)
+    cap = 4 * len(chunk)
+    monkeypatch.setattr(e2b_sb_mod, "_MAX_READ_FILE_SIZE", cap)
+    sent: list[int] = []
+
+    def body():
+        for _ in range(64):
+            sent.append(len(chunk))
+            yield chunk
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["path"] == "/home/user/workspace/sparse.log"
+        return httpx.Response(200, content=body())
+
+    files, http = _real_filesystem(monkeypatch, handle)
+    with http:
+        with pytest.raises(OSError, match="read part of it with bash") as excinfo:
+            _make_sandbox(FakeClient(files=files)).read_file("/mnt/user-data/workspace/sparse.log")  # type: ignore[arg-type]
+
+    assert excinfo.value.errno == errno.EFBIG
+    assert sum(sent) <= cap + 2 * len(chunk), f"read {sum(sent)} bytes for a {cap}-byte cap"
+
+
+def test_read_file_raises_efbig_past_the_cap_and_closes_the_stream(monkeypatch):
+    from deerflow.community.e2b_sandbox import e2b_sandbox as e2b_sb_mod
+
+    monkeypatch.setattr(e2b_sb_mod, "_MAX_READ_FILE_SIZE", 8)
+    files = FakeFilesAPI(store={"/home/user/workspace/big.log": b"x" * 9}, stream_chunk_size=4)
+    sb = _make_sandbox(FakeClient(files=files))
+
+    with pytest.raises(OSError, match="read part of it with bash") as excinfo:
+        sb.read_file("/mnt/user-data/workspace/big.log")
+    assert excinfo.value.errno == errno.EFBIG
+    assert files.streams[-1].closed
+
+    files.store["/home/user/workspace/big.log"] = b"x" * 8
+    assert sb.read_file("/mnt/user-data/workspace/big.log") == "x" * 8
 
 
 # ── Remote grep/glob failure contract against a real POSIX sh (#5376) ─────────
