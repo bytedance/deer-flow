@@ -688,6 +688,80 @@ def test_provisioner_create_reports_the_success_status_code(monkeypatch, payload
     assert "HTTP 202" in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    "sandbox_url",
+    [
+        "http://k3s:not-a-port",
+        "http://k3s:99999",
+        "http://k3s:0",
+        "http:///missing-host",
+        "ftp://k3s:31001",
+        "k3s:31001",
+        "http://host name:31001",
+        "http://k3s:31001/v1\nsandbox",
+        "http://999.1.1.1:31001",
+        "http://xn--a:31001",
+        "http://\U0001f600:31001",
+        "http://k3s:31001/\ud800",
+        "http://%zz:31001",
+        "http://.host:31001",
+        "http://k3s..:31001",
+        "http://a..b:31001",
+        "http://" + "a" * 64 + ":31001",
+        "http://a%2e%2eb:31001",
+    ],
+)
+def test_provisioner_create_rejects_invalid_sandbox_url(monkeypatch, sandbox_url):
+    """An invalid base URL would raise in the readiness probe outside the rollback contract."""
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda _user_id: False)
+    monkeypatch.setattr(requests, "post", lambda *_args, **_kwargs: _StubResponse(payload={"sandbox_url": sandbox_url, "token": "raw-provisioner-body"}))
+
+    with pytest.raises(SandboxCreationError) as excinfo:
+        backend._provisioner_create("thread-1", "abc123")
+
+    assert excinfo.value.info.sandbox_id == "abc123"
+    assert excinfo.value.info.sandbox_url == ""
+    assert "invalid sandbox_url" in str(excinfo.value)
+    assert "raw-provisioner-body" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "sandbox_url",
+    [
+        "http://sandbox",
+        "https://sandbox.example:443",
+        "http://[::1]:31001",
+        "http://k3s.:31001",
+        "HTTP://K3S:31001",
+        "http://user:pass@k3s:31001",
+        "http://host_name:31001",
+    ],
+)
+def test_provisioner_create_accepts_usable_sandbox_url(monkeypatch, sandbox_url):
+    """The stricter host checks must not reject URLs both readiness clients accept."""
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda _user_id: False)
+    monkeypatch.setattr(requests, "post", lambda *_args, **_kwargs: _StubResponse(payload={"sandbox_url": sandbox_url}))
+
+    info = backend._provisioner_create("thread-1", "abc123")
+
+    assert info.sandbox_url == sandbox_url
+
+
+@pytest.mark.parametrize("status_code", [302, 304])
+def test_provisioner_create_rejects_unconfirmed_status(monkeypatch, status_code):
+    """raise_for_status() accepts 3xx; only a confirmed 2xx may trigger rollback."""
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda _user_id: False)
+    monkeypatch.setattr(requests, "post", lambda *_args, **_kwargs: _StubResponse(status_code=status_code, payload={"sandbox_url": "http://k3s:31001"}))
+
+    with pytest.raises(RuntimeError, match=f"HTTP {status_code}") as excinfo:
+        backend._provisioner_create("thread-1", "abc123")
+
+    assert not isinstance(excinfo.value, SandboxCreationError)
+
+
 @pytest.mark.parametrize("reported", [None, False, True])
 def test_broker_create_requires_attested_mode(monkeypatch, reported):
     backend = RemoteSandboxBackend("http://provisioner:8002")

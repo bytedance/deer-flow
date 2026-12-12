@@ -17,13 +17,16 @@ Architecture:
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import posixpath
 import re
 import time
 from collections.abc import Mapping
 from pathlib import PurePosixPath
+from urllib.parse import unquote, urlsplit
 
+import httpx
 import requests
 
 from deerflow.community.provider_credentials import REDACTION_MARKER, redact_secret
@@ -75,6 +78,64 @@ PROVISIONER_OWNED_ENVIRONMENT_KEYS = frozenset({"AIO_BASH_MAX_SESSIONS", "MAX_SH
 _PROVISIONER_ENVIRONMENT_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _PROVISIONER_MAX_ENVIRONMENT_ENTRIES = 32
 _PROVISIONER_MAX_ENVIRONMENT_VALUE_CHARS = 1024
+
+
+def _is_usable_sandbox_url(url: str) -> bool:
+    """Whether *url* can serve as a sandbox base URL.
+
+    The readiness probes build requests/httpx clients from this value. A URL
+    that ``urlsplit`` accepts is not enough: an out-of-range or non-numeric
+    port, a missing host, an embedded space, an invalid IPv4 literal, a host
+    that fails IDNA encoding, an empty or over-long host label, a lone
+    surrogate, or an over-long URL makes those clients raise while constructing
+    the probe, after a create failure has already left the fenced rollback path.
+    A port of 0 is syntactically valid but not a reachable destination, so it is
+    rejected too.
+
+    The final checks build the same request each readiness client would build.
+    ``httpx.InvalidURL`` and ``idna.IDNAError`` are not ``httpx.RequestError``,
+    so the async poll would let them escape instead of returning ``False``.
+    """
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port  # Validates the digits and the 0-65535 range.
+    except ValueError:
+        return False
+    hostname = parsed.hostname
+    if parsed.scheme not in ("http", "https") or not hostname:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in hostname):
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        return False
+    if port == 0:
+        return False
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        try:
+            # urllib3 validates the host labels with the "idna" codec only when
+            # it opens the connection, after requests' prepare step. Empty or
+            # over-long labels raise LocationParseError there, which is not a
+            # RequestException and would escape the sync readiness loop.
+            # Percent-encoded dots are decoded first so they cannot hide an
+            # empty label from the check.
+            unquote(hostname).encode("idna")
+        except UnicodeError:
+            return False
+    probe_url = f"{url}/v1/sandbox"
+    try:
+        httpx.Request("GET", probe_url)
+    except (httpx.InvalidURL, UnicodeError, ValueError):
+        return False
+    try:
+        # The sync probe uses requests, whose host parsing is stricter for
+        # some forms (for example a leading-dot label). Reject those here
+        # rather than stall the readiness budget on an unusable URL.
+        requests.Request("GET", probe_url).prepare()
+    except (requests.RequestException, UnicodeError, ValueError):
+        return False
+    return True
 
 
 def operator_provisioner_environment(environment: Mapping[str, str] | None) -> dict[str, str]:
@@ -496,7 +557,13 @@ class RemoteSandboxBackend(SandboxBackend):
                 timeout=30,
             )
             resp.raise_for_status()
-            # A successful response means the provisioner may already have
+            # raise_for_status() accepts 1xx/3xx. A final response that is not
+            # a confirmed 2xx means the provisioner may not have created the
+            # Pod, so it stays on the ordinary failure path with no rollback.
+            if not 200 <= resp.status_code < 300:
+                logger.error(f"Provisioner create returned unconfirmed HTTP {resp.status_code} for {sandbox_id}")
+                raise RuntimeError(f"Provisioner create returned unconfirmed HTTP {resp.status_code} for sandbox {sandbox_id}")
+            # A confirmed 2xx response means the provisioner may already have
             # created the Pod. If the body is read completely but its JSON or
             # shape is unusable, roll back through SandboxCreationError
             # (ownership-fenced cleanup by sandbox_id) instead of letting it
@@ -525,6 +592,11 @@ class RemoteSandboxBackend(SandboxBackend):
             if not isinstance(sandbox_url, str) or not sandbox_url or sandbox_url != sandbox_url.strip():
                 raise SandboxCreationError(
                     f"Provisioner returned HTTP {resp.status_code} for sandbox {sandbox_id} without a usable sandbox_url",
+                    info=SandboxInfo(sandbox_id, ""),
+                )
+            if not _is_usable_sandbox_url(sandbox_url):
+                raise SandboxCreationError(
+                    f"Provisioner returned HTTP {resp.status_code} for sandbox {sandbox_id} with an invalid sandbox_url",
                     info=SandboxInfo(sandbox_id, ""),
                 )
             info = self._sandbox_info(data, sandbox_id, check_bash_capacity=False)
