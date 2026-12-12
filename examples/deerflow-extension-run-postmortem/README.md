@@ -48,10 +48,13 @@ The same plugin adds a **Run postmortem** page (sidebar entry, localized en/zh)
 with the same data. When the host supplies the current thread id to the surface,
 the page prefills it; hosts that mount pages without thread context leave the
 field empty, so it stays editable. The page can load the latest run the caller
-owns on that thread **when the changed-run feed can be read to its end**; a
-bounded scan that stops early says so and asks for a run ID instead of
-presenting an older run as latest. It renders the verdict, anomalies, activity
-and a timeline that reveals further events on demand, and downloads the
+owns on that thread after reading the changed-run feed to its end. The page
+ranks runs by creation time and skips candidates that become unavailable
+before the owner check. It asks for a run ID when pagination stops early or
+the snapshot lookup limit leaves unchecked candidates and no owned run has
+been found.
+It renders the verdict, anomalies, activity and a timeline that reveals
+further events on demand, and downloads the
 Markdown report. It reaches the host only
 through three declared actions — `latest`, `report`, `markdown` — so the page
 holds no credentials and no network code of its own. A run the caller does not
@@ -105,3 +108,25 @@ else answers `404`, never `403`, so the route does not disclose existence.
 cd examples/deerflow-extension-run-postmortem
 uv run pytest -q
 ```
+
+## Observed tool transitions
+
+The JSON report includes `tool_transitions`, and the Markdown export lists
+observed transitions and counts. Each edge connects consecutive single-tool
+model responses whose results match their tool call IDs. Outcomes are
+`success`, `error`, or `unknown`. New user turns, model and run errors,
+parallel tool batches, unmatched results, and truncated payloads break the
+sequence. A new model response discards any call still awaiting a result.
+A call ID already declared in the retained evidence breaks the sequence
+when it is reused. Retries can contribute transitions when they use fresh IDs.
+
+Transitions follow lead-agent responses. Legacy responses without caller metadata are treated as lead-agent evidence. IDs from both valid and invalid calls are reserved. Any invalid call in a lead response or a conflicting result name breaks the sequence. Matching uses the result name, falling back to the tool alias. JSON retains full tool names. Success and failure statuses are case-insensitive. Structured failure flags take precedence over success status, and a success status takes precedence over an Error: prefix in the result body.
+
+This report adapts the explicit tool-transition representation from
+[PhGPO](https://arxiv.org/abs/2602.13691) and the distinction between successful
+and failed actions from *Learning from Failures: Heterogeneous Graph Memory for
+Small Language Model Tool-Using Agents* (Jiaxing Li et al.). Use the counts to
+identify sequences for inspection. A tool success status records the tool
+result, and a later success following an error still requires independent
+verification before treating the sequence as a repair. Counts cover the
+retained evidence read for the run.

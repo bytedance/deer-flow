@@ -6,11 +6,17 @@ import json
 from pathlib import Path
 
 import pytest
-from deerflow_extension_api import CompletedRunEvent, CompletedRunEventPage, CompletedRunSnapshot, EvidenceLimits, ExtensionRuntimeDeps
+from deerflow_extension_api import CompletedRunEvent, CompletedRunEventPage, CompletedRunSnapshot, EvidenceLimits, ExtensionPrincipal, ExtensionRuntimeDeps
+from deerflow_extension_api.plugins import ActionContext
 from deerflow_extension_api.run_evidence import RunPage
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from deerflow.extensions.browser_assets import load_browser_assets
+from deerflow.extensions.completed_run_evidence import HostCompletedRunEvidenceReader
 from deerflow.extensions.loader import ExtensionSpec, load_extensions
+from deerflow.persistence.base import Base
+from deerflow.persistence.run.sql import RunRepository
+from deerflow.runtime.events.store.db import DbRunEventStore
 
 pytestmark = pytest.mark.bundled_extension
 
@@ -73,6 +79,66 @@ async def test_report_is_derived_from_host_evidence(monkeypatch):
     assert {anomaly.code for anomaly in postmortem.anomalies} == {"run_failed", "run_or_model_errors"}
     await service.stop()
     assert service.ready is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run_count", "deleted_count", "expected_run_id", "complete"),
+    [(2, 0, "run-01", True), (21, 19, "run-01", True), (21, 20, None, False), (20, 20, None, True)],
+    ids=["creation-order", "found-at-limit", "unchecked-candidate", "all-candidates-checked"],
+)
+async def test_latest_action_respects_creation_order_and_lookup_limit(monkeypatch, run_count, deleted_count, expected_run_id, complete):
+    loaded, _ = _load(monkeypatch, {"enabled": True})
+    ((_, service),) = loaded.services
+    ((_, plugin),) = loaded.plugins
+    latest = next(action.handler for action in plugin.backend if action.name == "latest")
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        runs = RunRepository(sessions)
+        for index in range(run_count):
+            await runs.put(
+                f"run-{index:02d}",
+                thread_id="t1",
+                user_id="alice",
+                status="running" if index == 0 else "success",
+                created_at=f"2026-12-09T08:00:{index:02d}+00:00",
+            )
+        assert await runs.update_status("run-00", "error")
+        reader = HostCompletedRunEvidenceReader(runs, DbRunEventStore(sessions), plugin_id="run-postmortem", owner_ids={"alice"})
+        list_runs = reader.list_changed_runs
+        read_snapshot = reader.get_snapshot
+        snapshot_calls = []
+
+        async def delete_after_listing(**kwargs):
+            page = await list_runs(**kwargs)
+            assert not page.has_more
+            assert page.items[-1].run_id == "run-00"
+            for index in range(run_count - deleted_count, run_count):
+                await runs.delete(f"run-{index:02d}", user_id="alice")
+            return page
+
+        async def count_snapshot(**kwargs):
+            snapshot_calls.append(kwargs["run_id"])
+            return await read_snapshot(**kwargs)
+
+        monkeypatch.setattr(reader, "list_changed_runs", delete_after_listing)
+        monkeypatch.setattr(reader, "get_snapshot", count_snapshot)
+        await service.start(ExtensionRuntimeDeps(completed_run_evidence=reader))
+
+        result = await latest({"thread_id": "t1"}, ActionContext(ExtensionPrincipal("alice"), {}))
+
+        assert result["complete"] is complete
+        assert result["scanned"] == run_count
+        assert (result["run"]["run_id"] if result["run"] else None) == expected_run_id
+        assert len(snapshot_calls) == min(deleted_count + 1, 20)
+        if not complete:
+            assert (await read_snapshot(thread_id="t1", run_id="run-00")).owner_id == "alice"
+    finally:
+        await service.stop()
+        await engine.dispose()
 
 
 def test_disabled_configuration_registers_nothing(monkeypatch):

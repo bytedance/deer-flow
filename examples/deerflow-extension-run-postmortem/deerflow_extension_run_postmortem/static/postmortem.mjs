@@ -22,7 +22,7 @@ const WORDS = {
     noRun: "This thread has no runs you own.",
     latestFound: "Latest run",
     scanIncomplete: (scanned) =>
-      `Scanned ${scanned} run records without reaching the end; the newest run could not be confirmed. Enter the run ID manually.`,
+      `Could not confirm the latest run after scanning ${scanned} run records. Enter the run ID manually.`,
     showing: (shown, total) => `Showing ${shown} of ${total} events`,
     showMore: (count) => `Show ${count} more events`,
     verdict: "Verdict",
@@ -63,7 +63,7 @@ const WORDS = {
     noRun: "该会话下没有属于你的运行。",
     latestFound: "最新运行",
     scanIncomplete: (scanned) =>
-      `只扫描了 ${scanned} 条运行记录，未到末尾，无法确认最新一次；请手动填写运行 ID。`,
+      `已扫描 ${scanned} 条运行记录，仍无法确认最新一次运行。请手动填写运行 ID。`,
     showing: (shown, total) => `已显示 ${shown} / ${total} 条事件`,
     showMore: (count) => `再显示 ${count} 条`,
     verdict: "结论",
