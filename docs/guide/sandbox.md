@@ -62,7 +62,9 @@ warning.
 
 Local `read_file` and `download_file` accept only regular files. They reject
 named pipes without waiting for a writer. `write_file(append=True)` can append
-to a named pipe.
+to a named pipe. BoxLite `read_file` and `download_file` also reject named
+pipes and devices such as `/dev/zero`, and stop a read that takes longer than
+120 seconds.
 
 For Docker development and production, service startup follows the configured
 sandbox mode, including when the `sandbox:` header or `use` field has a trailing
@@ -514,7 +516,7 @@ If the original notice gives a next `start_line`, use it after finishing the lin
 
 A full `read_file` returns line endings as stored, and `str_replace` changes only the text it matches: every other byte, line endings included, stays as stored. A file without CRLF, including an LF-only or CR-only file, is matched literally and `new_str` is written as given. In a file that contains CRLF, a CRLF counts as one line break. An `old_str` without `\r\n`, such as one copied from a ranged read (whose lines are joined with `\n`) or typed with `\n`, matches wherever its lines end in CRLF, LF or a mix of both. An `old_str` with `\r\n`, such as one copied from a full read, matches as written or with every line break spelled CRLF, and a leading `\n` may also be the end of a CRLF line. A snippet that mixes `\r\n` and `\n` therefore does not match lines whose endings mix in another way; accepting any mix would make the search quadratic, while every search is linear in the size of the file and of `old_str`. Matches are taken in file order: without `replace_all` only the first one changes, and with it every one does. Each line break in `new_str` is written in the ending of the corresponding line break in the matched text, so an edit that keeps the number of lines keeps every line's ending; extra lines take the ending of the last matched line break, and a match without one takes the ending of its line. A match never splits a CRLF. A line that ends in more than one `\r` before its `\n` matches only as stored, because a ranged read drops all of those `\r`.
 
-On AIO and boxd, `read_file` and `str_replace` read the stored bytes and fail on a file larger than 100 MB, leaving it unchanged. Because such a file can never be read back, the read-before-write check also blocks `write_file` over it. Read or change it with `bash` (`head`, `tail` or `sed -n`).
+On AIO, boxd, BoxLite and E2B, `read_file` and `str_replace` read the stored bytes and fail on a file larger than 100 MB, leaving it unchanged. Because such a file can never be read back, the read-before-write check also blocks `write_file` over it. Read or change it with `bash` (`head`, `tail` or `sed -n`).
 
 Local, E2B, boxd, BoxLite and Tenki `read_file` calls decode strictly as UTF-8. A file that is not valid UTF-8 raises instead of returning replacement characters: `read_file` reports the binary-file hint, and `str_replace` refuses the edit without writing, so the original bytes survive. AIO and OpenSandbox report an unreadable-file error string for the same file. AIO, E2B, boxd, OpenSandbox and Tenki report a failed read as a marked result or a raised error, and the local and BoxLite providers raise; `read_file` returns a marked failure as an error result, and `str_replace` stops without writing in every case, so the message cannot overwrite the file or create one. Successful content stays plain text, so a file whose content starts with `Error:` is still edited normally. A remote provider that returns an unmarked `Error: ...` string keeps the older conservative refusal, and `read_file` reports that string as an error result too. A non-append `write_file` accepts up to 80 KiB (81,920 UTF-8 bytes) by default and replaces the target on that first write, so change a larger file in place with `bash` (`sed -i`) or save a copy before rewriting it instead of rebuilding it in chunks.
 
