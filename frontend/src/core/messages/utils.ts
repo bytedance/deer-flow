@@ -1,5 +1,6 @@
 import type { AIMessage, Message } from "@langchain/langgraph-sdk";
 
+import { getToolCalls } from "@/core/messages/tool-calls";
 import {
   parseScheduleToolResult,
   SCHEDULE_TASK_TOOL_NAME,
@@ -1103,15 +1104,13 @@ export function hasReasoning(message: Message) {
 }
 
 export function hasToolCalls(message: Message) {
-  return (
-    message.type === "ai" && message.tool_calls && message.tool_calls.length > 0
-  );
+  return getToolCalls(message).length > 0;
 }
 
 export function hasPresentFiles(message: Message) {
   return (
     message.type === "ai" &&
-    message.tool_calls?.some((toolCall) => toolCall.name === "present_files")
+    getToolCalls(message).some((toolCall) => toolCall.name === "present_files")
   );
 }
 
@@ -1155,7 +1154,7 @@ export function extractPresentFilesFromMessage(
     return [];
   }
   const files: string[] = [];
-  for (const toolCall of message.tool_calls ?? []) {
+  for (const toolCall of getToolCalls(message)) {
     if (
       toolCall.name !== "present_files" ||
       isRejectedToolCall(toolCall.id, results)
@@ -1199,7 +1198,7 @@ function isRejectedToolCall(
 }
 
 export function hasSubagent(message: AIMessage) {
-  for (const toolCall of message.tool_calls ?? []) {
+  for (const toolCall of getToolCalls(message)) {
     if (toolCall.name === "task") {
       return true;
     }

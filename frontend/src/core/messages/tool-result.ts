@@ -1,7 +1,9 @@
+import { getToolCalls } from "./tool-calls";
+
 type ToolResultMessage = {
   type?: string;
   tool_call_id?: string;
-  tool_calls?: Array<{ id?: string }>;
+  tool_calls?: unknown;
 };
 
 /** Pair results with assistant occurrences, preserving unique leading SDK results. */
@@ -21,7 +23,7 @@ export function indexToolResults<T extends ToolResultMessage>(
       if (message.type !== "ai") continue;
       previousAssistant.set(index, assistantIndex);
       assistantIndex = index;
-      for (const call of message.tool_calls ?? []) {
+      for (const call of getToolCalls(message)) {
         if (!call.id) continue;
         uniqueOwners.set(call.id, uniqueOwners.has(call.id) ? -1 : index);
       }
@@ -33,7 +35,7 @@ export function indexToolResults<T extends ToolResultMessage>(
       const message = messages[index]!;
       if (message.type === "ai") {
         assistantIndex = index;
-        assistantCalls = new Set(message.tool_calls?.map((call) => call.id));
+        assistantCalls = new Set(getToolCalls(message).map((call) => call.id));
       }
       if (message.type !== "tool" || !message.tool_call_id) continue;
       const uniqueOwner = uniqueOwners.get(message.tool_call_id);

@@ -1,6 +1,7 @@
 import type { Message } from "@langchain/langgraph-sdk";
 
 import { extractHumanInputRequest } from "@/core/messages/human-input";
+import { getToolCalls } from "@/core/messages/tool-calls";
 import { extractTextFromMessage } from "@/core/messages/utils";
 import type { SidecarContext } from "@/core/sidecar";
 
@@ -164,7 +165,7 @@ export function artifactReplacement(messages: Message[], editId: string) {
     .find(
       (message) =>
         message.type === "ai" &&
-        !message.tool_calls?.length &&
+        !getToolCalls(message).length &&
         message.additional_kwargs?.hide_from_ui !== true &&
         extractTextFromMessage(message).trim(),
     );

@@ -345,3 +345,28 @@ describe("formatThreadAsJSON", () => {
     expect(parsed.messages).toHaveLength(0);
   });
 });
+
+it("exports serialized calls as structured calls only when opted in", () => {
+  const calls = [
+    { id: "call-1", name: "bash", args: { command: "echo hello" } },
+  ];
+  const message = {
+    type: "ai",
+    id: "serialized",
+    content: "",
+    tool_calls: JSON.stringify(
+      calls.map((call) => ({ ...call, args: JSON.stringify(call.args) })),
+    ),
+  } as unknown as Message;
+  expect(
+    formatThreadAsMarkdown(makeThread(), [message], { includeToolCalls: true }),
+  ).toContain("- **Tool:** `bash`");
+  expect(
+    JSON.parse(
+      formatThreadAsJSON(makeThread(), [message], { includeToolCalls: true }),
+    ).messages[0].tool_calls,
+  ).toEqual(calls);
+  expect(
+    JSON.parse(formatThreadAsJSON(makeThread(), [message])).messages,
+  ).toEqual([]);
+});

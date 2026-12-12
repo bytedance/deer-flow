@@ -62,6 +62,7 @@ import {
   getRunDurationDisplaysByGroupIndex,
   type RunDurationDisplay,
 } from "@/core/messages/run-duration";
+import { getToolCalls } from "@/core/messages/tool-calls";
 import {
   buildTokenDebugSteps,
   type TokenDebugStep,
@@ -1696,7 +1697,7 @@ export function MessageList({
                   if (message.type !== "ai") {
                     continue;
                   }
-                  for (const toolCall of message.tool_calls ?? []) {
+                  for (const toolCall of getToolCalls(message)) {
                     const task = toolCall.id
                       ? renderedSubtasks.tasks.get(toolCall.id)
                       : undefined;
@@ -1746,7 +1747,7 @@ export function MessageList({
                   } else if (message.id) {
                     subagentDebugMessageIds.push(message.id);
                   }
-                  const taskIds = message.tool_calls?.flatMap((toolCall) =>
+                  const taskIds = getToolCalls(message).flatMap((toolCall) =>
                     toolCall.name === "task" && toolCall.id
                       ? [toolCall.id]
                       : [],
