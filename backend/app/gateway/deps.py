@@ -994,8 +994,10 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         sf = get_session_factory()
         from deerflow.approvals.store import ApprovalStore
         from deerflow.persistence.thread_meta.directory_upgrade import upgrade_user_thread_directories
+        from deerflow.runtime.events.store.jsonl import DEFAULT_JSONL_ROOT
 
-        await upgrade_user_thread_directories(sf)
+        run_events_config = getattr(config, "run_events", None)
+        await upgrade_user_thread_directories(sf, jsonl_root=DEFAULT_JSONL_ROOT if getattr(run_events_config, "backend", None) == "jsonl" else None)
         app.state.approval_store = ApprovalStore(sf)
 
         # The login throttle store is resolved once per process from the startup
@@ -1028,7 +1030,6 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
 
         # Evidence readers are available to Gateway-lifetime extension services,
         # so the configured event store must exist before those services start.
-        run_events_config = getattr(config, "run_events", None)
         app.state.run_events_config = run_events_config
         app.state.run_event_store = make_run_event_store(run_events_config)
         if sf is not None:
