@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from deerflow.config.paths import Paths
+from deerflow.sandbox.local import local_sandbox
 from deerflow.utils import host_paths
 
 
@@ -39,6 +40,31 @@ def test_posix_path_is_unchanged(monkeypatch):
     monkeypatch.setattr(host_paths, "os", SimpleNamespace(name="posix"))
     path = Path("relative/documents")
     assert host_paths.extended_length_path(path) is path
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended-length spelling")
+def test_local_sandbox_uses_extended_spelling_only_for_long_io(monkeypatch):
+    calls = []
+    marker = Path(r"\\?\C:\long-path")
+
+    def record(path):
+        calls.append(path)
+        return marker
+
+    monkeypatch.setattr(local_sandbox, "extended_length_path", record)
+    short = r"C:\short\file.txt"
+    long = "C:\\" + "a" * 260
+
+    assert local_sandbox._path_for_io(short) == short
+    assert local_sandbox._path_for_io(long) == marker
+    assert calls == [Path(long)]
+
+    calls.clear()
+    astral = "C:\\" + "😀" * 129
+    assert len(astral) < 260
+    assert len(astral.encode("utf-16-le")) // 2 >= 260
+    assert local_sandbox._path_for_io(astral) == marker
+    assert calls == [Path(astral)]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows relative-path normalization")
