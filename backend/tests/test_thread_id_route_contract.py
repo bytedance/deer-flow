@@ -72,6 +72,7 @@ def _collect_thread_id_routes():
     from app.gateway.routers import (
         artifacts,
         browser,
+        computer,
         feedback,
         mcp_tasks,
         project_documents,
@@ -90,6 +91,7 @@ def _collect_thread_id_routes():
     routers = [
         artifacts,
         browser,
+        computer,
         feedback,
         mcp_tasks,
         project_documents,
@@ -135,6 +137,21 @@ def test_browser_websocket_rejects_noncanonical_thread_id():
     with TestClient(app, raise_server_exceptions=False) as client:
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect(f"/api/threads/{BAD_THREAD_ID}/browser/stream"):
+                pass
+
+
+def test_computer_websocket_rejects_noncanonical_thread_id():
+    """The computer stream websocket validates thread_id on upgrade."""
+    from starlette.websockets import WebSocketDisconnect
+
+    from app.gateway.routers import computer
+
+    app = make_authed_test_app()
+    app.include_router(computer.router)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(f"/api/threads/{BAD_THREAD_ID}/computer/stream"):
                 pass
 
 

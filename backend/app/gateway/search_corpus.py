@@ -11,7 +11,34 @@ from deerflow_extension_api.search import SearchMessage, SearchMessagePage, Sear
 from app.gateway.conversation_access import _visible_text
 from app.gateway.conversation_reader import default_history_hidden_run_ids, read_visible_message_page
 from deerflow.runtime.events.message_identity import message_identity
+from deerflow.runtime.user_context import DEFAULT_USER_ID
 from deerflow.utils.time import coerce_iso
+
+_HIDDEN_BLOCK_OPENING = re.compile(r"<(current_uploads|uploaded_files|slash_skill_activation)>")
+
+
+def _strip_hidden_blocks(text: str) -> str:
+    r"""Remove each ``<name>...</name>`` block the chat UI does not show.
+
+    The result is what ``re.sub(r"<(current_uploads|...)>[\s\S]*?</\1>", "", text)``
+    returns, in linear time. That lazy pattern scans to the end of the text from
+    every opening that is never closed. When one opening of a name has no closing
+    after it, no later opening of that name has one either, so those are skipped.
+    """
+    parts: list[str] = []
+    kept_from = search_from = 0
+    unclosed: set[str] = set()
+    while (opening := _HIDDEN_BLOCK_OPENING.search(text, search_from)) is not None:
+        name = opening.group(1)
+        closing = -1 if name in unclosed else text.find(f"</{name}>", opening.end())
+        if closing < 0:
+            unclosed.add(name)
+            search_from = opening.end()
+            continue
+        parts.append(text[kept_from : opening.start()])
+        kept_from = search_from = closing + len(name) + 3
+    parts.append(text[kept_from:])
+    return "".join(parts)
 
 
 def visible_search_text(row: dict, *, thread_id: str):
@@ -21,7 +48,7 @@ def visible_search_text(row: dict, *, thread_id: str):
         return None
     visible = _visible_text(row, thread_id=thread_id)
     if visible and visible[0] == "user":
-        text = re.sub(r"<(current_uploads|uploaded_files|slash_skill_activation)>[\s\S]*?</\1>", "", visible[1]).strip()
+        text = _strip_hidden_blocks(visible[1]).strip()
         return ("user", text) if text else None
     return visible
 
@@ -52,11 +79,15 @@ class GatewaySearchCorpus:
     def project_thread(row) -> SearchThread:
         from app.gateway.services import custom_agent_name
 
+        metadata = row.get("metadata") or {}
+        assistant_id = row.get("assistant_id")
+        # Older terminal sessions stored the built-in agent with a hyphen, also a valid custom agent name.
+        if assistant_id == "lead-agent" and row.get("user_id") == DEFAULT_USER_ID and metadata.get("source") == "tui" and not metadata.get("agent_name"):
+            assistant_id = None
         try:
-            agent_name = custom_agent_name(row.get("assistant_id"))
+            agent_name = custom_agent_name(assistant_id)
         except (TypeError, ValueError):
             agent_name = None
-        metadata = row.get("metadata") or {}
         return SearchThread(
             thread_id=row["thread_id"],
             incarnation=str(row.get("incarnation") or row.get("created_at") or ""),

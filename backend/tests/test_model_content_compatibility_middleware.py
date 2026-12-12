@@ -700,3 +700,80 @@ def test_mcp_image_result_reaches_configured_model_as_supported_content(chain, s
         stored = graph.get_state(config).values["messages"]
         assert next(message for message in stored if isinstance(message, ToolMessage)).content == content
     assert len(payloads) == 2
+
+
+_EMPTY_RESULT_NOTE = [{"type": "text", "text": "[The tool completed without returning any text content.]"}]
+
+
+@pytest.mark.parametrize(
+    "artifact",
+    [None, {"structured_content": {"result": None}}],
+    ids=["no-content", "structured-only-from-older-history"],
+)
+def test_empty_tool_result_is_sent_as_a_note(artifact):
+    """An empty tool result reaches the model as a short note; the stored message keeps ``[]``.
+
+    Structured-only results get their JSON text at conversion time, where the
+    tool output budget applies. An empty one in history predates that, so it
+    gets the same note instead of an unbudgeted copy of the artifact.
+    """
+    stored = ToolMessage(content=[], tool_call_id="call_1", name="tasks_mark_done", artifact=artifact)
+    call = AIMessage(content="", tool_calls=[{"id": "call_1", "name": "tasks_mark_done", "args": {}}])
+    seen = _run_sync(ModelContentCompatibilityMiddleware(), _model_request([HumanMessage(content="go"), call, stored]))
+    assert seen.messages[-1].content == _EMPTY_RESULT_NOTE
+    assert stored.content == []
+
+
+def test_empty_mcp_result_does_not_break_a_chat_completions_thread():
+    """An MCP tool that returns no content must not break later OpenAI Chat Completions turns.
+
+    ``content=[]`` serializes as ``"content": []``. Chat Completions accepts a
+    tool message only as a string or a non-empty array of text parts, and the
+    empty result stays in the checkpoint, so without the rewrite every later
+    turn of the thread is rejected too.
+    """
+    import json
+
+    import httpx
+    from langchain.agents import create_agent
+    from langchain_core.tools import StructuredTool
+    from langchain_openai import ChatOpenAI
+    from langgraph.checkpoint.memory import InMemorySaver
+    from mcp.types import CallToolResult
+
+    from deerflow.mcp.tools import _convert_call_tool_result
+
+    content, artifact = _convert_call_tool_result(CallToolResult(content=[]))
+    assert content == []
+
+    def mark_done():
+        """Mark the task as done through MCP."""
+        return content, artifact
+
+    payloads = []
+
+    def respond(request):
+        payload = json.loads(request.content)
+        payloads.append(payload)
+        for index, message in enumerate(payload["messages"]):
+            if message["role"] == "tool" and message.get("content") == []:
+                return httpx.Response(400, json={"error": {"message": f"Invalid 'messages[{index}].content': empty array. Expected an array with minimum length 1, but got an empty array instead.", "type": "invalid_request_error"}})
+        if payload["messages"][-1]["role"] == "user":
+            message = {"role": "assistant", "content": None, "tool_calls": [{"id": f"call_{len(payloads)}", "type": "function", "function": {"name": "mark_done", "arguments": "{}"}}]}
+        else:
+            message = {"role": "assistant", "content": "done"}
+        finish = "tool_calls" if message.get("tool_calls") else "stop"
+        return httpx.Response(200, json={"id": "chatcmpl-test", "object": "chat.completion", "created": 0, "model": "configured", "choices": [{"index": 0, "message": message, "finish_reason": finish}]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="configured", api_key="synthetic-test-key", http_client=client, max_retries=0, use_responses_api=False)
+        tool = StructuredTool.from_function(mark_done, response_format="content_and_artifact")
+        graph = create_agent(model, tools=[tool], middleware=[ModelContentCompatibilityMiddleware()], checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "mcp-empty-result"}}
+        for text in ("Mark T-42 as done", "And T-43?"):
+            assert graph.invoke({"messages": [HumanMessage(content=text)]}, config=config)["messages"][-1].content == "done"
+        stored = [message for message in graph.get_state(config).values["messages"] if isinstance(message, ToolMessage)]
+
+    assert [message.content for message in stored] == [[], []]
+    sent = [message["content"] for message in payloads[-1]["messages"] if message["role"] == "tool"]
+    assert sent == [_EMPTY_RESULT_NOTE] * 2

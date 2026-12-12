@@ -174,6 +174,37 @@ async def test_json_criterion_survives_batch_execution_and_storage(env):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("content", "holds"), [(b'{"summary":null,"expectations":[]}', True), (b"{}", False)])
+async def test_json_keys_criterion_survives_batch_execution_and_storage(env, content, holds):
+    output = env.paths.sandbox_outputs_dir("thread-1", user_id="user-1") / "report.json"
+    output.write_bytes(content)
+    batch = await _submit(env, ['file:../outputs/report.json json-keys:["summary","expectations"]'])
+    await _execute(env)
+    item = (await env.repo.list_items(batch["id"], user_id="user-1"))[0]
+    assert item["status"] == "succeeded"
+    leaf = item["acceptance_verdict"]["leaves"][0]
+    assert (leaf["family"], leaf["checked"], leaf["holds"]) == ("file_json_keys", True, holds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("content", "holds"), [(b"# Summary\n## Risks\n", True), (b"# Summary\n", False)])
+async def test_markdown_headings_criterion_survives_batch_execution_and_storage(env, content, holds):
+    output = env.paths.sandbox_outputs_dir("thread-1", user_id="user-1") / "report.md"
+    output.write_bytes(content)
+    criterion = 'file:../outputs/report.md markdown-headings:["Summary","Risks"]'
+    batch = await _submit(env, [criterion])
+    await _execute(env)
+    repo = SubagentBatchRepository(get_session_factory())
+    item = (await repo.list_items(batch["id"], user_id="user-1"))[0]
+    assert item["status"] == "succeeded"
+    assert item["attempt"] == 1
+    assert item["acceptance_criteria"] == [criterion]
+    assert item["acceptance_verdict"]["all_hold"] is holds
+    leaf = item["acceptance_verdict"]["leaves"][0]
+    assert (leaf["family"], leaf["checked"], leaf["holds"]) == ("file_markdown_headings", True, holds)
+
+
+@pytest.mark.asyncio
 async def test_csv_header_criterion_survives_batch_execution_and_storage(env):
     """CSV criteria use the same authorized batch lease and persisted verdict."""
     output = env.paths.sandbox_outputs_dir("thread-1", user_id="user-1") / "report.csv"

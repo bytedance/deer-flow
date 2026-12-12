@@ -1211,3 +1211,15 @@ def test_gate_doubles_without_channel_attributes_still_pass(monkeypatch):
     """The existing SimpleNamespace doubles carry neither model_extra nor channel_connections."""
     monkeypatch.setenv("GATEWAY_WORKERS", "2")
     _enforce_postgres_for_multi_worker(_cluster_ready())
+
+
+def test_multi_process_refuses_enabled_computer_use(monkeypatch):
+    """Computer Use sessions and leases are process-local and refused under multi-worker deployments."""
+    from deerflow.config.computer_use_config import ComputerUseConfig
+
+    monkeypatch.setenv("GATEWAY_WORKERS", "2")
+    config = _cluster_ready()
+    config.computer_use = ComputerUseConfig(enabled=True)
+    with pytest.raises(SystemExit) as exc_info:
+        _enforce_postgres_for_multi_worker(config)
+    assert "computer_use" in str(exc_info.value)

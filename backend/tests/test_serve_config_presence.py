@@ -30,8 +30,44 @@ else
         if [ "$1" = python3 ]; then shift; python3 "$@"; else command env "$@"; fi
     }
 fi
-uv() { printf '%s\\n' "$@" > "$TEST_UV_ARGS"; return 73; }
+uv() {
+    if [ "$1" = run ]; then return 0; fi
+    printf '%s\\n' "$@" > "$TEST_UV_ARGS"; return 73
+}
 source "$1" "$2"
+"""
+
+_ORDERING_PRELUDE = """
+git() { return 1; }
+lsof() { return 1; }
+pgrep() { return 1; }
+nginx() { return 0; }
+ss() { return 1; }
+netstat() { return 1; }
+powershell.exe() { return 1; }
+sleep() { return 0; }
+python3() { "$TEST_PYTHON" "$@"; }
+env() {
+    if [ "$1" = python3 ]; then shift; python3 "$@"; else command env "$@"; fi
+}
+sh() { return 0; }
+uv() {
+    if [ "$1" = run ]; then
+        printf 'probe\\n' >> "$TEST_EVENT_LOG"
+        if [ -f "$TEST_PROBE_FAIL" ]; then
+            return 1
+        fi
+        return 0
+    fi
+    if [ "$1" = sync ]; then
+        printf 'sync\\n' >> "$TEST_EVENT_LOG"
+        touch "$TEST_SYNC_SENTINEL"
+        return 0
+    fi
+    return 1
+}
+export -f lsof ss netstat powershell.exe
+source "$@"
 """
 
 
@@ -126,3 +162,95 @@ def test_serve_config_presence_reaches_dependency_sync(tmp_path: Path, mode: str
         assert marker.read_text(encoding="utf-8") == "upgraded"
         assert uv_args.read_text(encoding="utf-8").splitlines() == ["sync", "--locked", "--quiet", "--all-packages", *expected_extras]
         assert "Backend dependency install failed" in result.stdout
+
+
+@pytest.mark.parametrize("scenario", ["installed", "fresh-checkout", "partial-environment", "persistent-upgrade-error", "skip-install", "skip-install-upgrade-error"])
+def test_serve_config_upgrade_ordering(tmp_path: Path, scenario: str) -> None:
+    """Retry an early upgrade failure after sync and surface failures without a repair path."""
+    bash = require_script_bash()
+    checkout = tmp_path / "checkout"
+    scripts = checkout / "scripts"
+    scripts.mkdir(parents=True)
+    (checkout / "backend").mkdir()
+    (checkout / "frontend").mkdir()
+    for name in ("serve.sh", "dotenv_exports.py", "detect_uv_extras.py"):
+        shutil.copy2(REPO_ROOT / "scripts" / name, scripts / name)
+    (scripts / "nginx-local-conf.sh").write_text("printf 'test-nginx.conf\\n'\n", encoding="utf-8", newline="\n")
+    (scripts / "cleanup-containers.sh").write_text("exit 0\n", encoding="utf-8", newline="\n")
+    (scripts / "config-upgrade.sh").write_text(
+        """
+if [ "$TEST_UPGRADE_FAILURE" = always ] || { [ "$TEST_UPGRADE_FAILURE" = before-sync ] && [ ! -f "$TEST_SYNC_SENTINEL" ]; }; then
+    printf 'upgrade-error\\n' >> "$TEST_EVENT_LOG"
+    exit 42
+fi
+printf 'upgrade\\n' >> "$TEST_EVENT_LOG"
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (scripts / "wait-for-port.sh").write_text('printf "start:%s\\n" "$3" >> "$TEST_EVENT_LOG"\nexit 1\n', encoding="utf-8", newline="\n")
+    (scripts / "pnpm.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8", newline="\n")
+    (checkout / "config.yaml").write_text("database:\n  backend: sqlite\n", encoding="utf-8", newline="\n")
+
+    env = os.environ.copy()
+    for key in (
+        "DEER_FLOW_CONFIG_PATH",
+        "DEER_FLOW_PROJECT_ROOT",
+        "DEER_FLOW_HOME",
+        "DEER_FLOW_ENV_FILE",
+        "DEER_FLOW_GATEWAY_STARTUP_TIMEOUT",
+        "DEER_FLOW_STREAM_BRIDGE_REDIS_URL",
+        "DEER_FLOW_SANDBOX_OWNERSHIP_REDIS_URL",
+        "UV_EXTRAS",
+        "BASH_ENV",
+        "ENV",
+    ):
+        env.pop(key, None)
+
+    event_log = tmp_path / "events.log"
+    probe_fail = tmp_path / "probe-fail"
+    sync_sentinel = tmp_path / "synced"
+    if scenario == "fresh-checkout" or scenario.startswith("skip-install"):
+        probe_fail.touch()
+    upgrade_failure = {
+        "partial-environment": "before-sync",
+        "persistent-upgrade-error": "always",
+        "skip-install-upgrade-error": "always",
+    }.get(scenario, "")
+
+    env.update(
+        TEST_PYTHON=Path(sys.executable).as_posix(),
+        TEST_EVENT_LOG=event_log.as_posix(),
+        TEST_PROBE_FAIL=probe_fail.as_posix(),
+        TEST_SYNC_SENTINEL=sync_sentinel.as_posix(),
+        TEST_UPGRADE_FAILURE=upgrade_failure,
+        DEER_FLOW_HOME=(tmp_path / "runtime").as_posix(),
+        DEER_FLOW_PROJECT_ROOT=checkout.as_posix(),
+    )
+
+    args = ["--dev", "--skip-install"] if scenario.startswith("skip-install") else ["--dev"]
+    result = subprocess.run(
+        [bash, "-c", _ORDERING_PRELUDE, "serve-upgrade-ordering-test", (scripts / "serve.sh").as_posix(), *args],
+        cwd=checkout,
+        env=env,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+    expected_events = {
+        "installed": ["probe", "upgrade", "sync", "start:Gateway"],
+        "fresh-checkout": ["probe", "sync", "upgrade", "start:Gateway"],
+        "partial-environment": ["probe", "upgrade-error", "sync", "upgrade", "start:Gateway"],
+        "persistent-upgrade-error": ["probe", "upgrade-error", "sync", "upgrade-error"],
+        "skip-install": ["upgrade", "start:Gateway"],
+        "skip-install-upgrade-error": ["upgrade-error"],
+    }[scenario]
+    assert event_log.read_text(encoding="utf-8").splitlines() == expected_events
+    if upgrade_failure == "always":
+        assert result.returncode == 42, result.stdout + result.stderr
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "Gateway failed to start" in result.stdout, result.stdout + result.stderr

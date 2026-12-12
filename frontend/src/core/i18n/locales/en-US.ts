@@ -1013,6 +1013,36 @@ export const enUS: Translations = {
     memoryLoadFailed: "Couldn’t load project memory.",
     memoryActionFailed:
       "Couldn’t update project memory. Refresh and try again.",
+    ruleTracking: {
+      track: "Track as rule",
+      tracked: "Tracking this rule",
+      history: "Tracked rules",
+      pending: "Changes to review",
+      pendingHint: "The current rule still applies until you confirm a change.",
+      current: "Current rule",
+      quote: "Conversation excerpt",
+      effectiveDate: "Effective date",
+      retirementDate: "Withdrawal date",
+      replacement: "Replacement text",
+      replacementHint:
+        "Use up to 300 characters from the quote above to replace this rule.",
+      replace: "Replace rule",
+      withdraw: "Withdraw only",
+      ignore: "Ignore suggestion",
+      more: "Load more rules and changes",
+      unavailable: "Source text is no longer available.",
+      active: "Active",
+      superseded: "Replaced",
+      withdrawn: "Withdrawn",
+      delete: "Delete tracked rule",
+      deleteLabel: (content) =>
+        content
+          ? `Delete tracked rule: ${content}`
+          : "Delete tracked rule with unavailable source",
+      deleteTitle: "Delete this tracked rule?",
+      deleteDescription:
+        "This removes this rule version from project memory and its history. You can’t undo this.",
+    },
   },
 
   trash: {
@@ -1867,7 +1897,19 @@ export const enUS: Translations = {
     connect: "Connect",
     modify: "Modify",
     reconnect: "Reconnect",
-    disconnect: "Disconnect",
+    addConnection: "Add connection",
+    reconnectForNotifications: "Reconnect for notifications",
+    unlinkMyAccount: "Unlink my account",
+    accountUnlinked: "Account unlinked",
+    channelAdministration: "Channel administration",
+    disableChannel: "Disable channel",
+    disableTitle: (name: string) => `Disable the ${name} channel?`,
+    disableDescription: (name: string) =>
+      `This stops the ${name} bot, removes its runtime configuration, and unlinks all accounts connected to it on this server.`,
+    adminSetupRequired: "Ask an administrator to configure this channel.",
+    providerListUnavailable: "Could not load the list of channels.",
+    connectionListUnavailable: "Could not load your connected accounts.",
+    runtimeSaved: "Channel settings saved",
     connected: "Connected",
     notConnected: "Not connected",
     pending: "Pending",
@@ -1952,6 +1994,8 @@ export const enUS: Translations = {
       copyFailed: "Could not copy. Select and copy the command above.",
       expiresAt: (time: string) => `Expires at ${time}`,
       waiting: (provider: string) => `Waiting for your message in ${provider}…`,
+      checkConnections:
+        "After sending the command, check your connections in Settings.",
       connected: (provider: string) => `${provider} is connected`,
       done: "Done",
       expired: "This binding code has expired.",
@@ -1976,7 +2020,6 @@ export const enUS: Translations = {
       wechat: "WeChat iLink messages through your DeerFlow bot.",
       wecom: "WeCom messages through your DeerFlow AI bot.",
     },
-    connectedAs: (name: string) => `Connected as ${name}.`,
     scheduledUpdates: {
       supported:
         "Scheduled task updates: supported; manage in Notification settings",

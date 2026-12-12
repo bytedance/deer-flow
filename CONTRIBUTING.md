@@ -2,6 +2,21 @@
 
 Thank you for your interest in contributing to DeerFlow! This guide will help you set up your development environment and understand our development workflow.
 
+## Propose a new extension
+
+1. Open an [Extension proposal](https://github.com/bytedance/deer-flow/issues/new?template=extension-proposal.yml) issue with the use case, proposed design, DeerFlow integration and maintenance plan.
+2. Discuss scope and compatibility with the community. If the extension needs a
+   reusable host hook, discuss that change as part of the proposal.
+3. Develop the package and its tests in an independent repository after the
+   discussion. You can request hosting under the [deer-flow organization](https://github.com/deer-flow)
+   or host the repository yourself. For organization-hosted extensions, the
+   community can help create the repository and set up and maintain its
+   integration CI and release workflows through
+   [deer-flow-devops](https://github.com/deer-flow/deer-flow-devops).
+
+See the [Extension guide](examples/README.md) for the package contract, validation
+commands and links to published extensions.
+
 ## Development Environment Setup
 
 We offer two development environments. **Docker is recommended** for the most consistent and hassle-free experience.

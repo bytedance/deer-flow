@@ -1544,7 +1544,8 @@ class TestWecomMediaUrlGate:
         assert "/private/" not in logged
         assert "host=ww-aibot-img-1258476243.cos.ap-guangzhou.myqcloud.com" in logged
 
-    def test_http_failure_does_not_log_url_credentials(self, tmp_path, monkeypatch, caplog):
+    @pytest.mark.parametrize("error_type", ["HTTPStatusError (403)", "ReadTimeout"])
+    def test_http_failure_does_not_log_url_credentials(self, tmp_path, monkeypatch, caplog, error_type):
         """A real HTTP failure must not leak the signed URL through the
         exception traceback.
 
@@ -1564,7 +1565,9 @@ class TestWecomMediaUrlGate:
         uploads_dir.mkdir()
         secret_url = "https://ww-aibot-img-1258476243.cos.ap-guangzhou.myqcloud.com/private/BearerSecret?token=QuerySecret"
 
-        def handler(_request: httpx.Request) -> httpx.Response:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if error_type == "ReadTimeout":
+                raise httpx.ReadTimeout(f"Timed out reading {request.url}", request=request)
             return httpx.Response(403)
 
         real_async_client = httpx.AsyncClient
@@ -1591,7 +1594,7 @@ class TestWecomMediaUrlGate:
         assert "QuerySecret" not in caplog.text
         assert "/private/" not in caplog.text
         # The operator still sees what failed and for which host.
-        assert "HTTPStatusError (403)" in caplog.text
+        assert error_type in caplog.text
         assert "ww-aibot-img-1258476243.cos.ap-guangzhou.myqcloud.com" in caplog.text
 
     def test_operator_media_host_suffixes_extend_the_wecom_gate(self):
