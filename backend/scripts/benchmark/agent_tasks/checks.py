@@ -30,7 +30,7 @@ from .bundle import (
     write_jsonl,
 )
 from .metrics import extract_metrics
-from .spec import TASKS_DIR, CheckSpec, TaskSpec, load_task, task_input_digest
+from .spec import TASKS_DIR, CheckSpec, TaskSpec, load_task, task_grader_digest, task_input_digest
 from .triage import check_blocked, triage_trial
 
 _ALLOWED_PARAMS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
@@ -397,7 +397,9 @@ def validate_task(task: TaskSpec) -> list[str]:
             elif not result.passed:
                 problems.append(f"reference: check {result.id!r} failed ({result.detail})")
 
-    # 2. Negative trees must fail exactly the checks listed in expect.json.
+    # 2. Negative trees must fail exactly the checks listed in expect.json,
+    #    and every check id of the task must be exercised by at least one negative case.
+    covered_checks: set[str] = set()
     if not task.negative_dir.is_dir():
         problems.append("missing negative/ directory")
     else:
@@ -439,6 +441,9 @@ def validate_task(task: TaskSpec) -> list[str]:
                 problems.append(f"negative/{case_dir.name}: expect.json 'events' must be a list of event objects")
                 continue
 
+            expected_failed = set(fails)
+            covered_checks.update(expected_failed)
+
             case_events, case_runs = _events_for_tree(task, case_dir, delivered=delivered_override, events=events_override)
             results = [run_check(check, task=task, user_data=case_dir, events=case_events, runs=case_runs) for check in task.checks]
             errored = [result for result in results if result.error is not None]
@@ -447,7 +452,6 @@ def validate_task(task: TaskSpec) -> list[str]:
                     problems.append(f"negative/{case_dir.name}: check {result.id!r} errored: {result.error}")
                 continue
 
-            expected_failed = set(fails)
             actual_failed = {result.id for result in results if not result.passed}
             if actual_failed != expected_failed:
                 missed = sorted(expected_failed - actual_failed)
@@ -459,18 +463,38 @@ def validate_task(task: TaskSpec) -> list[str]:
                     parts.append(f"expected to pass but failed: {', '.join(unexpected)}")
                 problems.append(f"negative/{case_dir.name}: {'; '.join(parts)}")
 
+        uncovered = sorted(check_ids - covered_checks)
+        if uncovered:
+            problems.append(f"negative/: check id(s) not covered by any negative case: {', '.join(uncovered)}")
+
     return problems
 
 
-def grade_trial(bundle: TrialBundle, task: TaskSpec | None) -> GradeRecord:
+def _merge_flags(flags: Sequence[str], extra_flags: Sequence[str]) -> list[str]:
+    merged = list(flags)
+    for flag in extra_flags:
+        if flag and flag not in merged:
+            merged.append(flag)
+    return merged
+
+
+def grade_trial(
+    bundle: TrialBundle,
+    task: TaskSpec | None,
+    *,
+    grader_digest: str | None = None,
+    extra_flags: Sequence[str] = (),
+) -> GradeRecord:
     """Grade one trial bundle using ``task`` (or record ``eval_error`` if missing)."""
     record = bundle.record
     events = bundle.events
     runs = bundle.runs
+    state = bundle.state
     metrics = extract_metrics(bundle)
+    resolved_grader_digest = grader_digest if grader_digest is not None else (task_grader_digest(task) if task is not None and task.root is not None else None)
 
     # Triage blocked trials before scoring checks.
-    blocked = check_blocked(record, runs, events, metrics)
+    blocked = check_blocked(record, runs, events, metrics, state=state)
     if blocked is not None:
         return GradeRecord(
             experiment=record.experiment,
@@ -482,7 +506,8 @@ def grade_trial(bundle: TrialBundle, task: TaskSpec | None) -> GradeRecord:
             passed=None,
             checks=[],
             metrics=metrics,
-            flags=blocked.flags,
+            flags=_merge_flags(blocked.flags, extra_flags),
+            grader_digest=resolved_grader_digest,
         )
 
     if task is None:
@@ -496,11 +521,12 @@ def grade_trial(bundle: TrialBundle, task: TaskSpec | None) -> GradeRecord:
             passed=None,
             checks=[],
             metrics=metrics,
-            flags=["unknown_task"],
+            flags=_merge_flags(["unknown_task"], extra_flags),
+            grader_digest=None,
         )
 
     results = [run_check(check, task=task, user_data=bundle.user_data, events=events, runs=runs) for check in task.checks]
-    decision = triage_trial(record, runs, events, metrics, results)
+    decision = triage_trial(record, runs, events, metrics, results, state=state)
     passed: bool | None = None if decision.triage in {"blocked", "eval_error"} else all(result.passed for result in results)
     return GradeRecord(
         experiment=record.experiment,
@@ -512,11 +538,12 @@ def grade_trial(bundle: TrialBundle, task: TaskSpec | None) -> GradeRecord:
         passed=passed,
         checks=results,
         metrics=metrics,
-        flags=decision.flags,
+        flags=_merge_flags(decision.flags, extra_flags),
+        grader_digest=resolved_grader_digest,
     )
 
 
-def _recorded_input_digests(out: Path) -> dict[str, str]:
+def _recorded_task_digests(out: Path) -> dict[str, tuple[str | None, str | None]]:
     exp_path = out / EXPERIMENT_FILE
     if not exp_path.is_file():
         return {}
@@ -526,14 +553,24 @@ def _recorded_input_digests(out: Path) -> dict[str, str]:
     tasks = raw.get("tasks")
     if not isinstance(tasks, Mapping):
         return {}
-    return {k: v["input"] for k, v in tasks.items() if isinstance(k, str) and isinstance(v, Mapping) and isinstance(v.get("input"), str)}
+    digests: dict[str, tuple[str | None, str | None]] = {}
+    for k, v in tasks.items():
+        if not isinstance(k, str) or not isinstance(v, Mapping):
+            continue
+        input_digest = v.get("input") if isinstance(v.get("input"), str) else None
+        grader_digest = v.get("grader") if isinstance(v.get("grader"), str) else None
+        digests[k] = (input_digest, grader_digest)
+    return digests
 
 
 def grade_output(out: Path, *, tasks_dir: Path = TASKS_DIR) -> list[GradeRecord]:
     """Grade every trial under ``out`` and write ``grades.jsonl``."""
-    recorded_digests = _recorded_input_digests(out)
+    recorded_digests = _recorded_task_digests(out)
     task_cache: dict[str, TaskSpec | None] = {}
-    changed_tasks: set[str] = set()
+    grader_digest_cache: dict[str, str | None] = {}
+    load_errors: dict[str, str] = {}
+    input_changed_tasks: set[str] = set()
+    grader_changed_tasks: set[str] = set()
     grades: list[GradeRecord] = []
 
     for bundle in iter_trials(out):
@@ -542,15 +579,42 @@ def grade_output(out: Path, *, tasks_dir: Path = TASKS_DIR) -> list[GradeRecord]
         if task_id not in task_cache:
             task_dir = tasks_dir / task_id
             if (task_dir / "task.yaml").is_file():
-                loaded = load_task(task_dir)
-                task_cache[task_id] = loaded
-                expected_digest = recorded_digests.get(task_id)
-                if expected_digest is not None and task_input_digest(loaded) != expected_digest:
-                    changed_tasks.add(task_id)
+                try:
+                    loaded = load_task(task_dir)
+                except Exception as exc:
+                    task_cache[task_id] = None
+                    grader_digest_cache[task_id] = None
+                    load_errors[task_id] = f"failed to load task {task_id}: {type(exc).__name__}: {exc}"
+                else:
+                    task_cache[task_id] = loaded
+                    current_grader = task_grader_digest(loaded)
+                    grader_digest_cache[task_id] = current_grader
+                    expected_input, expected_grader = recorded_digests.get(task_id, (None, None))
+                    if expected_input is not None and task_input_digest(loaded) != expected_input:
+                        input_changed_tasks.add(task_id)
+                    elif expected_grader is not None and current_grader != expected_grader:
+                        grader_changed_tasks.add(task_id)
             else:
                 task_cache[task_id] = None
+                grader_digest_cache[task_id] = None
 
-        if task_id in changed_tasks:
+        if task_id in load_errors:
+            grades.append(
+                GradeRecord(
+                    experiment=record.experiment,
+                    task_id=record.task_id,
+                    arm=record.arm,
+                    rep=record.rep,
+                    triage="eval_error",
+                    triage_reason=load_errors[task_id],
+                    passed=None,
+                    checks=[],
+                    metrics=extract_metrics(bundle),
+                    flags=["task_load_error"],
+                    grader_digest=None,
+                )
+            )
+        elif task_id in input_changed_tasks:
             grades.append(
                 GradeRecord(
                     experiment=record.experiment,
@@ -563,10 +627,19 @@ def grade_output(out: Path, *, tasks_dir: Path = TASKS_DIR) -> list[GradeRecord]
                     checks=[],
                     metrics=extract_metrics(bundle),
                     flags=["task_changed"],
+                    grader_digest=grader_digest_cache[task_id],
                 )
             )
         else:
-            grades.append(grade_trial(bundle, task_cache[task_id]))
+            extra_flags = ("grader_changed",) if task_id in grader_changed_tasks else ()
+            grades.append(
+                grade_trial(
+                    bundle,
+                    task_cache[task_id],
+                    grader_digest=grader_digest_cache[task_id],
+                    extra_flags=extra_flags,
+                )
+            )
 
     write_jsonl(out / GRADES_FILE, grades)
     return grades
