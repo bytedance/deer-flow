@@ -36,6 +36,26 @@ def _make_app_config() -> AppConfig:
     )
 
 
+def _make_subagent_executor(executor_module, app_config, monkeypatch):
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+
+    monkeypatch.setattr(executor_module, "create_chat_model", lambda **kw: FakeMessagesListChatModel(responses=[]))
+    return executor_module.SubagentExecutor(
+        config=executor_module.SubagentConfig(
+            name="sub",
+            description="Skill authorization test",
+            model=app_config.models[0].name,
+            thinking_enabled=False,
+            max_turns=25,
+        ),
+        tools=[],
+        app_config=app_config,
+        trace_id="test-trace",
+        user_id="user-123",
+        user_role="user",
+    )
+
+
 def _context(**overrides):
     values = {
         "user_id": "user-123",
@@ -1047,20 +1067,17 @@ def test_subagent_executor_resolves_skill_authorization_for_chain(monkeypatch):
 
     import deerflow.authz.skill_filter as skill_filter_module
     from deerflow.authz.skill_filter import ResolvedSkillAuthorization
-    from deerflow.subagents.config import SubagentConfig
 
     # tests/conftest.py injects a MagicMock for deerflow.subagents.executor to
     # break a production circular import; load the real module for this test
     # (same pattern as tests/test_delegation_ledger_live.py).
     sys.modules.pop("deerflow.subagents.executor", None)
     executor_module = importlib.import_module("deerflow.subagents.executor")
-    SubagentExecutor = executor_module.SubagentExecutor
 
     app_config = _make_app_config()
     _enable_authz(app_config)
     provider = _rbac_provider({"user": {"skills": {"allow": "*"}}})
     monkeypatch.setattr(skill_filter_module, "resolve_authorization_provider", lambda config: provider)
-    monkeypatch.setattr(executor_module, "create_chat_model", lambda **kw: object())
 
     captured = {}
 
@@ -1074,14 +1091,7 @@ def test_subagent_executor_resolves_skill_authorization_for_chain(monkeypatch):
         _capture_builder,
     )
 
-    executor = SubagentExecutor(
-        config=SubagentConfig(name="sub", description="Test subagent"),
-        tools=[],
-        app_config=app_config,
-        user_id="user-123",
-        user_role="user",
-    )
-
+    executor = _make_subagent_executor(executor_module, app_config, monkeypatch)
     asyncio.run(executor._create_agent(tools=[]))
 
     wired = captured["skill_authorization"]
@@ -1384,11 +1394,9 @@ def test_subagent_executor_shares_one_skill_authorization_instance(monkeypatch):
 
     import deerflow.authz.skill_filter as skill_filter_module
     from deerflow.authz.skill_filter import ResolvedSkillAuthorization
-    from deerflow.subagents.config import SubagentConfig
 
     sys.modules.pop("deerflow.subagents.executor", None)
     executor_module = importlib.import_module("deerflow.subagents.executor")
-    SubagentExecutor = executor_module.SubagentExecutor
 
     resolved_providers: list = []
 
@@ -1426,16 +1434,8 @@ def test_subagent_executor_shares_one_skill_authorization_instance(monkeypatch):
         "deerflow.agents.middlewares.tool_error_handling_middleware.build_subagent_runtime_middlewares",
         _capture_builder,
     )
-    monkeypatch.setattr(executor_module, "create_chat_model", lambda **kw: object())
 
-    executor = SubagentExecutor(
-        config=SubagentConfig(name="sub", description="Test subagent"),
-        tools=[],
-        app_config=app_config,
-        user_id="user-123",
-        user_role="user",
-    )
-
+    executor = _make_subagent_executor(executor_module, app_config, monkeypatch)
     asyncio.run(executor._load_skills())
     asyncio.run(executor._create_agent(tools=[]))
 
