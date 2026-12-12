@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import bcrypt
 import httpx
 import pytest
 import uvicorn
@@ -331,10 +332,14 @@ def isolated_app_with_title(isolated_deer_flow_home: Path, monkeypatch: pytest.M
 
 
 def _register_user(client, *, email: str = "runtime-e2e@example.com") -> str:
-    response = client.post(
-        "/api/v1/auth/register",
-        json={"email": email, "password": "very-strong-password-123"},
-    )
+    # Registration is setup here. Keep real hashes with a fresh salt per user,
+    # and leave the production work factor to the auth suite.
+    with patch("app.gateway.auth.password.bcrypt", wraps=bcrypt) as hasher:
+        hasher.gensalt = partial(bcrypt.gensalt, rounds=4)
+        response = client.post(
+            "/api/v1/auth/register",
+            json={"email": email, "password": "very-strong-password-123"},
+        )
     assert response.status_code == 201, response.text
     csrf_token = client.cookies.get("csrf_token")
     assert csrf_token
