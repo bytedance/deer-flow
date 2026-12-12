@@ -267,7 +267,7 @@ class ExtensionService(Protocol):
         return None
 
 
-#: Builds a run-event store from the frozen ``run_events`` config object.
+#: Builds a run-event store from a read-only snapshot of the ``run_events`` config.
 #: Both sides stay ``Any`` so this package depends on neither the harness nor Pydantic.
 RunEventStoreFactory = Callable[[Any], Any]
 
@@ -306,8 +306,8 @@ class ExtensionRegistry(Protocol):
     def run_event_store(self, name: str, factory: RunEventStoreFactory) -> bool:
         """Register a run-event store backend selectable as ``run_events.backend: <name>``.
 
-        ``factory`` receives the frozen ``run_events`` config object and returns
-        a store. False means the host does not support this contribution.
+        ``factory`` receives a read-only snapshot of the ``run_events`` config and
+        returns a store. False means the host does not support this contribution.
         """
         return False
 

@@ -39,6 +39,19 @@ def make_run_event_store(config=None, *, extensions: LoadedExtensions | None = N
     return _make_extension_store(config, extensions)
 
 
+def _read_only_snapshot(config):
+    """A detached, frozen copy: the Gateway keeps the original on ``app.state``,
+    so a factory that could assign to it would change settings for the whole process."""
+    from pydantic import ConfigDict
+
+    from deerflow.config.run_events_config import RunEventsConfig
+
+    class FrozenRunEventsConfig(RunEventsConfig):
+        model_config = ConfigDict(frozen=True)
+
+    return FrozenRunEventsConfig.model_validate(config.model_dump())
+
+
 def _make_extension_store(config, extensions: LoadedExtensions | None) -> RunEventStore:
     backend = config.backend
     if extensions is None:
@@ -46,7 +59,7 @@ def _make_extension_store(config, extensions: LoadedExtensions | None) -> RunEve
     factories = extensions.run_event_store_factories
     for source, (name, factory) in factories:
         if name == backend:
-            store = factory(config)
+            store = factory(_read_only_snapshot(config))
             if not isinstance(store, RunEventStore):
                 raise TypeError(f"run_events.backend {backend!r} factory from extension {source} returned {type(store).__name__}, not a RunEventStore")
             return store

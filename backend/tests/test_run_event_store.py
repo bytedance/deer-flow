@@ -1473,7 +1473,30 @@ class TestMakeRunEventStoreExtensions:
         config = RunEventsConfig(backend="custom")
         store = make_run_event_store(config, extensions=_snapshot_with_store("custom", factory))
         assert store is built
-        assert seen == [config]
+        assert [cfg.model_dump() for cfg in seen] == [config.model_dump()]
+
+    def test_factory_cannot_change_gateway_config(self):
+        """The Gateway keeps the config it passed in, so the factory must get a copy it cannot write to."""
+        from pydantic import ValidationError
+
+        from deerflow.config.run_events_config import RunEventsConfig
+        from deerflow.runtime.events.store import make_run_event_store
+
+        seen = []
+
+        def factory(cfg):
+            seen.append(cfg)
+            with pytest.raises(ValidationError):
+                cfg.track_token_usage = False
+            return MemoryRunEventStore()
+
+        config = RunEventsConfig(backend="custom", max_trace_content=4096)
+        make_run_event_store(config, extensions=_snapshot_with_store("custom", factory))
+
+        assert seen[0] is not config
+        assert isinstance(seen[0], RunEventsConfig)
+        assert seen[0].model_dump() == config.model_dump()
+        assert config.track_token_usage is True
 
     def test_factory_unknown_name_lists_registered(self):
         from deerflow.config.run_events_config import RunEventsConfig

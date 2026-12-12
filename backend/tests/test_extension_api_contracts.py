@@ -454,6 +454,20 @@ def test_registry_protocol_run_event_store_defaults_to_false():
     assert _Minimal().run_event_store("custom", factory) is False
 
 
+def test_standalone_registry_gets_no_run_event_store_default():
+    """The default reaches only subclasses: a structural registry written against an earlier contract stops matching."""
+    from deerflow_extension_api import ExtensionRegistry
+
+    earlier_methods = {name: (lambda self, *args: None) for name in vars(ExtensionRegistry) if not name.startswith("_") and name != "run_event_store"}
+    standalone = type("Standalone", (), earlier_methods)()
+
+    assert not isinstance(standalone, ExtensionRegistry)
+    assert not hasattr(standalone, "run_event_store")
+
+    current = type("Current", (), {**earlier_methods, "run_event_store": lambda self, name, factory: False})()
+    assert isinstance(current, ExtensionRegistry)
+
+
 def test_extension_service_contract_is_public_and_defaults_to_noop():
     class _Bare:
         pass
