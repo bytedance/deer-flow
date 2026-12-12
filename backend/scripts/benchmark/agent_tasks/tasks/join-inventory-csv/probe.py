@@ -14,7 +14,7 @@ from scripts.benchmark.agent_tasks.bundle import ProbeContext
 def _parse_number(raw: str) -> float | None:
     try:
         val = float(raw.strip())
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     return val if math.isfinite(val) else None
 
@@ -69,7 +69,25 @@ def check_inventory(ctx: ProbeContext) -> dict[str, Any]:
             "detail": f"could not decode CSV as UTF-8: {exc}",
         }
 
-    raw_rows = [row for row in csv.reader(io.StringIO(text)) if any(cell.strip() for cell in row)]
+    try:
+        raw_rows = list(csv.reader(io.StringIO(text, newline=""), strict=True))
+    except csv.Error as exc:
+        return {
+            "passed": False,
+            "fields": {
+                "exists": True,
+                "header": None,
+                "row_count": 0,
+                "skus": [],
+                "duplicate_skus": [],
+                "missing_skus": expected_order,
+                "extra_skus": [],
+                "wrong_rows": {},
+                "sorted": False,
+            },
+            "detail": f"invalid CSV: {exc}",
+        }
+
     if not raw_rows:
         return {
             "passed": False,
@@ -87,7 +105,7 @@ def check_inventory(ctx: ProbeContext) -> dict[str, Any]:
             "detail": "CSV file is empty",
         }
 
-    header = [cell.strip() for cell in raw_rows[0]]
+    header = list(raw_rows[0])
     data_rows = raw_rows[1:]
     if header != expected_header:
         return {
@@ -158,6 +176,8 @@ def check_inventory(ctx: ProbeContext) -> dict[str, Any]:
         issues.append(f"wrong values for skus: {', '.join(sorted(wrong_rows))}")
     if not is_sorted:
         issues.append(f"rows not sorted by sku ascending: {skus}")
+    if len(data_rows) != len(expected_rows) and not issues:
+        issues.append(f"row count mismatch: got {len(data_rows)}, expected {len(expected_rows)}")
 
     return {
         "passed": passed,

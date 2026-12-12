@@ -1,10 +1,12 @@
 """Classify why a trial ended before scoring its checks.
 
 Triage categories (see ``GradeRecord`` in ``bundle.py``):
-- ``blocked``: harness failure or provider/infrastructure failure ended the run;
-  excluded from pass rates (``passed = None``).
-- ``eval_error``: a check itself failed to execute or returned an invalid shape;
-  excluded from pass rates (``passed = None``).
+- ``blocked``: harness failure, incomplete/mismatched evidence, or
+  provider/infrastructure failure ended the run; excluded from pass rates
+  (``passed = None``).
+- ``eval_error``: a check itself failed to execute, evidence did not match its
+  directory/plan, or the scripted model hit a ``ScriptFault``; excluded from
+  pass rates (``passed = None``).
 - ``budget``: wall timeout, run limit stop reason, or token budget exceeded;
   graded normally and counted in pass rates.
 - ``behavior``: everything else; graded normally and counted in pass rates.
@@ -62,9 +64,9 @@ PROVIDER_FALLBACK_REASONS: frozenset[str] = frozenset(
 
 _PROVIDER_HTTP_STATUSES: frozenset[int] = frozenset({401, 403, 408, 429, 500, 502, 503, 504, 529})
 
-# Fallback exception class list used ONLY when ``state.json`` is missing or has
-# no ``deerflow_error_fallback`` marker. The middleware's structured marker in
-# ``state.json`` is the primary authority.
+# Fallback exception class list used ONLY when ``state.json`` is missing/unusable
+# or has no ``deerflow_error_fallback`` marker, and for retry-pending timeouts.
+# The middleware's structured marker in ``state.json`` is the primary authority.
 _PROVIDER_EXCEPTION_CLASSES: tuple[tuple[str, frozenset[str]], ...] = (
     ("rate_limited", frozenset({"RateLimitError", "TooManyRequestsError", "ResourceExhausted", "ThrottlingException"})),
     ("quota_exceeded", frozenset({"InsufficientQuotaError", "QuotaExceededError"})),
@@ -134,6 +136,19 @@ _HTTP_WRAPPER_EXCEPTION_CLASSES: frozenset[str] = frozenset(
     }
 )
 
+# Without state, an error counts as the agent's ONLY by an explicit exception
+# class in ``metadata.error_type`` (or a run stop_reason), never from words in
+# the error message.
+_AGENT_OWNED_EXCEPTION_CLASSES: frozenset[str] = frozenset(
+    {
+        "graphrecursionerror",
+        "contextoverflowerror",
+        "contextlengthexceedederror",
+    }
+)
+
+_SCRIPT_FAULT_CLASS = "scriptfault"
+
 _EXCEPTION_CLASS_TO_FLAG: dict[str, str] = {name.casefold(): flag for flag, names in _PROVIDER_EXCEPTION_CLASSES for name in names}
 
 _LEADING_EXCEPTION_RE = re.compile(r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_][A-Za-z0-9_]*)(?:\s*[:(\[]|\s*$)")
@@ -146,10 +161,7 @@ _HTTP_STATUS_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 
-_NON_BLOCKING_ERROR_PATTERN = re.compile(
-    r"\b(?:context[_\s-]?overflow|context[_\s-]?length[_\s-]?exceeded|maximum\s+context\s+length|graphrecursionerror)\b",
-    re.IGNORECASE,
-)
+_THREAD_DATA_KEYS: tuple[str, ...] = ("workspace_path", "uploads_path", "outputs_path")
 
 
 @dataclass(frozen=True)
@@ -210,7 +222,7 @@ def _match_exception_name(text: str) -> str | None:
 
 
 def _match_provider_error(text: str, *, error_type: str = "") -> str | None:
-    """Classify provider/transport error evidence conservatively (fallback when ``state.json`` is absent).
+    """Classify provider/transport error evidence conservatively.
 
     Order of trust:
     1. When ``error_type`` is present, match it against the provider/transport
@@ -224,12 +236,9 @@ def _match_provider_error(text: str, *, error_type: str = "") -> str | None:
     3. When ``error_type`` is absent, match a provider HTTP status code only
        when paired with explicit HTTP/status/error-code context.
 
-    Bare numbers (e.g. ``expected 500 rows``) and loose words never match.
+    Bare numbers (e.g. ``expected 500 rows``) and loose prose never match or
+    suppress provider evidence.
     """
-    combined = f"{error_type} {text}".strip()
-    if not combined or _NON_BLOCKING_ERROR_PATTERN.search(combined):
-        return None
-
     if error_type:
         flag = _match_exception_name(error_type)
         if flag is not None:
@@ -253,22 +262,143 @@ def _match_provider_error(text: str, *, error_type: str = "") -> str | None:
     return None
 
 
-def _run_ended_in_error(runs: Sequence[Any], events: Sequence[Any]) -> bool:
+def _extract_thread_ids_from_thread_data(state: Mapping[str, Any]) -> set[str]:
+    """Extract thread IDs from ``values.thread_data`` paths written by ``ThreadDataMiddleware``."""
+    values = state.get("values")
+    if not isinstance(values, Mapping):
+        return set()
+    thread_data = values.get("thread_data")
+    if not isinstance(thread_data, Mapping):
+        return set()
+    found: set[str] = set()
+    for key in _THREAD_DATA_KEYS:
+        raw = thread_data.get(key)
+        if not isinstance(raw, str) or not raw:
+            continue
+        parts = [part for part in re.split(r"[/\\]+", raw) if part]
+        for idx in range(len(parts) - 2):
+            if parts[idx] == "threads" and parts[idx + 2] == "user-data" and parts[idx + 1]:
+                found.add(parts[idx + 1])
+    return found
+
+
+def _extract_state_run_ids(state: Mapping[str, Any]) -> list[str]:
+    values = state.get("values")
+    if not isinstance(values, Mapping):
+        return []
+    messages = values.get("messages")
+    if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes)):
+        return []
+    run_ids: list[str] = []
+    for msg in messages:
+        if not isinstance(msg, Mapping):
+            continue
+        additional = msg.get("additional_kwargs")
+        if not isinstance(additional, Mapping):
+            continue
+        rid = additional.get("run_id")
+        if isinstance(rid, str) and rid.strip():
+            run_ids.append(rid.strip())
+    return run_ids
+
+
+def _state_binding(
+    state: Mapping[str, Any] | None,
+    record: TrialRecord,
+    runs: Sequence[Any],
+) -> tuple[Mapping[str, Any] | None, str]:
+    """Verify that ``state.json`` belongs to ``record.thread_id`` (and the final run).
+
+    Returns ``(usable_state_or_None, status)`` where status is one of
+    ``"missing"``, ``"matched"``, ``"unverified"``, ``"mismatch"``.
+    """
+    if state is None:
+        return None, "missing"
+    if not isinstance(state, Mapping):
+        return None, "unverified"
+    expected_thread_id = record.thread_id
+    if not isinstance(expected_thread_id, str) or not expected_thread_id.strip():
+        return None, "unverified"
+
+    thread_matched = False
+
+    if "thread_id" in state and state["thread_id"] is not None:
+        if not isinstance(state["thread_id"], str) or state["thread_id"] != expected_thread_id:
+            return None, "mismatch"
+        thread_matched = True
+
+    data_tids = _extract_thread_ids_from_thread_data(state)
+    if data_tids:
+        if any(tid != expected_thread_id for tid in data_tids):
+            return None, "mismatch"
+        thread_matched = True
+
+    state_run_ids = _extract_state_run_ids(state)
+    if state_run_ids and record.run_ids:
+        expected_set = set(record.run_ids)
+        if any(rid not in expected_set for rid in state_run_ids):
+            return None, "mismatch"
+        if record.run_ids[-1] not in state_run_ids:
+            return None, "mismatch"
+
+    state_meta = state.get("metadata")
+    state_trace = state_meta.get("deerflow_trace_id") if isinstance(state_meta, Mapping) else None
+    if isinstance(state_trace, str) and state_trace:
+        last_run = _last_run_record(record, runs)
+        run_meta = last_run.get("metadata") if isinstance(last_run, Mapping) else None
+        run_trace = run_meta.get("deerflow_trace_id") if isinstance(run_meta, Mapping) else None
+        if isinstance(run_trace, str) and run_trace and state_trace != run_trace:
+            return None, "mismatch"
+
+    if not thread_matched:
+        return None, "unverified"
+    return state, "matched"
+
+
+def _last_run_record(record: TrialRecord, runs: Sequence[Any]) -> Mapping[str, Any] | None:
+    if record.run_ids:
+        last_id = record.run_ids[-1]
+        for run in reversed(runs):
+            if isinstance(run, Mapping) and run.get("run_id") == last_id:
+                return run
+    for run in reversed(runs):
+        if isinstance(run, Mapping):
+            return run
+    return None
+
+
+def _events_for_last_run(record: TrialRecord, runs: Sequence[Any], events: Sequence[Any]) -> Sequence[Any]:
+    last_run_id: str | None = record.run_ids[-1] if record.run_ids else None
+    if last_run_id is None:
+        last_run = _last_run_record(record, runs)
+        if isinstance(last_run, Mapping) and isinstance(last_run.get("run_id"), str):
+            last_run_id = last_run["run_id"]
+    if last_run_id is None:
+        return events
+    scoped = [event for event in events if isinstance(event, Mapping) and event.get("run_id") == last_run_id]
+    return scoped if scoped else events
+
+
+def _run_ended_in_error(record: TrialRecord, runs: Sequence[Any], events: Sequence[Any]) -> bool:
+    scoped_events = _events_for_last_run(record, runs, events)
     terminal_status: str | None = None
-    for event in reversed(events):
+    for event in reversed(scoped_events):
         if isinstance(event, Mapping) and event.get("event_type") == "run.terminal":
             content = event.get("content")
             if isinstance(content, Mapping) and isinstance(content.get("status"), str):
                 terminal_status = content["status"]
             break
-    run_status = runs[-1].get("status") if runs and isinstance(runs[-1], Mapping) else None
-    if terminal_status == "success" or run_status == "success":
-        return False
+    last_run = _last_run_record(record, runs)
+    run_status = last_run.get("status") if isinstance(last_run, Mapping) else None
+    # Check ``error`` before ``success`` so one source saying ``success`` cannot
+    # mask a conflicting ``error`` from the other.
     if terminal_status == "error" or run_status == "error":
         return True
+    if terminal_status == "success" or run_status == "success":
+        return False
     if terminal_status is not None:
         return False
-    return any(isinstance(e, Mapping) and e.get("event_type") == "run.error" for e in events)
+    return any(isinstance(e, Mapping) and e.get("event_type") == "run.error" for e in scoped_events)
 
 
 def _last_state_ai_message(state: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
@@ -286,6 +416,16 @@ def _last_state_ai_message(state: Mapping[str, Any] | None) -> Mapping[str, Any]
     return None
 
 
+def _state_fallback_kwargs(state: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    last_state_ai = _last_state_ai_message(state)
+    if last_state_ai is None:
+        return None
+    additional = last_state_ai.get("additional_kwargs")
+    if isinstance(additional, Mapping) and additional.get("deerflow_error_fallback") is True:
+        return additional
+    return None
+
+
 def _tail_events_after_last_lead_response(events: Sequence[Any]) -> Sequence[Any]:
     last_lead_ai_index = -1
     for idx, event in enumerate(events):
@@ -298,56 +438,95 @@ def _tail_events_after_last_lead_response(events: Sequence[Any]) -> Sequence[Any
     return events[last_lead_ai_index + 1 :]
 
 
-def _has_non_blocking_error_event(events: Sequence[Any]) -> bool:
-    """Return True if terminal error events positively show an agent-owned error."""
-    for event in reversed(_tail_events_after_last_lead_response(events)):
+def _detect_script_fault(
+    record: TrialRecord,
+    runs: Sequence[Any],
+    events: Sequence[Any],
+    *,
+    state: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return a reason when ``ScriptFault`` ended the run (with or without state)."""
+    if not _run_ended_in_error(record, runs, events):
+        return None
+
+    fallback = _state_fallback_kwargs(state)
+    if fallback is not None:
+        err_type = str(fallback.get("error_type") or "").strip()
+        if _leading_exception_class(err_type) == _SCRIPT_FAULT_CLASS:
+            detail = str(fallback.get("error_detail") or err_type).strip()
+            return f"script fault: {detail[:200]}"
+
+    tail_events = _tail_events_after_last_lead_response(_events_for_last_run(record, runs, events))
+    for event in reversed(tail_events):
         if not isinstance(event, Mapping) or event.get("event_type") not in {"llm.error", "run.error"}:
             continue
         meta = event.get("metadata")
         err_type = str(meta.get("error_type") or "").strip() if isinstance(meta, Mapping) else ""
-        content_text = str(event.get("content") or "").strip()
-        combined = f"{err_type} {content_text}".strip()
-        if combined and _NON_BLOCKING_ERROR_PATTERN.search(combined):
+        if _leading_exception_class(err_type) == _SCRIPT_FAULT_CLASS:
+            content_text = str(event.get("content") or "").strip()
+            summary = f"{err_type}: {content_text}" if content_text else err_type
+            return f"script fault: {summary[:200]}"
+
+    return None
+
+
+def _has_agent_owned_error(
+    record: TrialRecord,
+    runs: Sequence[Any],
+    events: Sequence[Any],
+    metrics: TrialMetrics,
+) -> bool:
+    """Without state, attribute an error to the agent ONLY by stop_reason or ``metadata.error_type``."""
+    stop_reason = select_stop_reason(runs) or metrics.stop_reason
+    if stop_reason is not None and stop_reason not in INFRA_STOP_REASONS:
+        return True
+    tail_events = _tail_events_after_last_lead_response(_events_for_last_run(record, runs, events))
+    for event in reversed(tail_events):
+        if not isinstance(event, Mapping) or event.get("event_type") not in {"llm.error", "run.error"}:
+            continue
+        meta = event.get("metadata")
+        err_type = str(meta.get("error_type") or "").strip() if isinstance(meta, Mapping) else ""
+        if err_type and _leading_exception_class(err_type) in _AGENT_OWNED_EXCEPTION_CLASSES:
             return True
     return False
 
 
 def _detect_terminal_provider_error(
+    record: TrialRecord,
     runs: Sequence[Any],
     events: Sequence[Any],
     *,
     state: Mapping[str, Any] | None = None,
 ) -> tuple[str, str] | None:
     """Return ``(flag, reason)`` if a provider/infra failure ended the run."""
-    if not _run_ended_in_error(runs, events):
+    if not _run_ended_in_error(record, runs, events):
         return None
 
     # 1. Primary authority: LLMErrorHandlingMiddleware's structured fallback
-    #    marker on the last AI message in ``state.json``.
-    last_state_ai = _last_state_ai_message(state)
-    if last_state_ai is not None:
-        additional = last_state_ai.get("additional_kwargs")
-        if isinstance(additional, Mapping) and additional.get("deerflow_error_fallback") is True:
-            err_reason = str(additional.get("error_reason") or "").strip()
-            status_code = additional.get("error_status_code")
-            err_type = str(additional.get("error_type") or "").strip()
-            detail = str(additional.get("error_detail") or err_type or "").strip()
-            if err_reason in PROVIDER_FALLBACK_REASONS:
-                if err_reason in {"auth", "quota", "burst_rate"}:
-                    flag = _fallback_reason_to_flag(err_reason)
-                elif isinstance(status_code, int) and not isinstance(status_code, bool) and status_code in _PROVIDER_HTTP_STATUSES:
-                    flag = _status_to_flag(status_code)
-                else:
-                    flag = _match_provider_error(detail, error_type=err_type) or _fallback_reason_to_flag(err_reason)
-                return flag, f"provider error ({err_reason}): {detail or 'fallback response'}"
-            # The middleware classified this error as non-provider (e.g. ``generic``
-            # or ``context_overflow``); trust it instead of falling through.
-            return None
+    #    marker on the last AI message in a thread-verified ``state.json``.
+    fallback = _state_fallback_kwargs(state)
+    if fallback is not None:
+        err_reason = str(fallback.get("error_reason") or "").strip()
+        status_code = fallback.get("error_status_code")
+        err_type = str(fallback.get("error_type") or "").strip()
+        detail = str(fallback.get("error_detail") or err_type or "").strip()
+        if err_reason in PROVIDER_FALLBACK_REASONS:
+            if err_reason in {"auth", "quota", "burst_rate"}:
+                flag = _fallback_reason_to_flag(err_reason)
+            elif isinstance(status_code, int) and not isinstance(status_code, bool) and status_code in _PROVIDER_HTTP_STATUSES:
+                flag = _status_to_flag(status_code)
+            else:
+                flag = _match_provider_error(detail, error_type=err_type) or _fallback_reason_to_flag(err_reason)
+            return flag, f"provider error ({err_reason}): {detail or 'fallback response'}"
+        # The middleware classified this error as non-provider (e.g. ``generic``
+        # or ``context_overflow``); trust it instead of falling through.
+        return None
 
-    # 2. Fallback when ``state.json`` is missing or carries no fallback marker:
-    #    inspect ``llm.error`` and ``run.error`` events after the last successful
-    #    lead-agent ``llm.ai.response`` so earlier recovered errors do not block.
-    tail_events = _tail_events_after_last_lead_response(events)
+    # 2. Fallback when ``state.json`` is missing/unusable or carries no fallback
+    #    marker: inspect ``llm.error`` and ``run.error`` events after the last
+    #    successful lead-agent ``llm.ai.response`` so earlier recovered errors
+    #    do not block.
+    tail_events = _tail_events_after_last_lead_response(_events_for_last_run(record, runs, events))
     for event in reversed(tail_events):
         if not isinstance(event, Mapping) or event.get("event_type") != "llm.error":
             continue
@@ -372,6 +551,70 @@ def _detect_terminal_provider_error(
     return None
 
 
+def _detect_retry_pending_timeout(
+    record: TrialRecord,
+    runs: Sequence[Any],
+    events: Sequence[Any],
+) -> tuple[str, str] | None:
+    """Detect a run-phase wall timeout that hit while waiting to retry a provider error.
+
+    When the last model/tool evidence after the last lead response (or from the
+    start of the run) is an ``llm.error`` of a provider or transport class, with
+    no later lead response and no later tool result, DeerFlow was backing off to
+    retry a provider failure rather than running out of agent wall budget.
+    """
+    if record.status != "timeout" or record.error is None or record.error.phase != "run" or record.error.type == "TrialKilled":
+        return None
+    tail_events = _tail_events_after_last_lead_response(_events_for_last_run(record, runs, events))
+    for event in reversed(tail_events):
+        if not isinstance(event, Mapping):
+            continue
+        event_type = event.get("event_type")
+        if event_type == "llm.tool.result":
+            # A tool result followed any earlier error, so the agent was not
+            # waiting to retry a provider failure.
+            return None
+        if event_type == "llm.error":
+            meta = event.get("metadata")
+            err_type = str(meta.get("error_type") or "").strip() if isinstance(meta, Mapping) else ""
+            content_text = str(event.get("content") or "").strip()
+            flag = _match_provider_error(content_text, error_type=err_type)
+            if flag is not None:
+                summary = f"{err_type}: {content_text}" if err_type and not content_text.startswith(err_type) else (content_text or err_type)
+                return flag, f"provider retry pending at wall timeout: {summary[:200]}"
+            return None
+    return None
+
+
+def _is_unclassified_model_error(
+    record: TrialRecord,
+    runs: Sequence[Any],
+    events: Sequence[Any],
+    *,
+    state: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether the run ended in an unclassified (``generic``) model error."""
+    if not _run_ended_in_error(record, runs, events):
+        return False
+    fallback = _state_fallback_kwargs(state)
+    if fallback is not None:
+        return str(fallback.get("error_reason") or "").strip() == "generic"
+    tail_events = _tail_events_after_last_lead_response(_events_for_last_run(record, runs, events))
+    for event in reversed(tail_events):
+        if not isinstance(event, Mapping) or event.get("event_type") != "llm.error":
+            continue
+        meta = event.get("metadata")
+        err_type = str(meta.get("error_type") or "").strip() if isinstance(meta, Mapping) else ""
+        content_text = str(event.get("content") or "").strip()
+        err_cls = _leading_exception_class(err_type) if err_type else None
+        if err_cls == _SCRIPT_FAULT_CLASS or err_cls in _AGENT_OWNED_EXCEPTION_CLASSES:
+            return False
+        if _match_provider_error(content_text, error_type=err_type) is not None:
+            return False
+        return True
+    return False
+
+
 def _fallback_reason_to_flag(reason: str) -> str:
     if reason == "auth":
         return "auth_error"
@@ -387,12 +630,112 @@ def _add_flag(flags: list[str], flag: str) -> None:
         flags.append(flag)
 
 
-def _missing_terminal_runs(record: TrialRecord, runs: Sequence[Any], events: Sequence[Any]) -> list[str]:
-    expected_run_ids = list(record.run_ids) or [run["run_id"] for run in runs if isinstance(run, Mapping) and isinstance(run.get("run_id"), str)]
+def _check_required_evidence(
+    record: TrialRecord,
+    runs: Sequence[Any],
+    events: Sequence[Any],
+) -> TriageDecision | None:
+    """Verify ``runs.json``, ``run.terminal``, and ``run.delivery`` per ``record.run_ids`` and ``record.thread_id``."""
+    if record.status not in {"completed", "timeout"}:
+        return None
+    if record.status == "timeout" and (record.error is None or record.error.phase != "run" or record.error.type == "TrialKilled"):
+        return None
+
+    missing_flags: list[str] = []
+    problems: list[str] = []
+
+    expected_thread_id = record.thread_id if isinstance(record.thread_id, str) and record.thread_id.strip() else None
+    if expected_thread_id is None:
+        _add_flag(missing_flags, "missing_thread_id")
+        problems.append("trial.json has no thread_id")
+
+    expected_run_ids = [rid for rid in record.run_ids if isinstance(rid, str) and rid.strip()]
     if not expected_run_ids:
-        return []
-    terminal_run_ids = {event.get("run_id") for event in events if isinstance(event, Mapping) and event.get("event_type") == "run.terminal" and isinstance(event.get("run_id"), str)}
-    return [run_id for run_id in expected_run_ids if run_id not in terminal_run_ids]
+        _add_flag(missing_flags, "missing_runs")
+        problems.append("trial.json has no run_ids")
+
+    if missing_flags:
+        return TriageDecision(
+            triage="blocked",
+            reason=f"{record.status} trial incomplete evidence: {'; '.join(problems)}",
+            flags=["incomplete_evidence", *missing_flags],
+        )
+
+    assert expected_thread_id is not None
+
+    runs_by_id: dict[str, list[Mapping[str, Any]]] = {}
+    wrong_thread_runs: list[str] = []
+    for run in runs:
+        if not isinstance(run, Mapping):
+            continue
+        rid = run.get("run_id")
+        tid = run.get("thread_id")
+        if tid != expected_thread_id:
+            wrong_thread_runs.append(str(rid or "<unknown>"))
+        if isinstance(rid, str) and rid:
+            runs_by_id.setdefault(rid, []).append(run)
+
+    missing_run_records: list[str] = []
+    duplicate_run_records: list[str] = []
+    for rid in expected_run_ids:
+        matched = runs_by_id.get(rid, [])
+        if not matched:
+            missing_run_records.append(rid)
+        elif len(matched) > 1:
+            duplicate_run_records.append(rid)
+
+    if missing_run_records:
+        _add_flag(missing_flags, "missing_run_record")
+        problems.append(f"missing runs.json record for run(s): {', '.join(missing_run_records)}")
+    if duplicate_run_records:
+        _add_flag(missing_flags, "duplicate_run_record")
+        problems.append(f"duplicate runs.json records for run(s): {', '.join(duplicate_run_records)}")
+    if wrong_thread_runs:
+        _add_flag(missing_flags, "thread_id_mismatch")
+        problems.append(f"runs.json thread_id mismatch on run(s): {', '.join(wrong_thread_runs)}")
+
+    terminal_runs: set[str] = set()
+    delivery_runs: set[str] = set()
+    wrong_thread_events = 0
+    for event in events:
+        if not isinstance(event, Mapping):
+            continue
+        ev_tid = event.get("thread_id")
+        ev_rid = event.get("run_id")
+        if ev_tid != expected_thread_id:
+            wrong_thread_events += 1
+            continue
+        if not isinstance(ev_rid, str) or not ev_rid:
+            continue
+        ev_type = event.get("event_type")
+        content = event.get("content")
+        if ev_type == "run.terminal" and isinstance(content, Mapping) and isinstance(content.get("status"), str):
+            terminal_runs.add(ev_rid)
+        elif ev_type == "run.delivery" and isinstance(content, Mapping) and isinstance(content.get("paths"), list):
+            delivery_runs.add(ev_rid)
+
+    if wrong_thread_events:
+        _add_flag(missing_flags, "thread_id_mismatch")
+        problems.append(f"{wrong_thread_events} event(s) carry a thread_id other than {expected_thread_id}")
+
+    missing_terminal = [rid for rid in expected_run_ids if rid not in terminal_runs]
+    if missing_terminal:
+        _add_flag(missing_flags, "missing_terminal_event")
+        problems.append(f"missing run.terminal event for run(s): {', '.join(missing_terminal)}")
+
+    missing_delivery = [rid for rid in expected_run_ids if rid not in delivery_runs]
+    if missing_delivery:
+        _add_flag(missing_flags, "missing_delivery_receipt")
+        problems.append(f"missing run.delivery event for run(s): {', '.join(missing_delivery)}")
+
+    if missing_flags:
+        return TriageDecision(
+            triage="blocked",
+            reason=f"{record.status} trial incomplete evidence: {'; '.join(problems)}",
+            flags=["incomplete_evidence", *missing_flags],
+        )
+
+    return None
 
 
 def check_blocked(
@@ -403,7 +746,7 @@ def check_blocked(
     *,
     state: Mapping[str, Any] | None = None,
 ) -> TriageDecision | None:
-    """Return a ``blocked`` decision before running checks, or ``None`` if gradable."""
+    """Return a ``blocked`` or ``eval_error`` decision before running checks, or ``None`` if gradable."""
     flags: list[str] = []
 
     if record.status == "harness_error":
@@ -416,11 +759,10 @@ def check_blocked(
         return TriageDecision(triage="blocked", reason=reason, flags=flags)
 
     # A timeout counts as ``budget`` only when the wall budget stopped a run
-    # that actually started and produced run records (and was not force-killed
-    # by the parent process); every other timeout is a harness failure and must
-    # stay out of the pass rate.
+    # that actually started (and was not force-killed by the parent process);
+    # every other timeout is a harness failure and stays out of the pass rate.
     if record.status == "timeout":
-        if not (record.error is not None and record.error.phase == "run" and record.error.type != "TrialKilled" and bool(runs)):
+        if not (record.error is not None and record.error.phase == "run" and record.error.type != "TrialKilled" and bool(record.run_ids or runs)):
             _add_flag(flags, "harness_timeout")
             if record.error is not None:
                 _add_flag(flags, f"phase:{record.error.phase}")
@@ -429,39 +771,56 @@ def check_blocked(
                 reason = "harness timeout without run evidence"
             return TriageDecision(triage="blocked", reason=reason, flags=flags)
 
+    # Check required run records, delivery receipts, terminal events, and thread
+    # identity before trusting any event or run field.
+    missing_evidence = _check_required_evidence(record, runs, events)
+    if missing_evidence is not None:
+        return missing_evidence
+
     stop_reason = select_stop_reason(runs) or metrics.stop_reason
     if stop_reason in INFRA_STOP_REASONS:
         _add_flag(flags, stop_reason)
         return TriageDecision(triage="blocked", reason=f"infrastructure stop_reason: {stop_reason}", flags=flags)
 
-    provider = _detect_terminal_provider_error(runs, events, state=state)
+    effective_state, state_status = _state_binding(state, record, runs)
+
+    # A ScriptFault is a defect in the test script or model invocation, never
+    # an agent failure, whether or not state.json was collected.
+    script_fault = _detect_script_fault(record, runs, events, state=effective_state)
+    if script_fault is not None:
+        return TriageDecision(triage="eval_error", reason=script_fault, flags=["script_fault"])
+
+    provider = _detect_terminal_provider_error(record, runs, events, state=effective_state)
     if provider is not None:
         flag, reason = provider
         _add_flag(flags, "provider_error")
         _add_flag(flags, flag)
         return TriageDecision(triage="blocked", reason=reason, flags=flags)
 
-    # A real failed run always writes state.json unless state collection failed.
-    # When state is absent and the events neither identify a provider error nor
-    # positively show an agent-owned error, the failure cannot be attributed.
-    if state is None and _run_ended_in_error(runs, events) and not _has_non_blocking_error_event(events):
-        _add_flag(flags, "incomplete_evidence")
-        _add_flag(flags, "state_missing")
-        return TriageDecision(
-            triage="blocked",
-            reason="run ended in error and final thread state was not collected; failure cannot be attributed",
-            flags=flags,
-        )
+    retry_pending = _detect_retry_pending_timeout(record, runs, events)
+    if retry_pending is not None:
+        flag, reason = retry_pending
+        _add_flag(flags, "provider_error")
+        _add_flag(flags, flag)
+        _add_flag(flags, "retry_pending")
+        return TriageDecision(triage="blocked", reason=reason, flags=flags)
 
-    if record.status in {"completed", "timeout"}:
-        missing_terminal = _missing_terminal_runs(record, runs, events)
-        if missing_terminal:
-            _add_flag(flags, "incomplete_evidence")
-            return TriageDecision(
-                triage="blocked",
-                reason=f"{record.status} trial missing run.terminal event for run(s): {', '.join(missing_terminal)}",
-                flags=flags,
-            )
+    # A real failed run writes state.json unless state collection failed. When
+    # state is absent or cannot be tied to this trial's thread and events do not
+    # positively show a provider error or an agent-owned error class/stop_reason,
+    # the failure cannot be attributed.
+    if effective_state is None and _run_ended_in_error(record, runs, events) and not _has_agent_owned_error(record, runs, events, metrics):
+        _add_flag(flags, "incomplete_evidence")
+        if state_status == "mismatch":
+            _add_flag(flags, "state_thread_mismatch")
+            reason = "run ended in error and state.json does not match this trial's thread or final run; failure cannot be attributed"
+        elif state_status == "unverified":
+            _add_flag(flags, "state_unverified")
+            reason = "run ended in error and state.json could not be tied to this trial's thread; failure cannot be attributed"
+        else:
+            _add_flag(flags, "state_missing")
+            reason = "run ended in error and final thread state was not collected; failure cannot be attributed"
+        return TriageDecision(triage="blocked", reason=reason, flags=flags)
 
     return None
 
@@ -505,12 +864,21 @@ def triage_trial(
         _add_flag(flags, "tool_errors")
     if stop_reason:
         _add_flag(flags, stop_reason)
+    if not metrics.usage_complete:
+        _add_flag(flags, "usage_incomplete")
+
+    effective_state, _ = _state_binding(state, record, runs)
+    if _is_unclassified_model_error(record, runs, events, state=effective_state):
+        _add_flag(flags, "model_error_unclassified")
 
     any_run_timeout = any(isinstance(run, Mapping) and run.get("status") == "timeout" for run in runs)
     timed_out = record.status == "timeout" or any_run_timeout
     if timed_out:
         _add_flag(flags, "timeout")
 
+    # Known usage (exact or floor) above max_tokens is ``budget``; incomplete
+    # usage at or below max_tokens stays out of ``budget`` and carries
+    # ``usage_incomplete``.
     token_exceeded = record.budget.max_tokens is not None and metrics.total_tokens > record.budget.max_tokens
     if token_exceeded:
         _add_flag(flags, "token_budget_exceeded")

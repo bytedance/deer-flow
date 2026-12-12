@@ -9,10 +9,46 @@ from typing import Any
 from scripts.benchmark.agent_tasks.bundle import ProbeContext
 
 
+class _StrictJSONError(ValueError):
+    pass
+
+
+def _reject_constant(constant: str) -> Any:
+    raise _StrictJSONError(f"non-JSON constant {constant!r} is not allowed")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise _StrictJSONError(f"non-finite JSON number: {token[:40]!r}")
+    return value
+
+
+def _unique_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise _StrictJSONError(f"duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _parse_strict_json(text: str) -> Any:
+    return json.loads(
+        text,
+        parse_constant=_reject_constant,
+        parse_float=_parse_finite_float,
+        object_pairs_hook=_unique_object_pairs,
+    )
+
+
 def _as_number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError:
+        return None
     return val if math.isfinite(val) else None
 
 
@@ -45,8 +81,8 @@ def check_totals(ctx: ProbeContext) -> dict[str, Any]:
         }
 
     try:
-        actual = json.loads(output_path.read_text(encoding="utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        actual = _parse_strict_json(output_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         return {
             "passed": False,
             "fields": {
@@ -99,16 +135,15 @@ def check_totals(ctx: ProbeContext) -> dict[str, Any]:
             "detail": "'totals' must be a JSON object",
         }
 
-    normalized_totals = {str(k).strip(): v for k, v in raw_totals.items()}
-    missing_regions = sorted(set(expected_totals) - set(normalized_totals))
-    extra_regions = sorted(set(normalized_totals) - set(expected_totals))
+    missing_regions = sorted(set(expected_totals) - set(raw_totals))
+    extra_regions = sorted(set(raw_totals) - set(expected_totals))
     wrong_regions: dict[str, dict[str, Any]] = {}
     for region, exp_val in sorted(expected_totals.items()):
-        if region not in normalized_totals:
+        if region not in raw_totals:
             continue
-        act_num = _as_number(normalized_totals[region])
+        act_num = _as_number(raw_totals[region])
         if not _num_equal(act_num, exp_val):
-            wrong_regions[region] = {"actual": normalized_totals[region], "expected": exp_val}
+            wrong_regions[region] = {"actual": raw_totals[region], "expected": exp_val}
 
     grand_ok = _num_equal(actual_grand, expected_grand)
     passed = grand_ok and not missing_regions and not extra_regions and not extra_keys and not wrong_regions
@@ -131,7 +166,7 @@ def check_totals(ctx: ProbeContext) -> dict[str, Any]:
             "exists": True,
             "grand_total": actual_grand_raw,
             "expected_grand_total": expected_grand,
-            "totals": normalized_totals,
+            "totals": dict(raw_totals),
             "missing_regions": missing_regions,
             "extra_regions": extra_regions,
             "extra_keys": extra_keys,
