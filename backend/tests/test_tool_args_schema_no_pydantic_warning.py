@@ -87,7 +87,7 @@ _SANDBOX_TOOL_CASES = [
         read_file_tool,
         {"path": "/tmp/x"},
         ("path",),
-        ("path", "description", "start_line", "end_line"),
+        ("path", "description", "start_line", "end_line", "start_column"),
     ),
     (
         write_file_tool,
@@ -126,8 +126,8 @@ _SANDBOX_TOOL_FORWARDING_CASES = [
     ),
     (
         read_file_tool,
-        {"path": "/path", "description": "description", "start_line": 2, "end_line": 3},
-        ("/path", "description", 2, 3),
+        {"path": "/path", "description": "description", "start_line": 2, "end_line": 2, "start_column": 3},
+        ("/path", "description", 2, 2, 3),
     ),
     (
         write_file_tool,

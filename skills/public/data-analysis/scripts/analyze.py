@@ -6,10 +6,12 @@ Supports schema inspection, SQL queries, statistical summaries, and result expor
 """
 
 import argparse
+import codecs
 import glob
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -413,7 +415,29 @@ def _load_csv(
         )
     except (duckdb.Error, OSError) as e:
         reason = str(e).strip().split("\n", 1)[0]
+        # DuckDB's wording differs between versions, so decode the bytes instead.
+        if isinstance(e, duckdb.Error) and _is_readable_non_utf8(file_path):
+            reason = (
+                "the file is not valid UTF-8. Convert it to UTF-8 (for example, "
+                'save it as "CSV UTF-8" in Excel) and run the analysis again.'
+            )
         raise ValueError(f"Failed to load CSV '{file_path}': {reason}") from e
+
+
+def _is_readable_non_utf8(file_path: str) -> bool:
+    """Stream the file through a UTF-8 decoder after DuckDB rejected it."""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    try:
+        with open(file_path, "rb") as handle:
+            while chunk := handle.read(1 << 16):
+                decoder.decode(chunk)
+        decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        return True
+    except OSError:
+        # Keep DuckDB's original diagnostic when the file cannot be reread.
+        return False
+    return False
 
 
 def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) -> str:
@@ -529,11 +553,13 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
         print(msg)
         return msg
 
+    rows = [["NULL" if v is None else _text_cell(v) for v in row] for row in rows]
+
     # Calculate column widths
     col_widths = [len(str(c)) for c in columns]
     for row in rows:
         for i, val in enumerate(row):
-            col_widths[i] = max(col_widths[i], len(str(val)))
+            col_widths[i] = max(col_widths[i], len(val))
 
     # Cap column width
     max_width = 40
@@ -547,7 +573,7 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
     parts.append(separator)
     for row in rows:
         row_str = " | ".join(
-            str(v)[:max_width].ljust(col_widths[i]) for i, v in enumerate(row)
+            v[:max_width].ljust(col_widths[i]) for i, v in enumerate(row)
         )
         parts.append(row_str)
 
@@ -555,6 +581,50 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
     result = "\n".join(parts)
     print(result)
     return result
+
+
+# Nested text cells (CSV, Markdown, console) share _json_default for DECIMAL but
+# not _json_value: that one is the lossless JSON export and raises on non-finite
+# floats and colliding MAP keys, while a display cell must always render. It
+# also uses isoformat() where a text cell shows the same str() as a top-level one.
+def _text_value(value: object) -> object:
+    """Convert a nested DuckDB value to JSON-ready data, with text for MAP keys."""
+    if isinstance(value, dict):
+        # Keys that print the same, possible only with UNION keys, keep the
+        # last entry. This is display text; use the JSON export for exact keys.
+        return {
+            key
+            if key is None or isinstance(key, (str, int, float, bool))
+            else str(_text_value(key)): _text_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_text_value(item) for item in value]
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    if isinstance(value, Decimal):
+        try:
+            return _json_default(value)
+        except ValueError:
+            return str(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        # Bare NaN/Infinity are not valid JSON, so nested cells carry them as strings.
+        return "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    # DATE, TIME, TIMESTAMP, INTERVAL, UUID: the text a top-level cell gets.
+    return str(value)
+
+
+def _text_cell(value: object) -> str:
+    """Render one result value for CSV, Markdown or the console without Python reprs."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple, dict)):
+        return json.dumps(_text_value(value), ensure_ascii=False)
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    return str(value)
 
 
 # Keep table escapes and encode inline markup as text. Character references
@@ -574,7 +644,7 @@ _MARKDOWN_AUTOLINK_PREFIX = re.compile(r"https?:(?=//)|www\.", re.IGNORECASE)
 
 def _markdown_cell(value: object) -> str:
     """Preserve cell text and render only source line breaks as ``<br>``."""
-    escaped = str(value).translate(_MARKDOWN_CELL_ESCAPES)
+    escaped = _text_cell(value).translate(_MARKDOWN_CELL_ESCAPES)
     # GFM can consume entities verbatim inside a bare autolink. Defer link
     # detection until after entity decoding by escaping the prefix punctuation.
     escaped = _MARKDOWN_AUTOLINK_PREFIX.sub(
@@ -680,7 +750,7 @@ def _export_results(
         with open(output_file, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(columns)
-            writer.writerows(rows)
+            writer.writerows([_text_cell(v) for v in row] for row in rows)
 
     elif ext == ".json":
         duplicates = [name for name, count in Counter(columns).items() if count > 1]

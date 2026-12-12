@@ -200,8 +200,15 @@ class TestDetectors:
         )
         assert f"card {CARD_VISA} on file" in messages[0].content
 
-    def test_credit_card_luhn_invalid_untouched(self):
-        original = "card 1234 5678 9012 3456 on file"
+    @pytest.mark.parametrize("card", ["3782 822463 10005", "3782-822463-10005", "3056 930902 5904"])
+    def test_credit_card_4_6_grouping_redacted(self, card):
+        # American Express prints as 4-6-5 and Diners Club as 4-6-4.
+        messages, _ = _run_model_call(_make_middleware(), [HumanMessage(f"card {card} on file")])
+        assert re.fullmatch(r"card \[CREDIT_CARD_[a-z]{27}\] on file", messages[0].content)
+
+    @pytest.mark.parametrize("card", ["1234 5678 9012 3456", "3782 822463 10006"])
+    def test_credit_card_luhn_invalid_untouched(self, card):
+        original = f"card {card} on file"
         messages, _ = _run_model_call(_make_middleware(), [HumanMessage(original)])
         assert messages[0].content == original
 

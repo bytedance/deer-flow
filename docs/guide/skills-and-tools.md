@@ -62,6 +62,9 @@ CSV paths passed to `--files` select individual files. For example, quote
 A missing input, unsupported file format, or CSV import failure stops the
 analysis without exporting partial results or caching that import. Older cache
 entries are rebuilt on demand.
+CSV input must be UTF-8, with or without a BOM. A CSV in another encoding, such
+as GBK from Excel on Chinese Windows, stops with a message that asks you to
+convert it, for example by saving it as "CSV UTF-8" in Excel.
 The `.xlsx` reader continues to use the spatial extension. Legacy workbooks that
 cannot be opened are reported and skipped while other input files continue;
 analysis fails if no tables can be loaded.
@@ -293,6 +296,8 @@ its requested issue limit; the `prs` command remains available for pull requests
 Users can explicitly activate an enabled skill for a single turn by starting the request with `/skill-name`, for example `/data-analysis analyze uploads/foo.csv`. DeerFlow loads that skill's `SKILL.md` as hidden current-turn context while leaving the base prompt limited to skill metadata. Slash activation respects disabled skills, custom-agent skill whitelists, and existing channel commands such as `/new` and `/help`.
 
 Data-analysis Markdown exports escape table delimiters, inline Markdown syntax, and HTML in column names and values so the preview preserves the original text. Actual cell line breaks render as `<br>` so multiline data stays within its table cell.
+
+Data-analysis CSV and Markdown exports and the printed query table write nested LIST, STRUCT and MAP values as JSON text, with dates, times and timestamps as text and BLOBs as hex, instead of Python reprs. Non-finite floats inside those values are written as the strings `"NaN"`, `"Infinity"` and `"-Infinity"`, so every nested cell is valid JSON. Top-level BLOB columns are also written as hex, matching the JSON export (`'ab'::BLOB` is `6162`, not `b'ab'`), and a top-level NaN or infinity cell keeps DuckDB's plain text (`nan`, `inf`). NULL is an empty cell in both exports and `NULL` in the printed table. In Markdown the nested JSON text gets the same escaping as any other cell (for example `[` becomes `&#91;`), so it renders as the literal text.
 
 Data-analysis JSON exports require unique result column names. For joins that
 return repeated names such as `id`, use SQL aliases (`AS left_id`, `AS right_id`)
