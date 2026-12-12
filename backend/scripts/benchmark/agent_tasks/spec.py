@@ -10,6 +10,7 @@ patch per arm, the tasks it runs and how often. A trial is one
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any, Literal
 
@@ -173,6 +174,21 @@ class ExperimentSpec(_Model):
         if "name" not in self.model:
             raise ValueError("model needs a 'name'")
         return self
+
+
+def task_digest(task: TaskSpec) -> str:
+    """SHA-256 over the relative path and content of every file of the task.
+
+    ``plan`` records it per task in ``experiment.json``; ``grade`` compares it,
+    so evidence is never graded against a task that changed after the run.
+    """
+    if task.root is None:
+        raise ValueError("task was not loaded from a directory")
+    digest = hashlib.sha256()
+    for path in sorted(item for item in task.root.rglob("*") if item.is_file() and "__pycache__" not in item.parts):
+        digest.update(path.relative_to(task.root).as_posix().encode("utf-8") + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).hexdigest().encode("ascii") + b"\n")
+    return digest.hexdigest()
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:

@@ -27,7 +27,7 @@ from typing import Any
 
 from .bundle import ARM_FILE, EXPERIMENT_FILE, ArmRecord, ExperimentRecord, arm_dir, write_json
 from .config import BACKEND_DIR, merged_models, model_identity, trial_config, trial_context
-from .spec import ExperimentSpec, TaskSpec
+from .spec import ExperimentSpec, TaskSpec, task_digest
 
 # Descriptor fields that are reported but are not part of the fingerprint.
 BY_TASK_FILE = "by_task.json"
@@ -187,16 +187,6 @@ def _label(value: Any) -> str:
 
 def _sha256_json(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
-
-
-def task_digest(task: TaskSpec) -> str:
-    """SHA-256 over the relative path and content of every file in the task directory."""
-    assert task.root is not None
-    digest = hashlib.sha256()
-    for path in sorted(item for item in task.root.rglob("*") if item.is_file() and "__pycache__" not in item.parts):
-        digest.update(path.relative_to(task.root).as_posix().encode("utf-8") + b"\0")
-        digest.update(hashlib.sha256(path.read_bytes()).hexdigest().encode("ascii") + b"\n")
-    return digest.hexdigest()
 
 
 def _git(root: Path, *args: str) -> bytes | None:

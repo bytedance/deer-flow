@@ -160,14 +160,22 @@ class EventLog:
             },
         )
 
-    def llm_error(self, message: str = "RateLimitError: 429") -> None:
-        self.add("llm.error", "trace", message)
+    def llm_error(self, message: str = "Error code: 429 - rate limit exceeded", *, error_type: str = "RateLimitError") -> None:
+        """A model call that raised. ``error_type`` is the exception class; the content is its message."""
+        self.add("llm.error", "trace", message, {"caller": "lead_agent", "status": "error", "error_type": error_type})
+
+    def run_error(self, message: str = "", *, error_type: str | None = None) -> None:
+        self.add("run.error", "error", message, {"error_type": error_type} if error_type else {})
 
     def middleware(self, tag: str, *, name: str, action: str, hook: str = "after_model", changes: dict[str, Any] | None = None) -> None:
         self.add(f"middleware:{tag}", "middleware", {"name": name, "hook": hook, "action": action, "changes": changes or {}})
 
-    def finish(self, *, status: str = "success", delivered: list[str] | None = None, produced: list[str] | None = None, error: str | None = None) -> None:
+    def finish(self, *, status: str = "success", delivered: list[str] | None = None, produced: list[str] | None = None, error: str | None = None, run_end: bool = True) -> None:
         """Close the run.
+
+        A real run writes ``run.end`` even when a model call failed, and no
+        ``run.error``; see ``model_failure_events``. ``error`` writes a
+        ``run.error`` in place of ``run.end``, as a crash of the graph does.
 
         ``delivered`` holds the user-data paths the agent presented, such as
         ``outputs/a.json``. ``produced`` holds the output files the run wrote and
@@ -175,8 +183,8 @@ class EventLog:
         never presented.
         """
         if error is not None:
-            self.add("run.error", "error", error)
-        else:
+            self.run_error(error)
+        elif run_end:
             self.add("run.end", "outputs", {"messages": []}, {"status": "success"})
         presented = [f"{VIRTUAL_USER_DATA}/{path}" for path in delivered or []]
         written = [f"{VIRTUAL_USER_DATA}/{path}" for path in (delivered if produced is None else produced) or []]
@@ -214,6 +222,25 @@ def delivery_events(prompt: str, delivered: list[str], *, model: str = MODEL_NAM
         log.tool_result(call_id, None, "Successfully presented files", stamped=False)
     log.ai("Done.", cache_read=800)
     log.finish(delivered=delivered)
+    return log.events
+
+
+def model_failure_events(prompt: str, *, error_type: str = "RateLimitError", message: str = "Error code: 429 - rate limit exceeded") -> list[dict[str, Any]]:
+    """A run whose model call raised. Pair it with ``run_record(events, status="error")``."""
+    log = EventLog()
+    log.start(prompt)
+    log.llm_error(message, error_type=error_type)
+    log.finish(status="error")
+    return log.events
+
+
+def cancelled_events(prompt: str) -> list[dict[str, Any]]:
+    """A run cancelled at the wall budget. Pair it with ``run_record(events, status="interrupted")``."""
+    log = EventLog()
+    log.start(prompt)
+    log.run_error(error_type="CancelledError")
+    log.run_error(error_type="CancelledError")
+    log.finish(status="interrupted", run_end=False)
     return log.events
 
 

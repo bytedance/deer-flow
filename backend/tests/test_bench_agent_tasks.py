@@ -116,6 +116,16 @@ def test_synthetic_trial_round_trips_through_the_bundle_reader(tmp_path: Path):
     assert manifest == {"files": [{"path": "outputs/summary.json", "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}]}
 
 
+def test_synthetic_failures_have_the_shape_of_real_failed_runs():
+    failed = synthetic.model_failure_events("p", error_type="RateLimitError")
+    assert [event["event_type"] for event in failed] == ["run.start", "llm.human.input", "llm.error", "run.end", "run.delivery", "run.terminal"]
+    assert failed[2]["metadata"]["error_type"] == "RateLimitError" and failed[-1]["content"] == {"status": "error"}
+
+    cancelled = synthetic.cancelled_events("p")
+    assert [event["event_type"] for event in cancelled] == ["run.start", "llm.human.input", "run.error", "run.error", "run.delivery", "run.terminal"]
+    assert cancelled[2]["metadata"] == {"error_type": "CancelledError"} and cancelled[-1]["content"] == {"status": "interrupted"}
+
+
 def test_grades_round_trip_and_keep_excluded_trials_without_a_verdict(tmp_path: Path):
     graded = GradeRecord(
         experiment="demo",
