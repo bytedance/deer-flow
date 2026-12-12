@@ -1508,11 +1508,14 @@ class RunJournal(BaseCallbackHandler):
             model_name or "unknown",
             {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
         )
-        bucket["input_tokens"] += int(input_tokens or 0)
+        input_tokens = int(input_tokens or 0)
+        bucket["input_tokens"] += input_tokens
         bucket["output_tokens"] += int(output_tokens or 0)
         bucket["total_tokens"] += int(total_tokens)
+        # Clamp per call so excess hits cannot discount another call to this model.
+        cache_read_tokens = max(0, min(cache_read_tokens, input_tokens))
         if cache_read_tokens > 0:
-            bucket["cache_read_tokens"] = bucket.get("cache_read_tokens", 0) + int(cache_read_tokens)
+            bucket["cache_read_tokens"] = bucket.get("cache_read_tokens", 0) + cache_read_tokens
 
     @staticmethod
     def _extract_cache_read(usage_dict: dict) -> int:

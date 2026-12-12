@@ -47,12 +47,12 @@ class SubagentTokenCollector(BaseCallbackHandler):
                     total_tk = input_tk + output_tk
                 if total_tk <= 0:
                     continue
-                # Prompt-cache hits (needed for cache-aware cost accounting)
+                # Batch usage aggregates these records without going through the journal.
                 details = usage_dict.get("input_token_details") or {}
                 cache_read_tk = 0
                 if isinstance(details, Mapping):
                     try:
-                        cache_read_tk = max(int(details.get("cache_read") or 0), 0)
+                        cache_read_tk = max(0, min(int(details.get("cache_read") or 0), input_tk))
                     except (TypeError, ValueError):
                         cache_read_tk = 0
                 # Capture the model that actually produced this response so the

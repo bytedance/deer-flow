@@ -440,30 +440,31 @@ async def test_include_active_picks_up_running_progress_snapshot(tmp_path):
 
 
 class TestJournalCacheRead:
-    def test_cache_read_accumulates_as_sparse_key(self) -> None:
+    @pytest.mark.parametrize(("reported", "expected"), [(8, 8), (100, 10)])
+    def test_cache_read_is_bounded_before_accumulating_calls(self, reported: int, expected: int) -> None:
         j = _journal()
         j.on_llm_end(
             _make_llm_response(
-                usage={"input_tokens": 100, "output_tokens": 10, "total_tokens": 110, "input_token_details": {"cache_read": 80}},
+                usage={"input_tokens": 10, "output_tokens": 10, "total_tokens": 20, "input_token_details": {"cache_read": reported}},
                 model_name="m",
             ),
             run_id=uuid4(),
             parent_run_id=None,
             tags=["lead_agent"],
         )
-        # Second call without cache hits still accumulates into the same bucket.
+        # Excess hits from the first call must not discount the second call.
         j.on_llm_end(
-            _make_llm_response(usage={"input_tokens": 50, "output_tokens": 5, "total_tokens": 55}, model_name="m"),
+            _make_llm_response(usage={"input_tokens": 90, "output_tokens": 5, "total_tokens": 95}, model_name="m"),
             run_id=uuid4(),
             parent_run_id=None,
             tags=["lead_agent"],
         )
         data = j.get_completion_data()
         assert data["token_usage_by_model"]["m"] == {
-            "input_tokens": 150,
+            "input_tokens": 100,
             "output_tokens": 15,
-            "total_tokens": 165,
-            "cache_read_tokens": 80,
+            "total_tokens": 115,
+            "cache_read_tokens": expected,
         }
 
     def test_bucket_without_cache_hits_keeps_legacy_shape(self) -> None:
@@ -480,7 +481,8 @@ class TestJournalCacheRead:
             "total_tokens": 15,
         }
 
-    def test_external_records_carry_cache_read(self) -> None:
+    @pytest.mark.parametrize(("reported", "expected"), [(25, {"cache_read_tokens": 25}), (100, {"cache_read_tokens": 40}), (-1, {})])
+    def test_external_records_carry_cache_read(self, reported: int, expected: dict[str, int]) -> None:
         j = _journal()
         j.record_external_llm_usage_records(
             [
@@ -491,11 +493,12 @@ class TestJournalCacheRead:
                     "input_tokens": 40,
                     "output_tokens": 10,
                     "total_tokens": 50,
-                    "cache_read_tokens": 25,
+                    "cache_read_tokens": reported,
                 },
             ],
         )
-        assert j.get_completion_data()["token_usage_by_model"]["sub-m"]["cache_read_tokens"] == 25
+        bucket = j.get_completion_data()["token_usage_by_model"]["sub-m"]
+        assert bucket == {"input_tokens": 40, "output_tokens": 10, "total_tokens": 50, **expected}
 
     def test_deepseek_raw_usage_normalizes_to_cache_read(self) -> None:
         """Pin the DeepSeek chat-completions shape end-to-end: the raw
@@ -534,28 +537,30 @@ class TestJournalCacheRead:
         }
         assert bucket["input_tokens"] - bucket["cache_read_tokens"] == raw["prompt_cache_miss_tokens"]
 
-    def test_collector_extracts_cache_read_from_usage_metadata(self) -> None:
+    @pytest.mark.parametrize(("reported", "expected"), [(20, 20), (100, 30)])
+    def test_collector_extracts_cache_read_from_usage_metadata(self, reported: int, expected: int) -> None:
         from deerflow.subagents.token_collector import SubagentTokenCollector
 
         collector = SubagentTokenCollector("subagent:general-purpose")
         collector.on_llm_end(
             _make_llm_response(
-                usage={"input_tokens": 30, "output_tokens": 6, "total_tokens": 36, "input_token_details": {"cache_read": 20}},
+                usage={"input_tokens": 30, "output_tokens": 6, "total_tokens": 36, "input_token_details": {"cache_read": reported}},
                 model_name="sub-m",
             ),
             run_id=uuid4(),
         )
         records = collector.snapshot_records()
         assert len(records) == 1
-        assert records[0]["cache_read_tokens"] == 20
+        assert records[0]["cache_read_tokens"] == expected
 
-    def test_collector_omits_cache_read_key_when_no_cache_hits(self) -> None:
+    @pytest.mark.parametrize("usage", [{"input_tokens": 30}, {"input_tokens": 0, "input_token_details": {"cache_read": 5}}])
+    def test_collector_omits_cache_read_key_when_no_cache_hits(self, usage: dict) -> None:
         from deerflow.subagents.token_collector import SubagentTokenCollector
 
         collector = SubagentTokenCollector("subagent:general-purpose")
         collector.on_llm_end(
             _make_llm_response(
-                usage={"input_tokens": 30, "output_tokens": 6, "total_tokens": 36},
+                usage={**usage, "output_tokens": 6, "total_tokens": usage["input_tokens"] + 6},
                 model_name="sub-m",
             ),
             run_id=uuid4(),

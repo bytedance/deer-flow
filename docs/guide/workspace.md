@@ -14,8 +14,10 @@ zero-filled daily details; runs with zero reported tokens still show details.
 Reporting requires `runs:read` permission and a SQLite or PostgreSQL database;
 it is unavailable in the static demo. Counts reflect persisted provider usage,
 may be incomplete during active runs or when providers omit usage, and are not
-a provider bill. Cache hits are included in input tokens. Daily buckets use the
-browser's current UTC offset and attribute a run to its creation date.
+a provider bill. Cache hits count toward input tokens. Before adding calls to
+each model's totals, DeerFlow caps each call's cache hits at its input count.
+Daily buckets use the browser's current UTC offset and attribute a run to its
+creation date.
 The page reuses the existing `/api/console` APIs; their optional cost and currency
 fields and server-side pricing configuration remain supported.
 See [dashboard behavior and design](../../frontend/docs/token-usage-dashboard.md).
