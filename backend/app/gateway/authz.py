@@ -211,10 +211,12 @@ async def _route_authorization_config_async() -> AuthorizationConfig:
 
 
 # --- Provider cache (W1/F1) ---
-# Keyed by config object identity (id) so the expensive model_dump() signature
-# is only recomputed when get_app_config() returns a new object (hot-reload).
+# Keyed by config object identity so the expensive model_dump() signature is
+# only recomputed when get_app_config() returns a new object (hot-reload). The
+# cache holds the config object itself: a bare id() could be reused by a newer
+# config once the old object is freed, and would then serve the old provider.
 _route_provider_cache: dict[str, AuthorizationProvider] = {}
-_route_provider_config_id: int | None = None
+_route_provider_config: AuthorizationConfig | None = None
 _route_provider_config_sig: str | None = None
 
 
@@ -249,32 +251,33 @@ def _get_cached_route_provider(config: AuthorizationConfig) -> AuthorizationProv
     The provider is cached per config object identity. When ``get_app_config()``
     returns a new object (hot-reload), the signature is recomputed and compared;
     only an actual content change triggers re-resolution. This avoids calling
-    ``model_dump()`` on every request — the fast path is a single ``id()`` check.
+    ``model_dump()`` on every request — the fast path is a single ``is`` check
+    against the cached config, which the cache keeps alive. Comparing ``id()``
+    values instead goes stale after two reloads between requests: the second
+    reloaded config can be allocated at the freed address of the cached one.
     """
-    global _route_provider_config_id, _route_provider_config_sig, _route_provider_cache
-
-    config_id = id(config)
+    global _route_provider_config, _route_provider_config_sig, _route_provider_cache
 
     # Fast path: same config object as last time → return cached provider.
-    if config_id == _route_provider_config_id and _route_provider_cache:
+    if config is _route_provider_config and _route_provider_cache:
         return _route_provider_cache.get("provider")
 
     # Config object changed (hot-reload): compute signature to check if
     # content actually changed or just the wrapper object identity.
     sig = repr(sorted(config.model_dump().items()))
     if sig == _route_provider_config_sig and _route_provider_cache:
-        # Same content, different object — update id, reuse provider.
-        _route_provider_config_id = config_id
+        # Same content, different object — track it, reuse provider.
+        _route_provider_config = config
         return _route_provider_cache.get("provider")
 
     # Content changed (or first call): re-resolve into a local first,
-    # then publish id + sig + provider together to avoid a race window.
+    # then publish config + sig + provider together to avoid a race window.
     _route_provider_cache.clear()
 
     provider = resolve_authorization_provider(config)
     if provider is not None:
         _route_provider_cache["provider"] = provider
-    _route_provider_config_id = config_id
+    _route_provider_config = config
     _route_provider_config_sig = sig
     return provider
 

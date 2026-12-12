@@ -59,7 +59,7 @@ def write_configs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions_path))
     # Start from an empty route provider cache and restore it afterwards.
     monkeypatch.setattr(authz, "_route_provider_cache", {})
-    monkeypatch.setattr(authz, "_route_provider_config_id", None)
+    monkeypatch.setattr(authz, "_route_provider_config", None)
     monkeypatch.setattr(authz, "_route_provider_config_sig", None)
 
     def write(config_yaml: str) -> None:
