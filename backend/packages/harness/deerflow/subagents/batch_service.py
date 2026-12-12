@@ -33,6 +33,7 @@ from deerflow.subagents.executor import (
     request_cancel_background_task,
     run_on_isolated_subagent_loop,
 )
+from deerflow.subagents.provider_failures import PROVIDER_OUTAGE_REASONS
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.file_io import run_file_io
 
@@ -125,7 +126,8 @@ _pending_releases: set[Future[None]] = set()
 # Terminal outcomes must not keep durable attempts leased forever when resource
 # teardown hangs. The execution supervisor still owns those resources afterwards.
 _TERMINAL_CLEANUP_GRACE_SECONDS = 60.0
-_PROVIDER_UNAVAILABLE_REASONS = frozenset({"transient", "busy", "circuit_open"})
+# The reason stage is shared with the item-level judgement; what makes this one
+# stricter is the status code and error code checked below, not the reason set.
 _NON_OUTAGE_ERROR_CODES = frozenset(
     {
         "authentication_error",
@@ -152,7 +154,7 @@ def _has_provider_unavailable_fallback(result: object) -> bool:
         metadata = message.get("additional_kwargs")
         if not isinstance(metadata, dict) or metadata.get("deerflow_error_fallback") is not True:
             return False
-        if metadata.get("error_reason") not in _PROVIDER_UNAVAILABLE_REASONS:
+        if metadata.get("error_reason") not in PROVIDER_OUTAGE_REASONS:
             return False
         status_code = metadata.get("error_status_code")
         if isinstance(status_code, int) and not isinstance(status_code, bool) and status_code in {401, 403, 429}:
@@ -957,6 +959,28 @@ class SubagentBatchService:
                     lease_owner=lease.owner,
                     error=result.error,
                     now=datetime.now(UTC),
+                )
+                return
+            if getattr(result, "provider_outage", False):
+                # The endpoint, not this item, ended the attempt: hand the
+                # attempt back and let the item wait instead of spending the
+                # rest of its tries on a service that is down (#8972).
+                await self._repository.requeue_item_after_provider_outage(
+                    item_id,
+                    lease_owner=lease.owner,
+                    error=result.error,
+                    now=datetime.now(UTC),
+                    token_usage=_usage(result.token_usage_records, effective_model),
+                    model_name=effective_model,
+                    # Waiting out a rate limit is about this item; pausing the
+                    # batch is a claim the endpoint is down for everyone, and it
+                    # uses the same classification as the pause below.
+                    pauses_batch=_has_provider_unavailable_fallback(result),
+                    # Handing the attempt back is only safe while nothing ran:
+                    # a tool that already executed had side effects, and the
+                    # item's remaining budget still has to bound how often it
+                    # runs. A 502 before the first tool keeps the refund.
+                    refund_attempt=not getattr(result, "tool_executed", False),
                 )
                 return
             truncated = len(raw_result) > self._config.max_result_chars

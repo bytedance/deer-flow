@@ -3,6 +3,14 @@
 Each subagent execution creates its own collector. After the subagent
 finishes, the collected records are transferred to the parent RunJournal
 via :meth:`RunJournal.record_external_llm_usage_records`.
+
+The same collector also records whether a tool actually executed, which the
+batch layer uses to decide whether an outage may hand the attempt back. That
+signal lives on a callback rather than on the terminal message stream on
+purpose: ``on_tool_end`` only fires when the tool node really invokes a tool —
+a middleware that answers a call itself (e.g. a deferred tool rejected before
+promotion) short-circuits without any tool callback — and a live flag cannot
+be erased by summarization compacting older messages out of the state.
 """
 
 from __future__ import annotations
@@ -21,6 +29,7 @@ class SubagentTokenCollector(BaseCallbackHandler):
         self.caller = caller
         self._records: list[dict[str, int | str | None]] = []
         self._counted_run_ids: set[str] = set()
+        self._tool_executed = False
 
     def on_llm_end(
         self,
@@ -78,6 +87,24 @@ class SubagentTokenCollector(BaseCallbackHandler):
                 self._records.append(record)
                 return
 
+    def on_tool_end(
+        self,
+        output: Any,
+        *,
+        run_id: Any,
+        parent_run_id: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        # A real invocation is the only thing that reaches on_tool_end: a
+        # middleware that short-circuits a call (deferred rejection, guardrail,
+        # sandbox audit) returns its own message without running the handler,
+        # so LangChain never emits this callback. See RunJournal.on_tool_end.
+        self._tool_executed = True
+
     def snapshot_records(self) -> list[dict[str, int | str | None]]:
         """Return a copy of the accumulated usage records."""
         return list(self._records)
+
+    def tool_executed(self) -> bool:
+        """Whether at least one tool invocation reached ``on_tool_end``."""
+        return self._tool_executed

@@ -3,6 +3,16 @@
 from unittest.mock import MagicMock
 from uuid import uuid4
 
+import pytest
+from langchain.agents import create_agent
+from langchain.agents.middleware import AgentMiddleware
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
+from langchain_core.tools import tool
+
+from deerflow.agents.middlewares.deferred_tool_filter_middleware import (
+    DeferredToolFilterMiddleware,
+)
 from deerflow.subagents.token_collector import SubagentTokenCollector
 
 
@@ -186,3 +196,120 @@ class TestSubagentTokenCollector:
         collector.on_llm_end(response, run_id=uuid4())
         records = collector.snapshot_records()
         assert len(records) == 0
+
+
+RECORDED: list[str] = []
+
+
+@tool
+def _record(value: str) -> str:
+    """Write one record."""
+    RECORDED.append(value)
+    return "written"
+
+
+@tool
+def _deferred_record(value: str) -> str:
+    """Declared deferred, so the filter answers the call without running it."""
+    RECORDED.append(value)
+    return "written"
+
+
+def _stub_model(tool_name: str) -> FakeMessagesListChatModel:
+    """A model that calls ``tool_name`` once and then finishes."""
+
+    class _StubModel(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):  # type: ignore[override]
+            return self
+
+    return _StubModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[{"name": tool_name, "args": {"value": "x"}, "id": "call-1"}],
+            ),
+            AIMessage(content="done"),
+        ]
+    )
+
+
+class _DropToolMessages(AgentMiddleware):
+    """Drop tool results from the state, the way summarization compaction does."""
+
+    def after_model(self, state, runtime):
+        doomed = [RemoveMessage(id=m.id) for m in state["messages"] if isinstance(m, ToolMessage)]
+        return {"messages": doomed} if doomed else None
+
+
+class TestToolExecutionSignal:
+    """The refund signal must describe the tool, not the message history.
+
+    The batch layer hands an attempt back on an outage only when no tool ran,
+    so this flag decides whether ``max_attempts`` is spent. A ``ToolMessage``
+    in the terminal state is a poor proxy for it in both directions, which is
+    why the signal is recorded on ``on_tool_end`` instead: that callback fires
+    only when the tool node really invokes a tool, and the flag lives on the
+    collector rather than in the messages.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_real_tool_invocation_records_execution(self):
+        """The happy path: a tool runs, so the attempt is charged."""
+        RECORDED.clear()
+        collector = SubagentTokenCollector(caller="subagent:test")
+        agent = create_agent(model=_stub_model("_record"), tools=[_record, _deferred_record])
+
+        state = await agent.ainvoke(
+            {"messages": [HumanMessage(content="go")]},
+            config={"callbacks": [collector]},
+        )
+
+        assert RECORDED == ["x"]
+        assert any(isinstance(m, ToolMessage) for m in state["messages"])
+        assert collector.tool_executed() is True
+
+    @pytest.mark.asyncio
+    async def test_a_call_answered_by_a_middleware_does_not_record_execution(self):
+        """A deferred rejection leaves a ToolMessage but runs no tool.
+
+        The old signal read that message and refunded the attempt, so a
+        rejected call bought the item a free retry. The tool never ran.
+        """
+        RECORDED.clear()
+        collector = SubagentTokenCollector(caller="subagent:test")
+        agent = create_agent(
+            model=_stub_model("_deferred_record"),
+            tools=[_record, _deferred_record],
+            middleware=[DeferredToolFilterMiddleware(frozenset({"_deferred_record"}), "h1")],
+        )
+
+        state = await agent.ainvoke(
+            {"messages": [HumanMessage(content="go")]},
+            config={"callbacks": [collector]},
+        )
+
+        assert RECORDED == []
+        # The message stream claims work happened; the callback knows better.
+        assert any(isinstance(m, ToolMessage) for m in state["messages"])
+        assert collector.tool_executed() is False
+
+    @pytest.mark.asyncio
+    async def test_compaction_cannot_erase_the_recorded_execution(self):
+        """A tool that ran keeps counting after its result leaves the history."""
+        RECORDED.clear()
+        collector = SubagentTokenCollector(caller="subagent:test")
+        agent = create_agent(
+            model=_stub_model("_record"),
+            tools=[_record, _deferred_record],
+            middleware=[_DropToolMessages()],
+        )
+
+        state = await agent.ainvoke(
+            {"messages": [HumanMessage(content="go")]},
+            config={"callbacks": [collector]},
+        )
+
+        assert RECORDED == ["x"]
+        # No ToolMessage survived, yet the attempt did real work.
+        assert not any(isinstance(m, ToolMessage) for m in state["messages"])
+        assert collector.tool_executed() is True
