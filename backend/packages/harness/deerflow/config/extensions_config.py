@@ -88,13 +88,62 @@ _non_atomic_fallback_targets: set[Path] = set()
 _non_atomic_fallback_targets_lock = threading.Lock()
 
 
+# Spellings of the Streamable HTTP transport that DeerFlow accepts, as used by
+# MCP server READMEs and other clients. They are mapped to ``http``, the only
+# value the runtime routes.
+_MCP_STREAMABLE_HTTP_ALIASES = frozenset({"streamable_http", "streamable-http", "streamablehttp"})
+_MCP_CANONICAL_TRANSPORTS = frozenset({"stdio", "sse", "http"})
+
+
+def _is_whitespace_only(value: Any) -> bool:
+    return isinstance(value, str) and bool(value) and not value.strip()
+
+
 def normalize_mcp_transport_alias(data: Any) -> Any:
-    """Promote MCP-spec ``transport`` to ``type`` when ``type`` is absent."""
-    if isinstance(data, dict):
+    """Promote MCP-spec ``transport`` to ``type`` and canonicalize its value.
+
+    ``type`` takes precedence when both are given, unless it is empty or
+    whitespace-only. Recognized transport literals are stripped and lowercased,
+    and the Streamable HTTP spellings are mapped to ``http``, so every
+    downstream ``type in ("sse", "http")`` check agrees with what the Gateway
+    and the frontend parser already accept.
+
+    Any other value is returned untouched. The Gateway runs this validator on
+    the raw config it hands to the editor, so an unresolved ``$ENV_VAR``
+    placeholder must keep its exact spelling to still resolve after it is
+    written back.
+
+    The result is stable: normalizing an already normalized mapping changes
+    nothing, so routing does not depend on whether the config has been dumped
+    and read back.
+    """
+    if not isinstance(data, dict):
+        return data
+    raw_type = data.get("type")
+    blank_type = _is_whitespace_only(raw_type)
+    if raw_type and not blank_type:
+        transport_type = raw_type
+    else:
         transport = data.get("transport")
-        if transport and not data.get("type"):
-            return {**data, "type": transport}
-    return data
+        blank_transport = _is_whitespace_only(transport)
+        # A whitespace-only ``type`` only gives way to a string ``transport``,
+        # so a malformed alias next to it cannot turn into a validation error.
+        if transport and not blank_transport and (isinstance(transport, str) or not blank_type):
+            transport_type = transport
+        elif blank_type or blank_transport:
+            # Neither field names a transport, so this is the stdio default.
+            # Return the canonical value: checks such as
+            # ``uses_user_scoped_stdio_auth`` compare against ``"stdio"``.
+            return {**data, "type": "stdio"}
+        else:
+            return data
+    if isinstance(transport_type, str):
+        normalized = transport_type.strip().lower()
+        if normalized in _MCP_STREAMABLE_HTTP_ALIASES:
+            transport_type = "http"
+        elif normalized in _MCP_CANONICAL_TRANSPORTS:
+            transport_type = normalized
+    return {**data, "type": transport_type}
 
 
 class McpRoutingConfig(BaseModel):
@@ -316,7 +365,10 @@ class McpServerConfig(BaseModel):
     """Configuration for a single MCP server."""
 
     enabled: bool = Field(default=True, description="Whether this MCP server is enabled")
-    type: str = Field(default="stdio", description="Transport type: 'stdio', 'sse', or 'http'")
+    type: str = Field(
+        default="stdio",
+        description="Transport type: 'stdio', 'sse', or 'http'. Values are case-insensitive and surrounding whitespace is ignored; 'streamable_http', 'streamable-http' and 'streamablehttp' are accepted as aliases for 'http'.",
+    )
     command: str | None = Field(default=None, description="Command to execute to start the MCP server (for stdio type)")
     args: list[str] = Field(default_factory=list, description="Arguments to pass to the command (for stdio type)")
     cwd: str | None = Field(default=None, description="Working directory for the MCP server process (for stdio type)")
