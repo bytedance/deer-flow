@@ -46,12 +46,15 @@ this lets the provider see the placeholders and surrounding tool text.
 
 ## Structured-only tool results
 
-When an MCP tool returns `structuredContent` with an empty `content` list,
+When an MCP tool returns `structuredContent` with an empty `content` list or
+only empty/whitespace text blocks (including embedded text resources),
 DeerFlow exposes the JSON result as model-visible text, over stdio, HTTP and
 SSE. For stdio servers, file references in its string values follow the same
 `/mnt/user-data/...` translation as text results. The text is stored with the
 tool result, so the tool output budget applies to it like any other result.
-The tool artifact retains the original JSON. Existing content blocks take
+The JSON block precedes the original blank blocks, so whitespace cannot crowd
+the structured data out of the budgeted preview.
+The tool artifact retains the original JSON. Existing nonblank text/media blocks take
 precedence over the fallback, and errors follow the usual error handling.
 
 ## Tool results without content
