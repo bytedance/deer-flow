@@ -1,12 +1,16 @@
 import asyncio
+import json
 import re
 from types import SimpleNamespace
 from typing import Annotated
 
+import anthropic
+import httpx
 import pytest
 from _agent_e2e_helpers import FakeToolCallingModel
 from langchain.agents import create_agent
 from langchain.tools import InjectedToolCallId
+from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
@@ -14,14 +18,17 @@ from langgraph.types import Command
 
 from deerflow.agents import thread_state as thread_state_module
 from deerflow.agents.lead_agent import agent as lead_agent_module
+from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCaptureMiddleware
 from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
 from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
 from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
 from deerflow.agents.thread_state import ThreadState, merge_delegations
 from deerflow.config.app_config import AppConfig
 from deerflow.config.model_config import ModelConfig
 from deerflow.config.sandbox_config import SandboxConfig
+from deerflow.models.claude_provider import ClaudeChatModel
 from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
 from deerflow.runtime.goal import build_goal_state
 from deerflow.subagents.status_contract import make_subagent_additional_kwargs
@@ -681,7 +688,7 @@ class TestBeforeModelCapture:
         assert out is not None
         assert [(entry["id"], entry["status"], entry["run_id"]) for entry in out["delegations"]] == [("old-call", "cancelled", "run-old")]
         ledger = merge_delegations(existing, out["delegations"])
-        request = middleware._inject(SimpleNamespace(messages=messages, state={"delegations": ledger}, override=lambda **kwargs: SimpleNamespace(**kwargs)))
+        request, _pending = middleware._prepare_request(SimpleNamespace(messages=messages, tools=[], state={"delegations": ledger}, runtime=None, override=lambda **kwargs: SimpleNamespace(**kwargs)))[:2]
         data = next(message.content for message in request.messages if isinstance(message, HumanMessage) and "<durable_context_data>" in message.content)
         assert "do NOT delegate again" not in data
         assert "[cancelled] research auth" in data
@@ -1086,11 +1093,16 @@ class TestGraphIntegration:
         assert "call_1" not in compacted_ids
 
         last_call_messages = model.received[-1]
-        injected = [message for message in last_call_messages if isinstance(message, HumanMessage) and message.additional_kwargs.get("durable_context_data") and "## Work already delegated" in message.content]
-        assert injected, "delegation ledger was not injected after summarization"
-        assert "research auth" in injected[0].content
-        assert "AUTH_USES_JWT_SENTINEL" in injected[0].content
-        assert "compressed summary" in injected[0].content
+        injected = [message for message in last_call_messages if isinstance(message, HumanMessage) and message.additional_kwargs.get("durable_context_data")]
+        assert injected, "durable context was not injected after summarization"
+        # The block is append-only history now: the ledger ride-alongs from the
+        # first turn and the post-compaction refresh are separate messages, and
+        # the later one supersedes the fields it restates.
+        injected_text = "\n".join(str(message.content) for message in injected)
+        assert "## Work already delegated" in injected_text
+        assert "research auth" in injected_text
+        assert "AUTH_USES_JWT_SENTINEL" in injected_text
+        assert "compressed summary" in injected_text
 
 
 def test_mixed_acceptance_gaps_stay_actionable_in_data_after_real_compaction():
@@ -1294,6 +1306,28 @@ class TestDurableContextInjection:
         assert "research auth" in data[0].content
         assert "EARLIER_WORK_SUMMARY" not in authority[0].content
         assert "research auth" not in authority[0].content
+
+    def test_summary_owned_task_notes_heading_survives_without_task_notes(self):
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(
+            model=model,
+            tools=[],
+            middleware=[DurableContextMiddleware(task_continuity_enabled=False)],
+            state_schema=ThreadState,
+        )
+        summary = "Earlier work.\n## Task working notes\nDeadline stays Friday."
+
+        agent.invoke(
+            {
+                "messages": [HumanMessage(content="continue")],
+                "summary_text": summary,
+            }
+        )
+
+        data = [message for message in model.received[-1] if isinstance(message, HumanMessage) and message.additional_kwargs.get("durable_context_data")]
+        assert data, "summary-only durable block was not injected"
+        assert "## Task working notes" in data[0].content
+        assert "Deadline stays Friday." in data[0].content
 
     def test_untrusted_context_values_stay_out_of_system_message(self):
         model = RecordingFakeModel(responses=[AIMessage(content="ok")])
@@ -1551,9 +1585,12 @@ class TestActiveGoalInjection:
         result = agent.invoke({"messages": [HumanMessage(content="Go ahead.")]}, config)
 
         assert result["summary_text"] == "The user approved a plan and the agent started reading files."
-        assert not any(_GOAL_OBJECTIVE in str(message.content) for message in result["messages"])
+        # The objective is gone from the visible turn that stated it — what the
+        # model reads is the hidden durable block, which is persisted history now
+        # (#7320) rather than a per-call re-render.
+        assert not any(_GOAL_OBJECTIVE in str(message.content) for message in result["messages"] if not (getattr(message, "additional_kwargs", None) or {}).get("hide_from_ui"))
         data = _goal_data_messages(model.received[-1])
-        assert data and _GOAL_OBJECTIVE in data[0].content
+        assert data and any(_GOAL_OBJECTIVE in message.content for message in data)
         assert "as you would a request in a user message" in _system_text(model.received[-1])
 
 
@@ -1675,3 +1712,281 @@ def test_artifact_projection_coexists_with_task_notes_and_summary():
     assert "art_a1b2c3d4" in blocks[0]
     assert "Import the report" in blocks[0]
     assert "Previously generated a report." in blocks[0]
+
+
+def test_durable_emission_does_not_rekey_captured_tool_messages():
+    """The durable update must not re-key an existing ToolMessage.
+
+    The occurrence key and generated handles include the message id, so a
+    re-keyed result reads as a new occurrence on the next capture. Duplicate
+    handles are minted and the originals trim out under the entry cap, after
+    which the handles the model already saw stop resolving.
+    """
+    from langgraph.prebuilt.tool_node import ToolCallRequest
+
+    from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCaptureMiddleware
+    from deerflow.agents.middlewares.artifact_resolution_middleware import ArtifactResolutionMiddleware
+    from deerflow.config.tool_artifact_config import ToolArtifactConfig
+
+    paths = [f"/x/f{i}.pdf" for i in range(10)]
+
+    @tool(response_format="content_and_artifact")
+    def make_files() -> tuple[str, dict]:
+        """Make ten files."""
+        return "made", {"structured_content": {"files": paths}}
+
+    @tool
+    def noop() -> str:
+        """Do nothing."""
+        return "ok"
+
+    saver = InMemorySaver()
+    model = FakeToolCallingModel(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "make_files", "args": {}, "id": "call-1", "type": "tool_call"}]),
+            AIMessage(content="made them"),
+            AIMessage(content="", tool_calls=[{"name": "noop", "args": {}, "id": "call-2", "type": "tool_call"}]),
+            AIMessage(content="done"),
+        ]
+    )
+    graph = create_agent(
+        model=model,
+        tools=[make_files, noop],
+        middleware=[ArtifactCaptureMiddleware(ToolArtifactConfig(max_entries=10)), DurableContextMiddleware()],
+        state_schema=ThreadState,
+        checkpointer=saver,
+    )
+    config = {"configurable": {"thread_id": "review-thread"}}
+    first = graph.invoke({"messages": [HumanMessage(content="make")]}, config, context={"thread_id": "review-thread"})
+    handles = [entry["handle"] for entry in first["tool_artifacts"]]
+    assert len(handles) == 10
+
+    second = graph.invoke({"messages": [HumanMessage(content="noop")]}, config, context={"thread_id": "review-thread"})
+    assert [entry["handle"] for entry in second["tool_artifacts"]] == handles
+    tool_ids = [message.id for message in second["messages"] if isinstance(message, ToolMessage)]
+    assert not any(message_id and message_id.endswith("__durable") for message_id in tool_ids)
+
+    @tool
+    def read_file(path: str) -> str:
+        """Read a file back."""
+        return path
+
+    resolver = ArtifactResolutionMiddleware()
+    for entry in second["tool_artifacts"]:
+        request = ToolCallRequest(
+            tool_call={"name": "read_file", "args": {"path": entry["handle"]}, "id": "read", "type": "tool_call"},
+            tool=read_file,
+            state=second,
+            runtime=SimpleNamespace(context={"thread_id": "review-thread"}),
+        )
+        resolved = resolver.wrap_tool_call(request, lambda r: ToolMessage(content=r.tool_call["args"]["path"], tool_call_id="read"))
+        assert resolved.content == entry["real_ref"]
+
+
+def _request_view(messages):
+    """Comparable view of what a model call actually received."""
+    return [(str(getattr(message, "type", "")), str(message.content)) for message in messages]
+
+
+class TestRequestPrefixStability:
+    """#7320: consecutive model requests must share the whole previous request.
+
+    Providers that cache prompts only reuse one when the new request starts with
+    the entire previous request, so the durable block must be a stable prefix and
+    its changes must land after it instead of rewriting it.
+    """
+
+    def test_mid_run_change_appends_instead_of_rewriting(self):
+        model = RecordingFakeModel(
+            responses=[
+                AIMessage(content="", id="ai-1", tool_calls=[{"name": "task", "args": {"description": "research auth", "prompt": "do it", "subagent_type": "general-purpose"}, "id": "call_1", "type": "tool_call"}]),
+                AIMessage(content="all done"),
+            ]
+        )
+        agent = create_agent(model=model, tools=[fake_task], middleware=[DurableContextMiddleware()], state_schema=ThreadState)
+
+        agent.invoke({"messages": [HumanMessage(content="research auth then summarize")]})
+
+        assert len(model.received) == 2
+        first = _request_view(model.received[0])
+        second = _request_view(model.received[1])
+        # Bound tools put the authority contract on the first call, before any
+        # durable content exists, so the second call keeps the whole first
+        # request in order, with the update appended after everything —
+        # including the tool batch, whose assistant/tool adjacency the ordering
+        # contract requires.
+        assert first[0][0] == "system" and "## Durable context authority contract" in first[0][1]
+        assert second[: len(first)] == first
+        ai_index = next(index for index, (kind, _content) in enumerate(second) if kind == "ai")
+        assert second[ai_index + 1][0] == "tool"
+        assert second[-1][0] == "human" and "## Work already delegated" in second[-1][1]
+
+    def test_frozen_block_is_not_rewritten_across_calls(self):
+        model = RecordingFakeModel(
+            responses=[
+                AIMessage(content="", id="ai-1", tool_calls=[{"name": "task", "args": {"description": "research auth", "prompt": "do it", "subagent_type": "general-purpose"}, "id": "call_1", "type": "tool_call"}]),
+                AIMessage(content="all done"),
+            ]
+        )
+        agent = create_agent(model=model, tools=[fake_task], middleware=[DurableContextMiddleware()], state_schema=ThreadState)
+
+        agent.invoke({"messages": [HumanMessage(content="research auth then summarize")], "summary_text": "EARLIER_WORK_SUMMARY"})
+
+        first_block = [content for _kind, content in _request_view(model.received[0]) if content.startswith("<durable_context")]
+        second_block = [content for _kind, content in _request_view(model.received[1]) if content.startswith("<durable_context")]
+        assert first_block and second_block
+        # The frozen snapshot byte-stays put; only the update message is new.
+        assert second_block[0] == first_block[0]
+        assert "EARLIER_WORK_SUMMARY" in first_block[0]
+        assert any("## Work already delegated" in content for content in second_block[1:])
+
+    def test_new_turn_keeps_the_previous_request_as_a_prefix(self):
+        model = RecordingFakeModel(responses=[AIMessage(content="turn-a"), AIMessage(content="turn-b")])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "prefix-stability"}}
+
+        agent.invoke({"messages": [HumanMessage(content="first question")]}, config)
+        # A ledger entry arriving between turns must ride in as a new message,
+        # not as a rewrite of the block the first turn already sent.
+        agent.update_state(
+            config,
+            {
+                "delegations": [
+                    {
+                        "id": "call_1",
+                        "description": "research auth",
+                        "subagent_type": "general-purpose",
+                        "status": "completed",
+                        "result_brief": "JWT",
+                        "created_at": "2026-06-30T00:00:00Z",
+                    }
+                ]
+            },
+        )
+        agent.invoke({"messages": [HumanMessage(content="second question")]}, config)
+
+        assert len(model.received) == 2
+        first = _request_view(model.received[0])
+        second = _request_view(model.received[1])
+        # Turn one sent no durable content and therefore no contract; turn two
+        # prepends it, replays the first request in order behind it, and puts
+        # the ledger update at the very end rather than rewriting anything.
+        assert second[1 : 1 + len(first)] == first
+        assert second[-1][0] == "human" and "## Work already delegated" in second[-1][1]
+
+
+@tool("export_report", parse_docstring=True)
+def export_report(name: str) -> str:
+    """Write a report file.
+
+    Args:
+        name: file name of the report.
+    """
+    return f"Saved the report to /mnt/user-data/outputs/{name}"
+
+
+def _wire_system_text(payload: dict) -> str:
+    system = payload["system"]
+    return system if isinstance(system, str) else "".join(block["text"] for block in system)
+
+
+def _anthropic_reply(content: list[dict], stop_reason: str) -> dict:
+    return {"id": "msg-1", "type": "message", "role": "assistant", "model": "claude-sonnet-5-5", "content": content, "stop_reason": stop_reason, "stop_sequence": None, "usage": {"input_tokens": 10, "output_tokens": 5}}
+
+
+@pytest.mark.parametrize("adapter", [ChatAnthropic, ClaudeChatModel])
+def test_artifact_from_first_tool_keeps_the_signed_thinking_prefix(adapter):
+    """#9170: Anthropic rejects a thinking block whose request prefix changed.
+
+    On a fresh thread the first artifact-producing tool creates the first
+    durable field. The second call must still send the system prompt the
+    first call sent, because it carries that call's signed thinking block.
+    """
+    replies = [
+        _anthropic_reply(
+            [
+                {"type": "thinking", "thinking": "Export the report first.", "signature": "sig-call-1"},
+                {"type": "tool_use", "id": "call-export", "name": "export_report", "input": {"name": "report.html"}},
+            ],
+            "tool_use",
+        ),
+        _anthropic_reply([{"type": "text", "text": "Report exported."}], "end_turn"),
+    ]
+    payloads = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
+        return httpx.Response(200, json=replies[len(payloads) - 1])
+
+    model = adapter(model="claude-sonnet-5-5", anthropic_api_key="sk-ant-fake", max_tokens=4096, thinking={"type": "enabled", "budget_tokens": 1024}, max_retries=0)
+    agent = create_agent(
+        model=model,
+        tools=[export_report],
+        system_prompt="Base instructions.",
+        middleware=[ToolErrorHandlingMiddleware(), ArtifactCaptureMiddleware(), DurableContextMiddleware(), SystemMessageCoalescingMiddleware()],
+        state_schema=ThreadState,
+    )
+    with anthropic.Anthropic(api_key="sk-ant-fake", max_retries=0, http_client=httpx.Client(transport=httpx.MockTransport(respond))) as client:
+        model._client = client
+        result = agent.invoke({"messages": [HumanMessage(content="Export the report.")]}, context={"thread_id": "artifact-thread"})
+
+    assert result["tool_artifacts"], "the tool result must register an artifact"
+    first, second = payloads
+    signed = [block for message in second["messages"] if message["role"] == "assistant" and isinstance(message["content"], list) for block in message["content"] if block.get("type") == "thinking"]
+    assert [block["signature"] for block in signed] == ["sig-call-1"]
+    assert any("report.html" in json.dumps(message["content"]) and "durable_context" in json.dumps(message["content"]) for message in second["messages"] if message["role"] == "user")
+    # ClaudeChatModel moves its cache breakpoints as the request grows; the
+    # signature binds the prompt text, so compare that.
+    assert _wire_system_text(second) == _wire_system_text(first)
+    assert _wire_system_text(first).count("## Durable context authority contract") == 1
+
+
+class TestConsolidationAndContractGating:
+    """#7334 review: the update tail must consolidate, and the authority
+    contract must not ride requests that carry no durable content at all."""
+
+    def test_update_tail_consolidates_into_a_full_refresh(self):
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 12)
+        agent = create_agent(
+            model=model,
+            tools=[],
+            middleware=[DurableContextMiddleware(task_continuity_enabled=True)],
+            state_schema=ThreadState,
+            checkpointer=InMemorySaver(),
+        )
+        config = {"configurable": {"thread_id": "consolidation"}}
+        for turn in range(10):
+            agent.invoke(
+                {
+                    "messages": [HumanMessage(content=f"turn {turn}")],
+                    "task_notes": {"next": {"content": f"note {turn}", "source_ids": [], "authority": "model_report"}},
+                },
+                config,
+            )
+
+        last = _request_view(model.received[-1])
+        updates = [content for kind, content in last if content.startswith("<durable_context_update>")]
+        refreshes = [content for kind, content in last if content.startswith("<durable_context_data>")]
+        # The tail never grows past the consolidation budget, and once it fills
+        # the newest durable message is a full refresh carrying the current note.
+        assert len(updates) <= 8
+        assert refreshes and "note 9" in refreshes[-1]
+
+    def test_fresh_thread_carries_no_contract_or_block(self):
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState)
+
+        agent.invoke({"messages": [HumanMessage(content="hi")]})
+
+        received = model.received[0]
+        assert not any("## Durable context authority contract" in str(message.content) for message in received)
+        assert not any(message.additional_kwargs.get("durable_context_data") for message in received)
+
+    def test_thread_with_durable_state_carries_the_contract(self):
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState)
+
+        agent.invoke({"messages": [HumanMessage(content="hi")], "summary_text": "EARLIER_SUMMARY"})
+
+        received = model.received[0]
+        assert any("## Durable context authority contract" in str(message.content) for message in received)

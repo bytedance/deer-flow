@@ -1,37 +1,69 @@
 "use client";
 
-import { DownloadIcon, ExternalLinkIcon, LoaderIcon } from "lucide-react";
+import { ExternalLinkIcon, LoaderIcon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { useStandaloneArtifactContent } from "@/core/artifacts/hooks";
 import { getTabularDelimiter } from "@/core/artifacts/preview";
 import { urlOfArtifact } from "@/core/artifacts/utils";
-import { resolveStoredArtifactLanguage } from "@/core/artifacts/viewer";
+import {
+  needsIsolatedPreview,
+  resolveArtifactViewerLanguage,
+} from "@/core/artifacts/viewer";
 import { useI18n } from "@/core/i18n/hooks";
 import { getFileIcon, getFileName } from "@/core/utils/files";
+import { cn } from "@/lib/utils";
 
+import { FileTypeIcon } from "../file-type-icon";
+
+import { ArtifactDownloadButton } from "./artifact-download-button";
 import {
   formatArtifactBytes,
+  ArtifactDownloadFallback,
   ArtifactFilePreview,
 } from "./artifact-file-preview";
+import { PluginArtifactPreview } from "./plugin-artifact-preview";
 
-/** Shared standalone reader for Markdown and bounded CSV/TSV previews. */
-export function ArtifactViewer({
+type ViewerProps = { filepath: string; threadId: string; isMock?: boolean };
+
+export function ArtifactViewer(props: ViewerProps) {
+  const language = resolveArtifactViewerLanguage(props.filepath);
+  if (language !== null)
+    return <TextArtifactViewer {...props} language={language} />;
+  return (
+    <div className="bg-background flex h-screen flex-col">
+      <header className="border-border flex shrink-0 items-center gap-3 border-b px-4 py-3">
+        <FileTypeIcon filename={props.filepath} compact />
+        <span className="min-w-0 flex-1 truncate font-medium">
+          {getFileName(props.filepath)}
+        </span>
+        <ArtifactDownloadButton {...props} />
+      </header>
+      <main className="min-h-0 flex-1">
+        {props.isMock ? (
+          <ArtifactDownloadFallback {...props} />
+        ) : (
+          <PluginArtifactPreview {...props} />
+        )}
+      </main>
+    </div>
+  );
+}
+
+function TextArtifactViewer({
   filepath,
   threadId,
   isMock = false,
-}: {
-  filepath: string;
-  threadId: string;
-  isMock?: boolean;
-}) {
+  language,
+}: ViewerProps & { language: string }) {
   const { t } = useI18n();
   const filename = getFileName(filepath);
-  const language = resolveStoredArtifactLanguage(filepath) ?? "text";
+  const isolatedPreview = needsIsolatedPreview(language);
   const isTabular = getTabularDelimiter(language) !== null;
   const {
     content,
     url,
+    svgImageUrl,
     truncated,
     previewBytes,
     totalBytes,
@@ -57,29 +89,23 @@ export function ArtifactViewer({
             {filepath}
           </div>
         </div>
-        <Button variant="ghost" size="sm" asChild>
-          <a
-            href={urlOfArtifact({ filepath, threadId, isMock })}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <ExternalLinkIcon className="size-4" />
-            {t.artifactPreview.viewSource}
-          </a>
-        </Button>
-        <Button variant="outline" size="sm" asChild>
-          <a
-            href={urlOfArtifact({
-              filepath,
-              threadId,
-              isMock,
-              download: true,
-            })}
-          >
-            <DownloadIcon className="size-4" />
-            {t.common.download}
-          </a>
-        </Button>
+        {!isolatedPreview && (
+          <Button variant="ghost" size="sm" asChild>
+            <a
+              href={urlOfArtifact({ filepath, threadId, isMock })}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <ExternalLinkIcon className="size-4" />
+              {t.artifactPreview.viewSource}
+            </a>
+          </Button>
+        )}
+        <ArtifactDownloadButton
+          filepath={filepath}
+          threadId={threadId}
+          isMock={isMock}
+        />
       </header>
 
       {truncated && !isTabular && (
@@ -103,7 +129,9 @@ export function ArtifactViewer({
       )}
 
       <main
-        className={`mx-auto min-h-0 w-full flex-1 overflow-hidden ${isTabular ? "" : "max-w-4xl"}`}
+        className={cn("mx-auto min-h-0 w-full flex-1 overflow-hidden", {
+          "max-w-4xl": !isTabular && !isolatedPreview,
+        })}
       >
         {error ? (
           <p className="text-muted-foreground p-6 text-sm">
@@ -114,9 +142,14 @@ export function ArtifactViewer({
             <LoaderIcon className="size-4 animate-spin" />
             {t.common.loading}
           </div>
+        ) : truncated && isolatedPreview ? (
+          <pre className="size-full overflow-auto p-4 font-mono text-sm whitespace-pre-wrap">
+            {content}
+          </pre>
         ) : (
           <ArtifactFilePreview
             content={content}
+            svgImageUrl={svgImageUrl}
             language={language}
             scrollKey={`${threadId}:${filepath}`}
             artifact={{ filepath, threadId, isMock }}

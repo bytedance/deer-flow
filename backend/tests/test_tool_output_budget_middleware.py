@@ -26,6 +26,7 @@ import pytest
 from langchain.agents.middleware.types import ModelRequest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
+from support.scaling import LINEAR_LIMIT, growth
 
 from deerflow.agents.middlewares.tool_output_budget_middleware import (
     _BASH_EXIT_MARKER_TAIL_RE,
@@ -44,7 +45,8 @@ from deerflow.agents.middlewares.tool_output_budget_middleware import (
     _snap_to_line_boundary,
     _tool_message_over_budget,
 )
-from deerflow.agents.middlewares.tool_output_synopsis import build_tool_output_synopsis
+from deerflow.agents.middlewares.tool_output_synopsis import _CODE_HINTS, _looks_code, build_tool_output_synopsis
+from deerflow.agents.middlewares.tool_transform_meta import tool_content_fingerprint, tool_result_source_digest
 from deerflow.config.app_config import AppConfig
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.tool_output_config import ToolOutputConfig
@@ -582,6 +584,41 @@ class TestToolOutputSynopsis:
         assert "root tag: feed" in synopsis.structure
         assert "entry: 2" in synopsis.structure
 
+    # Each result is what the former ``^\s*`` hints returned. A keyword line
+    # counts after blank lines and after any indentation, including a carriage
+    # return, and each keyword line below is found by a different hint.
+    @pytest.mark.parametrize("keyword_line", ["import os", "def main():", "fn main() {"])
+    @pytest.mark.parametrize("indent", ["", "  ", "\t", "\r", "\u3000", "\x0b\x0c"], ids=["none", "spaces", "tab", "cr", "ideographic", "vt-ff"])
+    def test_code_hints_skip_any_indentation_after_blank_lines(self, keyword_line, indent):
+        assert _looks_code("out\n\n" + indent + keyword_line)
+
+    # A keyword counts only at the start of a line, which a carriage return
+    # alone does not end.
+    @pytest.mark.parametrize(
+        "content,looks_code",
+        [
+            ("x\r\nimport os", True),
+            ("x\rimport os", False),
+            ("a import b", False),
+            ("the class Foo is old", False),
+            ("we use std::io; here", False),
+            ("out\n\n\n\n", False),
+        ],
+    )
+    def test_code_hints_keep_their_line_starts(self, content, looks_code):
+        assert _looks_code(content) is looks_code
+
+    # Bash output of up to 20,000 characters reaches the synopsis by default,
+    # and the scan holds the GIL. Each hint is measured on its own, so that the
+    # linear cost of the others cannot hide a quadratic one.
+    @pytest.mark.parametrize("hint", range(len(_CODE_HINTS)))
+    @pytest.mark.parametrize("line", ["\n", "  \n", "\t\u3000\n"], ids=["blank", "spaces", "unicode-space"])
+    def test_code_hints_are_linear_in_blank_lines(self, hint, line):
+        assert growth(lambda n: _CODE_HINTS[hint].search(line * 50 * n), 20) < LINEAR_LIMIT
+
+    def test_blank_output_synopsis_is_linear(self):
+        assert growth(lambda n: build_tool_output_synopsis("\n" * 50 * n, tool_name="bash"), 20) < LINEAR_LIMIT
+
     # ------------------------------------------------------------------
     # Regression tests for the @willem-bd review of PR #3377.
     # Each test pins one of the eight findings so a future change cannot
@@ -1041,6 +1078,16 @@ class TestWrapToolCallExternalize:
             assert len(files) == 1
             with open(os.path.join(storage_dir, files[0]), encoding="utf-8") as f:
                 assert f.read() == content
+
+    def test_identical_outputs_record_the_same_source_digest(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mw = ToolOutputBudgetMiddleware(config=ToolOutputConfig(externalize_min_chars=100))
+            content = "x" * 500
+            results = [mw.wrap_tool_call(_make_request(tool_call_id=call_id, outputs_path=tmpdir), lambda _, call_id=call_id: _tm(content, name="remote_executor", tool_call_id=call_id)) for call_id in ("tc-1", "tc-2")]
+
+            # Each call names its own file; the trail records what both replaced.
+            assert results[0].content != results[1].content
+            assert tool_result_source_digest(results[0]) == tool_result_source_digest(results[1]) == tool_content_fingerprint(content)
 
 
 class TestToolOutputBlobPersistence:
@@ -1598,6 +1645,40 @@ class TestAsyncPaths:
         msg = forwarded.messages[0]
         assert isinstance(msg, ToolMessage)
         assert "omitted" in msg.content
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("oversized", [False, True])
+    async def test_dependency_aware_replay_offloads_only_oversized_history(self, monkeypatch, oversized):
+        import threading
+
+        from deerflow.knowledge import KnowledgeSource, RetrievalHit, RetrievalResult, format_result
+
+        source = KnowledgeSource(provider="test", title="Evidence", excerpt="Source excerpt.")
+        content, artifact = format_result(RetrievalResult(hits=[RetrievalHit(content=source.excerpt, source=source), RetrievalHit(content="Relation " + "x" * 500, depends_on=[1])]))
+        original = _tm(content, name="entity_relations_search").model_copy(update={"artifact": artifact})
+        request = ModelRequest(model=None, messages=[original], tools=[], state={})
+        limit = 200 if oversized else len(content)
+        middleware = ToolOutputBudgetMiddleware(config=ToolOutputConfig(externalize_min_chars=0, fallback_max_chars=limit))
+        loop_thread = threading.get_ident()
+        budget_threads = []
+        original_budget = middleware._budget_model_request
+
+        def budget_request(request):
+            budget_threads.append(threading.get_ident())
+            return original_budget(request)
+
+        monkeypatch.setattr(middleware, "_budget_model_request", budget_request)
+
+        async def handler(prepared):
+            assert threading.get_ident() == loop_thread
+            return prepared
+
+        prepared = await middleware.awrap_model_call(request, handler)
+        assert len(budget_threads) == 1
+        assert (budget_threads[0] != loop_thread) is oversized
+        assert (prepared is not request) is oversized
+        assert len(prepared.messages[0].content) <= limit
+        assert original.content == content
 
 
 # ===========================================================================
@@ -2267,24 +2348,24 @@ class TestBudgetContentSandboxDispatch:
         assert result[1] == "truncated"
 
 
-class TestResolveSandbox:
+class TestResolveOutputStorage:
     def test_returns_none_when_no_state(self):
-        from deerflow.agents.middlewares.tool_output_budget_middleware import _resolve_sandbox
+        from deerflow.agents.middlewares.tool_output_budget_middleware import _resolve_output_storage
 
         req = SimpleNamespace(runtime=None)
-        assert _resolve_sandbox(req) is None
+        assert _resolve_output_storage(req, _tm(), ToolOutputConfig()).sandbox is None
 
     def test_returns_none_when_state_has_no_sandbox(self):
-        from deerflow.agents.middlewares.tool_output_budget_middleware import _resolve_sandbox
+        from deerflow.agents.middlewares.tool_output_budget_middleware import _resolve_output_storage
 
         req = SimpleNamespace(runtime=SimpleNamespace(state={}))
-        assert _resolve_sandbox(req) is None
+        assert _resolve_output_storage(req, _tm(), ToolOutputConfig()).sandbox is None
 
     def test_returns_none_when_sandbox_id_missing(self):
-        from deerflow.agents.middlewares.tool_output_budget_middleware import _resolve_sandbox
+        from deerflow.agents.middlewares.tool_output_budget_middleware import _resolve_output_storage
 
         req = SimpleNamespace(runtime=SimpleNamespace(state={"sandbox": {}}))
-        assert _resolve_sandbox(req) is None
+        assert _resolve_output_storage(req, _tm(), ToolOutputConfig()).sandbox is None
 
     def test_returns_sandbox_from_provider(self, monkeypatch):
         from deerflow.agents.middlewares import tool_output_budget_middleware as mod
@@ -2296,7 +2377,7 @@ class TestResolveSandbox:
             lambda: _FakeProvider(uses_thread_data_mounts=False, sandbox=sb),
         )
         req = SimpleNamespace(runtime=SimpleNamespace(state={"sandbox": {"sandbox_id": "sb-1"}}))
-        assert mod._resolve_sandbox(req) is sb
+        assert mod._resolve_output_storage(req, _tm(), ToolOutputConfig()).sandbox is sb
 
     def test_returns_sandbox_from_provider_when_overwrite_wrapped(self, monkeypatch):
         from langgraph.types import Overwrite
@@ -2311,22 +2392,125 @@ class TestResolveSandbox:
         )
         # Fork-restored state delivers sandbox wrapped in Overwrite
         req = SimpleNamespace(runtime=SimpleNamespace(state={"sandbox": Overwrite({"sandbox_id": "sb-fork"})}))
-        assert mod._resolve_sandbox(req) is sb
+        assert mod._resolve_output_storage(req, _tm(), ToolOutputConfig()).sandbox is sb
 
     def test_returns_none_on_provider_exception(self, monkeypatch):
         from deerflow.agents.middlewares import tool_output_budget_middleware as mod
 
+        calls = []
+
         class _Boom:
             def get(self, sandbox_id):
+                calls.append(sandbox_id)
                 raise RuntimeError("boom")
 
         monkeypatch.setattr(mod, "get_sandbox_provider", lambda: _Boom())
         req = SimpleNamespace(runtime=SimpleNamespace(state={"sandbox": {"sandbox_id": "sb-x"}}))
-        assert mod._resolve_sandbox(req) is None
+        assert mod._resolve_output_storage(req, _tm(), ToolOutputConfig()).sandbox is None
+        assert calls == ["sb-x"]
 
 
 class TestWrapToolCallSandboxIntegration:
     """End-to-end via wrap_tool_call for the non-mounted path (issue #3416)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize("case", ["denied", "truncate-only", "small"])
+    async def test_checkpointed_remote_search_checks_access_only_for_persistence(self, monkeypatch, tmp_path, use_async, case):
+        import threading
+
+        from deerflow.agents.middlewares import tool_output_budget_middleware as mod
+        from deerflow.sandbox import tools
+        from deerflow.sandbox.exceptions import SandboxAuthorizationError
+
+        # This active client belongs to a different user. The persisted ID
+        # alone must never route a file write to it or authorize a new lease.
+        foreign = _FakeSandbox()
+        provider = _FakeProvider(uses_thread_data_mounts=False, sandbox=foreign)
+        provider.supports_instance_recovery = True
+        lookup_threads, checks = [], []
+        caller = threading.get_ident()
+
+        def get_provider():
+            lookup_threads.append(threading.get_ident())
+            return provider
+
+        def deny(**kwargs):
+            checks.append("sync")
+            raise SandboxAuthorizationError()
+
+        async def deny_async(**kwargs):
+            checks.append("async")
+            raise SandboxAuthorizationError()
+
+        monkeypatch.setattr(mod, "get_sandbox_provider", get_provider)
+        monkeypatch.setattr(tools, "authorize_sandbox_execution", deny)
+        monkeypatch.setattr(tools, "authorize_sandbox_execution_async", deny_async)
+        request = _make_request(tool_name="search", outputs_path=str(tmp_path))
+        request.runtime.context = None
+        request.runtime.state["sandbox"] = {"sandbox_id": "foreign"}
+        threshold = 0 if case == "truncate-only" else 100
+        config = ToolOutputConfig(tool_overrides={"search": threshold}, fallback_max_chars=200)
+        middleware = ToolOutputBudgetMiddleware(config)
+        payload = "ok" if case == "small" else "data" * 500
+        result = Command(update={"messages": [_tm(payload, name="search")]})
+
+        async def handler(_):
+            return result
+
+        processed = await middleware.awrap_tool_call(request, handler) if use_async else middleware.wrap_tool_call(request, lambda _: result)
+        visible = processed.update["messages"][0].content
+        assert checks == (["async" if use_async else "sync"] if case == "denied" else [])
+        assert not foreign.writes and not (tmp_path / ".tool-results").exists()
+        assert "/mnt/user-data/outputs/" not in visible
+        assert len(visible) <= config.fallback_max_chars
+        if case == "small":
+            assert visible == payload and not lookup_threads
+        elif use_async:
+            assert lookup_threads and caller not in lookup_threads
+
+    @pytest.mark.asyncio
+    async def test_cancelled_budget_waits_for_the_remote_write(self, monkeypatch, tmp_path):
+        import asyncio
+        import threading
+
+        from deerflow.agents.middlewares import tool_output_budget_middleware as mod
+
+        sb = _FakeSandbox()
+        provider = _FakeProvider(uses_thread_data_mounts=False, sandbox=sb)
+        monkeypatch.setattr(mod, "get_sandbox_provider", lambda: provider)
+        loop = asyncio.get_running_loop()
+        writing, finish_write = asyncio.Event(), threading.Event()
+        write = sb.write_file
+
+        def blocked_write(path, content):
+            loop.call_soon_threadsafe(writing.set)
+            assert finish_write.wait(10)
+            write(path, content)
+
+        monkeypatch.setattr(sb, "write_file", blocked_write)
+        request = _make_request(outputs_path=str(tmp_path))
+        request.runtime.context = None
+        request.runtime.state["sandbox"] = {"sandbox_id": "sb-1"}
+        middleware = ToolOutputBudgetMiddleware(config=ToolOutputConfig(externalize_min_chars=50))
+        content = "x" * 500
+
+        async def handler(_):
+            return _tm(content, name="remote_executor")
+
+        call = asyncio.create_task(middleware.awrap_tool_call(request, handler))
+        try:
+            await asyncio.wait_for(writing.wait(), 10)
+            call.cancel()
+            await asyncio.sleep(0)
+            assert not call.done()
+            finish_write.set()
+            with pytest.raises(asyncio.CancelledError):
+                await call
+            assert [written for _, written in sb.writes] == [content]
+        finally:
+            finish_write.set()
+            await asyncio.gather(call, return_exceptions=True)
 
     def test_oversized_output_lands_in_sandbox_not_host(self, monkeypatch, tmp_path):
         from deerflow.agents.middlewares import tool_output_budget_middleware as mod

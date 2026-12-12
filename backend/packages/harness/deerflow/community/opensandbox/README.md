@@ -6,11 +6,22 @@ using the synchronous Python SDK behind DeerFlow's `Sandbox` and
 
 ## Installation and configuration
 
-Install the optional SDK, then select the provider:
+Install the optional SDK:
 
 ```bash
 pip install "deerflow-harness[opensandbox]"
 ```
+
+The published backend images include the OpenSandbox SDK; images of v2.2.0
+and earlier do not. Instead of `pip install`, you can add `opensandbox` to
+`UV_EXTRAS`, in `.env` for `make dev`, `make docker-start` and `make up` or as a
+build arg for your own image; the next `uv sync` then keeps the SDK, at the
+version in `backend/uv.lock`.
+A non-empty `UV_EXTRAS` replaces the extras detected from `config.yaml`, so
+list every extra you need, e.g. `UV_EXTRAS=postgres,opensandbox`. The published
+images use exactly that.
+
+Then select the provider:
 
 ```yaml
 sandbox:
@@ -23,6 +34,9 @@ sandbox:
   # ready_timeout: 30
   # use_server_proxy: false
   # secure_access: false
+  # resource: {cpu: "2", memory: 4Gi}          # limits; default 1 CPU / 2Gi
+  # resource_requests: {cpu: "1", memory: 2Gi} # requests; default from the server
+  # thread_workspace: {size: 2Gi, storage_class: "", claim_prefix: deerflow-ws-}
   # sandbox_timeout: 14400  # remote lifetime; 0 means explicit cleanup only
   # bash_command_timeout: 600  # default command timeout
   # replicas: 3             # active + warm sandboxes per gateway process
@@ -48,6 +62,44 @@ and the SDK attaches it to every execd and file request, so no token setting is
 needed in DeerFlow. The server must run the Kubernetes runtime with
 `[ingress] mode = "gateway"`; the Docker runtime and other ingress modes reject
 the create with HTTP 400.
+
+`resource` sets each sandbox's limits and `resource_requests` its requests,
+as maps of resource names to Kubernetes quantities. Without `resource`, the
+SDK default of 1 CPU and 2Gi applies to every sandbox. Without
+`resource_requests`, the server decides the requests. Only Kubernetes runtimes
+apply `resource_requests`; Docker ignores them. Kubernetes uses the limit for
+any request you omit, and a request must not exceed its limit, including the
+SDK default limits when `resource` is unset (a request of 2 CPU without
+`resource` fails at sandbox creation). Positive numbers are passed as strings;
+blank names or quantities, zero, negative or non-finite numbers, and other
+value types cause a provider startup error.
+
+`thread_workspace` keeps a thread's `/mnt/user-data` (workspace, uploads,
+outputs) on a PersistentVolumeClaim instead of inside the sandbox pod, so the
+files survive a pod replacement (node drain, eviction) and a Gateway restart.
+It is off when unset. With `size` set, every sandbox that belongs to a thread
+mounts the claim `<claim_prefix><sandbox id>` (default prefix `deerflow-ws-`;
+the sandbox id is the 16-hex token of the user and thread), so the next sandbox
+of the same user and thread finds the files again and no other user shares
+them. OpenSandbox creates the claim when it is missing (`ReadWriteOnce`,
+`storage_class` or the cluster default).
+
+- **One holder per claim.** Before it creates a sandbox, the provider
+  terminates any earlier sandbox that still mounts the claim (left by a Gateway
+  restart) and waits up to `ready_timeout` until it is gone. Like the warm pool,
+  this assumes one Gateway process serves a thread at a time.
+- **Deletion.** Deleting an upload removes the live sandbox's copy at once; a
+  later sandbox drops uploads the Gateway no longer has when it starts.
+  Deleting a thread empties its claim first, in the live sandbox or in a
+  short-lived one (which deletes a claim it had to create), and fails (the
+  thread stays) when that is not possible.
+- **Retention.** OpenSandbox never deletes the claims, not even emptied ones:
+  plan a job that removes claims no pod has mounted for a while.
+- **Direct sandboxes only.** The claim is a per-sandbox volume. OpenSandbox
+  rejects per-sandbox volumes for Pool-backed creates (`extensions.poolRef`),
+  and pre-warmed Pool pods keep the storage they were created with. Use a
+  non-pooled Kubernetes sandbox; a `BatchSandbox` template volume named
+  `user-data` is replaced by the claim. Kubernetes runtimes only.
 
 Values in `sandbox.environment` that start with `$` are resolved from the
 Gateway process environment once, when `config.yaml` loads; a missing variable
@@ -94,6 +146,33 @@ count against the file limit. Each release revisits retained outputs, including
 unchanged files; equal file size does not prove equal content. Large accumulated
 output directories may reach the pass limits before all files are mirrored.
 
+Skill synchronization is required before a new or reclaimed sandbox is exposed
+to the run. OpenSandbox stages the enabled skill view under `skills.container_path`;
+an explicit Agent policy replaces the four managed directories with its own view,
+including an empty view for an empty list. The provider refuses symlinks in the
+skills root or its ancestors. Within a package it preserves relative links to
+files and directories in the same package, and skips unsafe links and
+non-portable path components with a warning.
+
+A pass uploads at most 2,000 files and links, 512 MiB of file content, and
+100 MiB per file. Its 120-second deadline is cooperative: it is checked
+between operations, and an in-flight SDK file call is bounded separately by
+`request_timeout`. The remote image needs `mkdir`, `rm`, `mv`, `rmdir`, `chmod`,
+and `ln -sT` for staging and publication. After swapping the four managed
+category directories into place, the provider runs `chmod -R -- a-w` on them.
+Because OpenSandbox uses the same execution path and runtime user identity for
+skill publication and agent `bash` commands (for example, `root` in the default
+`python:3.11` image), removing write bits alone is best-effort filesystem
+hardening rather than a kernel-enforced read-only boundary: elevated/root
+commands or same-UID processes can still bypass it in `bash`, while
+`write_file` and `str_replace` enforce the read-only guard at the tool layer.
+Unlike output mirroring, a skill sync
+failure fails the acquire or turn. A failed upload before publication leaves
+an existing sandbox unavailable to tools in the same scope's warm pool, where
+normal expiry and eviction still apply. A retry clears the abandoned staging
+directory before uploading again. Failure to set up or publish the staged tree
+discards the sandbox rather than making an uncertain skill view available.
+
 Create returns only after the SDK readiness check and DeerFlow's
 `/mnt/user-data/{workspace,uploads,outputs}` bootstrap succeed. A bootstrap
 failure explicitly destroys the newly created remote sandbox.
@@ -118,7 +197,7 @@ The full DeerFlow surface is implemented:
   signal status need additional deadline information before it can safely be
   normalized to 124.
 - Text and binary file operations use OpenSandbox's native filesystem API.
-  Append is serialized as a read-modify-write because SDK 0.1.x has no append
+  Append is serialized as a read-modify-write because the SDK has no append
   primitive.
 - `list_dir`, `glob`, and `grep` use portable `find`/`grep` commands and the
   shared DeerFlow result parsers.

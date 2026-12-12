@@ -10,6 +10,13 @@ This document covers both **architecture** (how the bind / dispatch / file pipel
 
 ## Architecture Overview
 
+The built-in channel catalog supplies adapter paths, setup fields, and delivery
+capabilities to the runtime, Settings, and scheduler. Platform SDKs load when
+their transports start. The running service still determines readiness and
+lease ownership. Telegram needs a separate bot username for its browser
+binding link, while GitHub receives repository webhooks without a personal
+connection card.
+
 A user-owned IM channel connection is a **per-DeerFlow-user bind layer** layered on top of the existing provider bot credentials in `channels.*`. The connection layer adds three things the bot credentials alone cannot give you:
 
 1. **Owner identity** — each `(provider, external account, workspace)` maps to exactly one DeerFlow account (`owner_user_id`). Every run created from that connection runs in the owner's bucket (memory, uploads, outputs, custom agent).
@@ -27,6 +34,12 @@ Because selecting an agent always creates a new thread instead of mutating the c
 
 `/goal <condition>` sets a goal on the chat's conversation and starts a run with the condition as the task; `/goal clear` clears it. `/goal` alone reports what the web goal bar shows: the goal, `In progress.` while a run is pending or running, and once auto-continue has stood down, why (for example `Stopped: the continuation limit was reached.` or `Waiting for you: it needs your input.`). A met goal is cleared and recorded in the thread state, so `/goal` answers `Goal met: <goal>` until the next goal change. Reasons come only from host-written codes; the goal checker's notes and provider errors are never sent.
 
+`/goal from-chat [hint]` composes the goal from the conversation instead of taking the text literally. The Gateway reads the thread summary plus recent agreement turns — visible user/assistant text, the assistant's clarification questions, and the user's answers to clarification cards — asks a non-thinking model (the deployment default; the goal evaluator instead uses the run's recorded model) to preserve the constraints and stopping condition agreed in the chat, and saves the objective through the existing goal route; the manager then sends the saved objective as its own final message and starts exactly one run through the ordinary chat path. An optional hint after the command adds a constraint without restating the whole goal. Evidence tool output, subagent chatter and attachments are not part of the synthesis context: they inform execution, not the objective. If the conversation does not yield a clear goal, nothing is saved or started and the reply explains why; a conversation whose last turn is an unanswered human-input request (a clarification, a sandbox-network approval, another `human_input_request`) is reported as pending instead of being synthesized, because the agreement is incomplete; a busy thread is rejected before the model call when this Gateway worker owns the run, while a run admitted by another worker is still rejected by the save-time reservation (so the model call may already have happened). Because the saved objective is shown first, a run that cannot start is followed by the channel's busy or error reply. Like `PUT`/`DELETE /goal`, the save is rejected while a tool approval is pending, so a new goal cannot silently discard it. Model-generated failure reasons are never sent back to the chat.
+
+The synthesis model call is subject to the same model-use authorization as other model-backed routes: a role denied the deployment default model gets the route's 403 and the conversation is never sent to that model. The save is a compare-and-swap against the checkpoint the synthesis read — a goal or checkpoint write that lands during the model call rejects the stale objective with a 409, and the channel replies that the conversation changed and nothing was saved. If the chat switches conversations (`/new`) while synthesis is in flight, the goal stays saved in the original thread but the manager does not start a run in the new conversation; the reply says so and carries the saved objective.
+
+Run handoff stays pinned to the thread where the goal was saved and checks the conversation binding again after confirmation delivery and run preparation. A rejected start gets an explicit goal-saved, task-not-started reply. If the response is lost after submission, the reply says the task may still be running and asks the user to check the conversation in DeerFlow before retrying.
+
 DeerFlow's own replies here and to `/connect` use the binding owner's web UI language (the `locale` user preference), else `channel_connections.notification_locale` (`en-US` by default). A reply with no known owner, such as one to an invalid or expired code, uses the configured default. Agent replies are not translated.
 
 Connect codes are deliberately **bind-time defenses**, not chat-time defenses. After binding, ordinary `allowed_users` continue to gate regular messages exactly as before.
@@ -40,33 +53,27 @@ sequenceDiagram
     autonumber
     participant Browser as Browser (Settings)
     participant Gateway as Gateway<br/>/api/channels/...
-    participant Store as SQL store<br/>channel_oauth_states
-    participant Worker as Provider worker<br/>(Telegram/Slack/...)
-    participant Repo as ChannelConnection repo<br/>(upsert_connection)
+    participant Store as Connection repository
+    participant Worker as Provider worker
     participant Chat as IM chat
 
     Browser->>Gateway: POST /api/channels/{provider}/connect
-    Gateway->>Store: insert code (token_urlsafe(16), TTL=600s, single-use)
-    Gateway-->>Browser: code + (Telegram: deep-link URL)
+    Gateway->>Store: insert hashed code with a 600s TTL
+    Gateway-->>Browser: code, attempt ID, and Telegram deep link when applicable
 
     Chat->>Worker: /connect <code> (Telegram: /start <code>)
-    Worker->>Store: consume_oauth_state(code)
-    alt valid + unexpired
-        Store-->>Worker: ok (state consumed once)
-        Worker->>Repo: upsert_connection(provider, external_account_id, workspace_id, owner_user_id)
-        Repo-->>Worker: connection row (active)
-        Worker-->>Chat: "connected" reply in the code owner's web UI language
-    else invalid / expired / used
-        Store-->>Worker: reject
-        Worker-->>Chat: "invalid or expired" reply in channel_connections.notification_locale
-    end
-
-    Note over Repo: Partial unique index uq_channel_connection_active_identity<br/>revokes prior owner's active row for the same identity
+    Worker->>Store: confirm_binding(code, validated platform identity, message ID)
+    Note over Store: One commit for code, connection, ownership transfer, and receipt
+    Store-->>Worker: confirmed, already processed, or invalid
+    Worker-->>Chat: localized confirmation or error
 ```
 
 ## Single-active-owner Transfer
 
-The partial unique index is the source of truth — application code never has to "revoke the previous owner" explicitly because the upsert that re-uses an identity fails on conflict and the loser retries against the now-visible revoked state.
+The repository revokes the previous owner's connection and removes its
+credentials before publishing the new owner. The partial unique index enforces
+one active connection per external identity across replicas. When a competing
+insert wins, the repository rolls back and retries against the committed state.
 
 ```mermaid
 graph LR
@@ -156,7 +163,9 @@ Shutdown first closes admission and cancels follow-up watchers, but keeps provid
 
 ## Sync vs Streaming Channels
 
-The two paths split on `ChannelRunPolicy.supports_streaming` (per-channel registration in `CHANNEL_CAPABILITIES`):
+`ChannelManager` uses the adapter instance's `supports_streaming` property to
+choose the streaming or synchronous path. If no adapter instance is available,
+it uses `ChannelDefinition.supports_streaming` from the built-in channel catalog.
 
 ```mermaid
 graph TB
@@ -196,6 +205,16 @@ to 10 cards replied to the same source message, split at line breaks; past that
 the last card is clipped and marked `... (truncated)`. A retry of a partially
 delivered answer resumes after the cards already sent, and a reply to any of the
 cards continues the conversation.
+
+Discord caps a message at 2,000 characters, so a longer answer is sent as
+several messages, split at line breaks where possible. When a split falls inside
+a code block, the message ends with closing backticks and the next one reopens
+the block with its language tag, so both parts render as code. A block that
+would start too close to the end of a message, before any of its code fits,
+moves to the next message whole. Blocks are read the way Discord's client reads
+them, not as CommonMark: a block runs from three backticks to the next three,
+also when those follow the last code on its line, CRLF line endings count as
+line breaks, and `~~~` fences are plain text.
 
 For the special GitHub case (`fire_and_forget=True` channel policy), the manager calls `runs.create()` and returns once the run is `pending` — no outbound reply, because GitHub agents post via the `gh` CLI from inside their sandbox. See [GITHUB_AGENTS.md](GITHUB_AGENTS.md) for the full GitHub flow.
 
@@ -266,6 +285,13 @@ they are persisted or synced into a non-local sandbox. Oversized resources and
 per-file path failures are surfaced as a failure placeholder in the message text
 without aborting later attachments in the same inbound message.
 
+Feishu labels a resource only as an image, so its stored name comes from the
+image signature in the bytes: a JPEG sent as `capture.png` or without a name is
+saved as `capture.jpg` or `feishu_<key>.jpg`, while a name whose extension
+already matches the bytes is kept as sent. `view_image` rejects an image whose
+extension disagrees with its contents. An image with no recognized signature
+and a non-image file keep the name Feishu sent.
+
 ```mermaid
 sequenceDiagram
     autonumber
@@ -300,7 +326,7 @@ sequenceDiagram
 - [AGENTS.md](../AGENTS.md) → "IM Channels System" — the index view in `backend/AGENTS.md` (configuration knobs, message flow, component list)
 - [GITHUB_AGENTS.md](GITHUB_AGENTS.md) — webhook-driven GitHub channel, agent bindings, fan-out, token lifecycle
 - `app/channels/manager.py` — dispatcher, `_channel_storage_user_id`, `_handle_chat`, `_handle_streaming_chat`
-- `deerflow.persistence.channel_connections` — SQL tables (`channel_connections`, `channel_oauth_states`, `channel_conversations`, `channel_credentials`) and `upsert_connection` / `consume_oauth_state` / `find_connection_by_external_identity`
+- `deerflow.persistence.channel_connections` — SQL tables (`channel_connections`, `channel_oauth_states`, `channel_conversations`, `channel_credentials`) and `confirm_binding` / `find_connection_by_external_identity`
 
 ---
 
@@ -395,9 +421,53 @@ When `channel_connections.enabled` and `require_bound_identity` are true, auth-e
 
 Upgrade note: existing auth-enabled deployments that already have `channel_connections.enabled: true` will start rejecting ordinary unbound IM messages after this field is introduced because `require_bound_identity` defaults to true. Legacy operator-owned/open-bot deployments that intentionally allow unbound platform users to create DeerFlow runs should set `require_bound_identity: false` before upgrading and restart the service.
 
+When channel connections are enabled, Feishu stores topic and card aliases
+for bound senders with their connection. After `/new`, ordinary topic messages and
+commands follow the new conversation even if an earlier answer finishes streaming.
+Replying directly to that earlier card continues its original conversation. Feishu
+requires the connection repository to be available before its transport starts.
+Unbound chats use a separate topic namespace.
+After upgrading a mixed deployment, unbound replies to older topics
+start a fresh conversation. Unthreaded chats and legacy-only deployments keep
+their existing routing. Upgrade all Gateway workers together. If a previously
+mixed deployment switches off channel connections, clear its old Feishu topic
+aliases before reopening legacy routing.
+
 ## Connect Flow
 
+In **Settings → Channels**, **Add connection** starts a new binding even if
+another workspace is already connected. Each account or workspace has its own
+row. **Unlink my account** revokes the selected connection for its owner,
+including when the owner is an administrator. **Disable channel** is a separate
+administrator action that stops the deployment's bot and revokes all its
+connections after confirmation. In auth-disabled local mode, a configured bot
+can run without any personal binding.
+
+If the account list fails to load, Settings shows an error and keeps the last
+known list. Until the first list is available, the badge and connect button
+use the channel's reported status.
+
+The connect response includes an opaque `attempt_id`. While the user confirms
+in the IM, the browser polls `GET /api/channels/{provider}/connect/{attempt_id}`
+for the connection produced by that attempt. An existing binding to another
+workspace does not complete the dialog. The one-time code is used only for
+the platform confirmation and stays out of polling URLs. During a rolling
+upgrade, a worker that predates binding receipts can still bind an account.
+The user can close the dialog or return to Settings to see the actual list.
+
 Every worker answers the bind message in the chat: `<Provider> connected to DeerFlow.` on success, otherwise that the code (Telegram: the link) is invalid or expired, or that the bind could not be completed from that message. Replies use the code owner's web UI language once the code is consumed, else `channel_connections.notification_locale` ([reply language](#goal-status-goal)).
+
+Each worker validates the message's platform identity before confirming
+the binding. The database commits the code consumption, connection, any
+ownership transfer, and the browser receipt together. If the write rolls back,
+the previous binding stays active and the same confirmation can retry until
+the code expires.
+
+The bot sends its confirmation reply after commit. When a redelivery reaches
+the binding handler with the original platform message ID within the code's
+lifetime, the bot reports the request as already processed. The replay leaves
+the connection and its owner as they are, including after an unlink or transfer.
+A fresh code and confirmation can bind the account again.
 
 Telegram:
 
@@ -563,6 +633,28 @@ prevents later sends. API acceptance is not a read receipt. The shared outbox
 can retry an ambiguously acknowledged send; it does not promise exactly-once
 messages at the provider. Record whether domestic Feishu or international Lark
 was actually exercised.
+
+### Start a coordination task in Feishu
+
+On a deployment with coordination and the notification outbox available, bind
+a Feishu bot in a private chat and send `/task start <objective>`. For example,
+`/task start Write a short release
+summary and save it as a Markdown file`. DeerFlow replies with a Task ID.
+The Coordinator dispatches the work in the background, so you can keep
+chatting with the bot while it runs. Keep the Task ID to look up the task
+through the coordination API.
+
+When the task ends, DeerFlow pushes a status card and, on success, visible
+worker results and saved attachments to the original private chat. It
+delivers the artifacts from the accepted plan, including separate versions
+that share a filename. Each file has its own delivery retry. The bot needs
+Feishu's file upload permission for that step. Empty files and files over
+Feishu's file limit remain available through the coordination artifact API.
+
+This uses the same SQL database and channel connections as the notification
+outbox. The Feishu notification preference applies. Disconnecting or
+replacing the chat binding prevents future delivery from that task to the
+old binding, even if a user reauthorizes its execution in DeerFlow.
 
 ### Group notifications
 
@@ -845,6 +937,10 @@ legacy group binding covers every group of the bot, so its earlier thread is
 not continued in any of them; each group starts a new one.
 
 ### WeChat private notifications
+
+In auth-disabled local mode, unlinking your last WeChat account leaves the bot
+online. In **Settings → Channels**, choose **Reconnect for notifications** and
+send the new command in a private chat with the bot to restore delivery.
 
 Use the existing iLink QR/bot setup and bind in a private chat. Send one private
 message so the worker can securely save the current conversation context. New

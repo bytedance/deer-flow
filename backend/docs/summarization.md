@@ -12,7 +12,7 @@ The summarization feature uses LangChain's `SummarizationMiddleware` to monitor 
 2. Triggers summarization when thresholds are met
 3. Keeps recent messages intact while summarizing older exchanges
 4. Maintains AI/Tool message pairs together for context continuity
-5. Stores the summary in `ThreadState.summary_text` and projects it ephemerally through durable context data
+5. Stores the summary in `ThreadState.summary_text` and projects it through durable context data
 
 Selected history is processed from oldest to newest in bounded text chunks.
 Each call receives the preceding summary plus the next source fragment. Already
@@ -53,6 +53,10 @@ durable or distributed cost budget. Callers without a thread ID keep only the
 per-pass limit. Other generation failures retain their existing retry behavior.
 Configured/run-model fallback may make two candidate attempts per chunk, and SDK
 retries are separate. This bounds middleware steps, not a monetary bill or deadline.
+If the provider reports an output token limit, including native Ollama's
+`done_reason: length`, the chunk's partial response is discarded and the run-model
+fallback is tried when available. If no candidate produces a complete summary,
+compaction preserves the active history.
 For legitimate histories beyond this limit, increase the existing per-call budget
 within the model's capacity or compact earlier. There is no new configuration.
 Impossibly small budgets that cannot fit a nonempty marked carry or source fail
@@ -245,6 +249,7 @@ keep:
 - **Type**: String or null
 - **Default**: `null` (uses DeerFlow's built-in prompt)
 - **Description**: Custom prompt template for generating summaries. The prompt should guide the model to extract the most important context.
+- **Template syntax**: The value is a Python `str.format` template with one slot, `{messages}`, which receives the history selected for summarization. Literal braces must be doubled, so a JSON-shaped prompt is written `{{"summary": "..."}}`. Formatting and field-lookup errors skip automatic compaction without changing history or the previous summary. The warning includes `summary_prompt_hash`, matching the middleware's release-policy fingerprint, without logging the template or history. Manual `/compact` reports the existing summary-generation failure instead of treating the attempt as unnecessary compaction; its HTTP error status is unchanged.
 
 #### `skill_file_read_tool_names`
 - **Type**: List of strings
@@ -276,7 +281,7 @@ The built-in DeerFlow prompt extends LangChain's prompt and asks the model to:
    - Recent messages are preserved
    - The generated prose summary is stored in `summary_text`
 6. **AI/Tool Pair Protection**: The system ensures AI messages and their corresponding tool messages stay together
-7. **Skill context channel**: Skill files read during the conversation (tool calls whose name is in `skill_file_read_tool_names` and whose path is under `skills.container_path`, narrowed to `.../SKILL.md`) are stamped with `skill_context_entry` metadata at the read-tool boundary, then captured by `DurableContextMiddleware` into the checkpointed `skill_context` channel as references: `name`, `path`, a one-line `description` parsed in-memory from the file's frontmatter, and `loaded_at`, deduped by path. On every model call they are rendered into a hidden durable-context data message as a compact "active skills" reminder that points at each `SKILL.md` for on-demand re-read, so which skills are active survives summarization without persisting or re-injecting the verbatim body. The channel keeps the most recently read skills (cap `_SKILL_CONTEXT_MAX_ENTRIES`; re-reading an existing skill refreshes its recency); sessions typically load only 1-3.
+7. **Skill context channel**: Skill files read during the conversation (tool calls whose name is in `skill_file_read_tool_names` and whose path is under `skills.container_path`, narrowed to `.../SKILL.md`) are stamped with `skill_context_entry` metadata at the read-tool boundary, then captured by `DurableContextMiddleware` into the checkpointed `skill_context` channel as references: `name`, `path`, a one-line `description` parsed in-memory from the file's frontmatter, and `loaded_at`, deduped by path. They are rendered into the hidden durable-context data block as a compact "active skills" reminder that points at each `SKILL.md` for on-demand re-read, so which skills are active survives summarization without persisting or re-injecting the verbatim body. The channel keeps the most recently read skills (cap `_SKILL_CONTEXT_MAX_ENTRIES`; re-reading an existing skill refreshes its recency); sessions typically load only 1-3.
 
 ### Token Counting
 
@@ -296,14 +301,16 @@ The middleware intelligently preserves message context:
 
 - **Recent Messages**: Always kept intact based on `keep` configuration
 - **AI/Tool Pairs**: Never split - if a cutoff point falls within tool messages, the system adjusts to keep the entire AI + Tool message sequence together
-- **Summary Format**: Summary prose is stored in `summary_text` and rendered into an ephemeral hidden durable-context data message. Static handling rules live in a separate system message; summary text and other user/tool/model-derived values stay in the lower-authority data message.
+- **Durable context updates**: The hidden durable-context messages are append-only history, so compressing them would silently drop the summary, ledger and registry they carry. Compaction rescues the reconstructable tail instead: the last full `<durable_context_data>` block and every `<durable_context_update>` after it. The latest-refresh cutoff is applied after the summary-side and retained partitions are joined, so an obsolete update is removed even when both it and its replacement were due to survive. Ordinary messages keep their relative order. A full block is recognized from either plain text or restored text content blocks. Blocks a later full block supersedes are discarded as framework projections rather than retained or sent to the summary model as ordinary conversation, so obsolete values cannot be reintroduced by a generated summary.
+- **Summary Format**: Summary prose is stored in `summary_text` and rendered into the hidden durable-context data block. That block is a frozen snapshot: rendered once per session into `ThreadState.durable_context_snapshot` and re-sent byte-identical while the authority contract, PII policy and current skill visibility are unchanged. A request with bound tools carries the authority contract from the first call, so a tool result that creates the first durable field mid-run (an artifact, a delegation, a skill read) leaves the system prompt unchanged; Anthropic rejects earlier thinking blocks when it changes. A tool-free thread has no authority contract until its first durable field appears; that first insertion is an intentional prompt-cache reset. The full-prefix guarantee applies only after the authority contract exists and remains stable, not across that first-use transition. Later changes to the summary (or to the ledger, skills, artifact registry or notes) ride one appended hidden message after the whole latest turn that supersedes the fields it restates. Static handling rules live in a separate system message; summary text and other user/tool/model-derived values stay in the lower-authority data message.
+- **Replay boundaries** apply the current PII policy and skill-activation decisions to the frozen snapshot and every retained hidden update. This covers plain text, restored text blocks, and string blocks. Replay uses recorded section digests to identify renderer-owned material, so a matching Markdown heading in summary prose stays intact. Skill rows use escaped line breaks to preserve entry boundaries. For older multiline skill sections, replay retains entries it can match to the current allowed entries. The artifact and task-continuity switches also filter historical sections at request time. Checkpoints, message IDs, and the stored artifact registry stay intact. Enabling a policy or changing the visible contents can invalidate an older prompt prefix. For OpenAI Responses API continuations, a change to replayed durable content sends the projected history again. Unchanged replay keeps response chaining, and checkpoints retain their response IDs. Hidden updates do not start user turns. The snapshot channel and durable-message metadata markers are server-owned. External run and state writes reject the channel and strip the markers. Malformed restored shapes are rebuilt, and trusted checkpoint replay retains them. Values, node updates, checkpoints, tasks and debug streams filter the snapshot from state-bearing fields while preserving similarly named fields in application data.
   ```
   <durable_context_data>
   ## Conversation summary so far
   [Generated summary text]
   </durable_context_data>
   ```
-- **Active goal**: When the thread has an active `/goal`, its objective opens the same data message on every model call, inside an `<active_goal>` element, so compaction cannot take the goal away with the message that stated it. The system contract then ends with a static exception: the agent works toward that element as it would a request in a user message, with no system or developer authority, while every other field value stays data, as does any other text that calls itself a goal. The exception covers only the element at the start of the data message, by position. Within that message every other field value is HTML-escaped, so only the renderer can produce the element; in the lead agent chain the input and tool-result sanitizers also escape `<active_goal>` in user input and remote tool results. Only the objective is rendered, not the evaluator's counters, so the block and the contract change only when the goal is set or cleared.
+- **Active goal**: When the thread has an active `/goal`, its objective opens the durable-context data block, inside an `<active_goal>` element, so compaction cannot take the goal away with the message that stated it. The system contract then ends with a static exception: the agent works toward that element as it would a request in a user message, with no system or developer authority, while every other field value stays data, as does any other text that calls itself a goal. The exception covers only the element at the start of the data message, by position. Within that message every other field value is HTML-escaped, so only the renderer can produce the element; in the lead agent chain the input and tool-result sanitizers also escape `<active_goal>` in user input and remote tool results. Only the objective is rendered, not the evaluator's counters. The exception clause is sticky: it stays in the contract while any rendered block still shows a goal element, so setting or clearing a goal does not move the coalesced system prompt twice.
 
 ## Best Practices
 
@@ -396,11 +403,38 @@ The middleware intelligently preserves message context:
 
 **Problem**: Still hitting token limits despite summarization
 
-**Solutions**:
+When automatic compaction skips or its summary call fails, the original history
+stays in place. That protects the conversation but can leave the next request
+larger than the model's input window. DeerFlow handles that case at the model
+boundary without changing stored history.
+
+Before the call, `ContextBudgetMiddleware` compares an approximate token count
+for the request messages and the static system prompt with the model entry's
+`context_window`, less room for the completion and provider framing. If the
+request is over budget, the middleware edits only the outgoing request copy. It
+keeps the leading system messages and the current user turn, keeps each
+tool-call/tool-result pair together, shortens older tool output first, and then
+drops the oldest remaining turns. Checkpoints, saved messages, and the UI keep
+the original history, so the next request starts from the same state.
+
+If a provider still rejects a request with a context-overflow error, the LLM
+error middleware recognizes the status and error code and retries once with the
+same request-only trim. It uses the provider's stated limit when the error
+contains one, reserving the request's declared output cap when one exists, and
+otherwise reduces the rejected request substantially. A
+provider overflow that cannot be reduced, for example because the current turn
+alone is larger than the window, still reaches the user as an error. The
+proactive guard also does nothing when the model entry has no
+`context_window`; in that deployment, the provider-specific recovery path is the
+only bound.
+
+If the errors persist:
+
 1. Lower trigger thresholds to summarize earlier
 2. Reduce `keep` value to preserve fewer messages
 3. Check if individual messages are very large
 4. Consider using fraction-based triggers
+5. Declare `context_window` on the model entry so the request guard can size the budget
 
 ## Implementation Details
 

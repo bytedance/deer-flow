@@ -55,6 +55,14 @@ become visible only after the complete copy is published.
 Feishu and DingTalk attachment transfers return standalone temporary sandboxes
 to the pool after synchronization, without interrupting an active run.
 
+Feishu desktop posts can include a caption and files. Commands use the caption,
+and a command that starts a chat turn, such as `/goal <condition>`, passes the
+files to that turn.
+
+Links and code blocks in a Feishu rich-text post reach the agent as Markdown: a
+link as `[text](url)`, or the bare URL when its text is the URL, and a code block
+as a fenced block tagged with its language.
+
 **Configuration in `config.yaml`:**
 
 Discord's `channels.discord.allowed_guilds` accepts one positive numeric guild
@@ -177,6 +185,7 @@ Notes:
 - In Telegram private chats, text, attachment and streaming replies (including "Working on it...") can still be delivered if their referenced user or bot message was deleted, such as after clearing chat history during a run. Group reply-target requirements remain unchanged to preserve forum routing.
 - In Telegram groups, replying to a delivered bot response or attachment continues its DeerFlow conversation. Reply mappings survive restarts and stay scoped to the user's connection when one is bound. New, unrelated group messages still start separate conversations; private-chat routing is unchanged.
 - New Telegram final-reply sends use the bot API's rate-limit wait up to 60 seconds per retry. Missing, invalid, or shorter hints use the usual backoff. The "Working on it..." acknowledgment is best effort.
+- When the Slack SDK reports HTTP 429 for a final text reply or an attachment, DeerFlow makes up to three attempts, honoring `Retry-After` up to 15 seconds per retry. A longer hint stops delivery of that text or file. Missing, invalid, or shorter hints use the usual backoff of one second, then two seconds. DeerFlow retries an attachment only on a confirmed 429 because Slack may already have shared the file when a connection fails. Connection replies and the “Working on it” acknowledgment still try once.
 - Feishu/Lark now queues rapid follow-up messages per mapped DeerFlow `thread_id` instead of immediately surfacing the generic busy reply, and topic replies keep a per-message card with a compact source-message preview across queued/running/final patches.
 - Streaming IM channels treat backend `error` events like transport failures and follow the same reply and retry path. The channel logs the error type and message for diagnosis.
 
@@ -262,7 +271,13 @@ Scheduled-task result and lifecycle notices can also be pushed to a bound Feishu
 3. Copy the `Client ID` and `Client Secret`, set `DINGTALK_CLIENT_ID` and `DINGTALK_CLIENT_SECRET` in `.env`, and enable the channel in `config.yaml`.
 4. *(Optional)* To enable streaming AI Card replies (typewriter effect), create an **AI Card** template on the [DingTalk Card Platform](https://open.dingtalk.com/document/dingstart/typewriter-effect-streaming-ai-card), then set `card_template_id` in `config.yaml` to the template ID. You also need to apply for the `Card.Streaming.Write` and `Card.Instance.Write` permissions.
 
-DingTalk's Markdown fallback displays tables as labeled blockquotes, preserving escaped pipes (`\|`) within cells and empty leading or trailing cells so values stay under the correct column labels.
+DingTalk's Markdown fallback converts same-line code spans with equal-length
+backtick delimiters to bold. For spans with non-space content, it removes one
+ASCII space from each end when both ends are padded. Tables display as labeled
+blockquotes, preserving escaped pipes (`\|`) within cells and empty leading or
+trailing cells so values stay under the correct column labels.
+Each delimiter cell requires hyphens with optional alignment colons and accepts
+space or tab padding. Malformed delimiter rows are left as text.
 
 
 DingTalk token caching uses a two-hour fallback when the provider's token lifetime is invalid or no longer than the five-minute refresh margin, avoiding a refresh on every request.
@@ -288,5 +303,7 @@ Once a channel is connected, you can interact with DeerFlow directly from the ch
 
 Agent selection is conversation-scoped: `/agent use <name>` starts a fresh conversation and pins that Custom Agent in the thread metadata. Existing conversations never switch agents midway, the selection survives a Gateway restart, and opening the IM-created thread in the Web UI continues through the same Custom Agent.
 Use `/agent use lead_agent` to return to the default agent in a new conversation.
+
+`/bootstrap [text]` starts the agent setup flow in the current conversation. In a conversation with a Custom Agent it updates that agent. With the default agent it would replace the default agent's `SOUL.md`, which every user's default agent reads, so the Gateway refuses it unless the connection's owner is an admin.
 
 Model selection is conversation-scoped too: `/model <name>` pins a model to the *current* conversation — validated against the caller-visible model list, persisted in the thread metadata so it survives a Gateway restart, and applied from the next message without starting a new conversation. `/model` shows the effective model and its source, `/model default` clears the pin, and `/models` reports the pinned model.

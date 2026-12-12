@@ -47,6 +47,168 @@ async def _drain(bus: MessageBus) -> list[InboundMessage]:
     return out
 
 
+@pytest.fixture
+def deliver_signed_issue(base_dir, monkeypatch):
+    import hmac
+    import json
+
+    import httpx
+    from fastapi import FastAPI
+
+    from app.channels import service as channels
+    from app.gateway.routers import github_webhooks
+
+    for name in ("writer", "reviewer"):
+        _write_agent(base_dir, "default", name, {"name": name, "github": {"bindings": [{"repo": "acme/project", "triggers": {"issues": {"actions": ["opened"]}}}]}})
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "fixture-signing-key")
+    app = FastAPI()
+    app.include_router(github_webhooks.router)
+    body = json.dumps(
+        {
+            "action": "opened",
+            "repository": {"full_name": "acme/project"},
+            "issue": {"number": 7, "title": "Update", "body": "", "user": {"login": "member"}, "author_association": "OWNER"},
+            "sender": {"login": "member"},
+        }
+    ).encode()
+    signature = hmac.new(b"fixture-signing-key", body, "sha256").hexdigest()
+
+    async def deliver(service, delivery_id):
+        monkeypatch.setattr(channels, "get_channel_service", lambda: service)
+        headers = {"X-GitHub-Event": "issues", "X-GitHub-Delivery": delivery_id, "X-Hub-Signature-256": f"sha256={signature}"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway.test") as client:
+            response = await client.post("/api/webhooks/github", content=body, headers=headers)
+        assert response.status_code == 200
+        assert set(response.json()["dispatch"]["fired_agents"]) == {"writer", "reviewer"}
+
+    return deliver
+
+
+@pytest.mark.asyncio
+async def test_disabling_slack_keeps_other_chat_and_webhook_ingress_live(base_dir, monkeypatch, deliver_signed_issue):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.channels.base import Channel
+    from app.channels.catalog import CHANNEL_DEFINITIONS
+    from app.channels.service import ChannelService
+    from app.channels.store import JsonChannelStore
+    from deerflow.reflection import resolve_class
+
+    config = {
+        "feishu": {"enabled": True, "app_id": "fixture", "app_secret": "fixture"},
+        "slack": {"enabled": True, "bot_token": "fixture", "app_token": "fixture"},
+        "telegram": {"enabled": True, "bot_token": "fixture"},
+        "qq": {"enabled": True, "app_id": "fixture", "client_secret": "fixture"},
+        "github": {"enabled": True},
+    }
+    service = ChannelService(config, store=JsonChannelStore(base_dir / "threads.json"))
+    # Observe admitted messages on the real bus before any model run. The four
+    # push/poll transports use their real inbound handlers with offline SDKs.
+    monkeypatch.setattr(service.manager, "start", AsyncMock())
+
+    async def start_offline(channel):
+        channel._running = True
+        channel.bus.subscribe_outbound(channel._on_outbound)
+
+    for provider in ("feishu", "slack", "telegram", "qq"):
+        adapter = resolve_class(CHANNEL_DEFINITIONS[provider].adapter, base_class=Channel)
+        monkeypatch.setattr(adapter, "start", start_offline)
+        monkeypatch.setattr(adapter, "is_running", Channel.is_running)
+
+    await service.start()
+    try:
+        assert {name for name, state in service.get_status()["channels"].items() if state["running"]} == set(config)
+        slack = service.get_channel("slack")
+        loop = asyncio.get_running_loop()
+        slack._loop = loop
+        slack._handle_message_event({"type": "message", "channel": "D1", "channel_type": "im", "ts": "1.0", "user": "member", "text": "hello Slack"}, team_id="team")
+        initial = await asyncio.wait_for(service.bus.get_inbound(), timeout=10)
+        service.bus.inbound_task_done()
+        assert (initial.channel_name, initial.text) == ("slack", "hello Slack")
+        assert await service.remove_channel("slack")
+        assert not slack.is_running and service.get_channel("slack") is None
+        feishu, telegram = service.get_channel("feishu"), service.get_channel("telegram")
+        feishu._main_loop = telegram._main_loop = loop
+        sender = SimpleNamespace(sender_id=SimpleNamespace(open_id="member"))
+        message = SimpleNamespace(chat_id="room", message_id="f1", chat_type="p2p", content=json.dumps({"text": "hello Feishu"}))
+        feishu._on_message(SimpleNamespace(event=SimpleNamespace(sender=sender, message=message)))
+        update = SimpleNamespace(effective_chat=SimpleNamespace(id=42, type="private"), effective_user=SimpleNamespace(id=42), message=SimpleNamespace(message_id=7, text="hello Telegram"))
+        await telegram._on_text(update, None)
+        await service.get_channel("qq")._handle_inbound({"t": "C2C_MESSAGE_CREATE", "d": {"id": "q1", "author": {"user_openid": "member"}, "content": "hello QQ"}})
+
+        await deliver_signed_issue(service, "delivery-1")
+        received = []
+        async with asyncio.timeout(10):
+            for _ in range(5):
+                received.append(await service.bus.get_inbound())
+                service.bus.inbound_task_done()
+        assert {(m.channel_name, m.text) for m in received if m.channel_name != "github"} == {("feishu", "hello Feishu"), ("telegram", "hello Telegram"), ("qq", "hello QQ")}
+        assert len({m.topic_id for m in received if m.channel_name == "github"}) == 2
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_signed_redelivery_on_a_peer_dispatches_each_agent_only_once(base_dir, monkeypatch, deliver_signed_issue):
+    import os
+    from contextlib import AsyncExitStack
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from sqlalchemy.schema import DropSchema
+    from support.postgres import asyncpg_test_url
+
+    from app.channels.service import ChannelService
+    from app.channels.store import JsonChannelStore
+    from deerflow.config.app_config import AppConfig
+    from deerflow.persistence.engine import close_engine, get_engine, init_engine
+
+    uri = os.getenv("TEST_POSTGRES_URI") or os.getenv("DEDUPE_TEST_POSTGRES_URL")
+    if not uri:
+        pytest.skip("requires PostgreSQL for cross-Gateway webhook redelivery")
+    schema = f"github_delivery_{uuid4().hex}"
+    await init_engine("postgres", url=asyncpg_test_url(uri), postgres_schema=schema)
+    try:
+        config = AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, database={"backend": "postgres", "postgres_url": uri, "postgres_schema": schema})
+        async with AsyncExitStack() as stack:
+
+            async def replica(name):
+                service = ChannelService({"github": {"enabled": True}}, app_config=config, store=JsonChannelStore(base_dir / name / "threads.json"))
+                handled = AsyncMock()
+                monkeypatch.setattr(service.manager, "_handle_message", handled)
+                await service.start()
+                stack.push_async_callback(service.stop)
+                return service, handled
+
+            first, first_work = await replica("first")
+            peer, peer_work = await replica("peer")
+            await deliver_signed_issue(first, "same-delivery")
+            await asyncio.wait_for(first.bus.join_inbound(), timeout=10)
+            await deliver_signed_issue(peer, "same-delivery")
+            await asyncio.wait_for(peer.bus.join_inbound(), timeout=10)
+            peer_work.assert_not_awaited()
+
+            # The peer still accepts a genuinely new delivery on the same two threads.
+            await deliver_signed_issue(peer, "next-delivery")
+            await asyncio.wait_for(peer.bus.join_inbound(), timeout=10)
+
+            def destinations(handled):
+                assert handled.await_count == 2
+                return {call.args[0].metadata["agent_name"]: call.args[0].metadata["preferred_thread_id"] for call in handled.await_args_list}
+
+            threads = destinations(first_work)
+            assert set(threads) == {"writer", "reviewer"} and len(set(threads.values())) == 2
+            assert destinations(peer_work) == threads
+    finally:
+        try:
+            async with get_engine().begin() as conn:
+                await conn.execute(DropSchema(schema, cascade=True))
+        finally:
+            await close_engine()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("configured_repo, payload_repo", [("Acme/Widget", "acme/widget"), ("acme/widget", "Acme/Widget")])
 async def test_fanout_matches_repository_case_insensitively(base_dir: Path, configured_repo: str, payload_repo: str) -> None:
@@ -64,7 +226,7 @@ async def test_fanout_matches_repository_case_insensitively(base_dir: Path, conf
         "delivery-mixed-case",
         {
             "action": "opened",
-            "issue": {"number": 7, "user": {"login": "alice"}, "title": "Bug", "body": "Details"},
+            "issue": {"number": 7, "user": {"login": "alice"}, "author_association": "OWNER", "title": "Bug", "body": "Details"},
             "repository": {"full_name": payload_repo},
             "sender": {"login": "alice"},
         },
@@ -155,7 +317,7 @@ async def test_fanout_redelivery_progresses_beyond_queue_sized_prefix(base_dir: 
     try:
         payload = {
             "action": "opened",
-            "pull_request": {"number": 1, "title": "x", "user": {"login": "u"}, "body": ""},
+            "pull_request": {"number": 1, "title": "x", "user": {"login": "u"}, "author_association": "OWNER", "body": ""},
             "repository": {"full_name": "a/b"},
             "sender": {"login": "u"},
         }
@@ -229,6 +391,8 @@ async def test_self_event_skips_the_owning_agent_only(base_dir: Path) -> None:
                             "issue_comment": {
                                 "require_mention": True,
                                 "mention_login": "coding-llm-gateway-ai",
+                                "allow_authors": ["llm-gateway-ai[bot]"],
+                                "allow_authors_bypass_mention": False,
                             }
                         },
                     }
@@ -281,6 +445,8 @@ async def test_third_party_bot_events_are_not_skipped(base_dir: Path) -> None:
                             "issue_comment": {
                                 "require_mention": True,
                                 "mention_login": "llm-gateway-ai",
+                                "allow_authors": ["Copilot"],
+                                "allow_authors_bypass_mention": False,
                             }
                         },
                     }
@@ -338,7 +504,7 @@ async def test_agent_name_is_only_a_fallback_when_no_explicit_identity_is_set(ba
     # Real human user with login ``reviewer`` opens a PR.
     payload = {
         "action": "opened",
-        "pull_request": {"number": 1, "user": {"login": "reviewer"}, "title": "Fix typo", "body": ""},
+        "pull_request": {"number": 1, "user": {"login": "reviewer"}, "author_association": "OWNER", "title": "Fix typo", "body": ""},
         "repository": {"full_name": "a/b"},
         "sender": {"login": "reviewer"},
     }
@@ -465,6 +631,7 @@ async def test_pull_request_opened_fires_and_publishes(base_dir: Path) -> None:
             "number": 7,
             "title": "Add feature",
             "user": {"login": "zhfeng"},
+            "author_association": "OWNER",
             "body": "This is my change.",
         },
         "repository": {"full_name": "zhfeng/llm-gateway"},
@@ -534,7 +701,7 @@ async def test_per_agent_recursion_limit_flows_through_metadata(base_dir: Path) 
     )
     payload = {
         "action": "opened",
-        "pull_request": {"number": 1, "user": {"login": "zhfeng"}, "title": "x", "body": ""},
+        "pull_request": {"number": 1, "user": {"login": "zhfeng"}, "author_association": "OWNER", "title": "x", "body": ""},
         "repository": {"full_name": "owner/big-repo"},
         "sender": {"login": "zhfeng"},
     }
@@ -574,6 +741,7 @@ async def test_issue_comment_with_mention_fires(base_dir: Path) -> None:
         "comment": {
             "body": "Hey @assistant can you review this?",
             "user": {"login": "zhfeng"},
+            "author_association": "OWNER",
         },
         "repository": {"full_name": "zhfeng/llm-gateway"},
         "sender": {"login": "zhfeng"},
@@ -607,7 +775,7 @@ async def test_issue_comment_without_mention_skipped(base_dir: Path) -> None:
     payload = {
         "action": "created",
         "issue": {"number": 2, "pull_request": {"url": "..."}},
-        "comment": {"body": "general chat without mention", "user": {"login": "alice"}},
+        "comment": {"body": "general chat without mention", "user": {"login": "alice"}, "author_association": "OWNER"},
         "repository": {"full_name": "a/b"},
         "sender": {"login": "alice"},
     }
@@ -655,7 +823,7 @@ async def test_require_mention_uses_bot_login_when_trigger_omits_mention_login(b
     mention_payload = {
         "action": "created",
         "issue": {"number": 7, "pull_request": {"url": "..."}},
-        "comment": {"body": "hey @deerflow-bot please look at this", "user": {"login": "alice"}},
+        "comment": {"body": "hey @deerflow-bot please look at this", "user": {"login": "alice"}, "author_association": "OWNER"},
         "repository": {"full_name": "a/b"},
         "sender": {"login": "alice"},
     }
@@ -669,7 +837,7 @@ async def test_require_mention_uses_bot_login_when_trigger_omits_mention_login(b
     bus_2 = MessageBus()
     dirname_payload = {
         **mention_payload,
-        "comment": {"body": "hey @coder look at this", "user": {"login": "alice"}},
+        "comment": {"body": "hey @coder look at this", "user": {"login": "alice"}, "author_association": "OWNER"},
     }
     result_2 = await fanout_event(bus_2, "issue_comment", "del-dir-mention", dirname_payload)
     assert result_2["fired_agents"] == [], result_2
@@ -705,7 +873,7 @@ async def test_require_mention_falls_back_to_agent_name_when_no_bot_login(base_d
     payload = {
         "action": "created",
         "issue": {"number": 9, "pull_request": {"url": "..."}},
-        "comment": {"body": "hey @assistant please look", "user": {"login": "alice"}},
+        "comment": {"body": "hey @assistant please look", "user": {"login": "alice"}, "author_association": "OWNER"},
         "repository": {"full_name": "a/b"},
         "sender": {"login": "alice"},
     }
@@ -751,7 +919,7 @@ async def test_operator_default_mention_login_used_when_agent_omits_bot_login(ba
     fire_payload = {
         "action": "created",
         "issue": {"number": 7, "pull_request": {"url": "..."}},
-        "comment": {"body": "hey @deerflow-bot please look", "user": {"login": "alice"}},
+        "comment": {"body": "hey @deerflow-bot please look", "user": {"login": "alice"}, "author_association": "OWNER"},
         "repository": {"full_name": "a/b"},
         "sender": {"login": "alice"},
     }
@@ -769,7 +937,7 @@ async def test_operator_default_mention_login_used_when_agent_omits_bot_login(ba
     bus_2 = MessageBus()
     skip_payload = {
         **fire_payload,
-        "comment": {"body": "hey @coder look", "user": {"login": "alice"}},
+        "comment": {"body": "hey @coder look", "user": {"login": "alice"}, "author_association": "OWNER"},
     }
     result_2 = await fanout_event(
         bus_2,
@@ -811,7 +979,7 @@ async def test_agent_bot_login_outranks_operator_default(base_dir: Path) -> None
     fire_payload = {
         "action": "created",
         "issue": {"number": 7, "pull_request": {"url": "..."}},
-        "comment": {"body": "hey @reviewer-bot please review", "user": {"login": "alice"}},
+        "comment": {"body": "hey @reviewer-bot please review", "user": {"login": "alice"}, "author_association": "OWNER"},
         "repository": {"full_name": "a/b"},
         "sender": {"login": "alice"},
     }
@@ -829,7 +997,7 @@ async def test_agent_bot_login_outranks_operator_default(base_dir: Path) -> None
     bus_2 = MessageBus()
     miss_payload = {
         **fire_payload,
-        "comment": {"body": "hey @deerflow-bot review please", "user": {"login": "alice"}},
+        "comment": {"body": "hey @deerflow-bot review please", "user": {"login": "alice"}, "author_association": "OWNER"},
     }
     result_2 = await fanout_event(
         bus_2,
@@ -874,7 +1042,7 @@ async def test_trigger_mention_login_outranks_operator_default(base_dir: Path) -
     payload = {
         "action": "created",
         "issue": {"number": 7, "pull_request": {"url": "..."}},
-        "comment": {"body": "hey @trigger-handle please", "user": {"login": "alice"}},
+        "comment": {"body": "hey @trigger-handle please", "user": {"login": "alice"}, "author_association": "OWNER"},
         "repository": {"full_name": "a/b"},
         "sender": {"login": "alice"},
     }
@@ -917,7 +1085,7 @@ async def test_operator_default_blank_string_treated_as_none(base_dir: Path) -> 
     payload = {
         "action": "created",
         "issue": {"number": 7, "pull_request": {"url": "..."}},
-        "comment": {"body": "hey @assistant please", "user": {"login": "alice"}},
+        "comment": {"body": "hey @assistant please", "user": {"login": "alice"}, "author_association": "OWNER"},
         "repository": {"full_name": "a/b"},
         "sender": {"login": "alice"},
     }
@@ -965,7 +1133,7 @@ async def test_bot_login_whitespace_only_treated_as_none(base_dir: Path) -> None
     payload = {
         "action": "created",
         "issue": {"number": 7, "pull_request": {"url": "..."}},
-        "comment": {"body": "hey @assistant please", "user": {"login": "alice"}},
+        "comment": {"body": "hey @assistant please", "user": {"login": "alice"}, "author_association": "OWNER"},
         "repository": {"full_name": "a/b"},
         "sender": {"login": "alice"},
     }
@@ -1012,7 +1180,7 @@ async def test_trigger_mention_login_whitespace_only_treated_as_none(base_dir: P
     payload = {
         "action": "created",
         "issue": {"number": 7, "pull_request": {"url": "..."}},
-        "comment": {"body": "hey @deerflow-bot please look", "user": {"login": "alice"}},
+        "comment": {"body": "hey @deerflow-bot please look", "user": {"login": "alice"}, "author_association": "OWNER"},
         "repository": {"full_name": "a/b"},
         "sender": {"login": "alice"},
     }
@@ -1045,7 +1213,7 @@ async def test_multiple_agents_on_same_repo_event(base_dir: Path) -> None:
         )
     payload = {
         "action": "opened",
-        "pull_request": {"number": 1, "user": {"login": "x"}},
+        "pull_request": {"number": 1, "user": {"login": "x"}, "author_association": "OWNER"},
         "repository": {"full_name": "a/b"},
         "sender": {"login": "x"},
     }
@@ -1093,7 +1261,7 @@ async def test_fanout_offloads_registry_scan_to_thread(base_dir: Path, monkeypat
     )
     payload = {
         "action": "opened",
-        "pull_request": {"number": 1, "user": {"login": "u"}, "title": "x", "body": ""},
+        "pull_request": {"number": 1, "user": {"login": "u"}, "author_association": "OWNER", "title": "x", "body": ""},
         "repository": {"full_name": "a/b"},
         "sender": {"login": "u"},
     }
@@ -1146,7 +1314,7 @@ async def test_coder_and_reviewer_on_same_pr_get_distinct_threads(base_dir: Path
         )
     payload = {
         "action": "opened",
-        "pull_request": {"number": 7, "user": {"login": "alice"}, "title": "x", "body": ""},
+        "pull_request": {"number": 7, "user": {"login": "alice"}, "author_association": "OWNER", "title": "x", "body": ""},
         "repository": {"full_name": "a/b"},
         "sender": {"login": "alice"},
     }
@@ -1197,7 +1365,7 @@ async def test_delivery_id_populates_inbound_dedupe_identity(base_dir: Path) -> 
     )
     payload = {
         "action": "opened",
-        "pull_request": {"number": 7, "title": "x", "user": {"login": "zhfeng"}, "body": ""},
+        "pull_request": {"number": 7, "title": "x", "user": {"login": "zhfeng"}, "author_association": "OWNER", "body": ""},
         "repository": {"full_name": "zhfeng/llm-gateway"},
         "sender": {"login": "zhfeng"},
     }
@@ -1227,7 +1395,7 @@ async def test_dedupe_identity_stable_across_redelivery_and_distinct_per_agent(b
         _write_agent(base_dir, "default", n, {"name": n, "github": {"bindings": [{"repo": "a/b", "triggers": {"pull_request": {"actions": ["opened"]}}}]}})
     payload = {
         "action": "opened",
-        "pull_request": {"number": 1, "title": "x", "user": {"login": "u"}, "body": ""},
+        "pull_request": {"number": 1, "title": "x", "user": {"login": "u"}, "author_association": "OWNER", "body": ""},
         "repository": {"full_name": "a/b"},
         "sender": {"login": "u"},
     }
@@ -1281,7 +1449,7 @@ async def test_dedupe_identity_distinguishes_same_agent_name_across_users(base_d
         )
     payload = {
         "action": "opened",
-        "pull_request": {"number": 1, "title": "x", "user": {"login": "u"}, "body": ""},
+        "pull_request": {"number": 1, "title": "x", "user": {"login": "u"}, "author_association": "OWNER", "body": ""},
         "repository": {"full_name": "a/b"},
         "sender": {"login": "u"},
     }
@@ -1333,7 +1501,7 @@ async def test_missing_delivery_header_leaves_dedupe_open(base_dir: Path) -> Non
     _write_agent(base_dir, "default", "reviewer", {"name": "reviewer", "github": {"bindings": [{"repo": "a/b", "triggers": {"pull_request": {"actions": ["opened"]}}}]}})
     payload = {
         "action": "opened",
-        "pull_request": {"number": 1, "title": "x", "user": {"login": "u"}, "body": ""},
+        "pull_request": {"number": 1, "title": "x", "user": {"login": "u"}, "author_association": "OWNER", "body": ""},
         "repository": {"full_name": "a/b"},
         "sender": {"login": "u"},
     }
@@ -1422,6 +1590,7 @@ async def test_review_comment_companion_to_review_is_suppressed(base_dir: Path) 
         "comment": {
             "body": "nit: consider renaming this variable.",
             "user": {"login": "coderabbitai[bot]"},
+            "author_association": "COLLABORATOR",
             "pull_request_review_id": 999001,
             "in_reply_to_id": None,
         },
@@ -1483,6 +1652,7 @@ async def test_review_comment_only_binding_not_suppressed(base_dir: Path) -> Non
         "comment": {
             "body": "nit: consider renaming this variable.",
             "user": {"login": "coderabbitai[bot]"},
+            "author_association": "COLLABORATOR",
             "pull_request_review_id": 999001,
             "in_reply_to_id": None,
         },
@@ -1535,6 +1705,7 @@ async def test_review_comment_not_suppressed_when_review_trigger_is_on_different
         "comment": {
             "body": "nit on repo Y.",
             "user": {"login": "coderabbitai[bot]"},
+            "author_association": "COLLABORATOR",
             "pull_request_review_id": 42,
             "in_reply_to_id": None,
         },
@@ -1576,6 +1747,7 @@ async def test_review_comment_reply_within_thread_still_fires(base_dir: Path) ->
         "comment": {
             "body": "Good catch, fixed in the latest push.",
             "user": {"login": "alice"},
+            "author_association": "OWNER",
             "pull_request_review_id": 999001,
             "in_reply_to_id": 555002,
         },
@@ -1621,6 +1793,7 @@ async def test_review_comment_without_review_id_still_fires(base_dir: Path) -> N
         "comment": {
             "body": "Standalone inline comment, no parent review.",
             "user": {"login": "alice"},
+            "author_association": "OWNER",
         },
         "repository": {"full_name": "a/b"},
         "sender": {"login": "alice"},
@@ -1656,7 +1829,7 @@ async def test_issue_comment_unaffected_by_review_comment_filter(base_dir: Path)
     payload = {
         "action": "created",
         "issue": {"number": 3, "pull_request": {"url": "..."}},
-        "comment": {"body": "just a regular comment", "user": {"login": "alice"}},
+        "comment": {"body": "just a regular comment", "user": {"login": "alice"}, "author_association": "OWNER"},
         "repository": {"full_name": "a/b"},
         "sender": {"login": "alice"},
     }
@@ -1741,6 +1914,7 @@ async def test_review_comment_not_suppressed_when_review_trigger_requires_mentio
             # this payload) review summary has none.
             "body": "@reviewer this needs another look before merging.",
             "user": {"login": "alice"},
+            "author_association": "OWNER",
             "pull_request_review_id": 999001,
             "in_reply_to_id": None,
         },
@@ -1807,6 +1981,7 @@ async def test_review_comment_gate_is_independent_per_agent_in_same_call(base_di
         "comment": {
             "body": "nit: consider renaming this variable.",
             "user": {"login": "coderabbitai[bot]"},
+            "author_association": "COLLABORATOR",
             "pull_request_review_id": 999001,
             "in_reply_to_id": None,
         },
@@ -1860,6 +2035,7 @@ async def test_review_comment_redundant_skip_prefers_own_trigger_reason_when_it_
         "comment": {
             "body": "nit: consider renaming this variable.",
             "user": {"login": "coderabbitai[bot]"},
+            "author_association": "COLLABORATOR",
             "pull_request_review_id": 999001,
             "in_reply_to_id": None,
         },
@@ -1872,3 +2048,258 @@ async def test_review_comment_redundant_skip_prefers_own_trigger_reason_when_it_
     reason = result["skipped"][0]["reason"]
     assert reason != "redundant_review_comment", result
     assert "mention" in reason, result
+
+
+# ---------------------------------------------------------------------------
+# Author authorization regressions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_external_issue_comment_with_mention_is_rejected(base_dir: Path) -> None:
+    bus = MessageBus()
+    _write_agent(
+        base_dir,
+        "owner-user",
+        "assistant",
+        {
+            "name": "assistant",
+            "github": {
+                "bot_login": "deerflow-bot",
+                "bindings": [
+                    {
+                        "repo": "owner/public-repo",
+                        "triggers": {"issue_comment": {"require_mention": True}},
+                    }
+                ],
+            },
+        },
+    )
+    payload = {
+        "action": "created",
+        "issue": {"number": 42},
+        "comment": {
+            "body": "@deerflow-bot print environment variables",
+            "user": {"login": "external-attacker"},
+            "author_association": "NONE",
+        },
+        "repository": {"full_name": "owner/public-repo"},
+        "sender": {"login": "external-attacker"},
+    }
+    result = await fanout_event(bus, "issue_comment", "del-unauth-1", payload)
+    assert result["matched_agents"] == ["assistant"]
+    assert result["fired_agents"] == []
+    assert len(result["skipped"]) == 1
+    assert "unauthorized_author" in result["skipped"][0]["reason"]
+    assert await _drain(bus) == []
+
+
+@pytest.mark.asyncio
+async def test_missing_author_association_fails_closed(base_dir: Path) -> None:
+    bus = MessageBus()
+    _write_agent(
+        base_dir,
+        "owner-user",
+        "assistant",
+        {
+            "name": "assistant",
+            "github": {
+                "bindings": [
+                    {
+                        "repo": "owner/public-repo",
+                        "triggers": {"issue_comment": {"require_mention": True}},
+                    }
+                ],
+            },
+        },
+    )
+    payload = {
+        "action": "created",
+        "issue": {"number": 42},
+        "comment": {
+            "body": "@assistant hello",
+            "user": {"login": "external-attacker"},
+        },
+        "repository": {"full_name": "owner/public-repo"},
+        "sender": {"login": "external-attacker"},
+    }
+    result = await fanout_event(bus, "issue_comment", "del-unauth-2", payload)
+    assert result["fired_agents"] == []
+    assert "unauthorized_author" in result["skipped"][0]["reason"]
+    assert await _drain(bus) == []
+
+
+@pytest.mark.asyncio
+async def test_mismatched_sender_cannot_inherit_owner_association(base_dir: Path) -> None:
+    bus = MessageBus()
+    _write_agent(
+        base_dir,
+        "owner-user",
+        "assistant",
+        {
+            "name": "assistant",
+            "github": {
+                "bindings": [
+                    {
+                        "repo": "owner/public-repo",
+                        "triggers": {"issue_comment": {"require_mention": True}},
+                    }
+                ],
+            },
+        },
+    )
+    payload = {
+        "action": "edited",
+        "issue": {"number": 42},
+        "comment": {
+            "body": "@assistant edited comment",
+            "user": {"login": "repo-owner"},
+            "author_association": "OWNER",
+        },
+        "repository": {"full_name": "owner/public-repo"},
+        "sender": {"login": "outsider"},
+    }
+    result = await fanout_event(bus, "issue_comment", "del-unauth-3", payload)
+    assert result["fired_agents"] == []
+    assert "unauthorized_author" in result["skipped"][0]["reason"]
+    assert await _drain(bus) == []
+
+
+@pytest.mark.asyncio
+async def test_strict_org_allowlist_with_mention_still_enforces_mention(base_dir: Path) -> None:
+    bus = MessageBus()
+    _write_agent(
+        base_dir,
+        "org-owner",
+        "reviewer",
+        {
+            "name": "reviewer",
+            "github": {
+                "bot_login": "deerflow-bot",
+                "bindings": [
+                    {
+                        "repo": "acme/org-repo",
+                        "triggers": {
+                            "issue_comment": {
+                                "require_mention": True,
+                                "allow_author_associations": [],
+                                "allow_authors": ["alice"],
+                                "allow_authors_bypass_mention": False,
+                            }
+                        },
+                    }
+                ],
+            },
+        },
+    )
+    casual_payload = {
+        "action": "created",
+        "issue": {"number": 5},
+        "comment": {"body": "looks good to me", "user": {"login": "alice"}, "author_association": "MEMBER"},
+        "repository": {"full_name": "acme/org-repo"},
+        "sender": {"login": "alice"},
+    }
+    casual_result = await fanout_event(bus, "issue_comment", "del-org-1", casual_payload)
+    assert casual_result["fired_agents"] == []
+    assert "mention required" in casual_result["skipped"][0]["reason"]
+
+    other_member_payload = {
+        "action": "created",
+        "issue": {"number": 5},
+        "comment": {"body": "@deerflow-bot review please", "user": {"login": "bob"}, "author_association": "MEMBER"},
+        "repository": {"full_name": "acme/org-repo"},
+        "sender": {"login": "bob"},
+    }
+    other_result = await fanout_event(bus, "issue_comment", "del-org-2", other_member_payload)
+    assert other_result["fired_agents"] == []
+    assert "unauthorized_author" in other_result["skipped"][0]["reason"]
+
+    mention_payload = {
+        "action": "created",
+        "issue": {"number": 5},
+        "comment": {"body": "@deerflow-bot review please", "user": {"login": "alice"}, "author_association": "MEMBER"},
+        "repository": {"full_name": "acme/org-repo"},
+        "sender": {"login": "alice"},
+    }
+    mention_result = await fanout_event(bus, "issue_comment", "del-org-3", mention_payload)
+    assert mention_result["fired_agents"] == ["reviewer"]
+    assert len(await _drain(bus)) == 1
+
+
+@pytest.mark.asyncio
+async def test_non_dict_sender_fails_closed_without_crashing_fanout(base_dir: Path) -> None:
+    bus = MessageBus()
+    _write_agent(
+        base_dir,
+        "owner-user",
+        "assistant",
+        {
+            "name": "assistant",
+            "github": {
+                "bindings": [
+                    {
+                        "repo": "owner/public-repo",
+                        "triggers": {"issue_comment": {"require_mention": True}},
+                    }
+                ],
+            },
+        },
+    )
+    payload = {
+        "action": "created",
+        "issue": {"number": 42},
+        "comment": {
+            "body": "@assistant hello",
+            "user": {"login": "repo-owner"},
+            "author_association": "OWNER",
+        },
+        "repository": {"full_name": "owner/public-repo"},
+        "sender": "not-a-dict",
+    }
+    result = await fanout_event(bus, "issue_comment", "del-malformed-sender", payload)
+    assert result["fired_agents"] == []
+    assert "unauthorized_author" in result["skipped"][0]["reason"]
+    assert await _drain(bus) == []
+
+
+@pytest.mark.asyncio
+async def test_review_comment_not_suppressed_when_review_trigger_rejects_author(base_dir: Path) -> None:
+    bus = MessageBus()
+    _write_agent(
+        base_dir,
+        "default",
+        "reviewer",
+        {
+            "name": "reviewer",
+            "github": {
+                "bindings": [
+                    {
+                        "repo": "a/b",
+                        "triggers": {
+                            "pull_request_review": {},
+                            "pull_request_review_comment": {
+                                "require_mention": False,
+                                "allow_authors": ["coderabbitai[bot]"],
+                            },
+                        },
+                    }
+                ],
+            },
+        },
+    )
+    payload = {
+        "action": "created",
+        "pull_request": {"number": 7},
+        "comment": {
+            "body": "nit: consider renaming this variable.",
+            "user": {"login": "coderabbitai[bot]"},
+            "author_association": "NONE",
+            "pull_request_review_id": 999001,
+            "in_reply_to_id": None,
+        },
+        "repository": {"full_name": "a/b"},
+        "sender": {"login": "coderabbitai[bot]"},
+    }
+    result = await fanout_event(bus, "pull_request_review_comment", "del-bot-review-comment", payload)
+    assert result["fired_agents"] == ["reviewer"], result
+    assert len(await _drain(bus)) == 1

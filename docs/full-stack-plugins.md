@@ -9,7 +9,7 @@ writes are never retried. Gateway returns 409 for stale viewer headers before
 extension dispatch. This is not an authorization grant: contributed routes must
 retain all principal, plugin and resource checks. Older hosts omit this service;
 modules must render an unavailable state. The independent
-[knowledge center](../examples/deerflow-extension-knowledge-center/README.md)
+[knowledge center](https://github.com/deer-flow/deerflow-extension-knowledge-center#readme)
 demonstrates capability-aware ingestion and status views using existing APIs.
 
 A deployment-installed Python extension can register a `PluginContribution` with
@@ -34,7 +34,7 @@ sidebar entry. The [bookmarks example](../examples/deerflow-extension-bookmarks/
 uses all three: save the last visible answer, then search, rename or delete it under
 **My bookmarks**. Existing notification and Markdown/JSON export behavior is unchanged.
 
-The [Jev context pruning example](../examples/deerflow-extension-jev-context/README.md)
+The [Jev context pruning example](https://github.com/deer-flow/deerflow-extension-jev-context#readme)
 combines a catalog contribution with public middleware hooks to shorten old read-only
 tool results. It requires deployment opt-in and a separate Jev API key.
 
@@ -106,11 +106,11 @@ Use the matching host and extension-api 0.2.6 or newer, and declare that API flo
 through the existing extension decorator and package requirement. Artifacts can
 be persisted and exposed to host clients; they are not secret storage. Generic
 artifact support does not grant citation trust or change native RAGFlow tool-name
-checks. See the [local retrieval example](../examples/deerflow-extension-retrieval/README.md)
+checks. See the [local retrieval example](https://github.com/deer-flow/deerflow-extension-retrieval#readme)
 for a small, default-disabled plugin without a knowledge-management service.
 
 A plugin can also contribute tools alone. The
-[text classification example](../examples/deerflow-extension-jev-classify/README.md)
+[text classification example](https://github.com/deer-flow/deerflow-extension-jev-classify#readme)
 registers one model tool and a status action, no browser code: the agent labels a
 list of texts through a deployment-configured Jev or chat-model backend, and the
 plugin keeps the whole call inside those bounds with its own batch and deadline
@@ -173,6 +173,29 @@ unrelated tools remain available. Duplicate names within the plugin tool set sti
 strict validation.
 
 ## Packaged resources (`assets-v1`)
+
+### Artifact previews
+
+Browser modules can declare `artifactPreviews: [{ id, extensions, mount }]` to
+render otherwise unsupported binary files in the artifact panel and separate reader.
+`extensions` contains 1–32 exact lowercase extensions without dots (for example
+`["xlsx", "docx", "pptx"]`); there may be at most 16 uniquely named renderers per
+module. Built-in text and browser media readers take precedence. The first enabled
+matching contribution for the current viewer is selected.
+
+`mount(root, { filename, locale, signal, readFile, onError })` runs synchronously and
+returns `{ dispose() }`. The host places the root inside a shadow tree and remounts
+on viewer, file, conversation, locale or contribution changes. `readFile()` uses the
+current conversation's authenticated artifact route and enforces a 25 MiB streamed
+limit. Observe the abort signal during asynchronous work; call `onError()` for a
+localized download fallback, and release all resources in `dispose()`. Shadow DOM
+isolates styling, not plugin privileges. Third-party parsers must ship in the trusted
+package and apply their own expansion/render limits.
+
+Optional `getReadingState()` and `saveReadingState(state)` callbacks become available
+after `readFile()` and retain bounded JSON in memory for unchanged content in the
+current viewer session. They are scoped to viewer, thread, file, renderer and content
+hash. Do not store document contents or credentials in reading preferences.
 
 Register a package-owned directory alongside the Python implementation:
 
@@ -448,7 +471,7 @@ metadata, never module-loader inputs or proof of installation. Documented backen
 extensions with successful registrations have runtime-only descriptors without browser
 modules. Other catalog-only entries retain an unknown runtime status. Details show usage
 steps and optional documentation links; launch links require actual enabled page
-registrations through `pluginPages`. Keep the catalog aligned with `examples/deerflow-extension-*`.
+registrations through `pluginPages`. See the [published extension directory](../examples/README.md#published-extensions) for standalone repositories and package names.
 Agent teams uses `community.agent-teams`; merge its installed descriptor into the
 localized catalog entry without asserting runtime status for a catalog-only row.
 Conversation action slots augment normal/custom-agent toolbars and sidebar menus without replacing native export or notification.

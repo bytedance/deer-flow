@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
+import pytest
+
 
 class _FakePydanticV2:
     """Object with model_dump (Pydantic v2)."""
@@ -108,6 +112,88 @@ def test_serialize_channel_values_strips_pregel_keys():
     assert isinstance(result["__interrupt__"], list)
     assert len(result["__interrupt__"]) == 1
     assert result["__interrupt__"][0]["value"] == "ask_human"
+
+
+def test_serialize_channel_values_keeps_durable_snapshot_out_of_public_values():
+    from deerflow.runtime.serialization import serialize, serialize_channel_values
+
+    raw = {
+        "messages": [],
+        "durable_context_snapshot": {"content": "middleware-internal"},
+        "title": "Test",
+    }
+    result = serialize_channel_values(raw)
+    assert result == {"messages": [], "title": "Test"}
+    assert serialize(raw, mode="values") == result
+    assert raw["durable_context_snapshot"]["content"] == "middleware-internal"
+
+
+def test_serialize_channel_values_keeps_the_shared_thread_skill_view_out_of_public_values():
+    from deerflow.runtime.serialization import serialize, serialize_channel_values
+    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
+
+    raw = {
+        "messages": [],
+        SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["allowed"],
+        SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: {"policy": ["allowed"], "source_signature": "s", "view_signature": "v"},
+        "title": "Test",
+    }
+    result = serialize_channel_values(raw)
+    assert result == {"messages": [], "title": "Test"}
+    assert serialize(raw, mode="values") == result
+    assert raw[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == ["allowed"]
+    assert raw[SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY]["view_signature"] == "v"
+
+
+@pytest.mark.parametrize(
+    ("mode", "frame"),
+    [
+        (
+            "checkpoints",
+            ({"values": {"durable_context_snapshot": {"content": "checkpoint-only"}, "summary_text": "public", "payload": {"durable_context_snapshot": "ordinary application data"}}}, {"step": 1}),
+        ),
+        (
+            "checkpoints",
+            ({"channel_values": {"durable_context_snapshot": {"content": "checkpoint-only"}, "summary_text": "public", "payload": {"durable_context_snapshot": "ordinary application data"}}}, {"step": 1}),
+        ),
+        (
+            "tasks",
+            {
+                "id": "task-1",
+                "input": {"durable_context_snapshot": {"content": "checkpoint-only"}, "summary_text": "public", "payload": {"durable_context_snapshot": "ordinary application data"}},
+                "result": {"durable_context_snapshot": {"content": "checkpoint-only"}, "summary_text": "public", "payload": {"durable_context_snapshot": "ordinary application data"}},
+            },
+        ),
+        (
+            "debug",
+            {
+                "type": "checkpoint",
+                "payload": {"values": {"durable_context_snapshot": {"content": "checkpoint-only"}, "summary_text": "public", "payload": {"durable_context_snapshot": "ordinary application data"}}},
+            },
+        ),
+        (
+            "debug",
+            {
+                "type": "task",
+                "payload": {
+                    "input": {"durable_context_snapshot": {"content": "checkpoint-only"}, "summary_text": "public", "payload": {"durable_context_snapshot": "ordinary application data"}},
+                    "result": {"durable_context_snapshot": {"content": "checkpoint-only"}, "summary_text": "public", "payload": {"durable_context_snapshot": "ordinary application data"}},
+                },
+            },
+        ),
+    ],
+    ids=["checkpoint-values", "checkpoint-channel-values", "task-input-result", "debug-values", "debug-input-result"],
+)
+def test_public_state_stream_modes_hide_only_checkpoint_owned_channels(mode, frame):
+    from deerflow.runtime.serialization import serialize
+
+    original = deepcopy(frame)
+    result = serialize(frame, mode=mode)
+
+    assert "checkpoint-only" not in str(result)
+    assert "ordinary application data" in str(result)
+    assert "public" in str(result)
+    assert frame == original
 
 
 def test_serialize_channel_values_serializes_objects():

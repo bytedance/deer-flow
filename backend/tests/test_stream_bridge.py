@@ -5,6 +5,7 @@ import os
 import re
 import uuid
 from collections import defaultdict
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import anyio
@@ -34,9 +35,9 @@ _INVALID_NUMERIC_REDIS_CURSORS = [
 
 
 def _stream_id_gt(left: str, right: str) -> bool:
-    left_ms, left_seq = left.split("-", 1)
-    right_ms, right_seq = right.split("-", 1)
-    return (int(left_ms), int(left_seq)) > (int(right_ms), int(right_seq))
+    left_ms, left_separator, left_seq = left.partition("-")
+    right_ms, right_separator, right_seq = right.partition("-")
+    return (int(left_ms), int(left_seq) if left_separator else 0) > (int(right_ms), int(right_seq) if right_separator else 0)
 
 
 class _FakeRedis:
@@ -482,6 +483,22 @@ async def test_event_id_format(bridge: MemoryStreamBridge):
 
     event = received[0]
     assert re.match(r"^\d+-\d+$", event.id), f"Expected timestamp-seq format, got {event.id}"
+
+
+@pytest.mark.anyio
+async def test_memory_event_ids_remain_ordered_when_wall_clock_moves_backwards(bridge, monkeypatch):
+    timestamps = iter([100, 99, 101])
+    monkeypatch.setattr("deerflow.runtime.stream_bridge.memory.time", SimpleNamespace(time=lambda: next(timestamps)))
+    run_id = "run-clock-rollback"
+    for step in range(3):
+        await bridge.publish(run_id, "updates", {"step": step})
+    await bridge.publish_end(run_id)
+
+    events = [entry async for entry in bridge.subscribe(run_id) if entry is not END_SENTINEL]
+    assert [entry.data for entry in events] == [{"step": 0}, {"step": 1}, {"step": 2}]
+    assert all(_stream_id_gt(current.id, previous.id) for previous, current in zip(events, events[1:], strict=False))
+    replay = [entry async for entry in bridge.subscribe(run_id, last_event_id=events[1].id) if entry is not END_SENTINEL]
+    assert replay == [events[2]]
 
 
 @pytest.mark.anyio
@@ -2119,6 +2136,22 @@ def test_parse_event_seq(event_id, expected):
 )
 def test_parse_stream_id(event_id, expected):
     assert RedisStreamBridge._parse_stream_id(event_id) == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("event_id", "expected"),
+    [("0", True), ("0-0", True), ("123", True), ("123-4", True), ("abc", False), ("", False), (None, False), ("18446744073709551616-0", False)],
+)
+async def test_redis_is_replay_cursor_matches_subscribe_gap_detection(redis_bridge, event_id, expected):
+    run_id = "redis-run-cursor-format"
+    await redis_bridge.publish(run_id, "values", {"step": 1})
+    await redis_bridge.publish_end(run_id)
+    with anyio.fail_after(2):
+        entries = [entry async for entry in redis_bridge.subscribe(run_id, last_event_id=event_id)]
+
+    assert isinstance(entries[0], StreamGap) is expected
+    assert redis_bridge.is_replay_cursor(event_id) is expected
 
 
 @pytest.mark.anyio

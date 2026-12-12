@@ -15,9 +15,14 @@ from typing import Any, cast
 import yaml
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 
+from .message_processing import remove_tag_blocks
 from .relevance import iter_diversify, score_facts
 
 logger = logging.getLogger(__name__)
+
+# The upload block, matched case-sensitively here; the message filter ignores case.
+_UPLOAD_OPENING_RE = re.compile(r"<current_uploads>")
+_UPLOAD_CLOSING_RE = re.compile(r"</current_uploads>\n*")
 
 
 class PromptConfigurationError(ValueError):
@@ -806,7 +811,7 @@ def format_conversation_for_update(messages: list[Any]) -> str:
         # no text at all (content-less AI message, image-only blocks) are skipped
         # the same way instead of rendering a bare "Assistant: " line.
         if role == "human":
-            content = re.sub(r"<current_uploads>[\s\S]*?</current_uploads>\n*", "", content).strip()
+            content = remove_tag_blocks(content, _UPLOAD_OPENING_RE, _UPLOAD_CLOSING_RE).strip()
         if not content.strip():
             continue
 
