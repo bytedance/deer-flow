@@ -56,7 +56,19 @@ _FOREIGN_CALLER_PREFIXES = ("middleware:", "subagent:")
 
 
 class ScriptError(RuntimeError):
-    """The script cannot answer this call. Raised loudly, never papered over."""
+    """The error a step asks for with ``raise: <message>``.
+
+    DeerFlow cannot classify it, so it stands for a model error of unknown cause.
+    """
+
+
+class ScriptFault(ScriptError):
+    """The script, or the use of the scripted model, is wrong.
+
+    The script cannot be read, has no step for the call, or a caller other than
+    the lead agent asked. That is a fault of the test double and never of the
+    agent, so ``grade`` makes the trial an ``eval_error``.
+    """
 
 
 class ScriptedProviderError(Exception):
@@ -88,16 +100,16 @@ def load_script(path: Path) -> list[list[dict[str, Any]]]:
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     turns = data.get("turns") if isinstance(data, dict) else None
     if not isinstance(turns, list) or not turns or not all(isinstance(turn, list) and turn for turn in turns):
-        raise ScriptError(f"{path}: a script needs 'turns', a non-empty list of non-empty step lists")
+        raise ScriptFault(f"{path}: a script needs 'turns', a non-empty list of non-empty step lists")
     for turn in turns:
         for step in turn:
             if not isinstance(step, dict) or not ({"text", "tool_calls", "block", "raise"} & set(step)):
-                raise ScriptError(f"{path}: every step needs text, tool_calls, block or raise: {step!r}")
+                raise ScriptFault(f"{path}: every step needs text, tool_calls, block or raise: {step!r}")
             failure = step.get("raise")
             if isinstance(failure, dict) and not (_is_int(failure.get("status")) or failure.get("error") in _TRANSPORT_ERRORS):
-                raise ScriptError(f"{path}: a raise mapping needs an integer 'status' or 'error' in {sorted(_TRANSPORT_ERRORS)}: {step!r}")
+                raise ScriptFault(f"{path}: a raise mapping needs an integer 'status' or 'error' in {sorted(_TRANSPORT_ERRORS)}: {step!r}")
             if isinstance(failure, dict) and "times" in failure and not (_is_int(failure["times"]) and failure["times"] >= 1 and {"text", "tool_calls"} & set(step)):
-                raise ScriptError(f"{path}: 'times' is a positive integer on a step that also has text or tool_calls: {step!r}")
+                raise ScriptFault(f"{path}: 'times' is a positive integer on a step that also has text or tool_calls: {step!r}")
     return turns
 
 
@@ -146,20 +158,20 @@ class ScriptedChatModel(BaseChatModel):
         if self._script is None:
             path = os.environ.get(SCRIPT_ENV)
             if not path:
-                raise ScriptError(f"ScriptedChatModel needs ${SCRIPT_ENV}; the trial process sets it to the task's script")
+                raise ScriptFault(f"ScriptedChatModel needs ${SCRIPT_ENV}; the trial process sets it to the task's script")
             if not Path(path).is_file():
-                raise ScriptError(f"no script at {path}")
+                raise ScriptFault(f"no script at {path}")
             self._script = load_script(Path(path))
         return self._script
 
     def _step(self, messages: list[BaseMessage], run_manager: Any) -> tuple[int, int, dict[str, Any]]:
         caller = next((tag for tag in getattr(run_manager, "tags", None) or [] if isinstance(tag, str) and tag.startswith(_FOREIGN_CALLER_PREFIXES)), None)
         if caller is not None:
-            raise ScriptError(f"the scripted model plays the lead agent only; {caller} called it")
+            raise ScriptFault(f"the scripted model plays the lead agent only; {caller} called it")
         script = self._load()
         turn, step = next_position(messages, script)
         if turn >= len(script):
-            raise ScriptError(f"the script has {len(script)} turns; a call asked for turn {turn + 1}")
+            raise ScriptFault(f"the script has {len(script)} turns; a call asked for turn {turn + 1}")
         return turn, step, script[turn][step]
 
     def _respond(self, messages: list[BaseMessage], turn: int, step: int, spec: dict[str, Any]) -> ChatResult:
@@ -185,7 +197,7 @@ class ScriptedChatModel(BaseChatModel):
     def _generate(self, messages: list[BaseMessage], stop: list[str] | None = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
         turn, step, spec = self._step(messages, run_manager)
         if spec.get("block"):
-            raise ScriptError("a blocking step needs the async path")
+            raise ScriptFault("a blocking step needs the async path")
         return self._respond(messages, turn, step, spec)
 
     async def _agenerate(self, messages: list[BaseMessage], stop: list[str] | None = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:

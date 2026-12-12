@@ -42,6 +42,10 @@ def _run(args: argparse.Namespace) -> int:
     for record in records:
         counts[record.status] = counts.get(record.status, 0) + 1
     print(f"{len(records)} trials: " + ", ".join(f"{count} {status}" for status, count in sorted(counts.items())))
+    if records and counts.get("harness_error") == len(records):
+        # Nothing ran. A caller that only reads the exit code must not take this for a result.
+        print("error: every trial failed in the harness; see gateway.log in a trial directory", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -75,27 +79,32 @@ def _validate_tasks(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _output_directory(value: str) -> Path:
+    """An absolute path. A trial process runs in its own directory, where a relative path would name another place."""
+    return Path(value).resolve()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m scripts.benchmark.agent_tasks", description="End-to-end lead-agent task evals with paired arms.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     plan = sub.add_parser("plan", help="Assemble both arms offline and compare them; no model call")
     plan.add_argument("experiment", help="A file, or a name in experiments/")
-    plan.add_argument("--out", type=Path, default=None, help="Also write experiment.json and the arm records here")
+    plan.add_argument("--out", type=_output_directory, default=None, help="Also write experiment.json and the arm records here")
     plan.set_defaults(handler=_plan)
 
     run = sub.add_parser("run", help="Run every trial through a real Gateway and collect evidence")
     run.add_argument("experiment", help="A file, or a name in experiments/")
-    run.add_argument("--out", type=Path, required=True)
+    run.add_argument("--out", type=_output_directory, required=True)
     run.add_argument("--live", action="store_true", help="Allow a model block that calls a provider")
     run.set_defaults(handler=_run)
 
     grade = sub.add_parser("grade", help="Grade collected evidence; no Gateway and no model call")
-    grade.add_argument("out", type=Path)
+    grade.add_argument("out", type=_output_directory)
     grade.set_defaults(handler=_grade)
 
     report = sub.add_parser("report", help="Compare the arms from grades.jsonl")
-    report.add_argument("out", type=Path)
+    report.add_argument("out", type=_output_directory)
     report.set_defaults(handler=_report)
 
     validate = sub.add_parser("validate-tasks", help="Run each task's checks over its reference and negative trees")

@@ -22,12 +22,17 @@ and are not reshaped: a run record is the body of
 ``GET /api/threads/{thread_id}/runs/{run_id}``, an event is one element of
 ``GET .../runs/{run_id}/events``. Readers ignore fields they do not know.
 A trial may keep other files in its directory; graders read only the ones above.
+
+Every file is written whole and then renamed into place, so a reader never
+sees half of one. A file in the output directory is data: a reader checks
+what it says against the plan and the directory it lies in before acting on it.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import posixpath
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -172,13 +177,23 @@ class CheckResult(BaseModel):
 class TrialMetrics(BaseModel):
     """Cost and trajectory facts. They are reported and never decide a pass.
 
-    ``llm_calls`` and the token totals cover every model call the Gateway
-    charged to the trial's runs: the lead agent, its subagents and middleware.
-    The run records hold those totals. Only the lead agent's own calls are also
-    ``llm.ai.response`` events, so the events alone miss the rest; they are the
-    source only for a trial that has no run record. The three ``*_tokens``
-    fields at the end split ``total_tokens`` by caller. ``lead_turns`` counts
-    the lead agent's responses.
+    The token totals are what the Gateway charged to the trial's runs, for
+    every caller whose usage it records: the lead agent, its subagents and
+    middleware. The run records hold them. Only the lead agent's own calls are
+    also ``llm.ai.response`` events, so the events alone miss the rest. The
+    three ``*_tokens`` fields at the end split ``total_tokens`` by caller.
+
+    ``llm_calls`` is the call count of the run records. DeerFlow counts the
+    lead agent's calls there; usage it takes over from a subagent adds tokens
+    and no call. So ``llm_calls`` is a floor once ``subagent_tokens`` or
+    ``middleware_tokens`` is above zero. ``lead_turns`` counts the lead
+    agent's responses.
+
+    ``usage_complete`` is false when the totals are a floor and not a
+    measurement: a run has no record, its record carries no usage, or it
+    reports less than the lead agent's own responses in the events add up to.
+    A cost comparison leaves such a trial out; a zero from a missing count is
+    not a cost of zero.
 
     ``cache_read_tokens`` and ``llm_latency_ms`` exist only on the lead agent's
     response events. ``lead_input_tokens`` is the input of those same responses,
@@ -205,6 +220,7 @@ class TrialMetrics(BaseModel):
     lead_agent_tokens: int = 0
     subagent_tokens: int = 0
     middleware_tokens: int = 0
+    usage_complete: bool = True
 
 
 class GradeRecord(_Record):
@@ -284,10 +300,35 @@ def user_data_path(virtual_or_relative: str) -> str:
     return "" if normalized == "." else normalized
 
 
-def write_json(path: Path, value: Any) -> None:
+def _dumps(value: Any, *, indent: int | None = None) -> str:
+    data = value.model_dump(mode="python") if isinstance(value, BaseModel) else value
+    text = json.dumps(data, ensure_ascii=False, indent=indent, default=str)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        # A lone surrogate has no UTF-8 form. A model can put one into a file
+        # as ``\ud800``, and a probe can copy it into a grade.
+        text = json.dumps(data, ensure_ascii=True, indent=indent, default=str)
+    return text
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """Write ``text`` beside ``path`` and rename it into place.
+
+    A process that is killed while it writes leaves the previous file, or none,
+    and never the first half of the new one.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = value.model_dump_json(indent=2) if isinstance(value, BaseModel) else json.dumps(value, ensure_ascii=False, indent=2, default=str)
-    path.write_text(text + "\n", encoding="utf-8", newline="\n")
+    partial = path.with_name(f".{path.name}.{os.getpid()}.partial")
+    try:
+        partial.write_text(text, encoding="utf-8", newline="\n")
+        os.replace(partial, path)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def write_json(path: Path, value: Any) -> None:
+    write_text_atomic(path, _dumps(value, indent=2) + "\n")
 
 
 def read_json(path: Path) -> Any:
@@ -295,11 +336,7 @@ def read_json(path: Path) -> Any:
 
 
 def write_jsonl(path: Path, rows: Iterable[Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="\n") as handle:
-        for row in rows:
-            line = row.model_dump_json() if isinstance(row, BaseModel) else json.dumps(row, ensure_ascii=False, default=str)
-            handle.write(line + "\n")
+    write_text_atomic(path, "".join(_dumps(row) + "\n" for row in rows))
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -352,6 +389,12 @@ class TrialBundle:
         return self.directory / USER_DATA_DIR
 
     @property
+    def manifest(self) -> dict[str, Any] | None:
+        """``user_data_manifest`` as the trial wrote it when it collected the files."""
+        path = self.directory / USER_DATA_MANIFEST_FILE
+        return read_json(path) if path.is_file() else None
+
+    @property
     def gateway_log(self) -> Path:
         return self.directory / GATEWAY_LOG_FILE
 
@@ -368,3 +411,20 @@ def iter_trials(out: Path) -> Iterator[TrialBundle]:
 
 def read_grades(out: Path) -> list[GradeRecord]:
     return [GradeRecord.model_validate(row) for row in read_jsonl(out / GRADES_FILE)]
+
+
+def read_experiment(out: Path) -> ExperimentRecord | None:
+    """The plan of the run in ``out``, or ``None`` for evidence that has none.
+
+    Evidence without a plan can still be graded and reported; nothing then says
+    which pairs were planned or which task files the run used, and the reader
+    says so. A plan that is there and cannot be read is an error: reading on
+    without it would drop those checks without a word.
+    """
+    path = out / EXPERIMENT_FILE
+    if not path.is_file():
+        return None
+    try:
+        return ExperimentRecord.model_validate(read_json(path))
+    except (ValueError, OSError) as error:
+        raise ValueError(f"{path} is not an experiment record this version can read; plan and run the experiment again: {error}") from error

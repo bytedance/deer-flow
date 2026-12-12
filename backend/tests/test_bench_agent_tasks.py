@@ -5,26 +5,46 @@ from __future__ import annotations
 import hashlib
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
+from support.symlinks import symlink_or_skip
 
-from scripts.benchmark.agent_tasks import synthetic
+from scripts.benchmark.agent_tasks import cli, synthetic, trial
 from scripts.benchmark.agent_tasks.bundle import (
+    EXPERIMENT_FILE,
     GRADES_FILE,
     USER_DATA_MANIFEST_FILE,
     CheckResult,
+    ExperimentRecord,
     GradeRecord,
+    TaskDigests,
+    TrialBundle,
     TrialError,
     TrialKey,
     iter_trials,
+    read_experiment,
     read_grades,
     read_json,
+    trial_dir,
     user_data_path,
+    write_json,
     write_jsonl,
 )
 from scripts.benchmark.agent_tasks.cli import build_parser
-from scripts.benchmark.agent_tasks.spec import ExperimentSpec, TaskSpec, load_experiment, load_task, load_tasks, task_grader_digest, task_input_digest
+from scripts.benchmark.agent_tasks.scripted_model import ScriptError, ScriptFault, load_script
+from scripts.benchmark.agent_tasks.spec import (
+    ExperimentSpec,
+    TaskSpec,
+    is_task_id,
+    load_experiment,
+    load_task,
+    load_tasks,
+    require_unique_tasks,
+    task_grader_digest,
+    task_input_digest,
+)
 
 pytestmark = pytest.mark.benchmark
 
@@ -81,6 +101,47 @@ def test_a_task_listed_twice_is_refused():
         ExperimentSpec.model_validate(EXPERIMENT | {"tasks": ["deliver-csv-summary", "join-inventory-csv", "deliver-csv-summary"]})
     with pytest.raises(ValueError, match="more than once: deliver-csv-summary"):
         load_tasks(["deliver-csv-summary", "deliver-csv-summary"])
+    task = load_tasks(["deliver-csv-summary"])[0]
+    with pytest.raises(ValueError, match="more than once: deliver-csv-summary"):
+        require_unique_tasks([task, task.model_copy()])
+
+
+@pytest.mark.parametrize("spelling", ["./deliver-csv-summary", "deliver-csv-summary/", "../tasks/deliver-csv-summary"])
+def test_a_task_is_named_by_its_id_and_never_by_a_path(spelling: str):
+    # Each spelling loads the directory of ``deliver-csv-summary``, so beside
+    # the id it would run the task twice and keep one pair.
+    assert not is_task_id(spelling) and not is_task_id(str(load_tasks(["deliver-csv-summary"])[0].root)) and is_task_id("deliver-csv-summary")
+    with pytest.raises(ValueError, match="not a task id"):
+        load_tasks(["deliver-csv-summary", spelling])
+    with pytest.raises(ValidationError, match="not a task id"):
+        ExperimentSpec.model_validate(EXPERIMENT | {"tasks": ["deliver-csv-summary", spelling]})
+
+
+def test_the_input_digest_hashes_exactly_the_files_the_agent_is_given(tmp_path: Path):
+    source = load_tasks(["deliver-csv-summary"])[0].root
+    assert source is not None
+    root = tmp_path / "deliver-csv-summary"
+    shutil.copytree(source, root, ignore=shutil.ignore_patterns("__pycache__"))
+    before = task_input_digest(load_task(root))
+    uploads = root / "seed" / "uploads"
+    (uploads / ".DS_Store").write_bytes(b"\0")
+    (uploads / "nested").mkdir()
+    (uploads / "nested" / "deep.csv").write_text("a,b\n", encoding="utf-8")
+    (root / "seed" / "notes.txt").write_text("beside uploads", encoding="utf-8")
+    symlink_or_skip(uploads / "link.csv", uploads / "sales.csv")
+
+    task = load_task(root)
+
+    # None of the four is uploaded, so none may change the digest; the three a
+    # task author could have meant for the agent are reported.
+    assert [path.name for path in task.seed_uploads()] == ["sales.csv"]
+    assert task_input_digest(task) == before
+    assert [path.relative_to(root / "seed").as_posix() for path in task.seed_strays()] == ["notes.txt", "uploads/link.csv", "uploads/nested/deep.csv"]
+
+    (uploads / "second.csv").write_text("a,b\n", encoding="utf-8")
+    assert [path.name for path in load_task(root).seed_uploads()] == ["sales.csv", "second.csv"]
+    assert task_input_digest(load_task(root)) != before
+    assert [task.seed_strays() for task in load_tasks()] == [[], [], []]
 
 
 def _edit(path: Path, suffix: str) -> None:
@@ -218,12 +279,93 @@ def test_grades_round_trip_and_keep_excluded_trials_without_a_verdict(tmp_path: 
     assert read_grades(tmp_path) == [graded, blocked]
 
 
+def test_a_record_is_written_whole_and_survives_text_that_has_no_utf8_form(tmp_path: Path):
+    # A model can write the escape of a lone surrogate into its output, and a
+    # probe can copy the decoded character into a grade.
+    grade = GradeRecord(experiment="demo", task_id="t", arm="control", rep=1, triage="behavior", passed=False, checks=[CheckResult(id="c", kind="python", passed=False, fields={"seen": "a\ud800b", "名": "值"})])
+    write_jsonl(tmp_path / GRADES_FILE, [grade])
+    write_json(tmp_path / "one.json", grade)
+
+    assert read_grades(tmp_path) == [grade]
+    assert GradeRecord.model_validate(read_json(tmp_path / "one.json")) == grade
+    # Text that has a UTF-8 form is still written as it is.
+    plain = grade.model_copy(update={"checks": [CheckResult(id="c", kind="python", passed=True, fields={"名": "值"})]})
+    write_jsonl(tmp_path / GRADES_FILE, [plain])
+    assert "值" in (tmp_path / GRADES_FILE).read_text(encoding="utf-8")
+    assert sorted(path.name for path in tmp_path.iterdir()) == [GRADES_FILE, "one.json"]
+
+
+def test_a_failed_write_keeps_the_previous_file(tmp_path: Path):
+    write_json(tmp_path / "kept.json", {"version": 1})
+
+    with pytest.raises(TypeError):
+        write_json(tmp_path / "kept.json", {"version": 2, ("not", "a key"): 0})
+
+    assert read_json(tmp_path / "kept.json") == {"version": 1}
+    assert [path.name for path in tmp_path.iterdir()] == ["kept.json"]
+
+
+def test_a_plan_that_cannot_be_read_is_an_error_and_a_missing_one_is_not(tmp_path: Path):
+    assert read_experiment(tmp_path) is None
+
+    record = ExperimentRecord(
+        name="demo", declared_lever="tool_search.enabled", spec=EXPERIMENT, spec_sha256="0" * 64, tasks={"t": TaskDigests(input="a", grader="b")}, trials=1, model={"name": "scripted"}, started_at="2026-01-01T00:00:00Z"
+    )
+    write_json(tmp_path / EXPERIMENT_FILE, record)
+    assert read_experiment(tmp_path) == record
+
+    # The shape before the digest was split: one string per task. Reading on
+    # without it would skip the comparison of the task files.
+    write_json(tmp_path / EXPERIMENT_FILE, record.model_dump(mode="json") | {"tasks": {"t": "a"}})
+    with pytest.raises(ValueError, match="not an experiment record this version can read"):
+        read_experiment(tmp_path)
+    (tmp_path / EXPERIMENT_FILE).write_text("{", encoding="utf-8")
+    with pytest.raises(ValueError, match="not an experiment record this version can read"):
+        read_experiment(tmp_path)
+
+
+def test_a_trial_bundle_gives_the_manifest_written_at_collection(tmp_path: Path):
+    synthetic.write_trial(tmp_path, task_id="t", files={"outputs/a.json": "{}"})
+    bundle = TrialBundle(trial_dir(tmp_path, "t", "control", 1))
+
+    assert [(item["path"], item["bytes"]) for item in bundle.manifest["files"]] == [("outputs/a.json", 2)]
+    (bundle.directory / USER_DATA_MANIFEST_FILE).unlink()
+    assert bundle.manifest is None
+
+
+def test_a_script_that_is_wrong_is_told_apart_from_an_error_it_asks_for(tmp_path: Path):
+    # ``raise: <message>`` is an error the script asks for. A script that cannot
+    # be read is the fault of the test double, and a grader must not count it
+    # against the agent.
+    assert issubclass(ScriptFault, ScriptError)
+    script = tmp_path / "script.yaml"
+    script.write_text("turns: []\n", encoding="utf-8")
+    with pytest.raises(ScriptFault):
+        load_script(script)
+    script.write_text("turns:\n- - raise: boom\n", encoding="utf-8")
+    assert load_script(script) == [[{"raise": "boom"}]]
+
+
+def test_run_exits_nonzero_when_no_trial_got_past_the_harness(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    # A caller that reads only the exit code must not take a run in which nothing ran for a result.
+    outcomes = iter([["harness_error", "harness_error"], ["harness_error", "completed"], []])
+    monkeypatch.setattr(cli, "_load", lambda experiment: (None, []))
+    monkeypatch.setattr(trial, "run_experiment", lambda spec, tasks, *, out, live: [SimpleNamespace(status=status) for status in next(outcomes)])
+
+    assert cli.main(["run", "demo", "--out", "x"]) == 1
+    assert "every trial failed in the harness" in capsys.readouterr().err
+    assert cli.main(["run", "demo", "--out", "x"]) == 0
+    assert cli.main(["run", "demo", "--out", "x"]) == 0
+
+
 def test_cli_exposes_the_pipeline_stages():
     parser = build_parser()
 
+    # A trial process runs in its own directory, so a relative path is made absolute once, here.
     run = parser.parse_args(["run", "demo", "--out", "x"])
-    assert run.live is False and run.out == Path("x")
+    assert run.live is False and run.out == Path("x").resolve() and run.out.is_absolute()
     assert parser.parse_args(["plan", "demo"]).out is None
+    assert parser.parse_args(["plan", "demo", "--out", "x"]).out == Path("x").resolve()
     assert parser.parse_args(["validate-tasks"]).tasks == []
     for stage in ("grade", "report"):
-        assert parser.parse_args([stage, "x"]).out == Path("x")
+        assert parser.parse_args([stage, "x"]).out == Path("x").resolve()

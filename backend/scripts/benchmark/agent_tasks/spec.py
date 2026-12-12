@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -35,6 +37,16 @@ TaskType = Literal[
 # A check kind names one grading function in ``checks.py``. ``python`` calls a
 # function in the task's own ``probe.py``.
 CheckKind = Literal["delivered", "file_exists", "json_file", "event", "python"]
+
+_TASK_ID = re.compile(r"[a-z0-9][a-z0-9-]*")
+
+
+def is_task_id(value: Any) -> bool:
+    """Whether ``value`` can name a task. A task is named by its directory under
+    ``tasks/``; a path never names one, so evidence cannot point a reader at
+    files outside that directory.
+    """
+    return isinstance(value, str) and _TASK_ID.fullmatch(value) is not None
 
 
 class _Model(BaseModel):
@@ -112,9 +124,37 @@ class TaskSpec(_Model):
         return self.root / name
 
     def seed_uploads(self) -> list[Path]:
-        """Files the trial uploads to the thread before the first turn."""
+        """Files the trial uploads to the thread before the first turn.
+
+        They are the regular files directly under ``seed/uploads``, in name
+        order. A dot file, a symbolic link and anything in a sub-directory are
+        not uploaded. ``task_input_digest`` hashes exactly this list, so what is
+        hashed is what the agent is given.
+        """
         directory = self._dir("seed") / "uploads"
-        return sorted(path for path in directory.iterdir() if path.is_file()) if directory.is_dir() else []
+        if not directory.is_dir():
+            return []
+        return sorted(path for path in directory.iterdir() if path.is_file() and not path.is_symlink() and not path.name.startswith("."))
+
+    def seed_strays(self) -> list[Path]:
+        """Entries under ``seed/`` that no trial uploads, apart from dot files.
+
+        Whoever put one there expected the agent to see it, so
+        ``validate-tasks`` reports them.
+        """
+        seed = self._dir("seed")
+        if not seed.is_dir():
+            return []
+        uploads = set(self.seed_uploads())
+        strays = []
+        for path in sorted(seed.rglob("*")):
+            if any(part.startswith(".") or part == "__pycache__" for part in path.relative_to(seed).parts):
+                continue
+            if path.is_dir() and not path.is_symlink():
+                continue
+            if path not in uploads:
+                strays.append(path)
+        return strays
 
     @property
     def hidden_dir(self) -> Path:
@@ -174,6 +214,8 @@ class ExperimentSpec(_Model):
             raise ValueError("an experiment has exactly the arms 'control' and 'treatment'")
         if "name" not in self.model:
             raise ValueError("model needs a 'name'")
+        if self.tasks != ["*"]:
+            _refuse_non_ids(self.tasks)
         _refuse_repeated(self.tasks)
         return self
 
@@ -185,41 +227,61 @@ def _refuse_repeated(task_ids: list[str]) -> None:
         raise ValueError(f"tasks listed more than once: {', '.join(repeated)}")
 
 
+def _refuse_non_ids(task_ids: list[Any]) -> None:
+    """``./a`` and ``a`` load the same directory, so only the id may name it."""
+    not_ids = [str(task_id) for task_id in task_ids if not is_task_id(task_id)]
+    if not_ids:
+        raise ValueError(f"not a task id (a task is named by its directory under tasks/, never by a path): {', '.join(not_ids)}")
+
+
+def require_unique_tasks(tasks: list[TaskSpec]) -> None:
+    """Refuse a task list in which two entries have one id.
+
+    ``plan`` and ``run`` key every file they write by the task id. A caller
+    that builds its own list must not hand them two tasks that would share a
+    trial directory, where the second would replace the first.
+    """
+    _refuse_repeated([task.id for task in tasks])
+
+
 # The fields of ``task.yaml`` that decide what the agent is given.
 _INPUT_FIELDS = frozenset({"id", "interaction", "sandbox", "turns", "context", "config", "budget"})
 
 
-def _digest(task: TaskSpec, fields: dict[str, Any], trees: tuple[str, ...]) -> str:
-    """SHA-256 over ``fields`` and over the path and content of every file in ``trees``.
-
-    Dot files and ``__pycache__`` are skipped: an editor or the interpreter
-    writes them, and they are no part of the task.
-    """
+def _digest(task: TaskSpec, fields: dict[str, Any], paths: Iterable[Path]) -> str:
+    """SHA-256 over ``fields`` and over the path and content of each file in ``paths``."""
     if task.root is None:
         raise ValueError("task was not loaded from a directory")
     digest = hashlib.sha256()
     digest.update(json.dumps(fields, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
-    for name in trees:
-        base = task.root / name
-        paths = [base] if base.is_file() else sorted(item for item in base.rglob("*") if item.is_file())
-        for path in paths:
-            relative = path.relative_to(task.root)
-            if any(part == "__pycache__" or part.startswith(".") for part in relative.parts):
-                continue
-            digest.update(relative.as_posix().encode("utf-8") + b"\0")
-            digest.update(hashlib.sha256(path.read_bytes()).hexdigest().encode("ascii") + b"\n")
+    for path in paths:
+        digest.update(path.relative_to(task.root).as_posix().encode("utf-8") + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).hexdigest().encode("ascii") + b"\n")
     return digest.hexdigest()
+
+
+def _tree_files(base: Path) -> list[Path]:
+    """``base`` itself, or the files below it in path order.
+
+    Dot files and ``__pycache__`` are skipped: an editor or the interpreter
+    writes them, and no probe reads them.
+    """
+    if base.is_file():
+        return [base]
+    return sorted(item for item in base.rglob("*") if item.is_file() and not any(part == "__pycache__" or part.startswith(".") for part in item.relative_to(base).parts))
 
 
 def task_input_digest(task: TaskSpec) -> str:
     """SHA-256 over what the agent is given.
 
     It covers the turns, the scenario's context, config patch, budget,
-    interaction mode and sandbox, and every file under ``seed/``. ``plan``
-    records it in ``experiment.json``. When it differs at grading time the
-    evidence answers a different question, and ``grade`` refuses the trial.
+    interaction mode and sandbox, and the files of ``seed_uploads``: the same
+    list the trial uploads, so a file is hashed exactly when the agent gets it.
+    ``plan`` records the digest in ``experiment.json``. When it differs at
+    grading time the evidence answers a different question, and ``grade``
+    refuses the trial.
     """
-    return _digest(task, task.model_dump(mode="json", include=set(_INPUT_FIELDS)), ("seed",))
+    return _digest(task, task.model_dump(mode="json", include=set(_INPUT_FIELDS)), task.seed_uploads())
 
 
 def task_grader_digest(task: TaskSpec) -> str:
@@ -233,7 +295,7 @@ def task_grader_digest(task: TaskSpec) -> str:
     ``reference/`` and ``negative/`` are in neither digest. They test the
     checks and take no part in grading a trial.
     """
-    return _digest(task, {"checks": [check.model_dump(mode="json") for check in task.checks]}, ("probe.py", "hidden"))
+    return _digest(task, {"checks": [check.model_dump(mode="json") for check in task.checks]}, [*_tree_files(task.probe_path), *_tree_files(task.hidden_dir)])
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -258,6 +320,7 @@ def load_tasks(ids: list[str] | None = None, *, tasks_dir: Path = TASKS_DIR) -> 
     """Load the named tasks in the given order, or every task sorted by id."""
     if ids is None or ids == ["*"]:
         ids = sorted(path.parent.name for path in tasks_dir.glob("*/task.yaml"))
+    _refuse_non_ids(ids)
     _refuse_repeated(ids)
     missing = [task_id for task_id in ids if not (tasks_dir / task_id / "task.yaml").is_file()]
     if missing:
