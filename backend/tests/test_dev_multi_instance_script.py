@@ -382,6 +382,21 @@ def test_render_config_writes_a_file_with_a_generated_header(tmp_path):
     assert yaml.safe_load(text)["deployment"]["multi_instance"] is True
 
 
+@pytest.mark.parametrize(("smoke_model", "lease_seconds"), [(False, 180), (True, 30)], ids=["regular", "smoke"])
+def test_render_config_bounds_the_heartbeat_only_for_smoke_model(tmp_path, smoke_model, lease_seconds):
+    base = tmp_path / "base.yaml"
+    base.write_text("run_ownership:\n  lease_seconds: 180\n  grace_seconds: 45\n", encoding="utf-8")
+    out = tmp_path / "config.yaml"
+
+    mi.render_config(base, out, database_url=DATABASE_URL, redis_url=REDIS_URL, state_dir=tmp_path, smoke_model=smoke_model)
+
+    assert yaml.safe_load(out.read_text(encoding="utf-8"))["run_ownership"] == {
+        "heartbeat_enabled": True,
+        "lease_seconds": lease_seconds,
+        "grace_seconds": 45,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Shared secrets and nginx front
 # ---------------------------------------------------------------------------
@@ -543,6 +558,27 @@ def test_check_exit_code_reflects_failures_only():
     assert mi.exit_code([mi.CheckResult("a", mi.PASS, ""), mi.CheckResult("b", mi.FAIL, "")]) == 1
 
 
+def test_check_rejects_the_same_gateway_url_twice(tmp_path, capsys):
+    with pytest.raises(SystemExit) as exc:
+        mi.main(["check", "--gateway", "A=http://127.0.0.1:8001", "--gateway", "B=http://127.0.0.1:8001/", "--state-dir", str(tmp_path)])
+    assert exc.value.code == 2
+    assert "distinct Gateway URLs" in capsys.readouterr().err
+
+
+def test_check_reports_failed_cleanup_without_hiding_the_initial_error(monkeypatch, capsys):
+    def check(_):
+        error = mi.CheckFailed("cancellation timed out")
+        error.add_note("cleanup cancel also failed")
+        raise error
+
+    monkeypatch.setattr(mi, "CHECKS", [("cancel", check)])
+    results = mi.run_checks(None, out=sys.stdout)
+    output = capsys.readouterr().out
+    assert mi.exit_code(results) == 1
+    assert "cancellation timed out" in output
+    assert "cleanup cancel also failed" in output
+
+
 def _offline_harness(tmp_path, handler, **kwargs):
     import httpx
 
@@ -561,6 +597,128 @@ def test_sse_resume_never_starts_a_run_when_model_discovery_failed(tmp_path):
 
     with pytest.raises(mi.CheckSkipped, match="--with-llm"):
         mi._check_sse_resume(h)
+
+
+@pytest.mark.parametrize("mode", ["provider", "provider-using-smoke-name", "managed-catalog"])
+def test_cross_gateway_cancel_never_starts_a_provider_model(tmp_path, mode):
+    def unexpected(request):
+        raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+    h = _offline_harness(tmp_path, unexpected)
+    h.models = [{"name": "provider-model" if mode == "provider" else mi.SMOKE_MODEL_NAME}]
+    use = mi.SMOKE_MODEL_USE if mode == "managed-catalog" else "provider:Model"
+    (tmp_path / "config.yaml").write_text(f"models:\n- use: {use}\n", encoding="utf-8")
+    if mode == "managed-catalog":
+        catalog = tmp_path / "home" / "managed-models" / "catalog.enc"
+        catalog.parent.mkdir(parents=True)
+        catalog.touch()
+    h.with_llm = True
+    with pytest.raises(mi.CheckSkipped, match="--smoke-model"):
+        mi._check_cross_gateway_cancel(h)
+
+
+@pytest.mark.parametrize("failure", [None, "replay-id", "replay-content", "missing-terminal-marker", "same-worker", "keyboard-interrupt"])
+def test_cross_gateway_cancel_checks_owner_status_and_peer_replay(tmp_path, monkeypatch, failure):
+    import httpx
+
+    calls = []
+    barrier_dir = tmp_path / "cancel-barriers"
+    barrier_dir.mkdir()
+    base_path = "/api/threads/t/runs/r"
+    interrupted = False
+
+    def stream_ended(redis_url, run_id, timeout):
+        assert interrupted
+        assert redis_url == "redis://harness"
+        assert run_id == "r"
+        assert 0 < timeout <= 5
+        return failure != "missing-terminal-marker"
+
+    monkeypatch.setattr(mi, "_stream_ended_in_redis", stream_ended)
+    if failure == "missing-terminal-marker":
+        monkeypatch.setattr(mi, "CANCEL_TIMEOUT", 0.1)
+
+    def response(request):
+        nonlocal interrupted
+        host = request.url.host
+        path = request.url.path
+        calls.append((host, request.method, path))
+        if path == "/api/threads":
+            return httpx.Response(200, json={"thread_id": "t" if host == "a.test" else "peer"})
+        if path in {"/api/threads/t/runs", "/api/threads/peer/runs"}:
+            payload = json.loads(request.content)
+            assert payload["context"] == {"model_name": mi.SMOKE_MODEL_NAME, "model_selection_requested": mi.SMOKE_MODEL_NAME}
+            prefix = mi.CANCEL_PROMPT_PREFIX if host == "a.test" else mi.IDENTITY_PROMPT_PREFIX
+            prompt = payload["input"]["messages"][0]["content"]
+            assert prompt.startswith(prefix)
+            worker = "a" if failure == "same-worker" else host
+            (barrier_dir / prompt.removeprefix(prefix)).write_text(worker, encoding="ascii")
+            return httpx.Response(200, json={"run_id": "r"})
+        if path == base_path:
+            return httpx.Response(200, json={"status": "interrupted" if interrupted else "running"})
+        if path == f"{base_path}/cancel":
+            assert request.url.params["action"] == "interrupt"
+            if host == "a.test":
+                assert failure is not None
+                return httpx.Response(409 if interrupted else 202)
+            assert not interrupted
+            if failure == "keyboard-interrupt":
+                raise KeyboardInterrupt
+            interrupted = True
+            return httpx.Response(202)
+        if path == f"{base_path}/join":
+            assert interrupted
+            payload = 'id: 2\nevent: values\ndata: {"status":"interrupted"}\n\n'
+            terminal = "event: end\ndata: {}\n\n"
+            if host == "a.test":
+                return httpx.Response(200, text="id: 1\nevent: metadata\ndata: {}\n\n" + payload + terminal)
+            assert request.headers["Last-Event-ID"] == "1"
+            if failure == "replay-id":
+                payload = payload.replace("id: 2", "id: 3")
+            if failure == "replay-content":
+                payload = payload.replace("event: values", "event: error").replace("interrupted", "failed")
+            return httpx.Response(200, text=payload + terminal)
+        raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+    h = _offline_harness(tmp_path, response, redis_url="redis://harness")
+    h.models = [{"name": mi.SMOKE_MODEL_NAME}]
+    (tmp_path / "config.yaml").write_text(f"models:\n- use: {mi.SMOKE_MODEL_USE}\n", encoding="utf-8")
+    if failure is None:
+        assert "was interrupted from B" in mi._check_cross_gateway_cancel(h)
+        assert calls[4:] == [
+            ("b.test", "GET", base_path),
+            ("b.test", "POST", f"{base_path}/cancel"),
+            ("b.test", "GET", base_path),
+            ("a.test", "GET", base_path),
+            ("a.test", "GET", f"{base_path}/join"),
+            ("b.test", "GET", f"{base_path}/join"),
+        ]
+    else:
+        messages = {
+            "replay-id": "terminal stream suffix",
+            "replay-content": "terminal stream suffix",
+            "missing-terminal-marker": "terminal marker in Redis",
+            "same-worker": "distinct Gateway processes",
+        }
+        expected = pytest.raises(KeyboardInterrupt) if failure == "keyboard-interrupt" else pytest.raises(mi.CheckFailed, match=messages[failure])
+        with expected:
+            mi._check_cross_gateway_cancel(h)
+        assert calls[-1] == ("a.test", "POST", f"{base_path}/cancel")
+        if failure == "same-worker":
+            assert ("b.test", "POST", f"{base_path}/cancel") not in calls
+    assert not list(barrier_dir.iterdir())
+
+
+def test_wait_for_rejects_success_returned_after_deadline(monkeypatch):
+    elapsed = [0.0]
+    monkeypatch.setattr(mi.time, "monotonic", lambda: elapsed[0])
+
+    def slow_success(remaining):
+        elapsed[0] += remaining + 1
+        return True
+
+    with pytest.raises(mi.CheckFailed, match="deadline probe"):
+        mi._wait_for(slow_success, "deadline probe")
 
 
 def test_sse_read_enforces_its_budget_while_only_heartbeats_arrive(tmp_path):
