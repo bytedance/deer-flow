@@ -412,7 +412,7 @@ Before the call, `ContextBudgetMiddleware` compares an approximate token count
 for the request messages and the static system prompt with the model entry's
 `context_window`, less room for the completion and provider framing. If the
 request is over budget, the middleware edits only the outgoing request copy. It
-keeps the leading system messages and the current user turn, keeps each
+keeps the leading system messages, injected context blocks (memory, language preference, and durable context), and the current user turn, keeps each
 tool-call/tool-result pair together, shortens older tool output first, and then
 drops the oldest remaining turns. Checkpoints, saved messages, and the UI keep
 the original history, so the next request starts from the same state.

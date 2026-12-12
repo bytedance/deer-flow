@@ -165,3 +165,74 @@ def test_synopsis_alone_keeps_every_message_when_it_fits_the_budget() -> None:
     assert request.messages is messages
     assert all(a is b for a, b in zip(messages, original))
     assert messages[-2].content == original_tool_content
+
+
+def _hidden(content: str, **flags: object) -> HumanMessage:
+    return HumanMessage(content=content, additional_kwargs={"hide_from_ui": True, **flags})
+
+
+def test_hidden_context_blocks_are_kept_while_old_turns_are_dropped() -> None:
+    # Memory, the language preference and the durable-context block sit in front
+    # of the history for prefix caching. They are not old turns: the guard must
+    # drop the oldest conversation turn before any of them.
+    middleware = ContextBudgetMiddleware(1_400, output_reserve_tokens=200)
+    memory = _hidden("<memory>Alice is a battery engineer.</memory>", dynamic_context_reminder=True)
+    language = _hidden("<response_language_preference>zh-CN</response_language_preference>")
+    durable = _hidden("<durable_context_data>\n## Active skills\n- battery-report</durable_context_data>", durable_context_data=True)
+    messages = [language, memory, durable]
+    for index in range(4):
+        messages.append(HumanMessage(content=f"question {index} " + "y" * 600))
+        messages.append(AIMessage(content=f"answer {index} " + "z" * 600))
+    messages.append(HumanMessage(content="latest question"))
+
+    seen, _ = _run(middleware, messages)
+
+    delivered = seen[0]
+    assert len(delivered) < len(messages)
+    assert delivered[:3] == [language, memory, durable]
+    assert "question 0" not in " ".join(str(m.content) for m in delivered)
+    assert delivered[-1].content == "latest question"
+
+
+def test_hidden_update_after_a_tool_batch_does_not_move_the_turn_boundary() -> None:
+    # A durable-context update is appended after every tool batch that registers
+    # an artifact. The current turn still starts at the user's question, so its
+    # tool results stay readable and older turns are dropped instead.
+    middleware = ContextBudgetMiddleware(2_000, output_reserve_tokens=200)
+    messages: list = []
+    for index in range(3):
+        messages.append(HumanMessage(content=f"question {index} " + "y" * 600))
+        messages.append(AIMessage(content=f"answer {index} " + "z" * 1_200))
+    question = HumanMessage(content="compare the fetched pages")
+    fetch = AIMessage(content="", tool_calls=[{"id": "fetch-1", "name": "web_fetch", "args": {}}])
+    page = ToolMessage(content="page body " * 300, tool_call_id="fetch-1", name="web_fetch")
+    update = _hidden("<durable_context_update>\n## Available artifact handles\n- a1</durable_context_update>", durable_context_data=True)
+    messages.extend([question, fetch, page, update])
+
+    seen, _ = _run(middleware, messages)
+
+    delivered = seen[0]
+    assert len(delivered) < len(messages)
+    assert delivered[-4:] == [question, fetch, page, update]
+    assert "question 0" not in " ".join(str(m.content) for m in delivered)
+
+
+def test_superseded_durable_blocks_can_be_dropped_with_old_turns() -> None:
+    # Only the reconstructable durable tail (last refresh and later updates) is
+    # pinned, matching what compaction rescues; an earlier refresh is history.
+    middleware = ContextBudgetMiddleware(1_000, output_reserve_tokens=200)
+    old_refresh = _hidden("<durable_context_data>\n## Active skills\n- old " + "s" * 400 + "</durable_context_data>", durable_context_data=True)
+    new_refresh = _hidden("<durable_context_data>\n## Active skills\n- new</durable_context_data>", durable_context_data=True)
+    messages: list = [old_refresh]
+    for index in range(3):
+        messages.append(HumanMessage(content=f"question {index} " + "y" * 600))
+        messages.append(AIMessage(content=f"answer {index} " + "z" * 600))
+    messages.extend([new_refresh, HumanMessage(content="latest question")])
+
+    seen, _ = _run(middleware, messages)
+
+    delivered = seen[0]
+    assert len(delivered) < len(messages)
+    assert old_refresh not in delivered
+    assert new_refresh in delivered
+    assert delivered[-1].content == "latest question"
