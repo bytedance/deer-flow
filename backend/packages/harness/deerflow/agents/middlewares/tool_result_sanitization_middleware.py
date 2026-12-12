@@ -133,7 +133,7 @@ class ToolResultSanitizationMiddleware(AgentMiddleware[AgentState]):
     Mirrors the user-input guardrail for built-in web tools, the host resource
     reader, and MCP-sourced tools. Neutralization only touches structural control
     tokens so benign MCP content passes through unchanged.
-    
+
     Results of the first-party network tools (``web_fetch`` / ``web_search`` /
     ``image_search`` / ``web_capture``) and of the browser tools that return
     page content are rewritten; every other tool's output is returned
