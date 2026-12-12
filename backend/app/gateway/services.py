@@ -3949,10 +3949,16 @@ async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_m
         RuntimeError: The bridge subscription ended without a terminal event.
         Other bridge failures propagate unchanged.
     """
+    # Probe in the consumer task so memory cleanup cannot run between the
+    # check and subscribe, which would recreate an empty stream.
+    if await _terminal_record_stream_missing(bridge, record):
+        return True
+
     resume_from_event_id: str | None = None
     expired_heartbeat_seen = False
     while True:
         gap_seen = False
+        stream_entry_seen = False
         entries = bridge.subscribe(record.run_id, last_event_id=resume_from_event_id)
         try:
             async for entry in entries:
@@ -3970,6 +3976,9 @@ async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_m
                     gap_seen = True
                     break
                 if entry is HEARTBEAT_SENTINEL:
+                    # Redis can lose the stream between EXISTS and the first read.
+                    if not stream_entry_seen and await _terminal_record_stream_missing(bridge, record):
+                        return True
                     completion_reason = await _orphan_recovery_observed_after_heartbeat(
                         record,
                         run_mgr,
@@ -3985,6 +3994,7 @@ async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_m
                         return True
                     expired_heartbeat_seen = completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED
                 else:
+                    stream_entry_seen = True
                     expired_heartbeat_seen = False
                 # Heartbeats and regular events: keep waiting for END_SENTINEL.
         finally:
@@ -4005,7 +4015,7 @@ async def wait_for_run_completion(
     *,
     apply_on_disconnect: bool,
 ) -> bool:
-    """Block until the run publishes ``END_SENTINEL``, honouring on_disconnect.
+    """Wait for run completion, honouring on_disconnect.
 
     *apply_on_disconnect* is the caller's statement that this request created
     the run (``RunStart.created``). Only then does a disconnect apply the
@@ -4038,8 +4048,8 @@ async def wait_for_run_completion(
     Both helper tasks are stopped before this function returns.
 
     Returns:
-        ``True`` when ``END_SENTINEL`` was observed (run reached a terminal
-        state), ``False`` when the client disconnected first.  Callers must
+        ``True`` when the run completed, even if its stream was already
+        cleaned up, ``False`` when the client disconnected first.  Callers must
         skip checkpoint serialization on ``False`` so a partial checkpoint
         is not returned as a normal response.
 
@@ -4047,9 +4057,6 @@ async def wait_for_run_completion(
         RuntimeError: The bridge subscription ended without a terminal event.
         Other bridge failures propagate unchanged.
     """
-    if await _terminal_record_stream_missing(bridge, record):
-        return True
-
     completed = False
     disconnect_observed = False
     stop_watching = asyncio.Event()
