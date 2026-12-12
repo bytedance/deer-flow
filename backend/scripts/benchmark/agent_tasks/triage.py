@@ -19,7 +19,11 @@ from typing import Any
 
 from .bundle import CheckResult, Triage, TrialMetrics, TrialRecord
 
-# RunRow.stop_reason values produced by DeerFlow limit/cap guards.
+# RunRow.stop_reason values produced by DeerFlow resource/loop limit guards.
+# ``safety_capped`` (set by SafetyFinishReasonMiddleware when the provider stops
+# a response for safety) is intentionally excluded: it is not a resource limit,
+# so such trials stay in ``behavior`` (carrying the ``safety_capped`` flag) and
+# still count in the pass rate.
 LIMIT_STOP_REASONS: frozenset[str] = frozenset(
     {
         "token_capped",
@@ -57,42 +61,57 @@ PROVIDER_FALLBACK_REASONS: frozenset[str] = frozenset(
 
 _PROVIDER_HTTP_STATUSES: frozenset[int] = frozenset({401, 403, 408, 429, 500, 502, 503, 504, 529})
 
-_PROVIDER_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "rate_limited",
-        re.compile(
-            r"\b(?:ratelimit(?:error)?|rate[_\s-]?limit(?:ed|_exceeded|_error)?|too\s+many\s+requests|burst[_\s-]?rate|429)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "quota_exceeded",
-        re.compile(
-            r"\b(?:insufficient[_\s-]?quota|quota[_\s-]?exceeded|billing[_\s-]?hard[_\s-]?limit)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "auth_error",
-        re.compile(
-            r"\b(?:authentication(?:error|_error)?|autherror|invalid[_\s-]?api[_\s-]?key|unauthorized|permission[_\s-]?denied|401|403)\b",
-            re.IGNORECASE,
-        ),
-    ),
+# Tier 2: provider or transport exception class names, matched only as an
+# explicit error_type field or anchored at the start of an error string.
+_PROVIDER_EXCEPTION_CLASSES: tuple[tuple[str, frozenset[str]], ...] = (
+    ("rate_limited", frozenset({"RateLimitError", "TooManyRequestsError"})),
+    ("quota_exceeded", frozenset({"InsufficientQuotaError", "QuotaExceededError"})),
+    ("auth_error", frozenset({"AuthenticationError", "PermissionDeniedError", "UnauthorizedError", "InvalidApiKeyError"})),
     (
         "connection_error",
-        re.compile(
-            r"\b(?:apiconnectionerror|apitimeouterror|connectionerror|connecterror|connecttimeout|readtimeout|networkerror|remoteprotocolerror|connection\s+(?:refused|reset|aborted|closed)|name\s+or\s+service\s+not\s+known|dns\s+resolution)\b",
-            re.IGNORECASE,
+        frozenset(
+            {
+                "APIConnectionError",
+                "APITimeoutError",
+                "ConnectError",
+                "ConnectTimeout",
+                "ReadTimeout",
+                "WriteTimeout",
+                "PoolTimeout",
+                "NetworkError",
+                "RemoteProtocolError",
+                "ConnectionError",
+                "ConnectionRefusedError",
+                "ConnectionResetError",
+                "ConnectionAbortedError",
+                "BrokenPipeError",
+                "SSLError",
+                "TimeoutException",
+            }
         ),
     ),
     (
         "server_error",
-        re.compile(
-            r"\b(?:internalservererror|serviceunavailable(?:error)?|badgateway|gatewaytimeout|overloaded(?:_error)?|server[_\s-]?error|500|502|503|504|529)\b",
-            re.IGNORECASE,
+        frozenset(
+            {
+                "InternalServerError",
+                "ServiceUnavailableError",
+                "BadGatewayError",
+                "GatewayTimeoutError",
+                "OverloadedError",
+            }
         ),
     ),
+)
+
+_EXCEPTION_CLASS_TO_FLAG: dict[str, str] = {name.casefold(): flag for flag, names in _PROVIDER_EXCEPTION_CLASSES for name in names}
+
+_LEADING_EXCEPTION_RE = re.compile(r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_][A-Za-z0-9_]*)(?:\s*[:(\[]|\s*$)")
+
+# Tier 3: HTTP status codes only when paired with explicit HTTP/status/error-code context.
+_HTTP_STATUS_CONTEXT_RE = re.compile(
+    r"\b(?:HTTP(?:/\d(?:\.\d)?)?(?:\s+(?:status|error)(?:\s+code)?)?|status[_\s-]?code|error[_\s-]?code)\s*[:=#]?\s*(401|403|408|429|500|502|503|504|529)\b",
+    re.IGNORECASE,
 )
 
 _NON_BLOCKING_ERROR_PATTERN = re.compile(
@@ -108,12 +127,52 @@ class TriageDecision:
     flags: list[str]
 
 
-def _match_provider_error(text: str) -> str | None:
-    if not text or _NON_BLOCKING_ERROR_PATTERN.search(text):
+def _status_to_flag(status: int) -> str:
+    if status == 429:
+        return "rate_limited"
+    if status in {401, 403}:
+        return "auth_error"
+    if status == 408:
+        return "connection_error"
+    if status >= 500:
+        return "server_error"
+    return "provider_error"
+
+
+def _match_exception_name(text: str) -> str | None:
+    match = _LEADING_EXCEPTION_RE.match(text)
+    if match is None:
         return None
-    for flag, pattern in _PROVIDER_ERROR_PATTERNS:
-        if pattern.search(text):
+    return _EXCEPTION_CLASS_TO_FLAG.get(match.group(1).casefold())
+
+
+def _match_provider_error(text: str, *, error_type: str = "") -> str | None:
+    """Classify provider/transport error evidence conservatively.
+
+    Order of trust (after structured ``deerflow_error_fallback`` fields):
+    1. Explicit ``error_type`` or leading exception class name in ``text``.
+    2. Provider HTTP status code immediately preceded by HTTP/status/error-code context.
+
+    Bare numbers (e.g. ``expected 500 rows``) and loose words in free text never match.
+    """
+    combined = f"{error_type} {text}".strip()
+    if not combined or _NON_BLOCKING_ERROR_PATTERN.search(combined):
+        return None
+
+    if error_type:
+        flag = _match_exception_name(error_type)
+        if flag is not None:
             return flag
+
+    if text:
+        flag = _match_exception_name(text)
+        if flag is not None:
+            return flag
+
+        status_match = _HTTP_STATUS_CONTEXT_RE.search(text)
+        if status_match is not None:
+            return _status_to_flag(int(status_match.group(1)))
+
     return None
 
 
@@ -144,16 +203,17 @@ def _detect_terminal_provider_error(runs: Sequence[Any], events: Sequence[Any]) 
             last_ai_index = idx
             last_ai_event = event
 
-    # 1. Final AI response is a DeerFlow LLM error fallback for a provider issue.
+    # 1. Structured fallback fields on the final AI response (highest trust).
     if last_ai_event is not None:
         content = last_ai_event.get("content")
         additional = content.get("additional_kwargs") if isinstance(content, Mapping) else None
         if isinstance(additional, Mapping) and additional.get("deerflow_error_fallback") is True:
             err_reason = str(additional.get("error_reason") or "").strip()
             status_code = additional.get("error_status_code")
-            detail = str(additional.get("error_detail") or additional.get("error_type") or "").strip()
+            err_type = str(additional.get("error_type") or "").strip()
+            detail = str(additional.get("error_detail") or err_type or "").strip()
             if err_reason in PROVIDER_FALLBACK_REASONS:
-                flag = _match_provider_error(detail) or _fallback_reason_to_flag(err_reason)
+                flag = _match_provider_error(detail, error_type=err_type) or _fallback_reason_to_flag(err_reason)
                 return flag, f"provider error ({err_reason}): {detail or 'fallback response'}"
             if isinstance(status_code, int) and not isinstance(status_code, bool) and status_code in _PROVIDER_HTTP_STATUSES:
                 flag = _status_to_flag(status_code)
@@ -163,32 +223,34 @@ def _detect_terminal_provider_error(runs: Sequence[Any], events: Sequence[Any]) 
     if not ended_in_error:
         return None
 
-    # 2. Check llm.error events that occurred after the last successful AI response
+    # 2. llm.error events that occurred after the last successful AI response
     #    (so an earlier transient error that was retried and recovered does not block).
     for event in reversed(events[last_ai_index + 1 :]):
         if not isinstance(event, Mapping) or event.get("event_type") != "llm.error":
             continue
         meta = event.get("metadata")
-        err_type = str(meta.get("error_type") or "") if isinstance(meta, Mapping) else ""
-        text = f"{err_type} {event.get('content') or ''}".strip()
-        flag = _match_provider_error(text)
+        err_type = str(meta.get("error_type") or "").strip() if isinstance(meta, Mapping) else ""
+        content_text = str(event.get("content") or "").strip()
+        flag = _match_provider_error(content_text, error_type=err_type)
         if flag is not None:
-            return flag, f"provider llm.error: {text[:200]}"
+            summary = f"{err_type}: {content_text}" if err_type and not content_text.startswith(err_type) else (content_text or err_type)
+            return flag, f"provider llm.error: {summary[:200]}"
 
-    # 3. Check run.error events and last run's error field.
+    # 3. run.error events and last run's error field.
     for event in reversed(events):
         if isinstance(event, Mapping) and event.get("event_type") == "run.error":
             meta = event.get("metadata")
-            err_type = str(meta.get("error_type") or "") if isinstance(meta, Mapping) else ""
-            text = f"{err_type} {event.get('content') or ''}".strip()
-            flag = _match_provider_error(text)
+            err_type = str(meta.get("error_type") or "").strip() if isinstance(meta, Mapping) else ""
+            content_text = str(event.get("content") or "").strip()
+            flag = _match_provider_error(content_text, error_type=err_type)
             if flag is not None:
-                return flag, f"provider run.error: {text[:200]}"
+                summary = f"{err_type}: {content_text}" if err_type and not content_text.startswith(err_type) else (content_text or err_type)
+                return flag, f"provider run.error: {summary[:200]}"
 
     if runs and isinstance(runs[-1], Mapping):
         run_err = runs[-1].get("error")
         if isinstance(run_err, str) and run_err.strip():
-            flag = _match_provider_error(run_err)
+            flag = _match_provider_error(run_err.strip())
             if flag is not None:
                 return flag, f"provider run error: {run_err.strip()[:200]}"
 
@@ -202,16 +264,6 @@ def _fallback_reason_to_flag(reason: str) -> str:
         return "quota_exceeded"
     if reason == "burst_rate":
         return "rate_limited"
-    return "provider_error"
-
-
-def _status_to_flag(status: int) -> str:
-    if status == 429:
-        return "rate_limited"
-    if status in {401, 403}:
-        return "auth_error"
-    if status >= 500:
-        return "server_error"
     return "provider_error"
 
 

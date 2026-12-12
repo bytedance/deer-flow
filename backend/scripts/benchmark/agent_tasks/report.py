@@ -12,6 +12,7 @@ from .bundle import (
     REPORT_JSON_FILE,
     REPORT_MD_FILE,
     GradeRecord,
+    iter_trials,
     read_grades,
     read_json,
     write_json,
@@ -78,7 +79,19 @@ def _summarize_arm(grades: list[GradeRecord]) -> dict[str, Any]:
     }
 
 
-def _build_paired(grades: list[GradeRecord]) -> tuple[dict[str, Any], dict[str, list[tuple[GradeRecord, GradeRecord]]], dict[str, int]]:
+def _load_fingerprints(out: Path) -> dict[tuple[str, str, int], str | None]:
+    """Read ``assembly_fingerprint`` from each trial directory when present."""
+    fingerprints: dict[tuple[str, str, int], str | None] = {}
+    for trial_bundle in iter_trials(out):
+        record = trial_bundle.record
+        fingerprints[(record.task_id, record.arm, record.rep)] = record.assembly_fingerprint
+    return fingerprints
+
+
+def _build_paired(
+    grades: list[GradeRecord],
+    fingerprints: dict[tuple[str, str, int], str | None],
+) -> tuple[dict[str, Any], dict[str, list[tuple[GradeRecord, GradeRecord]]], dict[str, int]]:
     by_key: dict[tuple[str, str, int], GradeRecord] = {}
     pair_keys: set[tuple[str, int]] = set()
     for grade in grades:
@@ -89,6 +102,7 @@ def _build_paired(grades: list[GradeRecord]) -> tuple[dict[str, Any], dict[str, 
     pairs_by_task: dict[str, list[tuple[GradeRecord, GradeRecord]]] = defaultdict(list)
     excluded_by_task: dict[str, int] = defaultdict(int)
     excluded_pairs: list[dict[str, Any]] = []
+    identical_assembly_pairs: list[dict[str, Any]] = []
 
     both_passed = 0
     both_failed = 0
@@ -115,6 +129,28 @@ def _build_paired(grades: list[GradeRecord]) -> tuple[dict[str, Any], dict[str, 
                     "control_triage": ctrl.triage if ctrl is not None else "missing",
                     "treatment_triage": trt.triage if trt is not None else "missing",
                     "reason": ", ".join(reasons),
+                }
+            )
+            excluded_by_task[task_id] += 1
+            continue
+
+        ctrl_fp = fingerprints.get((task_id, "control", rep))
+        trt_fp = fingerprints.get((task_id, "treatment", rep))
+        if isinstance(ctrl_fp, str) and ctrl_fp and ctrl_fp == trt_fp:
+            excluded_pairs.append(
+                {
+                    "task_id": task_id,
+                    "rep": rep,
+                    "control_triage": ctrl.triage,
+                    "treatment_triage": trt.triage,
+                    "reason": "identical_assembly",
+                }
+            )
+            identical_assembly_pairs.append(
+                {
+                    "task_id": task_id,
+                    "rep": rep,
+                    "assembly_fingerprint": ctrl_fp,
                 }
             )
             excluded_by_task[task_id] += 1
@@ -156,6 +192,7 @@ def _build_paired(grades: list[GradeRecord]) -> tuple[dict[str, Any], dict[str, 
             "treatment_only_count": len(treatment_only),
         },
         "excluded_pairs": excluded_pairs,
+        "identical_assembly_pairs": identical_assembly_pairs,
     }
     return paired, pairs_by_task, excluded_by_task
 
@@ -255,8 +292,12 @@ def _build_caveats(
         caveats.append(f"Paired pass-rate difference ({delta_pp:+.2f} pp) is under {MIN_DELTA_PP_FOR_EVIDENCE:.0f} percentage points and is not evidence of a difference.")
 
     excluded = paired.get("excluded_pairs") or []
-    if excluded:
-        caveats.append(f"{len(excluded)} pair(s) were excluded because at least one arm was missing, blocked, or eval_error.")
+    identical = paired.get("identical_assembly_pairs") or []
+    other_excluded = [pair for pair in excluded if pair.get("reason") != "identical_assembly"]
+    if identical:
+        caveats.append(f"{len(identical)} pair(s) were excluded because both arms assembled the same agent (identical_assembly).")
+    if other_excluded:
+        caveats.append(f"{len(other_excluded)} pair(s) were excluded because at least one arm was missing, blocked, or eval_error.")
 
     if not has_experiment_file:
         caveats.append("experiment.json was absent; experiment metadata was inferred from grades.jsonl.")
@@ -364,9 +405,10 @@ def build_report(out: Path) -> dict[str, Any]:
     grades = read_grades(out)
     experiment, has_experiment_file = _load_experiment_info(out, grades)
     arms_order = _ordered_arm_names(grades)
+    fingerprints = _load_fingerprints(out)
 
     arms = {arm: _summarize_arm([grade for grade in grades if grade.arm == arm]) for arm in arms_order}
-    paired, pairs_by_task, excluded_by_task = _build_paired(grades)
+    paired, pairs_by_task, excluded_by_task = _build_paired(grades, fingerprints)
     tasks = _build_tasks(grades, arms_order, pairs_by_task, excluded_by_task)
     caveats = _build_caveats(experiment, has_experiment_file, paired, tasks)
 
