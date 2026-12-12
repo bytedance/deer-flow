@@ -1693,6 +1693,14 @@ export const zhCN: Translations = {
 
   // Chats
   chats: {
+    runStatus: {
+      scheduled: "已设置定时任务",
+      queued: "排队中",
+      running: "运行中",
+      waiting: "等你回复",
+      completed: "已完成",
+      failed: "执行失败",
+    },
     deleteChat: "删除对话",
     deleteConfirm: (title) =>
       `确定删除“${title}”吗？这将删除对话及其文件，此操作不可撤销。`,

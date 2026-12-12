@@ -6190,10 +6190,12 @@ def _unread_app(tmp_path, *, owner_check_passes: bool = True):
     return app, store, RunRepository(sf), str(user.id), engine
 
 
-def test_search_items_carry_unread_until_the_thread_is_read(tmp_path) -> None:
+def test_search_items_carry_unread_until_the_thread_is_read(tmp_path, monkeypatch) -> None:
     from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY
 
     app, store, runs, user_id, engine = _unread_app(tmp_path)
+    app.state.run_store = runs
+    monkeypatch.setattr(threads, "get_config", lambda: SimpleNamespace(sidebar_run_status=False))
 
     async def _seed():
         for thread_id, metadata in (("sched-thread", {DEERFLOW_ORIGIN_KEY: {"kind": "schedule"}}), ("chat-thread", {})):
@@ -6203,16 +6205,78 @@ def test_search_items_carry_unread_until_the_thread_is_read(tmp_path) -> None:
 
     asyncio.run(_seed())
     try:
-        with TestClient(app) as client:
+        with TestClient(app) as client, patch.object(runs, "latest_statuses", wraps=runs.latest_statuses) as lookup:
             items = {item["thread_id"]: item for item in client.post("/api/threads/search", json={"limit": 10}).json()}
             assert items["sched-thread"]["unread"] is True
             assert items["chat-thread"]["unread"] is False
+            assert items["chat-thread"]["execution_status"] is None
+            assert items["chat-thread"]["execution_created_at"] is None
+            opened = client.get("/api/threads/chat-thread")
+            assert opened.status_code == 200, opened.text
+            assert opened.json()["execution_status"] is None
+            assert opened.json()["execution_run_id"] is None
+            lookup.assert_not_awaited()
 
             read = client.post("/api/threads/sched-thread/read")
             assert read.status_code == 200, read.text
             assert read.json() == {"unread": False, "read_version": 1}
             items = {item["thread_id"]: item for item in client.post("/api/threads/search", json={"limit": 10}).json()}
             assert items["sched-thread"]["unread"] is False
+    finally:
+        asyncio.run(engine.dispose())
+
+
+@pytest.mark.parametrize("storage", ["sqlite", "memory"])
+def test_search_projects_latest_owned_execution_status(tmp_path, monkeypatch, storage):
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    monkeypatch.setattr(threads, "get_config", lambda: SimpleNamespace(sidebar_run_status=True))
+    app, thread_store, runs, user_id, engine = _unread_app(tmp_path)
+    runs = MemoryRunStore() if storage == "memory" else runs
+    app.state.run_store = runs
+    statuses = {"pending": "queued", "running": "running", "error": "failed", "timeout": "failed", "interrupted": "stopped", "success": "completed", "waiting_for_input": "waiting"}
+
+    async def seed():
+        for tid in [*statuses, "question", "answered", "empty", "private", "capped"]:
+            await thread_store.aput(THREADS_NS, tid, {"thread_id": tid, "status": "idle", "metadata": {}})
+        for raw in statuses:
+            await runs.put(f"run-{raw}", thread_id=raw, user_id=user_id, status=raw)
+        await runs.put("asked", thread_id="question", user_id=user_id, status="success", metadata={"deerflow_pending_input_run": "asked"})
+        await runs.put("answer", thread_id="answered", user_id=user_id, status="success", metadata={"deerflow_pending_input_run": "stale"}, created_at="2026-10-06T01:02:03+00:00")
+        await runs.put("cap", thread_id="capped", user_id=user_id, status="success", stop_reason="token_capped")
+        # A later internal operation or foreign run must never become the badge.
+        await runs.put("op", thread_id="success", user_id=user_id, status="error", operation_kind="checkpoint_write")
+        await runs.put("foreign", thread_id="private", user_id="other", status="running")
+        await runs.put("foreign-2", thread_id="success", user_id="other", status="error")
+
+    try:
+        asyncio.run(seed())
+        with TestClient(app) as client:
+            result = client.post("/api/threads/search", json={})
+            assert result.status_code == 200, result.text
+            assert {row["thread_id"]: row.get("execution_status") for row in result.json()} == {
+                **statuses,
+                "empty": None,
+                "private": None,
+                "question": "waiting",
+                "answered": "completed",
+                "capped": "stopped",
+            }
+            # A new run deterministically supersedes the question on this thread.
+            asyncio.run(runs.put("new-turn", thread_id="question", user_id=user_id, status="running"))
+            items = {row["thread_id"]: row for row in client.post("/api/threads/search", json={}).json()}
+            assert items["question"]["execution_status"] == "running"
+            # Comparison with schedule configuration uses the admitted run,
+            # not a thread update, a foreign run, or an internal write.
+            assert items["answered"].get("execution_created_at") == "2026-10-06T01:02:03Z"
+            assert items["empty"]["execution_created_at"] is None
+            assert items["private"]["execution_created_at"] is None
+            for thread_id in ("answered", "private"):
+                opened = client.get(f"/api/threads/{thread_id}")
+                assert opened.status_code == 200, opened.text
+                for field in ("execution_status", "execution_created_at"):
+                    assert opened.json()[field] == items[thread_id][field]
+                assert opened.json()["execution_run_id"] == ("answer" if thread_id == "answered" else None)
     finally:
         asyncio.run(engine.dispose())
 

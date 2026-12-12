@@ -101,6 +101,7 @@ from deerflow.runtime.goal_synthesis import (
 from deerflow.runtime.journal import build_branch_history_seed_events
 from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, admit_origin
 from deerflow.runtime.runs.manager import ConflictError, RunRecord
+from deerflow.runtime.runs.schemas import LatestRunStatus, ThreadExecutionStatus
 from deerflow.runtime.runs.worker import RUN_MESSAGE_IDS_METADATA_KEY, valid_duration_entry, valid_run_message_id_entry
 from deerflow.runtime.secret_context import redact_metadata_secrets
 from deerflow.runtime.serialization import serialize_lc_object
@@ -489,6 +490,9 @@ class ThreadResponse(_MetadataRedactingResponse):
     metadata: dict[str, Any] = Field(default_factory=dict, description="Thread metadata")
     values: dict[str, Any] = Field(default_factory=dict, description="Current state channel values")
     interrupts: dict[str, Any] = Field(default_factory=dict, description="Pending interrupts")
+    execution_status: ThreadExecutionStatus | None = Field(default=None, description="Latest owned agent run; null when unknown or never run")
+    execution_created_at: str | None = Field(default=None, description="UTC admission time of the same run as execution_status")
+    execution_run_id: str | None = Field(default=None, description="Thread detail only: owned run whose result may be acknowledged")
     unread: bool | None = Field(default=None, description="Thread search only: a server-originated run of the caller changed since the caller last opened the thread; null when unknown")
 
 
@@ -1498,7 +1502,9 @@ async def search_threads(body: ThreadSearchRequest, request: Request) -> list[Th
         )
     except InvalidMetadataFilterError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    unread_ids = await _unread_thread_ids(request, [r["thread_id"] for r in rows])
+    thread_ids = [r["thread_id"] for r in rows]
+    unread_ids = await _unread_thread_ids(request, thread_ids)
+    latest = await _latest_run_statuses(request, thread_ids)
     return [
         ThreadResponse(
             thread_id=r["thread_id"],
@@ -1511,10 +1517,26 @@ async def search_threads(body: ThreadSearchRequest, request: Request) -> list[Th
             metadata=r.get("metadata", {}),
             values={"title": r["display_name"]} if r.get("display_name") else {},
             interrupts={},
+            execution_status=run.execution_status() if (run := latest.get(r["thread_id"])) else None,
+            execution_created_at=run.execution_created_at if run else None,
             unread=(r["thread_id"] in unread_ids) if unread_ids is not None else None,
         )
         for r in rows
     ]
+
+
+async def _latest_run_statuses(request: Request, thread_ids: list[str]) -> dict[str, LatestRunStatus]:
+    """Load latest owned runs in one batch when the optional sidebar markers are on."""
+    store = getattr(request.app.state, "run_store", None)
+    if not thread_ids or store is None:
+        return {}
+    try:
+        if not (await asyncio.to_thread(get_config)).sidebar_run_status:
+            return {}
+        return await store.latest_statuses(thread_ids, user_id=str(get_effective_user_id()))
+    except Exception:
+        logger.warning("Could not load thread execution statuses", exc_info=True)
+        return {}
 
 
 async def _unread_thread_ids(request: Request, thread_ids: list[str]) -> set[str] | None:
@@ -1633,6 +1655,9 @@ async def get_thread(thread_id: ThreadId, request: Request) -> ThreadResponse:
     except _CHECKPOINT_MODE_ERRORS as exc:
         raise _checkpoint_mode_http_error(exc, thread_id) from exc
 
+    # Read the execution marker before the snapshot so a newly finished run
+    # cannot be acknowledged against a snapshot taken before it finished.
+    run = (await _latest_run_statuses(request, [thread_id])).get(thread_id)
     try:
         snapshot = await accessor.aget(config)
         checkpoint_id = (snapshot.config or {}).get("configurable", {}).get("checkpoint_id")
@@ -1666,6 +1691,9 @@ async def get_thread(thread_id: ThreadId, request: Request) -> ThreadResponse:
         metadata=record.get("metadata", {}),
         values=serialize_channel_values_for_api(snapshot.values),
         interrupts={task_id: [serialize_lc_object(interrupt) for interrupt in interrupts] for task_id, interrupts in (await find_pending_interrupts(request, thread_id, accessor=accessor, read_config=config, snapshot=snapshot)).items()},
+        execution_status=run.execution_status() if run else None,
+        execution_created_at=run.execution_created_at if run else None,
+        execution_run_id=run.run_id if run else None,
     )
 
 

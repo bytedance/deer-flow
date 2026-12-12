@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
-from deerflow.persistence.scheduled_task_runs.finalization import FinalizationObserver, automatic_runs_used, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker, utc
+from deerflow.persistence.scheduled_task_runs.finalization import CHECK_FAILURE_CODES, FinalizationObserver, automatic_runs_used, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker, utc
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
 from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project
 from deerflow.persistence.scheduled_tasks.model import ACTIVE_RUN_STATUSES, LIVE_TASK_STATUSES, ONCE_TASK_STATUS_BY_RUN_STATUS, TERMINAL_RUN_STATUSES, TERMINAL_TASK_STATUSES, ScheduledTaskRow
@@ -224,11 +224,35 @@ class ScheduledTaskRepository:
             row = await session.get(ScheduledTaskRow, task_id)
             return self._row_to_dict(row) if row is not None else None
 
-    async def list_by_user(self, user_id: str) -> list[dict[str, Any]]:
+    async def list_by_user(self, user_id: str, *, include_latest_occurrence: bool = True) -> list[dict[str, Any]]:
         stmt = select(ScheduledTaskRow).where(ScheduledTaskRow.user_id == user_id).order_by(ScheduledTaskRow.created_at.desc(), ScheduledTaskRow.id.desc())
+        if not include_latest_occurrence:
+            async with self._sf() as session:
+                return [self._row_to_dict(row) for row in await session.scalars(stmt)]
+
+        # A recurring task stays enabled between occurrences, even after a
+        # failure. Read the newest outcome and its timestamp from the same
+        # occurrence, including rows that failed before launch.
+        latest_occurrence_id = (
+            select(ScheduledTaskRunRow.id)
+            .where(ScheduledTaskRunRow.task_id == ScheduledTaskRow.id)
+            .order_by(ScheduledTaskRunRow.occurrence_seq.desc().nulls_last(), ScheduledTaskRunRow.created_at.desc(), ScheduledTaskRunRow.id.desc())
+            .limit(1)
+            .correlate(ScheduledTaskRow)
+            .scalar_subquery()
+        )
+        stmt = stmt.add_columns(ScheduledTaskRunRow.status, ScheduledTaskRunRow.created_at, ScheduledTaskRunRow.error).outerjoin_from(ScheduledTaskRow, ScheduledTaskRunRow, ScheduledTaskRunRow.id == latest_occurrence_id)
         async with self._sf() as session:
             result = await session.execute(stmt)
-            return [self._row_to_dict(row) for row in result.scalars()]
+            return [
+                {
+                    **self._row_to_dict(row),
+                    "latest_occurrence_status": status,
+                    "latest_occurrence_created_at": coerce_iso(created_at) if created_at is not None else None,
+                    "latest_occurrence_goal_check_failed": status == "unmet" and error in CHECK_FAILURE_CODES,
+                }
+                for row, status, created_at, error in result
+            ]
 
     async def get_active_run_status(self, task_id: str) -> str | None:
         stmt = (

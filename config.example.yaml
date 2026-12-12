@@ -3219,6 +3219,9 @@ scheduler:
   min_once_delay_seconds: 60
   recursion_limit: 1000
 
+# Opt in to workspace sidebar run markers. This does not control the scheduler.
+sidebar_run_status: false
+
 # ============================================================================
 # Per-user browser OAuth for a deployment MCP service is configured in the
 # matching extensions_config.json server via user_oauth. See backend/docs/MCP_SERVER.md.

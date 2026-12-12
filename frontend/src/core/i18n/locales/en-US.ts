@@ -1810,6 +1810,14 @@ export const enUS: Translations = {
 
   // Chats
   chats: {
+    runStatus: {
+      scheduled: "Scheduled",
+      queued: "Queued",
+      running: "Running",
+      waiting: "Waiting for your reply",
+      completed: "Completed",
+      failed: "Run failed",
+    },
     deleteChat: "Delete chat",
     deleteConfirm: (title) =>
       `Delete “${title}”? This will delete the conversation and its files. This action cannot be undone.`,

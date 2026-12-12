@@ -4,19 +4,32 @@ import {
   QueryClientProvider,
   type Query,
 } from "@tanstack/react-query";
-import { cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { PropsWithChildren } from "react";
 
 rs.mock("@/core/scheduled-tasks/api", () => ({
   fetchScheduledTask: rs.fn(),
+  fetchScheduledTasks: rs.fn(),
+  triggerScheduledTask: rs.fn(),
 }));
 
 import { GatewayApiError, parseGatewayApiError } from "@/core/api/errors";
-import { fetchScheduledTask } from "@/core/scheduled-tasks/api";
-import { useScheduledTask } from "@/core/scheduled-tasks/hooks";
+import { I18nProvider } from "@/core/i18n/context";
+import {
+  fetchScheduledTask,
+  fetchScheduledTasks,
+  triggerScheduledTask,
+} from "@/core/scheduled-tasks/api";
+import {
+  IDLE_POLL_MS,
+  useScheduledTask,
+  useScheduledTasks,
+  useTriggerScheduledTask,
+} from "@/core/scheduled-tasks/hooks";
 import type { ScheduledTask } from "@/core/scheduled-tasks/types";
 
 const fetchTask = rs.mocked(fetchScheduledTask);
+const fetchTasks = rs.mocked(fetchScheduledTasks);
 const clients: QueryClient[] = [];
 
 function setup() {
@@ -24,7 +37,9 @@ function setup() {
   const client = new QueryClient();
   clients.push(client);
   const wrapper = ({ children }: PropsWithChildren) => (
-    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    <QueryClientProvider client={client}>
+      <I18nProvider initialLocale="en-US">{children}</I18nProvider>
+    </QueryClientProvider>
   );
   return { client, wrapper };
 }
@@ -58,6 +73,7 @@ afterEach(() => {
   cleanup();
   clients.splice(0).forEach((client) => client.clear());
   fetchTask.mockReset();
+  fetchTasks.mockReset();
 });
 
 describe("useScheduledTask", () => {
@@ -131,3 +147,59 @@ describe("useScheduledTask", () => {
     expect(fetchTask).toHaveBeenCalledTimes(1);
   });
 });
+
+it("refreshes the sidebar immediately after Run once now launches an occurrence", async () => {
+  const { client, wrapper } = setup();
+  const sidebarKey = ["threads", "searchInfinite", { archived: false }];
+  client.setQueryData(sidebarKey, { pages: [], pageParams: [] });
+  const { result } = renderHook(() => useTriggerScheduledTask(), { wrapper });
+  rs.mocked(triggerScheduledTask).mockResolvedValue({
+    id: "task-1",
+    triggered: true,
+    outcome: "launched",
+    thread_id: "scheduled-chat",
+  });
+
+  await act(() => result.current.mutateAsync("task-1"));
+  expect(client.getQueryState(sidebarKey)?.isInvalidated).toBe(true);
+});
+
+it.each([
+  ["sidebar", { pollWhenEmpty: false }, 1],
+  ["tasks page", undefined, 2],
+] as const)(
+  "%s keeps the initial fetch and discovers a first task on refresh",
+  async (_surface, options, emptyCalls) => {
+    rs.useFakeTimers();
+    const advance = (ms: number) =>
+      act(async () => {
+        await rs.advanceTimersByTimeAsync(ms);
+      });
+    try {
+      fetchTasks.mockResolvedValue([]);
+      const { client, wrapper } = setup();
+      const { result } = renderHook(() => useScheduledTasks(options), {
+        wrapper,
+      });
+      await advance(100);
+      expect(result.current.data).toEqual([]);
+      expect(fetchTasks).toHaveBeenCalledTimes(1);
+
+      await advance(IDLE_POLL_MS);
+      expect(fetchTasks).toHaveBeenCalledTimes(emptyCalls);
+
+      fetchTasks.mockResolvedValue([TASK]);
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: ["scheduled-tasks"] });
+      });
+      await advance(100);
+      expect(result.current.data).toEqual([TASK]);
+      expect(fetchTasks).toHaveBeenCalledTimes(emptyCalls + 1);
+
+      await advance(IDLE_POLL_MS);
+      expect(fetchTasks).toHaveBeenCalledTimes(emptyCalls + 2);
+    } finally {
+      rs.useRealTimers();
+    }
+  },
+);

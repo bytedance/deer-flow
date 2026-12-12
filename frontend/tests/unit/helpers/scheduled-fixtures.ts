@@ -67,6 +67,33 @@ export const SCHEDULED_GOAL_NOTES_CONTRACT = JSON.parse(
   ),
 ) as { scheduled_origin_key: string };
 
+export function makeScheduledTask(
+  overrides: Partial<ScheduledTask> = {},
+): ScheduledTask {
+  return {
+    id: "plan",
+    title: "Daily report",
+    prompt: "Prepare the report",
+    assistant_id: null,
+    origin_thread_id: null,
+    thread_id: null,
+    context_mode: "fresh_thread_per_run",
+    schedule_type: "interval",
+    schedule_spec: {},
+    timezone: "UTC",
+    status: "enabled",
+    run_count: 0,
+    next_run_at: "2027-01-03T10:00:00Z",
+    last_run_id: null,
+    last_run_at: null,
+    last_thread_id: null,
+    last_error: null,
+    created_at: "2026-12-01T10:00:00Z",
+    updated_at: "2026-12-01T10:00:00Z",
+    ...overrides,
+  };
+}
+
 /**
  * The same thread with the scheduled launch turned into an ordinary user
  * message, for "behaves like a normal turn" comparisons.

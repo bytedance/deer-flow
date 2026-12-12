@@ -10,14 +10,14 @@ from typing import Annotated, Any, NotRequired, TypedDict
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from langchain_core.messages import AIMessage, AIMessageChunk, AnyMessage, HumanMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, AnyMessage, HumanMessage, ToolMessage
 from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-from langgraph.graph import StateGraph
+from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
-from langgraph.types import Overwrite
+from langgraph.types import Command, Overwrite
 
 from deerflow.agents.thread_state import merge_artifacts, merge_message_writes
 from deerflow.config.run_ownership_config import RunOwnershipConfig
@@ -1687,6 +1687,51 @@ async def test_terminal_cycle_collection_is_coalesced_contextless_and_off_loop(m
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("heartbeat", [False, True])
+@pytest.mark.parametrize("stream_mode", ["values", "updates", "messages-tuple"])
+async def test_successful_run_indexes_unanswered_input_without_storing_question_text(heartbeat, stream_mode):
+    from deerflow.agents.thread_state import ThreadState
+
+    runs = MemoryRunStore()
+    at_terminal_write = []
+
+    class InspectingManager(RunManager):
+        async def set_status_if_not_cancelled(self, run_id, status, **kwargs):
+            if status == RunStatus.success and not at_terminal_write:
+                at_terminal_write.append(copy.deepcopy(await runs.get(run_id)))
+            return await super().set_status_if_not_cancelled(run_id, status, **kwargs)
+
+    def ask(_state):
+        question = ToolMessage(
+            content="Which city?",
+            tool_call_id="ask-1",
+            artifact={"human_input": {"kind": "human_input_request", "question": "Which city?"}},
+        )
+        return Command(update={"messages": [question]}, goto=END)
+
+    checkpointer = InMemorySaver()
+    graph = StateGraph(ThreadState).add_node("ask", ask).add_edge(START, "ask").compile(checkpointer=checkpointer)
+    manager = InspectingManager(store=runs, worker_id="worker-1", run_ownership_config=RunOwnershipConfig(heartbeat_enabled=heartbeat, lease_seconds=30, grace_seconds=10))
+    record = await manager.create("ask", user_id="alice", metadata={"deerflow_pending_input_run": "forged"})
+    assert "deerflow_pending_input_run" not in record.metadata
+    await run_agent(
+        SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock()),
+        manager,
+        record,
+        ctx=RunContext(checkpointer=checkpointer),
+        agent_factory=lambda **_kwargs: graph,
+        graph_input={"messages": [HumanMessage(content="Plan my trip")]},
+        config={"configurable": {"thread_id": record.thread_id}},
+        stream_modes=[stream_mode],
+    )
+    assert record.status == RunStatus.success
+    assert record.human_input_request["question"] == "Which city?"
+    assert at_terminal_write[0]["status"] == "running"
+    assert at_terminal_write[0]["metadata"]["deerflow_pending_input_run"] == record.run_id
+    assert "Which city?" not in str(at_terminal_write[0]["metadata"])
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("fail_checkpoint_inspection", [False, True])
 async def test_run_agent_releases_terminal_runtime_callbacks(caplog, fail_checkpoint_inspection):
     from deerflow.runtime.journal import RunJournal
@@ -1707,7 +1752,8 @@ async def test_run_agent_releases_terminal_runtime_callbacks(caplog, fail_checkp
             captured["config"] = config
             callbacks = config.get("callbacks") or []
             captured["journal"] = next(callback for callback in callbacks if isinstance(callback, RunJournal))
-            yield {"messages": []}
+            messages = [{"type": "tool", "artifact": {"human_input": {"kind": "human_input_request"}}}] if fail_checkpoint_inspection else []
+            yield {"messages": messages}
 
         async def aget_state(self, _config):
             # A real checkpoint failure can retain the worker frame through a
