@@ -39,7 +39,7 @@ async def test_same_owner_atomic_replacement_does_not_fence_its_old_run(store, s
 
 
 @pytest.mark.anyio
-async def test_fast_renewal_exception_retains_deadline_fencing(run_lease_clock):
+async def test_fast_renewal_exception_retains_deadline_fencing(run_lease_clock, monkeypatch):
     from deerflow.runtime.runs.store.memory import MemoryRunStore
 
     store = MemoryRunStore()
@@ -49,18 +49,28 @@ async def test_fast_renewal_exception_retains_deadline_fencing(run_lease_clock):
     record.task = asyncio.create_task(asyncio.Event().wait())
     expiry = datetime.fromisoformat(record.lease_expires_at)
     run_lease_clock.track_loop()
-    # Cross expiry before the next one-second heartbeat can retry.
-    run_lease_clock.current = expiry - timedelta(milliseconds=100)
     store.renew_lease = AsyncMock(side_effect=RuntimeError("unavailable"))
+
+    # Give the failed renewal the full lease. Advancing to expiry also makes
+    # the periodic heartbeat due, so hold its retry until after the assertions.
+    renew_once = manager._renew_leases
+    allow_retry = asyncio.Event()
+
+    async def gated_renewal(*, wait=True):
+        await allow_retry.wait()
+        await renew_once(wait=wait)
+
+    monkeypatch.setattr(manager, "_renew_leases", gated_renewal)
     await manager.start_heartbeat()
     try:
-        await manager._renew_leases()
+        await renew_once()
         assert not record.ownership_lost
         await run_lease_clock.advance_past(expiry)
         store.renew_lease.assert_awaited_once()
         assert await store.claim_for_takeover(record.run_id, grace_seconds=0, error="peer recovery")
         assert record.ownership_lost, "the failed lease check exited and left no deadline decision before the next heartbeat tick"
     finally:
+        allow_retry.set()
         await manager.stop_heartbeat(timeout=1)
         record.task.cancel()
         await asyncio.gather(record.task, return_exceptions=True)
