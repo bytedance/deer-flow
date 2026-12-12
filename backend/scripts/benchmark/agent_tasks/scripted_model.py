@@ -79,6 +79,11 @@ _TRANSPORT_ERRORS: dict[str, type[Exception]] = {"timeout": TimeoutError, "conne
 _FAILED_CALLS: dict[tuple[int, int], int] = {}
 
 
+def _is_int(value: Any) -> bool:
+    # YAML ``true`` is a bool, and a bool is an int to Python.
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def load_script(path: Path) -> list[list[dict[str, Any]]]:
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     turns = data.get("turns") if isinstance(data, dict) else None
@@ -89,9 +94,9 @@ def load_script(path: Path) -> list[list[dict[str, Any]]]:
             if not isinstance(step, dict) or not ({"text", "tool_calls", "block", "raise"} & set(step)):
                 raise ScriptError(f"{path}: every step needs text, tool_calls, block or raise: {step!r}")
             failure = step.get("raise")
-            if isinstance(failure, dict) and not (isinstance(failure.get("status"), int) or failure.get("error") in _TRANSPORT_ERRORS):
+            if isinstance(failure, dict) and not (_is_int(failure.get("status")) or failure.get("error") in _TRANSPORT_ERRORS):
                 raise ScriptError(f"{path}: a raise mapping needs an integer 'status' or 'error' in {sorted(_TRANSPORT_ERRORS)}: {step!r}")
-            if isinstance(failure, dict) and "times" in failure and not (isinstance(failure["times"], int) and failure["times"] >= 1 and {"text", "tool_calls"} & set(step)):
+            if isinstance(failure, dict) and "times" in failure and not (_is_int(failure["times"]) and failure["times"] >= 1 and {"text", "tool_calls"} & set(step)):
                 raise ScriptError(f"{path}: 'times' is a positive integer on a step that also has text or tool_calls: {step!r}")
     return turns
 

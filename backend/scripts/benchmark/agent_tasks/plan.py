@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import tempfile
 from collections.abc import Mapping
@@ -31,8 +32,13 @@ from .spec import ExperimentSpec, TaskSpec, task_grader_digest, task_input_diges
 
 # Descriptor fields that are reported but are not part of the fingerprint.
 BY_TASK_FILE = "by_task.json"
-# Key names of model-block values that must be environment references.
-_SECRET_KEY_PARTS = ("key", "token", "secret", "password")
+# Key-name parts that mark a credential. A string under such a key, or in a
+# list under it, must be a ``$NAME`` reference.
+_SECRET_KEY_PARTS = ("key", "token", "secret", "password", "authorization", "auth", "cookie", "credential", "bearer", "jwt")
+# ``scheme://user:password@host``: a credential inside a URL, under any key.
+_URL_USERINFO = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/?#@\s]*:[^/?#@\s]*@")
+# ``Bearer <token>``, under any key.
+_BEARER = re.compile(r"^\s*bearer\s+\S", re.IGNORECASE)
 
 _UNFINGERPRINTED = frozenset({"build", "requested_model"})
 # List fields whose entries are compared by name.
@@ -44,36 +50,60 @@ class PlanRefused(ValueError):
     """The experiment cannot run as written. The message says why."""
 
 
-def literal_secrets(value: Any, path: str = "") -> list[str]:
-    """Paths of string values under a secret-like key that are not ``$NAME`` references.
+def _secret_key(key: Any) -> bool:
+    return any(part in str(key).lower() for part in _SECRET_KEY_PARTS)
 
-    Only strings are checked: a literal credential is always a string, and
-    numeric fields such as ``max_tokens`` share the key words.
+
+def literal_secrets(value: Any, path: str = "", *, secret: bool = False) -> list[str]:
+    """Paths (with the reason) of values that hold a credential instead of referring to one.
+
+    Refused: a string under a secret-like key, or in a list under one, that is
+    not a ``$NAME`` reference; a URL with user info; a ``Bearer <token>`` value.
+    DeerFlow's config loader resolves a ``$NAME`` only when it is the whole
+    value, so ``Bearer $TOKEN`` and ``https://user:$PASS@host`` reach the
+    provider as written; the variable must hold the whole value. Numbers and
+    booleans pass: ``max_tokens`` shares the key words. The value itself never
+    appears in the result.
     """
     found: list[str] = []
     if isinstance(value, Mapping):
         for key, item in value.items():
-            where = f"{path}.{key}" if path else str(key)
-            if isinstance(item, str) and item and not item.startswith("$") and any(part in str(key).lower() for part in _SECRET_KEY_PARTS):
-                found.append(where)
-            else:
-                found += literal_secrets(item, where)
+            found += literal_secrets(item, f"{path}.{key}" if path else str(key), secret=_secret_key(key))
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            found += literal_secrets(item, f"{path}[{index}]")
+            found += literal_secrets(item, f"{path}[{index}]", secret=secret)
+    elif isinstance(value, str) and value:
+        if _BEARER.match(value):
+            found.append(f"{path} (a bearer token; put the whole header value in a variable)")
+        elif _URL_USERINFO.match(value):
+            found.append(f"{path} (a URL with user info; put the whole URL in a variable)")
+        elif secret and not value.startswith("$"):
+            found.append(path)
     return found
 
 
 def check_credentials(spec: ExperimentSpec, tasks: list[TaskSpec]) -> None:
-    """Refuse literal credentials: ``experiment.json`` and every trial's ``config.yaml`` are written to disk."""
+    """Refuse literal credentials.
+
+    ``experiment.json``, ``arm.json``, ``trial-input.json`` and every trial's
+    ``config.yaml`` are written to disk, so the model block, the merged models,
+    and the config and run context of every arm and task are checked.
+    """
     found = [f"model.{path}" for path in literal_secrets(spec.model)]
     # The models each trial really gets, after the task and arm patches.
     found += [f"tasks.{task_id}.arms.{arm}.models[{index}].{path}" for task_id, arm, index, model in merged_models(spec, tasks) for path in literal_secrets(model)]
-    found += [f"arms.{arm}.config.{path}" for arm, arm_spec in spec.arms.items() for path in literal_secrets(arm_spec.config)]
-    found += [f"tasks.{task.id}.config.{path}" for task in tasks for path in literal_secrets(task.config)]
+    for section in ("config", "context"):
+        found += [f"arms.{arm}.{section}.{path}" for arm, arm_spec in spec.arms.items() for path in literal_secrets(getattr(arm_spec, section))]
+        found += [f"tasks.{task.id}.{section}.{path}" for task in tasks for path in literal_secrets(getattr(task, section))]
     found = list(dict.fromkeys(found))
     if found:
         raise PlanRefused(f"credentials must be environment references such as $OPENAI_API_KEY, not literal values: {', '.join(found)}")
+
+
+def require_new_output(out: Path) -> None:
+    """Refuse an output directory that exists and is not empty, before anything is written."""
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise PlanRefused(f"{out} exists and is not empty; the output directory must be new or empty, so one experiment's files never mix with another's")
 
 
 def check_supported(tasks: list[TaskSpec]) -> None:
@@ -112,11 +142,18 @@ def patch_difference(spec: ExperimentSpec) -> list[str]:
     for section in ("config", "context"):
         left = _leaf_paths(getattr(control, section))
         right = _leaf_paths(getattr(treatment, section))
-        differing += [f"{section}.{path}" if section == "context" else path for path in sorted(set(left) | set(right)) if left.get(path, _MISSING) != right.get(path, _MISSING)]
+        differing += [f"{section}.{path}" if section == "context" else path for path in sorted(set(left) | set(right)) if not _same(left.get(path, _MISSING), right.get(path, _MISSING))]
     return differing
 
 
 _MISSING = object()
+
+
+def _same(left: Any, right: Any) -> bool:
+    """Equal in type and value: ``0`` and ``False``, or ``1`` and ``1.0``, are different settings."""
+    if left is _MISSING or right is _MISSING:
+        return left is right
+    return json.dumps(left, sort_keys=True, default=repr) == json.dumps(right, sort_keys=True, default=repr)
 
 
 def check_lever(spec: ExperimentSpec) -> None:
@@ -227,6 +264,8 @@ def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | 
     fingerprint of its own task.
     """
     started_at = datetime.now(UTC).isoformat()
+    if out is not None:
+        require_new_output(out)
     if not tasks:
         raise PlanRefused("the experiment selects no tasks")
     check_credentials(spec, tasks)

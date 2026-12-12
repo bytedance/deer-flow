@@ -170,6 +170,19 @@ def env_references(value: Any) -> set[str]:
     return set()
 
 
+def trial_model_name(config: Mapping[str, Any], context: Mapping[str, Any]) -> str | None:
+    """The name of the model the lead agent of this trial uses.
+
+    The same rule as the lead agent's: a ``model_name`` (or ``model``) in the
+    run context when the config has that model, else the first model.
+    """
+    names = [str(model.get("name")) for model in config.get("models") or [] if isinstance(model, Mapping)]
+    requested = context.get("model_name") or context.get("model")
+    if requested in names:
+        return str(requested)
+    return names[0] if names else None
+
+
 def model_identity(model: Mapping[str, Any]) -> dict[str, Any]:
     """The non-secret fields of a model block."""
     return {key: model[key] for key in ("name", "use", "model") if key in model}

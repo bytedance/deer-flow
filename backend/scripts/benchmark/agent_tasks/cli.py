@@ -111,3 +111,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        # ``run`` has already ended the running trial and recorded it as interrupted.
+        print("interrupted; the trials that did not run have no record", file=sys.stderr)
+        return 130

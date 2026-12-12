@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -46,7 +47,7 @@ from .bundle import (
     write_json,
     write_jsonl,
 )
-from .config import BACKEND_DIR, env_references, is_scripted, isolated_env, merged_models, prepare_home, trial_budget, trial_config, trial_context
+from .config import BACKEND_DIR, env_references, is_scripted, isolated_env, merged_models, prepare_home, trial_budget, trial_config, trial_context, trial_model_name
 from .scripted_model import SCRIPT_ENV
 from .spec import ROOT, Budget, ExperimentSpec, TaskSpec
 
@@ -72,7 +73,17 @@ POLL_SECONDS = 0.2
 EVIDENCE_WAIT_SECONDS = 30.0
 EVENTS_PAGE = 2000
 ACTIVE_RUN_STATUSES = frozenset({"pending", "running"})
+# How long a later turn may wait for the previous run to finish finalizing.
+# The worker confirms ``run.terminal`` before it seals the evidence and clears
+# the run's finalizing flag, and the Gateway answers 409 to a new run on the
+# thread until then.
+FINALIZING_WAIT_SECONDS = 30.0
 USER_DATA_PARTS = ("uploads", "workspace", "outputs")
+
+
+# The clock of the trial loop; tests replace both with a controlled clock.
+_monotonic = time.monotonic
+_sleep = time.sleep
 
 
 def _now() -> str:
@@ -117,8 +128,9 @@ def run_experiment(
     kill_grace_seconds: float = KILL_GRACE_SECONDS,
 ) -> list[TrialRecord]:
     """Plan, then run every trial one at a time. Returns the trial records in order."""
-    from .plan import BY_TASK_FILE, plan_experiment
+    from .plan import BY_TASK_FILE, plan_experiment, require_new_output
 
+    require_new_output(out)
     # Every model a trial can call, after the task and arm patches, not only spec.model.
     models = merged_models(spec, tasks)
     providers = sorted({f"{model.get('name')!r} ({model.get('use')}) in {task_id}/{arm}" for task_id, arm, _, model in models if not is_scripted(model)})
@@ -132,9 +144,6 @@ def run_experiment(
         if missing:
             raise ValueError(f"the scripted model has no script for: {', '.join(missing)} (looked in {scripts_dir})")
         scripts = {task.id: script_path(task, scripts_dir) for task in tasks}
-    if (out / "trials").exists():
-        raise ValueError(f"{out} already holds trials; choose a new output directory")
-
     plan_experiment(spec, tasks, out=out)
     # Each trial is checked against the assembly of its own task.
     fingerprints = {arm: read_json(arm_dir(out, arm) / BY_TASK_FILE) for arm in spec.arms}
@@ -194,6 +203,8 @@ def run_trial(
     config = trial_config(spec, task, spec.arms[arm], home)
     paths = prepare_home(home, config)
     references = env_references(config)
+    context = trial_context(task, spec.arms[arm])
+    model_name = trial_model_name(config, context) or spec.model["name"]
     budget = trial_budget(spec, task)
     started_at = _now()
     started = time.time()
@@ -206,9 +217,9 @@ def run_trial(
             "rep": rep,
             "order": order,
             "interaction": task.interaction,
-            "model_name": spec.model["name"],
+            "model_name": model_name,
             "budget": budget.model_dump(mode="json"),
-            "context": trial_context(task, spec.arms[arm]),
+            "context": context,
             "turns": task.turns,
             "seed_uploads": [str(path) for path in task.seed_uploads()],
             "planned_fingerprint": planned_fingerprint,
@@ -218,25 +229,37 @@ def run_trial(
     )
     env = isolated_env(paths, references=references, extra={**({SCRIPT_ENV: str(script)} if script else {}), **(extra_env or {})})
     killed = False
+    interrupted: KeyboardInterrupt | None = None
+    returncode: int | None = None
     with (directory / "gateway.log").open("wb") as log:
-        process = subprocess.Popen(_module_command("trial", str(directory)), cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT)
+        process = subprocess.Popen(_module_command("trial", str(directory)), cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT, **_new_process_group())
         try:
-            returncode = process.wait(timeout=budget.wall_seconds + kill_grace_seconds)
-        except subprocess.TimeoutExpired:
-            killed = True
-            process.kill()
-            returncode = process.wait()
+            try:
+                returncode = process.wait(timeout=budget.wall_seconds + kill_grace_seconds)
+            except subprocess.TimeoutExpired:
+                killed = True
+        except KeyboardInterrupt as exc:
+            interrupted = exc
+        finally:
+            # Every exit path ends the whole group, so no Gateway, MCP server
+            # or other grandchild outlives its trial.
+            _end_process_group(process)
+            if returncode is None:
+                returncode = process.wait()
 
     record_path = directory / TRIAL_FILE
-    if record_path.is_file() and not killed:
+    if record_path.is_file() and not killed and interrupted is None:
         try:
             return TrialRecord.model_validate(read_json(record_path))
         except ValueError:
             pass
     progress = read_json(directory / PROGRESS_FILE) if (directory / PROGRESS_FILE).is_file() else {}
     phase: TrialPhase = progress.get("phase", "setup")
-    if killed:
-        status: TrialStatus = "timeout"
+    if interrupted is not None:
+        status: TrialStatus = "harness_error"
+        error = TrialError(phase=progress.get("phase", "run"), type="Interrupted", message="the experiment was interrupted while this trial ran; its process group was ended")
+    elif killed:
+        status = "timeout"
         error = TrialError(phase=phase, type="TrialKilled", message=f"the trial process outlived its wall budget of {budget.wall_seconds}s by {kill_grace_seconds}s and was killed")
     else:
         status = "harness_error"
@@ -252,7 +275,7 @@ def run_trial(
         thread_id=progress.get("thread_id"),
         run_ids=progress.get("run_ids", []),
         interaction=task.interaction,
-        model_name=spec.model["name"],
+        model_name=model_name,
         assembly_fingerprint=None,
         budget=budget,
         started_at=started_at,
@@ -260,7 +283,29 @@ def run_trial(
         wall_seconds=round(time.time() - started, 3),
     )
     write_json(record_path, record)
+    if interrupted is not None:
+        raise interrupted
     return record
+
+
+def _new_process_group() -> dict[str, Any]:
+    """Start the trial in its own process group on POSIX, so the group can be ended as one."""
+    return {"start_new_session": True} if os.name == "posix" else {}
+
+
+def _end_process_group(process: subprocess.Popen) -> None:
+    """Kill the trial process and, on POSIX, every process left in its group.
+
+    Windows has no process groups to signal here, so only the trial process
+    is killed there.
+    """
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    if process.poll() is None:
+        process.kill()
 
 
 # --------------------------------------------------------------------------
@@ -425,9 +470,9 @@ def _wait_terminal(gateway: _Gateway, thread_id: str, run_id: str, deadline: flo
         record = gateway.run(thread_id, run_id)
         if record["status"] not in ACTIVE_RUN_STATUSES:
             return record
-        if time.monotonic() >= deadline:
+        if _monotonic() >= deadline:
             return None
-        time.sleep(POLL_SECONDS)
+        _sleep(POLL_SECONDS)
 
 
 def _wait_terminal_event(gateway: _Gateway, thread_id: str, run_id: str, timeout: float) -> bool:
@@ -437,22 +482,39 @@ def _wait_terminal_event(gateway: _Gateway, thread_id: str, run_id: str, timeout
     run row and before it confirms ``run.delivery`` and ``run.terminal``, so a
     collector that reads on the status alone sees a partial run.
     """
-    deadline = time.monotonic() + timeout
+    deadline = _monotonic() + timeout
     while True:
         if gateway.has_terminal_event(thread_id, run_id):
             return True
-        if time.monotonic() >= deadline:
+        if _monotonic() >= deadline:
             return False
-        time.sleep(POLL_SECONDS)
+        _sleep(POLL_SECONDS)
 
 
 def _copy_user_data(source: Path, target: Path) -> None:
+    """Copy the thread's user data without following symbolic links.
+
+    A link is never copied, and the trial log names each one: following it
+    could copy a host file into the evidence. A link whose target lies inside
+    the user data is skipped too, because the grader reads the files the agent
+    wrote, and a link is not one.
+    """
     if target.exists():
         shutil.rmtree(target)
     target.mkdir(parents=True)
+
+    def skip_links(directory: str, names: list[str]) -> set[str]:
+        links = {name for name in names if os.path.islink(os.path.join(directory, name))}
+        for name in sorted(links):
+            print(f"agent-tasks: skipped symbolic link {os.path.join(directory, name)}", file=sys.stderr, flush=True)
+        return links
+
     for part in USER_DATA_PARTS:
-        if (source / part).is_dir():
-            shutil.copytree(source / part, target / part)
+        if (source / part).is_symlink():
+            skip_links(str(source), [part])
+            (target / part).mkdir()
+        elif (source / part).is_dir():
+            shutil.copytree(source / part, target / part, ignore=skip_links)
         else:
             (target / part).mkdir()
 
@@ -476,17 +538,42 @@ def _cancel_at_deadline(gateway: _Gateway, thread_id: str, run_id: str) -> dict[
         return record
 
 
+def _start_turn(gateway: _Gateway, progress: _Progress, text: str, context: dict[str, Any], *, later: bool) -> str:
+    """Start one turn's run.
+
+    A later turn can find the previous run still finalizing: the worker
+    confirms ``run.terminal`` before it seals the evidence and clears the
+    flag, and the Gateway answers 409 until then. Such a 409 is retried for
+    ``FINALIZING_WAIT_SECONDS``; the first turn has no previous run, so its
+    409 is an error.
+    """
+    deadline = _monotonic() + FINALIZING_WAIT_SECONDS
+    while True:
+        try:
+            return gateway.start_run(progress.thread_id, text, context)
+        except GatewayHTTPError as exc:
+            if not later or exc.status_code != 409 or _monotonic() >= deadline:
+                raise
+            print(f"agent-tasks: the previous run is still finalizing; retrying the next turn ({exc})", file=sys.stderr, flush=True)
+            _sleep(POLL_SECONDS)
+
+
 def _run_turns(gateway: _Gateway, progress: _Progress, inputs: dict[str, Any], deadline: float, wall_seconds: float) -> tuple[TrialStatus, TrialError | None]:
-    """Run the task's turns one after another until one does not end in ``success``.
+    """Run the task's turns one after another until one does not end normally.
+
+    A turn ends normally when its run is ``success`` with no ``stop_reason``.
+    The Gateway commits ``success`` with a stop reason for a guard stop and
+    for an interrupted model stream; a later turn would bury that run, so the
+    loop stops and the grader reads it from the run records.
 
     Every started run must confirm ``run.terminal``: until then its token
     totals and ``run.delivery`` may be missing, so the trial is a harness error
     rather than evidence about the agent.
     """
     for index, text in enumerate(inputs["turns"]):
-        if time.monotonic() >= deadline:
+        if _monotonic() >= deadline:
             return "timeout", TrialError(phase="run", type="WallBudgetExceeded", message=f"the wall budget of {wall_seconds}s ran out before turn {index + 1} started")
-        run_id = gateway.start_run(progress.thread_id, text, inputs["context"])
+        run_id = _start_turn(gateway, progress, text, inputs["context"], later=index > 0)
         progress.run_ids.append(run_id)
         progress.save()
         record = _wait_terminal(gateway, progress.thread_id, run_id, deadline)
@@ -499,8 +586,7 @@ def _run_turns(gateway: _Gateway, progress: _Progress, inputs: dict[str, Any], d
         if cancelled:
             return "timeout", TrialError(phase="run", type="WallBudgetExceeded", message=f"turn {index + 1} was still running after {wall_seconds}s; the run was cancelled")
         assert record is not None
-        if record["status"] != "success":
-            # The grader reads this run's status; a later turn would hide it.
+        if record["status"] != "success" or record.get("stop_reason") is not None:
             break
     return "completed", None
 
@@ -519,18 +605,28 @@ def _assembly_verdict(status: TrialStatus, error: TrialError | None, planned: st
 def _trial_main(directory: Path) -> int:
     inputs = read_json(directory / INPUT_FILE)
     budget = Budget.model_validate(inputs["budget"])
-    deadline = time.monotonic() + max(0.0, budget.wall_seconds - (time.time() - inputs["started_epoch"]))
+    deadline = _monotonic() + max(0.0, budget.wall_seconds - (time.time() - inputs["started_epoch"]))
     progress = _Progress(directory)
     status: TrialStatus = "completed"
     error: TrialError | None = None
     captured = _Captured()
 
     def fail(exc: BaseException) -> None:
+        """Record a harness failure.
+
+        The first harness error stands. A failure after a timeout replaces the
+        timeout, because a budget verdict needs the evidence the failure may
+        have cost; the message keeps the timeout.
+        """
         nonlocal status, error
         traceback.print_exc()
-        if error is None:
-            status = "harness_error"
-            error = TrialError(phase=progress.phase, type=type(exc).__name__, message=str(exc)[:2000])
+        if status == "harness_error":
+            return
+        message = str(exc)[:2000]
+        if status == "timeout" and error is not None:
+            message = f"{message} (after the wall budget was exceeded: {error.message})"
+        status = "harness_error"
+        error = TrialError(phase=progress.phase, type=type(exc).__name__, message=message)
 
     try:
         _inject_fault("setup")
@@ -660,7 +756,7 @@ def _assemble_main(directory: Path) -> int:
         gateway.login()
         thread_id = gateway.create_thread()
         run_id = gateway.start_run(thread_id, inputs["text"], inputs["context"])
-        record = _wait_terminal(gateway, thread_id, run_id, time.monotonic() + inputs["timeout"])
+        record = _wait_terminal(gateway, thread_id, run_id, _monotonic() + inputs["timeout"])
     if record is None:
         raise RuntimeError("the plan run did not stop at assembly in time")
     if len(descriptors) != 1:
