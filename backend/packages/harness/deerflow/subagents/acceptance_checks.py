@@ -152,10 +152,10 @@ def _unittest_test_summary_holds(text: str) -> bool:
 # must not be mistaken for Go's package-level `ok` record above.
 _NODE_TEST_POINT_RE = re.compile(r"^[ \t]*(?:\#[ \t]+Subtest:[^\r\n]*|(?:not )?ok[ \t]+[0-9]+(?:[ \t]+[-#][^\r\n]*|[ \t]*)|[✔✖﹣▶⚠][ \t]+[^\r\n]*)\r?$", re.MULTILINE)
 _ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;:]*m")
-# Pytest prints parameter IDs before the outcome in verbose progress and at
-# the end of a node ID in short reports. Keep the outcome and actual totals.
+# In pytest output a parameter ID can precede a verbose outcome or a short
+# report's optional " - message". Keep the outcome, message and actual totals.
 _PYTEST_PARAMETER_ID_RE = re.compile(
-    r"(\.py::[^\[\r\n]+)\[[^\r\n]*?\](?=[ \t]+(?:PASSED|SKIPPED|FAILED|ERROR|XFAIL|XPASS)\b|[ \t]*\r?$)",
+    r"(\.py::[^\[\r\n]+)\[[^\r\n]*?\](?=[ \t]+(?:PASSED|SKIPPED|FAILED|ERROR|XFAIL|XPASS)\b|[ \t]+-[ \t]|[ \t]*\r?$)",
     re.MULTILINE,
 )
 _NODE_TEST_SUMMARY_RE = re.compile(

@@ -3014,6 +3014,9 @@ class TestTestsPassedLeaf:
             ("test_parser.py::test_parse[1 passed] SKIPPED (optional) [100%]\n1 skipped in 0.01s", (False, False)),
             ("test_parser.py::test_parse[1 failed] PASSED [100%]\n1 passed in 0.01s", (True, True)),
             ("PASSED tests/test_parser.py::TestParser::test_parse[0 passed]\r\n1 passed in 0.01s", (True, True)),
+            ("XFAIL tests/test_parser.py::test_parse[1 failed] - known issue\n1 xfailed in 0.05s", (False, False)),
+            ("XFAIL tests/test_parser.py::test_parse[1 failed] - known issue\n1 passed, 1 xfailed in 0.05s", (True, True)),
+            ("FAILED tests/test_parser.py::test_parse[1 passed] - assert False\n1 failed, 1 passed in 0.05s", (True, False)),
             ("test_parser.py::test_parse[1 passed] FAILED [100%]\n1 failed, 2 passed in 0.01s", (True, False)),
         ],
     )
