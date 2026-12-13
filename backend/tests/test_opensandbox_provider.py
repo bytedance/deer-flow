@@ -1712,6 +1712,27 @@ def test_opensandbox_policy_run_without_sandbox_tool_creates_no_remote(opensandb
     assert {p.name for p in remote.skill_root.iterdir()} == {"public", "custom", "legacy", "integrations"}
 
 
+def test_opensandbox_unrestricted_run_clears_checkpointed_shared_skill_view(monkeypatch):
+    runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
+    middleware = SandboxMiddleware(lazy_init=True)
+    monkeypatch.setattr(middleware, "_prepare_projection_and_shared_view", lambda *_args, **_kwargs: (None, None, None))
+    state = {
+        SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["restricted-skill"],
+        SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: ThreadSkillViewRevision(
+            policy=("restricted-skill",),
+            source_signature="source",
+            view_signature="view",
+        ).to_json(),
+    }
+
+    update = middleware.before_agent(state, runtime)
+
+    assert update == {
+        SHARED_THREAD_SKILL_VIEW_STATE_KEY: None,
+        SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: None,
+    }
+
+
 def test_opensandbox_policy_run_syncs_a_remote_an_upload_holds(opensandbox_skill_view):
     env = opensandbox_skill_view
     env.skill("alpha")
