@@ -49,6 +49,7 @@ from deerflow.uploads.manager import (
     normalize_filename,
     write_upload_file_no_symlink,
 )
+from deerflow.utils.image_format import IMAGE_MIME_TO_EXTENSION, detect_image_mime, match_image_extension
 
 logger = logging.getLogger(__name__)
 PENDING_CLARIFICATION_TTL_SECONDS = 30 * 60
@@ -324,6 +325,15 @@ def _post_link_text(element: dict) -> str:
     label = re.sub(r"[\\\[\]]", lambda match: "\\" + match.group(), label)
     destination = f"<{href}>" if re.search(r"[\s()]", href) else href
     return f"[{label}]({destination})"
+
+
+def _post_mention_text(element: dict) -> str:
+    """Render a post ``at`` element as the ``@_user_N`` key a text message carries; unlike ``user_name`` it has no whitespace, so a leading mention still strips cleanly."""
+    text = element.get("text")
+    if isinstance(text, str) and text:
+        return text
+    user_id = element.get("user_id")
+    return user_id if isinstance(user_id, str) else ""
 
 
 def _post_code_block_text(element: dict) -> str:
@@ -1053,7 +1063,14 @@ class FeishuChannel(Channel):
         effective_user_id = user_id or get_effective_user_id()
         paths = await asyncio.to_thread(get_paths)
 
+        # Feishu reports that a resource is an image but not which format it is,
+        # and ``view_image`` refuses a file whose extension disagrees with its
+        # bytes. Name an image after the format its content declares; a resource
+        # of any other type keeps the name Feishu sent.
         default_ext = "png" if type == "image" else "bin"
+        detected_mime = detect_image_mime(content) if type == "image" else None
+        if detected_mime is not None:
+            default_ext = IMAGE_MIME_TO_EXTENSION[detected_mime][1:]
         key_token = re.sub(r"[^A-Za-z0-9_-]", "", file_key)[-12:] or "attachment"
         fallback_name = f"feishu_{key_token}.{default_ext}"
         raw_filename = getattr(response, "file_name", "") or fallback_name
@@ -1061,6 +1078,12 @@ class FeishuChannel(Channel):
             safe_filename = normalize_filename(raw_filename)
         except (TypeError, ValueError):
             safe_filename = fallback_name
+        if detected_mime is not None:
+            try:
+                # A longest legal name can exceed the limit again once the extension is appended.
+                safe_filename = normalize_filename(match_image_extension(safe_filename, detected_mime))
+            except (TypeError, ValueError):
+                safe_filename = fallback_name
 
         def _persist():
             paths.ensure_thread_dirs(thread_id, user_id=effective_user_id)
@@ -2171,30 +2194,37 @@ class FeishuChannel(Channel):
         if self._connection_repo is None or not code:
             return False
 
-        state = await self._connection_repo.consume_oauth_state(provider="feishu", state=code)
-        if state is None:
-            await self._reply_card(message_id, await self._connect_reply_text("invalid_code"))
-            return True
-
         if not user_id or not chat_id:
-            await self._reply_card(message_id, await self._connect_reply_text("incomplete", owner_user_id=state["owner_user_id"]))
+            await self._reply_card(message_id, await self._connect_reply_text("incomplete"))
             return True
 
-        await self._connection_repo.upsert_connection(
-            owner_user_id=state["owner_user_id"],
-            binding_attempt_id=state.get("attempt_id"),
+        group = chat_type == "group"
+        workspace_name = None
+        if group:
+            # Keep the optional Feishu lookup outside the write transaction.
+            pending = await self._connection_repo.get_pending_binding_metadata(provider="feishu", state=code)
+            if pending is not None and not notification_group_display_name(pending):
+                workspace_name = await self._get_group_name(chat_id)
+
+        confirmation = await self._connection_repo.confirm_binding(
             provider="feishu",
+            state=code,
             external_account_id=user_id,
             workspace_id=chat_id,
-            workspace_name=(notification_group_display_name(state.get("metadata")) or await self._get_group_name(chat_id)) if chat_type == "group" else None,
+            platform_event_id=message_id or None,
+            workspace_name=workspace_name,
+            workspace_name_from_attempt=notification_group_display_name if group else None,
             metadata={
                 "chat_id": chat_id,
                 "message_id": message_id,
                 "chat_type": chat_type,
             },
-            status="connected",
         )
-        await self._reply_card(message_id, await self._connect_reply_text("connected", owner_user_id=state["owner_user_id"]))
+        if confirmation is None:
+            text = await self._connect_reply_text("invalid_code")
+        else:
+            text = await self._connect_reply_text("already_processed" if confirmation.replayed else "connected", owner_user_id=confirmation.owner_user_id)
+        await self._reply_card(message_id, text)
         return True
 
     def _parse_message_event(self, event) -> _ParsedMessage | None:
@@ -2237,16 +2267,24 @@ class FeishuChannel(Channel):
         elif "content" in content and isinstance(content["content"], list):
             # Handle rich-text messages with a top-level "content" list (e.g., topic groups/posts)
             text_paragraphs: list[str] = []
+            title = content.get("title")
+            if isinstance(title, str):
+                title = title.strip()
+                if title:
+                    text_paragraphs.append(title)
             for paragraph in content["content"]:
                 if isinstance(paragraph, list):
                     paragraph_text_parts: list[str] = []
                     for element in paragraph:
                         if isinstance(element, dict):
-                            # Include both normal text and @ mentions
-                            if element.get("tag") in ("text", "at"):
+                            if element.get("tag") == "text":
                                 text_value = element.get("text", "")
                                 if text_value:
                                     paragraph_text_parts.append(text_value)
+                            elif element.get("tag") == "at":
+                                mention_text = _post_mention_text(element)
+                                if mention_text:
+                                    paragraph_text_parts.append(mention_text)
                             elif element.get("tag") == "a":
                                 link_text = _post_link_text(element)
                                 if link_text:

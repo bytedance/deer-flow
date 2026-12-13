@@ -95,19 +95,29 @@ def _stub_channel_service(monkeypatch: pytest.MonkeyPatch):
 # ---------------------------------------------------------------------------
 
 
-def test_ping_event_returns_200(client: TestClient) -> None:
+@pytest.mark.parametrize("valid_signature", [True, False], ids=["accepted", "rejected"])
+def test_ping_diagnostics_keep_the_delivery_id_without_logging_credentials(client: TestClient, caplog, valid_signature: bool) -> None:
     body = json.dumps({"zen": "Practicality beats purity.", "hook": {"id": 42}}).encode()
+    signature = _signature(body, SECRET if valid_signature else "other-fixture-key")
+    caplog.set_level("INFO", logger=github_webhooks.__name__)
     response = client.post(
         "/api/webhooks/github",
         content=body,
         headers={
             "X-GitHub-Event": "ping",
             "X-GitHub-Delivery": DELIVERY_ID,
-            "X-Hub-Signature-256": _signature(body),
+            "X-Hub-Signature-256": signature,
             "Content-Type": "application/json",
+            "Authorization": "Bearer synthetic-header-value",
+            "Cookie": "session=synthetic-cookie-value",
         },
     )
 
+    assert DELIVERY_ID in caplog.text
+    assert all(secret not in caplog.text for secret in (signature, "synthetic-header-value", "synthetic-cookie-value"))
+    if not valid_signature:
+        assert response.status_code == 401
+        return
     assert response.status_code == 200
     payload = response.json()
     # The dispatch key is populated even when no agents match — its value
@@ -292,23 +302,6 @@ def test_malformed_signature_returns_401(client: TestClient) -> None:
             "X-GitHub-Event": "ping",
             "X-GitHub-Delivery": DELIVERY_ID,
             "X-Hub-Signature-256": "not-a-valid-format",
-        },
-    )
-
-    assert response.status_code == 401
-
-
-def test_signature_mismatch_returns_401(client: TestClient) -> None:
-    body = b'{"zen": "x"}'
-    # Sign with a different secret.
-    bad_sig = _signature(body, secret="wrong-secret")
-    response = client.post(
-        "/api/webhooks/github",
-        content=body,
-        headers={
-            "X-GitHub-Event": "ping",
-            "X-GitHub-Delivery": DELIVERY_ID,
-            "X-Hub-Signature-256": bad_sig,
         },
     )
 

@@ -14,6 +14,32 @@ from deerflow.runtime.events.message_identity import message_identity
 from deerflow.runtime.user_context import DEFAULT_USER_ID
 from deerflow.utils.time import coerce_iso
 
+_HIDDEN_BLOCK_OPENING = re.compile(r"<(current_uploads|uploaded_files|slash_skill_activation)>")
+
+
+def _strip_hidden_blocks(text: str) -> str:
+    r"""Remove each ``<name>...</name>`` block the chat UI does not show.
+
+    The result is what ``re.sub(r"<(current_uploads|...)>[\s\S]*?</\1>", "", text)``
+    returns, in linear time. That lazy pattern scans to the end of the text from
+    every opening that is never closed. When one opening of a name has no closing
+    after it, no later opening of that name has one either, so those are skipped.
+    """
+    parts: list[str] = []
+    kept_from = search_from = 0
+    unclosed: set[str] = set()
+    while (opening := _HIDDEN_BLOCK_OPENING.search(text, search_from)) is not None:
+        name = opening.group(1)
+        closing = -1 if name in unclosed else text.find(f"</{name}>", opening.end())
+        if closing < 0:
+            unclosed.add(name)
+            search_from = opening.end()
+            continue
+        parts.append(text[kept_from : opening.start()])
+        kept_from = search_from = closing + len(name) + 3
+    parts.append(text[kept_from:])
+    return "".join(parts)
+
 
 def visible_search_text(row: dict, *, thread_id: str):
     """Use the transcript reader and the chat UI's display-only exclusions."""
@@ -22,7 +48,7 @@ def visible_search_text(row: dict, *, thread_id: str):
         return None
     visible = _visible_text(row, thread_id=thread_id)
     if visible and visible[0] == "user":
-        text = re.sub(r"<(current_uploads|uploaded_files|slash_skill_activation)>[\s\S]*?</\1>", "", visible[1]).strip()
+        text = _strip_hidden_blocks(visible[1]).strip()
         return ("user", text) if text else None
     return visible
 

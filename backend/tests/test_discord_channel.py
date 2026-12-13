@@ -15,18 +15,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.channels.catalog import CHANNEL_DEFINITIONS
 from app.channels.discord import DiscordChannel
-from app.channels.manager import CHANNEL_CAPABILITIES
 from app.channels.message_bus import InboundMessage, InboundMessageType, MessageBus, OutboundMessage, ResolvedAttachment
-from app.channels.service import _CHANNEL_REGISTRY
 
 
 def test_discord_channel_registered() -> None:
-    assert "discord" in _CHANNEL_REGISTRY
-
-
-def test_discord_channel_capabilities() -> None:
-    assert "discord" in CHANNEL_CAPABILITIES
+    assert CHANNEL_DEFINITIONS["discord"].adapter == "app.channels.discord:DiscordChannel"
 
 
 def test_discord_channel_init() -> None:

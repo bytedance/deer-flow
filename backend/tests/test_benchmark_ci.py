@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import tomllib
 from pathlib import Path
 
@@ -33,20 +32,9 @@ def _workflow() -> dict:
     return yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
 
-def _marked_modules() -> set[str]:
-    marked = set()
-    for path in TESTS_DIR.rglob("test_*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in tree.body:
-            if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets):
-                if MARKER in ast.dump(node.value):
-                    marked.add(path.relative_to(TESTS_DIR).as_posix())
-    return marked
-
-
-def test_every_bench_test_module_carries_the_benchmark_marker() -> None:
+def test_every_bench_test_module_carries_the_benchmark_marker(ci_marked_modules: dict[str, set[str]]) -> None:
     bench_modules = {path.relative_to(TESTS_DIR).as_posix() for path in TESTS_DIR.glob("test_bench_*.py")}
-    marked = _marked_modules()
+    marked = ci_marked_modules[MARKER]
 
     assert bench_modules, "no test_bench_*.py modules found"
     assert marked == bench_modules
