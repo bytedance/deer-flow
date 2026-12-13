@@ -46,6 +46,7 @@ class TestSubagentTokenCollector:
         records = collector.snapshot_records()
         assert len(records) == 1
         assert records[0]["caller"] == "subagent:test"
+        assert records[0]["count_call"] == 1
         assert records[0]["input_tokens"] == 100
         assert records[0]["output_tokens"] == 50
         assert records[0]["total_tokens"] == 150
@@ -102,18 +103,26 @@ class TestSubagentTokenCollector:
         records = collector.snapshot_records()
         assert len(records) == 1
 
-    def test_no_usage_no_record(self):
+    def test_missing_usage_counts_once_without_inventing_tokens(self):
         collector = SubagentTokenCollector(caller="subagent:test")
-        collector.on_llm_end(_make_llm_response("Hi", usage=None), run_id=uuid4())
-        records = collector.snapshot_records()
-        assert len(records) == 0
+        run_id = uuid4()
+        response = _make_llm_response(usage=None, response_metadata={"model_name": "worker"})
+        collector.on_llm_end(response, run_id=run_id)
+        collector.on_llm_end(response, run_id=run_id)
+        [record] = collector.snapshot_records()
+        assert record["source_run_id"] == str(run_id)
+        assert record["model_name"] == "worker"
+        assert record["count_call"] == record["usage_missing"] == 1
+        assert record["input_tokens"] == record["output_tokens"] == record["total_tokens"] == 0
 
-    def test_zero_usage_no_record(self):
+    def test_reported_zero_counts_without_marking_usage_missing(self):
         collector = SubagentTokenCollector(caller="subagent:test")
         usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
-        collector.on_llm_end(_make_llm_response("Hi", usage=usage), run_id=uuid4())
-        records = collector.snapshot_records()
-        assert len(records) == 0
+        collector.on_llm_end(_make_llm_response_from_usages([None, usage, None]), run_id=uuid4())
+        [record] = collector.snapshot_records()
+        assert record["count_call"] == 1
+        assert record["total_tokens"] == 0
+        assert not record.get("usage_missing")
 
     def test_skips_empty_generation_and_records_later_usage(self):
         collector = SubagentTokenCollector(caller="subagent:test")
@@ -129,6 +138,7 @@ class TestSubagentTokenCollector:
         records = collector.snapshot_records()
         assert len(records) == 1
         assert records[0]["total_tokens"] == 30
+        assert not records[0].get("usage_missing")
 
     def test_snapshot_returns_copy(self):
         collector = SubagentTokenCollector(caller="subagent:test")
@@ -161,19 +171,19 @@ class TestSubagentTokenCollector:
         assert records[0]["total_tokens"] == 15
         assert records[1]["total_tokens"] == 30
 
-    def test_message_without_usage_metadata_skipped(self):
-        """A response where message has no usage_metadata attribute must be skipped."""
+    def test_late_usage_replaces_a_missing_usage_record(self):
         collector = SubagentTokenCollector(caller="subagent:test")
-
-        msg = MagicMock(spec=[])  # object without usage_metadata
-        gen = MagicMock()
-        gen.message = msg
-        response = MagicMock()
-        response.generations = [[gen]]
-
-        collector.on_llm_end(response, run_id=uuid4())
-        records = collector.snapshot_records()
-        assert len(records) == 0
+        run_id = uuid4()
+        response = _make_llm_response()
+        del response.generations[0][0].message.usage_metadata
+        collector.on_llm_end(response, run_id=run_id)
+        [pending] = collector.snapshot_records()
+        usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+        collector.on_llm_end(_make_llm_response(usage=usage), run_id=run_id)
+        [record] = collector.snapshot_records()
+        assert pending["usage_missing"] == 1
+        assert record["total_tokens"] == 15
+        assert not record.get("usage_missing")
 
     def test_generation_without_message_skipped(self):
         """A generation without a message attribute must be skipped."""
