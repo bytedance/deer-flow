@@ -412,7 +412,11 @@ Before the call, `ContextBudgetMiddleware` compares an approximate token count
 for the request messages, the static system prompt and the bound tool schemas
 with the model entry's `context_window`, less room for the completion and
 provider framing. The system prompt and tool schemas are fixed overhead: they
-are never trimmed, so they come out of the budget before history is trimmed. If the
+are never trimmed, so they come out of the budget before history is trimmed. Each
+tool schema is counted on its own, so one schema that cannot be serialized is left
+out of the estimate without dropping the rest of the catalog. When the fixed
+overhead alone exceeds the budget, the request is passed through unchanged and a
+warning is logged once for that overhead and budget, not on every call. If the
 request is over budget, the middleware edits only the outgoing request copy. It
 keeps the leading system messages and the current user turn, keeps each
 tool-call/tool-result pair together, shortens older tool output first, and then

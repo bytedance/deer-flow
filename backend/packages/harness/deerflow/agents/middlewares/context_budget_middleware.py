@@ -47,6 +47,11 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
         # the bound tool list rarely changes between calls, so the last count is
         # kept with the exact tool objects it was taken from.
         self._tool_tokens_cache: tuple[tuple[Any, ...], int] | None = None
+        # When the system prompt and tool schemas alone exceed the budget, every
+        # model call takes the same pass-through branch. Only the last overhead
+        # reported is kept, as (fixed tokens, budget), so the warning fires once
+        # per overhead rather than once per call.
+        self._reported_fixed_overflow: tuple[int, int] | None = None
 
     @classmethod
     def from_model_config(cls, model_config: Any) -> ContextBudgetMiddleware:
@@ -106,7 +111,12 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
             return request
         message_budget = budget - system_tokens
         if message_budget <= 0:
-            logger.warning(
+            # Whether this branch is taken depends only on the fixed overhead
+            # and the budget, not on history, so one report per pair suffices.
+            signature = (system_tokens, budget)
+            log = logger.debug if signature == self._reported_fixed_overflow else logger.warning
+            self._reported_fixed_overflow = signature
+            log(
                 "Request exceeds the model context window and the system prompt and tool schemas alone fill the budget: tokens=%d budget=%d fixed=%d",
                 total,
                 budget,

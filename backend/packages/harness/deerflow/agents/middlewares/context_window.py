@@ -65,15 +65,20 @@ def tool_schema_tokens(tools: Any) -> int:
 
     Tool definitions travel with every model call and providers count them with
     the prompt, but they are not messages, so trimming history cannot shrink
-    them. Returns 0 when there are no tools or a schema cannot be serialized: a
-    budget estimate must never fail the model call it protects.
+    them. Each tool is counted on its own, so a schema that cannot be
+    serialized is skipped without dropping the rest of the catalog from the
+    estimate; a budget estimate must never fail the model call it protects.
+    Returns 0 when there are no tools or none can be counted.
     """
     if not isinstance(tools, list) or not tools:
         return 0
-    try:
-        return count_tokens_approximately([], tools=tools)
-    except Exception:
-        return 0
+    total = 0
+    for tool in tools:
+        try:
+            total += count_tokens_approximately([], tools=[tool])
+        except Exception:
+            continue
+    return total
 
 
 def message_units(messages: list[Any]) -> list[list[Any]]:
