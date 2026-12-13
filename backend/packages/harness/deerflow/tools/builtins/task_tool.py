@@ -33,7 +33,7 @@ from deerflow.mcp_scope import (
 from deerflow.models.selection import authorize_selected_model
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE, is_host_bash_allowed
-from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY
+from deerflow.sandbox.skill_view import SharedThreadSkillViewSnapshot, resolve_shared_thread_skill_view_snapshot
 from deerflow.subagents import SubagentExecutor, get_available_subagent_names, get_subagent_config
 from deerflow.subagents.acceptance_checks import check_acceptance_criteria_async, render_acceptance_section
 from deerflow.subagents.capacity import SubagentExecutionCapacity, configured_subagent_queue_timeout_seconds
@@ -58,9 +58,11 @@ from deerflow.tools.types import Runtime
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, resolve_trace_id
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.custom_events import aemit_custom_event
+from deerflow.utils.file_io import await_drained, run_file_io
 
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
+    from deerflow.skills.projection import ThreadSkillViewPin
 
 logger = logging.getLogger(__name__)
 
@@ -310,6 +312,83 @@ async def _await_subagent_terminal(execution_id: str, max_polls: int, *, trace_i
         else:
             await asyncio.sleep(_SUBAGENT_POLL_INTERVAL_SECONDS)
         polls += 1
+
+
+def _task_view_pin_ttl_seconds(config: SubagentConfig, capacity: SubagentExecutionCapacity | None) -> float:
+    """Cover queue wait plus execution, like the poller's own budget."""
+    queue_timeout_seconds = getattr(capacity, "queue_timeout_seconds", None)
+    if queue_timeout_seconds is None:
+        queue_timeout_seconds = configured_subagent_queue_timeout_seconds()
+    return float(queue_timeout_seconds + config.timeout_seconds + _POLL_COMPLETION_MARGIN_SECONDS * 2)
+
+
+async def _pin_resumed_shared_skill_view(
+    snapshot: SharedThreadSkillViewSnapshot,
+    *,
+    config: SubagentConfig,
+    thread_id: str,
+    user_id: str,
+    app_config: "AppConfig | None",
+    tool_call_id: str,
+    capacity: SubagentExecutionCapacity | None,
+) -> "ThreadSkillViewPin | None":
+    """Verify and pin a checkpointed view before a resumed task reuses it.
+
+    The pin both checks the revision against the current projection and the
+    provider's copy, and keeps that view from being rebuilt while the
+    subagent runs. Any failure keeps the task on its own isolated view.
+    """
+    from deerflow.subagents.batch_service import pin_parent_sandbox_skill_view
+
+    revision = snapshot.revision
+    if revision is None:
+        return None
+    pin: ThreadSkillViewPin | None = None
+
+    async def reserve() -> None:
+        nonlocal pin
+        pin_app_config = app_config if app_config is not None else await run_assembly(get_app_config)
+        pin = await run_assembly(
+            pin_parent_sandbox_skill_view,
+            {"skills": list(snapshot.skills), "revision": revision.to_json()},
+            item_skills=config.skills,
+            thread_id=thread_id,
+            user_id=user_id,
+            app_config=pin_app_config,
+            owner=f"task:{tool_call_id}:{uuid.uuid4().hex}",
+            holder=f"task {tool_call_id}",
+            ttl_seconds=_task_view_pin_ttl_seconds(config, capacity),
+        )
+
+    try:
+        await await_drained(reserve())
+    except asyncio.CancelledError:
+        # The offloaded write can create a pin after the caller is cancelled.
+        await _release_task_view_pin(pin)
+        raise
+    except Exception:
+        logger.warning("Could not verify the checkpointed skill view of thread %s; the task keeps its own view", thread_id, exc_info=True)
+        return None
+    return pin
+
+
+async def _release_task_view_pin(pin: "ThreadSkillViewPin | None", *, execution_id: str | None = None, result: object | None = None) -> None:
+    if pin is None:
+        return
+    if execution_id is not None:
+        if result is None or result is _STATUS_UNREADABLE:
+            logger.warning("Could not confirm teardown of execution %s; its skill view pin will expire", execution_id)
+            return
+        execution_done = getattr(result, "execution_done_event", None)
+        if isinstance(execution_done, threading.Event) and not execution_done.is_set():
+            from deerflow.subagents.batch_service import defer_parent_skill_view_pin_release
+
+            defer_parent_skill_view_pin_release(execution_id, result, pin, poll_seconds=_SUBAGENT_POLL_INTERVAL_SECONDS, max_wait_seconds=pin.ttl_seconds)
+            return
+    try:
+        await await_drained(run_file_io(pin.release))
+    except Exception:
+        logger.warning("Could not release a task skill view pin; it expires on its own", exc_info=True)
 
 
 def _main_wait_poll_budget(timeout_seconds: int, queue_timeout_seconds: int | None = None) -> int:
@@ -1173,9 +1252,7 @@ async def task_tool(
         # system-channel authority over framework instructions.
         "acceptance_criteria": acceptance_criteria,
     }
-    parent_sandbox_skills = parent_context.get(SHARED_THREAD_SKILL_VIEW_KEY)
-    if isinstance(parent_sandbox_skills, tuple):
-        executor_kwargs["parent_sandbox_skills"] = parent_sandbox_skills
+    explicit_capacity = _explicit_execution_capacity.get()
     approval_runtime = parent_context.get("__tool_approval_runtime")
     if approval_runtime is not None:
         executor_kwargs["approval_runtime"] = approval_runtime.child()
@@ -1202,19 +1279,10 @@ async def task_tool(
         executor_kwargs["app_config"] = resolved_app_config
     if run_extensions is not None:
         executor_kwargs["extensions"] = run_extensions
-    explicit_capacity = _explicit_execution_capacity.get()
     if explicit_capacity is not None:
         executor_kwargs["execution_capacity"] = explicit_capacity
     if input_gate is not None:
         executor_kwargs["input_gate"] = input_gate
-    executor = SubagentExecutor(**executor_kwargs)
-
-    # Keep the provider tool-call ID for stream/message correlation, but use a
-    # server-generated execution ID for process-wide background task control.
-    execution_id = executor.execute_async(prompt, task_id=tool_call_id)
-    if input_control is not None:
-        input_control.bind_execution(tool_call_id, execution_id)
-
     # Poll for task completion in backend (removes need for LLM to poll)
     poll_count = 0
     last_status = None
@@ -1225,10 +1293,69 @@ async def task_tool(
         getattr(explicit_capacity, "queue_timeout_seconds", None),
     )
 
+    view_pin = None
+    try:
+        # Checkpoint continuations skip before_agent. Saved names may outlive
+        # their projection, so reuse requires a verified revision.
+        view_snapshot = resolve_shared_thread_skill_view_snapshot(parent_context, getattr(runtime, "state", None))
+        if view_snapshot is not None:
+            if not view_snapshot.from_checkpoint:
+                executor_kwargs["parent_sandbox_skills"] = view_snapshot.skills
+            elif thread_id is not None:
+                view_pin = await _pin_resumed_shared_skill_view(
+                    view_snapshot,
+                    config=config,
+                    thread_id=str(thread_id),
+                    user_id=user_id,
+                    app_config=resolved_app_config or runtime_app_config,
+                    tool_call_id=tool_call_id,
+                    capacity=explicit_capacity,
+                )
+                if view_pin is not None and not view_pin.is_live():
+                    await _release_task_view_pin(view_pin)
+                    view_pin = None
+                if view_pin is not None:
+                    executor_kwargs["parent_sandbox_skills"] = view_pin.skills
+        executor = SubagentExecutor(**executor_kwargs)
+        # Keep the provider tool-call ID for correlation and use the server's
+        # execution ID for process-wide background task control.
+        execution_id = executor.execute_async(prompt, task_id=tool_call_id)
+    except BaseException:
+        try:
+            await _release_task_view_pin(view_pin)
+        finally:
+            if middleware_recorder is not None:
+                await middleware_recorder.aclose()
+        raise
+
     logger.info(f"[trace={trace_id}] Started background task {tool_call_id} (execution_id={execution_id}, subagent={subagent_type}, timeout={config.timeout_seconds}s, polling_limit={max_poll_count} polls)")
 
-    writer = get_stream_writer()
+    # Keep the teardown fence even if registry cleanup removes the result.
+    pinned_result = _peek_subagent_result(execution_id, trace_id=trace_id) if view_pin is not None else None
+
+    # A pinned view can be rebuilt while the subagent runs: refresh the pin on
+    # the same cadence the durable batch workers use, and stop the child when
+    # the pin is lost so it never keeps running on a view that was revoked.
+    pin_heartbeat: asyncio.Future[None] | None = None
+    if view_pin is not None:
+        from deerflow.subagents.batch_service import _keep_view_pin, _pin_refresh_seconds
+
+        def pin_lost() -> None:
+            logger.warning(f"[trace={trace_id}] Resumed task {tool_call_id} lost its skill view pin; cancelling it")
+            request_cancel_background_task(execution_id)
+
+        pin_heartbeat = asyncio.ensure_future(
+            _keep_view_pin(
+                view_pin,
+                every=_pin_refresh_seconds(view_pin.ttl_seconds / 2),
+                on_lost=pin_lost,
+            )
+        )
+
     try:
+        if input_control is not None:
+            input_control.bind_execution(tool_call_id, execution_id)
+        writer = get_stream_writer()
         # Send Task Started message. This is a real await point (registered
         # handlers run here), so it belongs inside the guarded region: an emit
         # failure must take the same cooperative-cancel + deferred-cleanup
@@ -1519,5 +1646,12 @@ async def task_tool(
             raise asyncio.CancelledError
         raise
     finally:
-        if middleware_recorder is not None:
-            await middleware_recorder.aclose()
+        try:
+            if pin_heartbeat is not None:
+                from deerflow.subagents.batch_service import _stop_pin_heartbeat
+
+                _stop_pin_heartbeat(pin_heartbeat)
+            await _release_task_view_pin(view_pin, execution_id=execution_id, result=pinned_result)
+        finally:
+            if middleware_recorder is not None:
+                await middleware_recorder.aclose()

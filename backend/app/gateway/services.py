@@ -74,7 +74,6 @@ from deerflow.runtime import (
     CheckpointStateAccessor,
     ConflictError,
     DisconnectMode,
-    MemoryStreamBridge,
     RunContext,
     RunIdempotencyKeyMismatch,
     RunIdempotencyUnsupported,
@@ -114,6 +113,7 @@ from deerflow.runtime.secret_context import (
 from deerflow.runtime.stream_modes import normalize_stream_modes
 from deerflow.runtime.user_context import get_current_user, reset_current_user, set_current_user
 from deerflow.sandbox.lease import SANDBOX_SERVER_OWNED_CONTEXT_KEYS
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
 from deerflow.scheduler.runtime import ScheduledLaunchClaim, scheduler_tools_enabled
 from deerflow.scheduler.schedules import validate_timezone
 from deerflow.subagents.status_contract import SUBAGENT_ACCEPTANCE_VERDICT_KEY, SUBAGENT_RECEIPT_VERDICT_KEY, SUBAGENT_STATUS_VALUES, SUBAGENT_STOP_REASON_VALUES, SUBAGENT_TOOL_RECEIPTS_KEY
@@ -664,7 +664,12 @@ def _normalize_input_messages(
 #: would forge the prefix the cache key is derived from.
 #: Older checkpoints can contain loop detection's record of frequency-capped
 #: tools. Reserve its channel for server-owned state.
-SERVER_OWNED_STATE_CHANNELS = frozenset({"sandbox", "thread_data", "viewed_images", "goal_outcome", "applied_run_inputs", LOOP_CAP_STATE_KEY, IMPORTED_HISTORY_CHANNEL, "durable_context_snapshot"})
+#: ``shared_thread_skill_view`` and its revision are written by
+#: ``SandboxMiddleware``; a caller copy could make a restricted subagent reuse
+#: the lead's thread sandbox, or forge the revision that gates that reuse.
+SERVER_OWNED_STATE_CHANNELS = frozenset(
+    {"sandbox", "thread_data", "viewed_images", "goal_outcome", "applied_run_inputs", LOOP_CAP_STATE_KEY, IMPORTED_HISTORY_CHANNEL, "durable_context_snapshot", SHARED_THREAD_SKILL_VIEW_STATE_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY}
+)
 
 #: The ``write_todos`` status contract the todo middleware renders.
 _TODO_STATUSES = frozenset({"pending", "in_progress", "completed", "blocked", "waiting"})
@@ -3759,15 +3764,16 @@ async def sse_consumer(
     ``False``. ``create_or_reject`` sets ``record.idempotency_reused`` on the
     shared cached record and never clears it, so this function must not read
     that flag. Thread-scoped ``/runs/stream`` passes True only for this
-    request's reuse. A valid memory reconnect cursor also requests replay
+    request's reuse. A valid reconnect cursor also requests replay
     explicitly, so it receives a gap if the terminal stream is gone.
     """
     last_event_id = request.headers.get("Last-Event-ID")
-    if await _terminal_record_stream_missing(bridge, record):
-        if emit_gap_on_missing_stream or (isinstance(bridge, MemoryStreamBridge) and bridge.is_replay_cursor(last_event_id)):
+
+    def missing_stream_frame() -> str:
+        if emit_gap_on_missing_stream or bridge.is_replay_cursor(last_event_id):
             # A bare `end` can hide events the client has not seen.
             # Point the client at durable state instead.
-            yield format_sse(
+            return format_sse(
                 "gap",
                 {
                     "code": "stream_replay_gap",
@@ -3778,19 +3784,31 @@ async def sse_consumer(
                     "recovery": "reload_durable_state",
                 },
             )
-            return
-        yield format_sse("end", None)
+        return format_sse("end", None)
+
+    if await _terminal_record_stream_missing(bridge, record):
+        yield missing_stream_frame()
         return
 
     gap_emitted = False
     terminal_emitted = False
     disconnect_observed = False
     expired_heartbeat_seen = False
+    stream_entry_seen = False
     try:
         async for entry in bridge.subscribe(record.run_id, last_event_id=last_event_id):
             if await request.is_disconnected():
                 disconnect_observed = True
                 break
+
+            # Cleanup can delete the stream after the check above but before
+            # the first read. The bridge then idles as if the producer had not
+            # published yet, so recheck once the subscription goes quiet.
+            if entry is HEARTBEAT_SENTINEL and not stream_entry_seen and await _terminal_record_stream_missing(bridge, record):
+                terminal_emitted = True
+                yield missing_stream_frame()
+                return
+            stream_entry_seen = stream_entry_seen or entry is not HEARTBEAT_SENTINEL
 
             if isinstance(entry, StreamGap):
                 gap_emitted = True
