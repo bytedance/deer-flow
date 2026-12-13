@@ -2434,7 +2434,7 @@ async def test_cold_tools_wait_for_successor_after_service_disappears_and_return
     def read_pod(*args):
         assert threading.get_ident() != event_loop_thread
         return SimpleNamespace(
-            metadata=SimpleNamespace(uid=state.pod["container_id"], deletion_timestamp="now" if state.pod["status"] == "Terminating" else None),
+            metadata=SimpleNamespace(uid=state.pod["container_id"], deletion_timestamp="now" if state.pod["status"] == "Terminating" else None, labels={"sandbox-id": sid}),
             spec=SimpleNamespace(containers=[SimpleNamespace(name="sandbox")], init_containers=[]),
             status=SimpleNamespace(
                 phase="Running" if state.pod["status"] == "Terminating" else state.pod["status"],

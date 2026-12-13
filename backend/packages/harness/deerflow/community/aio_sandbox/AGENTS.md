@@ -33,6 +33,8 @@ make test-blocking-io
 
 ## Absence, quarantine and reuse
 
+- **Cold adoption verifies readiness and Service binding.** Probe, then recheck
+  identity before publishing. Binding repair uses UID/resourceVersion conditions.
 - **Only a confirmed absence retires a record.** An accepted DELETE, a discovery
   that returns nothing, a stopped container or a failed probe proves nothing. A
   probe failure raises. The remote proof inspects the Pod, because the status
@@ -93,10 +95,8 @@ make test-blocking-io
   room for pending approvals. A surfaced undecided row is a card the user is
   looking at and survives pruning, and a policy-database failure still returns
   a denial rather than closing the connection.
-- **Discovery and enumeration are read-only**, also when the policy or network
-  mode does not match. Only the provider replaces a sandbox, under the teardown
-  reservation and the cross-instance lease. The sandbox, its sidecar and both
-  networks are destroyed together.
+- **Only the provider replaces runtimes**, under local teardown reservations and
+  the cross-instance lease. Destroy the sandbox, sidecar and both networks together.
 
 ## Shutdown
 

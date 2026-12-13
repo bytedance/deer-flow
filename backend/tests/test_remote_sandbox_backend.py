@@ -1266,6 +1266,36 @@ def test_discovery_defers_unverified_pods(monkeypatch, changes):
         backend.discover("abc123")
 
 
+@pytest.mark.parametrize(
+    "missing, changes, diagnostic",
+    [
+        ("pod_ready", {}, "upgrade the provisioner before the Gateway"),
+        ("service_pod_uid", {}, "upgrade the provisioner before the Gateway"),
+        (None, {"service_pod_uid": None}, "Service binding is unverified"),
+        (None, {"service_pod_uid": "previous"}, "Service binding is unverified"),
+        (None, {"container_id": None}, "Pod identity is unverified"),
+        (None, {"pod_ready": False}, "Pod is not ready"),
+    ],
+)
+def test_discovery_distinguishes_upgrade_binding_and_readiness_diagnostics(monkeypatch, missing, changes, diagnostic):
+    payload = _running_pod(**changes)
+    if missing:
+        del payload[missing]
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: _StubResponse(payload=payload))
+    probe = Mock()
+    monkeypatch.setattr(requests.Session, "get", probe)
+
+    with pytest.raises(SandboxRecoveryDeferredError) as error:
+        RemoteSandboxBackend("http://provisioner:8002").discover("abc123")
+
+    assert diagnostic in str(error.value)
+    if missing:
+        assert missing in str(error.value)
+    else:
+        assert "upgrade" not in str(error.value)
+    probe.assert_not_called()
+
+
 @pytest.mark.parametrize("response", [_StubResponse(status_code=503), _StubResponse(status_code=302), _StubResponse(payload=[]), _StubResponse(json_exc=ValueError("invalid JSON"))])
 def test_discovery_does_not_treat_status_errors_as_absence(monkeypatch, response):
     backend = RemoteSandboxBackend("http://provisioner:8002")

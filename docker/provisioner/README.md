@@ -48,6 +48,12 @@ the K8s client path is also made async or explicitly offloaded.
 
 Host machine with a running Kubernetes cluster (Docker Desktop K8s, OrbStack, minikube, kind, etc.)
 
+The provisioner's Kubernetes identity needs `patch` on Services in the sandbox
+namespace for conditional binding reconciliation. The Helm Role includes this
+permission. Apply the RBAC update first, upgrade the provisioner, then upgrade
+the Gateway. A provisioner rollback that removes the cold-adoption fields makes
+new Gateways defer cold acquisition until the compatible provisioner is restored.
+
 ### Enable Kubernetes in Docker Desktop
 1. Open Docker Desktop settings
 2. Go to "Kubernetes" tab
@@ -90,6 +96,10 @@ Create a new sandbox Pod + Service.
 
 `user_id` is optional for backwards compatibility and defaults to `default`. When `USERDATA_PVC_NAME` is set, the provisioner uses it to isolate PVC-backed user-data directories.
 
+Create responses include the same readiness and binding fields as single-sandbox
+status responses. The idempotent, AlreadyExists and same-name replacement paths
+reconcile the Service annotation against the attested Pod before returning.
+
 When the Gateway mounts that same storage at its DeerFlow home and the PVC
 subpaths align, set `sandbox.thread_data_mounts: true` in the Gateway's
 `config.yaml` to skip redundant upload-time sandbox acquire/sync. Leave the
@@ -126,9 +136,21 @@ Get status and URL of a specific sandbox.
 A Pod with a deletion timestamp reports `Terminating`. For `pod_ready` to be
 true, the Pod must be Running with a true Ready condition and a ready
 `sandbox` container outside a crash loop. The Service must select this
-sandbox and carry the matching `deer-flow/pod-uid` annotation for the
-Gateway to adopt it. A missing binding requires a controlled replacement.
-Do not infer the UID from a reused sandbox name.
+sandbox, match the observed Pod's labels and carry its matching
+`deer-flow/pod-uid` annotation for cold adoption. Single-sandbox GET and POST
+reconcile missing or stale annotations only on managed, non-terminating Services
+whose selector already targets that Pod. The metadata-only patch is conditional
+on the Service UID and resourceVersion; the Pod UID and selector are checked
+before and after the write. Version conflicts get at most three attempts per
+request. A successor requires a fresh request and its own proof. List requests
+only report their observed state and do not reconcile bindings.
+
+A write failure leaves discovery deferred. Check Service patch permissions,
+resource deletion state, management labels and selectors before retrying.
+Uncertainty does not authorize creation or deletion. Pod Ready remains required
+even when the sandbox container alone is ready, including while a broker sidecar
+is starting. The full cold-admission gate does not cover Gateway warm-pool
+reclaim or startup batch adoption.
 
 A 404 can mean the Service has no usable URL or the Pod is gone.
 `GET /api/sandboxes/{sandbox_id}/presence` checks the Pod independently.

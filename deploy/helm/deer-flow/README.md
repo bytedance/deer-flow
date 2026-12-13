@@ -480,8 +480,9 @@ kubectl -n deer-flow exec deploy/deer-flow-provisioner -- curl -s localhost:8002
   user-data mode. Default `ReadWriteOnce`; use `ReadWriteMany` (NFS) on
   multi-node clusters so sandbox Pods on other nodes can mount it.
 - **Provisioner RBAC.** The provisioner gets a ServiceAccount with a namespaced
-  Role (get/list/watch/create/delete on pods + services, patch on pods for the
-  adoption mark a concurrent creator writes) and a narrow ClusterRole
+  Role (get/list/watch/create/delete on pods + services, patch on pods for
+  adoption marks and on services for conditional Pod-binding reconciliation)
+  and a narrow ClusterRole
   (namespace get/create). It uses in-cluster service-account creds — no
   kubeconfig mount. The unused update/pods-exec/events verbs were dropped
   (audited against `docker/provisioner/app.py`).
@@ -553,7 +554,7 @@ per-workload with testing:
   `securityContext`, so this is not required). A cluster enforcing the
   `restricted` Pod Security Admission standard would require this setting.
 - **Provisioner RBAC narrowing.** The Role grants get/list/watch/create/delete
-  on pods and services plus patch on pods in the namespace (update/pods-exec/
+  on pods and services plus patch on pods and services in the namespace (update/pods-exec/
   events were dropped as unused). These verbs still apply to *all* Pods in the
   namespace, not just sandbox Pods — RBAC can't scope by label, so the remaining
   options are a dedicated sandbox namespace or admission control (OPA/Kyverno).

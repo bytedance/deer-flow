@@ -1717,17 +1717,27 @@ time, so parallel tool calls can wait for a slow runtime health check.
 Recovery verifies the runtime's identity and retires a confirmed failure under
 the ownership lease before acquiring a replacement.
 
-For remote AIO, a Gateway that has no local client verifies an existing Pod
-before the first tool call. It checks the Pod UID, Service binding and
-readiness, probes `GET /v1/sandbox`, then confirms the same Pod still serves
-that URL. If the state is uncertain, acquisition returns a retryable error.
-A missing Service permits creation only after the provisioner confirms the
-Pod is absent.
+For remote AIO, a cold acquire that misses the active and warm pools verifies
+an existing Pod before the first tool call. It checks the Pod UID, Service
+binding and readiness, probes `GET /v1/sandbox`, then confirms the same Pod
+still serves that URL. If the state is uncertain, acquisition returns a
+retryable error. A missing Service permits creation only after the provisioner
+confirms the Pod is absent. This cold-admission gate does not extend to warm-pool
+reclaim or startup orphan adoption, which retain their existing liveness policy.
 
-Upgrade the [provisioner](../../docker/provisioner/README.md) before the
-Gateway. Drain and recreate legacy Services without a verified Pod UID
-binding. Missing readiness or binding evidence defers cold adoption even
-when automatic restart is disabled.
+Ensure the provisioner's Kubernetes identity can patch Services, then upgrade
+the [provisioner](../../docker/provisioner/README.md) before the Gateway. The
+single-sandbox status and create endpoints reconcile missing or stale binding
+annotations on managed Services using UID/resourceVersion conditions and Pod
+identity checks. They preserve the selector and runtime. Service-list requests
+remain read-only. Custom selectors, missing management labels or terminating
+resources can require operator reconciliation or controlled draining.
+
+Missing cold-adoption fields report the required provisioner-first upgrade;
+an unverified binding points to Service reconciliation and patch permissions;
+a false readiness value reports the Pod's readiness wait. Missing evidence
+still defers cold adoption when automatic restart is disabled. Retrying never
+turns an uncertain observation into permission to create or delete a Pod.
 
 Set `sandbox.auto_restart` to `false` to skip proactive liveness checks on cached clients.
 Docker network restrictions still apply, and failures reported by an existing

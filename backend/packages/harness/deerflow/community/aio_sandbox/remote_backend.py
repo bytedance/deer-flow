@@ -730,8 +730,13 @@ class RemoteSandboxBackend(SandboxBackend):
         if phase not in ("Running", "Failed", "Succeeded"):
             raise SandboxRecoveryDeferredError(sandbox_id, "the Pod is not running")
         uid = data.get("container_id")
-        if data.get("sandbox_id") != sandbox_id or not isinstance(uid, str) or not uid.strip() or data.get("service_pod_uid") != uid:
-            raise SandboxRecoveryDeferredError(sandbox_id, "cannot verify the Service binding to the Pod UID; check the provisioner version")
+        if data.get("sandbox_id") != sandbox_id or not isinstance(uid, str) or not uid.strip():
+            raise SandboxRecoveryDeferredError(sandbox_id, "Pod identity is unverified; check the provisioner response for this sandbox")
+        missing = [field for field in ("pod_ready", "service_pod_uid") if field not in data]
+        if missing:
+            raise SandboxRecoveryDeferredError(sandbox_id, f"provisioner is missing cold-adoption fields ({', '.join(missing)}); upgrade the provisioner before the Gateway")
+        if data.get("service_pod_uid") != uid:
+            raise SandboxRecoveryDeferredError(sandbox_id, "Service binding is unverified; check provisioner reconciliation, the Service deletion state, managed labels and selector, and Kubernetes Service patch permission")
         url = data.get("sandbox_url")
         if not isinstance(url, str) or not _is_usable_sandbox_url(url):
             raise SandboxRecoveryDeferredError(sandbox_id, "invalid sandbox endpoint")
@@ -744,10 +749,10 @@ class RemoteSandboxBackend(SandboxBackend):
             raise SandboxRecoveryDeferredError(sandbox_id, "expected a sandbox Service origin")
         info = self._sandbox_info(data, sandbox_id)
         if phase in ("Failed", "Succeeded") or data.get("sandbox_crash_looping") is True:
-            # Discovery is read-only. The provider rechecks this observation
+            # Discovery does not replace a runtime. The provider rechecks it
             # under the ownership lease before retiring this specific UID.
             info.pending_recovery = PendingRecovery(SandboxFailureEvidence.SUSPECT)
             info.requires_replacement = True
         elif data.get("pod_ready") is not True or data.get("sandbox_crash_looping") is not False:
-            raise SandboxRecoveryDeferredError(sandbox_id, "Pod readiness is unconfirmed")
+            raise SandboxRecoveryDeferredError(sandbox_id, "Pod is not ready; wait for its sandbox container and Pod readiness conditions")
         return info
