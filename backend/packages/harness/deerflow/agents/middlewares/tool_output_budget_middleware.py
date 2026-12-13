@@ -31,6 +31,7 @@ import os
 import posixpath
 import re
 import shlex
+import stat
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace as dc_replace
@@ -233,7 +234,13 @@ _STORAGE_DIR_FD = os.name == "posix" and {os.open, os.mkdir, os.rename, os.unlin
 # write and search permission suffices, as it does for path-based writes.
 # Elsewhere O_RDONLY also needs read (list) permission on the directory.
 _STORAGE_DIR_FLAGS = (getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-_STORAGE_FILE_READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+# O_NONBLOCK keeps a named pipe at a learnable output name from blocking the
+# open until a writer appears; it does not change reads of a regular file.
+_STORAGE_FILE_READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+
+
+class _NotRegularFile(OSError):
+    """The storage entry is a named pipe, device, socket or directory."""
 
 
 def _refuse_link(path: str) -> None:
@@ -312,13 +319,20 @@ class _StorageDir:
         return lambda name, flags: os.open(name, flags, 0o666, dir_fd=fd)
 
     def open_read(self, name: str) -> BinaryIO:
-        """Open *name* for reading without following a final link."""
+        """Open *name* for reading without following a final link or waiting on a pipe.
+
+        Raises ``_NotRegularFile`` for anything but a regular file, checked on
+        the opened descriptor so the check and the read see the same entry.
+        """
         if self.fd is None:
             filepath = os.path.join(self.path, name)
             _refuse_link(filepath)
-            return open(filepath, "rb")
-        fd = os.open(name, _STORAGE_FILE_READ_FLAGS, dir_fd=self.fd)
+            fd = os.open(filepath, _STORAGE_FILE_READ_FLAGS)
+        else:
+            fd = os.open(name, _STORAGE_FILE_READ_FLAGS, dir_fd=self.fd)
         try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise _NotRegularFile(errno.EINVAL, "Not a regular file", name)
             return os.fdopen(fd, "rb")
         except BaseException:
             os.close(fd)
@@ -1161,6 +1175,9 @@ def _restore_tool_output_blobs(messages: list[Any], *, outputs_path: str) -> Non
                             continue
                 except FileNotFoundError:
                     pass
+                except _NotRegularFile:
+                    # A planted pipe or device is replaced like wrong bytes.
+                    local_mismatch = True
                 except OSError:
                     logger.warning("Failed to inspect local externalized tool output", exc_info=True)
 

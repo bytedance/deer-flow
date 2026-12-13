@@ -58,6 +58,9 @@ outputs directory with write and search permission but no read permission
   restored write and mismatch cleanup, so a link swapped in while the blob is
   read redirects none of them. A refused directory skips recovery. A link at
   the output file itself is never read; the restored file replaces the link.
+  The output name is learnable, so the file is opened with `O_NONBLOCK` and
+  read only if it is a regular file. A named pipe planted there does not
+  block recovery; it is replaced like a file with the wrong bytes.
 
 Windows has no `dir_fd` support. It refuses links and junctions by path at each
 level before creating or using anything below it, which leaves a check-to-use

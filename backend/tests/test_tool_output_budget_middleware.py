@@ -2078,6 +2078,58 @@ class TestToolOutputBlobRestore:
             assert not restored.is_symlink()
             assert restored.read_bytes() == data
 
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes required")
+    @pytest.mark.parametrize("data", [b"restored output", b""], ids=["output", "empty-output"])
+    @pytest.mark.parametrize("store", ["succeeds", "disabled"])
+    @pytest.mark.parametrize("dir_fd", [True, False], ids=["dir-fd", "path-fallback"])
+    def test_restore_replaces_a_planted_fifo_without_waiting_on_it(self, monkeypatch, tmp_path, dir_fd, store, data):
+        """The output name is learnable; a named pipe there must not block recovery.
+
+        An empty pipe reads like an empty output, so only the file type keeps
+        it from being taken as the restored result.
+        """
+        import threading
+
+        from deerflow.agents.middlewares import tool_output_budget_middleware as mod
+
+        if not dir_fd:
+            monkeypatch.setattr(mod, "_STORAGE_DIR_FD", False)
+        storage = tmp_path / ".tool-results"
+        storage.mkdir()
+        planted = storage / "remote_executor-tc-1.txt"
+        os.mkfifo(planted)
+        request, _ = self._request(tmp_path, data)
+
+        class SharedStore:
+            def get_bytes(self, requested: BlobRef) -> bytes:
+                return data
+
+        monkeypatch.setattr(mod, "get_blob_store_if_enabled", lambda: SharedStore() if store == "succeeds" else None)
+        outcome: list[BaseException | None] = []
+
+        def recover() -> None:
+            try:
+                ToolOutputBudgetMiddleware().wrap_model_call(request, lambda prepared: [])
+                outcome.append(None)
+            except BaseException as exc:
+                outcome.append(exc)
+
+        worker = threading.Thread(target=recover, daemon=True)
+        worker.start()
+        worker.join(10)
+        if worker.is_alive():
+            # Open the write end so the blocked reader returns and the thread ends.
+            with contextlib.suppress(OSError):
+                os.close(os.open(planted, os.O_WRONLY | os.O_NONBLOCK))
+            worker.join(5)
+            pytest.fail("recovery blocked opening a named pipe at the output name")
+        assert outcome == [None]
+        if store == "succeeds":
+            assert planted.is_file() and planted.read_bytes() == data
+        else:
+            # Without a blob store the pipe is discarded as a mismatched output.
+            assert not os.path.lexists(planted)
+
     @_needs_search_only_dir_handle
     def test_restore_into_outputs_dir_without_list_permission(self, monkeypatch, tmp_path):
         from deerflow.agents.middlewares import tool_output_budget_middleware as mod
