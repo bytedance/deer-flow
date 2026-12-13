@@ -277,6 +277,7 @@ def ci_marked_modules() -> dict[str, set[str]]:
             continue
         for node in ast.parse(source, filename=str(path)).body:
             if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets):
+                # Check only the pytestmark value so marker names in unrelated strings don't count.
                 value = ast.dump(node.value)
                 for marker, modules in marked.items():
                     if marker in value:
