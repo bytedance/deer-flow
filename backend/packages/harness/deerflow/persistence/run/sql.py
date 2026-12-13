@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from deerflow.persistence.run.model import CompletedRunSnapshotRow, RunChangeClockRow, RunRow
 from deerflow.runtime.run_origin import origin_kind_of
 from deerflow.runtime.runs.store.base import (
+    SETTLED_TOKEN_RUN_STATUSES,
     LeaseRenewal,
     RunIdempotencyConflict,
     RunStore,
@@ -276,7 +277,7 @@ class RunRepository(RunStore):
                     RunRow.owner_worker_id == owner_worker_id,
                     or_(RunRow.lease_expires_at.is_(None), RunRow.lease_expires_at > datetime.now(UTC)),
                     RunRow.evidence_retention_revision == receipt.retention_revision,
-                    RunRow.status.in_(("success", "error", "timeout", "interrupted", "waiting_for_input")),
+                    RunRow.status.in_(SETTLED_TOKEN_RUN_STATUSES),
                     RunRow.evidence_seal_state == "pending",
                 )
                 .values(evidence_seal_state="sealed", evidence_revision=uuid4().hex, evidence_upper_seq=receipt.upper_event_seq, evidence_event_count=receipt.event_count, change_seq=change_seq)
@@ -793,7 +794,7 @@ class RunRepository(RunStore):
         their own columns and are therefore unaffected by the JSON column being
         empty.
         """
-        statuses = ("success", "error", "running") if include_active else ("success", "error")
+        statuses = (*SETTLED_TOKEN_RUN_STATUSES, "running") if include_active else SETTLED_TOKEN_RUN_STATUSES
         _completed = RunRow.status.in_(statuses)
         _thread = RunRow.thread_id == thread_id
         _run_operation = RunRow.operation_kind == "run"
@@ -1082,7 +1083,7 @@ class RunRepository(RunStore):
         cutoff = datetime.now(UTC) - timedelta(seconds=grace_seconds)
         predicates = (
             RunRow.operation_kind == "run",
-            RunRow.status.in_(("success", "error", "timeout", "interrupted", "waiting_for_input")),
+            RunRow.status.in_(SETTLED_TOKEN_RUN_STATUSES),
             RunRow.evidence_seal_state == "pending",
             RunRow.created_at <= before_dt,
             _lease_expired_or_null(RunRow.lease_expires_at, cutoff),

@@ -13,6 +13,7 @@ import pytest
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 MAKE = shutil.which("make")
+SHARD_GROUPS = range(1, 9)
 pytestmark = pytest.mark.skipif(MAKE is None or os.name == "nt", reason="requires POSIX make")
 
 
@@ -39,7 +40,8 @@ if group == '0':
     sys.exit(0)
 if os.environ.get('EXPECT_PARALLEL') == '1':
     deadline = time.monotonic() + 10
-    while not all(Path(f'{other}.started').exists() for other in range(1, 5)):
+    splits = int(args[args.index('--splits') + 1])
+    while not all(Path(f'{other}.started').exists() for other in range(1, splits + 1)):
         if time.monotonic() > deadline:
             sys.exit('workers did not start concurrently')
         time.sleep(0.01)
@@ -71,35 +73,35 @@ def run_make(project: Path, *args: str, fail_group: str = "", parallel: bool = T
 
 
 @pytest.mark.parametrize("fail_group", ["", "1"])
-def test_make_test_runs_all_six_shards_and_reports_any_failure(test_project: Path, fail_group: str, monkeypatch) -> None:
+def test_make_test_runs_all_shards_and_reports_any_failure(test_project: Path, fail_group: str, monkeypatch) -> None:
     monkeypatch.setenv("TEST_JOBS", "2")
     result = run_make(test_project, "test", fail_group=fail_group)
 
     assert (result.returncode == 0) == (not fail_group), result.stdout + result.stderr
-    assert {path.stem for path in test_project.glob("*.finished")} == {"1", "2", "3", "4", "5", "6"}
-    for group in range(1, 7):
+    assert {path.stem for path in test_project.glob("*.finished")} == {str(group) for group in SHARD_GROUPS}
+    for group in SHARD_GROUPS:
         args = json.loads((test_project / f"{group}.started").read_text(encoding="utf-8"))
         assert args[:3] == ["run", "pytest", "-m"]
         assert args[args.index("-m") + 1] == "not live and not bundled_extension and not benchmark"
         assert "--ignore=tests/blocking_io" in args
-        assert args[args.index("--splits") + 1] == "6"
+        assert args[args.index("--splits") + 1] == str(len(SHARD_GROUPS))
         assert args[args.index("--group") + 1] == str(group)
         assert args[args.index("--splitting-algorithm") + 1] == "least_duration"
         assert "--store-durations" not in args
 
 
 def test_ci_can_still_run_one_shard(test_project: Path) -> None:
-    result = run_make(test_project, "test-shard", "SPLITS=6", "GROUP=2", parallel=False)
+    result = run_make(test_project, "test-shard", "SPLITS=8", "GROUP=8", parallel=False)
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert {path.stem for path in test_project.glob("*.finished")} == {"2"}
+    assert {path.stem for path in test_project.glob("*.finished")} == {"8"}
 
 
 def test_make_test_can_limit_concurrency(test_project: Path) -> None:
     result = run_make(test_project, "test", "TEST_JOBS=1", parallel=False)
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert {path.stem for path in test_project.glob("*.finished")} == {"1", "2", "3", "4", "5", "6"}
+    assert {path.stem for path in test_project.glob("*.finished")} == {str(group) for group in SHARD_GROUPS}
 
 
 def test_make_test_reports_missing_durations(test_project: Path) -> None:

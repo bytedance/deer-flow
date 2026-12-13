@@ -73,7 +73,18 @@ socket overlay is enabled. This grants the gateway host root-equivalent Docker
 access; see the [sandbox security notes](../../backend/docs/CONFIGURATION.md#sandbox-isolation-and-the-docker-socket-dood).
 A nonempty URL selects provisioner mode without that overlay. Quoted `"null"`
 and `"~"` are nonempty strings, not YAML nulls; mode detection does not validate
-URLs. The default local provider never enables the socket overlay.
+URLs. The default local provider never enables the socket overlay. If
+`sandbox.provisioner_api_key` is set to a non-blank value while
+`sandbox.provisioner_url` is empty, `AioSandboxProvider` logs a warning when the
+provider is first built and uses local container sandboxes. Local sandboxes need
+a Docker or Apple Container runtime, so a Kubernetes gateway without one fails
+when the provider is built in a restricted network mode, or on the first sandbox
+request in open mode. The provider is built lazily on the first sandbox-backed
+path (or during startup when Redis-cluster ownership is configured), once per
+gateway process, and the readiness target is captured at startup. Remove
+`sandbox.provisioner_api_key` if local mode is intended; otherwise check the
+spelling of `provisioner_url`, then restart the Gateway after correcting it. For
+Docker Compose, rerun the launcher as well so it applies provisioner mode.
 
 Local AIO sandbox port allocation stops at TCP port 65535. If the remaining
 ports from the configured starting port are occupied, allocation reports
@@ -247,6 +258,15 @@ set the corresponding environment variables on the provisioner container.
 The provisioner checks at startup that each value is a nonnegative Kubernetes
 quantity and each request is at most its limit. The separate Helm value
 `provisioner.resources` sizes the provisioner container itself.
+
+Provisioner-created sandbox Pods also set `automountServiceAccountToken: false`
+and `enableServiceLinks: false`. They receive no ServiceAccount token and no
+same-namespace Service environment variables, except that the `kubernetes` master
+Service in the `default` namespace is always linked, so `KUBERNETES_SERVICE_HOST`
+and `KUBERNETES_SERVICE_PORT` remain. DNS resolution and network reachability are
+unchanged. This applies to newly created Pods only, and only after the
+provisioner is upgraded, so upgrade the provisioner and recreate an existing
+sandbox to pick up the change.
 
 ## Redis Cluster for shared sandbox ownership
 

@@ -745,18 +745,20 @@ class TestRedactTextSharedSeam:
 
 
 class _StateRequest:
-    """Duck-typed ModelRequest carrying .state, .messages, .runtime and .override()."""
+    """Duck-typed ModelRequest carrying .state, .messages, .runtime, .tools and .override()."""
 
     def __init__(self, state, messages):
         self.state = state
         self.messages = list(messages)
         self.runtime = None
+        self.tools = []
 
     def override(self, **kwargs):
         copy = object.__new__(type(self))
         copy.state = kwargs.get("state", self.state)
         copy.messages = kwargs.get("messages", self.messages)
         copy.runtime = kwargs.get("runtime", self.runtime)
+        copy.tools = kwargs.get("tools", self.tools)
         return copy
 
 

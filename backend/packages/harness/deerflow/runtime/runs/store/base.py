@@ -17,6 +17,14 @@ from typing import Any
 
 from deerflow.utils.time import coerce_iso
 
+SETTLED_TOKEN_RUN_STATUSES: tuple[str, ...] = (
+    "success",
+    "error",
+    "interrupted",
+    "timeout",
+    "waiting_for_input",
+)
+
 
 @dataclass(frozen=True)
 class EditReplayVisibility:
@@ -385,7 +393,12 @@ class RunStore(abc.ABC):
 
     @abc.abstractmethod
     async def aggregate_tokens_by_thread(self, thread_id: str, *, include_active: bool = False, user_id: str | None = None) -> dict[str, Any]:
-        """Aggregate token usage for completed runs in a thread.
+        """Aggregate token usage for settled runs in a thread.
+
+        Settled statuses (``success``, ``error``, ``interrupted``, ``timeout``,
+        ``waiting_for_input``) are always included; ``include_active=True``
+        additionally includes ``running`` progress snapshots (``pending`` runs
+        are excluded).
 
         Returns a dict with keys: total_tokens, total_input_tokens,
         total_output_tokens, total_runs, by_model (model_name → {tokens, runs}),
