@@ -42,6 +42,7 @@ import { indexToolResults } from "@/core/messages/tool-result";
 import { formatTokenCount } from "@/core/messages/usage";
 import type { TokenDebugStep } from "@/core/messages/usage-model";
 import {
+  backgroundTaskReceiptOf,
   extractContentFromMessage,
   extractReasoningContentFromMessage,
   extractTextFromMessage,
@@ -105,6 +106,7 @@ interface MessageGroupProps {
   threadId?: string;
   toolArtifacts?: ArtifactEntry[];
   awaitingApproval?: boolean;
+  sidecarSurface?: boolean;
 }
 
 function MessageGroupComponent({
@@ -118,6 +120,7 @@ function MessageGroupComponent({
   threadId,
   toolArtifacts,
   awaitingApproval = false,
+  sidecarSurface = false,
 }: MessageGroupProps) {
   const { t } = useI18n();
   const markdownComponents = useMemo(
@@ -334,6 +337,7 @@ function MessageGroupComponent({
         isLast={options?.isLast}
         isLoading={isLoading}
         deferBrowserPreview={deferBrowserPreviews}
+        sidecarSurface={sidecarSurface}
         showDetails={showTokenDebugSummaries}
         tokenDebugStep={
           debugStep && !debugStep.sharedAttribution ? debugStep : undefined
@@ -391,7 +395,7 @@ function MessageGroupComponent({
       ? debugStepByMessageId.get(lastReasoningStep.messageId)
       : undefined;
 
-  const processingPanel = (
+  const processingPanel = steps.length > 0 && (
     <ChainOfThought
       className={cn("w-full gap-2 rounded-lg border p-0.5", className)}
       open={true}
@@ -547,6 +551,14 @@ function MessageGroupComponent({
     </ChainOfThought>
   );
 
+  if (
+    !awaitingApproval &&
+    !processingPanel &&
+    clarificationTextSteps.length === 0
+  ) {
+    return null;
+  }
+
   return (
     <>
       {awaitingApproval ? (
@@ -591,6 +603,7 @@ function areMessageGroupPropsEqual(
     previous.durationSeconds === next.durationSeconds &&
     Boolean(previous.isLoading) === Boolean(next.isLoading) &&
     Boolean(previous.awaitingApproval) === Boolean(next.awaitingApproval) &&
+    Boolean(previous.sidecarSurface) === Boolean(next.sidecarSurface) &&
     Boolean(previous.deferBrowserPreviews) ===
       Boolean(next.deferBrowserPreviews) &&
     Boolean(previous.showTokenDebugSummaries) ===
@@ -788,6 +801,7 @@ function ToolCall({
   isLast = false,
   isLoading = false,
   deferBrowserPreview = false,
+  sidecarSurface = false,
   tokenDebugStep,
   showDetails = false,
   resultMessage,
@@ -803,6 +817,7 @@ function ToolCall({
   isLast?: boolean;
   isLoading?: boolean;
   deferBrowserPreview?: boolean;
+  sidecarSurface?: boolean;
   tokenDebugStep?: TokenDebugStep;
   showDetails?: boolean;
   resultMessage?: Extract<Message, { type: "tool" }>;
@@ -850,6 +865,7 @@ function ToolCall({
       })
     : null;
   const autoOpenArtifactUrl =
+    !sidecarSurface &&
     isLoading &&
     isLast &&
     autoOpen &&
@@ -1414,6 +1430,12 @@ function convertToSteps(
           const occurrence = `${messageIndex}:${toolCallId}`;
           const toolCallResult = toolCallResults.get(occurrence);
           step.resultMessage = resultMessages.get(occurrence);
+          if (
+            step.resultMessage &&
+            backgroundTaskReceiptOf(step.resultMessage)
+          ) {
+            continue;
+          }
           // Generic details preserve received text; specialized tools retain their parsing.
           if (toolCallResult && getToolCallKind(tool_call.name) !== "generic") {
             try {
