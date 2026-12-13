@@ -348,8 +348,11 @@ variable names for one value are no lever.
 - A token total cannot be shown to be complete: a subagent or middleware call
   without usage is invisible in the run record the Gateway serves over HTTP.
 - The provider-failure triage is tested on failures the scripted model raises
-  through the real Gateway. The live runs so far, 20 trials on one provider,
-  met no provider failure, so no real provider's error has passed through it.
+  through the real Gateway. The live runs so far, 40 trials on one provider
+  and one model, met no provider failure, so no real provider's error has
+  passed through it. The provider's prompt cache was cold only for the very
+  first of those trials, before the table of cache hits by position existed,
+  so that table has not yet shown a cold first arm.
 - A config must not reference a variable named like one of the runner's own
   control variables (`AGENT_TASKS_*`): the trial process would read the host's
   value as an instruction to the runner.
