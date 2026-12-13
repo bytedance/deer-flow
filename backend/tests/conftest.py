@@ -259,3 +259,26 @@ def _auto_user_context(request):
         yield
     finally:
         reset_current_user(token)
+
+
+@pytest.fixture(scope="session")
+def ci_marked_modules() -> dict[str, set[str]]:
+    """Discover both CI selections in one pass per pytest session."""
+    import ast
+    import unicodedata
+
+    tests_dir = Path(__file__).resolve().parent
+    marked = {"benchmark": set(), "bundled_extension": set()}
+    for path in tests_dir.rglob("test_*.py"):
+        source = path.read_text(encoding="utf-8")
+        # CI can run the checks in separate processes. Skip parsing non-candidates
+        # in each one, accounting for Python's NFKC normalization of identifiers.
+        if "pytestmark" not in unicodedata.normalize("NFKC", source):
+            continue
+        for node in ast.parse(source, filename=str(path)).body:
+            if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets):
+                value = ast.dump(node.value)
+                for marker, modules in marked.items():
+                    if marker in value:
+                        modules.add(path.relative_to(tests_dir).as_posix())
+    return marked
