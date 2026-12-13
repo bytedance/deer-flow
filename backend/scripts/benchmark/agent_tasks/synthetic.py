@@ -410,6 +410,11 @@ def fallback_state(
     }
 
 
+def retry_warning(detail: str, *, attempts: int = 3) -> str:
+    """A gateway.log line from an interrupted retry (round 5 r11.py, including the empty response)."""
+    return f"2026-12-13 05:59:19 - deerflow.agents.middlewares.llm_error_handling_middleware - WARNING - Transient LLM error on attempt 1/{attempts}; retrying in 30000ms: {detail}\n"
+
+
 def cancelled_events(prompt: str) -> list[dict[str, Any]]:
     """A run cancelled at the wall budget. Pair it with ``run_record(events, status="interrupted")``."""
     log = EventLog()
@@ -500,6 +505,7 @@ def write_trial(
     exit_code: int | None = 0,
     redacted_files: list[str] | None = None,
     seal: bool | None = None,
+    gateway_log: str = "",
 ) -> Path:
     """Write one trial directory and return it.
 
@@ -561,7 +567,7 @@ def write_trial(
     if state is not None:
         write_json(directory / STATE_FILE, state)
     write_json(directory / USER_DATA_MANIFEST_FILE, user_data_manifest(target))
-    (directory / GATEWAY_LOG_FILE).write_text("", encoding="utf-8")
+    (directory / GATEWAY_LOG_FILE).write_text(gateway_log, encoding="utf-8", newline="\n")
     if seal:
         seal_trial(out, directory)
     return directory

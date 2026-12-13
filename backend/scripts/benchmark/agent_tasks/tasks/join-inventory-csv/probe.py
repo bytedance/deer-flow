@@ -5,22 +5,16 @@ from __future__ import annotations
 import csv
 import io
 import json
-import math
+import re
+from decimal import Decimal
 from typing import Any
 
 from scripts.benchmark.agent_tasks.bundle import ProbeContext
+from scripts.benchmark.agent_tasks.checks import read_output
 
 
-def _parse_number(raw: str) -> float | None:
-    try:
-        val = float(raw.strip())
-    except (ValueError, OverflowError):
-        return None
-    return val if math.isfinite(val) else None
-
-
-def _num_equal(actual: float | None, expected: float) -> bool:
-    return actual is not None and math.isclose(actual, expected, rel_tol=0.0, abs_tol=1e-9)
+def _matches_number(raw: str, expected: int) -> bool:
+    return re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw) is not None and Decimal(raw) == expected
 
 
 def check_inventory(ctx: ProbeContext) -> dict[str, Any]:
@@ -51,8 +45,8 @@ def check_inventory(ctx: ProbeContext) -> dict[str, Any]:
         }
 
     try:
-        text = output_path.read_text(encoding="utf-8")
-    except UnicodeDecodeError as exc:
+        text = read_output(output_path, encoding="utf-8-sig")
+    except ValueError as exc:
         return {
             "passed": False,
             "fields": {
@@ -66,7 +60,7 @@ def check_inventory(ctx: ProbeContext) -> dict[str, Any]:
                 "wrong_rows": {},
                 "sorted": False,
             },
-            "detail": f"could not decode CSV as UTF-8: {exc}",
+            "detail": f"invalid CSV: {exc}",
         }
 
     try:
@@ -134,7 +128,7 @@ def check_inventory(ctx: ProbeContext) -> dict[str, Any]:
         if len(row) != len(expected_header):
             malformed_rows.append(index)
             continue
-        sku, name, qty_raw, val_raw = (cell.strip() for cell in row)
+        sku, name, qty_raw, val_raw = row
         skus.append(sku)
         if sku in seen_skus:
             if sku not in duplicate_skus:
@@ -145,14 +139,12 @@ def check_inventory(ctx: ProbeContext) -> dict[str, Any]:
         exp = expected_by_sku.get(sku)
         if exp is None:
             continue
-        qty = _parse_number(qty_raw)
-        val = _parse_number(val_raw)
         diffs: dict[str, Any] = {}
         if name != exp["name"]:
             diffs["name"] = {"actual": name, "expected": exp["name"]}
-        if not _num_equal(qty, float(exp["total_qty"])):
+        if not _matches_number(qty_raw, exp["total_qty"]):
             diffs["total_qty"] = {"actual": qty_raw, "expected": exp["total_qty"]}
-        if not _num_equal(val, float(exp["stock_value"])):
+        if not _matches_number(val_raw, exp["stock_value"]):
             diffs["stock_value"] = {"actual": val_raw, "expected": exp["stock_value"]}
         if diffs:
             wrong_rows[sku] = diffs

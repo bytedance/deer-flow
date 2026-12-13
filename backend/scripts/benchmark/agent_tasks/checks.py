@@ -21,6 +21,7 @@ import types
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from . import synthetic
@@ -30,6 +31,7 @@ from .bundle import (
     RUNS_FILE,
     STATE_FILE,
     TRIAL_FILE,
+    USER_DATA_DIR,
     USER_DATA_MANIFEST_FILE,
     VIRTUAL_USER_DATA,
     CheckResult,
@@ -41,15 +43,18 @@ from .bundle import (
     TrialRecord,
     _dumps,
     iter_trials,
+    load_staged_task,
     read_experiment,
     read_json,
     read_jsonl,
+    seal_digest,
     user_data_manifest,
     user_data_path,
+    verify_seal,
     write_jsonl,
 )
-from .metrics import extract_metrics_from_data
-from .spec import TASKS_DIR, CheckSpec, TaskSpec, is_task_id, load_task, task_grader_digest, task_input_digest
+from .metrics import extract_metrics_from_data, valid_cache_read
+from .spec import TASKS_DIR, CheckSpec, TaskSpec, is_task_id, load_task, seed_name_problems, stage_task, task_grader_digest, task_input_digest
 from .triage import check_blocked, triage_trial
 
 _ALLOWED_PARAMS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
@@ -85,19 +90,40 @@ def _unique_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, value in pairs:
         if key in obj:
-            raise _StrictJSONError(f"duplicate JSON key: {key!r}")
+            raise _StrictJSONError(f"duplicate JSON key: {key[:80]!r}")
         obj[key] = value
     return obj
 
 
-def parse_strict_json(text: str) -> Any:
-    """Parse JSON strictly: reject duplicate keys, ``NaN``/``Infinity``, and non-finite floats."""
-    return json.loads(
-        text,
-        parse_constant=_reject_json_constant,
-        parse_float=_parse_finite_float,
-        object_pairs_hook=_unique_object_pairs,
-    )
+# The three small tabular tasks expect a few hundred bytes. Bound both parsing
+# and diagnostics independently of the machine's recursion and CSV limits.
+_MAX_OUTPUT_BYTES = 64 * 1024
+_MAX_JSON_DEPTH = 64
+
+
+def read_output(path: Path, *, encoding: str = "utf-8") -> str:
+    with path.open("rb") as stream:
+        data = stream.read(_MAX_OUTPUT_BYTES + 1)
+    if len(data) > _MAX_OUTPUT_BYTES:
+        raise ValueError(f"output exceeds size limit of {_MAX_OUTPUT_BYTES} bytes")
+    return data.decode(encoding)
+
+
+def parse_strict_json(text: str, *, parse_float: Callable[[str], Any] = _parse_finite_float) -> Any:
+    """Reject duplicate keys, non-JSON constants and excessive nesting in a deliverable."""
+    try:
+        value = json.loads(text, parse_constant=_reject_json_constant, parse_float=parse_float, object_pairs_hook=_unique_object_pairs)
+    except RecursionError as exc:
+        raise ValueError(f"JSON exceeds depth limit of {_MAX_JSON_DEPTH}") from exc
+    pending = [(value, 1)]
+    while pending:
+        node, depth = pending.pop()
+        if isinstance(node, (dict, list)):
+            if depth > _MAX_JSON_DEPTH:
+                raise ValueError(f"JSON exceeds depth limit of {_MAX_JSON_DEPTH}")
+            children = node.values() if isinstance(node, dict) else node
+            pending.extend((child, depth + 1) for child in children if isinstance(child, (dict, list)))
+    return value
 
 
 def _is_safe_relative_user_path(raw: str) -> bool:
@@ -348,7 +374,7 @@ def _run_json_file(check: CheckSpec, user_data: Path) -> CheckResult:
             detail=f"missing file: {rel}",
         )
     try:
-        parsed = parse_strict_json(target.read_text(encoding="utf-8"))
+        parsed = parse_strict_json(read_output(target))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         return CheckResult(
             id=check.id,
@@ -474,19 +500,27 @@ def run_check(
 
     try:
         if check.kind == "delivered":
-            return _run_delivered(check, events)
-        if check.kind == "file_exists":
-            return _run_file_exists(check, user_data)
-        if check.kind == "json_file":
-            return _run_json_file(check, user_data)
-        if check.kind == "event":
-            return _run_event(check, events)
-        if check.kind == "python":
-            return _run_python(check, task=task, user_data=user_data, events=events, runs=runs, probe_module=probe_module)
-    except Exception as exc:
-        return CheckResult(id=check.id, kind=check.kind, passed=False, error=f"check crashed: {type(exc).__name__}: {exc}")
+            result = _run_delivered(check, events)
+        elif check.kind == "file_exists":
+            result = _run_file_exists(check, user_data)
+        elif check.kind == "json_file":
+            result = _run_json_file(check, user_data)
+        elif check.kind == "event":
+            result = _run_event(check, events)
+        elif check.kind == "python":
+            result = _run_python(check, task=task, user_data=user_data, events=events, runs=runs, probe_module=probe_module)
+        else:
+            return CheckResult(id=check.id, kind=check.kind, passed=False, error=f"unsupported check kind: {check.kind!r}")
 
-    return CheckResult(id=check.id, kind=check.kind, passed=False, error=f"unsupported check kind: {check.kind!r}")
+        # Decide on the full answer, then bound what follows it into grades.jsonl.
+        if len(json.dumps(result.fields, ensure_ascii=True)) > 4096:
+            result.fields = {"truncated": True}
+        result.detail = result.detail[:512]
+        if result.error:
+            result.error = result.error[:512]
+        return result
+    except Exception as exc:
+        return CheckResult(id=check.id, kind=check.kind, passed=False, error=f"check crashed: {type(exc).__name__}: {exc}"[:512])
 
 
 def _output_paths_under(tree: Path) -> list[str]:
@@ -546,7 +580,7 @@ def _check_grade_roundtrip(task_id: str, results: list[CheckResult]) -> str | No
 
 
 def validate_task(task: TaskSpec) -> list[str]:
-    """Validate a task's checks against its ``reference/`` and ``negative/`` trees."""
+    """Validate the reference, optional positive examples, and exact failures of each negative example."""
     problems: list[str] = []
     if task.root is None:
         return ["task was not loaded from a directory"]
@@ -556,6 +590,7 @@ def validate_task(task: TaskSpec) -> list[str]:
     if any(check.kind == "python" for check in task.checks) and task.probe_path.is_file():
         probe_module, _ = _compile_probe_module(task.probe_path, task_root=task.root)
 
+    problems.extend(seed_name_problems(task))
     for check in task.checks:
         problems.extend(validate_check_spec(check, task=task, probe_module=probe_module))
     if problems:
@@ -571,19 +606,25 @@ def validate_task(task: TaskSpec) -> list[str]:
     if not task.reference_dir.is_dir():
         problems.append("missing reference/ directory")
     else:
-        ref_events, ref_runs = _events_for_tree(task, task.reference_dir)
-        ref_results: list[CheckResult] = []
-        for check in task.checks:
-            result = run_check(check, task=task, user_data=task.reference_dir, events=ref_events, runs=ref_runs, probe_module=probe_module)
-            ref_results.append(result)
-            if result.error is not None:
-                problems.append(f"reference: check {result.id!r} errored: {result.error}")
-            elif not result.passed:
-                problems.append(f"reference: check {result.id!r} failed ({result.detail})")
-        if all(r.error is None for r in ref_results):
-            ser_err = _check_grade_roundtrip(task.id, ref_results)
-            if ser_err is not None:
-                problems.append(f"reference: {ser_err}")
+        positives = task.root / "positive"
+        trees = [task.reference_dir]
+        if positives.is_dir():
+            trees.extend(sorted(path for path in positives.iterdir() if path.is_dir()))
+        for tree in trees:
+            label = tree.relative_to(task.root).as_posix()
+            ref_events, ref_runs = _events_for_tree(task, tree)
+            ref_results: list[CheckResult] = []
+            for check in task.checks:
+                result = run_check(check, task=task, user_data=tree, events=ref_events, runs=ref_runs, probe_module=probe_module)
+                ref_results.append(result)
+                if result.error is not None:
+                    problems.append(f"{label}: check {result.id!r} errored: {result.error}")
+                elif not result.passed:
+                    problems.append(f"{label}: check {result.id!r} failed ({result.detail})")
+            if all(r.error is None for r in ref_results):
+                ser_err = _check_grade_roundtrip(task.id, ref_results)
+                if ser_err is not None:
+                    problems.append(f"{label}: {ser_err}")
 
     # 2. Negative trees must fail exactly the checks listed in expect.json,
     #    and every check id of the task must be exercised by at least one negative case.
@@ -727,6 +768,10 @@ def _read_bundle_evidence(
             return [], [], None, None, f"unreadable {RUNS_FILE}: {type(exc).__name__}: {exc}"
         if not isinstance(raw_runs, list) or not all(isinstance(item, dict) for item in raw_runs):
             return [], [], None, None, f"unreadable {RUNS_FILE}: expected a JSON list of objects"
+        for run in raw_runs:
+            for key in ("run_id", "thread_id", "status", "stop_reason"):
+                if run.get(key) is not None and not isinstance(run[key], str):
+                    return [], [], None, None, f"unreadable {RUNS_FILE}: invalid {key}"
         runs = raw_runs
 
     events: list[dict[str, Any]] = []
@@ -738,6 +783,18 @@ def _read_bundle_evidence(
             return [], [], None, None, f"unreadable {EVENTS_FILE}: {type(exc).__name__}: {exc}"
         if not all(isinstance(item, dict) for item in raw_events):
             return [], [], None, None, f"unreadable {EVENTS_FILE}: every line must be a JSON object"
+        for event in raw_events:
+            for key in ("event_type", "run_id", "thread_id"):
+                if key in event and not isinstance(event[key], str):
+                    return [], [], None, None, f"unreadable {EVENTS_FILE}: invalid {key}"
+            content = event.get("content")
+            if event.get("event_type") == "run.terminal" and isinstance(content, dict) and "status" in content and not isinstance(content["status"], str):
+                return [], [], None, None, f"unreadable {EVENTS_FILE}: invalid terminal status"
+            if event.get("event_type") == "run.delivery" and isinstance(content, dict):
+                for key in ("paths", "produced_paths"):
+                    paths = content.get(key, [])
+                    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+                        return [], [], None, None, f"unreadable {EVENTS_FILE}: invalid delivery {key}"
         events = raw_events
 
     state: dict[str, Any] | None = None
@@ -810,12 +867,34 @@ def _verify_user_data_manifest(user_data: Path, manifest: Mapping[str, Any]) -> 
     return None, None
 
 
-def _safe_metrics_for_error(bundle: TrialBundle, record: TrialRecord) -> TrialMetrics:
-    """Best-effort metrics when a trial fails before checks; never raises on corrupt evidence."""
-    runs, events, _state, _manifest, err = _read_bundle_evidence(bundle)
-    if err is not None:
-        return TrialMetrics(wall_seconds=float(record.wall_seconds), usage_complete=False)
-    return extract_metrics_from_data(events, runs, record)
+def _error_grade(
+    bundle: TrialBundle,
+    reason: str,
+    *flags: str,
+    experiment: str = "",
+    record: TrialRecord | None = None,
+) -> GradeRecord:
+    """Use the path for identity even if trial.json is lost or names another trial."""
+    task, arm, rep = _directory_key(bundle.directory)
+    return GradeRecord(
+        experiment=experiment or (record.experiment if record else ""),
+        task_id=task,
+        arm=arm,
+        rep=rep,
+        triage="eval_error",
+        passed=None,
+        triage_reason=reason,
+        flags=list(flags),
+        metrics=TrialMetrics(wall_seconds=record.wall_seconds if record and math.isfinite(record.wall_seconds) else 0),
+    )
+
+
+def _record_flags(record: TrialRecord) -> list[str]:
+    return ["nonzero_exit"] if record.exit_code not in (None, 0) else []
+
+
+def _redacted(record: TrialRecord) -> bool:
+    return any(Path(name).is_relative_to(USER_DATA_DIR) for name in record.redacted_files)
 
 
 def grade_trial(
@@ -828,43 +907,29 @@ def grade_trial(
     _record: TrialRecord | None = None,
 ) -> GradeRecord:
     """Grade one trial bundle using ``task`` (or record ``eval_error``/``blocked``)."""
-    if _record is None:
-        try:
-            record = bundle.record
-        except Exception as exc:
-            dir_task, dir_arm, dir_rep = _directory_key(bundle.directory)
-            return GradeRecord(
-                experiment="",
-                task_id=dir_task,
-                arm=dir_arm,
-                rep=dir_rep,
-                triage="blocked",
-                triage_reason=f"unreadable {TRIAL_FILE}: {type(exc).__name__}: {exc}",
-                passed=None,
-                checks=[],
-                metrics=TrialMetrics(usage_complete=False),
-                flags=_merge_flags(["incomplete_evidence", "evidence_unreadable"], extra_flags),
-                grader_digest=None,
-            )
-    else:
-        record = _record
-
+    try:
+        record = _record or bundle.record
+    except (OSError, ValueError, RecursionError) as exc:
+        return _error_grade(bundle, f"unreadable {TRIAL_FILE}: {exc}", "incomplete_evidence", "evidence_unreadable", *extra_flags)
+    extra_flags = _merge_flags(extra_flags, _record_flags(record))
     if not is_task_id(record.task_id):
-        dir_task, dir_arm, dir_rep = _directory_key(bundle.directory)
-        return GradeRecord(
-            experiment=record.experiment,
-            task_id=dir_task,
-            arm=dir_arm,
-            rep=dir_rep,
-            triage="eval_error",
-            triage_reason=f"trial.json task_id {record.task_id!r} is not a valid task id",
-            passed=None,
-            checks=[],
-            metrics=TrialMetrics(wall_seconds=float(record.wall_seconds), usage_complete=False),
-            flags=_merge_flags(["evidence_mismatch"], extra_flags),
-            grader_digest=None,
-        )
+        return _error_grade(bundle, f"trial.json task_id {record.task_id!r} is not a valid task id", "evidence_mismatch", *extra_flags, record=record)
+    if _redacted(record):
+        return _error_grade(bundle, "Redaction changed files under user-data/ after the agent wrote them", "redacted_user_data", *extra_flags, record=record)
+    try:
+        return _score_trial(bundle, record, task, grader_digest, extra_flags, probe_module)
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+        return _error_grade(bundle, f"unreadable evidence: {type(exc).__name__}: {exc}", "incomplete_evidence", "evidence_unreadable", *extra_flags, record=record)
 
+
+def _score_trial(
+    bundle: TrialBundle,
+    record: TrialRecord,
+    task: TaskSpec | None,
+    grader_digest: str | None,
+    extra_flags: Sequence[str],
+    probe_module: types.ModuleType | None,
+) -> GradeRecord:
     # A harness_error trial is blocked before any other evidence of it is read.
     if record.status == "harness_error":
         return _harness_error_grade(record, grader_digest=None, extra_flags=extra_flags)
@@ -878,7 +943,7 @@ def grade_trial(
             task_id=record.task_id,
             arm=record.arm,
             rep=record.rep,
-            triage="blocked",
+            triage="eval_error",
             triage_reason=read_err,
             passed=None,
             checks=[],
@@ -889,6 +954,9 @@ def grade_trial(
 
     metrics = extract_metrics_from_data(events, runs, record)
 
+    if not valid_cache_read(metrics):
+        extra_flags = _merge_flags(extra_flags, ["invalid_cache_read"])
+
     # A manifest that is there must describe the files that are there.
     if manifest is not None:
         manifest_flag, manifest_reason = _verify_user_data_manifest(bundle.user_data, manifest)
@@ -898,7 +966,7 @@ def grade_trial(
                 task_id=record.task_id,
                 arm=record.arm,
                 rep=record.rep,
-                triage="blocked",
+                triage="eval_error" if manifest_flag == "evidence_unreadable" else "blocked",
                 triage_reason=manifest_reason,
                 passed=None,
                 checks=[],
@@ -908,7 +976,8 @@ def grade_trial(
             )
 
     # Triage blocked (or ScriptFault eval_error) trials before scoring checks.
-    blocked = check_blocked(record, runs, events, metrics, state=state)
+    log = bundle.gateway_log.read_text(encoding="utf-8", errors="replace") if record.status == "timeout" and bundle.gateway_log.is_file() else ""
+    blocked = check_blocked(record, runs, events, metrics, state=state, gateway_log=log)
     if blocked is not None:
         return GradeRecord(
             experiment=record.experiment,
@@ -962,7 +1031,7 @@ def grade_trial(
         compiled_probe, _ = _compile_probe_module(task.probe_path, task_root=task.root)
 
     results = [run_check(check, task=task, user_data=bundle.user_data, events=events, runs=runs, probe_module=compiled_probe) for check in task.checks]
-    decision = triage_trial(record, runs, events, metrics, results, state=state)
+    decision = triage_trial(record, runs, events, metrics, results, state=state, gateway_log=log)
     passed: bool | None = None if decision.triage in {"blocked", "eval_error"} else all(result.passed for result in results)
     return GradeRecord(
         experiment=record.experiment,
@@ -1000,6 +1069,8 @@ def _check_trial_identity(
     if record.rep != dir_rep:
         reasons.append(f"rep {record.rep} != directory {dir_rep}")
     if experiment is not None:
+        if record.execution_id != experiment.execution_id:
+            reasons.append("execution_id does not match the plan")
         if record.experiment != experiment.name:
             reasons.append(f"experiment {record.experiment!r} != plan {experiment.name!r}")
         if record.task_id not in experiment.tasks:
@@ -1017,164 +1088,135 @@ class _LoadedTask:
     grader_digest: str | None
     probe_module: types.ModuleType | None = None
     load_error: str | None = None
-    input_changed: bool = False
     grader_changed: bool = False
+
+
+def _task_source(out: Path, task_id: str, tasks_dir: Path | None, experiment: ExperimentRecord | None) -> TaskSpec | None:
+    if experiment is not None and tasks_dir is None:
+        return load_staged_task(out, task_id, experiment)
+    root = tasks_dir or TASKS_DIR
+    directory = root / task_id
+    if not directory.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"task directory escapes tasks_dir: {task_id!r}")
+    if experiment is None and not (directory / "task.yaml").is_file():
+        return None
+    return load_task(directory)
 
 
 def _load_task_for_grading(
     task_id: str,
     *,
-    tasks_dir: Path,
+    out: Path,
+    tasks_dir: Path | None,
     experiment: ExperimentRecord | None,
+    private: Path,
 ) -> _LoadedTask:
-    resolved_tasks_dir = tasks_dir.resolve()
-    task_dir = tasks_dir / task_id
-    if not task_dir.resolve().is_relative_to(resolved_tasks_dir):
-        return _LoadedTask(spec=None, grader_digest=None, load_error=f"task directory escapes tasks_dir: {task_id!r}")
-    if not (task_dir / "task.yaml").is_file():
-        return _LoadedTask(spec=None, grader_digest=None)
+    """Snapshot once per task. Check the private copy before executing any probe code."""
     try:
-        loaded = load_task(task_dir)
-    except Exception as exc:
-        return _LoadedTask(spec=None, grader_digest=None, load_error=f"failed to load task {task_id}: {type(exc).__name__}: {exc}")
-
-    # Snapshot probe.py bytes right alongside hashing so the exact bytes hashed
-    # are the bytes compiled (with no import loader and no .pyc cache).
-    probe_module: types.ModuleType | None = None
-    probe_bytes: bytes | None = None
-    if loaded.probe_path.is_file():
-        if not loaded.probe_path.resolve().is_relative_to(task_dir.resolve()):
-            return _LoadedTask(spec=None, grader_digest=None, load_error=f"probe path escapes task directory: {task_id!r}")
-        probe_bytes = loaded.probe_path.read_bytes()
-
-    current_grader = task_grader_digest(loaded)
-    if probe_bytes is not None:
-        if loaded.probe_path.read_bytes() != probe_bytes:
-            probe_bytes = loaded.probe_path.read_bytes()
-            current_grader = task_grader_digest(loaded)
-        probe_module, _ = _compile_probe_module(loaded.probe_path, task_root=loaded.root, source_bytes=probe_bytes)
-
-    expected = experiment.tasks.get(task_id) if experiment is not None else None
-    input_changed = False
-    grader_changed = False
-    if expected is not None:
-        if task_input_digest(loaded) != expected.input:
-            input_changed = True
-        elif current_grader != expected.grader:
-            grader_changed = True
-
-    return _LoadedTask(
-        spec=loaded,
-        grader_digest=current_grader,
-        probe_module=probe_module,
-        input_changed=input_changed,
-        grader_changed=grader_changed,
-    )
+        source = _task_source(out, task_id, tasks_dir, experiment)
+        if source is None:
+            return _LoadedTask(None, None)
+        if source.root is None:
+            raise ValueError("task was not loaded from a directory")
+        if source.probe_path.is_file() and not source.probe_path.resolve().is_relative_to(source.root.resolve()):
+            raise ValueError(f"probe path escapes task directory: {task_id!r}")
+        task = stage_task(source, private)
+        digest = task_grader_digest(task)
+        expected = experiment.tasks[task_id] if experiment else None
+        changed = expected is not None and digest != expected.grader
+        if expected and (task_input_digest(task) != expected.input or (tasks_dir is None and changed)):
+            return _LoadedTask(None, digest, load_error="task changed since the run")
+        module = None
+        if task.probe_path.is_file():
+            module, _ = _compile_probe_module(task.probe_path, task_root=task.root)
+        return _LoadedTask(task, digest, module, grader_changed=changed)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return _LoadedTask(None, None, load_error=f"failed to load task {task_id}: {type(exc).__name__}: {exc}")
 
 
-def grade_output(out: Path, *, tasks_dir: Path = TASKS_DIR) -> list[GradeRecord]:
-    """Grade every trial under ``out`` and write ``grades.jsonl``."""
-    # An unreadable experiment.json stops the command and writes nothing.
+def _source_changed(out: Path, tasks_dir: Path | None, experiment: ExperimentRecord, loaded: _LoadedTask) -> bool:
+    """Preserve the snapshot verdicts but exclude comparisons if their source changed during grading."""
+    if loaded.spec is None:
+        return False
+    task_id = loaded.spec.id
+    try:
+        current = _task_source(out, task_id, tasks_dir, experiment)
+        # load_staged_task already checked both planned digests. An explicit
+        # replacement grader instead needs to match the snapshot we just used.
+        if tasks_dir is None:
+            return False
+        return current is None or task_input_digest(current) != experiment.tasks[task_id].input or task_grader_digest(current) != loaded.grader_digest
+    except (OSError, ValueError, RuntimeError):
+        return True
+
+
+def _grade_verified(
+    bundle: TrialBundle,
+    out: Path,
+    experiment: ExperimentRecord | None,
+    tasks_dir: Path | None,
+    private: Path,
+    cache: dict[str, _LoadedTask],
+) -> GradeRecord:
+    name = experiment.name if experiment else ""
+    task, arm, rep = _directory_key(bundle.directory)
+    try:
+        record = bundle.record
+        if not math.isfinite(record.wall_seconds):
+            raise ValueError("non-finite wall time")
+    except (OSError, ValueError, RecursionError) as exc:
+        return _error_grade(bundle, f"unreadable {TRIAL_FILE}: {type(exc).__name__}: {exc}", "incomplete_evidence", "evidence_unreadable", experiment=name)
+
+    flags = _record_flags(record)
+    mismatch = _check_trial_identity(record, dir_task=task, dir_arm=arm, dir_rep=rep, experiment=experiment)
+    if mismatch:
+        return _error_grade(bundle, f"evidence mismatch: {mismatch}", "evidence_mismatch", *flags, experiment=name, record=record)
+    if experiment and record.status == "completed":
+        planned = experiment.fingerprints.get(arm, {}).get(task)
+        if planned is not None and record.assembly_fingerprint != planned:
+            return _error_grade(bundle, "assembly fingerprint does not match the plan", "assembly_mismatch", *flags, record=record)
+
+    # Neither a harness failure nor redacted output needs a probe.
+    if record.status == "harness_error" or _redacted(record):
+        return grade_trial(bundle, None, _record=record)
+    if task not in cache:
+        cache[task] = _load_task_for_grading(task, out=out, tasks_dir=tasks_dir, experiment=experiment, private=private)
+    loaded = cache[task]
+    if loaded.load_error:
+        grade = _error_grade(bundle, loaded.load_error, "task_changed" if experiment else "task_load_error", *flags, record=record)
+        grade.grader_digest = loaded.grader_digest
+        return grade
+    return grade_trial(bundle, loaded.spec, grader_digest=loaded.grader_digest, extra_flags=("grader_changed",) if loaded.grader_changed else (), probe_module=loaded.probe_module, _record=record)
+
+
+def grade_output(out: Path, *, tasks_dir: Path | None = None) -> list[GradeRecord]:
+    """Verify evidence before reading it. A fixed grader is opt-in via --tasks."""
     experiment = read_experiment(out)
-    task_cache: dict[str, _LoadedTask] = {}
+    cache: dict[str, _LoadedTask] = {}
     grades: list[GradeRecord] = []
-
-    for bundle in iter_trials(out):
-        dir_task, dir_arm, dir_rep = _directory_key(bundle.directory)
-        try:
-            record = bundle.record
-        except Exception as exc:
-            grades.append(
-                GradeRecord(
-                    experiment=experiment.name if experiment is not None else "",
-                    task_id=dir_task,
-                    arm=dir_arm,
-                    rep=dir_rep,
-                    triage="blocked",
-                    triage_reason=f"unreadable {TRIAL_FILE}: {type(exc).__name__}: {exc}",
-                    passed=None,
-                    checks=[],
-                    metrics=TrialMetrics(usage_complete=False),
-                    flags=["incomplete_evidence", "evidence_unreadable"],
-                    grader_digest=None,
-                )
-            )
-            continue
-
-        mismatch = _check_trial_identity(record, dir_task=dir_task, dir_arm=dir_arm, dir_rep=dir_rep, experiment=experiment)
-        if mismatch is not None:
-            grades.append(
-                GradeRecord(
-                    experiment=experiment.name if experiment is not None else record.experiment,
-                    task_id=dir_task,
-                    arm=dir_arm,
-                    rep=dir_rep,
-                    triage="eval_error",
-                    triage_reason=f"evidence mismatch: {mismatch}",
-                    passed=None,
-                    checks=[],
-                    metrics=TrialMetrics(wall_seconds=float(record.wall_seconds), usage_complete=False),
-                    flags=["evidence_mismatch"],
-                    grader_digest=None,
-                )
-            )
-            continue
-
-        # Block harness_error before reading any other evidence or loading task code.
-        if record.status == "harness_error":
-            grades.append(_harness_error_grade(record))
-            continue
-
-        task_id = record.task_id
-        loaded = task_cache.get(task_id)
-        if loaded is None:
-            loaded = _load_task_for_grading(task_id, tasks_dir=tasks_dir, experiment=experiment)
-            task_cache[task_id] = loaded
-
-        if loaded.load_error is not None:
-            grades.append(
-                GradeRecord(
-                    experiment=record.experiment,
-                    task_id=record.task_id,
-                    arm=record.arm,
-                    rep=record.rep,
-                    triage="eval_error",
-                    triage_reason=loaded.load_error,
-                    passed=None,
-                    checks=[],
-                    metrics=_safe_metrics_for_error(bundle, record),
-                    flags=["task_load_error"],
-                    grader_digest=None,
-                )
-            )
-        elif loaded.input_changed:
-            grades.append(
-                GradeRecord(
-                    experiment=record.experiment,
-                    task_id=record.task_id,
-                    arm=record.arm,
-                    rep=record.rep,
-                    triage="eval_error",
-                    triage_reason="task changed since the run",
-                    passed=None,
-                    checks=[],
-                    metrics=_safe_metrics_for_error(bundle, record),
-                    flags=["task_changed"],
-                    grader_digest=loaded.grader_digest,
-                )
-            )
-        else:
-            extra_flags = ("grader_changed",) if loaded.grader_changed else ()
-            grades.append(
-                grade_trial(
-                    bundle,
-                    loaded.spec,
-                    grader_digest=loaded.grader_digest,
-                    extra_flags=extra_flags,
-                    probe_module=loaded.probe_module,
-                    _record=record,
-                )
-            )
-
+    with TemporaryDirectory(prefix="agent-task-graders-") as private:
+        for bundle in iter_trials(out):
+            directory = bundle.directory
+            digest = None
+            name = experiment.name if experiment else ""
+            try:
+                reason = verify_seal(out, directory, experiment)
+                if experiment and not directory.is_symlink():
+                    digest = seal_digest(directory)
+                if reason:
+                    grade = _error_grade(bundle, reason, "seal_broken", experiment=name)
+                else:
+                    grade = _grade_verified(bundle, out, experiment, tasks_dir, Path(private), cache)
+            except (OSError, ValueError, RecursionError) as exc:
+                grade = _error_grade(bundle, f"unreadable evidence: {type(exc).__name__}: {exc}", "evidence_unreadable", experiment=name)
+            if experiment:
+                grade.execution_id = experiment.execution_id
+                grade.seal_sha256 = digest
+            grades.append(grade)
+        if experiment:
+            changed = {task_id for task_id, loaded in cache.items() if _source_changed(out, tasks_dir, experiment, loaded)}
+            for grade in grades:
+                if grade.task_id in changed and grade.triage in ("behavior", "budget"):
+                    grade.flags.append("task_changed_during_grading")
     write_jsonl(out / GRADES_FILE, grades)
     return grades

@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from .bundle import CheckResult, Triage, TrialMetrics, TrialRecord
+from .bundle import CheckResult, Triage, TrialBundle, TrialMetrics, TrialRecord
 
 # RunRow.stop_reason values produced by DeerFlow resource/loop limit guards.
 # ``safety_capped`` (set by SafetyFinishReasonMiddleware when the provider stops
@@ -352,6 +352,10 @@ def _state_binding(
 
     if not thread_matched:
         return None, "unverified"
+    values = state.get("values")
+    messages = values.get("messages") if isinstance(values, Mapping) else None
+    if not isinstance(messages, list) or not messages or not all(isinstance(msg, Mapping) and isinstance(msg.get("type"), str) for msg in messages):
+        return None, "messages_missing"
     return state, "matched"
 
 
@@ -426,6 +430,23 @@ def _state_fallback_kwargs(state: Mapping[str, Any] | None) -> Mapping[str, Any]
     return None
 
 
+def model_error_details(bundle: TrialBundle) -> tuple[int | None, str | None]:
+    """Report the structured status and type from the same evidence triage used."""
+    record, runs = bundle.record, bundle.runs
+    state, _ = _state_binding(bundle.state, record, runs)
+    fallback = _state_fallback_kwargs(state)
+    if fallback is not None:
+        status = fallback.get("error_status_code")
+        kind = fallback.get("error_type")
+        return status if type(status) is int else None, kind if isinstance(kind, str) else None
+    for event in reversed(_events_for_last_run(record, runs, bundle.events)):
+        if isinstance(event, Mapping) and event.get("event_type") == "llm.error":
+            meta = event.get("metadata")
+            kind = meta.get("error_type") if isinstance(meta, Mapping) else None
+            return None, kind if isinstance(kind, str) else None
+    return None, None
+
+
 def _tail_events_after_last_lead_response(events: Sequence[Any]) -> Sequence[Any]:
     last_lead_ai_index = -1
     for idx, event in enumerate(events):
@@ -458,7 +479,7 @@ def _detect_script_fault(
 
     tail_events = _tail_events_after_last_lead_response(_events_for_last_run(record, runs, events))
     for event in reversed(tail_events):
-        if not isinstance(event, Mapping) or event.get("event_type") not in {"llm.error", "run.error"}:
+        if not isinstance(event, Mapping) or event.get("event_type") not in ("llm.error", "run.error"):
             continue
         meta = event.get("metadata")
         err_type = str(meta.get("error_type") or "").strip() if isinstance(meta, Mapping) else ""
@@ -482,7 +503,7 @@ def _has_agent_owned_error(
         return True
     tail_events = _tail_events_after_last_lead_response(_events_for_last_run(record, runs, events))
     for event in reversed(tail_events):
-        if not isinstance(event, Mapping) or event.get("event_type") not in {"llm.error", "run.error"}:
+        if not isinstance(event, Mapping) or event.get("event_type") not in ("llm.error", "run.error"):
             continue
         meta = event.get("metadata")
         err_type = str(meta.get("error_type") or "").strip() if isinstance(meta, Mapping) else ""
@@ -510,6 +531,8 @@ def _detect_terminal_provider_error(
         status_code = fallback.get("error_status_code")
         err_type = str(fallback.get("error_type") or "").strip()
         detail = str(fallback.get("error_detail") or err_type or "").strip()
+        if isinstance(status_code, int) and status_code in (402, 404):
+            return "provider_error", f"provider account or model unavailable (HTTP {status_code})"
         if err_reason in PROVIDER_FALLBACK_REASONS:
             if err_reason in {"auth", "quota", "burst_rate"}:
                 flag = _fallback_reason_to_flag(err_reason)
@@ -551,38 +574,48 @@ def _detect_terminal_provider_error(
     return None
 
 
+# The middleware logs the retry decision before sleeping. The journal records
+# the failed call (or an empty AI response), but not the retry event itself.
+_RETRY_WARNING = re.compile(r"llm_error_handling_middleware - WARNING - Transient LLM error on attempt \d+/\d+; retrying in \d+ms: (.*)")
+
+
 def _detect_retry_pending_timeout(
     record: TrialRecord,
     runs: Sequence[Any],
     events: Sequence[Any],
+    gateway_log: str,
 ) -> tuple[str, str] | None:
-    """Detect a run-phase wall timeout that hit while waiting to retry a provider error.
-
-    When the last model/tool evidence after the last lead response (or from the
-    start of the run) is an ``llm.error`` of a provider or transport class, with
-    no later lead response and no later tool result, DeerFlow was backing off to
-    retry a provider failure rather than running out of agent wall budget.
-    """
+    """Only the last model/tool action of the interrupted run can still be pending."""
     if record.status != "timeout" or record.error is None or record.error.phase != "run" or record.error.type == "TrialKilled":
         return None
-    tail_events = _tail_events_after_last_lead_response(_events_for_last_run(record, runs, events))
-    for event in reversed(tail_events):
+    warning = next((match for line in reversed(gateway_log.splitlines()) if (match := _RETRY_WARNING.search(line))), None)
+    if warning is None:
+        return None
+    detail = warning[1].strip()
+    for event in reversed(_events_for_last_run(record, runs, events)):
         if not isinstance(event, Mapping):
             continue
-        event_type = event.get("event_type")
-        if event_type == "llm.tool.result":
-            # A tool result followed any earlier error, so the agent was not
-            # waiting to retry a provider failure.
+        kind = event.get("event_type")
+        if kind in ("llm.tool.result", "run.end"):
             return None
-        if event_type == "llm.error":
-            meta = event.get("metadata")
-            err_type = str(meta.get("error_type") or "").strip() if isinstance(meta, Mapping) else ""
-            content_text = str(event.get("content") or "").strip()
-            flag = _match_provider_error(content_text, error_type=err_type)
-            if flag is not None:
-                summary = f"{err_type}: {content_text}" if err_type and not content_text.startswith(err_type) else (content_text or err_type)
-                return flag, f"provider retry pending at wall timeout: {summary[:200]}"
-            return None
+        meta = event.get("metadata")
+        if isinstance(meta, Mapping) and meta.get("caller") not in (None, "lead_agent"):
+            continue
+        content = event.get("content")
+        if kind == "llm.ai.response":
+            if not isinstance(content, Mapping) or content.get("content") or content.get("tool_calls") or content.get("invalid_tool_calls"):
+                return None
+            if "no content" not in detail:
+                return None
+            return "empty_response", "provider retry pending at wall timeout after an empty response"
+        if kind == "llm.error":
+            # A warning from a recovered call must not classify a later, unrelated error.
+            message = str(content or "").strip()
+            if message and detail and message not in detail and detail not in message:
+                return None
+            err_type = str(meta.get("error_type") or "") if isinstance(meta, Mapping) else ""
+            flag = _match_provider_error(message, error_type=err_type) or "provider_error"
+            return flag, f"provider retry pending at wall timeout: {detail[:200]}"
     return None
 
 
@@ -745,6 +778,7 @@ def check_blocked(
     metrics: TrialMetrics,
     *,
     state: Mapping[str, Any] | None = None,
+    gateway_log: str = "",
 ) -> TriageDecision | None:
     """Return a ``blocked`` or ``eval_error`` decision before running checks, or ``None`` if gradable."""
     flags: list[str] = []
@@ -774,6 +808,14 @@ def check_blocked(
     # Check required run records, delivery receipts, terminal events, and thread
     # identity before trusting any event or run field.
     missing_evidence = _check_required_evidence(record, runs, events)
+    # A pause on any turn needs a response the unattended driver never supplies.
+    if any(isinstance(run, Mapping) and run.get("status") == "waiting_for_input" for run in runs) or any(
+        isinstance(event, Mapping) and event.get("event_type") == "run.terminal" and isinstance(event.get("content"), Mapping) and event["content"].get("status") == "waiting_for_input" for event in events
+    ):
+        reason = "Run stopped for input that an unattended trial cannot provide"
+        if missing_evidence:
+            return TriageDecision(triage="blocked", reason=f"{reason}. {missing_evidence.reason}", flags=["waiting_for_input", *missing_evidence.flags])
+        return TriageDecision(triage="blocked", reason=reason, flags=["waiting_for_input"])
     if missing_evidence is not None:
         return missing_evidence
 
@@ -797,7 +839,7 @@ def check_blocked(
         _add_flag(flags, flag)
         return TriageDecision(triage="blocked", reason=reason, flags=flags)
 
-    retry_pending = _detect_retry_pending_timeout(record, runs, events)
+    retry_pending = _detect_retry_pending_timeout(record, runs, events, gateway_log)
     if retry_pending is not None:
         flag, reason = retry_pending
         _add_flag(flags, "provider_error")
@@ -814,6 +856,9 @@ def check_blocked(
         if state_status == "mismatch":
             _add_flag(flags, "state_thread_mismatch")
             reason = "run ended in error and state.json does not match this trial's thread or final run; failure cannot be attributed"
+        elif state_status == "messages_missing":
+            _add_flag(flags, "state_messages_missing")
+            reason = "run ended in error and state.json has no usable message list to check for a fallback"
         elif state_status == "unverified":
             _add_flag(flags, "state_unverified")
             reason = "run ended in error and state.json could not be tied to this trial's thread; failure cannot be attributed"
@@ -833,9 +878,10 @@ def triage_trial(
     checks: Sequence[CheckResult],
     *,
     state: Mapping[str, Any] | None = None,
+    gateway_log: str = "",
 ) -> TriageDecision:
     """Classify a trial given its evidence, metrics, and check results."""
-    blocked = check_blocked(record, runs, events, metrics, state=state)
+    blocked = check_blocked(record, runs, events, metrics, state=state, gateway_log=gateway_log)
     if blocked is not None:
         return blocked
 

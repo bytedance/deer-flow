@@ -13,10 +13,11 @@ from uuid import uuid4
 import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
+from support.symlinks import symlink_or_skip
 
 from deerflow.runtime.journal import RunJournal
 from deerflow.subagents.token_collector import SubagentTokenCollector
-from scripts.benchmark.agent_tasks import cli, synthetic
+from scripts.benchmark.agent_tasks import checks, cli, synthetic
 from scripts.benchmark.agent_tasks.bundle import (
     EVENTS_FILE,
     EXPERIMENT_FILE,
@@ -24,15 +25,21 @@ from scripts.benchmark.agent_tasks.bundle import (
     REPORT_JSON_FILE,
     REPORT_MD_FILE,
     RUNS_FILE,
+    SEAL_FILE,
     STATE_FILE,
     TRIAL_FILE,
     USER_DATA_MANIFEST_FILE,
     GradeRecord,
     TrialBundle,
     TrialError,
+    read_experiment,
     read_grades,
     read_json,
+    seal_digest,
+    seal_trial,
+    staged_tasks_dir,
     trial_dir,
+    verify_seal,
     write_json,
     write_jsonl,
 )
@@ -278,7 +285,7 @@ def test_probes_are_tolerant_of_formatting_and_grade_final_state_not_path(tmp_pa
         arm="control",
         rep=1,
         events=events_csv,
-        files={"outputs/inventory_value.csv": ("sku,name,total_qty,stock_value\r\nSYN-101, Widget Alpha, 10.0, 100.0\r\nSYN-102, Widget Beta, 3, 75.0\r\nSYN-104, Module Delta, 10, 150\r\nSYN-105, Sensor Epsilon, 4, 120.0\r\n")},
+        files={"outputs/inventory_value.csv": ("sku,name,total_qty,stock_value\r\nSYN-101,Widget Alpha,10.0,100.0\r\nSYN-102,Widget Beta,3,75.0\r\nSYN-104,Module Delta,10,150\r\nSYN-105,Sensor Epsilon,4,120.0\r\n")},
     )
 
     grades = grade_output(out)
@@ -785,22 +792,7 @@ def test_metrics_extracts_tokens_cache_tool_errors_callers_and_handles_missing_k
 
 def test_report_hand_computed_three_tasks_two_arms_three_reps_with_blocked_pair(tmp_path: Path):
     out = tmp_path / "exp"
-    committed_tasks = {task.id: {"input": task_input_digest(task), "grader": task_grader_digest(task)} for task in load_tasks()}
-    write_json(
-        out / EXPERIMENT_FILE,
-        {
-            "schema_version": 1,
-            "name": "tool-search-ab",
-            "declared_lever": "tool_search.enabled",
-            "spec": {},
-            "spec_sha256": "0" * 64,
-            "tasks": committed_tasks,
-            "trials": 3,
-            "model": {"name": "synthetic-model"},
-            "descriptor_diff": ["middlewares.ToolSearchMiddleware"],
-            "started_at": synthetic.CLOCK,
-        },
-    )
+    synthetic.write_plan(out, load_tasks(), experiment="tool-search-ab", trials=3)
 
     good_files = {
         "deliver-csv-summary": (
@@ -1199,7 +1191,7 @@ def test_triage_provider_failures_from_state_marker_and_missing_state_fallback(t
     )
 
     # Thread-bound state present with no fallback marker: wrapper 400 errors stay behavior (not state_missing).
-    empty_state = synthetic.thread_state(messages=[])
+    bound_state = synthetic.thread_state()
     ev_400_wrapper = synthetic.model_failure_events("go", error_type="APIStatusError", message="Error code: 400 - invalid tool schema")
     synthetic.write_trial(
         out,
@@ -1208,7 +1200,7 @@ def test_triage_provider_failures_from_state_marker_and_missing_state_fallback(t
         rep=7,
         events=ev_400_wrapper,
         runs=[synthetic.run_record(ev_400_wrapper, status="error")],
-        state=empty_state,
+        state=bound_state,
     )
     ev_400_httpx = synthetic.model_failure_events("go", error_type="HTTPStatusError", message="Client error '400 Bad Request' for url 'https://api.example.com/v1/chat'")
     synthetic.write_trial(
@@ -1218,7 +1210,7 @@ def test_triage_provider_failures_from_state_marker_and_missing_state_fallback(t
         rep=8,
         events=ev_400_httpx,
         runs=[synthetic.run_record(ev_400_httpx, status="error")],
-        state=empty_state,
+        state=bound_state,
     )
 
     # Dead path check: marker on llm.ai.response and runs[-1]["error"] are NOT real Gateway shapes
@@ -1244,7 +1236,7 @@ def test_triage_provider_failures_from_state_marker_and_missing_state_fallback(t
         rep=5,
         events=dead_log.events,
         runs=[{"run_id": synthetic.RUN_ID, "thread_id": synthetic.THREAD_ID, "status": "error", "error": "HTTP 503"}],
-        state=empty_state,
+        state=bound_state,
     )
 
     grades = grade_output(out)
@@ -1396,7 +1388,7 @@ def test_triage_does_not_block_on_bare_numbers_loose_words_tool_text_or_non_prov
     out = tmp_path / "out"
     # Present thread-bound state without a fallback marker exercises the event-only
     # classifier path (missing/untied state.json is incomplete_evidence).
-    no_marker_state = synthetic.thread_state(messages=[])
+    no_marker_state = synthetic.thread_state()
 
     # 1. Reproduction from Review 1: bare 500 inside a ValueError must be behavior (not blocked).
     val_err_log = synthetic.EventLog()
@@ -1552,20 +1544,7 @@ def test_grade_marks_task_eval_error_when_task_changed_since_run(tmp_path: Path)
     original_digests = {"input": task_input_digest(planned), "grader": task_grader_digest(planned)}
 
     out = tmp_path / "out"
-    write_json(
-        out / EXPERIMENT_FILE,
-        {
-            "schema_version": 1,
-            "name": "digest-check",
-            "declared_lever": "tool_search.enabled",
-            "spec": {},
-            "spec_sha256": "0" * 64,
-            "tasks": {"deliver-csv-summary": original_digests},
-            "trials": 1,
-            "model": {"name": "synthetic-model"},
-            "started_at": synthetic.CLOCK,
-        },
-    )
+    synthetic.write_plan(out, [planned], experiment="digest-check")
     ev = synthetic.delivery_events("summarize", ["outputs/summary.json"])
     synthetic.write_trial(
         out,
@@ -1608,8 +1587,9 @@ def test_grade_marks_task_eval_error_when_task_changed_since_run(tmp_path: Path)
     assert grades_after[0].passed is None
     assert "task_changed" in grades_after[0].flags
 
-    # Without experiment.json, grades normally against current task files.
+    # Hand-built, unsealed evidence grades against current task files.
     (out / EXPERIMENT_FILE).unlink()
+    (trial_dir(out, planned.id, "control", 1) / SEAL_FILE).unlink()
     grades_no_exp = grade_output(out, tasks_dir=tasks_dir)
     assert grades_no_exp[0].triage == "behavior"
     assert grades_no_exp[0].passed is True
@@ -1708,21 +1688,7 @@ def test_report_excludes_identical_assembly_pairs_and_copes_with_missing_trials_
 
 def test_report_plans_missing_tasks_and_pairs_from_experiment_json(tmp_path: Path):
     out = tmp_path / "partial"
-    committed_tasks = {task.id: {"input": task_input_digest(task), "grader": task_grader_digest(task)} for task in load_tasks()}
-    write_json(
-        out / EXPERIMENT_FILE,
-        {
-            "schema_version": 1,
-            "name": "partial-ab",
-            "declared_lever": "tool_search.enabled",
-            "spec": {},
-            "spec_sha256": "0" * 64,
-            "tasks": committed_tasks,
-            "trials": 3,
-            "model": {"name": "synthetic-model"},
-            "started_at": synthetic.CLOCK,
-        },
-    )
+    synthetic.write_plan(out, load_tasks(), experiment="partial-ab", trials=3)
 
     valid_summary = '{"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400}'
     ev = synthetic.delivery_events("summarize", ["outputs/summary.json"])
@@ -1826,21 +1792,7 @@ def _make_valid_planned_output(
 ) -> Path:
     """Write a complete, valid planned output directory that grades and reports cleanly."""
     loaded = {task.id: task for task in load_tasks(list(task_ids))}
-    write_json(
-        out / EXPERIMENT_FILE,
-        {
-            "schema_version": 1,
-            "name": experiment,
-            "declared_lever": "tool_search.enabled",
-            "spec": {},
-            "spec_sha256": "0" * 64,
-            "tasks": {tid: {"input": task_input_digest(task), "grader": task_grader_digest(task)} for tid, task in loaded.items()},
-            "trials": trials,
-            "model": {"name": "synthetic-model"},
-            "descriptor_diff": ["middlewares.ToolSearchMiddleware"],
-            "started_at": synthetic.CLOCK,
-        },
-    )
+    synthetic.write_plan(out, list(loaded.values()), experiment=experiment, trials=trials)
     for task_id, task in loaded.items():
         ref_file = next((task.reference_dir / "outputs").glob("*"))
         rel_path = f"outputs/{ref_file.name}"
@@ -1913,6 +1865,7 @@ def test_g1_unreadable_plan_identity_mismatch_unreadable_evidence_and_probe_seri
     ctrl_dir = trial_dir(d_abs, "deliver-csv-summary", "control", 1)
     rec = TrialBundle(ctrl_dir).record
     write_json(ctrl_dir / TRIAL_FILE, rec.model_copy(update={"task_id": str(outside_task)}))
+    seal_trial(d_abs, ctrl_dir)
     grades_abs = {(g.task_id, g.arm, g.rep): g for g in grade_output(d_abs)}
     assert not sentinel.exists(), "probe outside tasks_dir was executed"
     bad = grades_abs[("deliver-csv-summary", "control", 1)]
@@ -1930,6 +1883,8 @@ def test_g1_unreadable_plan_identity_mismatch_unreadable_evidence_and_probe_seri
     # Wrong experiment inside treatment/1
     t_dir = trial_dir(d_mis, "deliver-csv-summary", "treatment", 1)
     write_json(t_dir / TRIAL_FILE, TrialBundle(t_dir).record.model_copy(update={"experiment": "foreign-exp"}))
+    seal_trial(d_mis, c_dir)
+    seal_trial(d_mis, t_dir)
     # Unplanned rep=2 directory
     ev_extra = synthetic.delivery_events("go", [])
     synthetic.write_trial(d_mis, task_id="deliver-csv-summary", arm="control", rep=2, experiment="planned-ab", events=ev_extra)
@@ -1938,7 +1893,7 @@ def test_g1_unreadable_plan_identity_mismatch_unreadable_evidence_and_probe_seri
         assert grades_mis[key].triage == "eval_error" and "evidence_mismatch" in grades_mis[key].flags
     assert grades_mis[("extract-incident-json", "control", 1)].passed is True
 
-    # G1.3: Unreadable evidence files (events.jsonl, runs.json, state.json, manifest, trial.json) block ONLY that trial.
+    # G1.3: Unreadable evidence files give only that trial an evaluation error.
     for filename, payload in (
         (EVENTS_FILE, '{"e"'),
         (RUNS_FILE, "["),
@@ -1949,10 +1904,11 @@ def test_g1_unreadable_plan_identity_mismatch_unreadable_evidence_and_probe_seri
         d_bad = _copy(f"unreadable_{filename.replace('.', '_')}")
         damaged = trial_dir(d_bad, "deliver-csv-summary", "control", 1)
         (damaged / filename).write_text(payload, encoding="utf-8")
+        seal_trial(d_bad, damaged)
         grades_bad = {(g.task_id, g.arm, g.rep): g for g in grade_output(d_bad)}
         assert len(grades_bad) == 4
         g_bad = grades_bad[("deliver-csv-summary", "control", 1)]
-        assert g_bad.triage == "blocked" and g_bad.passed is None
+        assert g_bad.triage == "eval_error" and g_bad.passed is None
         assert {"incomplete_evidence", "evidence_unreadable"} <= set(g_bad.flags)
         assert grades_bad[("deliver-csv-summary", "treatment", 1)].passed is True
         assert grades_bad[("extract-incident-json", "control", 1)].passed is True
@@ -1974,6 +1930,7 @@ def test_g1_unreadable_plan_identity_mismatch_unreadable_evidence_and_probe_seri
     (he_dir / RUNS_FILE).write_text("{", encoding="utf-8")
     (he_dir / STATE_FILE).write_text("{", encoding="utf-8")
     (he_dir / USER_DATA_MANIFEST_FILE).write_text("{", encoding="utf-8")
+    seal_trial(d_he, he_dir)
     g_he = {(g.task_id, g.arm, g.rep): g for g in grade_output(d_he)}[("deliver-csv-summary", "control", 1)]
     assert g_he.triage == "blocked" and g_he.passed is None
     assert "harness_error" in g_he.flags and "evidence_unreadable" not in g_he.flags
@@ -2133,6 +2090,7 @@ def test_g4_required_evidence_manifest_and_thread_bound_state(tmp_path: Path):
     d_nodeliv = _copy("missing_delivery")
     ctrl = TrialBundle(trial_dir(d_nodeliv, "deliver-csv-summary", "control", 1))
     write_jsonl(ctrl.directory / EVENTS_FILE, [e for e in ctrl.events if e["event_type"] != "run.delivery"])
+    seal_trial(d_nodeliv, ctrl.directory)
     g_nodeliv = {g.arm: g for g in grade_output(d_nodeliv)}
     assert g_nodeliv["control"].triage == "blocked" and g_nodeliv["control"].passed is None
     assert {"incomplete_evidence", "missing_delivery_receipt"} <= set(g_nodeliv["control"].flags)
@@ -2143,12 +2101,14 @@ def test_g4_required_evidence_manifest_and_thread_bound_state(tmp_path: Path):
     ctrl_e = TrialBundle(trial_dir(d_empty_receipt, "deliver-csv-summary", "control", 1))
     mutated_events = [(e | {"content": {"presented": 0, "paths": [], "by_tool": {}}}) if e["event_type"] == "run.delivery" else e for e in ctrl_e.events]
     write_jsonl(ctrl_e.directory / EVENTS_FILE, mutated_events)
+    seal_trial(d_empty_receipt, ctrl_e.directory)
     g_empty = {g.arm: g for g in grade_output(d_empty_receipt)}["control"]
     assert g_empty.triage == "behavior" and g_empty.passed is False and "no_delivery" in g_empty.flags
 
     # G4.1: Missing runs.json blocks with incomplete_evidence + missing_run_record.
     d_noruns = _copy("missing_runs")
     (trial_dir(d_noruns, "deliver-csv-summary", "control", 1) / RUNS_FILE).unlink()
+    seal_trial(d_noruns, trial_dir(d_noruns, "deliver-csv-summary", "control", 1))
     g_noruns = {g.arm: g for g in grade_output(d_noruns)}["control"]
     assert g_noruns.triage == "blocked" and {"incomplete_evidence", "missing_run_record"} <= set(g_noruns.flags)
 
@@ -2156,6 +2116,7 @@ def test_g4_required_evidence_manifest_and_thread_bound_state(tmp_path: Path):
     d_noterm = _copy("missing_terminal")
     ctrl_t = TrialBundle(trial_dir(d_noterm, "deliver-csv-summary", "control", 1))
     write_jsonl(ctrl_t.directory / EVENTS_FILE, [e for e in ctrl_t.events if e["event_type"] != "run.terminal"])
+    seal_trial(d_noterm, ctrl_t.directory)
     g_noterm = {g.arm: g for g in grade_output(d_noterm)}["control"]
     assert g_noterm.triage == "blocked" and {"incomplete_evidence", "missing_terminal_event"} <= set(g_noterm.flags)
 
@@ -2163,6 +2124,7 @@ def test_g4_required_evidence_manifest_and_thread_bound_state(tmp_path: Path):
     d_tid = _copy("thread_mismatch")
     ctrl_tid = TrialBundle(trial_dir(d_tid, "deliver-csv-summary", "control", 1))
     write_json(ctrl_tid.directory / RUNS_FILE, [r | {"thread_id": "other-thread-id"} for r in ctrl_tid.runs])
+    seal_trial(d_tid, ctrl_tid.directory)
     g_tid = {g.arm: g for g in grade_output(d_tid)}["control"]
     assert g_tid.triage == "blocked" and {"incomplete_evidence", "thread_id_mismatch"} <= set(g_tid.flags)
 
@@ -2170,6 +2132,7 @@ def test_g4_required_evidence_manifest_and_thread_bound_state(tmp_path: Path):
     d_norunids = _copy("empty_run_ids")
     ctrl_nr = TrialBundle(trial_dir(d_norunids, "deliver-csv-summary", "control", 1))
     write_json(ctrl_nr.directory / TRIAL_FILE, ctrl_nr.record.model_copy(update={"run_ids": []}))
+    seal_trial(d_norunids, ctrl_nr.directory)
     g_nr = {g.arm: g for g in grade_output(d_norunids)}["control"]
     assert g_nr.triage == "blocked" and {"incomplete_evidence", "missing_runs"} <= set(g_nr.flags)
 
@@ -2204,6 +2167,7 @@ def test_g4_required_evidence_manifest_and_thread_bound_state(tmp_path: Path):
     # Without the manifest nothing says the files are the collected ones, so the trial is not scored either.
     d_gone = _copy("manifest_missing")
     (trial_dir(d_gone, "deliver-csv-summary", "control", 1) / USER_DATA_MANIFEST_FILE).unlink()
+    seal_trial(d_gone, trial_dir(d_gone, "deliver-csv-summary", "control", 1))
     g_gone = {g.arm: g for g in grade_output(d_gone)}
     assert (g_gone["control"].triage, g_gone["control"].passed) == ("blocked", None) and {"incomplete_evidence", "missing_manifest"} <= set(g_gone["control"].flags)
     assert g_gone["treatment"].passed is True
@@ -2398,6 +2362,7 @@ def test_g6_retry_pending_timeout_no_prose_attribution_script_fault_generic_and_
         status="timeout",
         error=TrialError(phase="run", type="WallBudgetExceeded", message="turn 1 cancelled"),
         events=retry_log.events,
+        gateway_log=synthetic.retry_warning("upstream unavailable"),
         runs=[synthetic.run_record(retry_log.events, status="interrupted")],
     )
 
@@ -2417,6 +2382,7 @@ def test_g6_retry_pending_timeout_no_prose_attribution_script_fault_generic_and_
         status="timeout",
         error=TrialError(phase="run", type="WallBudgetExceeded", message="turn 1 cancelled"),
         events=mid_retry_log.events,
+        gateway_log=synthetic.retry_warning("connection reset"),
         runs=[synthetic.run_record(mid_retry_log.events, status="interrupted")],
     )
 
@@ -2435,6 +2401,7 @@ def test_g6_retry_pending_timeout_no_prose_attribution_script_fault_generic_and_
         status="timeout",
         error=TrialError(phase="run", type="WallBudgetExceeded", message="turn 1 cancelled"),
         events=after_resp_log.events,
+        gateway_log=synthetic.retry_warning("connection reset"),
         runs=[synthetic.run_record(after_resp_log.events, status="interrupted")],
     )
 
@@ -2453,6 +2420,7 @@ def test_g6_retry_pending_timeout_no_prose_attribution_script_fault_generic_and_
         status="timeout",
         error=TrialError(phase="run", type="WallBudgetExceeded", message="turn 1 cancelled"),
         events=after_tool_log.events,
+        gateway_log=synthetic.retry_warning("connection reset"),
         runs=[synthetic.run_record(after_tool_log.events, status="interrupted")],
     )
 
@@ -2650,3 +2618,441 @@ def test_g7_strict_json_csv_and_absurd_values_are_wrong_answers_not_eval_errors(
     assert _grade_mutation("incident_crlf_reordered", incident, lambda x: json.dumps(dict(reversed(list(json.loads(x).items())))).replace("\n", "\r\n")).passed is True
     assert _grade_mutation("inventory_no_nl", inventory, lambda x: x.rstrip("\n")).passed is True
     assert _grade_mutation("inventory_crlf_float", inventory, lambda x: x.replace("\n", "\r\n").replace(",100", ",100.0")).passed is True
+
+
+# Round 5. Exercise the same files that the CLI reads, including seals on planned trials.
+SALES = "deliver-csv-summary"
+
+
+@pytest.mark.parametrize("damage", ["foreign", "record", "events", "plan", "missing", "link", "no_plan"])
+def test_seal_precedes_trial_and_task_reads(tmp_path: Path, damage: str):
+    out = _make_valid_planned_output(tmp_path / "out")
+    directory = trial_dir(out, SALES, "control", 1)
+    if damage == "foreign":
+        other = _make_valid_planned_output(tmp_path / "other")
+        shutil.rmtree(directory)
+        shutil.copytree(trial_dir(other, SALES, "control", 1), directory)
+    elif damage == "record":
+        (directory / TRIAL_FILE).unlink()
+    elif damage == "events":
+        (directory / EVENTS_FILE).write_bytes(b"{")
+    elif damage == "plan":
+        write_json(out / EXPERIMENT_FILE, read_json(out / EXPERIMENT_FILE) | {"trials": 2})
+    elif damage == "missing":
+        (directory / SEAL_FILE).unlink()
+    elif damage == "link":
+        data = directory / "user-data"
+        data.rename(tmp_path / "outside")
+        symlink_or_skip(data, tmp_path / "outside", target_is_directory=True)
+    else:
+        (out / EXPERIMENT_FILE).unlink()
+
+    plan = read_experiment(out)
+    grade = grade_output(out)[0]
+    assert (grade.task_id, grade.arm, grade.rep, grade.triage, grade.passed) == (SALES, "control", 1, "eval_error", None)
+    assert "seal_broken" in grade.flags and grade.triage_reason == verify_seal(out, directory, plan)
+    assert not grade.checks and grade.metrics.llm_calls == 0
+    if plan:
+        assert (grade.experiment, grade.execution_id, grade.seal_sha256) == (plan.name, plan.execution_id, seal_digest(directory))
+    report = build_report(out)
+    assert report["paired"]["pairs"] == 0 and report["paired"]["pass_rate_delta_pp"] is None
+
+
+def test_grades_bind_execution_and_seal_and_bare_evidence_is_unverified(tmp_path: Path):
+    out = _make_valid_planned_output(tmp_path / "out")
+    plan = read_experiment(out)
+    for grade in grade_output(out):
+        assert grade.execution_id == plan.execution_id
+        assert grade.seal_sha256 == seal_digest(trial_dir(out, SALES, grade.arm, 1))
+    bare = tmp_path / "bare"
+    synthetic.write_trial(bare, task_id=SALES, events=synthetic.delivery_events("go", []))
+    (grade,) = grade_output(bare)
+    assert grade.triage == "behavior" and grade.execution_id is grade.seal_sha256 is None
+    first = build_report(bare)["caveats"][0]
+    assert "no plan" in first and "not verified" in first
+
+
+@pytest.mark.parametrize("change", [{"execution_id": "1" * 32}, {"assembly_fingerprint": None}, {"assembly_fingerprint": "another"}])
+def test_sealed_record_must_match_planned_execution_and_assembly(tmp_path: Path, change):
+    out = _make_valid_planned_output(tmp_path / "out")
+    directory = trial_dir(out, SALES, "control", 1)
+    write_json(directory / TRIAL_FILE, read_json(directory / TRIAL_FILE) | change)
+    seal_trial(out, directory)
+    grade, peer = grade_output(out)
+    assert grade.triage == "eval_error" and grade.passed is None and peer.passed is True
+    assert ("assembly_mismatch" if "assembly_fingerprint" in change else "evidence_mismatch") in grade.flags
+    assert build_report(out)["paired"]["pass_rate_delta_pp"] is None
+
+
+@pytest.mark.parametrize("changed", ["task.yaml", "hidden/expected.json", "seed/uploads/sales.csv"])
+def test_default_grader_checks_both_staged_digests(tmp_path: Path, changed: str):
+    out = _make_valid_planned_output(tmp_path / "out")
+    (staged_tasks_dir(out) / SALES / changed).unlink()
+    grades = grade_output(out)
+    assert len(grades) == 2 and all(g.triage == "eval_error" and "task_changed" in g.flags for g in grades)
+    assert build_report(out)["paired"]["pass_rate_delta_pp"] is None
+
+
+@pytest.mark.parametrize("override", [True, False])
+def test_one_private_grader_snapshot_per_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: bool):
+    out = _make_valid_planned_output(tmp_path / "out")
+    root = staged_tasks_dir(out)
+    if override:
+        root = shutil.copytree(root, tmp_path / "fixed")
+    hidden = root / SALES / "hidden" / "expected.json"
+    grade_one = checks.grade_trial
+
+    def change_after_control(bundle, task, **kwargs):
+        result = grade_one(bundle, task, **kwargs)
+        if result.arm == "control":
+            write_json(hidden, read_json(hidden) | {"grand_total": 1401})
+        return result
+
+    monkeypatch.setattr(checks, "grade_trial", change_after_control)
+    control, treatment = grade_output(out, tasks_dir=root) if override else grade_output(out)
+    assert read_json(hidden)["grand_total"] == 1401
+    assert control.grader_digest == treatment.grader_digest and control.passed is treatment.passed is True
+    assert all("task_changed_during_grading" in g.flags for g in (control, treatment))
+    paired = build_report(out)["paired"]
+    assert paired["pairs"] == 0 and paired["pass_rate_delta_pp"] is None
+    assert "task_changed_during_grading" in paired["excluded_pairs"][0]["reason"]
+    # The next invocation must notice the edit, even when the committed task is unchanged.
+    again = grade_output(out, tasks_dir=root) if override else grade_output(out)
+    assert all(("grader_changed" in g.flags and g.passed is False) if override else ("task_changed" in g.flags and g.passed is None) for g in again)
+
+
+@pytest.mark.parametrize(
+    ("damage", "reason"),
+    [("execution", "foreign_grade"), ("seal", "stale_grade"), ("removed", "stale_grade"), ("changed_order", "stale_grade"), ("plan", "foreign_grade"), ("duplicate", "duplicate_grade"), ("digest", "missing_grader_digest")],
+)
+def test_report_refuses_unbound_rows_before_counting(tmp_path: Path, damage: str, reason: str):
+    out = _make_valid_planned_output(tmp_path / "out")
+    rows = grade_output(out)
+    directory = trial_dir(out, SALES, "control", 1)
+    if damage == "execution":
+        rows[0].execution_id = "1" * 32
+    elif damage == "seal":
+        (directory / EVENTS_FILE).write_bytes(b"")
+        seal_trial(out, directory)
+    elif damage == "removed":
+        shutil.rmtree(directory)
+    elif damage == "changed_order":
+        # The report reads order from trial.json. An edit after grading must not change the comparison.
+        write_json(directory / TRIAL_FILE, read_json(directory / TRIAL_FILE) | {"order": 99})
+    elif damage == "plan":
+        (out / EXPERIMENT_FILE).unlink()
+        (out / EXPERIMENT_FILE).mkdir()
+    elif damage == "duplicate":
+        rows.append(rows[0])
+    else:
+        for row in rows:
+            row.grader_digest = None
+    write_jsonl(out / GRADES_FILE, rows)
+    report = build_report(out)
+    assert report["arms"]["control"]["trials"] == 0
+    assert report["arms"]["treatment"]["trials"] == (0 if damage in ("digest", "plan") else 1)
+    assert report["paired"]["pass_rate_delta_pp"] is None and report["paired"]["pairs"] == 0
+    assert len(report["unexpected_rows"]) == (2 if damage in ("digest", "duplicate", "plan") else 1)
+    assert all(reason in row["reasons"] for row in report["unexpected_rows"])
+    assert reason in (out / REPORT_MD_FILE).read_text(encoding="utf-8")
+
+
+def test_redacted_user_files_and_exit_code(tmp_path: Path):
+    task = load_tasks([SALES])[0]
+    synthetic.write_plan(tmp_path, [task], trials=2)
+    events = synthetic.delivery_events("go", ["outputs/summary.json"])
+    for arm, path in (("control", "user-data/outputs/summary.json"), ("treatment", "gateway.log")):
+        synthetic.write_trial(tmp_path, task_id=SALES, arm=arm, user_data=task.reference_dir, events=events, exit_code=7, redacted_files=[path])
+    synthetic.write_trial(tmp_path, task_id=SALES, arm="control", rep=2, status="harness_error", fingerprint=None, exit_code=-9)
+    redacted, harness, ordinary = grade_output(tmp_path)
+    assert redacted.triage == "eval_error" and "redacted_user_data" in redacted.flags
+    assert ordinary.passed is True and ordinary.triage == "behavior" and harness.triage == "blocked"
+    assert all("nonzero_exit" in grade.flags for grade in (redacted, harness, ordinary))
+
+
+@pytest.mark.parametrize("damage", ["event_type", "run_id", "terminal", "deep", "tokens"])
+def test_bad_evidence_isolated_to_one_trial(tmp_path: Path, damage: str):
+    out = _make_valid_planned_output(tmp_path / "out", trials=2)
+    directory = trial_dir(out, SALES, "control", 1)
+    if damage == "event_type":
+        # r15.py damages the llm.error in a failed run, where triage consults event types.
+        _model_error(out, 1, 400)
+    events = TrialBundle(directory).events
+    if damage == "deep":
+        (directory / TRIAL_FILE).write_bytes(b"[" * 12000 + b"]" * 12000)
+    elif damage == "tokens":
+        (run,) = TrialBundle(directory).runs
+        write_json(directory / RUNS_FILE, [run | {"total_tokens": 10**400}])
+    else:
+        if damage == "terminal":
+            events[-1]["content"]["status"] = {}
+        else:
+            events[2][damage] = []
+        write_jsonl(directory / EVENTS_FILE, events)
+    seal_trial(out, directory)
+    grades = grade_output(out)
+    report = build_report(out)
+    assert grades[0].triage == "eval_error" and "evidence_unreadable" in grades[0].flags
+    assert all(g.passed is True for g in grades[1:])
+    assert report["paired"]["pairs"] == 1 and report["paired"]["excluded_pairs"][0]["control_triage"] == "eval_error"
+    assert "evidence_unreadable" in (out / REPORT_MD_FILE).read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="colon is not a valid filename character on Windows")
+def test_validate_task_reports_refused_seed_name(tmp_path: Path):
+    task = load_tasks([SALES])[0]
+    copy = shutil.copytree(task.root, tmp_path / SALES)
+    (copy / "seed/uploads/bad:name.csv").write_bytes(b"a,b\n")
+    assert any("bad:name.csv" in problem and "Gateway" in problem for problem in validate_task(load_task(copy)))
+
+
+@pytest.mark.parametrize("source", ["both", "record", "terminal", "no_terminal"])
+def test_unattended_input_on_any_turn_but_not_clarification(tmp_path: Path, source: str):
+    paused = synthetic.approval_pause_events("go")
+    run = synthetic.run_record(paused, status="waiting_for_input" if source != "terminal" else "success")
+    if source == "record":
+        paused[-1]["content"]["status"] = "success"
+    elif source == "no_terminal":
+        paused.pop()
+    question = synthetic.EventLog(run_id="second")
+    question.start("go")
+    question.ai("Which file should I use?")
+    question.finish()
+    later = synthetic.run_record(question.events)
+    events, runs = (paused, [run]) if source == "both" else (paused + question.events, [run, later])
+    synthetic.write_trial(tmp_path, task_id=SALES, events=events, runs=runs, state=synthetic.approval_pause_state())
+    synthetic.write_trial(tmp_path, task_id=SALES, arm="treatment", events=question.events, runs=[later])
+    blocked, asked = grade_output(tmp_path)
+    assert asked.triage == "behavior" and asked.passed is False
+    if source == "no_terminal":
+        assert "missing_terminal_event" in blocked.flags
+    assert blocked.triage == "blocked" and blocked.passed is None and "waiting_for_input" in blocked.flags and "input" in blocked.triage_reason
+
+
+def test_timeout_during_logged_retry_including_empty_response(tmp_path: Path):
+    for rep, detail in enumerate(["HTTP 500", "HTTP 503", "HTTP 507", "Model returned a completed response with no content", "opaque"], 1):
+        log = synthetic.EventLog()
+        log.start("go")
+        if rep == 4:
+            log.ai("")
+        else:
+            log.llm_error(detail, error_type="ScriptedProviderError")
+        log.run_error(error_type="CancelledError")
+        log.run_error(error_type="CancelledError")
+        log.finish(status="interrupted", run_end=False)
+        synthetic.write_trial(
+            tmp_path,
+            task_id=SALES,
+            rep=rep,
+            status="timeout",
+            error=TrialError(phase="run", type="WallBudgetExceeded", message="turn 1 cancelled"),
+            events=log.events,
+            runs=[synthetic.run_record(log.events, status="interrupted")],
+            gateway_log=synthetic.retry_warning(detail, attempts=2 if rep == 4 else 3),
+        )
+    grades = grade_output(tmp_path)
+    assert [g.rep for g in grades if g.triage == "blocked" and "retry_pending" in g.flags] == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize("messages", [None, [], {}, [None]])
+def test_unusable_message_list_cannot_hide_provider_failure(tmp_path: Path, messages):
+    earlier = synthetic.EventLog(run_id="earlier")
+    earlier.start("one")
+    earlier.ai("done")
+    earlier.finish()
+    failed = synthetic.model_failure_events("two", error_type="ScriptedProviderError", message="upstream unavailable")
+    runs = [synthetic.run_record(earlier.events), synthetic.run_record(failed, status="error")]
+    state = synthetic.fallback_state("two", error_reason="transient", error_status_code=503)
+    if messages is None:
+        del state["values"]["messages"]
+    else:
+        state["values"]["messages"] = messages
+    synthetic.write_trial(tmp_path, task_id=SALES, events=earlier.events + failed, runs=runs, state=state)
+    (grade,) = grade_output(tmp_path)
+    assert grade.triage == "blocked" and "state_messages_missing" in grade.flags
+
+
+def _model_error(out: Path, rep: int, status: int | None, *, delivered: bool = False):
+    task = load_tasks([SALES])[0]
+    log = synthetic.EventLog()
+    log.start("go")
+    if delivered:
+        (call,) = log.ai(tool_calls=[{"name": "present_files", "args": {"filepaths": ["/mnt/user-data/outputs/summary.json"]}}])
+        log.tool_result(call, None, "Successfully presented files", stamped=False)
+    log.llm_error("provider failure", error_type="ScriptedProviderError")
+    log.finish(status="error", delivered=["outputs/summary.json"] if delivered else [])
+    synthetic.write_trial(
+        out,
+        task_id=SALES,
+        rep=rep,
+        events=log.events,
+        runs=[synthetic.run_record(log.events, status="error")],
+        state=synthetic.fallback_state(error_reason="generic", error_status_code=status),
+        user_data=task.reference_dir if delivered else None,
+    )
+
+
+@pytest.mark.parametrize("status", [402, 404])
+def test_unusable_account_or_model_is_blocked(tmp_path: Path, status: int):
+    _model_error(tmp_path, 1, status)
+    (grade,) = grade_output(tmp_path)
+    assert grade.triage == "blocked" and "provider_error" in grade.flags and "model_error_unclassified" not in grade.flags
+
+
+def test_unclassified_model_errors_show_sensitivity_and_all_affected_trials(tmp_path: Path):
+    task = load_tasks([SALES])[0]
+    synthetic.write_plan(tmp_path, [task], trials=6)
+    for rep, code in enumerate([400, 413, 422, 499, None], 1):
+        _model_error(tmp_path, rep, code, delivered=rep == 1)
+        if rep < 5:
+            synthetic.write_trial(tmp_path, task_id=SALES, arm="treatment", rep=rep, events=synthetic.delivery_events("go", []))
+    for arm in ("control", "treatment"):
+        synthetic.write_trial(tmp_path, task_id=SALES, arm=arm, rep=6, events=synthetic.delivery_events("go", ["outputs/summary.json"]), user_data=task.reference_dir)
+    grades = grade_output(tmp_path)
+    assert all(g.triage == "behavior" and "model_error_unclassified" in g.flags for g in grades[:5])
+    assert grades[0].passed is True and grades[1].passed is False
+    report = build_report(tmp_path)
+    assert report["paired"]["pairs"] == 5 and report["paired"]["pass_rate_delta_pp"] == -20
+    assert report["arms"]["control"]["unclassified_model_error_trials"] == 5
+    assert any("control: 5" in c for c in report["caveats"])
+    rows = report["unclassified_model_errors"]
+    assert [(r["task_id"], r["arm"], r["rep"], r["status_code"], r["error_type"]) for r in rows] == [(SALES, "control", i, s, "ScriptedProviderError") for i, s in enumerate([400, 413, 422, 499, None], 1)]
+    alternate = report["without_unclassified_model_errors"]
+    assert alternate["paired"]["pairs"] == alternate["paired"]["cost_pairs"] == alternate["tasks"][SALES]["pairs"] == 1
+    assert alternate["paired"]["pass_rate_delta_pp"] == 0 and alternate["arms"]["control"]["cost"]["mean_total_tokens"] == 3300
+    md = (tmp_path / REPORT_MD_FILE).read_text(encoding="utf-8")
+    assert "400 | ScriptedProviderError" in md and "-20.00 pp" in md and "+0.00 pp" in md
+
+
+@pytest.mark.parametrize("caller", ["subagent_tokens", "middleware_tokens"])
+def test_usage_limit_for_external_calls(tmp_path: Path, caller: str):
+    events = synthetic.delivery_events("go", [])
+    for arm in ("control", "treatment"):
+        run = synthetic.run_record(events) | {caller: 20, "total_tokens": 1120, "total_input_tokens": 1020}
+        synthetic.write_trial(tmp_path, task_id=SALES, arm=arm, events=events, runs=[run])
+    grade_output(tmp_path)
+    report = build_report(tmp_path)
+    assert report["paired"]["cost_pairs"] == 1
+    assert any("Gateway" in c and "subagent" in c and "middleware" in c for c in report["caveats"])
+    assert "with complete usage" not in (tmp_path / REPORT_MD_FILE).read_text(encoding="utf-8")
+
+
+def test_missing_metrics_exclude_both_arms_from_every_cost_mean(tmp_path: Path):
+    for arm in ("control", "treatment"):
+        synthetic.write_trial(tmp_path, task_id=SALES, arm=arm, events=synthetic.delivery_events("go", []))
+    grades = grade_output(tmp_path)
+    write_jsonl(tmp_path / GRADES_FILE, [grades[0].model_dump(exclude={"metrics"}), grades[1]])
+    report = build_report(tmp_path)
+    assert report["paired"]["pairs"] == 1 and report["paired"]["cost_pairs"] == 0
+    for arm in report["arms"].values():
+        assert all(value is None for key, value in arm["cost"].items() if key.startswith("mean_"))
+
+
+def test_cache_ratios_by_order_and_impossible_reads(tmp_path: Path):
+    synthetic.write_plan(tmp_path, load_tasks([SALES]), trials=4)
+    for rep, (first, control, treatment) in enumerate([("control", 10, 60), ("treatment", 80, 20), ("treatment", 90, 10), ("control", 101, 50)], 1):
+        for arm, cached in (("control", control), ("treatment", treatment)):
+            log = synthetic.EventLog()
+            log.start("go")
+            log.ai("done", input_tokens=100, cache_read=cached)
+            log.finish()
+            synthetic.write_trial(tmp_path, task_id=SALES, arm=arm, rep=rep, order=2 * rep + int(arm != first), events=log.events)
+    grades = grade_output(tmp_path)
+    report = build_report(tmp_path)
+    ctrl, trt = (report["arms"][arm]["cost"] for arm in ("control", "treatment"))
+    assert report["paired"]["cost_pairs"] == 4 and ctrl["cache_hit_ratio"] == 0.6
+    assert ctrl["cache_by_position"]["first"] == {"pairs": 2, "measured": 1, "cache_hit_ratio": 0.1}
+    assert ctrl["cache_by_position"]["second"]["cache_hit_ratio"] == 0.85
+    assert trt["cache_by_position"]["first"]["cache_hit_ratio"] == 0.15
+    assert trt["cache_by_position"]["second"]["cache_hit_ratio"] == 0.55
+    assert "invalid_cache_read" in grades[3].flags
+    assert any("within" in c and "position" in c for c in report["caveats"])
+    md = (tmp_path / REPORT_MD_FILE).read_text(encoding="utf-8")
+    assert "85.0%" in md and "15.0%" in md and "invalid_cache_read" in md
+
+
+@pytest.mark.parametrize(
+    ("task_id", "before", "after"),
+    [
+        (SALES, "1400", "1400.0000000005"),
+        (SALES, "350", "350.00000000000000001"),
+        (SALES, "1400", "14e2"),
+        ("extract-incident-json", 'priya.nair"', 'priya.nair\\n"'),
+        ("join-inventory-csv", "SYN-101,", "SYN-101 ,"),
+        ("join-inventory-csv", ",10,100", ",1_0,1_00"),
+        ("join-inventory-csv", ",10,100", ", 10,100"),
+        ("join-inventory-csv", ",10,100", ",10,100.00000000000000001"),
+        ("join-inventory-csv", ",10,100", ",1e1,100"),
+    ],
+)
+def test_values_are_exact_and_unpadded(tmp_path: Path, task_id: str, before: str, after: str):
+    task = load_tasks([task_id])[0]
+    ref = next((task.reference_dir / "outputs").glob("*"))
+    path = f"outputs/{ref.name}"
+    original = ref.read_text(encoding="utf-8")
+    assert before in original
+    synthetic.write_trial(tmp_path, task_id=task_id, events=synthetic.delivery_events("go", [path]), files={path: original.replace(before, after)})
+    (grade,) = grade_output(tmp_path)
+    assert grade.triage == "behavior" and grade.passed is False and "wrong_value" in grade.flags
+
+
+def test_bom_is_encoding_and_decimal_zero_is_exact(tmp_path: Path):
+    task = load_tasks(["join-inventory-csv"])[0]
+    path = "outputs/inventory_value.csv"
+    data = (task.reference_dir / path).read_text(encoding="utf-8").replace(",10,100", ",10.0,100.00")
+    synthetic.write_trial(tmp_path, task_id=task.id, events=synthetic.delivery_events("go", [path]), files={path: data.encode("utf-8-sig")})
+    assert grade_output(tmp_path)[0].passed is True
+
+
+@pytest.mark.parametrize(("task_id", "key"), [(SALES, "totals"), ("extract-incident-json", "owner")])
+@pytest.mark.parametrize("case", ["depth", "size", "large_value"])
+def test_excessive_output_fails_checks_with_bounded_diagnostics(tmp_path: Path, task_id: str, key: str, case: str):
+    path = "outputs/summary.json" if task_id == SALES else "outputs/incident.json"
+    value = "[" * 1300 + "]" * 1300 if case == "depth" else json.dumps("x" * (1000000 if case == "size" else 30000))
+    synthetic.write_trial(tmp_path, task_id=task_id, events=synthetic.delivery_events("go", [path]), files={path: '{"' + key + '":' + value + "}"})
+    (grade,) = grade_output(tmp_path)
+    assert grade.triage == "behavior" and grade.passed is False
+    assert all(c.error is None for c in grade.checks) and (tmp_path / GRADES_FILE).stat().st_size < 10000
+    if case != "large_value":
+        assert all(not c.passed and case in c.detail.lower() for c in grade.checks[1:])
+
+
+def test_report_omits_an_impossible_cache_ratio_even_in_handbuilt_grades(tmp_path: Path):
+    for arm in ("control", "treatment"):
+        synthetic.write_trial(tmp_path, task_id=SALES, arm=arm, events=synthetic.delivery_events("go", []))
+    grades = grade_output(tmp_path)
+    grades[0].metrics.cache_read_tokens = grades[0].metrics.lead_input_tokens + 1
+    write_jsonl(tmp_path / GRADES_FILE, grades)
+    report = build_report(tmp_path)
+    assert report["arms"]["control"]["cost"]["cache_hit_ratio"] is None
+    assert report["paired"]["cost_pairs"] == 1 and "invalid_cache_read" in report["trial_notes"][0]["flags"]
+
+
+def test_http_status_without_retry_warning_is_not_pending(tmp_path: Path):
+    log = synthetic.EventLog()
+    log.start("go")
+    log.llm_error("HTTP 503", error_type="ScriptedProviderError")
+    log.run_error(error_type="CancelledError")
+    log.finish(status="interrupted", run_end=False)
+    synthetic.write_trial(tmp_path, task_id=SALES, status="timeout", error=TrialError(phase="run", type="WallBudgetExceeded", message="turn 1 cancelled"), events=log.events, runs=[synthetic.run_record(log.events, status="interrupted")])
+    (grade,) = grade_output(tmp_path)
+    assert grade.triage == "budget" and "retry_pending" not in grade.flags
+
+
+def test_validation_exercises_additional_positive_examples(tmp_path: Path):
+    task = load_tasks(["join-inventory-csv"])[0]
+    copy = shutil.copytree(task.root, tmp_path / task.id)
+    example = copy / "positive" / "broken" / "outputs"
+    example.mkdir(parents=True)
+    (example / "inventory_value.csv").write_bytes(b"sku,name,total_qty,stock_value\n")
+    assert any("positive/broken" in problem and "rows" in problem for problem in validate_task(load_task(copy)))
+
+
+def test_check_diagnostics_never_copy_unbounded_headers_or_delivery_paths(tmp_path: Path):
+    task = load_tasks(["join-inventory-csv"])[0]
+    path = "outputs/inventory_value.csv"
+    events = synthetic.delivery_events("go", [path] + [f"outputs/file-{i}" for i in range(500)])
+    synthetic.write_trial(tmp_path, task_id=task.id, events=events, files={path: "z" * 30000})
+    (grade,) = grade_output(tmp_path)
+    assert grade.triage == "behavior" and grade.checks[0].passed and not grade.passed
+    assert len(grade.checks[-1].detail) <= 512 and (tmp_path / GRADES_FILE).stat().st_size < 10000
