@@ -243,6 +243,20 @@ def load_previous_iteration(workspace: Path) -> dict[str, dict]:
     return result
 
 
+def script_safe_json(data) -> str:
+    """Serialize embedded data for a ``<script>`` block.
+
+    The payload carries eval output text, and an output of an HTML-generating
+    skill contains ``</script>`` (and ``<!--``) of its own. The HTML parser
+    closes the element at the first ``</script>`` it sees, even inside a JSON
+    string, so the viewer would load a truncated ``EMBEDDED_DATA`` and render
+    nothing. Escaping ``<``, ``>`` and ``&`` as JSON ``\\uXXXX`` escapes keeps
+    the payload valid JSON and inert to the parser: those characters only occur
+    inside string literals, so the escapes do not change any parsed value.
+    """
+    return json.dumps(data).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
 def generate_html(
     runs: list[dict],
     skill_name: str,
@@ -272,7 +286,7 @@ def generate_html(
     if benchmark:
         embedded["benchmark"] = benchmark
 
-    data_json = json.dumps(embedded)
+    data_json = script_safe_json(embedded)
 
     return template.replace("/*__EMBEDDED_DATA__*/", f"const EMBEDDED_DATA = {data_json};")
 
