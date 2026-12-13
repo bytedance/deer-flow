@@ -1,64 +1,28 @@
 """Unit tests for ACP agent configuration."""
 
-import json
-
 import pytest
-import yaml
 from pydantic import ValidationError
 
-from deerflow.config.acp_config import ACPAgentConfig, get_acp_agents, load_acp_config_from_dict
+from deerflow.config.acp_config import ACPAgentConfig
 from deerflow.config.app_config import AppConfig
 
 
-def setup_function():
-    """Reset ACP config before each test."""
-    load_acp_config_from_dict({})
-
-
-def test_load_acp_config_sets_agents():
-    load_acp_config_from_dict(
+def test_app_config_parses_acp_agents():
+    config = AppConfig.model_validate(
         {
-            "claude_code": {
-                "command": "claude-code-acp",
-                "args": [],
-                "description": "Claude Code for coding tasks",
-                "model": None,
-            }
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "acp_agents": {
+                "claude_code": {"command": "claude-code-acp", "description": "Claude Code"},
+                "codex": {"command": "codex-acp", "description": "Codex CLI", "args": ["--flag"], "env": {"FOO": "bar"}, "timeout_seconds": 60},
+            },
         }
     )
-    agents = get_acp_agents()
-    assert "claude_code" in agents
-    assert agents["claude_code"].command == "claude-code-acp"
-    assert agents["claude_code"].description == "Claude Code for coding tasks"
-    assert agents["claude_code"].model is None
-
-
-def test_load_acp_config_multiple_agents():
-    load_acp_config_from_dict(
-        {
-            "claude_code": {"command": "claude-code-acp", "args": [], "description": "Claude Code"},
-            "codex": {"command": "codex-acp", "args": ["--flag"], "description": "Codex CLI"},
-        }
-    )
-    agents = get_acp_agents()
-    assert len(agents) == 2
-    assert agents["codex"].args == ["--flag"]
-
-
-def test_load_acp_config_empty_clears_agents():
-    load_acp_config_from_dict({"agent": {"command": "cmd", "args": [], "description": "desc"}})
-    assert len(get_acp_agents()) == 1
-
-    load_acp_config_from_dict({})
-    assert len(get_acp_agents()) == 0
-
-
-def test_load_acp_config_none_clears_agents():
-    load_acp_config_from_dict({"agent": {"command": "cmd", "args": [], "description": "desc"}})
-    assert len(get_acp_agents()) == 1
-
-    load_acp_config_from_dict(None)
-    assert get_acp_agents() == {}
+    assert config.acp_agents["claude_code"].command == "claude-code-acp"
+    codex = config.acp_agents["codex"]
+    assert codex.description == "Codex CLI"
+    assert codex.args == ["--flag"]
+    assert codex.env == {"FOO": "bar"}
+    assert codex.timeout_seconds == 60
 
 
 def test_acp_agent_config_defaults():
@@ -77,21 +41,6 @@ def test_acp_agent_config_env_literal():
 def test_acp_agent_config_env_default_is_empty():
     cfg = ACPAgentConfig(command="my-agent", description="desc")
     assert cfg.env == {}
-
-
-def test_load_acp_config_preserves_env():
-    load_acp_config_from_dict(
-        {
-            "codex": {
-                "command": "codex-acp",
-                "args": [],
-                "description": "Codex CLI",
-                "env": {"OPENAI_API_KEY": "$OPENAI_API_KEY", "FOO": "bar"},
-            }
-        }
-    )
-    cfg = get_acp_agents()["codex"]
-    assert cfg.env == {"OPENAI_API_KEY": "$OPENAI_API_KEY", "FOO": "bar"}
 
 
 def test_acp_agent_config_with_model():
@@ -123,20 +72,6 @@ def test_acp_agent_config_timeout_seconds_rejects_non_positive():
         ACPAgentConfig(command="my-agent", description="desc", timeout_seconds=0)
 
 
-def test_load_acp_config_preserves_timeout_seconds():
-    load_acp_config_from_dict(
-        {
-            "codex": {
-                "command": "codex-acp",
-                "args": [],
-                "description": "Codex CLI",
-                "timeout_seconds": 60,
-            }
-        }
-    )
-    assert get_acp_agents()["codex"].timeout_seconds == 60
-
-
 def test_acp_agent_config_missing_command_raises():
     with pytest.raises(ValidationError):
         ACPAgentConfig(description="No command provided")
@@ -145,53 +80,3 @@ def test_acp_agent_config_missing_command_raises():
 def test_acp_agent_config_missing_description_raises():
     with pytest.raises(ValidationError):
         ACPAgentConfig(command="my-agent")
-
-
-def test_get_acp_agents_returns_empty_by_default():
-    """After clearing, should return empty dict."""
-    load_acp_config_from_dict({})
-    assert get_acp_agents() == {}
-
-
-def test_app_config_reload_without_acp_agents_clears_previous_state(tmp_path, monkeypatch):
-    config_path = tmp_path / "config.yaml"
-    extensions_path = tmp_path / "extensions_config.json"
-    extensions_path.write_text(json.dumps({"mcpServers": {}, "skills": {}}), encoding="utf-8")
-
-    config_with_acp = {
-        "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
-        "models": [
-            {
-                "name": "test-model",
-                "use": "langchain_openai:ChatOpenAI",
-                "model": "gpt-test",
-            }
-        ],
-        "acp_agents": {
-            "codex": {
-                "command": "codex-acp",
-                "args": [],
-                "description": "Codex CLI",
-            }
-        },
-    }
-    config_without_acp = {
-        "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
-        "models": [
-            {
-                "name": "test-model",
-                "use": "langchain_openai:ChatOpenAI",
-                "model": "gpt-test",
-            }
-        ],
-    }
-
-    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions_path))
-
-    config_path.write_text(yaml.safe_dump(config_with_acp), encoding="utf-8")
-    AppConfig.from_file(str(config_path))
-    assert set(get_acp_agents()) == {"codex"}
-
-    config_path.write_text(yaml.safe_dump(config_without_acp), encoding="utf-8")
-    AppConfig.from_file(str(config_path))
-    assert get_acp_agents() == {}
