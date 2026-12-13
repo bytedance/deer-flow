@@ -500,7 +500,7 @@ class DeerFlowClient:
         # callbacks at the graph invocation root so a single embedded run
         # produces one trace with correct session_id / user_id propagation.
         # Attaching them again on the model would emit duplicate spans.
-        chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, attach_tracing=False, model_overrides=agent_model_overrides)
+        chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=self._app_config, attach_tracing=False, model_overrides=agent_model_overrides)
         mcp_discovery_status = {"complete": True}
         tools = self._get_tools(
             model_name=model_name,
