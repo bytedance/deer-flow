@@ -6069,16 +6069,44 @@ class TestRunnableConfigRecursionLimit:
 
         assert config["recursion_limit"] == 100
 
-    def test_explicit_override_respected_and_clamped_to_max(self, client, mock_app_config):
+    def test_explicit_override_preserved_even_above_max_recursion_limit(self, client, mock_app_config):
         mock_app_config.recursion_limit = 250
-        mock_app_config.max_recursion_limit = 500
+        mock_app_config.max_recursion_limit = 1000
 
         assert client._get_runnable_config("t1", recursion_limit=75)["recursion_limit"] == 75
-        assert client._get_runnable_config("t1", recursion_limit=900)["recursion_limit"] == 500
+        assert client._get_runnable_config("t1", recursion_limit=1500)["recursion_limit"] == 1500
         assert client._get_runnable_config("t1", recursion_limit=None)["recursion_limit"] == 250
         assert client._get_runnable_config("t1", recursion_limit=0)["recursion_limit"] == 250
         assert client._get_runnable_config("t1", recursion_limit=-5)["recursion_limit"] == 250
         assert client._get_runnable_config("t1", recursion_limit=True)["recursion_limit"] == 250
+
+    def test_headless_cli_explicit_recursion_limit_above_max_reaches_langgraph(self, client, mock_app_config, monkeypatch, capsys):
+        from deerflow.tui import cli
+
+        mock_app_config.recursion_limit = 250
+        mock_app_config.max_recursion_limit = 1000
+
+        captured_configs = []
+        fake_agent = MagicMock()
+
+        def _fake_stream(_state, config=None, **_kwargs):
+            captured_configs.append(config)
+            return iter([("messages", (AIMessageChunk(content="done", id="m-cli"), {}))])
+
+        fake_agent.stream.side_effect = _fake_stream
+        monkeypatch.setattr(client, "_ensure_agent", lambda config, context=None: (fake_agent, "test-model"))
+        monkeypatch.setattr(
+            cli,
+            "_make_session",
+            lambda: SimpleNamespace(client=client, resolve_thread=lambda _plan: "thread-cli"),
+        )
+
+        rc = cli.main(["--recursion-limit", "1500", "--print", "long task"])
+
+        assert rc == 0
+        assert capsys.readouterr().out == "done\n"
+        assert len(captured_configs) == 1
+        assert captured_configs[0]["recursion_limit"] == 1500
 
 
 # ===========================================================================

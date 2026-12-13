@@ -367,7 +367,16 @@ class DeerFlowClient:
         reload_extensions_config()
 
     def _resolve_recursion_limit(self, override: Any = None) -> int:
-        """Resolve effective ``recursion_limit`` from overrides and ``AppConfig``."""
+        """Resolve effective ``recursion_limit`` from overrides and ``AppConfig``.
+
+        Explicit positive integer overrides from trusted in-process CLI and
+        embedded callers are passed through unclamped; ``max_recursion_limit``
+        caps the configured ``AppConfig.recursion_limit`` default when no
+        explicit budget is supplied.
+        """
+        if isinstance(override, int) and not isinstance(override, bool) and override > 0:
+            return override
+
         raw_default = getattr(self._app_config, "recursion_limit", None)
         default_limit = raw_default if isinstance(raw_default, int) and not isinstance(raw_default, bool) and raw_default > 0 else _DEFAULT_RECURSION_LIMIT
         raw_max = getattr(self._app_config, "max_recursion_limit", None)
@@ -380,18 +389,7 @@ class DeerFlowClient:
                 max_limit,
             )
             default_limit = max_limit
-
-        if override is None or isinstance(override, bool) or not isinstance(override, int) or override <= 0:
-            return default_limit
-        if max_limit is not None and override > max_limit:
-            logger.warning(
-                "clamped recursion_limit override %d -> %d (max %d)",
-                override,
-                max_limit,
-                max_limit,
-            )
-            return max_limit
-        return override
+        return default_limit
 
     def _get_runnable_config(self, thread_id: str, **overrides) -> RunnableConfig:
         """Build a RunnableConfig for agent invocation."""
