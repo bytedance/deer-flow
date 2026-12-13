@@ -20,7 +20,7 @@
 # ============================================================================
 # Bump this number when the config schema changes.
 # Run `make config-upgrade` to merge new fields into your local config.yaml.
-config_version: 69
+config_version: 70
 
 # Optional operator-owned literal prompt extensions (see CONFIGURATION.md):
 # lead_prompt_overlay:
@@ -155,6 +155,20 @@ max_recursion_limit: 1000
 #                                      # (optional; omit → hits billed at miss price)
 
 models:
+  # Provider-availability fallbacks are opt-in per model. When the primary
+  # provider stays unavailable after the retry budget is exhausted (or its
+  # circuit breaker opens), the run continues on the first usable entry in
+  # declared order. Entries must name other models in this list, are re-checked
+  # against the caller's model:use authorization during agent assembly, and
+  # inherit the run's thinking setting. This is a failover policy, not a
+  # quality or cost ranking; sampling overrides declared on the primary are not
+  # applied to a fallback.
+  #
+  # - name: primary-model
+  #   use: langchain_openai:ChatOpenAI
+  #   model: gpt-4o
+  #   fallbacks: [backup-model]
+
   # Example: Volcengine (Doubao) model
   # - name: doubao-seed-1.8
   #   display_name: Doubao-Seed-1.8

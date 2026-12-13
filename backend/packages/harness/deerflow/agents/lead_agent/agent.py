@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import logging
 import secrets
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -69,6 +69,7 @@ from deerflow.config.subagents_config import (
 )
 from deerflow.mcp.agent_auth import AGENT_AUTH_CONTEXT_KEY, AgentMcpAuthority
 from deerflow.models import create_chat_model
+from deerflow.models.fallbacks import resolve_model_fallbacks
 from deerflow.models.reasoning import resolve_reasoning_contract, resolve_reasoning_request
 from deerflow.runtime.checkpoint_mode import (
     INTERNAL_CHECKPOINT_MODE_KEY,
@@ -501,6 +502,7 @@ def build_middlewares(
     extensions=None,
     subagent_execution_capacity: int | None = None,
     computer_takeover_registered: bool = False,
+    model_fallbacks: Sequence[object] = (),
 ):
     """Build the lead-agent middleware chain based on runtime configuration.
 
@@ -559,6 +561,12 @@ def build_middlewares(
         runtime_middleware_kwargs["owns_agent_skill_projection"] = False
     if authorization_provider is not None:
         runtime_middleware_kwargs["authorization_provider"] = authorization_provider
+    if model_fallbacks:
+        runtime_middleware_kwargs["model_fallbacks"] = model_fallbacks
+        if model_name is not None:
+            # Names the primary in the llm_model_fallback stream event so the
+            # recorded switch does not have to infer it from provider internals.
+            runtime_middleware_kwargs["primary_model_name"] = model_name
     if skill_authorization is not None:
         # Shared with the runtime chain (ToolErrorHandlingMiddleware gates the
         # skill-file-load stamp on the same skill:activate decision the
@@ -1215,6 +1223,17 @@ def _assemble_lead_agent(
         # contracts hand the factory the provider value they resolved to.
         reasoning_effort = resolved_reasoning.reasoning_effort
 
+    # Provider-availability fallbacks are resolved once per assembly: unknown or
+    # unauthorized names are dropped, and each model is built here so the
+    # middleware's error path never constructs a provider mid-failure.
+    model_fallbacks = resolve_model_fallbacks(
+        model_name,
+        app_config=resolved_app_config,
+        context=cfg,
+        thinking_enabled=thinking_enabled,
+        reasoning_effort=reasoning_effort,
+    )
+
     logger.info(
         "Create Agent(%s) -> thinking_enabled: %s, reasoning_effort: %s, model_name: %s, is_plan_mode: %s, subagent_enabled: %s, max_concurrent_subagents: %s, max_total_subagents: %s",
         agent_name or "default",
@@ -1235,6 +1254,7 @@ def _assemble_lead_agent(
         {
             "agent_name": agent_name or "default",
             "model_name": model_name or "default",
+            "model_fallbacks": [fallback.name for fallback in model_fallbacks] or None,
             "thinking_enabled": thinking_enabled,
             "reasoning_effort": reasoning_effort,
             "is_plan_mode": is_plan_mode,
@@ -1331,6 +1351,7 @@ def _assemble_lead_agent(
             authorization_provider=_authz_provider,
             skill_authorization=skill_authorization,
             subagent_execution_capacity=subagent_execution_capacity,
+            model_fallbacks=model_fallbacks,
         )
         middlewares, declared_authorized = narrow_declared_tools(
             middlewares,
@@ -1506,6 +1527,7 @@ def _assemble_lead_agent(
         skill_authorization=skill_authorization,
         subagent_execution_capacity=subagent_execution_capacity,
         computer_takeover_registered=has_computer_takeover_tool,
+        model_fallbacks=model_fallbacks,
     )
     middlewares, declared_authorized = narrow_declared_tools(
         middlewares,

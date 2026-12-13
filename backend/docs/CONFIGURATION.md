@@ -332,6 +332,49 @@ models:
           type: enabled
 ```
 
+#### Provider fallbacks
+
+A model profile may name an ordered list of other configured models to switch
+to when its provider stays unavailable:
+
+```yaml
+models:
+  - name: primary-model
+    use: langchain_openai:ChatOpenAI
+    model: gpt-4o
+    fallbacks: [backup-model]
+
+  - name: backup-model
+    use: langchain_openai:ChatOpenAI
+    model: gpt-4o-mini
+    base_url: https://another-provider.example/v1
+```
+
+The chain is resolved once per agent assembly, before the run starts:
+
+- Each entry must name a model in the same `models:` list. Unknown names, the
+  model itself and duplicates are rejected or skipped with a warning.
+- With `authorization.enabled`, every entry is checked against the caller's
+  `model:use` policy. An unauthorized entry is never used as a bypass.
+- Each fallback model is built with the run's resolved thinking and
+  reasoning-effort request (its own contract normalizes what it cannot honor).
+  The primary profile's per-agent sampling overrides are **not** copied: they
+  were authored for the primary model and may be invalid on another provider.
+
+At runtime the switch happens only for provider-availability failures: a
+transient error that exhausts its retry budget, a burst-rate limit, an empty
+response, or an open circuit breaker. Context-overflow, authentication, quota
+and generic (often request-shape) errors are deterministic for that request and
+never switch models.
+
+A switch is sticky for the rest of the run: once the agent moves to a fallback
+it stays there, even if the primary recovers, so a long task does not flap
+between providers. Each switch emits an `llm_model_fallback` custom stream event
+with the model that failed, the selected fallback name and the failure reason;
+the run metadata records the resolved chain. The configured model (and the
+assembly fingerprint) still describe the primary, so the event, not the run's
+model name, is the authoritative record of a degraded turn.
+
 #### Models registered through the Web
 
 An administrator can open **Settings → Models → Add model**, select a provider,

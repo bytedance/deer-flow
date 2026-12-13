@@ -4,7 +4,7 @@ import asyncio
 import logging
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, override
 
 from langchain.agents import AgentState
@@ -428,6 +428,8 @@ def _build_runtime_middlewares(
     skill_authorization=None,
     user_id: str | None = None,
     skill_storage: SkillStorage | None = None,
+    model_fallbacks: Sequence[object] = (),
+    primary_model_name: str | None = None,
 ) -> list[AgentMiddleware]:
     """Build shared base middlewares for agent execution."""
     from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
@@ -488,7 +490,13 @@ def _build_runtime_middlewares(
         from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
 
         tail.append(DanglingToolCallMiddleware())
-    tail.append(LLMErrorHandlingMiddleware(app_config=app_config))
+    tail.append(
+        LLMErrorHandlingMiddleware(
+            app_config=app_config,
+            primary_model_name=primary_model_name,
+            fallback_models=model_fallbacks,
+        )
+    )
 
     # ToolReceiptMiddleware is the outermost wrap_tool_call layer: Guardrail,
     # SandboxAudit, ReadBeforeWrite, and ToolProgress can all short-circuit a
@@ -632,6 +640,8 @@ def build_lead_runtime_middlewares(
     skill_authorization=None,
     user_id: str | None = None,
     skill_storage: SkillStorage | None = None,
+    model_fallbacks: Sequence[object] = (),
+    primary_model_name: str | None = None,
 ) -> list[AgentMiddleware]:
     """Middlewares shared by lead agent runtime before lead-only middlewares."""
     return _build_runtime_middlewares(
@@ -649,6 +659,8 @@ def build_lead_runtime_middlewares(
         skill_authorization=skill_authorization,
         user_id=user_id,
         skill_storage=skill_storage,
+        model_fallbacks=model_fallbacks,
+        primary_model_name=primary_model_name,
     )
 
 
@@ -667,6 +679,7 @@ def build_subagent_runtime_middlewares(
     skill_authorization=None,
     extensions=None,
     skill_storage: SkillStorage | None = None,
+    model_fallbacks: Sequence[object] = (),
 ) -> list[AgentMiddleware]:
     """Middlewares shared by subagent runtime before subagent-only middlewares.
 
@@ -704,6 +717,8 @@ def build_subagent_runtime_middlewares(
         skill_authorization=skill_authorization,
         user_id=user_id,
         skill_storage=skill_storage,
+        model_fallbacks=model_fallbacks,
+        primary_model_name=model_name,
     )
 
     # Enabled/configured skills are discoverable metadata, not authority over

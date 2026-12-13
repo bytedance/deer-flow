@@ -8,7 +8,7 @@ import random
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, override
 
@@ -402,8 +402,19 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
     # burst-rate (limit_burst_rate) spikes. See _get_process_limiter.
     max_concurrent_llm_calls: int = 0
 
-    def __init__(self, *, app_config: AppConfig, **kwargs: Any) -> None:
+    def __init__(self, *, app_config: AppConfig, primary_model_name: str | None = None, fallback_models: Sequence[Any] = (), **kwargs: Any) -> None:
         super().__init__(**kwargs)
+
+        # Assembly-resolved fallback chain (see ``deerflow.models.fallbacks``).
+        # Each entry carries the configured name and an already-built model, so
+        # the error path never constructs providers while a request is failing.
+        self.primary_model_name = primary_model_name
+        self.fallback_models = tuple(fallback_models)
+        # Sticky for the lifetime of this middleware instance: once a run moves
+        # to a fallback it stays there, so a recovered primary does not cause a
+        # second mid-run switch. The instance is assembled per run.
+        self._active_fallback: Any | None = None
+        self._tried_fallback_names: set[str] = set()
 
         self.circuit_failure_threshold = app_config.circuit_breaker.failure_threshold
         self.circuit_recovery_timeout_sec = app_config.circuit_breaker.recovery_timeout_sec
@@ -858,6 +869,86 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         except Exception:
             logger.debug("Failed to emit async llm_retry event", exc_info=True)
 
+    # --- Model fallback -----------------------------------------------------
+
+    @staticmethod
+    def _model_label(model: Any) -> str | None:
+        for attr in ("model_name", "model", "deployment_name"):
+            value = getattr(model, attr, None)
+            if isinstance(value, str) and value:
+                return value
+        return None
+
+    @staticmethod
+    def _can_fallback(reason: str) -> bool:
+        """Only provider-availability failures may switch models.
+
+        Context overflow, auth, quota and generic (often request-shape) errors
+        are deterministic for the payload or the deployment, not proof that the
+        provider is down; retrying another model would hide the real problem.
+        """
+        return reason in {"transient", "burst_rate", "empty_response"}
+
+    def _bind_active_fallback(self, request: ModelRequest) -> ModelRequest:
+        """Rebind the request to the run's active fallback, when it has one."""
+        if self._active_fallback is None:
+            return request
+        return request.override(model=self._active_fallback.model)
+
+    def _activate_next_fallback(self, request: ModelRequest, *, reason: str) -> tuple[ModelRequest, str] | None:
+        """Move the request to the next untried fallback model, or return None."""
+        for fallback in self.fallback_models:
+            name = getattr(fallback, "name", None)
+            if not isinstance(name, str) or name in self._tried_fallback_names:
+                continue
+            try:
+                rebound = request.override(model=fallback.model)
+            except Exception:
+                logger.warning("Could not bind fallback model '%s' to the request; skipping it.", name, exc_info=True)
+                self._tried_fallback_names.add(name)
+                continue
+            self._tried_fallback_names.add(name)
+            self._active_fallback = fallback
+            logger.warning(
+                "LLM provider unavailable (%s) after retries; switching to fallback model '%s'.",
+                reason,
+                name,
+            )
+            return rebound, name
+        return None
+
+    def _build_fallback_event(self, request: ModelRequest, to_model: str, reason: str, *, from_model: str | None = None) -> dict[str, Any]:
+        from_model = from_model or self.primary_model_name or self._model_label(getattr(request, "model", None))
+        return {
+            "type": "llm_model_fallback",
+            "from_model": from_model,
+            "to_model": to_model,
+            "reason": reason,
+            "message": f"Model '{from_model}' is unavailable ({reason}); continuing with fallback model '{to_model}'.",
+        }
+
+    def _emit_fallback_event(self, request: ModelRequest, to_model: str, reason: str, *, from_model: str | None = None) -> None:
+        try:
+            from langgraph.config import get_stream_writer
+
+            writer = get_stream_writer()
+            emit_custom_event(self._build_fallback_event(request, to_model, reason, from_model=from_model), writer=writer)
+        except GraphBubbleUp:
+            raise
+        except Exception:
+            logger.debug("Failed to emit llm_model_fallback event", exc_info=True)
+
+    async def _aemit_fallback_event(self, request: ModelRequest, to_model: str, reason: str, *, from_model: str | None = None) -> None:
+        try:
+            from langgraph.config import get_stream_writer
+
+            writer = get_stream_writer()
+            await aemit_custom_event(self._build_fallback_event(request, to_model, reason, from_model=from_model), writer=writer)
+        except GraphBubbleUp:
+            raise
+        except Exception:
+            logger.debug("Failed to emit async llm_model_fallback event", exc_info=True)
+
     @staticmethod
     def _declared_output_cap(request: Any) -> int | None:
         """Return the request's per-call output cap, when the caller declares one."""
@@ -909,14 +1000,26 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelCallResult:
+        request = self._bind_active_fallback(request)
         admission = _CircuitAdmission()
-        if self._check_circuit(probe_token=admission):
-            return self._build_error_fallback_message(
-                self._build_circuit_breaker_message(),
-                error_type="CircuitBreakerOpen",
-                reason="circuit_open",
-                detail="LLM circuit breaker is open",
-            )
+        # A run already on a fallback must not be fast-failed by the primary
+        # provider's open circuit; the fallback is exactly the escape hatch.
+        if self._active_fallback is None and self._check_circuit(probe_token=admission):
+            switched = self._activate_next_fallback(request, reason="circuit_open")
+            if switched is None:
+                return self._build_error_fallback_message(
+                    self._build_circuit_breaker_message(),
+                    error_type="CircuitBreakerOpen",
+                    reason="circuit_open",
+                    detail="LLM circuit breaker is open",
+                )
+            request, fallback_name = switched
+            try:
+                self._emit_fallback_event(request, fallback_name, "circuit_open")
+            except GraphBubbleUp:
+                self._release_half_open_probe(admission=admission)
+                raise
+            admission = _CircuitAdmission()
 
         attempt = 1
         prev_delay_ms: int | None = None
@@ -981,6 +1084,20 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 else:
                     # These outcomes do not show that the provider is broadly unavailable.
                     self._release_half_open_probe(admission=admission)
+                if self._can_fallback(reason):
+                    failed_model = getattr(self._active_fallback, "name", None) or self.primary_model_name
+                    switched = self._activate_next_fallback(request, reason=reason)
+                    if switched is not None:
+                        request, fallback_name = switched
+                        try:
+                            self._emit_fallback_event(request, fallback_name, reason, from_model=failed_model)
+                        except GraphBubbleUp:
+                            raise
+                        admission = _CircuitAdmission()
+                        attempt = 1
+                        prev_delay_ms = None
+                        overflow_trimmed = False
+                        continue
                 return self._build_user_fallback_message(exc, reason)
 
     @override
@@ -989,14 +1106,25 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelCallResult:
+        request = self._bind_active_fallback(request)
         admission = _CircuitAdmission()
-        if self._check_circuit(probe_token=admission):
-            return self._build_error_fallback_message(
-                self._build_circuit_breaker_message(),
-                error_type="CircuitBreakerOpen",
-                reason="circuit_open",
-                detail="LLM circuit breaker is open",
-            )
+        # See the sync path: an active fallback bypasses the primary's circuit.
+        if self._active_fallback is None and self._check_circuit(probe_token=admission):
+            switched = self._activate_next_fallback(request, reason="circuit_open")
+            if switched is None:
+                return self._build_error_fallback_message(
+                    self._build_circuit_breaker_message(),
+                    error_type="CircuitBreakerOpen",
+                    reason="circuit_open",
+                    detail="LLM circuit breaker is open",
+                )
+            request, fallback_name = switched
+            try:
+                await self._aemit_fallback_event(request, fallback_name, "circuit_open")
+            except GraphBubbleUp:
+                self._release_half_open_probe(admission=admission)
+                raise
+            admission = _CircuitAdmission()
 
         attempt = 1
         prev_delay_ms: int | None = None
@@ -1060,6 +1188,20 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                     else:
                         # These outcomes do not show that the provider is broadly unavailable.
                         self._release_half_open_probe(admission=admission)
+                    if self._can_fallback(reason):
+                        failed_model = getattr(self._active_fallback, "name", None) or self.primary_model_name
+                        switched = self._activate_next_fallback(request, reason=reason)
+                        if switched is not None:
+                            request, fallback_name = switched
+                            try:
+                                await self._aemit_fallback_event(request, fallback_name, reason, from_model=failed_model)
+                            except GraphBubbleUp:
+                                raise
+                            admission = _CircuitAdmission()
+                            attempt = 1
+                            prev_delay_ms = None
+                            overflow_trimmed = False
+                            continue
                     return self._build_user_fallback_message(exc, reason)
         except asyncio.CancelledError:
             # Cancellation can arrive during admission, the provider call, retry
