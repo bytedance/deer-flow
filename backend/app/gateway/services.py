@@ -427,6 +427,8 @@ async def _orphan_recovery_observed_after_heartbeat(
     record: RunRecord,
     run_mgr: RunManager,
     bridge: StreamBridge,
+    *,
+    check_missing_stream: bool = False,
 ) -> str | None:
     """Return why durable state proves that the stream producer is gone.
 
@@ -443,6 +445,12 @@ async def _orphan_recovery_observed_after_heartbeat(
     retain the historical conservative behavior.
     """
     refreshed = await run_mgr.get(record.run_id, user_id=record.user_id)
+    if check_missing_stream:
+        # A peer's admission snapshot can still say running after the owner
+        # finished and cleaned up. Reuse this heartbeat's owner-scoped read.
+        current = refreshed if record.store_only and refreshed is not None else record
+        if await _terminal_record_stream_missing(bridge, current):
+            return _TERMINAL_STREAM_RECOVERED
     if refreshed is None or not _run_is_terminal(refreshed):
         return None
     if refreshed.stop_reason in (
@@ -3804,6 +3812,7 @@ async def sse_consumer(
             # Cleanup can delete the stream after the check above but before
             # the first read. The bridge then idles as if the producer had not
             # published yet, so recheck once the subscription goes quiet.
+            # Keep this first-entry guard in sync with _consume_until_terminal.
             if entry is HEARTBEAT_SENTINEL and not stream_entry_seen and await _terminal_record_stream_missing(bridge, record):
                 terminal_emitted = True
                 yield missing_stream_frame()
@@ -3976,13 +3985,13 @@ async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_m
                     gap_seen = True
                     break
                 if entry is HEARTBEAT_SENTINEL:
-                    # Redis can lose the stream between EXISTS and the first read.
-                    if not stream_entry_seen and await _terminal_record_stream_missing(bridge, record):
-                        return True
+                    # As in sse_consumer, Redis can lose the stream between EXISTS
+                    # and the first read. Each resubscription has its own window.
                     completion_reason = await _orphan_recovery_observed_after_heartbeat(
                         record,
                         run_mgr,
                         bridge,
+                        check_missing_stream=not stream_entry_seen,
                     )
                     if completion_reason == _TERMINAL_STREAM_RECOVERED or (completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and expired_heartbeat_seen):
                         if completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and not await _cleanup_expired_stream_producer(
