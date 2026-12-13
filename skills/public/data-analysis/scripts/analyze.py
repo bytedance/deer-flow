@@ -403,7 +403,7 @@ def _load_csv(
     try:
         with _csv_source(file_path) as source:
             con.execute(
-                f"CREATE TABLE {_quote_identifier(table_name)} AS SELECT * FROM read_csv_auto(?)",
+                f"CREATE TABLE {_quote_identifier(table_name)} AS SELECT * FROM read_csv_auto(?, hive_partitioning = false)",
                 [source],
             )
         table_map[alias] = table_name
