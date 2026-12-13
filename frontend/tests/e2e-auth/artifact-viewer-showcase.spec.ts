@@ -42,6 +42,48 @@ test.describe("standalone artifact viewer access", () => {
     expect(errors).toEqual([]);
   });
 
+  test("keeps the 2026 Horizons theme and section navigation working in the sandbox", async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme: "light" });
+    // The artwork and its script are bundled. External font styles are optional.
+    await page.route(
+      /^https:\/\/(?:fonts\.googleapis\.com|fonts\.gstatic\.com|cdnjs\.cloudflare\.com)\//,
+      (route) => route.abort(),
+    );
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto(
+      viewerUrl({
+        path: "/mnt/user-data/outputs/index.html",
+        thread_id: "7cfa5f8f-a2f8-47ad-acbd-da7137baf990",
+        mock: "true",
+      }),
+    );
+
+    const frame = page.locator('iframe[title="Artifact preview"]');
+    await expect(frame).toHaveAttribute("sandbox", "allow-scripts allow-forms");
+    const report = frame.contentFrame();
+    const overview = report.getByRole("link", {
+      name: "Overview",
+      exact: true,
+    });
+    await expect(overview).toBeVisible();
+    await expect
+      .poll(() => overview.evaluate((link) => link.ownerDocument.readyState))
+      .toBe("complete");
+    await report.locator("#themeToggle").click();
+    await expect(report.locator("html")).toHaveAttribute("data-theme", "dark");
+    await overview.click();
+    await expect(
+      report.getByRole("heading", { name: "The 2026 Landscape" }),
+    ).toBeInViewport();
+    await expect
+      .poll(() => overview.evaluate(() => window.scrollY))
+      .toBeGreaterThan(0);
+    expect(errors).toEqual([]);
+  });
+
   test("sends a logged-out visitor to login for a non-public artifact", async ({
     page,
   }) => {

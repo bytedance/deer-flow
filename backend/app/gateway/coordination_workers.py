@@ -3,12 +3,12 @@
 import asyncio
 import logging
 from hashlib import sha256
-from time import time
 from uuid import uuid4
 
 from deerflow_extension_api.agent_runs import AgentRunError
 from fastapi import HTTPException
 
+from app.channels.connection_identity import feishu_private_binding
 from app.gateway.deps import get_agent_runs
 from deerflow.persistence.coordination.model import TaskStatus
 from deerflow.persistence.coordination.sql import TaskConflict, TaskNotFound
@@ -22,6 +22,8 @@ GRANT_LIFETIME = 24 * 60 * 60
 WORKER_RUN_PERMISSIONS = frozenset({"runs:create", "runs:read", "threads:read", "threads:write"})
 WORKER_CANCEL_PERMISSIONS = frozenset({"runs:read", "runs:cancel"})
 WORKER_PERMISSIONS = WORKER_RUN_PERMISSIONS | WORKER_CANCEL_PERMISSIONS
+GRANT_REVOKED_ERROR = "Task authorization was revoked"
+COORDINATOR_GRANT_STALE_ERROR = "Coordinator authorization is no longer current"
 
 
 class CoordinationWorkers:
@@ -30,9 +32,12 @@ class CoordinationWorkers:
         self._host = host
         self._connections = connections
         self._drivers = {}
+        self._driver_authorities = {}
         self._wakeups = set()
         self._cancellations = {}
+        self._cancellation_authorities = {}
         self._recovery = None
+        self._recovery_wakeup = asyncio.Event()
 
     def start_recovery(self):
         self._recovery = asyncio.create_task(self._recover())
@@ -45,27 +50,30 @@ class CoordinationWorkers:
             job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
 
-    @staticmethod
-    def _new_grant(authority, *, channel=None):
+    async def _new_grant(self, authority, *, channel=None):
         if authority is None:
             raise AgentRunError(403, "A task requires restorable run authorization")
         return {
             "id": uuid4().hex,
             "authority": {**authority, "permissions": sorted(WORKER_PERMISSIONS.intersection(authority["permissions"]))},
             "channel": channel,
-            "expires_at": time() + GRANT_LIFETIME,
+            # Minted from the database clock: the grant is later revalidated by
+            # whichever Gateway instance recovers the task.
+            "expires_at": await self.repo.now() + GRANT_LIFETIME,
         }
 
-    async def dispatch(self, runs, owner, task_id, assistant_id, *, channel=None):
-        grant = self._new_grant(runs.capture_authority(), channel=channel)
+    async def dispatch(self, runs, owner, task_id, assistant_id, *, channel=None, background=False):
+        grant = await self._new_grant(runs.capture_authority(), channel=channel)
         turn = await self.repo.prepare(owner, task_id, assistant_id, initial_grant=grant)
-        if turn is not None:
+        if turn is not None and background:
+            self._recovery_wakeup.set()
+        elif turn is not None:
             authorized, grant_id = await self.authority(owner, task_id)
             await self._admit(authorized, owner, task_id, turn, grant_id)
             self.watch(authorized, owner, task_id, grant_id)
         return await self.view(owner, task_id)
 
-    async def dispatch_bound_channel(self, message, *, request_id, objective, assistant_id="lead_agent"):
+    async def dispatch_bound_channel(self, message, *, request_id, objective, assistant_id="lead_agent", notify_completion=False):
         """Entry point for a Gateway-side adapter after provider authentication."""
         from app.gateway.auth_disabled import AUTH_SOURCE_SESSION
         from app.gateway.authz import resolve_route_permissions
@@ -80,17 +88,22 @@ class CoordinationWorkers:
         owner = message.owner_user_id
         if connection is None or connection["id"] != message.connection_id or connection["owner_user_id"] != owner:
             raise AgentRunError(403, "The messaging identity is no longer bound")
+        origin = None
+        if notify_completion:
+            origin = feishu_private_binding(connection)
+            if origin is None or message.metadata.get("chat_type") != "p2p" or origin["chat_id"] != message.chat_id:
+                raise AgentRunError(403, "Tasks require a connected Feishu private chat")
         user = await self._host.load_user(owner)
         if user is None or user.disabled or user.needs_setup:
             raise AgentRunError(403, "The task owner is unavailable")
         permissions = WORKER_PERMISSIONS.intersection(await resolve_route_permissions(user, is_internal=False))
-        if "runs:create" not in permissions:
-            raise AgentRunError(403, "Permission denied: runs:create")
+        if not WORKER_RUN_PERMISSIONS.issubset(permissions):
+            raise AgentRunError(403, "Permission denied to run a managed task")
         snapshot = {"token_version": user.token_version, "source": AUTH_SOURCE_SESSION, "permissions": sorted(permissions)}
         runs = await self._host.restore_delegated_authority(user_id=owner, grant=snapshot)
         request_key = sha256(f"{connection['id']}:{request_id}".encode()).hexdigest()
-        task = await self.repo.create(owner, request_id=f"im:{request_key}", objective=objective)
-        return await self.dispatch(runs, owner, task["id"], assistant_id, channel={"id": connection["id"], "updated_at": connection["updated_at"]})
+        task = await self.repo.create(owner, request_id=f"im:{request_key}", objective=objective, coordinator=notify_completion, channel_origin=origin)
+        return await self.dispatch(runs, owner, task["id"], assistant_id, channel={"id": connection["id"], "updated_at": connection["updated_at"]}, background=notify_completion)
 
     async def authority(self, owner, task_id, *, cancelling=False):
         grant = await self.repo.grant(owner, task_id)
@@ -100,7 +113,7 @@ class CoordinationWorkers:
         async def validate():
             current = await self.repo.grant(owner, task_id)
             if current is None or current["id"] != grant["id"]:
-                raise AgentRunError(403, "Task authorization was revoked")
+                raise AgentRunError(403, GRANT_REVOKED_ERROR)
 
         runs = await self._host.restore_delegated_authority(
             user_id=owner,
@@ -111,8 +124,55 @@ class CoordinationWorkers:
         )
         return runs, grant["id"]
 
+    async def _refresh_rotated_authority(self, owner, task_id, current_grant_id, *, cancelling=False):
+        if current_grant_id is None:
+            return None
+        try:
+            fresh_runs, fresh_grant_id = await self.authority(owner, task_id, cancelling=cancelling)
+        except AgentRunError as exc:
+            if exc.status_code == 403:
+                return None
+            raise
+        if fresh_grant_id == current_grant_id:
+            return None
+        return fresh_runs, fresh_grant_id
+
+    async def _resolve_rotated_authority(self, authorities, key, owner, task_id, current_grant_id, *, cancelling=False):
+        stored = authorities.get(key)
+        if stored is not None and stored[1] != current_grant_id:
+            return True
+        refreshed = await self._refresh_rotated_authority(owner, task_id, current_grant_id, cancelling=cancelling)
+        stored = authorities.get(key)
+        if stored is not None and stored[1] != current_grant_id:
+            return True
+        if refreshed is not None:
+            authorities[key] = refreshed
+            return True
+        return False
+
     async def authorize(self, runs, owner, task_id):
-        await self.repo.set_grant(owner, task_id, self._new_grant(runs.capture_authority()))
+        await self.repo.set_grant(owner, task_id, await self._new_grant(runs.capture_authority()))
+        key = (owner, task_id)
+        if (driver := self._drivers.get(key)) is not None and not driver.done():
+            try:
+                refreshed = await self.authority(owner, task_id)
+            except AgentRunError as exc:
+                if exc.status_code != 403:
+                    raise
+            else:
+                if self._drivers.get(key) is driver and not driver.done():
+                    self._driver_authorities[key] = refreshed
+                    self._wakeups.add(key)
+        if (cancellation := self._cancellations.get(key)) is not None and not cancellation.done():
+            try:
+                refreshed = await self.authority(owner, task_id, cancelling=True)
+            except AgentRunError as exc:
+                if exc.status_code != 403:
+                    raise
+            else:
+                if self._cancellations.get(key) is cancellation and not cancellation.done():
+                    self._cancellation_authorities[key] = refreshed
+        self._recovery_wakeup.set()
         return await self.view(owner, task_id)
 
     async def submit_input(self, owner, task_id, *, request_id, content):
@@ -123,6 +183,14 @@ class CoordinationWorkers:
         receipt = await self.repo.append_input(owner, task_id, request_id=request_id, content=content)
         self.watch(runs, owner, task_id, grant_id)
         return receipt
+
+    async def submit_task_decision(self, owner, task_id, execution_id, run_id, grant_id, tasks):
+        _, current_grant_id = await self.authority(owner, task_id)
+        if grant_id != current_grant_id:
+            raise AgentRunError(403, COORDINATOR_GRANT_STALE_ERROR)
+        task_ids = await self.repo.submit_task_decision(owner, task_id, execution_id, run_id, grant_id, tasks)
+        self._recovery_wakeup.set()
+        return task_ids
 
     async def view(self, owner, task_id):
         view = await self.repo.view(owner, task_id)
@@ -152,18 +220,22 @@ class CoordinationWorkers:
                         raise
                     continue
                 if status == TaskStatus.CANCELLING:
-                    self._cancel_job(runs, owner, task_id, epoch)
+                    self._cancel_job(runs, owner, task_id, epoch, grant_id=grant_id)
                 else:
                     self.watch(runs, owner, task_id, grant_id)
             after = page[-1][0]
 
     async def _recover(self):
         while True:
+            self._recovery_wakeup.clear()
             try:
                 await self.recover_once()
             except Exception:
                 logger.exception("Coordination recovery scan failed")
-            await asyncio.sleep(RECOVERY_INTERVAL)
+            try:
+                await asyncio.wait_for(self._recovery_wakeup.wait(), timeout=RECOVERY_INTERVAL)
+            except TimeoutError:
+                pass
 
     async def _admit(self, runs, owner, task_id, turn, grant_id):
         worker, execution, project = turn
@@ -181,6 +253,7 @@ class CoordinationWorkers:
 
     def watch(self, runs, owner, task_id, grant_id):
         key = (owner, task_id)
+        self._driver_authorities[key] = (runs, grant_id)
         if (existing := self._drivers.get(key)) is not None and not existing.done():
             self._wakeups.add(key)
             return existing
@@ -189,8 +262,14 @@ class CoordinationWorkers:
             delay = 1
             while True:
                 self._wakeups.discard(key)
+                current_runs, current_grant_id = self._driver_authorities[key]
                 try:
-                    await self._drive(runs, owner, task_id, grant_id)
+                    try:
+                        await self._drive(current_runs, owner, task_id, current_grant_id)
+                    except AgentRunError as exc:
+                        if exc.status_code in (403, 409) and await self._resolve_rotated_authority(self._driver_authorities, key, owner, task_id, current_grant_id):
+                            continue
+                        raise
                 except AgentRunError as exc:
                     if exc.status_code < 500:
                         raise
@@ -206,6 +285,7 @@ class CoordinationWorkers:
         def finished(job):
             if self._drivers.get(key) is job:
                 self._drivers.pop(key)
+                self._driver_authorities.pop(key, None)
                 self._wakeups.discard(key)
             if not job.cancelled() and (error := job.exception()) is not None:
                 logger.warning("Coordination worker observation stopped for task %s (%s)", task_id, type(error).__name__)
@@ -227,8 +307,16 @@ class CoordinationWorkers:
             except TimeoutError:
                 continue
             artifacts = []
+            result_text = None
             status = run.status
-            if run.stop_reason == WORKER_SHUTDOWN or (run.stop_reason == ORPHAN_RECOVERY_STOP_REASON and run.error in (STARTUP_ORPHAN_RECOVERY_ERROR, LEASE_ORPHAN_RECOVERY_ERROR)):
+            restart = run.stop_reason == WORKER_SHUTDOWN or (run.stop_reason == ORPHAN_RECOVERY_STOP_REASON and run.error in (STARTUP_ORPHAN_RECOVERY_ERROR, LEASE_ORPHAN_RECOVERY_ERROR))
+            if "expected_revision" in execution["frozen_input"]:
+                if not restart and status == "error" and run.error in (GRANT_REVOKED_ERROR, COORDINATOR_GRANT_STALE_ERROR):
+                    await self.authority(owner, task_id)
+                    restart = True
+                if restart and await self.repo.recover_checkpoint(owner, task_id, execution["id"], run.run_id, None):
+                    continue
+            elif restart:
                 state = await runs.coordination_recovery_checkpoint(thread_id=thread, run_id=run.run_id)
                 if state and state.get("checkpoint_id") and state.get("metadata", {}).get(WORKER_CHECKPOINT_RUN) == run.run_id and state.get("next"):
                     if any(task.get("interrupts") for task in state.get("tasks", [])):
@@ -239,13 +327,18 @@ class CoordinationWorkers:
             elif status == "success" and not run.stop_reason:
                 try:
                     artifacts = await runs.coordination_artifacts(thread_id=thread, run_id=run.run_id)
+                    if execution["frozen_input"].get("collect_result"):
+                        result_text = await runs.coordination_result_text(thread_id=thread, run_id=run.run_id)
                 except AgentRunError as exc:
-                    if exc.status_code >= 500:
+                    if exc.status_code >= 500 or exc.status_code == 403:
                         raise
                     status = "delivery_failed"
             elif status == "success":
                 status = "stopped"
-            await self.repo.settle(owner, task_id, execution["id"], run.run_id, status, artifacts)
+            if not await self.repo.settle(owner, task_id, execution["id"], run.run_id, status, artifacts, result_text=result_text):
+                return  # The Coordinator's children are still running.
+            if "expected_revision" in execution["frozen_input"] or execution["frozen_input"].get("collect_result"):
+                self._recovery_wakeup.set()
 
     async def cancel(self, runs, owner, task_id, revision):
         task = await self.repo.request_cancel(owner, task_id, expected_revision=revision)
@@ -256,28 +349,37 @@ class CoordinationWorkers:
         done, _ = await asyncio.wait({job}, timeout=CANCEL_RESPONSE_TIMEOUT)
         return job.result() if done else task
 
-    def _cancel_job(self, runs, owner, task_id, epoch):
+    def _cancel_job(self, runs, owner, task_id, epoch, *, grant_id=None):
         key = (owner, task_id)
+        self._cancellation_authorities[key] = (runs, grant_id)
         job = self._cancellations.get(key)
         if job is None or job.done():
-            job = asyncio.create_task(self._finish_cancellation(runs, owner, task_id, epoch))
+            job = asyncio.create_task(self._finish_cancellation(owner, task_id, epoch))
             self._cancellations[key] = job
 
             def finished(completed):
                 if self._cancellations.get(key) is completed:
                     self._cancellations.pop(key)
+                    self._cancellation_authorities.pop(key, None)
                 if not completed.cancelled() and (error := completed.exception()) is not None:
                     logger.warning("Coordination cancellation stopped for task %s (%s)", task_id, type(error).__name__)
 
             job.add_done_callback(finished)
         return job
 
-    async def _finish_cancellation(self, runs, owner, task_id, epoch):
+    async def _finish_cancellation(self, owner, task_id, epoch):
+        key = (owner, task_id)
         delay = 1
         while True:
+            current_runs, current_grant_id = self._cancellation_authorities[key]
             try:
-                await self._stop_subtree(runs, owner, task_id)
-                return await self.repo.confirm_cancel(owner, task_id, execution_epoch=epoch)
+                try:
+                    await self._stop_subtree(current_runs, owner, task_id)
+                    return await self.repo.confirm_cancel(owner, task_id, execution_epoch=epoch)
+                except AgentRunError as exc:
+                    if exc.status_code == 403 and await self._resolve_rotated_authority(self._cancellation_authorities, key, owner, task_id, current_grant_id, cancelling=True):
+                        continue
+                    raise
             except AgentRunError as exc:
                 if exc.status_code < 500:
                     raise

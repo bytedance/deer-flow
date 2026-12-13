@@ -584,7 +584,7 @@ def test_pat_projects_policy_admits_exactly_the_mounted_routes():
     from app.gateway.routers import project_documents, project_thread_files, projects, trash
 
     def concrete(path: str) -> str:
-        return path.replace("{project_id}", "p1").replace("{document_id}", "d1").replace("{thread_id}", "t1")
+        return path.replace("{project_id}", "p1").replace("{document_id}", "d1").replace("{thread_id}", "t1").replace("{fact_id}", "project:fixture").replace("{proposal_id}", "pending-change")
 
     for router in (projects.router, project_documents.router, project_thread_files.router, trash.router):
         for route in router.routes:
@@ -611,6 +611,10 @@ def test_pat_projects_policy_admits_exactly_the_mounted_routes():
         ("GET", "/api/projects/p1/memory/f1"),
         ("PATCH", "/api/projects/p1/memory/f1"),
         ("GET", "/api/projects/p1/memory/f1/promote"),
+        ("POST", "/api/projects/p1/memory/f1/lifecycle"),
+        ("PUT", "/api/projects/p1/memory/f1/lifecycle/history"),
+        ("POST", "/api/projects/p1/memory/rule-proposals/pending-change"),
+        ("DELETE", "/api/projects/p1/memory/rule-proposals/pending-change/history"),
         # Document-shelf neighbors that must stay default-denied: the bare
         # item read, collection deletes, wrong-method variants of the
         # Slice C routes, and the Slice D trash routes.

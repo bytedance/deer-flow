@@ -379,7 +379,8 @@ def test_skill_activation_middleware_activates_once_across_tool_loop(monkeypatch
 
     # --- model call 2: same turn, real state after the tool result comes back.
     # The reminder from call 1 is gone (never persisted), exactly as create_agent
-    # rebuilds it. It must NOT be re-injected. ---
+    # rebuilds it. The skill is current-turn context, so it is replayed from the
+    # run record at the same position, without another activation. ---
     ai_tool_call = first_result
     tool_result = ToolMessage(content="echoed", tool_call_id="call-1", id="tool-1")
     second_capture = {}
@@ -390,8 +391,10 @@ def test_skill_activation_middleware_activates_once_across_tool_loop(monkeypatch
 
     second_result = middleware.wrap_model_call(_make_model_request([user, ai_tool_call, tool_result], runtime=runtime), second_handler)
     assert isinstance(second_result, AIMessage)
-    assert second_capture["messages"] == [user, ai_tool_call, tool_result]
-    assert sum(is_slash_skill_activation_reminder(message) for message in second_capture["messages"]) == 0
+    assert second_capture["messages"][1:] == [user, ai_tool_call, tool_result]
+    assert second_capture["messages"][0].content == first_capture["messages"][0].content
+    assert sum(is_slash_skill_activation_reminder(message) for message in second_capture["messages"]) == 1
+    assert "skill_usage" not in second_result.additional_kwargs
 
     # Skill read from disk once and the activation audit event recorded once for the
     # whole multi-call turn.
@@ -486,14 +489,167 @@ def test_skill_activation_survives_a_retried_model_call_in_real_agent_graph(monk
     run = _run_retrying_slash_graph(monkeypatch, tmp_path, model=model, asynchronous=asynchronous)
 
     # Failed activation call, its retry, then the tool loop's follow-up call.
-    assert run.carries_skill == [True, True, False]
+    assert run.carries_skill == [True, True, True]
     assert run.result["messages"][-1].content == "final answer"
+    assert "skill_usage" not in run.result["messages"][-1].additional_kwargs
     assert run.disk_reads == 1
     assert sum(1 for kwargs in run.audits if kwargs.get("action") == "activate") == 1
     assert [usage["name"] for usage in run.usages] == ["data-analysis"]
     # The failed attempt's stamped response was discarded; the retry's response
     # is the one that reaches state and must carry the usage evidence.
     assert run.result["messages"][1].additional_kwargs["skill_usage"]["name"] == "data-analysis"
+
+
+class _WindowLimitedChatModel(_ScriptedChatModel):
+    """Rejects a request whose content exceeds its context window, like a provider."""
+
+    window: int = 32_768
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        size = sum(len(str(message.content)) for message in messages)
+        if size > self.window:
+            raise ValueError(f"request of {size} tokens exceeds the {self.window}-token window")
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+@pytest.mark.parametrize("keep_messages", [2, 10], ids=["keep-2", "keep-10-shipped-default"])
+def test_replayed_slash_skill_counts_toward_the_compaction_trigger(monkeypatch, tmp_path, keep_messages):
+    # The replayed reminder lives only in the model request. The summarization
+    # trigger must count it, or a follow-up that fits in state can exceed the
+    # model window once the skill is added: 30,050 in state + the replayed skill
+    # > 32,768 while still under the 32,000 trigger.
+    # With the shipped `keep: {type: messages, value: 10}` the short history has
+    # fewer than ten messages, so the retention policy alone keeps everything.
+    # The cutoff must still reserve room for the replayed skill.
+    from unittest.mock import MagicMock
+
+    from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+
+    skill = _make_skill(tmp_path, "data-analysis", content="# Data Analysis\n" + "Use pandas. " * 250)
+    monkeypatch.setattr(middleware_module, "get_or_new_skill_storage", lambda **kwargs: _make_storage(tmp_path, [skill]))
+
+    @as_tool
+    def echo(text: str) -> str:
+        """Echo the text back."""
+        return "r" * 3000
+
+    summary_model = MagicMock()
+    summary_model.invoke.return_value = SimpleNamespace(text="earlier turn summary")
+    summary_model.with_config.return_value = summary_model
+    summarization = DeerFlowSummarizationMiddleware(
+        model=summary_model,
+        trigger=("tokens", 32_000),
+        keep=("messages", keep_messages),
+        token_counter=lambda messages: sum(len(str(message.content)) for message in messages),
+    )
+    model = _WindowLimitedChatModel(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "echo", "args": {"text": "hi"}, "id": "call-1"}]),
+            AIMessage(content="final answer"),
+        ]
+    )
+    graph = create_agent(model=model, tools=[echo], middleware=[summarization, SkillActivationMiddleware(slash_source_owner_token=_SLASH_SOURCE_OWNER_TOKEN)])
+    history = [HumanMessage(content="earlier question", id="old-user"), AIMessage(content="a" * 27_000, id="old-ai")]
+    graph_input = {"messages": [*history, HumanMessage(content="/data-analysis analyze uploads/foo.csv", id="msg-1")]}
+
+    result = graph.invoke(graph_input, context={"thread_id": "thread-1"}, config={"recursion_limit": 20})
+
+    assert result["messages"][-1].content == "final answer"
+    assert summary_model.invoke.called
+    follow_up = model.seen_messages[-1]
+    assert sum(is_slash_skill_activation_reminder(message) for message in follow_up) == 1
+    assert all(message.id != "old-ai" for message in follow_up)
+
+
+def test_replayed_slash_skill_compacts_a_terminal_parallel_tool_batch_in_real_agent_graph(monkeypatch, tmp_path):
+    # The usual tool-loop follow-up: the model issues a parallel batch, and the next
+    # model call comes right after the last tool result. With the shipped keep=10 the
+    # batch is the end of the list, so the cutoff must be allowed at the end; the
+    # current-user rescue keeps the request and the skill is replayed.
+    from unittest.mock import MagicMock
+
+    from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+
+    skill = _make_skill(tmp_path, "data-analysis", content="# Data Analysis\n" + "Use pandas. " * 250)
+    monkeypatch.setattr(middleware_module, "get_or_new_skill_storage", lambda **kwargs: _make_storage(tmp_path, [skill]))
+
+    @as_tool
+    def read_sheet(name: str) -> str:
+        """Return a large sheet."""
+        return "r" * 15_000
+
+    summary_model = MagicMock()
+    summary_model.invoke.return_value = SimpleNamespace(text="tool batch summary")
+    summary_model.with_config.return_value = summary_model
+    summarization = DeerFlowSummarizationMiddleware(
+        model=summary_model,
+        trigger=("tokens", 32_000),
+        keep=("messages", 10),
+        token_counter=lambda messages: sum(len(str(message.content)) for message in messages),
+    )
+    model = _WindowLimitedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "read_sheet", "args": {"name": "a"}, "id": "call-a"},
+                    {"name": "read_sheet", "args": {"name": "b"}, "id": "call-b"},
+                ],
+            ),
+            AIMessage(content="final answer"),
+        ]
+    )
+    graph = create_agent(model=model, tools=[read_sheet], middleware=[summarization, SkillActivationMiddleware(slash_source_owner_token=_SLASH_SOURCE_OWNER_TOKEN)])
+    graph_input = {"messages": [HumanMessage(content="/data-analysis compare uploads/a.csv and uploads/b.csv", id="msg-1")]}
+
+    from deerflow.agents.middlewares.skill_usage import SKILL_USAGE_KEY
+
+    stamped: set[str] = set()
+    result = None
+    for result in graph.stream(graph_input, context={"thread_id": "thread-1"}, config={"recursion_limit": 20}, stream_mode="values"):
+        stamped.update(message.id for message in result["messages"] if isinstance(message, AIMessage) and SKILL_USAGE_KEY in message.additional_kwargs)
+
+    assert result["messages"][-1].content == "final answer"
+    assert summary_model.invoke.called
+    follow_up = model.seen_messages[-1]
+    assert sum(is_slash_skill_activation_reminder(message) for message in follow_up) == 1
+    assert any(getattr(message, "id", None) == "msg-1" for message in follow_up)
+    assert sum(len(str(message.content)) for message in follow_up) <= 32_768
+    # Only the response to the activation call carries the usage stamp, even though
+    # compaction removed it from state before the follow-up call.
+    assert len(stamped) == 1
+    assert SKILL_USAGE_KEY not in result["messages"][-1].additional_kwargs
+
+
+def test_replay_reserve_cuts_after_a_parallel_tool_batch_when_its_start_is_too_large():
+    # The budget search lands inside a parallel tool batch. The safe-cutoff helper
+    # moves back to the AI message that issued the batch, which keeps the whole
+    # batch and still exceeds the budget. The cutoff must move past the batch.
+    from unittest.mock import MagicMock
+
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+
+    summarization = DeerFlowSummarizationMiddleware(
+        model=MagicMock(),
+        trigger=("tokens", 32_000),
+        keep=("messages", 10),
+        token_counter=lambda messages: sum(len(str(message.content)) for message in messages),
+    )
+    messages = [
+        HumanMessage(content="earlier question", id="old-user"),
+        AIMessage(content="", id="batch-ai", tool_calls=[{"name": "echo", "args": {}, "id": "a"}, {"name": "echo", "args": {}, "id": "b"}]),
+        ToolMessage(content="a" * 20_000, tool_call_id="a", id="tool-a"),
+        ToolMessage(content="b" * 9_000, tool_call_id="b", id="tool-b"),
+        HumanMessage(content="q" * 100, id="current-user"),
+    ]
+
+    # Budget 32,000 - 3,000 replayed = 29,000. From the AI message the tail is 29,100.
+    cutoff = summarization._reserve_cutoff_for_replay(messages, 0, 3_000)
+
+    assert cutoff == 4
+    assert summarization._partial_token_counter(messages[cutoff:]) <= 29_000
 
 
 def test_skill_activation_survives_an_empty_response_retry_in_real_agent_graph(monkeypatch, tmp_path):

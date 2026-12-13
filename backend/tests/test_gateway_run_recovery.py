@@ -350,6 +350,7 @@ async def test_sql_runtime_shares_run_repository_with_scheduler(monkeypatch):
     # session factory is intentionally an opaque sentinel, not a usable DB.
     monkeypatch.setattr("deerflow.extensions.host_capabilities.HostCapabilities.start", noop)
     monkeypatch.setattr("deerflow.persistence.run.producer.validate_producer_fencing", noop)
+    monkeypatch.setattr("deerflow.persistence.thread_meta.directory_upgrade.upgrade_user_thread_directories", noop)
     monkeypatch.setattr(engine_module, "init_engine_from_config", noop)
     monkeypatch.setattr(engine_module, "get_session_factory", lambda: session_factory)
     monkeypatch.setattr(engine_module, "close_engine", noop)

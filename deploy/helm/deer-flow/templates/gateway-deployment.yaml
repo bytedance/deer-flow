@@ -26,6 +26,13 @@ spec:
         # get live updates, so without this a config-only upgrade is ignored).
         checksum/config: {{ include "deer-flow.configChecksum" . }}
         checksum/extensions: {{ include "deer-flow.extensionsChecksum" . }}
+        # Restart the Gateway to reload its Secret-backed URLs when a bundled Service is renamed.
+        {{- if .Values.postgresql.enabled }}
+        deerflow.tech/postgres-service: {{ include "deer-flow.postgresFullname" . | quote }}
+        {{- end }}
+        {{- if .Values.redis.enabled }}
+        deerflow.tech/redis-service: {{ include "deer-flow.redisFullname" . | quote }}
+        {{- end }}
     spec:
       {{- include "deer-flow.imagePullSecrets" . | nindent 6 }}
       # MUST exceed preStop sleep + uvicorn --timeout-graceful-shutdown + the
@@ -295,6 +302,10 @@ spec:
           {{- else if .Values.skills.configMap }}
           configMap:
             name: {{ .Values.skills.configMap }}
+            {{- with .Values.skills.configMapItems }}
+            items:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
           {{- else }}
           emptyDir: {}
           {{- end }}

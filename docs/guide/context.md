@@ -158,7 +158,8 @@ SDK clients that cannot add top-level request fields may send the same list as
 tool is enabled. When it is, the web composer shows a "Reference a conversation"
 button next to the attachment button: pick up to three of your recent
 conversations, and they are attached to the next message only, shown as chips
-in the composer and in the transcript. There is no automatic history search. See
+in the composer and in the transcript. Side chats are not listed, including
+while a side chat is replying. There is no automatic history search. See
 [configuration](../../backend/docs/CONFIGURATION.md#reading-referenced-conversations)
 and the [request contract](../../backend/docs/API.md#referencing-a-previous-conversation).
 
@@ -178,7 +179,7 @@ become available in the next batch, when rejected additions can be retried.
 
 Tool-result and model-error policies use producer metadata, native exit status, actual exception types and structured HTTP/provider fields. Page titles, quoted errors and words such as “timeout” or “no results” do not establish a failure category or permanent tool unavailability. Browserless passes the target HTTP status in the tool artifact; providers without that evidence preserve page text without guessing from it. Repeated-call and resource budgets still apply.
 File reads report actual failures and truncation at the producer; producer-stamped successful reads preserve document examples, including text beginning with `Error:`.
-For stamped text results, the model receives a JSON object separating reported execution status from `content`, with whitespace preserved by JSON escaping. Checkpoints and tool receipts retain the original result. This exposes existing status to providers that omit message metadata; it does not validate the document's claims or guarantee the model's final answer.
+When `view_image` encounters a missing image or a filesystem error during local metadata lookup, the model receives an error and artifact capture skips the path. This also covers an image that disappears during a local read. For stamped text results, the model receives a JSON object separating reported execution status from `content`, with whitespace preserved by JSON escaping. Checkpoints and tool receipts retain the original result. This exposes existing status to providers that omit message metadata; it does not validate the document's claims or guarantee the model's final answer.
 
 OpenAI connection and timeout errors use the configured `llm_call.retry_max_attempts` budget (default: three total attempts). Other OpenAI `APIError` failures without usable status or error code receive at most one retry, within that configured ceiling.
 

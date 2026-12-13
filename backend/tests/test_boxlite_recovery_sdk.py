@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib
 import inspect
 import threading
@@ -25,15 +26,20 @@ def sdk_runtime(monkeypatch):
     commands = []
 
     class NativeExecution:
-        def __init__(self, health_check, fail_wait):
+        def __init__(self, health_check, fail_wait, extra_stdout=None, exit_code=None):
             self.health_check = health_check
             self.fail_wait = fail_wait
+            self.extra_stdout = extra_stdout
+            self.exit_code = 0 if health_check else 7 if exit_code is None else exit_code
             self.stderr_started = asyncio.Event()
             self.stdout_done = self.stderr_done = False
 
         def stdout(self):
             async def lines():
-                yield b"ok\n" if self.health_check else b"output\n"
+                if self.extra_stdout is not None:
+                    yield self.extra_stdout
+                else:
+                    yield b"ok\n" if self.health_check else b"output\n"
                 # Reading stdout alone would block: both SDK output streams must be drained concurrently.
                 await self.stderr_started.wait()
                 self.stdout_done = True
@@ -53,7 +59,7 @@ def sdk_runtime(monkeypatch):
             assert self.stdout_done and self.stderr_done
             if self.fail_wait:
                 raise RuntimeError("execution wait failed")
-            return SimpleNamespace(exit_code=0 if self.health_check else 7, error_message=None)
+            return SimpleNamespace(exit_code=self.exit_code, error_message=None)
 
     class NativeBox:
         id = "recovered-native-box"
@@ -68,7 +74,13 @@ def sdk_runtime(monkeypatch):
             commands.append(bound.arguments)
             events.append(("exec", asyncio.get_running_loop(), threading.get_ident()))
             health_check = bound.arguments["command"] == "sh" and bound.arguments["args"] == ["-lc", "echo ok"]
-            return NativeExecution(health_check, bound.arguments["command"] == "wait-error")
+            base64_read = bound.arguments["command"] == "base64" and bound.arguments["args"][:1] == ["--"]
+            return NativeExecution(
+                health_check,
+                bound.arguments["command"] == "wait-error",
+                base64.b64encode("省份,城市\n".encode("gbk")) if base64_read else None,
+                0 if base64_read else None,
+            )
 
         async def stop(self):
             stop_signature.bind(self)
@@ -159,6 +171,21 @@ def test_recovered_box_reclaims_executes_and_stops_on_the_private_loop(sdk_runti
         # Reap the original implementation's creator-thread-owned greenlet after a red regression.
         if sync_runtime is not None and getattr(sync_runtime, "_started", False):
             sync_runtime.stop()
+
+
+def test_read_file_non_utf8_raises_through_real_simplebox(sdk_runtime):
+    # The real SimpleBox.exec decodes stdout with errors="replace"; only the
+    # native runtime is faked. A GBK file must still reach read_file as bytes
+    # and raise instead of returning replacement characters.
+    provider = BoxliteProvider()
+    try:
+        adopted = provider._warm_pool["existing"][0]
+        with pytest.raises(UnicodeDecodeError):
+            adopted.read_file("/mnt/user-data/workspace/gbk.csv")
+        assert sdk_runtime.commands[-1]["command"] == "base64"
+        assert sdk_runtime.commands[-1]["args"] == ["--", "/mnt/user-data/workspace/gbk.csv"]
+    finally:
+        provider.shutdown()
 
 
 def test_recovery_skips_a_box_removed_after_listing_without_creating_a_replacement(sdk_runtime):

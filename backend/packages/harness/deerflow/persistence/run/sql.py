@@ -19,15 +19,19 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from deerflow.persistence.run.model import CompletedRunSnapshotRow, RunChangeClockRow, RunRow
 from deerflow.runtime.run_origin import origin_kind_of
+from deerflow.runtime.runs.schemas import PENDING_INPUT_RUN, LatestRunStatus
 from deerflow.runtime.runs.store.base import (
+    SETTLED_TOKEN_RUN_STATUSES,
     LeaseRenewal,
     RunIdempotencyConflict,
     RunStore,
     StatusFinalization,
     canonical_run_created_at,
+    execution_created_at,
     normalize_run_created_at_iso,
 )
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_user_id
+from deerflow.scheduler.runtime import ScheduledLaunchClaim
 from deerflow.utils.time import coerce_iso
 
 
@@ -75,13 +79,42 @@ class RunRepository(RunStore):
             await session.commit()
             return copy.deepcopy(state)
 
-    async def list_input_runs(self, thread_id, *, user_id=None, limit=10):
+    async def list_input_runs(self, thread_id, *, user_id=None, limit=10, ignore_scope_case=False):
         async with self._sf() as session:
-            query = select(RunRow).where(RunRow.thread_id == thread_id, RunRow.run_inputs_json["items"][0]["id"].as_string().is_not(None))
+
+            def scope_filter(column, value):
+                if not ignore_scope_case:
+                    return column == value
+                # Filesystem IDs are ASCII. PostgreSQL's configured locale
+                # can lowercase ASCII I differently from the filesystem.
+                if session.get_bind().dialect.name == "postgresql":
+                    column = column.collate("C")
+                return func.lower(column) == value.lower()
+
+            query = select(RunRow).where(scope_filter(RunRow.thread_id, thread_id), RunRow.run_inputs_json["items"][0]["id"].as_string().is_not(None))
             if user_id is not None:
-                query = query.where(RunRow.user_id == user_id)
+                query = query.where(scope_filter(RunRow.user_id, user_id))
             rows = await session.execute(query.order_by(RunRow.created_at.desc(), RunRow.run_id.desc()).limit(limit))
             return [self._row_to_dict(row) for row in rows.scalars()]
+
+    async def latest_statuses(self, thread_ids: list[str], *, user_id: str) -> dict[str, LatestRunStatus]:
+        if not thread_ids:
+            return {}
+        # Rank only IDs; read the tiny projection (including one JSON key)
+        # from the winning rows, not the transcripts or metadata of every run.
+        ranked = (
+            select(RunRow.run_id, func.row_number().over(partition_by=RunRow.thread_id, order_by=(RunRow.created_at.desc(), RunRow.run_id.desc())).label("rank"))
+            .where(RunRow.thread_id.in_(thread_ids), RunRow.user_id == user_id, RunRow.operation_kind == "run")
+            .subquery()
+        )
+        query = (
+            select(RunRow.thread_id, RunRow.status, RunRow.stop_reason, RunRow.metadata_json[PENDING_INPUT_RUN].as_string() == RunRow.run_id, RunRow.created_at, RunRow.run_id)
+            .join(ranked, ranked.c.run_id == RunRow.run_id)
+            .where(ranked.c.rank == 1)
+        )
+        async with self._sf() as session:
+            rows = await session.execute(query)
+            return {thread_id: LatestRunStatus(status, reason, bool(has_request), execution_created_at(created_at), run_id=run_id) for thread_id, status, reason, has_request, created_at, run_id in rows}
 
     async def active_input_run(self, thread_id, *, user_id=None):
         async with self._sf() as session:
@@ -265,7 +298,7 @@ class RunRepository(RunStore):
                     RunRow.owner_worker_id == owner_worker_id,
                     or_(RunRow.lease_expires_at.is_(None), RunRow.lease_expires_at > datetime.now(UTC)),
                     RunRow.evidence_retention_revision == receipt.retention_revision,
-                    RunRow.status.in_(("success", "error", "timeout", "interrupted", "waiting_for_input")),
+                    RunRow.status.in_(SETTLED_TOKEN_RUN_STATUSES),
                     RunRow.evidence_seal_state == "pending",
                 )
                 .values(evidence_seal_state="sealed", evidence_revision=uuid4().hex, evidence_upper_seq=receipt.upper_event_seq, evidence_event_count=receipt.event_count, change_seq=change_seq)
@@ -782,7 +815,7 @@ class RunRepository(RunStore):
         their own columns and are therefore unaffected by the JSON column being
         empty.
         """
-        statuses = ("success", "error", "running") if include_active else ("success", "error")
+        statuses = (*SETTLED_TOKEN_RUN_STATUSES, "running") if include_active else SETTLED_TOKEN_RUN_STATUSES
         _completed = RunRow.status.in_(statuses)
         _thread = RunRow.thread_id == thread_id
         _run_operation = RunRow.operation_kind == "run"
@@ -1071,7 +1104,7 @@ class RunRepository(RunStore):
         cutoff = datetime.now(UTC) - timedelta(seconds=grace_seconds)
         predicates = (
             RunRow.operation_kind == "run",
-            RunRow.status.in_(("success", "error", "timeout", "interrupted", "waiting_for_input")),
+            RunRow.status.in_(SETTLED_TOKEN_RUN_STATUSES),
             RunRow.evidence_seal_state == "pending",
             RunRow.created_at <= before_dt,
             _lease_expired_or_null(RunRow.lease_expires_at, cutoff),
@@ -1143,6 +1176,7 @@ class RunRepository(RunStore):
         evidence_agent_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
         execution_fence=None,
+        scheduled_launch_claim: ScheduledLaunchClaim | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Atomically create a run with cross-process thread-uniqueness.
 
@@ -1191,6 +1225,13 @@ class RunRepository(RunStore):
         }
 
         async with self._sf() as session:
+            if scheduled_launch_claim is not None:
+                from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
+
+                # Recovery locks the occurrence before inspecting its durable run.
+                # Serialize with that decision through the run INSERT and commit.
+                if session.get_bind().dialect.name == "postgresql":
+                    await session.execute(select(ScheduledTaskRunRow.id).where(ScheduledTaskRunRow.id == scheduled_launch_claim.occurrence_id).with_for_update())
             # Keep the global clock -> run-row lock order used by every other
             # mutator. One position covers this atomic set of changes; run_id
             # provides deterministic ordering within the position.
@@ -1205,6 +1246,22 @@ class RunRepository(RunStore):
                 existing = (await session.execute(select(RunRow).where(RunRow.idempotency_key == idempotency_key).with_for_update())).scalar_one_or_none()
                 if existing is not None:
                     raise RunIdempotencyConflict(self._row_to_dict(existing))
+
+            if scheduled_launch_claim is not None:
+                # The clock write above also reserves the SQLite writer. Check the
+                # lease against database time after waiting for either lock.
+                current = await session.scalar(
+                    select(ScheduledTaskRunRow.id).where(
+                        ScheduledTaskRunRow.id == scheduled_launch_claim.occurrence_id,
+                        ScheduledTaskRunRow.thread_id == thread_id,
+                        ScheduledTaskRunRow.status == "launching",
+                        ScheduledTaskRunRow.lease_owner == scheduled_launch_claim.lease_owner,
+                        ScheduledTaskRunRow.attempt_count == scheduled_launch_claim.attempt_count,
+                        self._live_lease_predicate(session, ScheduledTaskRunRow.lease_expires_at),
+                    )
+                )
+                if current is None:
+                    raise ConflictError("Scheduled launch claim is no longer current")
 
             from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, THREAD_PREFIX, bind_admitted_worker
 
@@ -1247,6 +1304,18 @@ class RunRepository(RunStore):
                         raise ConflictError(f"Thread {thread_id} has an active checkpoint write")
                     row.status = "interrupted"
                     row.error = "Cancelled by newer run"
+                    if row.cancel_action is None:
+                        # Only a same-worker claim can accept the requested
+                        # strategy: it signals the local task, which holds the
+                        # pre-run rollback point. Any foreign row reaching this
+                        # point is expired or lease-less (live foreign rows
+                        # raised above), so no task or rollback point exists
+                        # anywhere; accepting rollback there would advertise a
+                        # restore nobody can perform. Record the interrupt the
+                        # claim actually performs and let a rollback fail
+                        # closed. First action wins, as in request_cancel.
+                        row.cancel_action = multitask_strategy if row.owner_worker_id == owner_worker_id else "interrupt"
+                        row.cancel_requested_at = now
                     if row.owner_worker_id != owner_worker_id:
                         row.producer_state = "revoked"
                         row.producer_epoch = uuid4().hex

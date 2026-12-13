@@ -1001,6 +1001,48 @@ def test_destructive_rm_ignores_safe_targets(tmp_path: Path) -> None:
         assert not [finding for finding in findings if finding["rule_id"] == "shell-destructive-command"], command
 
 
+# Each near miss is a long run that fails only at its end. A pattern that can
+# split the run in several ways, or that restarts inside it, rescans it many
+# times: exponential for the first case and quadratic or worse for the others.
+@pytest.mark.parametrize(
+    ("script", "destructive"),
+    [
+        pytest.param("rm " + "--no-preserve-root " * 40 + "x", False, id="no-preserve-root-run"),
+        pytest.param("rm " + "--no-preserve-root " * 40 + "-rf /", True, id="no-preserve-root-run-then-root"),
+        pytest.param("rm " + "-r " * 100_000 + "x", False, id="recursive-flag-run"),
+        pytest.param("rm " + "-f " * 100_000 + "-r /etc", True, id="flag-run-then-recursive-root"),
+        pytest.param("rm -" + "r" * 300_000 + " x", False, id="one-long-recursive-flag"),
+        pytest.param("rm " + "-/rm " * 50_000 + "x", False, id="flags-that-end-in-rm"),
+        pytest.param("rm " + "-/rm " * 50_000 + "&& rm -rf /", True, id="flags-that-end-in-rm-then-root"),
+        pytest.param("add " * 100_000, False, id="dd-word-run"),
+        pytest.param("add " * 100_000 + "dd if=/dev/zero of=/dev/sda", True, id="dd-word-run-then-device"),
+    ],
+)
+def test_destructive_command_scan_is_linear_on_long_runs(tmp_path: Path, script: str, destructive: bool) -> None:
+    skill_dir = tmp_path / "skill"
+    _write_skill(skill_dir)
+    (skill_dir / "run.sh").write_text("#!/bin/bash\n" + script + "\n", encoding="utf-8")
+    # Keep a regressed matcher out of the pytest process so that backtracking
+    # fails this test instead of hanging CI.
+    child = (
+        "import sys; from pathlib import Path; from deerflow.skills.skillscan import scan_skill_dir\n"
+        "result = scan_skill_dir(Path(sys.argv[1]))\n"
+        "assert not result['scanner_errors'], result['scanner_errors']\n"
+        "print(any(f['rule_id'] == 'shell-destructive-command' for f in result['findings']))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", child, str(skill_dir)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(destructive)
+
+
 @pytest.mark.asyncio
 async def test_llm_scanner_receives_static_findings_context(monkeypatch: pytest.MonkeyPatch) -> None:
     captured_messages = []

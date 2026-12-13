@@ -4,9 +4,12 @@ import asyncio
 import json
 
 import anyio
+import httpx
 import pytest
+from _router_auth_helpers import make_authed_test_app
 from test_stream_bridge import REDIS_TEST_URL, _DelayedBlockingReadRedis, _FakeRedis, requires_redis
 
+from app.gateway.routers import thread_runs
 from deerflow.runtime import (
     ORPHAN_RECOVERY_STOP_REASON,
     RunManager,
@@ -19,10 +22,37 @@ from deerflow.runtime.stream_bridge.redis import RedisStreamBridge
 
 
 class _ConnectedRequest:
+    """A live client whose body was read: ``receive`` blocks until disconnect."""
+
     headers = {}
 
     async def is_disconnected(self):
         return False
+
+    async def receive(self):
+        await asyncio.Event().wait()
+
+
+class _AfterFirstEntryBridge:
+    """Proxy that awaits *hook* once, when the consumer asks for the second entry."""
+
+    def __init__(self, bridge, hook):
+        self._bridge = bridge
+        self._hook = hook
+
+    def __getattr__(self, name):
+        return getattr(self._bridge, name)
+
+    def subscribe(self, run_id, **kwargs):
+        async def _entries():
+            hooked = False
+            async for entry in self._bridge.subscribe(run_id, **kwargs):
+                yield entry
+                if not hooked:
+                    hooked = True
+                    await self._hook()
+
+        return _entries()
 
 
 class _ProducerLeaseBridge:
@@ -222,6 +252,122 @@ async def test_gateway_emits_recovery_gap_after_stream_cleanup(cleanup_bridge):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("cleanup_bridge", ["fake"], indirect=True)
+@pytest.mark.parametrize("endpoint", ["join", "stream"])
+async def test_redis_run_reconnect_after_cleanup_reports_gap(cleanup_bridge, endpoint):
+    bridge = cleanup_bridge
+    manager = RunManager()
+    record = await manager.create("cleanup-gap-thread")
+    run_id = record.run_id
+    path = f"/api/threads/{record.thread_id}/runs/{run_id}/{endpoint}"
+    try:
+        await bridge.publish(run_id, "messages", "first")
+        subscription = bridge.subscribe(run_id)
+        try:
+            cursor = (await anext(subscription)).id
+        finally:
+            await subscription.aclose()
+        await bridge.publish(run_id, "messages", "second")
+        await manager.set_status(run_id, RunStatus.success)
+        await bridge.publish_end(run_id)
+
+        app = make_authed_test_app()
+        app.include_router(thread_runs.router)
+        app.state.run_manager = manager
+        app.state.stream_bridge = bridge
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            headers = {"Last-Event-ID": cursor}
+            with anyio.fail_after(2):
+                retained = await client.get(path, headers=headers)
+                assert retained.status_code == 200
+                assert [line for line in retained.text.splitlines() if line.startswith("event: ")] == ["event: messages", "event: end"]
+                assert 'event: messages\ndata: "second"' in retained.text
+
+                await bridge.cleanup(run_id)
+                for no_cursor in ({}, {"Last-Event-ID": "malformed"}):
+                    fresh = await client.get(path, headers=no_cursor)
+                    assert fresh.status_code == 200
+                    assert fresh.text == "event: end\ndata: null\n\n"
+
+                expired = await client.get(path, headers=headers)
+                assert expired.status_code == 200
+                assert [line for line in expired.text.splitlines() if line.startswith("event: ")] == ["event: gap"]
+                data = next(line.removeprefix("data: ") for line in expired.text.splitlines() if line.startswith("data: "))
+                assert json.loads(data) == {
+                    "code": "stream_replay_gap",
+                    "run_id": run_id,
+                    "requested_event_id": cursor,
+                    "earliest_available_event_id": None,
+                    "latest_available_event_id": None,
+                    "recovery": "reload_durable_state",
+                }
+    finally:
+        await bridge.cleanup(run_id)
+        await manager.shutdown()
+
+
+class _CleanupAfterExistsBridge:
+    """Proxy that deletes the stream right after the Gateway's first existence check."""
+
+    def __init__(self, bridge):
+        self._bridge = bridge
+        self.exists_calls = 0
+
+    def __getattr__(self, name):
+        return getattr(self._bridge, name)
+
+    async def stream_exists(self, run_id):
+        self.exists_calls += 1
+        exists = await self._bridge.stream_exists(run_id)
+        if self.exists_calls == 1:
+            await self._bridge.cleanup(run_id)
+        return exists
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cleanup_bridge", BACKENDS, indirect=True)
+@pytest.mark.parametrize("endpoint", ["join", "stream"])
+@pytest.mark.parametrize("with_cursor", [True, False])
+async def test_cleanup_between_existence_check_and_first_read(cleanup_bridge, endpoint, with_cursor):
+    bridge = cleanup_bridge
+    manager = RunManager()
+    record = await manager.create("cleanup-gap-thread")
+    run_id = record.run_id
+    path = f"/api/threads/{record.thread_id}/runs/{run_id}/{endpoint}"
+    try:
+        await bridge.publish(run_id, "messages", "first")
+        subscription = bridge.subscribe(run_id)
+        try:
+            cursor = (await anext(subscription)).id
+        finally:
+            await subscription.aclose()
+        await bridge.publish(run_id, "messages", "second")
+        await manager.set_status(run_id, RunStatus.success)
+        await bridge.publish_end(run_id)
+
+        racing = _CleanupAfterExistsBridge(bridge)
+        app = make_authed_test_app()
+        app.include_router(thread_runs.router)
+        app.state.run_manager = manager
+        app.state.stream_bridge = racing
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            with anyio.fail_after(2):
+                response = await client.get(path, headers={"Last-Event-ID": cursor} if with_cursor else {})
+        assert response.status_code == 200
+        assert racing.exists_calls >= 2
+        events = [line for line in response.text.splitlines() if line.startswith("event: ")]
+        if with_cursor:
+            assert events == ["event: gap"]
+            data = next(line.removeprefix("data: ") for line in response.text.splitlines() if line.startswith("data: "))
+            assert json.loads(data)["requested_event_id"] == cursor
+        else:
+            assert events == ["event: end"]
+    finally:
+        await bridge.cleanup(run_id)
+        await manager.shutdown()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("store_only", [False, True])
 async def test_wait_completes_when_gap_has_no_retained_tail(store_only):
     from app.gateway.services import wait_for_run_completion
@@ -252,7 +398,7 @@ async def test_wait_completes_when_gap_has_no_retained_tail(store_only):
 
     try:
         with anyio.fail_after(2):
-            assert await wait_for_run_completion(DeletedStreamBridge(), record, _ConnectedRequest(), manager)
+            assert await wait_for_run_completion(DeletedStreamBridge(), record, _ConnectedRequest(), manager, apply_on_disconnect=False)
     finally:
         await manager.shutdown()
 
@@ -275,21 +421,23 @@ async def test_wait_survives_cleanup_with_real_bridge(cleanup_bridge, store_only
     bridge = cleanup_bridge
     run_id = record.run_id
 
-    class CleanupAfterFirstMessage(_ConnectedRequest):
-        async def is_disconnected(self):
-            if store_only:
-                await store.update_status(run_id, "success")
-            else:
-                await manager.set_status(run_id, RunStatus.success)
-            await bridge.cleanup(run_id)
-            return False
+    cleanups: list[str] = []
+
+    async def cleanup_after_first_message():
+        cleanups.append(run_id)
+        if store_only:
+            await store.update_status(run_id, "success")
+        else:
+            await manager.set_status(run_id, RunStatus.success)
+        await bridge.cleanup(run_id)
 
     try:
         for index in range(70):
             await bridge.publish(run_id, "messages", {"index": index})
         await bridge.publish_end(run_id)
         with anyio.fail_after(2):
-            assert await wait_for_run_completion(bridge, record, CleanupAfterFirstMessage(), manager)
+            assert await wait_for_run_completion(_AfterFirstEntryBridge(bridge, cleanup_after_first_message), record, _ConnectedRequest(), manager, apply_on_disconnect=False)
+        assert cleanups == [run_id]
     finally:
         await bridge.cleanup(run_id)
         await manager.shutdown()
@@ -340,6 +488,7 @@ async def test_wait_terminalizes_retained_stream_after_producer_lease_expires():
                 record,
                 _ConnectedRequest(),
                 manager,
+                apply_on_disconnect=False,
             )
         assert bridge.expired_producer_cleanup_calls == ["expired-producer"]
     finally:
@@ -476,6 +625,7 @@ async def test_wait_drains_tail_published_after_expired_heartbeat():
                 record,
                 _ConnectedRequest(),
                 manager,
+                apply_on_disconnect=False,
             )
         assert bridge.tail_consumed.is_set()
     finally:
@@ -552,6 +702,7 @@ async def test_wait_rechecks_missing_stream_after_expiry_and_drains_new_tail():
                 record,
                 _ConnectedRequest(),
                 manager,
+                apply_on_disconnect=False,
             )
         assert bridge.exists_calls == 2
         assert bridge.tail_consumed.is_set()
@@ -637,7 +788,7 @@ async def test_empty_gap_does_not_complete_running_or_retained_run(terminal_with
             await allow_end.wait()
             yield END_SENTINEL
 
-    task = asyncio.create_task(wait_for_run_completion(GapThenEndBridge(), record, _ConnectedRequest(), manager))
+    task = asyncio.create_task(wait_for_run_completion(GapThenEndBridge(), record, _ConnectedRequest(), manager, apply_on_disconnect=False))
     try:
         with anyio.fail_after(2):
             await resumed.wait()
@@ -648,3 +799,53 @@ async def test_empty_gap_does_not_complete_running_or_retained_run(terminal_with
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_redis_bridge_rejects_new_work_after_close_with_borrowed_client():
+    class BorrowedRedis:
+        def __init__(self):
+            self.calls = []
+
+        async def xadd(self, *args, **kwargs):
+            self.calls.append(("xadd", args, kwargs))
+            return "1-0"
+
+    client = BorrowedRedis()
+    bridge = RedisStreamBridge(redis_url="redis://unused", client=client)
+    await bridge.close()
+    await bridge.close()
+
+    with pytest.raises(RuntimeError, match="closing"):
+        await bridge.publish("closed-redis-bridge", "late-event", {})
+    with pytest.raises(RuntimeError, match="closing"):
+        await bridge.publish_end("closed-redis-bridge")
+    with pytest.raises(RuntimeError, match="closing"):
+        await anext(bridge.subscribe("new-redis-run"))
+    assert client.calls == []
+
+
+@pytest.mark.asyncio
+async def test_redis_bridge_rechecks_close_after_initial_cursor_lookup():
+    class BorrowedRedis:
+        def __init__(self):
+            self.lookup_started = asyncio.Event()
+            self.release_lookup = asyncio.Event()
+
+        async def xrevrange(self, *args, **kwargs):
+            self.lookup_started.set()
+            await self.release_lookup.wait()
+            return []
+
+    client = BorrowedRedis()
+    bridge = RedisStreamBridge(redis_url="redis://unused", client=client)
+    subscription = bridge.subscribe("closing-redis-run", last_event_id="not-a-stream-id")
+    pending = asyncio.create_task(anext(subscription))
+    try:
+        await asyncio.wait_for(client.lookup_started.wait(), timeout=1)
+        await bridge.close()
+    finally:
+        client.release_lookup.set()
+
+    with pytest.raises(RuntimeError, match="closing"):
+        await asyncio.wait_for(pending, timeout=1)

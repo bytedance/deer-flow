@@ -1,5 +1,7 @@
 import { DEMO_THREAD_IDS } from "@/core/threads/static-demo";
 
+import { readStaticDemoThread } from "../static-demo-fs";
+
 type ThreadSearchRequest = {
   limit?: number;
   offset?: number;
@@ -36,20 +38,12 @@ export async function POST(request: Request) {
   const sortBy = body.sortBy ?? "updated_at";
   const sortOrder = body.sortOrder ?? "desc";
 
-  const origin = new URL(request.url).origin;
   const threadData = (
     await Promise.all(
       DEMO_THREAD_IDS.map(
         async (threadId): Promise<MockThreadSearchResult | null> => {
-          const response = await fetch(
-            new URL(
-              `/demo/threads/${encodeURIComponent(threadId)}/thread.json`,
-              origin,
-            ),
-            { signal: request.signal },
-          );
-          if (!response.ok) return null;
-          const data = (await response.json()) as Record<string, unknown>;
+          const data = await readStaticDemoThread(threadId);
+          if (!data) return null;
           const thread: MockThreadSearchResult = {
             ...data,
             thread_id: threadId,

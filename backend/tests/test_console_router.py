@@ -26,6 +26,7 @@ from sqlalchemy.pool import NullPool
 from app.gateway.routers import console
 from deerflow.persistence.base import Base
 from deerflow.persistence.run.model import RunRow
+from deerflow.persistence.subagent_batches.model import SubagentBatchItemRow, SubagentBatchRow
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
 
 # Pinned to noon UTC so hour-level seed offsets (NOW - 1h, NOW - 2h) never cross
@@ -505,6 +506,47 @@ class TestPricing:
         runs = client.get("/api/console/runs").json()
         assert all(r["cost"] is None for r in runs["runs"])
 
+    def test_dated_snapshot_bucket_is_priced_at_its_alias(self, session_factory, monkeypatch, client):
+        # OpenAI answers a `gpt-4o` request with `model: gpt-4o-2024-08-06`, and
+        # the journal buckets usage under that reported id. Pricing is keyed by
+        # the configured alias, so the snapshot bucket must fall back to it.
+        config = _priced_config(cache_hit_price=None)
+        config.models.append(SimpleNamespace(name="gpt-4o", model="gpt-4o", pricing={"currency": "CNY", "input_per_million": 2.5, "output_per_million": 10}))
+        monkeypatch.setattr(console, "get_app_config", lambda: config)
+        _insert_usage_row(
+            session_factory,
+            "r-snapshot",
+            {
+                "gpt-4o-2024-08-06": {"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500},
+                "minimax-m2": {"input_tokens": 800, "output_tokens": 400, "total_tokens": 1200},
+            },
+        )
+        gpt_cost = 1000 * 2.5e-6 + 500 * 10e-6
+        runs = client.get("/api/console/runs", params={"limit": 50}).json()
+        row = next(r for r in runs["runs"] if r["run_id"] == "r-snapshot")
+        assert row["cost"] == pytest.approx(gpt_cost + _R1_COST_UNCACHED)
+        usage = client.get("/api/console/usage").json()
+        assert usage["by_model"]["gpt-4o-2024-08-06"]["cost"] == pytest.approx(gpt_cost)
+
+    @pytest.mark.parametrize(
+        "model, expected",
+        [
+            ("gpt-4o", "gpt-4o"),
+            ("gpt-4o-2024-08-06", "gpt-4o"),
+            ("GPT-4o-2024-08-06", "gpt-4o"),
+            ("gpt-4o-mini-2024-07-18", "gpt-4o-mini"),
+            ("claude-sonnet-4-5-20250929", "claude-sonnet-4-5"),
+            ("gpt-4o-2024-05-13", "gpt-4o-2024-05-13"),  # an explicitly priced snapshot keeps its own price
+            ("o1-2024-12-17", None),
+            ("doubao-seed-1-8-251228", None),
+            ("", None),
+            (None, None),
+        ],
+    )
+    def test_lookup_pricing_falls_back_from_dated_snapshot_to_alias(self, model, expected):
+        pricing = {name: console._ModelPricing(index + 1.0, 1.0, "USD") for index, name in enumerate(("gpt-4o", "gpt-4o-mini", "claude-sonnet-4-5", "gpt-4o-2024-05-13"))}
+        assert console._lookup_pricing(pricing, model) == (pricing[expected] if expected else None)
+
 
 class TestUserScoping:
     def test_rows_filtered_by_resolved_user(self, client, monkeypatch):
@@ -608,3 +650,192 @@ def _insert_usage_row(session_factory, run_id: str, usage_map: dict) -> None:
             await session.commit()
 
     asyncio.run(insert())
+
+
+def _insert_batch_items(session_factory) -> None:
+    """One batch per user; items with usage now, 40 days ago and none yet."""
+
+    async def insert():
+        async with session_factory() as session:
+            for batch_id, user_id in (("b-a", "user-a"), ("b-b", "user-b")):
+                session.add(
+                    SubagentBatchRow(
+                        id=batch_id,
+                        user_id=user_id,
+                        thread_id="t1",
+                        submission_key=batch_id,
+                        title="batch",
+                        subagent_type="general-purpose",
+                        status="running",
+                        total_items=3,
+                        max_live_items=2,
+                        max_running_items=2,
+                        max_attempts=2,
+                        execution_spec={},
+                    )
+                )
+            items = [
+                ("b-a", "a-now", {"input_tokens": 400, "output_tokens": 100, "total_tokens": 500}, NOW - timedelta(minutes=10)),
+                ("b-a", "a-old", {"input_tokens": 7, "output_tokens": 0, "total_tokens": 7}, NOW - timedelta(days=40)),
+                ("b-a", "a-pending", None, NOW - timedelta(minutes=5)),
+                ("b-b", "b-now", {"input_tokens": 20, "output_tokens": 10, "total_tokens": 30}, NOW - timedelta(minutes=10)),
+            ]
+            for position, (batch_id, item_id, usage, at) in enumerate(items):
+                session.add(
+                    SubagentBatchItemRow(
+                        id=item_id,
+                        batch_id=batch_id,
+                        item_key=item_id,
+                        position=position,
+                        prompt="p",
+                        status="succeeded" if usage else "pending",
+                        model_name="minimax-m2",
+                        token_usage=usage,
+                        completed_at=at if usage else None,
+                        created_at=at,
+                        updated_at=at,
+                    )
+                )
+            await session.commit()
+
+    asyncio.run(insert())
+
+
+class TestConsoleBatchItems:
+    def test_usage_counts_batch_items_in_the_window(self, client, session_factory):
+        _insert_batch_items(session_factory)
+        data = client.get("/api/console/usage", params={"days": 14}).json()
+        assert data["total_runs"] == 4
+        assert data["total_batch_items"] == 2  # a-now and b-now; a-old is outside, a-pending has no usage
+        assert data["total_tokens"] == 1200 + 300 + 50 + 70 + 500 + 30
+        assert sum(d["total_tokens"] for d in data["days"]) == data["total_tokens"]
+        today = {d["date"]: d for d in data["days"]}[NOW.date().isoformat()]
+        assert today["batch_items"] == 2
+        assert today["runs"] == 3
+        assert data["by_model"]["minimax-m2"]["tokens"] == 1500 + 500 + 30
+        assert data["by_model"]["minimax-m2"]["runs"] == 2
+
+    def test_stats_and_usage_scope_batch_items_to_the_user(self, client, session_factory, monkeypatch):
+        _insert_batch_items(session_factory)
+        monkeypatch.setattr(console, "get_current_user", AsyncMock(return_value="user-a"))
+        usage = client.get("/api/console/usage", params={"days": 14}).json()
+        assert usage["total_batch_items"] == 1
+        assert usage["total_tokens"] == 1200 + 300 + 50 + 500
+        stats = client.get("/api/console/stats").json()
+        assert stats["total_tokens"] == 1200 + 300 + 50 + 999 + 500 + 7
+
+    def test_priced_batch_items_add_to_the_cost(self, client, session_factory, monkeypatch):
+        _insert_batch_items(session_factory)
+        # user-b: run r5 is on an unpriced model, its batch item on a priced one.
+        monkeypatch.setattr(console, "get_current_user", AsyncMock(return_value="user-b"))
+        monkeypatch.setattr(console, "get_app_config", lambda: _priced_config())
+        item_cost = 20 * 8e-6 + 10 * 32e-6
+        usage = client.get("/api/console/usage", params={"days": 14}).json()
+        assert usage["total_cost"] == pytest.approx(item_cost)
+        assert usage["by_model"]["minimax-m2"]["cost"] == pytest.approx(item_cost)
+        assert client.get("/api/console/stats").json()["total_cost"] == pytest.approx(item_cost)
+
+
+def _insert_user_c_item(session_factory, token_usage: dict, *, model_name: str, completed_at, updated_at) -> None:
+    """One batch item of user-c (no runs), with the given stored usage."""
+
+    async def insert():
+        async with session_factory() as session:
+            session.add(
+                SubagentBatchRow(
+                    id="b-c",
+                    user_id="user-c",
+                    thread_id="t3",
+                    submission_key="b-c",
+                    title="batch",
+                    subagent_type="general-purpose",
+                    status="running",
+                    total_items=1,
+                    max_live_items=1,
+                    max_running_items=1,
+                    max_attempts=2,
+                    execution_spec={},
+                )
+            )
+            session.add(
+                SubagentBatchItemRow(
+                    id="c-1",
+                    batch_id="b-c",
+                    item_key="c-1",
+                    position=0,
+                    prompt="p",
+                    status="succeeded" if completed_at else "queued",
+                    model_name=model_name,
+                    token_usage=token_usage,
+                    completed_at=completed_at,
+                    created_at=updated_at,
+                    updated_at=updated_at,
+                )
+            )
+            await session.commit()
+
+    asyncio.run(insert())
+
+
+class TestConsoleBatchItemAttempts:
+    def test_each_model_of_an_attempt_is_priced_at_its_own_rate_with_cache_hits(self, client, session_factory, monkeypatch):
+        at = NOW - timedelta(minutes=10)
+        attempt = {
+            "MiniMax-M2": {"input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100, "cache_read_tokens": 750},
+            "gpt-x-1": {"input_tokens": 50, "output_tokens": 10, "total_tokens": 60},
+        }
+        usage = {"input_tokens": 1050, "output_tokens": 110, "total_tokens": 1160, "cache_read_tokens": 750, "attempts": [{"at": at.isoformat(), "by_model": attempt}]}
+        # The item's own model is the unpriced one: the summarization model's tokens must not be priced at it.
+        _insert_user_c_item(session_factory, usage, model_name="gpt-x", completed_at=at, updated_at=at)
+        monkeypatch.setattr(console, "get_current_user", AsyncMock(return_value="user-c"))
+        monkeypatch.setattr(console, "get_app_config", lambda: _priced_config())
+        cost = 250 * 8e-6 + 750 * 0.8e-6 + 100 * 32e-6
+
+        data = client.get("/api/console/usage", params={"days": 14}).json()
+        assert data["total_runs"] == 0
+        assert data["total_batch_items"] == 1
+        assert data["total_tokens"] == 1160
+        assert data["by_model"]["MiniMax-M2"]["tokens"] == 1100
+        assert data["by_model"]["MiniMax-M2"]["cache_read_tokens"] == 750
+        assert data["by_model"]["MiniMax-M2"]["cost"] == pytest.approx(cost)
+        assert data["by_model"]["gpt-x-1"]["tokens"] == 60
+        assert data["total_cost"] == pytest.approx(cost)
+        assert client.get("/api/console/stats").json()["total_cost"] == pytest.approx(cost)
+
+    def test_a_retry_leaves_earlier_tokens_on_the_day_they_were_spent(self, client, session_factory, monkeypatch):
+        spent = NOW - timedelta(days=3)
+        usage = {
+            "input_tokens": 40,
+            "output_tokens": 10,
+            "total_tokens": 50,
+            "attempts": [{"at": spent.isoformat(), "by_model": {"minimax-m2": {"input_tokens": 40, "output_tokens": 10, "total_tokens": 50}}}],
+        }
+        # A manual retry cleared completed_at and moved updated_at to now; no new tokens yet.
+        _insert_user_c_item(session_factory, usage, model_name="minimax-m2", completed_at=None, updated_at=NOW)
+        monkeypatch.setattr(console, "get_current_user", AsyncMock(return_value="user-c"))
+
+        data = client.get("/api/console/usage", params={"days": 14}).json()
+        days = {d["date"]: d for d in data["days"]}
+        assert days[spent.date().isoformat()]["total_tokens"] == 50
+        assert days[spent.date().isoformat()]["batch_items"] == 1
+        assert days[NOW.date().isoformat()]["total_tokens"] == 0
+        recent = client.get("/api/console/usage", params={"days": 2}).json()
+        assert recent["total_batch_items"] == 0
+        assert recent["total_tokens"] == 0
+
+    def test_usage_stored_before_attempts_were_recorded_still_counts(self, client, session_factory, monkeypatch):
+        at = NOW - timedelta(minutes=10)
+        # 30 tokens from an older attempt without detail, then one recorded attempt of 20.
+        usage = {
+            "input_tokens": 40,
+            "output_tokens": 10,
+            "total_tokens": 50,
+            "attempts": [{"at": at.isoformat(), "by_model": {"minimax-m2": {"input_tokens": 15, "output_tokens": 5, "total_tokens": 20}}}],
+        }
+        _insert_user_c_item(session_factory, usage, model_name="minimax-m2", completed_at=at, updated_at=at)
+        monkeypatch.setattr(console, "get_current_user", AsyncMock(return_value="user-c"))
+
+        data = client.get("/api/console/usage", params={"days": 14}).json()
+        assert data["total_tokens"] == 50
+        assert data["by_model"]["minimax-m2"]["input_tokens"] == 40
+        assert data["total_batch_items"] == 1

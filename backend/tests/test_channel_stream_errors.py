@@ -8,6 +8,7 @@ import httpx
 import pytest
 from _router_auth_helpers import make_authed_test_app
 from langgraph_sdk.client import LangGraphClient
+from support.run_start import reporting_reuse
 
 from app.channels.manager import ChannelManager
 from app.channels.message_bus import InboundMessage, MessageBus
@@ -52,7 +53,7 @@ async def test_channel_consumes_error_sse_and_releases_dedupe_after_final_publis
         await bridge.publish_end(record.run_id)
         return record
 
-    monkeypatch.setattr(thread_runs, "start_run", start_run)
+    monkeypatch.setattr(thread_runs, "start_run_reporting_reuse", reporting_reuse(start_run))
     app = make_authed_test_app()
     app.include_router(thread_runs.router)
     app.state.stream_bridge = bridge
@@ -131,7 +132,7 @@ async def test_channel_reports_a_step_limit_stop_instead_of_a_generic_failure(mo
         await bridge.publish_end(record.run_id)
         return record
 
-    monkeypatch.setattr(thread_runs, "start_run", start_run)
+    monkeypatch.setattr(thread_runs, "start_run_reporting_reuse", reporting_reuse(start_run))
     app = make_authed_test_app()
     app.include_router(thread_runs.router)
     app.state.stream_bridge = bridge

@@ -61,10 +61,29 @@ The response includes the task, its assignment (agent and thread), and the
 latest execution. After the task has admitted a Run, replaying the same create
 request returns the saved task view and its current `authorization_required`
 value, even if the Worker grant has expired. Read the same view with
-`GET /api/coordination/tasks/{task_id}`. Add a follow-up with
-`POST /api/coordination/tasks/{task_id}/inputs` and a JSON object containing
-`request_id` and `content`. The owner can replay an accepted input with the same
-ID and content to get its original receipt after task closure or grant expiry.
+`GET /api/coordination/tasks/{task_id}`.
+
+A signed-in caller with `runs:read` can find their top-level tasks with
+`GET /api/coordination/tasks`. Filter by `status` or `project_id`, and page
+with `limit` (default 50, maximum 100) and `offset` (default 0). Results are
+ordered by creation time newest first, with task ID descending as the
+tie-breaker. The JSON array contains summaries with the task ID, objective,
+project, status, saved run settings and timestamps. Use the task detail
+endpoint for its assignment, execution and authorization state.
+
+Top-level tasks have a partial index on owner, creation time and ID, restricted
+to `parent_id IS NULL`. Both databases can scan it backward for newest-first
+traversal. Offset pagination still scans the skipped entries.
+
+The task-list index revision supports Alembic offline SQL generation for
+both upgrade and downgrade. When two Gateways upgrade the same versioned
+SQLite database, the second waits for the writer and reads its committed
+migration version before applying any remaining revisions.
+
+Add a follow-up with `POST /api/coordination/tasks/{task_id}/inputs` and a
+JSON object containing `request_id` and `content`. The owner can replay an
+accepted input with the same ID and content to get its original receipt
+after task closure or grant expiry.
 This applies to the task input and managed Run input endpoints. New inputs need
 a valid Worker grant. A text message sent to the worker thread uses the same
 queue. Streaming and wait callers observe the run that consumes their message.
@@ -114,9 +133,13 @@ deliveries produced by that execution.
 ## Authorization and restart recovery
 
 Dispatch saves a task-scoped grant alongside the first Worker assignment. The
-grant expires after 24 hours. The Gateway revalidates the owner's account,
-session version, permissions and current grant on each host operation.
-Grant replacement and Run admission share the task tree lock.
+grant expires after 24 hours. Both the minted deadline and every expiry check
+use the database clock, because one Gateway dispatches the task while any
+instance may admit its next Run or recover it after a restart; comparing host
+clocks would let a lagging instance extend a grant and a fast one hide a live
+task from recovery. The Gateway revalidates the owner's account, session
+version, permissions and current grant on each host operation. Grant
+replacement and Run admission share the task tree lock.
 
 The Gateway can also mint a grant for an authenticated IM adapter after looking
 up the sender's current channel connection. Disconnecting or replacing the
@@ -139,3 +162,33 @@ it remains valid. Older tasks created before the migration need a grant.
 An authorized owner can renew with `PUT /api/coordination/tasks/{task_id}/authorization`
 or revoke with `DELETE /api/coordination/tasks/{task_id}/authorization`.
 The Grant table stores only authority metadata and the binding generation.
+
+## Coordinator tasks
+
+Send `"coordinator": true` when creating a Task that needs decomposition.
+The Gateway starts a planning Run with two model tools. `inspect_task` reads
+the root and recent child statuses. `submit_task_decision` commits up to eight
+child tasks in dependency order. The planner uses the default configured
+model. The requested assistant is the default Worker for the plan.
+The planner applies the configured PII redaction to user text before each
+model call. Planned child Tasks inherit the root's saved Worker run settings.
+Each planning step retries once after a temporary provider error or a malformed
+tool call. A second failure ends that planning step with an error.
+
+The Gateway binds the decision to the planner's Run, the root revision and
+the covered input sequence. It checks the root and the current grant under
+the same tree lock used by cancellation. An accepted decision records the
+child IDs and their Worker assignments together. A retry of that decision
+reuses those IDs. A change to an accepted decision returns a conflict.
+
+The Gateway admits a queued child when its prerequisites succeed. It freezes
+the visible prerequisite reply text into the dependent Worker's input. An
+unsuccessful prerequisite prevents admission and settles its dependents as
+failed. Children share the root's revocable authorization.
+
+The parent task view lists child IDs, statuses, result references and artifact
+endpoints, including children from earlier plans. Only the current plan's
+children determine the root outcome. After restart, the
+Gateway continues from the saved decision or retries a planner interrupted
+before it committed. A replay reuses the original input message IDs. Later
+input stays in the same Task's inbox.

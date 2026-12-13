@@ -11,18 +11,25 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
-from deerflow.persistence.scheduled_task_runs.finalization import FinalizationObserver, automatic_runs_used, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker, utc
+from deerflow.persistence.scheduled_task_runs.finalization import CHECK_FAILURE_CODES, FinalizationObserver, automatic_runs_used, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker, utc
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
 from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project
 from deerflow.persistence.scheduled_tasks.model import ACTIVE_RUN_STATUSES, LIVE_TASK_STATUSES, ONCE_TASK_STATUS_BY_RUN_STATUS, TERMINAL_RUN_STATUSES, TERMINAL_TASK_STATUSES, ScheduledTaskRow
 from deerflow.runtime.events.terminal import RecoveryTerminalPublisher, RecoveryTerminalTarget
 from deerflow.scheduler.host_notes import RUN_ERROR_END_REACHED, RUN_ERROR_INTERRUPTED
+from deerflow.scheduler.schedules import canonical_once_run_at
 from deerflow.utils.goal_objective import normalize_goal_objective
 from deerflow.utils.time import coerce_iso
 
 logger = logging.getLogger(__name__)
 
 _TERMINAL_DURABLE_RUN_STATUSES = frozenset({"success", "error", "timeout", "interrupted"})
+
+
+def _canonical_schedule_spec(schedule_type: str, spec: dict[str, Any]) -> dict[str, Any]:
+    if schedule_type == "once" and isinstance(spec, dict) and "run_at" in spec:
+        return {**spec, "run_at": canonical_once_run_at(spec["run_at"])}
+    return spec
 
 
 class ScheduledTaskQuotaExceeded(ValueError):
@@ -53,6 +60,10 @@ class ActiveScheduledTaskMutationConflict(Exception):
     def __init__(self, status: str) -> None:
         self.status = status
         super().__init__(f"scheduled task has an active {status} occurrence")
+
+
+class ScheduledTaskChanged(ValueError):
+    """The schedule or limits used to validate a task edit have changed."""
 
 
 def _lease_is_alive(lease_expires_at: datetime | None, *, now: datetime, grace_seconds: int = 0) -> bool:
@@ -105,6 +116,8 @@ class ScheduledTaskRepository:
     @staticmethod
     def _row_to_dict(row: ScheduledTaskRow) -> dict[str, Any]:
         data = row.to_dict(exclude={"last_occurrence_seq", "unmet_streak_after_seq"})
+        data["subagent_enabled"] = row.subagent_enabled is True
+        data["schedule_spec"] = _canonical_schedule_spec(row.schedule_type, row.schedule_spec)
         for key in _TIMESTAMP_KEYS:
             if data.get(key) is not None:
                 data[key] = coerce_iso(data[key])
@@ -155,6 +168,7 @@ class ScheduledTaskRepository:
         standing_notes: list[str] | None = None,
         stop_condition: str | None = None,
         notification_group_connection_id: str | None = None,
+        subagent_enabled: bool = False,
     ) -> dict[str, Any]:
         if goal_objective is not None:
             normalize_goal_objective(goal_objective)
@@ -178,10 +192,11 @@ class ScheduledTaskRepository:
             standing_notes=list(standing_notes) if standing_notes is not None else None,
             context_mode=context_mode,
             assistant_id=assistant_id,
+            subagent_enabled=subagent_enabled,
             title=title,
             prompt=prompt,
             schedule_type=schedule_type,
-            schedule_spec=schedule_spec,
+            schedule_spec=_canonical_schedule_spec(schedule_type, schedule_spec),
             timezone=timezone,
             next_run_at=next_run_at,
             created_at=now,
@@ -209,11 +224,35 @@ class ScheduledTaskRepository:
             row = await session.get(ScheduledTaskRow, task_id)
             return self._row_to_dict(row) if row is not None else None
 
-    async def list_by_user(self, user_id: str) -> list[dict[str, Any]]:
+    async def list_by_user(self, user_id: str, *, include_latest_occurrence: bool = True) -> list[dict[str, Any]]:
         stmt = select(ScheduledTaskRow).where(ScheduledTaskRow.user_id == user_id).order_by(ScheduledTaskRow.created_at.desc(), ScheduledTaskRow.id.desc())
+        if not include_latest_occurrence:
+            async with self._sf() as session:
+                return [self._row_to_dict(row) for row in await session.scalars(stmt)]
+
+        # A recurring task stays enabled between occurrences, even after a
+        # failure. Read the newest outcome and its timestamp from the same
+        # occurrence, including rows that failed before launch.
+        latest_occurrence_id = (
+            select(ScheduledTaskRunRow.id)
+            .where(ScheduledTaskRunRow.task_id == ScheduledTaskRow.id)
+            .order_by(ScheduledTaskRunRow.occurrence_seq.desc().nulls_last(), ScheduledTaskRunRow.created_at.desc(), ScheduledTaskRunRow.id.desc())
+            .limit(1)
+            .correlate(ScheduledTaskRow)
+            .scalar_subquery()
+        )
+        stmt = stmt.add_columns(ScheduledTaskRunRow.status, ScheduledTaskRunRow.created_at, ScheduledTaskRunRow.error).outerjoin_from(ScheduledTaskRow, ScheduledTaskRunRow, ScheduledTaskRunRow.id == latest_occurrence_id)
         async with self._sf() as session:
             result = await session.execute(stmt)
-            return [self._row_to_dict(row) for row in result.scalars()]
+            return [
+                {
+                    **self._row_to_dict(row),
+                    "latest_occurrence_status": status,
+                    "latest_occurrence_created_at": coerce_iso(created_at) if created_at is not None else None,
+                    "latest_occurrence_goal_check_failed": status == "unmet" and error in CHECK_FAILURE_CODES,
+                }
+                for row, status, created_at, error in result
+            ]
 
     async def get_active_run_status(self, task_id: str) -> str | None:
         stmt = (
@@ -362,6 +401,7 @@ class ScheduledTaskRepository:
         user_id: str,
         updates: dict[str, Any],
         require_mutable: bool = False,
+        expected_schedule: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         if updates.get("goal_objective") is not None:
             normalize_goal_objective(updates["goal_objective"])
@@ -377,7 +417,8 @@ class ScheduledTaskRepository:
                     quota_transition = True
             definition_changed = bool({"context_mode", "goal_objective", "prompt", "stop_condition"} & updates.keys())
             reactivation_requested = updates.get("status") == "enabled"
-            row = await self._lock_task(session, task_id) if require_mutable or quota_transition or definition_changed or reactivation_requested else await session.get(ScheduledTaskRow, task_id)
+            lock_required = require_mutable or expected_schedule is not None or quota_transition or definition_changed or reactivation_requested
+            row = await self._lock_task(session, task_id) if lock_required else await session.get(ScheduledTaskRow, task_id)
             if row is None or row.user_id != user_id:
                 return None
             reactivating = reactivation_requested and row.status != "enabled"
@@ -406,8 +447,16 @@ class ScheduledTaskRepository:
                 if active_status is not None:
                     await session.rollback()
                     raise ActiveScheduledTaskMutationConflict(active_status)
+            if expected_schedule is not None:
+                # PATCH and resume validate the cadence, next occurrence and limits before taking this lock.
+                # Compare the same canonical values returned by get(), including legacy once schedules.
+                current = self._row_to_dict(row)
+                if any(current[key] != expected_schedule[key] for key in ("schedule_type", "schedule_spec", "timezone", "status", "next_run_at", "end_at", "max_runs")):
+                    raise ScheduledTaskChanged("Scheduled task changed during validation. Refresh and try again.")
             for key, value in updates.items():
                 if hasattr(row, key):
+                    if key == "schedule_spec":
+                        value = _canonical_schedule_spec(updates.get("schedule_type", row.schedule_type), value)
                     # Callers pass timestamps back in the serialized form
                     # ``_row_to_dict`` returned (the PATCH route reuses an
                     # interval task's ``next_run_at`` unchanged); bind datetimes.
