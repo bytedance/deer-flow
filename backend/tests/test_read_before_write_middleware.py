@@ -923,6 +923,39 @@ class TestBlockedPayloadElision:
         assert "str_replace" in args["new_str"]
         assert args["path"] == self.PATH
 
+    def test_placeholder_rejection_carries_write_block_marker(self):
+        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
+        from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
+
+        mw = self._middleware()
+        placeholder = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=10, tool_name="str_replace")
+        _ai, blocked = self._blocked_turn(mw, "str_replace", {"description": "d", "path": self.PATH, "old_str": "old", "new_str": placeholder})
+
+        # The refusal skips the gate's file inspection but is still a blocked
+        # write: without the marker, payload elision cannot recognise the call.
+        assert blocked.additional_kwargs[WRITE_BLOCK_KEY] == {"path": self.PATH, "tool": "str_replace"}
+        assert "read-before-write" in blocked.content
+
+    def test_placeholder_rejection_elides_its_oversized_argument(self):
+        from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
+
+        mw = self._middleware()
+        old_str = "a" * 32000
+        placeholder = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=32000, tool_name="str_replace")
+        ai, blocked = self._blocked_turn(mw, "str_replace", {"description": "d", "path": self.PATH, "old_str": old_str, "new_str": placeholder})
+        request = self._model_request([HumanMessage(content="go"), ai, blocked])
+        handler = MagicMock(return_value=AIMessage(content="ok"))
+
+        mw.wrap_model_call(request, handler)
+
+        args = self._captured(handler).messages[1].tool_calls[0]["args"]
+        assert args["old_str"].startswith("[payload elided: 32000 chars")
+        assert old_str not in args["old_str"]
+        # The refusal is already short; it stays verbatim, and the stored
+        # history still holds the argument the model actually sent.
+        assert args["new_str"] == placeholder
+        assert ai.tool_calls[0]["args"]["old_str"] == old_str
+
     def test_payload_below_min_chars_stays_visible(self):
         mw = self._middleware()
         ai, blocked = self._blocked_turn(mw, "write_file", {"description": "d", "path": self.PATH, "content": "short " * 20})
