@@ -1455,28 +1455,36 @@ def _reserve_server_discoveries_locked(generation, names, revision, pool):
     return entries, claims
 
 
-def _selected_discovery_pool_locked(config, source: tuple[Path | None, _ConfigSignature | None], unavailable: frozenset[str]) -> "MCPSessionPool":
-    """Pin a finite discovery to the current pool without populating the global tool list."""
-    global _applied_mcp_revision, _cache_reset_marker_signature, _config_path, _config_signature
-
+def _confirm_selected_catalog_locked(config, source: tuple[Path | None, _ConfigSignature | None]) -> _ConfigSignature | None:
+    """Reconcile retained deployment state even when only personal tools are selected."""
     from deerflow.config.extensions_config import ExtensionsConfig
-    from deerflow.mcp.session_pool import get_session_pool
-    from deerflow.mcp.tasks.runtime import frozen_task_lifecycle_tokens, unchanged_frozen_task_bindings
+    from deerflow.mcp.oauth import forget_retained_mcp_oauth_rotations
 
     path, signature = _current_config_state()
     if (path, signature) != source:
         raise McpDiscoveryChanged("MCP catalog changed before discovery")
     marker = _current_cache_reset_marker_signature(path)
     current = ExtensionsConfig.from_file()
-    if _effective_mcp_config_snapshot(current) != _effective_mcp_config_snapshot(config) or _current_config_state() != (path, signature):
+    if _effective_mcp_config_snapshot(current) != _effective_mcp_config_snapshot(config) or _current_config_state() != source:
         raise McpDiscoveryChanged("MCP configuration changed before discovery")
+    # Resetting the tool cache retains rotations. Reconcile the whole verified
+    # catalog before either domain reserves from the shared capacity.
+    if _applied_mcp_revision is None and path is not None and _signature_is_verifiable(signature):
+        forget_retained_mcp_oauth_rotations(None, current.mcp_servers.keys(), deployment=current)
+    return marker
+
+
+def _selected_discovery_pool_locked(config, source: tuple[Path | None, _ConfigSignature | None], unavailable: frozenset[str]) -> "MCPSessionPool":
+    """Pin a finite discovery to the current pool without populating the global tool list."""
+    global _applied_mcp_revision, _cache_reset_marker_signature, _config_path, _config_signature
+
+    from deerflow.mcp.session_pool import get_session_pool
+    from deerflow.mcp.tasks.runtime import frozen_task_lifecycle_tokens, unchanged_frozen_task_bindings
+
+    path, signature = source
+    marker = _confirm_selected_catalog_locked(config, source)
     pool = get_session_pool()
     if _applied_mcp_revision is None:
-        from deerflow.mcp.oauth import forget_retained_mcp_oauth_rotations
-
-        # A reset drops the applied revision but retains in-memory rotations.
-        # Reconcile the complete catalog, including servers outside this selection.
-        forget_retained_mcp_oauth_rotations(None, current.mcp_servers.keys(), deployment=current)
         revision = _mcp_revision_from_config(config)
         unchanged = unchanged_frozen_task_bindings(config, revision.lifecycle_tokens)
         if unavailable:
@@ -1514,6 +1522,8 @@ def discover_selected_servers(
         _, unavailable = frozen_task_server_conflicts(config) if names else (frozenset(), frozenset())
         names = [name for name in names if name not in unavailable]
         if not names:
+            if _applied_mcp_revision is None and source is not None and source[0] is not None:
+                _confirm_selected_catalog_locked(config, source)
             return {}, _cache_generation
         assert source is not None
         pool = _selected_discovery_pool_locked(config, source, unavailable)

@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 import uuid
+import weakref
 from contextvars import ContextVar
 from dataclasses import replace
 from functools import partial, wraps
@@ -672,6 +673,9 @@ def bind_task_tool(
             _explicit_app_config.reset(config_token)
             _explicit_execution_capacity.reset(capacity_token)
 
+    # functools.wraps alone does not identify a framework binding. A further
+    # decorator copies this reference but cannot become the same coroutine.
+    bound_coroutine._deerflow_binding = weakref.ref(bound_coroutine)
     # The source tool may carry a sync func around the unbound coroutine (set
     # in place by _ensure_sync_invocable_tool) or none at all; either way the
     # copy's sync path must go through the bound coroutine.

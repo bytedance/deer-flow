@@ -3,6 +3,7 @@ import itertools
 import logging
 import threading
 from functools import wraps
+from weakref import ReferenceType
 
 from langchain.tools import BaseTool
 from langchain_core.language_models import BaseChatModel
@@ -165,7 +166,12 @@ def _matches_builtin(tool: BaseTool, original: BaseTool) -> bool:
     # Runtime-bound copies keep the native coroutine after schema selection.
     coroutine = getattr(tool, "coroutine", None)
     native = original.coroutine
-    return native is not None and (coroutine is native or getattr(coroutine, "__wrapped__", None) is native)
+    if native is None:
+        return False
+    if coroutine is native:
+        return True
+    binding = getattr(coroutine, "_deerflow_binding", None)
+    return isinstance(binding, ReferenceType) and binding() is coroutine and getattr(coroutine, "__wrapped__", None) is native
 
 
 def bind_inherited_deployment_mcp(tools: list[BaseTool], owner: str, eligible: dict[str, str]) -> list[BaseTool]:

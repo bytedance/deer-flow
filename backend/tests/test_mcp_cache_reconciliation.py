@@ -3165,3 +3165,55 @@ def test_finite_discovery_after_reset_reconciles_full_rotation_budget(reconciler
     current = oauth.OAuthTokenManager.from_extensions_config(ExtensionsConfig.model_validate(restored), retain_rotations=True, live_deployment=True)
     current._reserve_rotation_state(current._states["reports"])
     assert len(oauth._unpersisted_rotations) == 2
+
+
+@pytest.mark.parametrize("peer_reset", [False, True])
+@pytest.mark.parametrize("removed", [False, True])
+def test_personal_only_discovery_retires_removed_deployment_rotations(reconciler, monkeypatch, tmp_path, peer_reset, removed):
+    from collections import OrderedDict
+    from weakref import WeakValueDictionary
+
+    from deerflow.capabilities.runtime import installation_id
+    from deerflow.mcp import oauth
+    from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
+    from deerflow.mcp.user_config import user_mcp_config_path
+    from deerflow.mcp.user_tools import get_selected_mcp_tools
+
+    monkeypatch.setattr(oauth, "_retained_rotations", OrderedDict())
+    monkeypatch.setattr(oauth, "_live_rotations", WeakValueDictionary())
+    monkeypatch.setattr(oauth, "_unpersisted_rotations", {})
+    monkeypatch.setattr(oauth, "_MAX_PENDING_ROTATIONS", 1)
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    cfg = tmp_path / "extensions_config.json"
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    hooks = {}
+    _install_discovery(monkeypatch, hooks=hooks)
+    server = _http(oauth={"grant_type": "refresh_token", "token_url": "https://issuer.test/token", "refresh_token": "fixture-seed"})
+    initial = {"mcpServers": {"reports": server}}
+    initial[LIFECYCLE_KEY] = plan_mcp_lifecycle(None, initial)
+    cfg.write_text(json.dumps(initial), encoding="utf-8")
+    selected = [installation_id("reports", server)]
+    assert len(get_selected_mcp_tools(selected, None, None, legacy_ids=False)) == 1
+    manager = oauth.OAuthTokenManager.from_extensions_config(ExtensionsConfig.model_validate(initial), retain_rotations=True, live_deployment=True)
+    state = manager._states["reports"]
+    manager._reserve_rotation_state(state)
+    state.memory_only_rotation = True
+
+    if removed:
+        _write_config(cfg, {})
+    if peer_reset:
+        _write_remote_marker(cfg, "peer-reset")
+    else:
+        cache_module.reset_mcp_tools_cache()
+    personal = user_mcp_config_path("alice")
+    personal.parent.mkdir(parents=True, exist_ok=True)
+    private = _http("https://personal.test/mcp")
+    _write_config(personal, {"private": private})
+    ids = ["personal:" + installation_id("private", private)]
+    for _ in range(2):
+        get_selected_mcp_tools(ids, "alice", None, legacy_ids=False, scoped_snapshot=True)
+        assert state.retired is removed
+        assert len(oauth._unpersisted_rotations) == int(not removed)
+    assert len(hooks["selected"]) == 3
+    assert all(len(names) == 1 and "reports" not in names for names in hooks["selected"][1:])

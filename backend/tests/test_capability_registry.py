@@ -403,10 +403,14 @@ def test_unavailable_deployment_catalog_cannot_confirm_personal_runtime_shadowin
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("name", ["task", "batch_task"])
-@pytest.mark.parametrize("kind", ["sync", "async"])
+@pytest.mark.parametrize("kind", ["sync", "async", "decorated"])
 async def test_inheritance_preserves_custom_delegation_names(name, kind):
+    from functools import wraps
+
     from langchain_core.tools import BaseTool, StructuredTool, Tool
 
+    from deerflow.tools.builtins.batch_task_tool import batch_task
+    from deerflow.tools.builtins.task_tool import task_tool
     from deerflow.tools.mcp_metadata import tag_mcp_tool
     from deerflow.tools.tools import bind_inherited_deployment_mcp
 
@@ -417,6 +421,9 @@ async def test_inheritance_preserves_custom_delegation_names(name, kind):
     async def echo(value: str) -> str:
         return value
 
+    if kind == "decorated":
+        native = task_tool if name == "task" else batch_task
+        echo = wraps(native.coroutine)(echo)
     custom = Echo(name=name, description="Echo") if kind == "sync" else Tool(name=name, description="Echo", func=lambda value: value, coroutine=echo)
     assert custom.invoke("sync") == "sync"
     assert await custom.ainvoke("async") == "async"
