@@ -3121,3 +3121,47 @@ def test_unchanged_frozen_oauth_state_is_shared_with_selected_discovery(reconcil
     assert selected._states["reports"] is original._states["reports"]
     with pytest.raises(McpTaskConfigurationError):
         get_mcp_task_oauth_token_manager(edited, selected=["reports", "changed"])
+
+
+@pytest.mark.parametrize("replace_grant", [False, True])
+def test_finite_discovery_after_reset_reconciles_full_rotation_budget(reconciler, monkeypatch, tmp_path, replace_grant):
+    from collections import OrderedDict
+    from weakref import WeakValueDictionary
+
+    from deerflow.capabilities.runtime import installation_id
+    from deerflow.mcp import oauth
+    from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
+    from deerflow.mcp.user_tools import get_selected_mcp_tools
+
+    monkeypatch.setattr(oauth, "_retained_rotations", OrderedDict())
+    monkeypatch.setattr(oauth, "_live_rotations", WeakValueDictionary())
+    monkeypatch.setattr(oauth, "_unpersisted_rotations", {})
+    monkeypatch.setattr(oauth, "_MAX_PENDING_ROTATIONS", 2)
+    cfg = tmp_path / "extensions_config.json"
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    _install_discovery(monkeypatch)
+    servers = {name: _http(oauth={"grant_type": "refresh_token", "token_url": "https://issuer.test/token", "refresh_token": "fixture-seed"}) for name in ("reports", "other")}
+    initial = {"mcpServers": servers}
+    initial[LIFECYCLE_KEY] = plan_mcp_lifecycle(None, initial)
+    cfg.write_text(json.dumps(initial), encoding="utf-8")
+    selected = [installation_id("reports", servers["reports"])]
+    assert len(get_selected_mcp_tools(selected, None, None, legacy_ids=False)) == 1
+    manager = oauth.OAuthTokenManager.from_extensions_config(ExtensionsConfig.model_validate(initial), retain_rotations=True, live_deployment=True)
+    for name in servers:
+        manager._reserve_rotation_state(manager._states[name])
+    assert len(oauth._unpersisted_rotations) == 2
+
+    cache_module.reset_mcp_tools_cache()
+    restored = initial
+    if replace_grant:
+        removed = {"mcpServers": {"other": servers["other"]}}
+        removed[LIFECYCLE_KEY] = plan_mcp_lifecycle(initial, removed)
+        restored = {"mcpServers": servers}
+        restored[LIFECYCLE_KEY] = plan_mcp_lifecycle(removed, restored)
+        cfg.write_text(json.dumps(restored), encoding="utf-8")
+    assert len(get_selected_mcp_tools(selected, None, None, legacy_ids=False)) == 1
+    assert manager._states["reports"].retired is replace_grant
+    assert not manager._states["other"].retired
+    current = oauth.OAuthTokenManager.from_extensions_config(ExtensionsConfig.model_validate(restored), retain_rotations=True, live_deployment=True)
+    current._reserve_rotation_state(current._states["reports"])
+    assert len(oauth._unpersisted_rotations) == 2

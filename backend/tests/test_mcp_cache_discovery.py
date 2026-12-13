@@ -767,6 +767,7 @@ async def test_claim_time_interceptor_change_rewraps_unchanged_servers(discovery
     servers = {"A": _http("A"), "B": _http("B")}
     _write_config(cfg, servers, interceptors=before)
     discovered: list[str] = []
+    calls: list[list[str]] = []
     invoked: list[tuple[str, str]] = []
     fail_discovery = False
 
@@ -777,9 +778,15 @@ async def test_claim_time_interceptor_change_rewraps_unchanged_servers(discovery
     class OfflineClient:
         def __init__(self, connections, *, tool_interceptors, **kwargs):
             self.tool_interceptors = tool_interceptors
+            # Clients are prepared in catalog order. Per-server checks run
+            # concurrently and can reach the SDK in either order.
+            (name,) = connections
+            discovered.append(name)
+            self.calls = []
+            calls.append(self.calls)
 
         async def get_tools(self, *, server_name):
-            discovered.append(server_name)
+            self.calls.append(server_name)
             if fail_discovery:
                 raise RuntimeError("offline discovery failure")
             return [
@@ -841,6 +848,7 @@ async def test_claim_time_interceptor_change_rewraps_unchanged_servers(discovery
 
     changed = ([before] if isinstance(before, str) else before) != after
     assert discovered == ["A", "B", *(["A", "B"] if fail_once else []), "A", *(["B"] if changed else [])]
+    assert calls == [[name] for name in discovered]
     updated_b = next(tool for tool in updated_tools if tool.name == "B_probe")
     assert (updated_b is initial_b) is (not changed)
 

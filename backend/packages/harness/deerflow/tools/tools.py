@@ -161,6 +161,13 @@ def _write_file_budget_note(max_tokens: int | None) -> str | None:
     )
 
 
+def _matches_builtin(tool: BaseTool, original: BaseTool) -> bool:
+    # Runtime-bound copies keep the native coroutine after schema selection.
+    coroutine = getattr(tool, "coroutine", None)
+    native = original.coroutine
+    return native is not None and (coroutine is native or getattr(coroutine, "__wrapped__", None) is native)
+
+
 def bind_inherited_deployment_mcp(tools: list[BaseTool], owner: str, eligible: dict[str, str]) -> list[BaseTool]:
     """Bind the deployment sources actually present on this Lead tool surface."""
     from deerflow.capabilities.runtime import inherited_deployment_scope
@@ -172,17 +179,13 @@ def bind_inherited_deployment_mcp(tools: list[BaseTool], owner: str, eligible: d
 
     from deerflow.tools.builtins.batch_task_tool import batch_task
 
-    native = {task_tool.name: task_tool.coroutine, batch_task.name: batch_task.coroutine}
+    native = {task_tool.name: task_tool, batch_task.name: batch_task}
 
     def bind(tool: BaseTool) -> BaseTool:
-        # Configured tools may shadow a builtin. Runtime-bound copies keep
-        # the native coroutine in __wrapped__ even after schema selection.
         original = native.get(tool.name)
-        if original is None:
+        if original is None or not _matches_builtin(tool, original):
             return tool
-        coroutine = getattr(tool, "coroutine", None)
-        if coroutine is not original and getattr(coroutine, "__wrapped__", None) is not original:
-            return tool
+        coroutine = tool.coroutine
 
         @wraps(coroutine)
         async def invoke(**kwargs):

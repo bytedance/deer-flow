@@ -1163,6 +1163,9 @@ class DeerFlowClient:
         )
 
         state: dict[str, Any] = {"messages": [HumanMessage(content=message, additional_kwargs={"run_id": run_id})]}
+        # Task resolves overrides from runtime context, just as the Gateway
+        # does. Keep this client snapshot out of persisted run metadata.
+        context["app_config"] = self._app_config
         context[DEERFLOW_TRACE_METADATA_KEY] = deerflow_trace_id
         if self._agent_name:
             context["agent_name"] = self._agent_name

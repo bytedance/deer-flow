@@ -1522,6 +1522,26 @@ class TestClientMcpSelection:
         assert "work_search" in tools
         assert tools["task"].invoke({}) == ({"work"}, set())
 
+    @pytest.mark.parametrize("selection", [None, [], ["deployment:installation-A"]])
+    def test_embedded_task_uses_client_overrides_after_other_config_loaded(self, mcp_client, monkeypatch, selection):
+        from deerflow.config import subagents_config
+        from deerflow.subagents.registry import get_subagent_config
+        from deerflow.tools.builtins.task_tool import _get_runtime_app_config
+
+        client = mcp_client.client
+        client._app_config.subagents.agents["general-purpose"] = subagents_config.SubagentOverrideConfig(mcp_plugins=selection)
+        other = subagents_config.SubagentsAppConfig(agents={"general-purpose": {"mcp_plugins": ["deployment:other"]}})
+        monkeypatch.setattr(subagents_config, "_subagents_config", other)
+        mcp_client.load_config.return_value = AgentConfig(name="researcher", mcp_plugins=[])
+        for _ in range(2):
+            list(client.stream("hello", thread_id="t1", subagent_enabled=True))
+            call = mcp_client.graph.stream.call_args.kwargs
+            app_config = _get_runtime_app_config(SimpleNamespace(context=call["context"]))
+            assert get_subagent_config("general-purpose", app_config=app_config).mcp_plugins == selection
+            assert app_config is client._app_config
+            assert "app_config" not in call["config"]["metadata"]
+        mcp_client.create_agent.assert_called_once()
+
     def test_stream_storage_fallback_does_not_establish_an_mcp_owner(self, mcp_client, monkeypatch):
         from types import SimpleNamespace
 

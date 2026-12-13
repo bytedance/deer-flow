@@ -22,7 +22,7 @@ from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.runtime.user_context import DEFAULT_USER_ID
 from deerflow.skills.projection import ThreadSkillViewPin, ThreadSkillViewRevision, pin_thread_skill_view
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
-from deerflow.subagents.batch_lease import BatchItemLease, batch_item_admission
+from deerflow.subagents.batch_lease import BatchItemLease, batch_item_admission, batch_item_time
 from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchSubmitRequest
 from deerflow.subagents.capacity import SubagentExecutionCapacity
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name
@@ -544,6 +544,7 @@ class SubagentBatchService:
         self._cancel_continuation = cancel_continuation
         self._resolve_principal = resolve_principal
         self._continuations: dict[str, asyncio.Task] = {}
+        self._unstarted: dict[tuple[str, str], bool] = {}
 
     async def start(self) -> None:
         if self._stopping:
@@ -611,6 +612,12 @@ class SubagentBatchService:
             batch_passes, pending_passes = pending_passes, []
             drained_passes.update(batch_passes)
             await asyncio.gather(*(pass_done.wait() for pass_done in batch_passes))
+        # A task cancelled before its first step never reaches its own
+        # cancellation handler. All claiming passes have now drained.
+        for (owner, key), continuation in list(getattr(self, "_unstarted", {}).items()):
+            release = self._release_unstarted_continuations if continuation else self._release_unstarted_claims
+            await release([{"id": key}], lease_owner=owner)
+            del self._unstarted[owner, key]
         cancelled_execution_ids = getattr(self, "_stop_cancelled_execution_ids", None)
         if cancelled_execution_ids is None:
             cancelled_execution_ids = set()
@@ -692,7 +699,7 @@ class SubagentBatchService:
                     batch_id = batch["id"]
                     if batch_id in self._continuations:
                         continue
-                    task = asyncio.create_task(self._continue_batch(batch, owner), name=f"subagent-batch-followup-{batch_id}")
+                    task = self._schedule_claim(batch, owner, continuation=True)
                     self._continuations[batch_id] = task
                     task.add_done_callback(lambda done, key=batch_id: self._continuations.pop(key, None) if self._continuations.get(key) is done else None)
             if self._stopping or self._stop.is_set() or getattr(self, "_stop_epoch", 0) != pass_epoch:
@@ -704,7 +711,7 @@ class SubagentBatchService:
             claim_owner = f"{self._lease_owner[:80]}:{uuid.uuid4().hex}"
             items, claim_cancelled = await self._await_claim(
                 self._repository.claim_items(
-                    now=now,
+                    now=batch_item_time(self._repository, now),
                     lease_owner=claim_owner,
                     lease_seconds=self._config.lease_seconds,
                     limit=available,
@@ -721,16 +728,29 @@ class SubagentBatchService:
                 item_id = item["id"]
                 if item_id in self._executions:
                     continue
-                task = asyncio.create_task(
-                    self._execute_item(item, lease_owner=claim_owner),
-                    name=f"subagent-batch-item-{item_id}",
-                )
+                task = self._schedule_claim(item, claim_owner, continuation=False)
                 self._executions[item_id] = task
                 task.add_done_callback(lambda done, current_id=item_id: self._executions.pop(current_id, None) if self._executions.get(current_id) is done else None)
         finally:
             if pass_done is not None and active_passes is not None:
                 active_passes.discard(pass_done)
                 pass_done.set()
+
+    def _schedule_claim(self, row: dict[str, Any], owner: str, *, continuation: bool) -> asyncio.Task[None]:
+        key = (owner, row["id"])
+        self._unstarted[key] = continuation
+
+        async def run() -> None:
+            # Transfer ownership synchronously on entry, including with an
+            # eager task factory. From here the worker handles cancellation.
+            del self._unstarted[key]
+            if continuation:
+                await self._continue_batch(row, owner)
+            else:
+                await self._execute_item(row, lease_owner=owner)
+
+        kind = "followup" if continuation else "item"
+        return asyncio.create_task(run(), name=f"subagent-batch-{kind}-{row['id']}")
 
     async def _await_claim(
         self,
@@ -789,7 +809,7 @@ class SubagentBatchService:
             if not item_id:
                 continue
             deferred = await self._drain_unstarted_release(
-                requeue(item_id, lease_owner=lease_owner, error=None, now=None),
+                requeue(item_id, lease_owner=lease_owner, error=None, now=batch_item_time(self._repository)),
                 name=f"subagent-batch-requeue-{item_id}",
                 failure_message="Failed to release unstarted batch claim on shutdown (item_id=%s)",
                 target_id=item_id,
@@ -1199,7 +1219,7 @@ class SubagentBatchService:
                 nonlocal marked_running
                 if not lease.valid:
                     return False
-                marked_running = await self._repository.mark_item_running(item_id, lease_owner=lease.owner, now=None)
+                marked_running = await self._repository.mark_item_running(item_id, lease_owner=lease.owner, now=batch_item_time(self._repository))
                 return marked_running and lease.valid
 
             async def admit_on_owner_loop() -> bool:
@@ -1279,7 +1299,7 @@ class SubagentBatchService:
                     item_id,
                     lease_owner=lease.owner,
                     error=result.error,
-                    now=None,
+                    now=batch_item_time(self._repository),
                 )
                 return
             truncated = len(raw_result) > self._config.max_result_chars
@@ -1311,7 +1331,7 @@ class SubagentBatchService:
                 stop_reason=result.stop_reason,
                 token_usage=_usage(result.token_usage_records, effective_model),
                 model_name=effective_model,
-                completed_at=None,
+                completed_at=batch_item_time(self._repository),
                 acceptance_verdict=acceptance_verdict,
                 result_artifact=result_artifact,
                 provider_unavailable=(result.status is not SubagentStatus.COMPLETED and _has_provider_unavailable_fallback(result)),
@@ -1342,7 +1362,7 @@ class SubagentBatchService:
                 stop_reason=None,
                 token_usage=usage,
                 model_name=effective_model if usage else None,
-                completed_at=None,
+                completed_at=batch_item_time(self._repository),
             )
         finally:
             lease.on_invalidated(None)

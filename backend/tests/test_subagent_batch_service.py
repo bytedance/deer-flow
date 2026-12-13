@@ -401,6 +401,7 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
             ]
 
         async def mark_item_running(self, *_args, **_kwargs):
+            assert _kwargs["now"].tzinfo is UTC
             self.marked_running = True
             result.status = terminal_status
             result.result = "done" if terminal_status is FakeStatus.COMPLETED else None
@@ -463,6 +464,7 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
     assert repository.finalized is not None
     assert repository.finalized["succeeded"] is (terminal_status is FakeStatus.COMPLETED)
     assert repository.finalized["result"] == ("done" if terminal_status is FakeStatus.COMPLETED else None)
+    assert repository.finalized["completed_at"].tzinfo is UTC
     assert repository.finalized["provider_unavailable"] is expected_provider_unavailable
     assert executor_kwargs["execution_capacity"] is execution_capacity
     assert assembled_tool_kwargs["mcp_user_id"] == "user-1"
@@ -2308,3 +2310,66 @@ async def test_stop_while_prelaunch_lease_renew_blocked_requeues_unstarted_sqlit
     assert recorded_launches == []
 
     await _assert_unstarted_item_requeued(repo, now=t0)
+
+
+@pytest.mark.asyncio
+async def test_host_batch_repository_receives_utc_datetimes():
+    observed = []
+
+    class LegacyRepository:
+        async def claim_items(self, *, now, **kwargs):
+            observed.append(now)
+            return []
+
+        async def renew_item_lease(self, item_id, *, now, **kwargs):
+            observed.append(now)
+            return {"valid": True, "cancel_requested": False}
+
+        async def requeue_item_after_admission_failure(self, item_id, *, now, **kwargs):
+            observed.append(now)
+            return True
+
+    repo = LegacyRepository()
+    service = SubagentBatchService(repository=repo, config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig())
+    await service.run_once()
+    async with service_module.BatchItemLease(repo, item_id="item", owner="worker", seconds=30) as lease:
+        assert lease.valid
+    await service._release_unstarted_claims([{"id": "item"}], lease_owner="worker")
+    assert len(observed) >= 3
+    assert all(isinstance(value, datetime) and value.tzinfo is UTC for value in observed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continuation", [False, True])
+async def test_stop_before_first_task_step_returns_claim(batch_repository, continuation):
+    repo = batch_repository
+    await create_batch(repo, count=1, max_live=1, max_running=1, max_attempts=1, continuation={"mode": "auto"} if continuation else None)
+    if continuation:
+        (claimed,) = await repo.claim_items(now=datetime.now(UTC), lease_owner="worker-0", lease_seconds=30, limit=1)
+        assert await finalize_item(repo, claimed["id"], owner="worker-0", succeeded=True)
+
+    dispatched = []
+
+    async def dispatch(batch):
+        dispatched.append(batch)
+
+    service = SubagentBatchService(
+        repository=repo,
+        config=SubagentBatchesConfig(lease_seconds=30),
+        runtime_config=SubagentRuntimeConfig(max_running=1),
+        dispatch_continuation=dispatch if continuation else None,
+    )
+    if continuation:
+        # A continuation normally gets a loop turn during the item claim.
+        # Saturate item capacity so both cases stop before that first turn.
+        service._executions["busy"] = asyncio.create_task(asyncio.sleep(60))
+    await service.run_once()
+    assert len(service._continuations if continuation else service._executions) == 1
+    await service.stop()
+    await service.stop()
+    assert not dispatched
+    if continuation:
+        batch = await repo.get_batch("batch-1", user_id="user-1")
+        assert batch["continuation_status"] == "pending"
+    else:
+        await _assert_unstarted_item_requeued(repo, now=datetime.now(UTC))

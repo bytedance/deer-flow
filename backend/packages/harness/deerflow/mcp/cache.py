@@ -1472,6 +1472,11 @@ def _selected_discovery_pool_locked(config, source: tuple[Path | None, _ConfigSi
         raise McpDiscoveryChanged("MCP configuration changed before discovery")
     pool = get_session_pool()
     if _applied_mcp_revision is None:
+        from deerflow.mcp.oauth import forget_retained_mcp_oauth_rotations
+
+        # A reset drops the applied revision but retains in-memory rotations.
+        # Reconcile the complete catalog, including servers outside this selection.
+        forget_retained_mcp_oauth_rotations(None, current.mcp_servers.keys(), deployment=current)
         revision = _mcp_revision_from_config(config)
         unchanged = unchanged_frozen_task_bindings(config, revision.lifecycle_tokens)
         if unavailable:

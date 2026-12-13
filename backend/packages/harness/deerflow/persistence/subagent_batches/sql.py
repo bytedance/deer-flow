@@ -176,6 +176,9 @@ def _item_usage_entries(model_name: str | None, token_usage: dict[str, Any], fal
 class SubagentBatchRepository:
     """Durable batch/item state with lease-based multi-worker claiming."""
 
+    # Opt in to sampling the item clock inside the write transaction.
+    uses_database_item_clock = True
+
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._sf = session_factory
 

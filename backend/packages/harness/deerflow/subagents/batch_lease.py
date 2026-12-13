@@ -7,10 +7,18 @@ import logging
 import threading
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
+from datetime import UTC, datetime
 
 logger = logging.getLogger(__name__)
 
 batch_item_admission: ContextVar[Callable[[], Awaitable[bool]] | None] = ContextVar("batch_item_admission", default=None)
+
+
+def batch_item_time(repository, now: datetime | None = None) -> datetime | None:
+    """Existing host repositories require UTC datetimes for all item writes."""
+    if now is not None or getattr(repository, "uses_database_item_clock", False) is True:
+        return now
+    return datetime.now(UTC)
 
 
 class BatchItemLease:
@@ -50,7 +58,7 @@ class BatchItemLease:
             # request start conservatively bounds the next confirmed expiry.
             expires_at = loop.time() + self._seconds
             try:
-                result = await self._repository.renew_item_lease(self.item_id, lease_owner=self.owner, lease_seconds=self._seconds, now=None)
+                result = await self._repository.renew_item_lease(self.item_id, lease_owner=self.owner, lease_seconds=self._seconds, now=batch_item_time(self._repository))
             except Exception:
                 self._invalidate()
                 logger.exception("Durable batch lease renewal failed (item_id=%s)", self.item_id)

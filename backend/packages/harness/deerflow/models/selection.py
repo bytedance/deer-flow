@@ -129,10 +129,13 @@ def bind_selected_task_model(tools: list[Any], model_name: str) -> list[Any]:
     """
     from pydantic import Field, create_model
 
+    from deerflow.tools.builtins import task_tool
+    from deerflow.tools.tools import _matches_builtin
+
     selected = []
     for tool in tools:
         schema = getattr(tool, "args_schema", None)
-        if tool.name != "task" or not isinstance(schema, type) or "model_name" not in schema.model_fields:
+        if tool.name != "task" or not _matches_builtin(tool, task_tool) or not isinstance(schema, type) or "model_name" not in schema.model_fields:
             selected.append(tool)
             continue
         selected_schema = create_model(
