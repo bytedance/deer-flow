@@ -80,7 +80,12 @@ def client(mock_app_config, tmp_path):
 
 
 @pytest.fixture
-def allow_skill_security_scan():
+def allow_skill_security_scan(tmp_path, monkeypatch):
+    # Successful installs publish a reset beside the extensions config.
+    extensions = tmp_path / "extensions_config.json"
+    extensions.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
+
     async def _scan(*args, **kwargs):
         from deerflow.skills.security_scanner import ScanResult
 
