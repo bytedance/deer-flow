@@ -1475,8 +1475,6 @@ class TestClientMcpSelection:
             patch("deerflow.client.apply_prompt_template", return_value="prompt"),
             patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
             patch("deerflow.client.load_agent_config") as load_config,
-            patch("deerflow.tools.tools.get_app_config", return_value=app_config),
-            patch("deerflow.config.acp_config.get_acp_agents", return_value={}),
             patch.object(ExtensionsConfig, "from_file", return_value=extensions),
             patch("deerflow.mcp.cache.get_cached_mcp_tools", return_value=cached_tools),
             patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),

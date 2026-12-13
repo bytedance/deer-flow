@@ -2686,6 +2686,11 @@ adapter's documented env auth, and reach for the
 `docker-compose.cli-auth.yaml` overlay only as a fallback for an adapter that
 genuinely reads the full CLI config directory.
 
+An embedded `DeerFlowClient` uses the `acp_agents` settings it loaded at
+construction for both the `invoke_acp_agent` tool and its system prompt.
+After changing these settings, create a new client to pick up the new agent
+list. Calling `reset_agent()` rebuilds the graph with the same client settings.
+
 MiniMax Code is a native ACP agent, so it does not need an adapter. For local
 Gateway runs, install it with `npm install --global @minimax-ai/code`, run
 `mcode login`, and configure `acp_agents.mcode` with `command: mcode` and

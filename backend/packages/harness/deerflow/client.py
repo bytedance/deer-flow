@@ -500,7 +500,7 @@ class DeerFlowClient:
         # callbacks at the graph invocation root so a single embedded run
         # produces one trace with correct session_id / user_id propagation.
         # Attaching them again on the model would emit duplicate spans.
-        chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, attach_tracing=False, model_overrides=agent_model_overrides)
+        chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=self._app_config, attach_tracing=False, model_overrides=agent_model_overrides)
         mcp_discovery_status = {"complete": True}
         tools = self._get_tools(
             model_name=model_name,
@@ -622,14 +622,30 @@ class DeerFlowClient:
         logger.info("Agent created: agent_name=%s, model=%s, thinking=%s", self._agent_name, model_name, thinking_enabled)
         return graph, model_name
 
-    @staticmethod
     def _get_tools(
-        *, model_name: str | None, subagent_enabled: bool, chat_model: BaseChatModel, mcp_plugins: list[str] | None = None, groups: list[str] | None = None, mcp_user_id: str | None = None, mcp_discovery_status: dict[str, bool] | None = None
+        self,
+        *,
+        model_name: str | None,
+        subagent_enabled: bool,
+        chat_model: BaseChatModel,
+        mcp_plugins: list[str] | None = None,
+        groups: list[str] | None = None,
+        mcp_user_id: str | None = None,
+        mcp_discovery_status: dict[str, bool] | None = None,
     ):
         """Lazy import to avoid circular dependency at module level."""
         from deerflow.tools import get_available_tools
 
-        return get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, mcp_plugins=mcp_plugins, groups=groups, chat_model=chat_model, mcp_user_id=mcp_user_id, mcp_discovery_status=mcp_discovery_status)
+        return get_available_tools(
+            app_config=self._app_config,
+            model_name=model_name,
+            subagent_enabled=subagent_enabled,
+            mcp_plugins=mcp_plugins,
+            groups=groups,
+            chat_model=chat_model,
+            mcp_user_id=mcp_user_id,
+            mcp_discovery_status=mcp_discovery_status,
+        )
 
     @staticmethod
     def _serialize_tool_calls(tool_calls) -> list[dict]:
