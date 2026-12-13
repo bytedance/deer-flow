@@ -1762,12 +1762,27 @@ class DeerFlowClient:
         """
         user_id = get_effective_user_id()
         result = get_or_new_user_skill_storage(user_id, app_config=self._app_config).install_skill_from_archive(skill_path)
-        if result.get("success"):
+        if not result.get("success"):
+            return result
+
+        # The archive is already installed. A local cache failure must not
+        # prevent the graph reset or the notification to other processes.
+        local_cache_invalidated = False
+        try:
             from deerflow.agents.lead_agent.prompt import invalidate_user_skill_cache
 
-            # A fresh graph would otherwise reuse the pre-install skill catalog.
             invalidate_user_skill_cache(user_id)
-            self.reset_agent()
+            local_cache_invalidated = True
+        except Exception:
+            logger.warning("Skill installed, but local skill cache invalidation failed", exc_info=True)
+        self.reset_agent()
+
+        try:
+            from deerflow.agents.lead_agent.prompt import publish_skills_cache_reset
+
+            publish_skills_cache_reset(user_id=user_id, local_cache_invalidated=local_cache_invalidated)
+        except Exception:
+            logger.warning("Skill installed, but the shared skill cache reset could not be published", exc_info=True)
         return result
 
     # ------------------------------------------------------------------
