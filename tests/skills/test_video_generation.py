@@ -60,12 +60,19 @@ def test_unknown_provider_raises(monkeypatch, tmp_path):
         vid.generate_video(str(pf), [], str(tmp_path / "v.mp4"), "16:9")
 
 
+# The `utf-8-sig` case covers a prompt file written by Windows PowerShell
+# `Set-Content -Encoding UTF8`, which prefixes the file with a BOM. The exact
+# `posts["json"]` comparison below is what catches a stray U+FEFF.
 @pytest.mark.parametrize(
-    "video_settings",
-    [{}, {"resolution": "1080P", "duration": 6}],
-    ids=["defaults", "overrides"],
+    ("video_settings", "encoding"),
+    [
+        ({}, "utf-8"),
+        ({}, "utf-8-sig"),
+        ({"resolution": "1080P", "duration": 6}, "utf-8"),
+    ],
+    ids=["defaults", "defaults-bom", "overrides"],
 )
-def test_minimax_full_flow(monkeypatch, tmp_path, video_settings):
+def test_minimax_full_flow(monkeypatch, tmp_path, video_settings, encoding):
     monkeypatch.setenv("MINIMAX_API_KEY", "m")
     for field, value in video_settings.items():
         monkeypatch.setenv(f"MINIMAX_VIDEO_{field.upper()}", str(value))
@@ -99,7 +106,7 @@ def test_minimax_full_flow(monkeypatch, tmp_path, video_settings):
 
     out = tmp_path / "v.mp4"
     pf = tmp_path / "p.json"
-    pf.write_text("a cat runs", encoding="utf-8")
+    pf.write_text("a cat runs", encoding=encoding)
     msg = vid.generate_video(str(pf), [], str(out), "16:9")
 
     assert out.read_bytes() == b"MP4DATA"
@@ -107,44 +114,6 @@ def test_minimax_full_flow(monkeypatch, tmp_path, video_settings):
     assert posts["json"] == {"model": "MiniMax-Hailuo-2.3", "prompt": "a cat runs", **video_settings}
     if "duration" in video_settings:
         assert type(posts["json"]["duration"]) is int
-    assert "successfully" in msg.lower()
-
-
-@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
-def test_prompt_file_with_and_without_bom_sends_clean_prompt(
-    monkeypatch, tmp_path, encoding
-):
-    """A prompt file saved by Windows PowerShell `Set-Content -Encoding UTF8`
-    carries a leading BOM. A plain `utf-8` read hands U+FEFF to the provider as
-    part of the prompt; `utf-8-sig` consumes it and leaves plain UTF-8 identical."""
-    monkeypatch.setenv("MINIMAX_API_KEY", "m")
-    posts = {}
-
-    def fake_post(url, headers=None, json=None, **kw):
-        posts["json"] = json
-        return FakeResp({"task_id": "T1", "base_resp": {"status_code": 0}})
-
-    def fake_get(url, headers=None, params=None, **kw):
-        if url.endswith("/v1/query/video_generation"):
-            return FakeResp({"status": "Success", "file_id": "F1",
-                             "base_resp": {"status_code": 0}})
-        if url.endswith("/v1/files/retrieve"):
-            return FakeResp({"file": {"download_url": MINIMAX_VIDEO},
-                             "base_resp": {"status_code": 0}})
-        return FakeResp(content=b"MP4DATA")
-
-    monkeypatch.setattr(vid.requests, "post", fake_post)
-    monkeypatch.setattr(vid.requests, "get", fake_get)
-
-    out = tmp_path / "v.mp4"
-    pf = tmp_path / "p.json"
-    pf.write_text("a cat runs", encoding=encoding)
-
-    msg = vid.generate_video(str(pf), [], str(out), "16:9")
-
-    assert out.read_bytes() == b"MP4DATA"
-    assert posts["json"]["prompt"] == "a cat runs"
-    assert "\ufeff" not in posts["json"]["prompt"]
     assert "successfully" in msg.lower()
 
 
