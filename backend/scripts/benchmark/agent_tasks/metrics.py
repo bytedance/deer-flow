@@ -1,7 +1,7 @@
 """Extract cost and trajectory metrics from a trial's evidence bundle.
 
 Metrics are always reported and never decide a task pass. Readers are defensive:
-a missing or malformed field becomes zero or ``None`` rather than an exception.
+a missing field becomes zero or ``None`` rather than an exception.
 
 Token totals and call counts are reconciled run by run: each run record gives
 the Gateway's usage for that run, and the run's ``llm.ai.response`` events give
@@ -58,6 +58,9 @@ def _is_nonneg_int(value: Any) -> bool:
 def _nonneg_int(value: Any) -> int:
     if isinstance(value, bool):
         return 0
+    if isinstance(value, (int, float)) and value > 2**63 - 1:
+        # Counts must fit the Gateway's integer counters and report arithmetic.
+        raise ValueError("usage count exceeds the range of a 64-bit counter")
     if isinstance(value, int):
         return max(value, 0)
     if isinstance(value, float) and math.isfinite(value) and value.is_integer():
@@ -340,6 +343,11 @@ def extract_metrics_from_data(
         middleware_tokens=totals.middleware_tokens,
         usage_complete=usage_complete,
     )
+
+
+def valid_cache_read(metrics: TrialMetrics) -> bool:
+    """Cache reads are a subset of the lead input tokens from those same responses."""
+    return 0 <= metrics.cache_read_tokens <= metrics.lead_input_tokens
 
 
 def extract_metrics(bundle: TrialBundle) -> TrialMetrics:

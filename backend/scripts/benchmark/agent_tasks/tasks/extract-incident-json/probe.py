@@ -3,43 +3,10 @@
 from __future__ import annotations
 
 import json
-import math
 from typing import Any
 
 from scripts.benchmark.agent_tasks.bundle import ProbeContext
-
-
-class _StrictJSONError(ValueError):
-    pass
-
-
-def _reject_constant(constant: str) -> Any:
-    raise _StrictJSONError(f"non-JSON constant {constant!r} is not allowed")
-
-
-def _parse_finite_float(token: str) -> float:
-    value = float(token)
-    if not math.isfinite(value):
-        raise _StrictJSONError(f"non-finite JSON number: {token[:40]!r}")
-    return value
-
-
-def _unique_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in obj:
-            raise _StrictJSONError(f"duplicate JSON key: {key!r}")
-        obj[key] = value
-    return obj
-
-
-def _parse_strict_json(text: str) -> Any:
-    return json.loads(
-        text,
-        parse_constant=_reject_constant,
-        parse_float=_parse_finite_float,
-        object_pairs_hook=_unique_object_pairs,
-    )
+from scripts.benchmark.agent_tasks.checks import parse_strict_json, read_output
 
 
 def _values_match(actual: Any, expected: Any) -> bool:
@@ -48,7 +15,7 @@ def _values_match(actual: Any, expected: Any) -> bool:
     if isinstance(expected, int):
         return isinstance(actual, int) and not isinstance(actual, bool) and actual == expected
     if isinstance(expected, str):
-        return isinstance(actual, str) and actual.strip() == expected
+        return isinstance(actual, str) and actual == expected
     return actual == expected
 
 
@@ -73,8 +40,8 @@ def check_incident(ctx: ProbeContext) -> dict[str, Any]:
         }
 
     try:
-        actual = _parse_strict_json(output_path.read_text(encoding="utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        actual = parse_strict_json(read_output(output_path))
+    except ValueError as exc:
         return {
             "passed": False,
             "fields": {
@@ -92,7 +59,7 @@ def check_incident(ctx: ProbeContext) -> dict[str, Any]:
             "passed": False,
             "fields": {
                 "exists": True,
-                "observed": actual,
+                "observed": type(actual).__name__,
                 "missing_keys": sorted(expected),
                 "extra_keys": [],
                 "wrong_fields": {},

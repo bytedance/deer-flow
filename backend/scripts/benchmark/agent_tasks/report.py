@@ -3,8 +3,9 @@
 Every number compared between arms (pass rate, mean cost per trial, tokens per
 solved task, cache hit ratio, lead turns, wall time, and per-task pass counts
 and labels) is computed over the trials of **included pairs only**, so both
-arms are always measured on the exact same ``(task, rep)`` set. Cost columns
-further restrict to included pairs in which both trials have complete usage.
+arms have the same ``(task, rep)`` set. Cost columns
+further restrict to included pairs in which neither trial has a detected usage gap.
+Cache ratios omit impossible readings and use only known orders for the position breakdown.
 Per-arm triage counts are reported separately as an unpaired inventory of
 participating trials with no rates.
 
@@ -15,7 +16,7 @@ repetitions take part; all other rows are reported under ``unexpected_rows``.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -23,17 +24,20 @@ from .bundle import (
     GRADES_FILE,
     REPORT_JSON_FILE,
     REPORT_MD_FILE,
-    TRIAL_FILE,
     ExperimentRecord,
     GradeRecord,
+    TrialBundle,
+    TrialRecord,
     iter_trials,
     read_experiment,
     read_grades,
-    trial_dir,
+    seal_digest,
+    verify_seal,
     write_json,
     write_text_atomic,
 )
-from .triage import LIMIT_STOP_REASONS
+from .metrics import valid_cache_read
+from .triage import LIMIT_STOP_REASONS, model_error_details
 
 TRIAGE_CLASSES: tuple[str, ...] = ("behavior", "budget", "blocked", "eval_error")
 INCLUDED_TRIAGES: frozenset[str] = frozenset({"behavior", "budget"})
@@ -77,50 +81,70 @@ def _round_opt(value: float | None, digits: int = 6) -> float | None:
     return round(value, digits) if value is not None else None
 
 
-def _trial_exists_on_disk(out: Path, task_id: str, arm: str, rep: int) -> bool:
-    return (trial_dir(out, task_id, arm, rep) / TRIAL_FILE).is_file()
+_Key = tuple[str, str, int]
 
 
-def _load_fingerprints(out: Path, *, experiment_name: str | None = None) -> dict[tuple[str, str, int], str | None]:
-    """Read ``assembly_fingerprint`` from each readable, directory-matching trial directory."""
-    fingerprints: dict[tuple[str, str, int], str | None] = {}
-    for trial_bundle in iter_trials(out):
-        dir_task = trial_bundle.directory.parent.parent.name
-        dir_arm = trial_bundle.directory.parent.name
-        dir_rep = int(trial_bundle.directory.name)
-        try:
-            record = trial_bundle.record
-        except (ValueError, OSError):
-            continue
-        if (record.task_id, record.arm, record.rep) != (dir_task, dir_arm, dir_rep):
-            continue
-        if experiment_name is not None and record.experiment != experiment_name:
-            continue
-        fingerprints[(record.task_id, record.arm, record.rep)] = record.assembly_fingerprint
-    return fingerprints
+def _key(row: GradeRecord | TrialRecord) -> _Key:
+    return row.task_id, row.arm, row.rep
+
+
+def _current_seal(out: Path, grade: GradeRecord, bundle: TrialBundle | None, experiment: ExperimentRecord) -> bool:
+    if not bundle or bundle.directory.is_symlink() or not grade.seal_sha256:
+        return False
+    try:
+        if seal_digest(bundle.directory) != grade.seal_sha256:
+            return False
+        # Report rereads order, fingerprint and fallback metadata. Do not let
+        # post-grade edits change those figures while the seal file stays put.
+        # A broken-seal verdict itself is still useful in the error inventory.
+        if grade.triage == "eval_error" and "seal_broken" in grade.flags:
+            return True
+        return verify_seal(out, bundle.directory, experiment) is None
+    except (OSError, ValueError, RecursionError):
+        return False
 
 
 def _partition_grades(
+    out: Path,
     grades: list[GradeRecord],
     experiment: ExperimentRecord | None,
-) -> tuple[list[GradeRecord], list[dict[str, Any]]]:
-    """When a plan is present, split rows into participating vs ``unexpected_rows``."""
-    if experiment is None:
-        return list(grades), []
-
-    planned_tasks = set(experiment.tasks)
+    bundles: dict[_Key, TrialBundle],
+) -> tuple[list[GradeRecord], list[dict[str, Any]], dict[_Key, list[str]]]:
+    """Reject every copy of a duplicate before either the inventory or the comparison."""
+    counts = Counter((g.experiment, _key(g)) for g in grades)
     participating: list[GradeRecord] = []
     unexpected: list[dict[str, Any]] = []
+    rejected: dict[_Key, list[str]] = defaultdict(list)
     for grade in grades:
+        key = _key(grade)
         reasons: list[str] = []
-        if grade.experiment != experiment.name:
-            reasons.append(f"experiment={grade.experiment!r} (expected {experiment.name!r})")
-        if grade.task_id not in planned_tasks:
-            reasons.append(f"unplanned_task:{grade.task_id}")
-        if grade.arm not in PLANNED_ARMS:
-            reasons.append(f"unplanned_arm:{grade.arm}")
-        if grade.rep < 1 or grade.rep > experiment.trials:
-            reasons.append(f"rep={grade.rep} (planned 1..{experiment.trials})")
+        if experiment:
+            if grade.experiment != experiment.name:
+                reasons.append(f"experiment={grade.experiment!r} (expected {experiment.name!r})")
+            if grade.task_id not in experiment.tasks:
+                reasons.append(f"unplanned_task:{grade.task_id}")
+            if grade.arm not in PLANNED_ARMS:
+                reasons.append(f"unplanned_arm:{grade.arm}")
+            if grade.rep > experiment.trials:
+                reasons.append(f"rep={grade.rep} (planned 1..{experiment.trials})")
+        # Only a row in this experiment can name a planned trial. Never form a
+        # filesystem path from unchecked task or arm names in grades.jsonl.
+        if not reasons:
+            if experiment:
+                if counts[(grade.experiment, key)] > 1:
+                    reasons.append("duplicate_grade")
+                if grade.execution_id != experiment.execution_id:
+                    reasons.append("foreign_grade")
+                bundle = bundles.get(key)
+                if not _current_seal(out, grade, bundle, experiment):
+                    reasons.append("stale_grade")
+                if grade.triage in INCLUDED_TRIAGES and not (grade.grader_digest or "").strip():
+                    reasons.append("missing_grader_digest")
+            elif grade.execution_id is not None or grade.seal_sha256 is not None:
+                # A lost plan must not turn an old comparison into a hand-built one.
+                reasons.append("foreign_grade")
+            if reasons:
+                rejected[key].append(reasons[0])
         if reasons:
             unexpected.append(
                 {
@@ -135,7 +159,23 @@ def _partition_grades(
             )
         else:
             participating.append(grade)
-    return participating, unexpected
+    return participating, unexpected, rejected
+
+
+def _read_records(grades: list[GradeRecord], bundles: dict[_Key, TrialBundle]) -> dict[_Key, TrialRecord]:
+    """Only scored trials need their fingerprint and position. Never reread a broken trial."""
+    records: dict[_Key, TrialRecord] = {}
+    for grade in grades:
+        key = _key(grade)
+        if not _is_included(grade) or key not in bundles:
+            continue
+        try:
+            record = bundles[key].record
+        except (OSError, ValueError, RecursionError):
+            continue
+        if _key(record) == key and record.experiment == grade.experiment and (grade.execution_id is None or record.execution_id == grade.execution_id):
+            records[key] = record
+    return records
 
 
 def _format_reason_label(reason: str) -> str:
@@ -155,9 +195,10 @@ def _format_pair_reason_md(reason: str) -> str:
 
 
 def _build_paired(
-    out: Path,
     grades: list[GradeRecord],
-    fingerprints: dict[tuple[str, str, int], str | None],
+    records: dict[_Key, TrialRecord],
+    bundles: dict[_Key, TrialBundle],
+    rejected: dict[_Key, list[str]],
     *,
     planned_pair_keys: set[tuple[str, int]] | None = None,
 ) -> tuple[
@@ -175,10 +216,10 @@ def _build_paired(
 
     if planned_pair_keys is not None:
         pair_keys = set(planned_pair_keys)
-        pairs_with_trials = sum(1 for task_id, rep in pair_keys if (task_id, rep) in observed_grade_pairs or _trial_exists_on_disk(out, task_id, "control", rep) or _trial_exists_on_disk(out, task_id, "treatment", rep))
+        pairs_with_trials = sum(any((task_id, arm, rep) in bundles for arm in PLANNED_ARMS) for task_id, rep in pair_keys)
     else:
-        pair_keys = set(observed_grade_pairs)
-        pairs_with_trials = len(observed_grade_pairs)
+        pair_keys = observed_grade_pairs | {(task, rep) for task, _, rep in rejected}
+        pairs_with_trials = len(pair_keys)
 
     included_pairs: list[tuple[GradeRecord, GradeRecord]] = []
     pairs_by_task: dict[str, list[tuple[GradeRecord, GradeRecord]]] = defaultdict(list)
@@ -203,13 +244,19 @@ def _build_paired(
 
         def _arm_exclusion(arm: str, rows: list[GradeRecord]) -> tuple[str | None, str]:
             if not rows:
-                status = "not_graded" if _trial_exists_on_disk(out, task_id, arm, rep) else "not_run"
+                key = (task_id, arm, rep)
+                if key in rejected:
+                    reason = rejected[key][0]
+                    return reason, "duplicate" if reason == "duplicate_grade" else "rejected"
+                status = "not_graded" if key in bundles else "not_run"
                 return status, "missing"
             if len(rows) > 1:
                 return "duplicate_grade", "duplicate"
             row = rows[0]
             if not _is_included(row):
                 return row.triage, row.triage
+            if "task_changed_during_grading" in row.flags:
+                return "task_changed_during_grading", row.triage
             return None, row.triage
 
         ctrl_excl, ctrl_triage = _arm_exclusion("control", ctrl_rows)
@@ -236,8 +283,8 @@ def _build_paired(
                     {
                         "task_id": task_id,
                         "rep": rep,
-                        "control_rows": len(ctrl_rows),
-                        "treatment_rows": len(trt_rows),
+                        "control_rows": len(ctrl_rows) + len(rejected.get((task_id, "control", rep), [])),
+                        "treatment_rows": len(trt_rows) + len(rejected.get((task_id, "treatment", rep), [])),
                     }
                 )
             excluded_by_task[task_id] += 1
@@ -269,8 +316,9 @@ def _build_paired(
             excluded_by_task[task_id] += 1
             continue
 
-        ctrl_fp = fingerprints.get((task_id, "control", rep))
-        trt_fp = fingerprints.get((task_id, "treatment", rep))
+        ctrl_record, trt_record = records.get(_key(ctrl)), records.get(_key(trt))
+        ctrl_fp = ctrl_record.assembly_fingerprint if ctrl_record else None
+        trt_fp = trt_record.assembly_fingerprint if trt_record else None
         if isinstance(ctrl_fp, str) and ctrl_fp and ctrl_fp == trt_fp:
             excluded_pairs.append(
                 {
@@ -304,8 +352,8 @@ def _build_paired(
         else:
             treatment_only.append({"task_id": task_id, "rep": rep})
 
-    complete_usage_pairs = [(ctrl, trt) for ctrl, trt in included_pairs if ctrl.metrics.usage_complete and trt.metrics.usage_complete]
-    cost_excluded_pairs = len(included_pairs) - len(complete_usage_pairs)
+    cost_pairs = [(ctrl, trt) for ctrl, trt in included_pairs if ctrl.metrics.usage_complete and trt.metrics.usage_complete]
+    cost_excluded_pairs = len(included_pairs) - len(cost_pairs)
 
     n_pairs = len(included_pairs)
     ctrl_passes = sum(1 for ctrl, _ in included_pairs if ctrl.passed)
@@ -326,7 +374,7 @@ def _build_paired(
         "planned_pairs": len(planned_pair_keys) if planned_pair_keys is not None else None,
         "pairs_with_trials": pairs_with_trials,
         "pairs": n_pairs,
-        "cost_pairs": len(complete_usage_pairs),
+        "cost_pairs": len(cost_pairs),
         "cost_excluded_pairs": cost_excluded_pairs,
         "control_passes": ctrl_passes,
         "treatment_passes": trt_passes,
@@ -349,7 +397,23 @@ def _build_paired(
         "grader_mismatch_pairs": grader_mismatch_pairs,
         "duplicate_grade_pairs": duplicate_grade_pairs,
     }
-    return paired, included_pairs, complete_usage_pairs, pairs_by_task, excluded_by_task
+    return paired, included_pairs, cost_pairs, pairs_by_task, excluded_by_task
+
+
+def _cache_ratio(trials: list[GradeRecord]) -> float | None:
+    inputs = sum(g.metrics.lead_input_tokens for g in trials)
+    return _round_opt(sum(g.metrics.cache_read_tokens for g in trials) / inputs) if inputs else None
+
+
+def _cache_positions(pairs: list[tuple[GradeRecord, GradeRecord]], records: dict[_Key, TrialRecord]) -> dict[_Key, str]:
+    positions = {}
+    for control, treatment in pairs:
+        left, right = records.get(_key(control)), records.get(_key(treatment))
+        if left and right and left.order != right.order:
+            first, second = (control, treatment) if left.order < right.order else (treatment, control)
+            positions[_key(first)] = "first"
+            positions[_key(second)] = "second"
+    return positions
 
 
 def _summarize_arm(
@@ -358,8 +422,9 @@ def _summarize_arm(
     cost_trials: list[GradeRecord],
     *,
     cost_excluded_pairs: int,
+    positions: dict[_Key, str],
 ) -> dict[str, Any]:
-    """Build unpaired triage inventory plus paired-only outcomes and complete-usage cost."""
+    """Build unpaired triage inventory plus paired-only outcomes and cost with no detected usage gaps."""
     triage_counts = {name: 0 for name in TRIAGE_CLASSES}
     for grade in all_grades:
         if grade.triage in triage_counts:
@@ -370,7 +435,7 @@ def _summarize_arm(
     n_budget = sum(1 for grade in paired_trials if grade.triage == "budget")
     n_budget_stopped = sum(1 for grade in paired_trials if _is_budget_stopped(grade))
     n_over_token_budget = n_budget - n_budget_stopped
-    n_unclassified_model_errors = sum(1 for grade in paired_trials if "model_error_unclassified" in grade.flags)
+    n_unclassified_model_errors = sum(1 for grade in all_grades if "model_error_unclassified" in grade.flags)
     pass_rate = (n_passed / n_paired) if n_paired > 0 else None
 
     n_cost = len(cost_trials)
@@ -378,17 +443,23 @@ def _summarize_arm(
     total_tokens = sum(grade.metrics.total_tokens for grade in cost_trials)
     input_tokens = sum(grade.metrics.input_tokens for grade in cost_trials)
     output_tokens = sum(grade.metrics.output_tokens for grade in cost_trials)
-    lead_input_tokens = sum(grade.metrics.lead_input_tokens for grade in cost_trials)
     subagent_tokens = sum(grade.metrics.subagent_tokens for grade in cost_trials)
-    cache_read_tokens = sum(grade.metrics.cache_read_tokens for grade in cost_trials)
+    cache_trials = [g for g in cost_trials if valid_cache_read(g.metrics)]
+    cache_by_position = {}
+    for position in ("first", "second"):
+        measured = [g for g in cache_trials if positions.get(_key(g)) == position and g.metrics.lead_input_tokens > 0]
+        cache_by_position[position] = {
+            "pairs": sum(positions.get(_key(g)) == position for g in paired_trials),
+            "measured": len(measured),
+            "cache_hit_ratio": _cache_ratio(measured),
+        }
 
     mean_total_tokens = (total_tokens / n_cost) if n_cost > 0 else None
     mean_input_tokens = (input_tokens / n_cost) if n_cost > 0 else None
     mean_output_tokens = (output_tokens / n_cost) if n_cost > 0 else None
     mean_subagent_tokens = (subagent_tokens / n_cost) if n_cost > 0 else None
-    mean_cache_read_tokens = (cache_read_tokens / n_cost) if n_cost > 0 else None
+    mean_cache_read_tokens = sum(g.metrics.cache_read_tokens for g in cache_trials) / len(cache_trials) if cache_trials else None
     tokens_per_solved = (total_tokens / n_cost_passed) if n_cost_passed > 0 else None
-    cache_hit_ratio = (cache_read_tokens / lead_input_tokens) if lead_input_tokens > 0 else None
     mean_lead_turns = (sum(grade.metrics.lead_turns for grade in cost_trials) / n_cost) if n_cost > 0 else None
     mean_wall_seconds = (sum(grade.metrics.wall_seconds for grade in cost_trials) / n_cost) if n_cost > 0 else None
 
@@ -413,7 +484,8 @@ def _summarize_arm(
             "mean_subagent_tokens": _round_opt(mean_subagent_tokens, 2),
             "mean_cache_read_tokens": _round_opt(mean_cache_read_tokens, 2),
             "tokens_per_solved_task": _round_opt(tokens_per_solved, 2),
-            "cache_hit_ratio": _round_opt(cache_hit_ratio, 6),
+            "cache_hit_ratio": _cache_ratio(cache_trials),
+            "cache_by_position": cache_by_position,
             "mean_lead_turns": _round_opt(mean_lead_turns, 4),
             "mean_wall_seconds": _round_opt(mean_wall_seconds, 4),
         },
@@ -507,7 +579,7 @@ def _build_caveats(
     unexpected_rows: list[dict[str, Any]],
     grader_changed_tasks: list[str],
 ) -> list[str]:
-    caveats = ["Fewer than 3 repetitions per task or a paired pass-rate difference under 3 percentage points is not evidence of a difference; no statistical significance tests are computed."]
+    caveats = ["Fewer than 3 repetitions per task or a paired pass-rate difference under 3 percentage points is not evidence of a difference. No statistical significance tests are computed."]
     declared_trials = experiment.get("trials")
     low_rep_tasks = [task_id for task_id, info in tasks.items() if info["pairs"] < MIN_REPS_FOR_EVIDENCE]
     if (isinstance(declared_trials, int) and declared_trials < MIN_REPS_FOR_EVIDENCE) or low_rep_tasks:
@@ -519,7 +591,7 @@ def _build_caveats(
         caveats.append(f"Paired pass-rate difference ({delta_pp:+.2f} pp) is under {MIN_DELTA_PP_FOR_EVIDENCE:.0f} percentage points and is not evidence of a difference.")
 
     if unexpected_rows:
-        caveats.append(f"{len(unexpected_rows)} unexpected grade row(s) did not match experiment.json and were excluded from the inventory and paired comparison.")
+        caveats.append(f"{len(unexpected_rows)} unexpected grade row(s) were excluded from the inventory and paired comparison. See the rejected rows for reasons.")
 
     excluded = paired.get("excluded_pairs") or []
     identical = paired.get("identical_assembly_pairs") or []
@@ -545,9 +617,9 @@ def _build_caveats(
     if not_run_both:
         caveats.append(f"{len(not_run_both)} planned pair(s) have no trial on either arm.")
     if not_graded_pairs:
-        caveats.append(f"{len(not_graded_pairs)} pair(s) have a trial.json on disk that is not graded.")
+        caveats.append(f"{len(not_graded_pairs)} pair(s) have trial evidence on disk that is not graded.")
     if other_excluded:
-        caveats.append(f"{len(other_excluded)} pair(s) were excluded because at least one arm was not run, blocked, or eval_error.")
+        caveats.append(f"{len(other_excluded)} pair(s) were excluded because an arm had no usable grade.")
 
     excluded_by_arm = paired.get("excluded_trials_by_arm") or {}
     ctrl_lost = excluded_by_arm.get("control", {}).get("total", 0)
@@ -557,7 +629,7 @@ def _build_caveats(
 
     cost_excluded = paired.get("cost_excluded_pairs", 0)
     if cost_excluded > 0:
-        caveats.append(f"{cost_excluded} included pair(s) were omitted from all cost columns because at least one arm had incomplete usage.")
+        caveats.append(f"{cost_excluded} included pair(s) were omitted from all cost columns because at least one arm had a detected usage gap.")
 
     stopped_counts = {arm: data["budget_stopped_trials"] for arm, data in arms.items() if data.get("budget_stopped_trials", 0) > 0}
     if stopped_counts:
@@ -572,13 +644,15 @@ def _build_caveats(
     unclassified_counts = {arm: data["unclassified_model_error_trials"] for arm, data in arms.items() if data.get("unclassified_model_error_trials", 0) > 0}
     if unclassified_counts:
         summary = ", ".join(f"{arm}: {count}" for arm, count in unclassified_counts.items())
-        caveats.append(f"Included pairs contain trial(s) with unclassified model errors ({summary}); look at gateway.log before trusting the difference.")
+        caveats.append(f"Trials with unclassified model errors, including excluded pairs ({summary}). Check gateway.log and compare the figures with those pairs removed.")
 
+    if any("task_changed_during_grading" in pair["reason"] for pair in excluded):
+        caveats.append("Task files changed during grading. Both arms used the same private copy. Regrade the affected tasks with stable files before comparing them.")
     if grader_changed_tasks:
         caveats.append(f"Task(s) were graded with checks that differ from the planned grader digest: {', '.join(grader_changed_tasks)}.")
 
     if not has_experiment_file:
-        caveats.append("experiment.json was absent; experiment metadata was inferred from grades.jsonl, and the planned pairs and task files could not be checked.")
+        caveats.insert(0, "This evidence has no plan and was not verified. Because experiment.json was absent, the planned pairs and task files could not be checked.")
 
     return caveats
 
@@ -599,7 +673,6 @@ def render_markdown(report: dict[str, Any]) -> str:
     """Render ``report`` into readable Markdown tables."""
     exp = report["experiment"]
     arms = report["arms"]
-    paired = report["paired"]
     tasks = report["tasks"]
     caveats = report["caveats"]
 
@@ -613,7 +686,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(f"- **Tasks**: {len(tasks)}")
     lines.append("")
 
-    lines.append("## Trial Inventory (All Trials, Unpaired)")
+    lines.append("## Trial Inventory (Accepted Rows, Unpaired)")
     lines.append("")
     lines.append("| Arm | Total Trials | Behavior | Budget | Blocked | Eval Error |")
     lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
@@ -622,7 +695,40 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append(f"| {arm} | {data['trials']} | {tri['behavior']} | {tri['budget']} | {tri['blocked']} | {tri['eval_error']} |")
     lines.append("")
 
-    lines.append("## Paired Comparison")
+    if report["unexpected_rows"]:
+        lines.extend(["### Rejected Grade Rows", "", "| Task | Arm | Rep | Reasons |", "| --- | --- | ---: | --- |"])
+        for row in report["unexpected_rows"]:
+            lines.append(f"| {row['task_id']} | {row['arm']} | {row['rep']} | {', '.join(row['reasons'])} |")
+        lines.append("")
+
+    if report.get("trial_notes"):
+        lines.extend(["### Trial Notes", "", "| Task | Arm | Rep | Class | Flags |", "| --- | --- | ---: | --- | --- |"])
+        for row in report["trial_notes"]:
+            lines.append(f"| {row['task_id']} | {row['arm']} | {row['rep']} | {row['triage']} | {', '.join(row['flags'])} |")
+        lines.append("")
+
+    _append_comparison(lines, report, "Paired Comparison")
+    if report.get("unclassified_model_errors"):
+        lines.extend(["## Unclassified Model Errors", "", "| Task | Arm | Rep | Status | Error Type | Passed |", "| --- | --- | ---: | ---: | --- | --- |"])
+        for row in report["unclassified_model_errors"]:
+            status = row["status_code"] if row["status_code"] is not None else "n/a"
+            lines.append(f"| {row['task_id']} | {row['arm']} | {row['rep']} | {status} | {row['error_type'] or 'n/a'} | {row['passed']} |")
+        lines.append("")
+        lines.extend(["The comparison below omits both arms of every pair listed above.", ""])
+        _append_comparison(lines, report["without_unclassified_model_errors"], "Sensitivity to Unclassified Model Errors")
+
+    lines.append("## Caveats")
+    lines.append("")
+    for caveat in caveats:
+        lines.append(f"- {caveat}")
+    lines.append("")
+    # A lone surrogate in a path or error type has no UTF-8 spelling.
+    return "\n".join(lines).encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+def _append_comparison(lines: list[str], comparison: dict[str, Any], title: str) -> None:
+    paired, arms, tasks = comparison["paired"], comparison["arms"], comparison["tasks"]
+    lines.append(f"## {title}")
     lines.append("")
     disc = paired["discordant"]
     conc = paired["concordant"]
@@ -658,13 +764,13 @@ def render_markdown(report: dict[str, Any]) -> str:
                 lines.append(f"| {arm} | {_format_reason_label(reason)} | {count} |")
         lines.append("")
 
-    lines.append("## Arm Outcomes & Cost (Included Pairs Only)")
+    lines.append("### Arm Outcomes & Cost (Included Pairs Only)")
     lines.append("")
     cost_pairs = paired.get("cost_pairs", paired["pairs"])
     cost_excluded = paired.get("cost_excluded_pairs", 0)
     lines.append(
-        "Token totals include the lead agent, subagents, and middleware; cache hit ratio is computed over lead-agent input tokens. "
-        f"Cost columns cover {cost_pairs} of {paired['pairs']} included pair(s) with complete usage ({cost_excluded} pair(s) left out)."
+        "Token totals include reported usage for the lead agent, subagents and middleware. Cache hit ratios use lead-agent input tokens. "
+        f"Cost columns cover {cost_pairs} of {paired['pairs']} included pair(s) with no detected usage gap ({cost_excluded} pair(s) left out)."
     )
     lines.append("")
     lines.append("| Arm | Included Pairs | Cost Pairs | Budget Trials | Passed | Pass Rate | Mean Tokens / Trial | Mean Subagent Tokens | Tokens / Solved | Cache Hit Ratio | Mean Lead Turns | Mean Wall (s) |")
@@ -679,7 +785,22 @@ def render_markdown(report: dict[str, Any]) -> str:
         )
     lines.append("")
 
-    lines.append("## Per-Task Breakdown (Included Pairs Only)")
+    if paired["has_cache_reads"]:
+        lines.extend(
+            [
+                "### Cache Hit Ratio by Position",
+                "",
+                "| Arm | Pairs Led | Hit Ratio When First | Trials Measured | Hit Ratio When Second | Trials Measured |",
+                "| --- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for arm, data in arms.items():
+            positions = data["cost"]["cache_by_position"]
+            first, second = positions["first"], positions["second"]
+            lines.append(f"| {arm} | {first['pairs']} | {_fmt_pct(first['cache_hit_ratio'])} | {first['measured']} | {_fmt_pct(second['cache_hit_ratio'])} | {second['measured']} |")
+        lines.append("")
+
+    lines.append("### Per-Task Breakdown (Included Pairs Only)")
     lines.append("")
     lines.append("| Task | Pairs | Excluded | Control Passes | Treatment Passes | Paired Delta | Labels |")
     lines.append("| --- | ---: | ---: | ---: | ---: | ---: | --- |")
@@ -692,12 +813,61 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append(f"| {task_id} | {data['pairs']} | {data['excluded_pairs']} | {ctrl_str} | {trt_str} | {_fmt_delta(data['paired_delta_pp'])} | {labels} |")
     lines.append("")
 
-    lines.append("## Caveats")
-    lines.append("")
-    for caveat in caveats:
-        lines.append(f"- {caveat}")
-    lines.append("")
-    return "\n".join(lines)
+
+def _comparison(
+    grades: list[GradeRecord],
+    records: dict[_Key, TrialRecord],
+    bundles: dict[_Key, TrialBundle],
+    rejected: dict[_Key, list[str]],
+    arms_order: list[str],
+    planned_task_ids: list[str] | None,
+    planned_pair_keys: set[tuple[str, int]] | None,
+) -> dict[str, Any]:
+    paired, included_pairs, cost_pairs, pairs_by_task, excluded_by_task = _build_paired(
+        grades,
+        records,
+        bundles,
+        rejected,
+        planned_pair_keys=planned_pair_keys,
+    )
+    paired_by_arm: dict[str, list[GradeRecord]] = {
+        "control": [ctrl for ctrl, _ in included_pairs],
+        "treatment": [trt for _, trt in included_pairs],
+    }
+    cost_by_arm: dict[str, list[GradeRecord]] = {
+        "control": [ctrl for ctrl, _ in cost_pairs],
+        "treatment": [trt for _, trt in cost_pairs],
+    }
+    positions = _cache_positions(included_pairs, records)
+    arms = {
+        arm: _summarize_arm(
+            [grade for grade in grades if grade.arm == arm],
+            paired_by_arm.get(arm, []),
+            cost_by_arm.get(arm, []),
+            cost_excluded_pairs=paired["cost_excluded_pairs"],
+            positions=positions,
+        )
+        for arm in arms_order
+    }
+    tasks = _build_tasks(grades, arms_order, pairs_by_task, excluded_by_task, planned_task_ids=planned_task_ids)
+    counted = [g for pair in included_pairs for g in pair]
+    paired["has_cache_reads"] = any(g.metrics.cache_read_tokens > 0 for g in counted)
+    paired["has_external_usage"] = any(g.metrics.subagent_tokens > 0 or g.metrics.middleware_tokens > 0 for g in counted)
+    return {"arms": arms, "paired": paired, "tasks": tasks}
+
+
+def _unclassified_rows(grades: list[GradeRecord], bundles: dict[_Key, TrialBundle]) -> list[dict[str, Any]]:
+    rows = []
+    for grade in grades:
+        if "model_error_unclassified" not in grade.flags:
+            continue
+        bundle = bundles.get(_key(grade))
+        try:
+            status, error_type = model_error_details(bundle) if bundle else (None, None)
+        except (OSError, TypeError, ValueError, RecursionError):
+            status, error_type = None, None
+        rows.append({"task_id": grade.task_id, "arm": grade.arm, "rep": grade.rep, "status_code": status, "error_type": error_type, "passed": grade.passed})
+    return rows
 
 
 def build_report(out: Path) -> dict[str, Any]:
@@ -729,34 +899,12 @@ def build_report(out: Path) -> dict[str, Any]:
         planned_graders = {}
         planned_pair_keys = None
 
-    grades, unexpected_rows = _partition_grades(all_grades, experiment_record)
-    arms_order = _ordered_arm_names(grades, has_plan=has_experiment_file)
-    fingerprints = _load_fingerprints(out, experiment_name=experiment_record.name if experiment_record is not None else None)
-
-    paired, included_pairs, complete_usage_pairs, pairs_by_task, excluded_by_task = _build_paired(
-        out,
-        grades,
-        fingerprints,
-        planned_pair_keys=planned_pair_keys,
-    )
-    paired_by_arm: dict[str, list[GradeRecord]] = {
-        "control": [ctrl for ctrl, _ in included_pairs],
-        "treatment": [trt for _, trt in included_pairs],
-    }
-    cost_by_arm: dict[str, list[GradeRecord]] = {
-        "control": [ctrl for ctrl, _ in complete_usage_pairs],
-        "treatment": [trt for _, trt in complete_usage_pairs],
-    }
-    arms = {
-        arm: _summarize_arm(
-            [grade for grade in grades if grade.arm == arm],
-            paired_by_arm.get(arm, []),
-            cost_by_arm.get(arm, []),
-            cost_excluded_pairs=paired["cost_excluded_pairs"],
-        )
-        for arm in arms_order
-    }
-    tasks = _build_tasks(grades, arms_order, pairs_by_task, excluded_by_task, planned_task_ids=planned_task_ids)
+    bundles = {(b.directory.parent.parent.name, b.directory.parent.name, int(b.directory.name)): b for b in iter_trials(out)}
+    grades, unexpected_rows, rejected = _partition_grades(out, all_grades, experiment_record, bundles)
+    arms_order = _ordered_arm_names(all_grades, has_plan=has_experiment_file)
+    records = _read_records(grades, bundles)
+    comparison = _comparison(grades, records, bundles, rejected, arms_order, planned_task_ids, planned_pair_keys)
+    arms, paired, tasks = comparison["arms"], comparison["paired"], comparison["tasks"]
     grader_changed = _grader_changed_tasks(grades, planned_graders)
     caveats = _build_caveats(
         experiment_info,
@@ -768,14 +916,37 @@ def build_report(out: Path) -> dict[str, Any]:
         grader_changed_tasks=grader_changed,
     )
 
-    report = {
+    report: dict[str, Any] = {
         "experiment": experiment_info,
-        "arms": arms,
-        "paired": paired,
-        "tasks": tasks,
+        **comparison,
         "unexpected_rows": unexpected_rows,
         "caveats": caveats,
     }
+    if paired["has_external_usage"]:
+        caveats.append("No detected gap means each run reported usage covering the observed responses. The Gateway HTTP record omits the count of subagent and middleware calls without usage, so reported totals may be low.")
+    if paired["has_cache_reads"]:
+        caveats.append("Compare arms only within the same pair position for cache hit ratios. The first arm may encounter a cold cache. Tied or unknown execution orders have no position.")
+
+    notes = []
+    for grade in grades:
+        flags = list(grade.flags)
+        if not valid_cache_read(grade.metrics) and "invalid_cache_read" not in flags:
+            flags.append("invalid_cache_read")
+        if grade.triage == "eval_error" or {"nonzero_exit", "invalid_cache_read", "waiting_for_input"}.intersection(flags):
+            notes.append({"task_id": grade.task_id, "arm": grade.arm, "rep": grade.rep, "triage": grade.triage, "flags": flags})
+    if notes:
+        report["trial_notes"] = notes
+    if any("invalid_cache_read" in note["flags"] for note in notes):
+        caveats.append("Cache reads exceeded lead input tokens on trials flagged invalid_cache_read. Their cache figures are omitted.")
+
+    unclassified = _unclassified_rows(grades, bundles)
+    if unclassified:
+        report["unclassified_model_errors"] = unclassified
+        affected = {(r["task_id"], r["rep"]) for r in unclassified}
+        remaining = [g for g in grades if (g.task_id, g.rep) not in affected]
+        remaining_keys = planned_pair_keys - affected if planned_pair_keys is not None else None
+        remaining_rejected = {k: v for k, v in rejected.items() if (k[0], k[2]) not in affected}
+        report["without_unclassified_model_errors"] = _comparison(remaining, records, bundles, remaining_rejected, arms_order, planned_task_ids, remaining_keys)
     write_json(out / REPORT_JSON_FILE, report)
     write_text_atomic(out / REPORT_MD_FILE, render_markdown(report))
     return report
