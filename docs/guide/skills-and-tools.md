@@ -1,5 +1,18 @@
 # Skills & Tools
 
+The chat Steps panel also accepts saved tool-call lists and argument objects
+encoded as complete JSON strings. Each valid named call remains one step, and
+its ID links it to the corresponding result. Malformed JSON lists, non-list
+values, and entries without a valid tool name are hidden from Steps. An ID
+on a hidden call still counts when checking whether a result or shared
+artifact receipt is ambiguous. Only an absent call list or a list that decodes
+to an empty array allows assistant text to end a turn or replace an artifact.
+This keeps intermediate text with its tool result on reconnect and prevents
+Branch and Edit from appearing on an interrupted step. If a named call's
+arguments are missing or cannot be read as a JSON object, its step uses the
+normal fallback label and empty arguments while retaining the result. This
+compatibility handling is for display; it does not repair or execute calls.
+
 **Runtime tool approvals.** HITL approval is **disabled by default**. When it is
 disabled, tool calls can execute without runtime human review, and the Gateway
 logs a warning at startup. Enable `hitl_approval.enabled` to offer Ask and Auto
@@ -45,7 +58,8 @@ General preferences remain in Settings.
 Failed skill requests retain their HTTP error status and a readable fallback
 when the server returns an unusable error body.
 
-The **ppt-generation** skill applies photo EXIF orientation before fitting and
+The **ppt-generation** skill accepts UTF-8 presentation plans with or without a
+byte order mark (BOM). It applies photo EXIF orientation before fitting and
 embedding slide images, so rotated or mirrored photos retain their displayed
 orientation.
 
@@ -62,9 +76,16 @@ CSV paths passed to `--files` select individual files. For example, quote
 A missing input, unsupported file format, or CSV import failure stops the
 analysis without exporting partial results or caching that import. Older cache
 entries are rebuilt on demand.
+CSV input must be UTF-8, with or without a BOM. A CSV in another encoding, such
+as GBK from Excel on Chinese Windows, stops with a message that asks you to
+convert it, for example by saving it as "CSV UTF-8" in Excel.
 The `.xlsx` reader continues to use the spatial extension. Legacy workbooks that
 cannot be opened are reported and skipped while other input files continue;
 analysis fails if no tables can be loaded.
+
+The data-analysis console preview displays carriage returns and line feeds in
+column names and values as `\r` and `\n` so each result row fits on one line.
+Export to CSV or JSON to preserve the original line breaks.
 
 Administrators can see **Could not load** warnings in Capability Center > Skills
 when their own custom skill's `SKILL.md` contains invalid YAML. Warnings show the
@@ -294,6 +315,8 @@ Users can explicitly activate an enabled skill for a single turn by starting the
 
 Data-analysis Markdown exports escape table delimiters, inline Markdown syntax, and HTML in column names and values so the preview preserves the original text. Actual cell line breaks render as `<br>` so multiline data stays within its table cell.
 
+Data-analysis CSV and Markdown exports and the printed query table write nested LIST, STRUCT and MAP values as JSON text, with dates, times and timestamps as text and BLOBs as hex, instead of Python reprs. Non-finite floats inside those values are written as the strings `"NaN"`, `"Infinity"` and `"-Infinity"`, so every nested cell is valid JSON. Top-level BLOB columns are also written as hex, matching the JSON export (`'ab'::BLOB` is `6162`, not `b'ab'`), and a top-level NaN or infinity cell keeps DuckDB's plain text (`nan`, `inf`). NULL is an empty cell in both exports and `NULL` in the printed table. In Markdown the nested JSON text gets the same escaping as any other cell (for example `[` becomes `&#91;`), so it renders as the literal text.
+
 Data-analysis JSON exports require unique result column names. For joins that
 return repeated names such as `id`, use SQL aliases (`AS left_id`, `AS right_id`)
 before exporting. Duplicate names cause an error before the output file is opened,
@@ -478,6 +501,15 @@ executing the command, and broker execution logs omit argument values. See the
 image rebuild requirements.
 
 If a trusted operator manages the configured skills directory through an external mount such as MinIO, NFS, or CSI, an administrator can call `POST /api/skills/reload` after changing files. This invalidates skill prompt caches in the handling Gateway process, waits up to the bounded refresh timeout, and then advances a durable reset marker (`.extensions_config.json.skills-cache-reset.json`) in the writable config directory. Every Gateway worker or Pod mounting that directory notices the marker within about a second of its next prompt build and rescans the latest files, so one call reaches every replica sharing the volume; the response reports `scope: shared_config`, or `scope: process` when no extensions config path is available. Running tasks are unchanged. Skill installs, edits, deletions, rollbacks and enable/disable toggles made through the API publish the same marker, so a change made on one replica takes effect on the others without a restart. A loader-level filesystem failure returns a generic server error and preserves the last successfully loaded process cache rather than publishing an empty catalog. Replicas with independent filesystems are not covered. Direct mount writes bypass the validation, SkillScan, and history applied by DeerFlow's install/edit APIs, so only operator-controlled systems should have write access.
+
+After a successful `DeerFlowClient.install_skill()`, the embedded client rebuilds
+its agent on the next turn and publishes a reset for the installing user when
+an extensions config is available. Other processes sharing the config and skill
+files pick up the reset on a subsequent catalog lookup. Existing graphs in
+other clients keep their current tools until rebuilt. If local cache invalidation
+or publication fails, the client logs a warning and returns the successful
+install result. If local invalidation fails but publication succeeds, the
+installing process retries invalidation when it next observes the reset.
 
 Agent assembly already in progress may use the catalog snapshot its scan read.
 After a Gateway applies a user-scoped cache reset, either locally or after

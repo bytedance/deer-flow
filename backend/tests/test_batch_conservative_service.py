@@ -141,6 +141,35 @@ async def test_dispatch_commit_rechecks_the_skill_view_before_launch(execution, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_during_commit", [False, True])
+async def test_shutdown_during_dispatch_commit_does_not_launch_or_requeue(execution, cancel_during_commit):
+    service, repository, executor, _result, item = execution
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def commit(*_args, **_kwargs):
+        entered.set()
+        await release.wait()
+        return True
+
+    repository.mark_item_dispatch_started.side_effect = commit
+    task = asyncio.create_task(service._execute_item(item, lease_owner="claim-1"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+    finally:
+        service._stop.set()
+        if cancel_during_commit:
+            task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+
+    repository.mark_item_dispatch_started.assert_awaited_once()
+    executor.execute_async.assert_not_called()
+    repository.requeue_item_after_admission_failure.assert_not_awaited()
+    repository.finalize_item.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_lost_lease_before_dispatch_never_records_intent_or_launches(execution):
     service, repository, executor, _result, item = execution
     repository.renew_item_lease.side_effect = [

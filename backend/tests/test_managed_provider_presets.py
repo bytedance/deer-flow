@@ -15,7 +15,10 @@ from app.gateway.routers import managed_models as router
 from deerflow.config.app_config import AppConfig, get_app_config, reset_app_config, set_app_config
 from deerflow.config.managed_model_providers import PROVIDERS
 from deerflow.config.managed_models import ManagedModel, ManagedModelInputError, ManagedModelStore, merge_managed_models
+from deerflow.models.claude_provider import ClaudeChatModel
 from deerflow.models.factory import create_chat_model
+
+_CLAUDE_CHAT_MODEL = "deerflow.models.claude_provider:ClaudeChatModel"
 
 
 @pytest.fixture
@@ -28,7 +31,7 @@ def store(tmp_path, monkeypatch):
     "provider,endpoint,adapter",
     [
         ("openai", "https://api.openai.com/v1", "langchain_openai:ChatOpenAI"),
-        ("anthropic", "https://api.anthropic.com", "langchain_anthropic:ChatAnthropic"),
+        ("anthropic", "https://api.anthropic.com", _CLAUDE_CHAT_MODEL),
         ("deepseek", "https://api.deepseek.com", "deerflow.models.patched_deepseek:PatchedChatDeepSeek"),
         ("qwen-cn", "https://dashscope.aliyuncs.com/compatible-mode/v1", "deerflow.models.patched_deepseek:PatchedChatDeepSeek"),
         ("doubao", "https://ark.cn-beijing.volces.com/api/v3", "deerflow.models.patched_deepseek:PatchedChatDeepSeek"),
@@ -62,6 +65,24 @@ def test_automatic_names_are_valid_unique_and_stable(store):
 
 _ADMIN = SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(system_role="admin")))
 _TOOL = {"type": "function", "function": {"name": "connection_check", "description": "Check the connection", "parameters": {"type": "object", "properties": {}}}}
+
+
+def _ephemeral_cache_marks(body: dict) -> list[str]:
+    """Locations of Anthropic ephemeral cache breakpoints in one request body."""
+    marks: list[str] = []
+    system = body.get("system")
+    if isinstance(system, list):
+        marks.extend(f"system:{index}" for index, block in enumerate(system) if isinstance(block, dict) and block.get("cache_control") == {"type": "ephemeral"})
+    for index, message in enumerate(body.get("messages") or []):
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, list) and any(isinstance(block, dict) and block.get("cache_control") == {"type": "ephemeral"} for block in content):
+            marks.append(f"message:{index}")
+    tools = body.get("tools") or []
+    if tools and isinstance(tools[-1], dict) and tools[-1].get("cache_control") == {"type": "ephemeral"}:
+        marks.append("tool")
+    return marks
 
 
 @pytest.mark.parametrize("field,value", [("base_url", "https://evil.invalid/v1"), ("base_url", None), ("use", "evil:Code"), ("protocol", "other"), ("api_base", "https://evil.invalid")])
@@ -249,6 +270,10 @@ async def test_probe_and_chat_share_real_sdk_protocol_and_auth(store, wire, prov
         assert probe_body["max_tokens"] == 32
         assert chat_body["max_tokens"] == 64
         assert "stream_options" not in probe_body
+        assert isinstance(model, ClaudeChatModel)
+        assert model._is_oauth is False
+        assert _ephemeral_cache_marks(probe_body)
+        assert _ephemeral_cache_marks(chat_body)
     else:
         assert str(probe_request.url).endswith("/chat/completions")
         assert probe_request.headers["authorization"] == "Bearer secret-test-key"
@@ -261,6 +286,69 @@ async def test_probe_and_chat_share_real_sdk_protocol_and_auth(store, wire, prov
         assert chat_body[token_field] == 64
 
 
+def test_anthropic_preset_keeps_one_attempt_layer_and_its_own_key():
+    """A shared managed model neither multiplies retries nor borrows a process identity."""
+    config = ManagedModel(provider="anthropic", model="claude-sonnet-4-5-20250929", api_key="sk-ant-api03-offline-test").runtime_config()
+    assert config.model_extra["retry_max_attempts"] == 1
+    assert config.model_extra["allow_cli_credentials"] is False
+
+
+@pytest.mark.parametrize("key", ["", "your-anthropic-api-key"])
+def test_anthropic_managed_model_rejects_an_unusable_key_instead_of_cli_credentials(key, monkeypatch):
+    from unittest import mock
+
+    from deerflow.models.claude_provider import ClaudeChatModel
+
+    with mock.patch("deerflow.models.credential_loader.load_claude_code_credential") as load:
+        with pytest.raises(ValueError, match="API key is required"):
+            ClaudeChatModel(model="claude-sonnet-4-5-20250929", anthropic_api_key=key, allow_cli_credentials=False)
+    load.assert_not_called()
+
+
+def test_anthropic_preset_keeps_explicit_thinking_budget_and_marks_cache():
+    """Switching the preset class must not invent or rewrite a thinking budget."""
+    import anthropic
+
+    profile = ManagedModel(provider="anthropic", model="claude-sonnet-4-5-20250929", api_key="sk-ant-api03-offline-test")
+    config = profile.runtime_config()
+    app_config = AppConfig.model_validate({"models": [config], "sandbox": {"use": "test"}})
+    model = create_chat_model(config.name, thinking_enabled=True, app_config=app_config, attach_tracing=False)
+    captured: dict = {}
+
+    def handle_request(request):
+        captured["request"] = request
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg-test",
+                "type": "message",
+                "role": "assistant",
+                "model": config.model,
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 4, "output_tokens": 1},
+            },
+        )
+
+    caller = model.bind_tools([{"name": "connection_check", "description": "Check the connection", "input_schema": {"type": "object", "properties": {}}}])
+    with anthropic.Anthropic(api_key="sk-ant-api03-offline-test", max_retries=0, http_client=httpx.Client(transport=httpx.MockTransport(handle_request))) as client:
+        model._client = client
+        caller.invoke([HumanMessage(content="Call connection_check.")])
+
+    request = captured["request"]
+    body = captured["body"]
+    assert request.headers["x-api-key"] == "sk-ant-api03-offline-test"
+    assert "authorization" not in request.headers
+    # 80% of the preset max_tokens (4096) would be 3276. The catalog budget stays 1024.
+    assert body["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+    assert "tool" in _ephemeral_cache_marks(body)
+    assert config.use == _CLAUDE_CHAT_MODEL
+    assert isinstance(model, ClaudeChatModel)
+    assert model._is_oauth is False
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider,model", [("deepseek", "deepseek-v4-flash"), ("anthropic", "claude-sonnet-4-5-20250929"), ("minimax", "MiniMax-M3"), ("moonshot-cn", "kimi-k2.5"), ("byteplus-agent-plan", "dola-seed-2.1-turbo")])
 async def test_known_optional_thinking_disabled_only_for_probe(store, wire, provider, model):
@@ -269,6 +357,9 @@ async def test_known_optional_thinking_disabled_only_for_probe(store, wire, prov
     assert config.supports_thinking
     assert await router.test_model(_ADMIN, router.SaveModelRequest(config=profile)) == {"ok": True, "message": "success"}
     assert wire.requests[0][1]["thinking"] == {"type": "disabled"}
+    assert "budget_tokens" not in wire.requests[0][1]["thinking"]
+    if provider == "anthropic":
+        assert _ephemeral_cache_marks(wire.requests[0][1])
     assert config.when_thinking_enabled
     assert not store.path.exists()
 

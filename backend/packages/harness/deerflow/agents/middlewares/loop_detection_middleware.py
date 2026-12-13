@@ -165,19 +165,19 @@ def _normalize_tool_call_args(raw_args: object) -> tuple[dict, str | None]:
     return {}, _stable_args_key(raw_args)
 
 
-def _coerce_line_number(value: object) -> int | None:
-    """Parse one ``read_file`` line bound, or ``None`` when absent or unusable."""
+def _coerce_read_position(value: object) -> int | None:
+    """Parse a ``read_file`` line or column, or ``None`` when absent or unusable."""
     try:
-        line = int(value)  # type: ignore[arg-type]
+        position = int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError, OverflowError):
         # OverflowError: a model-emitted JSON number such as ``1e999`` parses to
         # a float('inf') that ``int()`` rejects. Treat it like any other
         # unusable bound so key derivation cannot crash the after_model hook.
         return None
-    return max(line, 1)
+    return position
 
 
-def _normalized_read_range(args: dict) -> tuple[int, int | None]:
+def _normalized_read_range(args: dict) -> tuple[int, int | None, int]:
     """Normalize ``read_file``'s line range into one comparable window.
 
     Omitting ``end_line`` reads through the last line, so it normalizes to
@@ -185,6 +185,8 @@ def _normalized_read_range(args: dict) -> tuple[int, int | None]:
     ``read_file(path)`` and ``read_file(path, start_line=1)`` — the same read,
     written two ways — on a single key. A reversed range is ordered, so one
     window written either way also produces a single key.
+    Only explicit equal positive bounds support a column. Column 1 and an
+    omitted column produce the same key.
 
     The window is otherwise kept exact. Quantizing it into 200-line buckets (the
     original heuristic) collapsed every read shorter than a bucket onto its
@@ -197,13 +199,17 @@ def _normalized_read_range(args: dict) -> tuple[int, int | None]:
     exists for — the same read emitted over and over — and a loop that jitters
     its bounds remains observable through the per-tool frequency metric.
     """
-    start_line = _coerce_line_number(args.get("start_line"))
-    end_line = _coerce_line_number(args.get("end_line"))
-    if start_line is None:
-        start_line = 1
-    if end_line is not None and end_line < start_line:
-        start_line, end_line = end_line, start_line
-    return start_line, end_line
+    start_line = _coerce_read_position(args.get("start_line"))
+    end_line = _coerce_read_position(args.get("end_line"))
+    start_column = 1
+    if start_line is not None and start_line > 0 and start_line == end_line:
+        start_column = max(_coerce_read_position(args.get("start_column")) or 1, 1)
+    start_line = max(start_line or 1, 1)
+    if end_line is not None:
+        end_line = max(end_line, 1)
+        if end_line < start_line:
+            start_line, end_line = end_line, start_line
+    return start_line, end_line, start_column
 
 
 def _stable_tool_key(name: str, args: dict, fallback_key: str | None) -> str:
@@ -215,8 +221,8 @@ def _stable_tool_key(name: str, args: dict, fallback_key: str | None) -> str:
             # recurses past the limit for the same payloads _stable_args_key
             # already treats as opaque.
             path = _stable_args_key(path) or _UNSERIALIZABLE_ARGS
-        start_line, end_line = _normalized_read_range(args)
-        return f"{path}:{start_line}-{end_line if end_line is not None else _OPEN_ENDED_READ}"
+        start_line, end_line, start_column = _normalized_read_range(args)
+        return f"{path}:{start_line}-{end_line if end_line is not None else _OPEN_ENDED_READ}:{start_column}"
 
     # write_file / str_replace are content-sensitive: same path may be updated
     # with different payloads during iteration. Using only salient fields (path)

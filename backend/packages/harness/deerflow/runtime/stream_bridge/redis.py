@@ -727,6 +727,10 @@ class RedisStreamBridge(StreamBridge):
         # Redis stream id components are unsigned 64-bit integers.
         return parts if max(parts) <= _MAX_STREAM_ID_COMPONENT else None
 
+    def is_replay_cursor(self, event_id: str | None) -> bool:
+        """Check whether the ID has the Redis bridge's replay cursor format."""
+        return event_id is not None and self._parse_stream_id(event_id) is not None
+
     @classmethod
     def _stream_id_lt(cls, left: str, right: str) -> bool:
         left_parts = cls._parse_stream_id(left)
@@ -848,7 +852,7 @@ class RedisStreamBridge(StreamBridge):
         # Closing may begin while the initial cursor lookup is waiting on Redis.
         if self._closing:
             raise RuntimeError("Stream bridge is closing")
-        gap_detection_enabled = last_event_id is not None and self._parse_stream_id(last_event_id) is not None
+        gap_detection_enabled = self.is_replay_cursor(last_event_id)
         pending_initial_response: list[Any] | None = None
         block_ms = max(1, int(heartbeat_interval * 1000)) if heartbeat_interval > 0 else 1
         consecutive_errors = 0
