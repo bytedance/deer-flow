@@ -591,6 +591,7 @@ def test_empty_response_error_uses_one_retry_budget() -> None:
         "empty_response_retry_limit": 1,
         "empty_response_retry_scope": "run",
         "error_classification": "structured_evidence_v1",
+        "overflow_retry_budget": "provider_scaled_v1",
     }
 
 
@@ -3668,6 +3669,20 @@ def test_overflow_retry_reserves_the_declared_output_cap() -> None:
     assert count_tokens_approximately(seen[1]) <= 600
 
 
+@pytest.mark.parametrize(
+    ("settings", "model", "expected"),
+    [
+        ({"max_tokens": True, "max_output_tokens": 300}, SimpleNamespace(), 300),
+        ({"max_output_tokens": True}, SimpleNamespace(max_tokens=400), 400),
+        ({}, SimpleNamespace(max_tokens=True, profile={"max_output_tokens": 500}), 500),
+        ({}, SimpleNamespace(profile={"max_output_tokens": True}), None),
+    ],
+)
+def test_declared_output_cap_skips_booleans(settings: dict[str, Any], model: SimpleNamespace, expected: int | None) -> None:
+    request = SimpleNamespace(model_settings=settings, model=model)
+    assert LLMErrorHandlingMiddleware._declared_output_cap(request) == expected
+
+
 def _overflow_once(error: FakeError, seen: list[list[Any]]):
     attempts = 0
 
@@ -3735,17 +3750,25 @@ def test_overflow_retry_scales_to_the_provider_token_count(detail: str) -> None:
     assert seen[1][-1].content == "最新的问题"
 
 
-def test_overflow_retry_still_shrinks_when_the_estimate_contradicts_the_limit() -> None:
-    # A rejection that states only the limit: if the estimate already fits under
-    # it, the estimate is wrong for this content, so the retry falls back to the
-    # relative reduction instead of resending an unchanged request.
+@pytest.mark.parametrize(
+    "detail",
+    [
+        pytest.param("Please reduce the length of the messages.", id="limit-only"),
+        pytest.param("However, your messages resulted in 1500 tokens.", id="prompt-without-cap"),
+        pytest.param("However, you requested 100 output tokens and your prompt contains at least 1200 input tokens.", id="vllm-lower-bound"),
+        pytest.param("However, your messages resulted in 1800 tokens.", id="scaled-target-equals-current"),
+    ],
+)
+def test_overflow_retry_still_shrinks_when_the_estimate_contradicts_the_limit(detail: str) -> None:
+    # An incomplete count can make the rejected prompt appear to fit even
+    # after scaling. The retry must still send a smaller request.
     middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
     messages = [HumanMessage(content="固态电池量产进展" * 40) for _ in range(8)]
     messages.append(HumanMessage(content="最新的问题"))
     estimated = count_tokens_approximately(messages)
     seen: list[list[Any]] = []
     error = FakeError(
-        "Error code: 400 - This model's maximum context length is 2000 tokens. Please reduce the length of the messages.",
+        f"Error code: 400 - This model's maximum context length is 2000 tokens. {detail}",
         status_code=400,
         code="context_length_exceeded",
     )
@@ -3755,3 +3778,4 @@ def test_overflow_retry_still_shrinks_when_the_estimate_contradicts_the_limit() 
     assert result.content == "recovered"
     assert len(seen) == 2
     assert count_tokens_approximately(seen[1]) <= estimated * 0.6
+    assert seen[1][-1] == messages[-1]

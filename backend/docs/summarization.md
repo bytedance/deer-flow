@@ -419,11 +419,12 @@ the original history, so the next request starts from the same state.
 
 If a provider still rejects a request with a context-overflow error, the LLM
 error middleware recognizes the status and error code and retries once with the
-same request-only trim. It uses the provider's stated limit when the error
-contains one, reserving the request's declared output cap when one exists, and
-otherwise reduces the rejected request substantially. A
-provider overflow that cannot be reduced, for example because the current turn
-alone is larger than the window, still reaches the user as an error. The
+same request-only trim. It reserves space for output and uses the provider's
+reported prompt count, when available, to convert the remaining budget into
+local token estimates. If the provider omits the limit or the calculated budget
+would still fit the rejected request, the retry targets 60% of the original
+estimated token count. If the current turn alone exceeds the budget, the
+middleware reports the error without sending an unchanged request. The
 proactive guard also does nothing when the model entry has no
 `context_window`; in that deployment, the provider-specific recovery path is the
 only bound.

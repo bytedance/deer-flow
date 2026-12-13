@@ -73,10 +73,9 @@ def overflow_target_tokens(exc: BaseException, detail: str, current_tokens: int,
     asks for (the model's output cap, or the size the provider reports) is
     reserved when it is larger than that margin. The provider's tokens are not
     the estimator's: Chinese text is about one provider token per character but
-    four characters per estimated token. When the rejection reports the
-    provider's prompt count, the target is scaled by it; when it does not and
-    the estimate already sits under the target, the estimate is wrong for this
-    content and the retry keeps 60% of the rejected request, as without a limit.
+    four characters per estimated token. Scale the budget by the reported
+    prompt count when available. If the resulting budget would still fit the
+    rejected request, use the same 60% target as for an unknown limit.
     """
     limit = parse_provider_limit(exc, detail)
     if limit is None:
@@ -87,7 +86,8 @@ def overflow_target_tokens(exc: BaseException, detail: str, current_tokens: int,
     if reserves:
         allowed = min(allowed, limit - max(reserves))
     if reported_prompt is not None and reported_prompt > 0 and current_tokens > 0:
-        return max(1, int(current_tokens * allowed / reported_prompt))
+        allowed = current_tokens * allowed // reported_prompt
+    # A provider may report only a lower bound on the prompt size.
     if allowed >= current_tokens:
         return max(1, int(current_tokens * _OVERFLOW_KEEP_RATIO))
     return max(1, allowed)
