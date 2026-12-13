@@ -3515,6 +3515,7 @@ def test_async_context_overflow_trims_the_request_once_and_retries() -> None:
     messages = [
         SystemMessage(content="sys"),
         *[HumanMessage(content="old-" + "x" * 400) for _ in range(6)],
+        AIMessage(content="retained reply", response_metadata={"id": "resp_previous"}),
         HumanMessage(content="latest question"),
     ]
     seen: list[list[Any]] = []
@@ -3539,7 +3540,12 @@ def test_async_context_overflow_trims_the_request_once_and_retries() -> None:
     assert attempts == 2
     assert len(seen[1]) < len(seen[0])
     assert seen[1][0].content == "sys"
+    assert seen[1][-2].content == "retained reply"
     assert seen[1][-1].content == "latest question"
+
+    model = ChatOpenAI(model="gpt-4.1", api_key="test-key", use_responses_api=True, use_previous_response_id=True)
+    assert model._get_request_payload(seen[0])["previous_response_id"] == "resp_previous"
+    assert "previous_response_id" not in model._get_request_payload(seen[1])
 
 
 def test_overflow_retry_counts_the_static_system_prompt() -> None:
