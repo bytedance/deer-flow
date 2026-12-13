@@ -2784,7 +2784,7 @@ async def run_agent(
                     # Durable finalization and terminal publication may depend on
                     # external backends, but local housekeeping must always run.
                     record.scheduled_goal_cleanup_pending = False
-                    _create_contextless_task(bridge.cleanup(run_id, delay=60))
+                    _schedule_bridge_cleanup(bridge, run_id)
                     # Preserve the existing five-minute grace period for local
                     # join/status paths, then release the terminal record, completed
                     # task, and request payload. Durable run history remains available
@@ -2806,6 +2806,25 @@ async def run_agent(
             if transfer_producer_lease is not None:
                 transfer_producer_lease(run_id, finalizer)
         await _drain_run_finalization(finalizer, on_host_cancel=interrupt_completion_hook)
+
+
+_bridge_cleanup_tasks: set[asyncio.Task[None]] = set()
+
+
+def _on_bridge_cleanup_done(task: asyncio.Task[None], run_id: str) -> None:
+    _bridge_cleanup_tasks.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.warning("Stream bridge cleanup failed for run %s: %s", run_id, exc)
+
+
+def _schedule_bridge_cleanup(bridge: StreamBridge, run_id: str, delay: float = 60) -> asyncio.Task[None]:
+    task = asyncio.create_task(bridge.cleanup(run_id, delay=delay))
+    _bridge_cleanup_tasks.add(task)
+    task.add_done_callback(lambda t: _on_bridge_cleanup_done(t, run_id))
+    return task
 
 
 # ---------------------------------------------------------------------------
