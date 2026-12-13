@@ -579,18 +579,45 @@ def _detect_terminal_provider_error(
 _RETRY_WARNING = re.compile(r"llm_error_handling_middleware - WARNING - Transient LLM error on attempt \d+/\d+; retrying in \d+ms: (.*)")
 
 
+def _known_provider_error_at_timeout(record: TrialRecord, runs: Sequence[Any], events: Sequence[Any]) -> tuple[str, str] | None:
+    """The last model or tool evidence of the interrupted run is an ``llm.error`` of a known provider or transport class."""
+    for event in reversed(_tail_events_after_last_lead_response(_events_for_last_run(record, runs, events))):
+        if not isinstance(event, Mapping):
+            continue
+        kind = event.get("event_type")
+        if kind == "llm.tool.result":
+            return None
+        if kind == "llm.error":
+            meta = event.get("metadata")
+            err_type = str(meta.get("error_type") or "").strip() if isinstance(meta, Mapping) else ""
+            message = str(event.get("content") or "").strip()
+            flag = _match_provider_error(message, error_type=err_type)
+            if flag is None:
+                return None
+            summary = f"{err_type}: {message}" if err_type and not message.startswith(err_type) else (message or err_type)
+            return flag, f"provider retry pending at wall timeout: {summary[:200]}"
+    return None
+
+
 def _detect_retry_pending_timeout(
     record: TrialRecord,
     runs: Sequence[Any],
     events: Sequence[Any],
     gateway_log: str,
 ) -> tuple[str, str] | None:
-    """Only the last model/tool action of the interrupted run can still be pending."""
+    """Only the last model/tool action of the interrupted run can still be pending.
+
+    The Gateway's retry warning in the trial's log says that a retry was
+    pending, whatever caused it. The wording of a log line is no contract, so
+    without the warning a failure of a known provider or transport class still
+    counts: after such an error the Gateway is either waiting to retry or
+    writing its fallback, and neither is the agent's time.
+    """
     if record.status != "timeout" or record.error is None or record.error.phase != "run" or record.error.type == "TrialKilled":
         return None
     warning = next((match for line in reversed(gateway_log.splitlines()) if (match := _RETRY_WARNING.search(line))), None)
     if warning is None:
-        return None
+        return _known_provider_error_at_timeout(record, runs, events)
     detail = warning[1].strip()
     for event in reversed(_events_for_last_run(record, runs, events)):
         if not isinstance(event, Mapping):

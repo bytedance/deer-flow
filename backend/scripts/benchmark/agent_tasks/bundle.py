@@ -134,9 +134,10 @@ class TrialRecord(_Record):
     order: int = Field(ge=0)
     status: TrialStatus
     error: TrialError | None = None
-    # The exit code of the trial process as ``run`` saw it. ``None`` when no
-    # process was started or it had to be killed without one. A record the
-    # process wrote stands when the code is not zero; the grade flags it.
+    # The code the trial process exited with on its own. ``None`` when no
+    # process was started, and when ``run`` killed it at the wall budget or on
+    # an interrupt. A record the process wrote stands when the code is not
+    # zero; the grade flags it.
     exit_code: int | None = None
     thread_id: str | None = None
     run_ids: list[str] = Field(default_factory=list)
@@ -161,8 +162,8 @@ class TrialRecord(_Record):
 class ArmRecord(_Record):
     """The lead agent one arm assembles, taken from a run that is stopped
     before its first model call. It is the assembly for the experiment's first
-    task; a task whose own config patch changes the assembly is listed per task
-    in ``by_task.json`` beside this record.
+    task. A task whose own config patch changes the assembly has its own
+    fingerprint in ``ExperimentRecord.fingerprints``.
     """
 
     arm: str

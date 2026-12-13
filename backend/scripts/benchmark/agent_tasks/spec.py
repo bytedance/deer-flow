@@ -184,6 +184,16 @@ class TaskSpec(_Model):
         return self._dir("reference")
 
     @property
+    def positive_dir(self) -> Path:
+        """More user-data trees that every check must accept, one per sub-directory.
+
+        They hold answers that are right and differ from ``reference/`` in
+        form, such as a file with a byte order mark, so a check that is
+        stricter than the prompt fails validation.
+        """
+        return self._dir("positive")
+
+    @property
     def negative_dir(self) -> Path:
         """One user-data tree per sub-directory, each with an ``expect.json``.
 

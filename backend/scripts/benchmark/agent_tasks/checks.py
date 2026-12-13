@@ -606,7 +606,7 @@ def validate_task(task: TaskSpec) -> list[str]:
     if not task.reference_dir.is_dir():
         problems.append("missing reference/ directory")
     else:
-        positives = task.root / "positive"
+        positives = task.positive_dir
         trees = [task.reference_dir]
         if positives.is_dir():
             trees.extend(sorted(path for path in positives.iterdir() if path.is_dir()))

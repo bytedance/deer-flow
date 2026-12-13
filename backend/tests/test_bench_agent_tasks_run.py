@@ -520,6 +520,9 @@ def test_plan_refuses_a_key_that_is_not_a_setting(tmp_path: Path, monkeypatch: p
         # L1: the step limit is the trial's budget, sent with every run.
         ({"recursion_limit": 5}, r"recursion_limit \(runner-owned recursion_limit: the step limit is the trial's budget.max_steps"),
         ({"max_recursion_limit": 50}, r"max_recursion_limit \(runner-owned max_recursion_limit"),
+        # The grader reads the Gateway's retry warning from the trial's log.
+        ({"log_level": "error"}, r"log_level \(runner-owned log_level: the trial's log is evidence"),
+        ({"logging": {"format": "json"}}, r"logging.format \(runner-owned logging: the trial's log is evidence"),
         # R16a list: an authorization provider is a class imported with Gateway privileges.
         ({"authorization": {"enabled": True}}, r"authorization.enabled \(runner-owned authorization"),
         # R16a list: a tool class can start a browser, reach the network or call a model outside models:.
@@ -1626,6 +1629,29 @@ def test_wall_budget_cancels_the_run_and_still_writes_the_evidence(tmp_path: Pat
     # The agent ran out of time on its own run, so the trial counts.
     (grade,) = grade_output(tmp_path / "out", tasks_dir=tmp_path / "tasks")
     assert grade.triage == "budget" and "timeout" in grade.flags
+
+
+@pytest.mark.parametrize(
+    ("name", "step", "flag"),
+    [
+        # A status with no class of its own, and a response without content: the Gateway retries both.
+        ("http-507", {"raise": {"status": 507, "message": "HTTP 507"}}, "provider_error"),
+        ("empty", {"text": ""}, "empty_response"),
+    ],
+)
+def test_a_wall_budget_that_ends_during_a_retry_is_the_providers_failure_on_a_real_gateway(tmp_path: Path, name: str, step: dict, flag: str):
+    # The grader knows that a retry was pending from one line the Gateway logs.
+    # This run makes a real Gateway write that line, so a reworded warning
+    # fails here and not silently, as a failure counted against the agent.
+    task = load_task(_write_task(tmp_path / "tasks", name, config={"llm_call": {"retry_base_delay_ms": 30000, "retry_cap_delay_ms": 30000}}))
+    script = _write_script(tmp_path / "scripts", name, [[step]])
+
+    record = _run_trial(_spec(budget={"wall_seconds": 2}), task, "control", 1, order=0, out=tmp_path / "out", planned_fingerprint=None, script=script, extra_env={BUDGET_FROM_RUN_ENV: "1"})
+
+    assert record.status == "timeout" and record.error is not None and record.error.type == "WallBudgetExceeded"
+    assert "retrying in 30000ms" in _log(trial_dir(tmp_path / "out", name, "control", 1))
+    (grade,) = grade_output(tmp_path / "out")
+    assert (grade.triage, grade.passed) == ("blocked", None) and {"provider_error", "retry_pending", flag} <= set(grade.flags)
 
 
 def test_a_collect_failure_after_the_wall_budget_is_a_harness_error(tmp_path: Path):

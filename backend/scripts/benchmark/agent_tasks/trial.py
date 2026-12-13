@@ -1004,6 +1004,7 @@ _LOADED_PINS: dict[str, Any] = {
     "hitl_approval.enabled": False,
     "computer_use.enabled": False,
     "max_recursion_limit": MAX_STEPS,
+    "log_level": "info",
 }
 
 

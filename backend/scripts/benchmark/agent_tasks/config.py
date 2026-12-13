@@ -84,6 +84,8 @@ PINS: dict[str, Any] = {
     # ``budget.max_steps``, which is at most ``MAX_STEPS``, so the clamp never
     # changes what a request asks for.
     "max_recursion_limit": MAX_STEPS,
+    # The grader reads the Gateway's retry warning from the trial's log.
+    "log_level": "info",
 }
 
 # The settings the runner owns, with the reason. ``plan`` refuses a task or arm
@@ -118,6 +120,8 @@ RUNNER_OWNED: dict[tuple[str, ...], str] = {
     ("recursion_limit",): "the step limit is the trial's budget.max_steps, sent with every run; the config default never applies",
     ("max_recursion_limit",): "the ceiling the step limit is clamped to; a lower one would cut every run short without the request showing it",
     ("authorization",): "an authorization provider is a class imported with Gateway privileges, and it decides which of the trial's HTTP calls succeed",
+    ("log_level",): "the trial's log is evidence: the grader reads the Gateway's retry warning from it, and a quieter log would turn a provider failure into the agent's",
+    ("logging",): "the trial's log is evidence: the grader reads the Gateway's retry warning from it, and another format would hide the line",
 }
 
 # The ``use`` values a patch may name outside ``models:``. A ``use`` is a class

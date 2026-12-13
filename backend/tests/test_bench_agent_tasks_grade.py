@@ -3028,15 +3028,26 @@ def test_report_omits_an_impossible_cache_ratio_even_in_handbuilt_grades(tmp_pat
     assert report["paired"]["cost_pairs"] == 1 and "invalid_cache_read" in report["trial_notes"][0]["flags"]
 
 
-def test_http_status_without_retry_warning_is_not_pending(tmp_path: Path):
+@pytest.mark.parametrize(
+    ("message", "triage", "pending"),
+    [
+        # A status the Gateway is known to retry: the provider's failure, with or without the log line.
+        ("HTTP 503", "blocked", True),
+        # A status this version has no class for. Only the Gateway's own warning says that it was retried.
+        ("HTTP 507", "budget", False),
+    ],
+)
+def test_a_timeout_without_the_retry_warning_still_counts_a_known_provider_failure(tmp_path: Path, message: str, triage: str, pending: bool):
+    # The wording of a log line is no contract. If the Gateway rewords its
+    # warning, a 503 that was being retried must not become the agent's failure.
     log = synthetic.EventLog()
     log.start("go")
-    log.llm_error("HTTP 503", error_type="ScriptedProviderError")
+    log.llm_error(message, error_type="ScriptedProviderError")
     log.run_error(error_type="CancelledError")
     log.finish(status="interrupted", run_end=False)
     synthetic.write_trial(tmp_path, task_id=SALES, status="timeout", error=TrialError(phase="run", type="WallBudgetExceeded", message="turn 1 cancelled"), events=log.events, runs=[synthetic.run_record(log.events, status="interrupted")])
     (grade,) = grade_output(tmp_path)
-    assert grade.triage == "budget" and "retry_pending" not in grade.flags
+    assert (grade.triage, "retry_pending" in grade.flags) == (triage, pending)
 
 
 def test_validation_exercises_additional_positive_examples(tmp_path: Path):
