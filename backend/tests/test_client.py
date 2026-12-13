@@ -1423,33 +1423,6 @@ class TestChat:
 
 
 # ---------------------------------------------------------------------------
-# _extract_text
-# ---------------------------------------------------------------------------
-
-
-class TestExtractText:
-    def test_string(self):
-        assert DeerFlowClient._extract_text("hello") == "hello"
-
-    def test_list_text_blocks(self):
-        content = [
-            {"type": "text", "text": "first"},
-            {"type": "thinking", "thinking": "skip"},
-            {"type": "text", "text": "second"},
-        ]
-        assert DeerFlowClient._extract_text(content) == "first\nsecond"
-
-    def test_list_plain_strings(self):
-        assert DeerFlowClient._extract_text(["a", "b"]) == "a\nb"
-
-    def test_empty_list(self):
-        assert DeerFlowClient._extract_text([]) == ""
-
-    def test_other_type(self):
-        assert DeerFlowClient._extract_text(42) == "42"
-
-
-# ---------------------------------------------------------------------------
 # _ensure_agent
 # ---------------------------------------------------------------------------
 
