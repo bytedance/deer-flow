@@ -572,7 +572,7 @@ class AppConfig(BaseModel):
         load_memory_config_from_dict(config.memory.model_dump())
         load_blob_storage_config_from_dict(config.blob_storage.model_dump())
         load_agents_api_config_from_dict(config.agents_api.model_dump())
-        load_subagents_config_from_dict(config.subagents.model_dump())
+        load_subagents_config_from_dict(config.subagents.model_dump(exclude_unset=True))
         load_tool_search_config_from_dict(config.tool_search.model_dump())
         load_guardrails_config_from_dict(config.guardrails.model_dump())
         load_typesafe_config_from_dict(config.typesafe.model_dump())
@@ -657,7 +657,7 @@ class AppConfig(BaseModel):
             )
 
     @classmethod
-    def resolve_env_variables(cls, config: Any) -> Any:
+    def resolve_env_variables(cls, config: Any, *, _path: tuple[Any, ...] = ()) -> Any:
         """Recursively resolve environment variables in the config.
 
         Environment variables are resolved using the `os.getenv` function. Example: $OPENAI_API_KEY
@@ -668,6 +668,8 @@ class AppConfig(BaseModel):
         Returns:
             The config with environment variables resolved.
         """
+        if len(_path) == 4 and _path[0] == "subagents" and _path[1] in ("agents", "custom_agents") and _path[3] == "mcp_plugins":
+            return config
         if isinstance(config, str):
             if config.startswith("$"):
                 env_value = os.getenv(config[1:])
@@ -676,9 +678,9 @@ class AppConfig(BaseModel):
                 return env_value
             return config
         elif isinstance(config, dict):
-            return {k: cls.resolve_env_variables(v) for k, v in config.items()}
+            return {k: cls.resolve_env_variables(v, _path=(*_path, k)) for k, v in config.items()}
         elif isinstance(config, list):
-            return [cls.resolve_env_variables(item) for item in config]
+            return [cls.resolve_env_variables(item, _path=_path) for item in config]
         return config
 
     @model_validator(mode="after")

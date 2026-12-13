@@ -68,7 +68,7 @@ from deerflow.runtime.checkpoint_mode import (
     inject_checkpoint_mode,
 )
 from deerflow.runtime.goal import DEFAULT_MAX_GOAL_CONTINUATIONS, build_goal_state, goal_thread_lock, read_thread_goal, write_thread_goal
-from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.runtime.user_context import DEFAULT_USER_ID, EMBEDDED_STORAGE_FALLBACK_KEY, get_effective_user_id, resolve_runtime_owner
 from deerflow.skills.describe import build_skill_search_setup
 from deerflow.skills.storage import get_or_new_user_skill_storage
 from deerflow.subagents.capacity import configure_subagent_execution_capacity
@@ -502,6 +502,7 @@ class DeerFlowClient:
         # Attaching them again on the model would emit duplicate spans.
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=self._app_config, attach_tracing=False, model_overrides=agent_model_overrides)
         mcp_discovery_status = {"complete": True}
+        inherited_mcp_deployment: dict[str, str] = {}
         tools = self._get_tools(
             model_name=model_name,
             subagent_enabled=subagent_enabled,
@@ -510,6 +511,7 @@ class DeerFlowClient:
             chat_model=chat_model,
             mcp_user_id=effective_user_id,
             mcp_discovery_status=mcp_discovery_status,
+            inherited_mcp_deployment=inherited_mcp_deployment if subagent_enabled and mcp_plugins else None,
         )
 
         # Add framework-provided tools before authorization so Layer 1 sees
@@ -543,6 +545,10 @@ class DeerFlowClient:
         )
         layer_one = layer_one_outcome([*tools, *late_tools], authorized_tools)
         tools = [tool for tool in authorized_tools if id(tool) in configured_tool_ids]
+        if inherited_mcp_deployment:
+            from deerflow.tools.tools import bind_inherited_deployment_mcp
+
+            tools = bind_inherited_deployment_mcp(tools, effective_user_id, inherited_mcp_deployment)
         late_tools = [tool for tool in authorized_tools if id(tool) not in configured_tool_ids]
         final_tools, deferred_setup = assemble_deferred_tools(tools, enabled=self._app_config.tool_search.enabled)
         final_tools.extend(late_tools)
@@ -632,6 +638,7 @@ class DeerFlowClient:
         groups: list[str] | None = None,
         mcp_user_id: str | None = None,
         mcp_discovery_status: dict[str, bool] | None = None,
+        inherited_mcp_deployment: dict[str, str] | None = None,
     ):
         """Lazy import to avoid circular dependency at module level."""
         from deerflow.tools import get_available_tools
@@ -645,6 +652,7 @@ class DeerFlowClient:
             chat_model=chat_model,
             mcp_user_id=mcp_user_id,
             mcp_discovery_status=mcp_discovery_status,
+            inherited_mcp_deployment=inherited_mcp_deployment,
         )
 
     @staticmethod
@@ -1133,7 +1141,10 @@ class DeerFlowClient:
                 context[key] = kwargs[key]
 
         deerflow_trace_id = ensure_trace_id()
-        effective_user_id = context.get("user_id") or get_effective_user_id()
+        actual_user = context.get("user_id") or resolve_runtime_owner(None)
+        effective_user_id = actual_user or DEFAULT_USER_ID
+        if not actual_user:
+            context[EMBEDDED_STORAGE_FALLBACK_KEY] = True
         # Materialize the storage owner in runtime context in every auth mode.
         # ContextVars normally propagate, but this explicit channel also
         # survives worker/isolated-loop boundaries and matches the identity

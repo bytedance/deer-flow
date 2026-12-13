@@ -2084,24 +2084,13 @@ def recorded_launches(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("batch_repository", ["sqlite"], indirect=True)
-async def test_execute_leased_item_shutdown_fence_requeues_unstarted_sqlite_claim(batch_repository, recorded_launches) -> None:
+async def test_execute_leased_item_shutdown_fence_requeues_unstarted_sqlite_claim(batch_repository, recorded_launches, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = batch_repository
     await create_batch(repo, count=1, max_live=1, max_running=1, max_attempts=1)
     t0 = datetime.now(UTC)
     claimed = await repo.claim_items(now=t0, lease_owner="worker-1", lease_seconds=30, limit=1)
     assert len(claimed) == 1
     item = claimed[0]
-
-    class _StopDuringRenewLease:
-        owner = "worker-1"
-        valid = True
-
-        def __init__(self, svc: SubagentBatchService) -> None:
-            self._svc = svc
-
-        async def renew(self) -> bool:
-            self._svc._stop.set()
-            return True
 
     service = SubagentBatchService(
         repository=repo,
@@ -2110,8 +2099,18 @@ async def test_execute_leased_item_shutdown_fence_requeues_unstarted_sqlite_clai
         app_config=SimpleNamespace(models=[SimpleNamespace(name="test-model")]),
     )
 
-    with pytest.raises(asyncio.CancelledError):
-        await service._execute_leased_item(item, _StopDuringRenewLease(service))  # type: ignore[arg-type]
+    renew = repo.renew_item_lease
+
+    async def stop_during_renewal(*args, **kwargs):
+        result = await renew(*args, **kwargs)
+        service._stop.set()
+        return result
+
+    async with service_module.BatchItemLease(repo, item_id=item["id"], owner="worker-1", seconds=30) as lease:
+        monkeypatch.setattr(repo, "renew_item_lease", stop_during_renewal)
+        with pytest.raises(asyncio.CancelledError):
+            await service._execute_leased_item(item, lease)
+    assert service._stop.is_set()
 
     assert recorded_launches == []
     await _assert_unstarted_item_requeued(repo, now=t0)
@@ -2141,8 +2140,15 @@ async def _stop_poller_after_claim_commit(service: SubagentBatchService) -> None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("batch_repository", ["sqlite"], indirect=True)
-async def test_start_stop_after_commit_requeues_unstarted_sqlite_claims_preserving_attempt_budget(batch_repository, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("clock_skew", [0, 60])
+async def test_start_stop_after_commit_requeues_unstarted_claims_preserving_attempt_budget(batch_repository, monkeypatch: pytest.MonkeyPatch, clock_skew: int) -> None:
+    # A worker clock ahead of the database must not discard the last attempt.
+    class WorkerClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(seconds=clock_skew)
+
+    monkeypatch.setattr(service_module, "datetime", WorkerClock)
     repo = batch_repository
     await create_batch(repo, count=1, max_live=1, max_running=1, max_attempts=1)
     spawned: list[str] = []

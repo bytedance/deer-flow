@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from deerflow_extension_api import canonical_hash
+
 # Server fields that only affect how tools are presented or routed to the
 # model, never how a durable-task server is contacted or driven.
 TASK_PRESENTATION_FIELDS = ("description", "routing", "tools", "tool_name_prefix")
@@ -44,3 +46,10 @@ def normalize_mcp_server_config(server: Any, *, task_runtime: bool = False) -> d
         for field in TASK_PRESENTATION_FIELDS:
             dumped.pop(field, None)
     return dumped
+
+
+def oauth_rotation_revision(server: Any) -> str:
+    """Use the ledger's connection and grant identity even without a token store."""
+    from deerflow.mcp.oauth_store import oauth_config_fingerprint
+
+    return canonical_hash([server.type, server.url, oauth_config_fingerprint(server.oauth)])

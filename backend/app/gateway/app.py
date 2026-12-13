@@ -950,7 +950,7 @@ async def _gateway_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             mcp_task_drivers = McpTaskDriverRegistry()
             mcp_task_drivers.register(
                 ORDINARY_MCP_TASK_DRIVER,
-                OrdinaryMcpTaskDriver(McpTaskToolCaller(task_extensions_config)),
+                OrdinaryMcpTaskDriver(McpTaskToolCaller(task_extensions_config, live_deployment=True)),
             )
             mcp_task_service = McpTaskService(
                 repository=mcp_task_repo,

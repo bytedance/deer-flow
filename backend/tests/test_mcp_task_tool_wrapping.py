@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 from langchain_core.messages import AIMessage
-from langchain_core.tools import StructuredTool
+from langchain_core.tools import StructuredTool, ToolException
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 from pydantic import BaseModel
@@ -128,6 +128,43 @@ def test_configured_task_toolsets_fail_when_a_raw_tool_is_missing() -> None:
 
 
 @pytest.mark.asyncio
+async def test_user_scoped_http_background_submit_requires_an_identified_subagent() -> None:
+    from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+    from deerflow.runtime.user_context import DEFAULT_USER_ID, EMBEDDED_STORAGE_FALLBACK_KEY
+
+    submitter = FakeSubmitter()
+    set_mcp_task_submitter(submitter)
+    try:
+        server = McpServerConfig.model_validate(
+            {
+                **_server_config().model_dump(),
+                "type": "http",
+                "url": "https://reports.test/mcp",
+                "user_auth": {"on_missing": "passthrough"},
+            }
+        )
+        (submit_tool,) = _configure_task_tools_for_server(
+            [_tool("submit_report"), _tool("get_report_status"), _tool("cancel_report")],
+            server_name="reports",
+            server_config=server,
+            tool_name_prefix=False,
+        )
+        runtime = SimpleNamespace(context={"user_id": DEFAULT_USER_ID, "is_subagent": True, EMBEDDED_STORAGE_FALLBACK_KEY: True, "thread_id": "thread-1", THREAD_INCARNATION_CONTEXT_KEY: "incarnation-1"})
+
+        with pytest.raises(ToolException, match="identified owner"):
+            await submit_tool.coroutine(deerflow_runtime=runtime, topic="MCP")
+        assert not submitter.calls
+
+        # A host-identified user whose ID is literally "default" still owns the task.
+        runtime.context.pop(EMBEDDED_STORAGE_FALLBACK_KEY)
+        assert (await submit_tool.coroutine(deerflow_runtime=runtime, topic="MCP"))["task_id"] == "mcp-task-local-1"
+        assert submitter.calls[0]["request"].user_id == DEFAULT_USER_ID
+        assert submitter.calls[0]["request"].driver_data["owner_verified"] is True
+    finally:
+        set_mcp_task_submitter(None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("connection_scope", ["deployment", "personal"])
 async def test_submit_wrapper_persists_before_returning_only_the_local_handle(connection_scope: str) -> None:
     submitter = FakeSubmitter()
@@ -172,6 +209,7 @@ async def test_submit_wrapper_persists_before_returning_only_the_local_handle(co
             "status_tool": "get_report_status",
             "cancel_tool": "cancel_report",
             "connection_scope": connection_scope,
+            "owner_verified": True,
         }
     finally:
         set_mcp_task_submitter(None)
@@ -320,3 +358,17 @@ async def test_task_server_answering_with_no_tools_still_fails() -> None:
         pytest.raises(McpTaskConfigurationError, match="cancel_report, get_report_status, submit_report"),
     ):
         await get_mcp_tools(_discovery_config())
+
+
+def test_finite_tool_view_omits_unavailable_submit_without_changing_shared_group():
+    from deerflow.mcp.tools import ServerDiscoveryResult, _flatten_server_tool_groups
+
+    tools = _configure_task_tools_for_server(
+        [_tool("submit_report"), _tool("get_report_status"), _tool("cancel_report"), _tool("search")],
+        server_name="reports",
+        server_config=_server_config(),
+        tool_name_prefix=False,
+    )
+    groups = {"reports": ServerDiscoveryResult(tuple(tools))}
+    assert [tool.name for tool in _flatten_server_tool_groups(["reports"], groups, include_durable_submit=False)] == ["search"]
+    assert [tool.name for tool in _flatten_server_tool_groups(["reports"], groups)] == ["submit_report", "search"]

@@ -26,7 +26,9 @@ import logging
 import os
 import sys
 import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -131,7 +133,7 @@ def _patch_discovery(monkeypatch, flat_fake):
     from deerflow.mcp.session_pool import get_session_pool, normalized_connection_fingerprint
     from deerflow.mcp.tools import ServerDiscoveryResult
 
-    async def grouped(*, extensions_config, server_names=None, session_pool=None, personal_user_id=None):
+    async def grouped(*, extensions_config, server_names=None, session_pool=None, personal_user_id=None, verify_selection=None):
         pool = session_pool if session_pool is not None else get_session_pool()
         connections = build_servers_config(extensions_config)
         selected = [name for name in connections if server_names is None or name in set(server_names)]
@@ -634,12 +636,14 @@ def test_superseded_initializer_cannot_seed_replacement_pool(cache_globals, monk
     class FakeClient:
         def __init__(self, connections, **kwargs) -> None:
             self.connections = connections
-            self.callbacks = kwargs.get("callbacks") or []
+            self.callbacks = None
             self.tool_interceptors = kwargs.get("tool_interceptors") or []
-            self.tool_name_prefix = kwargs.get("tool_name_prefix", True)
 
-        async def get_tools(self, *, server_name=None):
-            return []
+        @asynccontextmanager
+        async def session(self, server_name, *, auto_initialize):
+            from mcp.types import ListToolsResult
+
+            yield SimpleNamespace(initialize=AsyncMock(), list_tools=AsyncMock(return_value=ListToolsResult(tools=[])))
 
     async def _scenario() -> None:
         session_pool_module.reset_session_pool()
@@ -668,14 +672,14 @@ def test_superseded_initializer_cannot_seed_replacement_pool(cache_globals, monk
         assert old_pool._retired is True
         assert session_pool_module._pool is None
 
-        release.set()
+        # Start the successor while the previous initializer is still parked.
+        monkeypatch.setattr(tools_module, "get_mcp_tools_by_server", real_get_mcp_tools_by_server)
+        try:
+            assert await asyncio.wait_for(cache_module.initialize_mcp_tools(), 5) == []
+            assert cache_module._cache_initialized is True
+        finally:
+            release.set()
         assert await asyncio.wait_for(stale, 1) == []
-        assert cache_module._cache_initialized is False
-
-        # The successor must initialize against a pool the stale claim never
-        # touched; poisoning it here previously raised StaleMCPBindingError and
-        # left the cache permanently uninitialized.
-        assert await asyncio.wait_for(cache_module.initialize_mcp_tools(), 5) == []
         assert cache_module._cache_initialized is True
 
         new_pool = session_pool_module.get_session_pool()

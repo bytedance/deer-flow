@@ -1487,6 +1487,57 @@ class TestClientMcpSelection:
             metadata = call.kwargs["config"]["metadata"]
             assert metadata["mcp_plugins"] == selection
 
+    def test_embedded_task_inherits_an_offered_deployment_source_during_personal_catalog_outage(self, mcp_client, monkeypatch, tmp_path):
+        from deerflow.capabilities.runtime import load_selection_catalog
+        from deerflow.mcp.user_config import user_mcp_config_path
+
+        owner = "fixture-owner"
+        selected = ["installation-A"]
+        monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+        monkeypatch.setattr("deerflow.config.paths._paths", None)
+        deployment = tmp_path / "extensions.json"
+        deployment.write_text('{"mcpServers":{"work":{"command":"unused","capability":{"id":"installation-A"}}}}', encoding="utf-8")
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(deployment))
+        personal = user_mcp_config_path(owner)
+        personal.parent.mkdir(parents=True)
+        personal.write_text('{"mcpServers": []}', encoding="utf-8")
+
+        async def find_inherited_tools():
+            catalog = load_selection_catalog(selected, owner, None, legacy_ids=True)
+            return catalog.selected_names(selected, owner, None, legacy_ids=True)
+
+        from deerflow.tools.builtins import task_tool
+
+        # Exercise the real delegation slot. A custom tool named "task"
+        # keeps its own calling convention and does not inherit this scope.
+        monkeypatch.setattr(task_tool, "coroutine", find_inherited_tools)
+        monkeypatch.setattr(task_tool, "func", None)
+        monkeypatch.setattr(task_tool, "args_schema", None)
+        mcp_client.load_config.return_value = AgentConfig(name="researcher", mcp_plugins=selected)
+        client = mcp_client.client
+        config = client._get_runnable_config("thread", subagent_enabled=True)
+        client._ensure_agent(config, context={"user_id": owner})
+
+        tools = {tool.name: tool for tool in mcp_client.create_agent.call_args.kwargs["tools"]}
+        assert "work_search" in tools
+        assert tools["task"].invoke({}) == ({"work"}, set())
+
+    def test_stream_storage_fallback_does_not_establish_an_mcp_owner(self, mcp_client, monkeypatch):
+        from types import SimpleNamespace
+
+        from deerflow.runtime import user_context
+
+        monkeypatch.setattr(user_context, "get_current_user", lambda: None)
+        mcp_client.load_config.return_value = AgentConfig(name="researcher", mcp_plugins=[])
+        list(mcp_client.client.stream("hello", thread_id="anonymous"))
+        context = mcp_client.graph.stream.call_args.kwargs["context"]
+        assert context["user_id"] == user_context.DEFAULT_USER_ID
+        assert user_context.resolve_runtime_owner(SimpleNamespace(context=context)) is None
+
+        list(mcp_client.client.stream("hello", thread_id="explicit", user_id=user_context.DEFAULT_USER_ID))
+        context = mcp_client.graph.stream.call_args.kwargs["context"]
+        assert user_context.resolve_runtime_owner(SimpleNamespace(context=context)) == user_context.DEFAULT_USER_ID
+
     def test_reuses_graph_when_mcp_selection_order_changes(self, mcp_client):
         agent_config = AgentConfig(name="researcher", mcp_plugins=["installation-A", "installation-B"])
         mcp_client.load_config.return_value = agent_config

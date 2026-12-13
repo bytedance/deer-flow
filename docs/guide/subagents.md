@@ -538,6 +538,157 @@ Native workers support per-subagent `thinking_enabled` and `reasoning_effort` th
 
 For example, independent read-only research can run concurrently when the wall-clock savings outweigh duplicated discovery and synthesis cost, while a repository refactor with shared files and sequential test feedback remains with the lead agent. When `max_concurrent_subagents` is `1`, parallel and multi-batch routing guidance is disabled; delegation remains available only for material specialist or context-isolation benefit.
 
+## MCP installations for delegated work
+
+Set `mcp_plugins` on a custom or managed subagent to select MCP installations
+independently of the lead. For built-ins use `subagents.agents.<name>`.
+
+```yaml
+subagents:
+  agents:
+    general-purpose:
+      mcp_plugins: []
+  custom_agents:
+    analyst:
+      description: Query the reporting service
+      system_prompt: Use the reporting tools to answer the question.
+      mcp_plugins: ["reports-installation-id"]
+```
+
+Replace the example ID with the stable installation ID in Capability Center.
+In YAML, a bare ID selects a unique installation from the deployment and
+the executing user's personal catalogs. Use `personal:<installation-id>` or
+`deployment:<installation-id>` to pin the source. A bare ID needs readable
+applicable catalogs to establish uniqueness. An exact installation ID takes
+precedence over the qualifier spelling. Use a separate source prefix before
+an ID that itself starts with `personal:` or `deployment:` to pin its source.
+IDs retain leading dollar signs and significant spaces. Managed API requests continue to use the installation
+ID and bind it to the selected catalog when saving.
+
+| Definition value | Effect |
+| --- | --- |
+| Omitted or `null` | Inherit the lead's selection, including an empty selection |
+| `[]` | Disable MCP for this subagent |
+| List of IDs | Select these installations even when the lead has none |
+
+An `agents` override also applies to custom and managed definitions. Omitting
+the override field keeps the definition. Setting it to `null` restores
+inheritance. The lead keeps its own tool selection. An empty lead selection
+skips MCP discovery. A finite selection set on the child limits discovery
+before duplicate tool names are resolved. Inheritance keeps the lead's tool
+name precedence, including when an unselected deployment tool wins a duplicate
+name. If the winning tool submits durable work and the task runtime is
+unavailable, an inheriting child omits the name. An explicit child selection
+can still use a same-named ordinary tool from a selected installation.
+Custom tools named `task` or `batch_task` retain their own calling conventions.
+Unavailable installations contribute no tools. A toolset with missing task tools does not hide tools from other
+selected installations. Finite children omit durable submit tools if the
+task runtime is unavailable. If a manual deployment edit conflicts with
+the startup task configuration, finite children can still discover unaffected
+deployment and personal tools. Changed deployment task connections require a
+restart to adopt the edited configuration. First discovery can reuse an active
+deployment task session when its startup settings and lifecycle still match.
+When two selected installations expose the same name, select only the intended
+installation to disambiguate it. A subagent with its own MCP
+selection can use tools from the selected installations. Inheritance also
+retains the existing thread-wide background task controls when the durable task
+runtime is available and the child tool policy allows them.
+
+Tool groups, exact `tools` names, `disallowed_tools`, host authorization,
+approvals and credential requirements still apply. The child uses the lead's
+admitted agent authority. Personal connections use the executing user's catalog.
+Discovery and calls recheck the current personal connection and any required
+administrator privileges before dispatch. Active discovery checks its catalog
+revision at HTTP and SSE request boundaries and before stdio initialization
+and each listing page. Cancelling assembly or losing a batch lease stops the
+SDK discovery and releases its cache claims after cleanup. Cancellation before
+an OAuth refresh is sent keeps the existing token chain available. A refresh
+already sent to the provider has a deadline and can finish saving its rotated
+token under the existing owner. DeerFlow retains an unsaved rotation for
+later calls and frees its state when the connection is removed or replaced.
+A deployment connection keeps its refresh chain across
+disabling, display edits, and client-secret changes that preserve the grant.
+Changing token request parameters such as `resource` requires a new access
+token. DeerFlow uses the latest refresh token for that grant, including
+when the rotation is still in memory and has yet to reach the database.
+Gateway configuration saves record removals and replacements so other workers
+can detect them even if they only see the later configuration. Workers also
+reconcile manual file edits when they observe them.
+When a Gateway save records a replacement OAuth grant, the replacement uses
+its configured refresh token even if cleanup of the previous stored row failed.
+If the process cannot retain another rotation, the refresh fails before
+sending a request. Deployment HTTP and SSE tool requests
+recheck admitted agent grants and per-user credential mappings at dispatch.
+If a deployment mapping changes during a run, start a new run to use the
+updated mapping. Gateway-owned deployment discovery also applies the
+effective operator connection policy before OAuth and tool discovery. A
+standalone harness call with explicitly supplied MCP configuration uses that
+configuration for its transport.
+Without a resolved owner, a mixed selection can still use its eligible deployment
+connections, including HTTP and SSE connections whose missing-credential
+policy permits their static headers. A durable toolset on a user-authenticated
+HTTP or SSE connection requires an identified owner for later status and
+cancellation calls. Durable MCP task records retain whether the submitter had
+a verified owner. A legacy record under the default storage bucket without
+verified ownership cannot acquire a per-user credential during recovery.
+Browser OAuth discovery is available only on the lead.
+
+Administrators can set `mcp_plugins` on `POST /api/subagents` and
+`PUT /api/subagents/{name}`. Omit the field on update to keep the saved
+selection. Invalid, duplicate, ambiguous, unknown, disabled and browser-only
+IDs return 422. Managed personal bindings are pinned to the saving user.
+Other users see only the deployment portion in the list response. A list containing only another user's bindings appears empty.
+A full replacement replaces the entire saved list, including hidden entries.
+
+### Rolling upgrades
+
+Batch submission records the catalog-resolved installations for a finite selection and
+whether each one belongs to the deployment or the submitter. Unknown, disabled
+and ambiguous IDs are omitted from the snapshot. An unreadable personal
+catalog can be omitted when the deployment selection already identifies its
+source. If the deployment catalog is unreadable, personal installations
+are temporarily unavailable because their runtime names may be reserved by
+a deployment installation. Ordinary tools remain available. Workers rediscover tools in
+the recorded catalog for the original owner under current policy. A deployment
+connection with durable MCP task settings must match the worker's startup
+configuration. If an operator edits those settings, a worker restarted with
+the new configuration can use the same recorded installation on recovery.
+Batches already persisted by older releases have no recorded catalog and retain the
+installation IDs recognized by those releases. Old snapshots do not record
+the source catalog of an explicit installation ID. Drain affected legacy
+batches before moving an installation between catalogs or reusing an ID.
+An inherited flat selection omits references whose source cannot be confirmed.
+If the personal catalog is unreadable, a child can retain a deployment source
+that its Lead already selected and was authorized to use, provided the current
+deployment catalog still resolves the same ID to the same installation.
+The batch keeps its recorded scope
+even if the unavailable catalog is readable again on recovery. If a
+historical reference resolves uniquely but its public ID is ambiguous, the
+snapshot retains the alias only if it identifies one installation even when
+shadowed entries are counted. Recovery checks the recorded catalog again. When approvals
+are enabled, a batch retains the
+originating run's approval mode, including the deployment default if the host
+has set no mode. The Gateway worker checks the current approval policy when
+the item receives execution capacity. Detached batch execution has no human
+approval prompt.
+
+A personal connection with a legacy runtime ID can still be inherited from
+the lead. A batch retains that revision-sensitive alias. Edits that change the
+runtime name remove the old binding from recovery. Use the stable Capability
+Center ID when setting a child definition explicitly.
+
+Inherited managed definitions keep the previous JSON shape. No database
+migration is required. Drain old workers and upgrade every Gateway, submitter
+and worker before resuming batch submission. Upgrade all readers
+before saving explicit managed bindings. Older File Store readers reject an
+explicit record and omit it from lists. Older SQL Store readers reject lists
+containing the new fields. Submit batches with scoped MCP or recorded approval
+policy after upgrading the workers. A worker on the previous release rejects
+a new snapshot that requires the updated worker before assembling tools.
+Older workers may mark an incompatible claim as failed, so drain them before
+resuming submission. Drain affected batches and restore inheritance on managed
+and YAML definitions before downgrading.
+
 ## Tool restrictions
 
 Subagent `tools` allowlists and `disallowed_tools` denylists apply to middleware-declared tools as well as inherited tools, even when global authorization is disabled. Denylists take precedence; an empty allowlist excludes all middleware declarations.

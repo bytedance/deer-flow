@@ -185,3 +185,49 @@ def test_managed_definitions_cache_serializes_concurrent_first_load(monkeypatch)
     assert all("planner" in names for names in results)
     assert store.signature_calls == 1
     assert store.list_calls == 1
+
+
+def test_mcp_bindings_round_trip_through_app_reload_without_mutating_builtins(tmp_path, monkeypatch):
+    from deerflow.config import app_config, extensions_config
+    from deerflow.config.app_config import get_app_config, reload_app_config
+    from deerflow.config.subagents_config import get_subagents_app_config
+
+    for module, names in (
+        (app_config, ("_app_config", "_app_config_path", "_app_config_mtime", "_app_config_signature", "_app_config_source", "_app_config_is_custom", "_app_config_extensions_source")),
+        (extensions_config, ("_extensions_config", "_extensions_config_path", "_extensions_config_mtime", "_extensions_config_signature", "_extensions_config_source")),
+    ):
+        for name in names:
+            if hasattr(module, name):
+                monkeypatch.setattr(module, name, getattr(module, name))
+    extensions = tmp_path / "extensions.json"
+    extensions.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    pinned = None
+
+    previous = get_subagents_app_config()
+    monkeypatch.setattr("deerflow.config.subagents_config._subagents_config", previous)
+    config_file = tmp_path / "config.yaml"
+    original = registry.BUILTIN_SUBAGENTS["general-purpose"]
+    monkeypatch.setenv("TEST_MCP_LITERAL_ID", "resolved-value")
+    for override, expected in [("", ["custom-id"]), ("mcp_plugins: null", None), ("mcp_plugins: []", []), ("mcp_plugins: [other]", ["other"])]:
+        config_file.write_text(
+            "sandbox: {use: 'deerflow.sandbox.local:LocalSandboxProvider'}\n"
+            "subagents:\n"
+            "  custom_agents:\n"
+            "    writer: {description: Write, system_prompt: Write, mcp_plugins: [custom-id]}\n"
+            "  agents:\n"
+            "    general-purpose: {mcp_plugins: ['$TEST_MCP_LITERAL_ID']}\n"
+            f"    writer: {{max_turns: 12, {override}}}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        app = reload_app_config(str(config_file)) if pinned is None else get_app_config()
+        if pinned is None:
+            pinned = app
+        assert registry.get_subagent_config("writer", app_config=pinned).mcp_plugins == ["custom-id"]
+        for source in (app, get_subagents_app_config()):
+            assert registry.get_subagent_config("general-purpose", app_config=source).mcp_plugins == ["$TEST_MCP_LITERAL_ID"]
+            assert registry.get_subagent_config("writer", app_config=source).mcp_plugins == expected
+        assert original.mcp_plugins is None

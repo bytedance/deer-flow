@@ -8,7 +8,7 @@ import time
 import uuid
 from contextvars import ContextVar
 from dataclasses import replace
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
@@ -31,7 +31,7 @@ from deerflow.mcp_scope import (
     runtime_thread_incarnation,
 )
 from deerflow.models.selection import authorize_selected_model
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import resolve_runtime_owner, resolve_runtime_user_id
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE, is_host_bash_allowed
 from deerflow.sandbox.skill_view import SharedThreadSkillViewSnapshot, resolve_shared_thread_skill_view_snapshot
 from deerflow.subagents import SubagentExecutor, get_available_subagent_names, get_subagent_config
@@ -662,6 +662,7 @@ def bind_task_tool(
     if original_coroutine is None:  # pragma: no cover - task_tool is async by contract
         raise RuntimeError("task tool has no async implementation")
 
+    @wraps(original_coroutine)
     async def bound_coroutine(**kwargs):
         capacity_token = _explicit_execution_capacity.set(execution_capacity)
         config_token = _explicit_app_config.set(app_config)
@@ -1205,22 +1206,39 @@ async def task_tool(
     # current-run uploads below, so historical upload discovery is safe when
     # that state channel is present. Non-standard callers without the channel
     # remain fail-closed instead of misclassifying current uploads as history.
+    mcp_owner = resolve_runtime_owner(runtime)
     available_tools_kwargs = {
         "model_name": effective_model,
         "groups": parent_tool_groups,
         "subagent_enabled": False,
         "include_upload_tool": upload_state_available,
-        "mcp_user_id": user_id,
+        "mcp_user_id": mcp_owner or "",
     }
-    if metadata.get("mcp_plugins") is not None:
-        available_tools_kwargs["mcp_plugins"] = metadata["mcp_plugins"]
+    selected = config.effective_mcp_plugins(metadata)
+    if selected is not None:
+        available_tools_kwargs["subagent_mcp_legacy_ids"] = config.mcp_plugins is None
+        available_tools_kwargs["subagent_mcp_explicit"] = config.mcp_plugins is not None
+        if selected and config.mcp_plugins is None:
+            available_tools_kwargs["mcp_preserve_inherited_names"] = True
+        available_tools_kwargs["mcp_plugins"] = selected
+    if config.mcp_personal_owners is not None:
+        available_tools_kwargs["mcp_personal_owners"] = config.mcp_personal_owners
     if resolved_app_config is not None:
         available_tools_kwargs["app_config"] = resolved_app_config
     # Assemble off-loop: tool assembly may block on MCP cache initialization,
     # which must not stall the calling event loop (issue #5172).
     if run_extensions is not None:
         available_tools_kwargs["extensions"] = run_extensions
-    tools = await run_assembly(get_available_tools, **available_tools_kwargs)
+    from deerflow.mcp.cache import McpDiscoveryChanged
+
+    try:
+        tools = await run_assembly(get_available_tools, **available_tools_kwargs)
+    except McpDiscoveryChanged:
+        return result_command(
+            tool_call_id=tool_call_id,
+            status="failed",
+            error="MCP installations changed during tool discovery. Retry this task.",
+        )
 
     # Create executor
     from deerflow.mcp.agent_auth import runtime_agent_authority
@@ -1253,10 +1271,21 @@ async def task_tool(
         # system-channel authority over framework instructions.
         "acceptance_criteria": acceptance_criteria,
     }
+    if mcp_owner is None:
+        executor_kwargs["mcp_owner_verified"] = False
     explicit_capacity = _explicit_execution_capacity.get()
     approval_runtime = parent_context.get("__tool_approval_runtime")
     if approval_runtime is not None:
         executor_kwargs["approval_runtime"] = approval_runtime.child()
+    elif "tool_approval_mode" in parent_context:
+        from deerflow.approvals.policy import resolve_mode
+
+        policy = (resolved_app_config or await run_assembly(get_app_config)).hitl_approval
+        if policy.enabled:
+            try:
+                executor_kwargs["tool_approval_mode"] = resolve_mode(policy, parent_context)
+            except ValueError as exc:
+                return result_command(tool_call_id=tool_call_id, status="failed", error=str(exc))
     # Carry the host-captured lifecycle, including legacy None, without
     # inventing a legacy scope for missing context or re-reading thread state.
     if THREAD_INCARNATION_CONTEXT_KEY in parent_context:

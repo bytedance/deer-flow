@@ -20,9 +20,10 @@ def build_mcp_tool_interceptors(
     extensions_config: ExtensionsConfig,
     *,
     oauth_builder: Any = build_oauth_tool_interceptor,
-    user_auth_builder: Any = build_user_scoped_auth_interceptor,
+    user_auth_builder: Any = None,
     context_headers_builder: Any = build_context_headers_interceptor,
     connection_scope: Literal["deployment", "personal"] = "deployment",
+    verify_deployment_user_auth: bool = False,
     resolver: Any = resolve_variable,
     target_logger: logging.Logger = logger,
 ) -> list[Any]:
@@ -39,7 +40,7 @@ def build_mcp_tool_interceptors(
     # After OAuth so a server declaring both gets the per-user credential:
     # interceptors wrap outermost-first, so the later-registered user-scoped
     # override runs closer to the transport and wins the final header value.
-    user_auth_interceptor = user_auth_builder(extensions_config)
+    user_auth_interceptor = build_user_scoped_auth_interceptor(extensions_config, verify_deployment=verify_deployment_user_auth) if user_auth_builder is None else user_auth_builder(extensions_config)
     if user_auth_interceptor is not None:
         interceptors.append(user_auth_interceptor)
 

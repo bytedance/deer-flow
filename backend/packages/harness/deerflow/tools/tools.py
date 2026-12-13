@@ -2,6 +2,7 @@ import copy
 import itertools
 import logging
 import threading
+from functools import wraps
 
 from langchain.tools import BaseTool
 from langchain_core.language_models import BaseChatModel
@@ -160,6 +161,42 @@ def _write_file_budget_note(max_tokens: int | None) -> str | None:
     )
 
 
+def bind_inherited_deployment_mcp(tools: list[BaseTool], owner: str, eligible: dict[str, str]) -> list[BaseTool]:
+    """Bind the deployment sources actually present on this Lead tool surface."""
+    from deerflow.capabilities.runtime import inherited_deployment_scope
+
+    offered = {source["server_name"] for tool in tools if (source := get_mcp_source(tool))}
+    known = {key: server for key, server in eligible.items() if server in offered}
+    if not known:
+        return tools
+
+    from deerflow.tools.builtins.batch_task_tool import batch_task
+
+    native = {task_tool.name: task_tool.coroutine, batch_task.name: batch_task.coroutine}
+
+    def bind(tool: BaseTool) -> BaseTool:
+        # Configured tools may shadow a builtin. Runtime-bound copies keep
+        # the native coroutine in __wrapped__ even after schema selection.
+        original = native.get(tool.name)
+        if original is None:
+            return tool
+        coroutine = getattr(tool, "coroutine", None)
+        if coroutine is not original and getattr(coroutine, "__wrapped__", None) is not original:
+            return tool
+
+        @wraps(coroutine)
+        async def invoke(**kwargs):
+            token = inherited_deployment_scope.set((owner, known))
+            try:
+                return await coroutine(**kwargs)
+            finally:
+                inherited_deployment_scope.reset(token)
+
+        return tool.model_copy(update={"coroutine": invoke, "func": make_sync_tool_wrapper(invoke, tool.name)})
+
+    return [bind(tool) for tool in tools]
+
+
 def get_available_tools(
     groups: list[str] | None = None,
     include_mcp: bool = True,
@@ -174,8 +211,14 @@ def get_available_tools(
     extensions=None,
     chat_model: BaseChatModel | None = None,
     mcp_browser_user: str | None = None,
+    subagent_mcp_legacy_ids: bool | None = None,
+    subagent_mcp_explicit: bool = False,
+    mcp_preserve_inherited_names: bool = False,
+    mcp_personal_owners: dict[str, str] | None = None,
+    mcp_scoped_snapshot: bool = False,
     mcp_user_id: str | None = None,
     mcp_discovery_status: dict[str, bool] | None = None,
+    inherited_mcp_deployment: dict[str, str] | None = None,
     include_computer_tools: bool = False,
 ) -> list[BaseTool]:
     """Get all available tools from config.
@@ -249,7 +292,9 @@ def get_available_tools(
         from deerflow.tools.scheduled_tasks import schedule_task, stop_scheduled_task
 
         builtin_tools.append(schedule_task if scheduler_capability.mode == "interactive" else stop_scheduled_task)
-    if is_mcp_task_runtime_available():
+    # These controls act on the entire thread, so a finite child selection
+    # cannot expose them without extending beyond its selected installations.
+    if not subagent_mcp_explicit and is_mcp_task_runtime_available():
         builtin_tools.extend((list_background_tasks, cancel_background_task))
     if include_upload_tool:
         builtin_tools.append(list_uploaded_files)
@@ -292,7 +337,33 @@ def get_available_tools(
     # made through the Gateway API (which runs in a separate process) are immediately
     # reflected when loading MCP tools.
     mcp_tools = []
-    if include_mcp:
+    if include_mcp and (mcp_user_id == "" or (mcp_plugins is not None and (not mcp_plugins or subagent_mcp_legacy_ids is not None))):
+        from deerflow.mcp.cache import McpDiscoveryChanged
+        from deerflow.mcp.user_tools import get_selected_mcp_tools
+        from deerflow.runtime.user_context import resolve_runtime_owner
+        from deerflow.utils.assembly_io import check_assembly_cancelled
+
+        owner = (mcp_user_id or None) if mcp_user_id is not None else resolve_runtime_owner(None)
+        legacy_ids = subagent_mcp_legacy_ids is not False
+        for attempt in range(2):
+            check_assembly_cancelled()
+            try:
+                mcp_tools = get_selected_mcp_tools(
+                    mcp_plugins,
+                    owner,
+                    mcp_personal_owners,
+                    legacy_ids=legacy_ids,
+                    scoped_snapshot=mcp_scoped_snapshot,
+                    preserve_inherited_names=mcp_preserve_inherited_names,
+                )
+                break
+            except McpDiscoveryChanged:
+                if attempt:
+                    raise
+            except Exception as exc:
+                logger.warning("Could not assemble selected subagent MCP tools (%s)", type(exc).__name__)
+                break
+    elif include_mcp:
         try:
             from deerflow.config.extensions_config import ExtensionsConfig
             from deerflow.mcp.cache import get_cached_mcp_tools, refresh_mcp_cache_if_active
@@ -342,7 +413,7 @@ def get_available_tools(
                 from deerflow.mcp.user_tools import get_user_mcp_tools
 
                 try:
-                    personal_tools, personal_config = get_user_mcp_tools()
+                    personal_tools, personal_config = get_user_mcp_tools(mcp_user_id)
                 except Exception as exc:
                     # Invalid personal credentials must neither be logged nor
                     # bypass explicit selection of the platform tools.
@@ -385,6 +456,14 @@ def get_available_tools(
 
                     selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
                     mcp_tools.extend(make_sync_tool_wrapper(get_browser_mcp_tools, "browser MCP discovery")(extensions_config, mcp_browser_user, selected))
+                if inherited_mcp_deployment is not None and mcp_plugins:
+                    from deerflow.capabilities.runtime import installation_id, selected_mcp_server_names
+
+                    available = selected_mcp_server_names(mcp_plugins, extensions_config)
+                    for name in available:
+                        server = extensions_config.mcp_servers[name]
+                        if not server.uses_browser_oauth:
+                            inherited_mcp_deployment[installation_id(name, server.model_dump())] = name
                 extensions_config = extensions_config.model_copy(update={"mcp_servers": {**extensions_config.mcp_servers, **personal_config.mcp_servers}})
                 if mcp_plugins is not None:
                     from deerflow.capabilities.runtime import filter_mcp_plugins

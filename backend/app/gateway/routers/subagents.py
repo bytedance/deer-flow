@@ -8,9 +8,12 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError
 
+from app.gateway import deps
 from app.gateway.deps import is_admin_user, require_admin_user
 from app.gateway.persistent_writes import run_drained_write
+from deerflow.capabilities.runtime import McpCatalog
 from deerflow.config.app_config import get_app_config
+from deerflow.config.subagents_config import McpSelection
 from deerflow.persistence.managed_subagents import (
     ManagedSubagentDefinition,
     ManagedSubagentExistsError,
@@ -32,6 +35,7 @@ class SubagentResponse(BaseModel):
     description: str
     system_prompt: str | None = None
     tools: list[str] | None = None
+    mcp_plugins: McpSelection = None
     disallowed_tools: list[str] | None = None
     skills: list[str] | None = None
     model: str = "inherit"
@@ -56,6 +60,7 @@ class ManagedSubagentCreateRequest(BaseModel):
     description: str = Field(min_length=1)
     system_prompt: str = Field(min_length=1)
     tools: list[str] | None = None
+    mcp_plugins: McpSelection = None
     disallowed_tools: list[str] | None = None
     skills: list[str] | None = None
     model: str = "inherit"
@@ -71,6 +76,7 @@ class ManagedSubagentUpdateRequest(BaseModel):
     description: str | None = Field(default=None, min_length=1)
     system_prompt: str | None = Field(default=None, min_length=1)
     tools: list[str] | None = None
+    mcp_plugins: McpSelection = None
     disallowed_tools: list[str] | None = None
     skills: list[str] | None = None
     model: str | None = None
@@ -79,6 +85,33 @@ class ManagedSubagentUpdateRequest(BaseModel):
     max_turns: int | None = Field(default=None, ge=1)
     timeout_seconds: int | None = Field(default=None, ge=1)
     enabled: bool | None = None
+
+
+async def _request_owner(request: Request) -> str | None:
+    user = getattr(request.state, "user", None)
+    if user is None:
+        user = await deps.get_current_user_from_request(request)
+    user_id = getattr(user, "id", None)
+    return str(user_id) if user_id else None
+
+
+def _binding_owners(selection: list[str] | None, owner: str | None) -> dict[str, str]:
+    if not selection:
+        return {}
+    try:
+        catalog = McpCatalog.load(owner)
+    except Exception:
+        raise HTTPException(503, "MCP catalog unavailable") from None
+    if any(key not in catalog.installations for key in selection):
+        raise HTTPException(422, "Select unique, enabled MCP installations available to subagents")
+    return {key: owner for key in selection if owner and catalog.installations[key][0] == "personal"}
+
+
+def _managed_fields(definition: ManagedSubagentDefinition, owner: str | None) -> dict[str, Any]:
+    fields = definition.model_dump(exclude={"system_prompt", "mcp_personal_owners"})
+    if definition.mcp_plugins is not None:
+        fields["mcp_plugins"] = [key for key in definition.mcp_plugins if key not in definition.mcp_personal_owners or definition.mcp_personal_owners[key] == owner]
+    return fields
 
 
 def _validate_model(model: str, app_config) -> None:
@@ -100,16 +133,16 @@ def _explicit_overrides(name: str, app_config) -> dict[str, Any]:
     if override is None:
         return {}
     result: dict[str, Any] = {}
-    for field in ("timeout_seconds", "max_turns", "model", "thinking_enabled", "reasoning_effort", "skills"):
+    for field in ("timeout_seconds", "max_turns", "model", "thinking_enabled", "reasoning_effort", "skills", "mcp_plugins"):
         if field not in override.model_fields_set:
             continue
         value = getattr(override, field)
-        if value is not None:
+        if value is not None or field == "mcp_plugins":
             result[field] = value
     return result
 
 
-def _catalog(include_system_prompt: bool) -> SubagentsListResponse:
+def _catalog(include_system_prompt: bool, owner: str | None = None) -> SubagentsListResponse:
     app_config = get_app_config()
     config_names = set(app_config.subagents.custom_agents)
     reserved_names = set(BUILTIN_SUBAGENTS) | config_names
@@ -122,6 +155,7 @@ def _catalog(include_system_prompt: bool) -> SubagentsListResponse:
                 description=definition.description,
                 system_prompt=definition.system_prompt if include_system_prompt else None,
                 tools=definition.tools,
+                mcp_plugins=definition.mcp_plugins,
                 disallowed_tools=definition.disallowed_tools,
                 skills=definition.skills,
                 model=definition.model,
@@ -141,6 +175,7 @@ def _catalog(include_system_prompt: bool) -> SubagentsListResponse:
                 description=definition.description,
                 system_prompt=definition.system_prompt if include_system_prompt else None,
                 tools=definition.tools,
+                mcp_plugins=definition.mcp_plugins,
                 disallowed_tools=definition.disallowed_tools,
                 skills=definition.skills,
                 model=definition.model,
@@ -158,7 +193,7 @@ def _catalog(include_system_prompt: bool) -> SubagentsListResponse:
     for definition in store.list():
         items.append(
             SubagentResponse(
-                **definition.model_dump(exclude={"system_prompt"}),
+                **_managed_fields(definition, owner),
                 system_prompt=definition.system_prompt if include_system_prompt else None,
                 source="managed",
                 editable=True,
@@ -175,28 +210,30 @@ def _catalog(include_system_prompt: bool) -> SubagentsListResponse:
 async def list_subagents(request: Request) -> SubagentsListResponse:
     """List the runtime catalog; prompts remain visible only to admins."""
     include_system_prompt = await is_admin_user(request)
-    return await asyncio.to_thread(_catalog, include_system_prompt)
+    return await asyncio.to_thread(_catalog, include_system_prompt, await _request_owner(request))
 
 
 @router.post("", response_model=SubagentResponse, status_code=201, summary="Create Managed Subagent")
 async def create_managed_subagent(request: Request, body: ManagedSubagentCreateRequest) -> SubagentResponse:
     await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL, pat_scope="subagents:write")
     _validate_path_name(body.name, for_creation=True)
+    owner = await _request_owner(request)
     try:
-        definition = ManagedSubagentDefinition(**body.model_dump(exclude_none=True))
+        owners = await asyncio.to_thread(_binding_owners, body.mcp_plugins, owner)
+        definition = ManagedSubagentDefinition(**body.model_dump(exclude_none=True), mcp_personal_owners=owners)
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
     app_config = await asyncio.to_thread(get_app_config)
     _validate_model(definition.model, app_config)
     if definition.name in BUILTIN_SUBAGENTS or definition.name in app_config.subagents.custom_agents:
         raise HTTPException(status_code=409, detail=f"Subagent name '{definition.name}' is reserved by a built-in or config.yaml definition.")
-    store = get_managed_subagent_store(app_config)
+    store = await asyncio.to_thread(get_managed_subagent_store, app_config)
     try:
         await run_drained_write("Create managed subagent", store.create, (ManagedSubagentExistsError,), definition)
     except ManagedSubagentExistsError:
         raise HTTPException(status_code=409, detail=f"Managed subagent '{definition.name}' already exists")
     return SubagentResponse(
-        **definition.model_dump(exclude={"system_prompt"}),
+        **_managed_fields(definition, owner),
         system_prompt=definition.system_prompt,
         source="managed",
         editable=True,
@@ -209,29 +246,32 @@ async def update_managed_subagent(name: str, request: Request, body: ManagedSuba
     await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL, pat_scope="subagents:write")
     name = _validate_path_name(name)
     app_config = await asyncio.to_thread(get_app_config)
-    store = get_managed_subagent_store(app_config)
-    try:
-        existing = await asyncio.to_thread(store.get, name)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail=f"Managed subagent '{name}' not found")
+    store = await asyncio.to_thread(get_managed_subagent_store, app_config)
+    owner = await _request_owner(request)
     changes = body.model_dump(exclude_unset=True)
-    updated = existing.model_copy(update=changes)
-    # model_copy does not re-run validation, so round-trip through the model.
+
+    def apply_changes(existing: ManagedSubagentDefinition) -> ManagedSubagentDefinition:
+        try:
+            updated = ManagedSubagentDefinition.model_validate({**existing.model_dump(), **changes})
+        except ValidationError:
+            raise HTTPException(422, "Invalid managed subagent definition") from None
+        _validate_model(updated.model, app_config)
+        return updated
+
     try:
-        updated = ManagedSubagentDefinition.model_validate(updated.model_dump())
-    except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=exc.errors()) from exc
-    _validate_model(updated.model, app_config)
-    try:
-        await run_drained_write("Update managed subagent", store.update, (FileNotFoundError,), updated)
+        if "mcp_plugins" in changes:
+            try:
+                changes["mcp_personal_owners"] = await asyncio.to_thread(_binding_owners, body.mcp_plugins, owner)
+            except HTTPException:
+                # Preserve 404 if the definition disappeared before validation.
+                await asyncio.to_thread(store.get, name)
+                raise
+        updated = await run_drained_write("Update managed subagent", store.update_with, (FileNotFoundError, HTTPException), name, apply_changes)
     except FileNotFoundError:
-        # The definition may be deleted by another administrator after the
-        # read above. Preserve the endpoint's not-found contract instead of
-        # leaking that race as a 500.
-        raise HTTPException(status_code=404, detail=f"Managed subagent '{name}' not found")
+        raise HTTPException(status_code=404, detail=f"Managed subagent '{name}' not found") from None
     conflict = updated.name in BUILTIN_SUBAGENTS or updated.name in app_config.subagents.custom_agents
     return SubagentResponse(
-        **updated.model_dump(exclude={"system_prompt"}),
+        **_managed_fields(updated, owner),
         system_prompt=updated.system_prompt,
         source="managed",
         editable=True,
@@ -245,6 +285,6 @@ async def delete_managed_subagent(name: str, request: Request) -> None:
     await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL, pat_scope="subagents:write")
     name = _validate_path_name(name)
     app_config = await asyncio.to_thread(get_app_config)
-    store = get_managed_subagent_store(app_config)
+    store = await asyncio.to_thread(get_managed_subagent_store, app_config)
     if not await run_drained_write("Delete managed subagent", store.delete, (), name):
         raise HTTPException(status_code=404, detail=f"Managed subagent '{name}' not found")

@@ -1009,6 +1009,9 @@ class SubagentExecutor:
         agent_mcp_authority: Any | None = None,
         principal_resolver: Callable[[], Awaitable[Principal]] | None = None,
         parent_sandbox_skills: tuple[str, ...] | None = None,
+        tool_approval_mode: str | None = None,
+        reload_approval_policy: bool = False,
+        mcp_owner_verified: bool = True,
     ):
         """Initialize the executor.
 
@@ -1031,6 +1034,8 @@ class SubagentExecutor:
             trace_id: Trace ID from parent for distributed tracing.
             user_id: User ID captured from the parent tool's runtime context.
                 When None, the tracing layer falls back to DEFAULT_USER_ID.
+            mcp_owner_verified: Whether the child has a real owner for MCP
+                credentials. The user ID still identifies its storage bucket.
             user_role: Authenticated user's role, propagated so GuardrailMiddleware
                 on the subagent can apply role-aware policy to delegated calls.
             oauth_provider: External identity provider, when authenticated via SSO.
@@ -1102,6 +1107,7 @@ class SubagentExecutor:
         # Guardrail attribution propagated from the parent runtime context.
         self.user_role = user_role
         self._principal_resolver = principal_resolver
+        self._mcp_owner_verified = mcp_owner_verified
         self.oauth_provider = oauth_provider
         self.oauth_id = oauth_id
         self.run_id = run_id
@@ -1132,6 +1138,8 @@ class SubagentExecutor:
         self.loop_detection_recorder = loop_detection_recorder
         self.tool_promotion_recorder = tool_promotion_recorder
         self.tool_progress_recorder = tool_progress_recorder
+        self.tool_approval_mode = tool_approval_mode
+        self._reload_approval_policy = reload_approval_policy
         self.approval_runtime = approval_runtime
 
         self._base_tools = _filter_tools(
@@ -1851,6 +1859,31 @@ class SubagentExecutor:
                         except Exception as exc:
                             result.try_set_terminal(SubagentStatus.FAILED, error=str(exc))
                             return result
+                    if self._reload_approval_policy:
+                        from deerflow.approvals.policy import resolve_mode
+
+                        try:
+                            current = await run_assembly(get_app_config, use_runtime_override=False)
+                            policy = current.hitl_approval
+                        except Exception as exc:
+                            logger.warning("Batch approval policy lookup failed (%s)", type(exc).__name__)
+                            result.try_set_terminal(SubagentStatus.FAILED, error="Tool approval policy is unavailable")
+                            return result
+                        context = {"tool_approval_mode": self.tool_approval_mode} if self.tool_approval_mode is not None else {}
+                        try:
+                            self.tool_approval_mode = resolve_mode(policy, context) if policy.enabled else None
+                        except ValueError as exc:
+                            result.try_set_terminal(SubagentStatus.FAILED, error=str(exc))
+                            return result
+                        self._resolved_app_config = self._get_resolved_app_config().model_copy(update={"hitl_approval": policy})
+                    from deerflow.subagents.batch_lease import batch_item_admission
+                    from deerflow.utils.assembly_io import check_assembly_cancelled
+
+                    admit_batch_item = batch_item_admission.get()
+                    if admit_batch_item is not None and not await admit_batch_item():
+                        result.try_set_terminal(SubagentStatus.CANCELLED, error="Batch execution lease was lost before admission")
+                        return result
+                    check_assembly_cancelled()
                     with result._state_lock:
                         if result.status.is_terminal:
                             return result
@@ -2058,6 +2091,10 @@ class SubagentExecutor:
             # audit). user_id reuses the resolved tracing id; on every
             # authenticated/IM path this equals the parent context value.
             context["user_id"] = self.user_id
+            if not self._mcp_owner_verified:
+                from deerflow.runtime.user_context import EMBEDDED_STORAGE_FALLBACK_KEY
+
+                context[EMBEDDED_STORAGE_FALLBACK_KEY] = True
             if self.agent_mcp_authority is not None:
                 from deerflow.runtime.context_keys import AGENT_AUTH_CONTEXT_KEY
 
@@ -2083,6 +2120,8 @@ class SubagentExecutor:
             if self.approval_runtime is not None:
                 context["__tool_approval_runtime"] = self.approval_runtime
                 context["tool_approval_mode"] = self.approval_runtime.mode
+            elif self.tool_approval_mode is not None:
+                context["tool_approval_mode"] = self.tool_approval_mode
             context[_SANDBOX_LEASE_OWNER_CONTEXT_KEY] = sandbox_lease_owner_id
             context[_SANDBOX_COMMAND_SCOPE_CONTEXT_KEY] = sandbox_lease_owner_id
             execution_context = context

@@ -163,6 +163,50 @@ def test_equivalent_interceptor_spellings_do_not_invalidate_task_runtime_snapsho
         set_mcp_task_config_snapshot(None)
 
 
+@pytest.mark.parametrize("with_refresh_grant", [False, True])
+def test_live_task_caller_can_start_with_an_invalid_mcp_ledger(with_refresh_grant):
+    from deerflow.mcp.task_tool_caller import McpTaskToolCaller
+
+    servers = {}
+    if with_refresh_grant:
+        servers["reports"] = {
+            "type": "http",
+            "url": "https://reports.test/mcp",
+            "oauth": {"grant_type": "refresh_token", "token_url": "https://issuer.test/token", "refresh_token": "fixture-seed"},
+        }
+    config = ExtensionsConfig.model_validate({"mcpServers": servers, "mcpLifecycle": {"version": 0, "servers": {}}})
+    assert McpTaskToolCaller(config, live_deployment=True) is not None
+
+
+def test_frozen_task_oauth_rejects_a_replacement_generation():
+    from deerflow.mcp.tasks.runtime import frozen_task_server_conflicts, get_mcp_task_oauth_token_manager
+
+    reports = {
+        "type": "http",
+        "url": "https://reports.test/mcp",
+        "task_toolsets": _TASK_TOOLSETS,
+        "oauth": {"grant_type": "refresh_token", "token_url": "https://issuer.test/token", "refresh_token": "fixture-seed"},
+    }
+    servers = {"reports": reports, "search": {"command": "fixture"}}
+
+    def configuration(generation):
+        return ExtensionsConfig.model_validate({"mcpServers": servers, "mcpLifecycle": {"version": 1, "servers": {"reports": generation}}})
+
+    startup = configuration("1" * 32)
+    current = configuration("2" * 32)
+    set_mcp_task_config_snapshot(startup)
+    try:
+        _, unavailable = frozen_task_server_conflicts(current)
+        assert unavailable == {"reports"}
+        with pytest.raises(McpTaskConfigurationError, match="reports.*restart"):
+            validate_mcp_task_config_snapshot(current)
+        with pytest.raises(McpTaskConfigurationError, match="reports.*restart"):
+            get_mcp_task_oauth_token_manager(current, selected=["reports"], live_deployment=True)
+        get_mcp_task_oauth_token_manager(current, selected=["search"], live_deployment=True)
+    finally:
+        set_mcp_task_config_snapshot(None)
+
+
 def test_transport_alias_does_not_invalidate_task_runtime_snapshot() -> None:
     startup = ExtensionsConfig.model_validate({"mcpServers": {"reports": {"type": "stdio", "command": "reports-mcp", "task_toolsets": _TASK_TOOLSETS}}})
     current = ExtensionsConfig.model_validate({"mcpServers": {"reports": {"transport": "stdio", "command": "reports-mcp", "task_toolsets": _TASK_TOOLSETS}}})

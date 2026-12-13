@@ -592,9 +592,10 @@ class TestRegistryListSubagents:
             assert cfg.timeout_seconds == 123, f"{cfg.name} has wrong timeout"
             assert cfg.max_turns == 77, f"{cfg.name} has wrong max_turns"
 
-    def test_per_agent_overrides_reflected_in_list(self):
+    def test_per_agent_overrides_reflected_in_list(self, monkeypatch):
         from deerflow.subagents.registry import list_subagents
 
+        monkeypatch.setattr("deerflow.subagents.registry._managed_definitions", lambda **_kwargs: ())
         load_subagents_config_from_dict(
             {
                 "timeout_seconds": 900,

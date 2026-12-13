@@ -6,7 +6,7 @@ import asyncio
 import logging
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Literal
@@ -15,12 +15,13 @@ from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.paths import get_paths
 from deerflow.constants import MCP_TMP_SUBDIR
 from deerflow.mcp.agent_auth import McpAgentAuthorizationError, bind_task_agent_authority, validate_task_agent_reference
-from deerflow.mcp.client import build_server_params
+from deerflow.mcp.client import build_server_params, deployment_transport_verifier, guard_mcp_http_connection, guard_personal_http_connection, mcp_http_request_scope
 from deerflow.mcp.context_headers import build_context_headers_interceptor
 from deerflow.mcp.headers import apply_header_overrides
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors
-from deerflow.mcp.oauth import OAuthTokenManager, build_oauth_tool_interceptor
-from deerflow.mcp.personal_access import require_personal_mcp_access
+from deerflow.mcp.lifecycle import InvalidMcpLifecycle, refresh_grant_tokens
+from deerflow.mcp.oauth import OAuthTokenManager, guarded_oauth_header
+from deerflow.mcp.personal_access import require_current_personal_connection, require_personal_mcp_access
 from deerflow.mcp.session_pool import (
     MCPPoolDomain,
     MCPSessionPool,
@@ -78,8 +79,16 @@ class McpTaskToolCaller:
         *,
         oauth_token_manager: OAuthTokenManager | None = None,
         connection_scope: Literal["deployment", "personal"] = "deployment",
+        live_deployment: bool = False,
     ) -> None:
         self._extensions_config = extensions_config
+        self._live_deployment = live_deployment
+        try:
+            self._deployment_generations = refresh_grant_tokens(extensions_config) if live_deployment and connection_scope == "deployment" else {}
+        except InvalidMcpLifecycle:
+            # Keep the Gateway available to repair the configuration. Refresh
+            # grants without a startup generation cannot be used by this caller.
+            self._deployment_generations = None
         self._personal_callers: OrderedDict[str, tuple[PersonalMcpConfigSnapshot, McpTaskToolCaller | None]] = OrderedDict()
         self._personal_callers_lock = threading.Lock()
         self._oauth_token_manager = oauth_token_manager or get_mcp_task_oauth_token_manager(extensions_config)
@@ -89,10 +98,10 @@ class McpTaskToolCaller:
         self._submit_interceptors = build_mcp_tool_interceptors(
             extensions_config,
             connection_scope=connection_scope,
-            oauth_builder=lambda config: build_oauth_tool_interceptor(
-                config,
-                token_manager=self._oauth_token_manager,
-            ),
+            verify_deployment_user_auth=connection_scope == "deployment" and live_deployment,
+            # _call_configured_tool obtains the initial OAuth header, using
+            # the same policy for initialization and the subsequent operation.
+            oauth_builder=lambda _config: None,
             context_headers_builder=lambda _config: context_headers_interceptor,
         )
         # Submitting a durable task is awaited inline inside the Agent's tool
@@ -121,6 +130,7 @@ class McpTaskToolCaller:
         request_scoped_headers: bool = False,
         connection_scope: Literal["deployment", "personal"] = "deployment",
         agent_auth: dict[str, Any] | None = None,
+        owner_verified: bool | None = None,
     ) -> Any:
         """Call a raw MCP tool.
 
@@ -150,6 +160,7 @@ class McpTaskToolCaller:
                     thread_incarnation=thread_incarnation,
                     request_scoped_headers=request_scoped_headers,
                     connection_scope=connection_scope,
+                    owner_verified=owner_verified,
                 )
         except McpAgentAuthorizationError as exc:
             raise McpTaskConnectionUnavailableError(str(exc)) from None
@@ -169,7 +180,7 @@ class McpTaskToolCaller:
             if caller is None:
                 # A personal name can equal a deployment name. Never consult
                 # the deployment OAuth state or startup snapshot for this path.
-                caller = McpTaskToolCaller(snapshot.config, oauth_token_manager=OAuthTokenManager.from_extensions_config(snapshot.config, owner_user_id=user_id), connection_scope="personal")
+                caller = McpTaskToolCaller(snapshot.config, oauth_token_manager=OAuthTokenManager.from_extensions_config(snapshot.config, owner_user_id=user_id, retain_rotations=True), connection_scope="personal")
                 self._personal_callers[user_id] = (snapshot, caller)
             return caller
 
@@ -184,14 +195,31 @@ class McpTaskToolCaller:
         thread_incarnation: str | None,
         request_scoped_headers: bool,
         connection_scope: MCPPoolDomain,
+        owner_verified: bool | None,
     ) -> Any:
         is_background_call = not request_scoped_headers
         interceptors = self._interceptors if is_background_call else self._submit_interceptors
         server_config = self._extensions_config.get_enabled_mcp_servers().get(server_name)
         if server_config is None:
             raise McpTaskConnectionUnavailableError(f"MCP task server {server_name!r} is missing or disabled in the startup configuration")
+        user_auth = server_config.user_auth
+        if is_background_call and user_auth is not None and user_auth.enabled:
+            from deerflow.runtime.user_context import DEFAULT_USER_ID
+
+            verified = owner_verified is True or (owner_verified is None and user_id != DEFAULT_USER_ID)
+            if not verified:
+                raise McpTaskConnectionUnavailableError("This background MCP tool requires an identified owner")
         connection = build_server_params(server_name, server_config)
         transport = connection.get("transport", "stdio")
+
+        async def verify_personal_connection() -> None:
+            await require_current_personal_connection(user_id, server_name)
+
+        async def verify_personal_call() -> bool:
+            await verify_personal_connection()
+            return True
+
+        verify_call = verify_personal_call if connection_scope == "personal" else None
         scope_key = mcp_session_scope_key(
             user_id=user_id,
             thread_id=thread_id,
@@ -217,6 +245,8 @@ class McpTaskToolCaller:
                 user_id=user_id,
                 thread_id=thread_id,
             )
+            if verify_call is not None:
+                await verify_call()
             session_init_timeout = server_config.session_init_timeout
             if binding is not None:
                 session_request = pool.get_session(
@@ -224,6 +254,7 @@ class McpTaskToolCaller:
                     scope_key,
                     connection,
                     binding=binding,
+                    **({"verify_create": verify_personal_connection} if verify_call is not None else {}),
                 )
             elif connection_scope == "deployment":
                 session_request = pool.get_session(server_name, scope_key, connection)
@@ -258,9 +289,34 @@ class McpTaskToolCaller:
                 persistent_session=True,
                 interceptors=interceptors,
                 connection_scope=connection_scope,
+                verify_call=verify_call,
             )
 
-        authorization = None if server_config.agent_auth else await self._oauth_token_manager.get_authorization_header(server_name)
+        verify_deployment = None
+        if connection_scope == "deployment" and self._live_deployment:
+            if self._deployment_generations is None and server_config.oauth is not None and server_config.oauth.grant_type == "refresh_token":
+                raise McpTaskConnectionUnavailableError("The deployment MCP OAuth lifecycle could not be verified at startup")
+            generation = self._deployment_generations.get(server_name) if self._deployment_generations is not None else None
+            verify_deployment = deployment_transport_verifier(server_name, server_config, refresh_generation=generation)
+
+        async def allow_deployment_call() -> bool:
+            assert verify_deployment is not None
+            await verify_deployment()
+            return True
+
+        if verify_deployment is not None:
+            await verify_deployment()
+        if server_config.agent_auth:
+            authorization = None
+        elif verify_call is not None:
+            authorization = await guarded_oauth_header(self._oauth_token_manager, server_name, verify_call)
+            guard_personal_http_connection(connection, user_id, server_name)
+        elif verify_deployment is not None:
+            authorization = await guarded_oauth_header(self._oauth_token_manager, server_name, allow_deployment_call)
+        else:
+            authorization = await self._oauth_token_manager.get_authorization_header(server_name)
+        if connection_scope == "deployment":
+            guard_mcp_http_connection(connection, verify_deployment)
         if authorization:
             connection["headers"] = apply_header_overrides(
                 connection.get("headers") or {},
@@ -268,7 +324,6 @@ class McpTaskToolCaller:
             )
         # Agent/user-auth background calls need the persisted owner's identity.
         # Leave other custom-interceptor contexts unchanged.
-        user_auth = server_config.user_auth
         return await self._invoke(
             session=None,
             pool=None,
@@ -283,6 +338,7 @@ class McpTaskToolCaller:
             persistent_session=False,
             interceptors=interceptors,
             connection_scope=connection_scope,
+            verify_call=verify_call,
         )
 
     async def _invoke(
@@ -301,11 +357,14 @@ class McpTaskToolCaller:
         persistent_session: bool,
         interceptors: list[Any],
         connection_scope: MCPPoolDomain,
+        verify_call: Callable[[], Awaitable[bool]] | None = None,
     ) -> Any:
         from langchain_mcp_adapters.interceptors import MCPToolCallRequest
         from langchain_mcp_adapters.sessions import create_session
 
         async def execute(request: MCPToolCallRequest) -> Any:
+            if verify_call is not None:
+                await verify_call()
             call_kwargs: dict[str, Any] = {}
             if timeout_seconds:
                 call_kwargs["read_timeout_seconds"] = timedelta(seconds=timeout_seconds)
@@ -345,9 +404,12 @@ class McpTaskToolCaller:
             try:
                 async with (
                     asyncio.timeout(session_init_timeout_seconds) as init_timeout,
+                    mcp_http_request_scope(),
                     create_session(effective_connection) as remote_session,
                 ):
                     await remote_session.initialize()
+                    if verify_call is not None:
+                        await verify_call()
                     # Tool calls have their own independent timeout below.
                     init_timeout.reschedule(None)
                     try:

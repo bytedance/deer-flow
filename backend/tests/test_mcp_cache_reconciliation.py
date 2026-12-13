@@ -260,13 +260,13 @@ def _install_discovery(
                 tool_list[name] = _FakeTool(name)
             if hooks is not None:
                 hooks["sessions"] = sessions
-        return {name: ServerDiscoveryResult(tools=((tool_list[name],) if name in tool_list else ()), pool=pool, binding=bindings.get(name)) for name in selected}
+        return {name: ServerDiscoveryResult(tools=((tool_list[name],) if name in tool_list else ()), pool=pool if name in bindings else None, binding=bindings.get(name)) for name in selected}
 
     async def _fake_get_mcp_tools(*, extensions_config, session_pool=None):
         groups = await _run(extensions_config=extensions_config, server_names=None, session_pool=session_pool)
         return [tool for name in groups for tool in groups[name].tools]
 
-    async def _fake_get_mcp_tools_by_server(*, extensions_config, server_names=None, session_pool=None, personal_user_id=None):
+    async def _fake_get_mcp_tools_by_server(extensions_config, *, server_names=None, session_pool=None, personal_user_id=None, verify_selection=None, stdio_user_id=None, finite_selection=False):
         return await _run(extensions_config=extensions_config, server_names=server_names, session_pool=session_pool)
 
     monkeypatch.setattr(tools_module, "get_mcp_tools", _fake_get_mcp_tools)
@@ -2855,3 +2855,269 @@ async def test_metadata_change_reuses_b_and_keeps_a_session(reconciler, monkeypa
     assert _entry(pool, "A")[0] is session_a
     assert log["created"]["cmd-A"] == 1  # A's stdio process was not respawned
     assert session_pool_module.get_session_pool() is pool
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("discovery", ["empty", "finite", "full"])
+@pytest.mark.parametrize("rotated", [False, True])
+async def test_cold_discovery_reuses_only_unchanged_durable_sessions(reconciler, monkeypatch, tmp_path, discovery, rotated):
+    from deerflow.capabilities.runtime import installation_id
+    from deerflow.mcp.user_tools import get_selected_mcp_tools
+
+    cfg = tmp_path / "extensions_config.json"
+    pool = MCPSessionPool()
+    session_pool_module._pool = pool
+    log = _session_log()
+    startup = {"task": _task_server("task-startup"), "ordinary": _stdio("ordinary-startup")}
+    set_mcp_task_config_snapshot(ExtensionsConfig.model_validate(_lifecycle_raw(startup, {"task": "1" * 32})))
+    cfg.write_text(json.dumps(_lifecycle_raw(startup, {"task": ("2" if rotated else "1") * 32})), encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    _record_sessions(monkeypatch, log)
+    _install_discovery(monkeypatch)
+    connection, fingerprint = _startup_connection(startup, "task")
+    binding = pool.ensure_binding("task", fingerprint, domain="deployment")
+    session = await pool.get_session("task", "task:1", connection, binding=binding)
+    assert cache_module._applied_mcp_revision is None
+
+    if discovery == "full":
+        tools = await cache_module.initialize_mcp_tools()
+        assert {tool.name for tool in tools} == {"ordinary", "task"}
+    else:
+        selected = [installation_id("ordinary", startup["ordinary"])] if discovery == "finite" else []
+        tools = await asyncio.to_thread(get_selected_mcp_tools, selected, None, None, legacy_ids=False)
+        assert [tool.name for tool in tools] == (["ordinary"] if discovery == "finite" else [])
+
+    if rotated:
+        assert _binding(pool, "task") is not binding
+    else:
+        assert _binding(pool, "task") is binding
+        assert _entry(pool, "task", scope="task:1")[0] is session
+        assert "task-startup" not in log["exited"]
+
+
+@pytest.mark.asyncio
+async def test_finite_discovery_keeps_frozen_task_session_live(reconciler, monkeypatch, tmp_path):
+    from deerflow.capabilities.runtime import installation_id
+    from deerflow.mcp.user_tools import get_selected_mcp_tools
+
+    cfg = tmp_path / "extensions_config.json"
+    pool = MCPSessionPool()
+    session_pool_module._pool = pool
+    log = _session_log()
+    startup = {"task": _task_server("task-before"), "ordinary": _stdio("ordinary-before")}
+    _freeze_task_snapshot(startup)
+    await _initialize(monkeypatch, cfg, startup, log)
+    task_binding = _binding(pool, "task")
+    task_session = _entry(pool, "task")[0]
+
+    current = {"task": _task_server("task-after"), "ordinary": _stdio("ordinary-after")}
+    _write_config(cfg, current)
+    ordinary_id = installation_id("ordinary", current["ordinary"])
+    tools = await asyncio.to_thread(get_selected_mcp_tools, [ordinary_id], None, None, legacy_ids=False)
+
+    assert [tool.name for tool in tools] == ["ordinary"]
+    assert session_pool_module.get_session_pool() is pool
+    assert _binding(pool, "task") is task_binding
+    assert _entry(pool, "task")[0] is task_session
+    assert "task-before" not in log["exited"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_applied", [False, True])
+@pytest.mark.parametrize("unavailable", ["changed", "disabled", "removed"])
+async def test_incompatible_task_edit_defers_only_its_own_lifecycle(reconciler, monkeypatch, tmp_path, already_applied, unavailable):
+    from deerflow.mcp.user_tools import get_selected_mcp_tools
+
+    cfg = tmp_path / "extensions_config.json"
+    pool = MCPSessionPool()
+    session_pool_module._pool = pool
+    startup = {"edited": _task_server("base"), "matching": _task_server("same")}
+    initial_tokens = {"edited": "1" * 32, "matching": "2" * 32}
+    initial = _lifecycle_raw(startup, initial_tokens)
+    set_mcp_task_config_snapshot(ExtensionsConfig.model_validate(initial))
+    cfg.write_text(json.dumps(initial), encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    _record_sessions(monkeypatch, _session_log())
+    _install_discovery(monkeypatch)
+    if already_applied:
+        await cache_module.initialize_mcp_tools()
+
+    original = {}
+    for name in startup:
+        connection, fingerprint = _startup_connection(startup, name)
+        binding = pool.ensure_binding(name, fingerprint, domain="deployment")
+        await pool.get_session(name, "task:1", connection, binding=binding)
+        original[name] = binding
+
+    edited = dict(startup)
+    if unavailable == "changed":
+        edited["edited"] = _task_server("new")
+    elif unavailable == "disabled":
+        edited["edited"] = {**startup["edited"], "enabled": False}
+    else:
+        del edited["edited"]
+    updated_tokens = {"edited": "3" * 32, "matching": "4" * 32}
+    incompatible = _lifecycle_raw(edited, updated_tokens)
+    cfg.write_text(json.dumps(incompatible), encoding="utf-8")
+    await asyncio.to_thread(get_selected_mcp_tools, [], None, None, legacy_ids=False)
+    assert _binding(pool, "edited") is original["edited"]
+    matching = _binding(pool, "matching")
+    assert matching is not original["matching"]
+
+    generation = cache_module._cache_generation
+    cfg.write_text(json.dumps(incompatible, indent=2), encoding="utf-8")
+    await asyncio.to_thread(get_selected_mcp_tools, [], None, None, legacy_ids=False)
+    assert cache_module._cache_generation == generation
+    cfg.write_text(json.dumps(incompatible, indent=4), encoding="utf-8")
+    assert not await asyncio.to_thread(cache_module.refresh_mcp_cache_if_active)
+    assert cache_module._cache_generation == generation
+    assert _binding(pool, "edited") is original["edited"]
+    assert _binding(pool, "matching") is matching
+
+    cfg.write_text(json.dumps(_lifecycle_raw(startup, updated_tokens)), encoding="utf-8")
+    await asyncio.to_thread(get_selected_mcp_tools, [], None, None, legacy_ids=False)
+    assert _binding(pool, "edited") is not original["edited"]
+    assert _binding(pool, "matching") is matching
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observes_removal", [False, True])
+async def test_readded_oauth_grant_retires_peer_discovery_state(reconciler, monkeypatch, tmp_path, observes_removal):
+    from collections import OrderedDict
+    from weakref import WeakValueDictionary
+
+    from langchain_core.tools import ToolException
+
+    from deerflow.mcp import oauth
+    from deerflow.mcp.client import deployment_transport_verifier
+    from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle, refresh_grant_tokens
+    from deerflow.mcp.oauth import McpOAuthTokenStoreUnavailable, OAuthTokenManager
+
+    monkeypatch.setattr(oauth, "_retained_rotations", OrderedDict())
+    monkeypatch.setattr(oauth, "_live_rotations", WeakValueDictionary())
+    monkeypatch.setattr(oauth, "_unpersisted_rotations", {})
+    cfg = tmp_path / "extensions_config.json"
+    servers = {"reports": _http(oauth={"grant_type": "refresh_token", "token_url": "https://issuer.test/token", "refresh_token": "fixture-seed"})}
+    initial = {"mcpServers": servers}
+    initial[LIFECYCLE_KEY] = plan_mcp_lifecycle(None, initial)
+    previous = ExtensionsConfig.model_validate(initial)
+    cfg.write_text(json.dumps(initial), encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    _install_discovery(monkeypatch)
+    await cache_module.initialize_mcp_tools()
+    assert "reports" in cache_module._server_tool_cache
+
+    peer = OAuthTokenManager.from_extensions_config(previous, retain_rotations=True, live_deployment=True)
+    standalone = OAuthTokenManager.from_extensions_config(previous, retain_rotations=True)
+    old_generation = refresh_grant_tokens(previous)["reports"]
+    old_dispatch = deployment_transport_verifier("reports", previous.mcp_servers["reports"], refresh_generation=old_generation)
+    await old_dispatch()
+
+    removed = {"mcpServers": {}}
+    if observes_removal:
+        cfg.write_text(json.dumps(removed), encoding="utf-8")
+        assert await asyncio.to_thread(cache_module.refresh_mcp_cache_if_active)
+        restored = initial
+    else:
+        removed[LIFECYCLE_KEY] = plan_mcp_lifecycle(initial, removed)
+        restored = {"mcpServers": servers}
+        restored[LIFECYCLE_KEY] = plan_mcp_lifecycle(removed, restored)
+
+    cfg.write_text(json.dumps(restored), encoding="utf-8")
+    assert await asyncio.to_thread(cache_module.refresh_mcp_cache_if_active)
+    assert "reports" not in cache_module._server_tool_cache
+    with pytest.raises(McpOAuthTokenStoreUnavailable, match="retired"):
+        await peer.get_authorization_header("reports")
+    assert not standalone._states["reports"].retired
+
+    if not observes_removal:
+        with pytest.raises(ToolException, match="connection changed"):
+            await old_dispatch()
+    current = ExtensionsConfig.model_validate(restored)
+    replacement = OAuthTokenManager.from_extensions_config(current, retain_rotations=True, live_deployment=True)
+    assert replacement._states["reports"] is not peer._states["reports"]
+
+
+@pytest.mark.asyncio
+async def test_async_initialization_reads_config_off_loop(reconciler, monkeypatch, tmp_path):
+    cfg = tmp_path / "extensions_config.json"
+    _write_config(cfg, {"reports": _http()})
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    _install_discovery(monkeypatch)
+    caller = threading.get_ident()
+    read_threads = []
+    current_state = cache_module._current_config_state
+
+    def record_state():
+        read_threads.append(threading.get_ident())
+        return current_state()
+
+    monkeypatch.setattr(cache_module, "_current_config_state", record_state)
+    assert [tool.name for tool in await cache_module.initialize_mcp_tools()] == ["reports"]
+    assert read_threads
+    assert caller not in read_threads
+
+
+@pytest.mark.asyncio
+async def test_full_discovery_replaces_a_finite_result_from_an_old_oauth_generation(reconciler, monkeypatch, tmp_path):
+    from deerflow.capabilities.runtime import installation_id
+    from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
+    from deerflow.mcp.user_tools import get_selected_mcp_tools
+
+    cfg = tmp_path / "extensions_config.json"
+    servers = {"reports": _http(oauth={"grant_type": "refresh_token", "token_url": "https://issuer.test/token", "refresh_token": "fixture-seed"})}
+    initial = {"mcpServers": servers}
+    initial[LIFECYCLE_KEY] = plan_mcp_lifecycle(None, initial)
+    cfg.write_text(json.dumps(initial), encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    _install_discovery(monkeypatch)
+    selected = [installation_id("reports", servers["reports"])]
+    first = await asyncio.to_thread(get_selected_mcp_tools, selected, None, None, legacy_ids=False)
+    assert len(first) == 1
+    prior_entry = cache_module._server_tool_cache["reports"]
+    assert not cache_module._cache_initialized
+
+    removed = {"mcpServers": {}}
+    removed[LIFECYCLE_KEY] = plan_mcp_lifecycle(initial, removed)
+    restored = {"mcpServers": servers}
+    restored[LIFECYCLE_KEY] = plan_mcp_lifecycle(removed, restored)
+    cfg.write_text(json.dumps(restored), encoding="utf-8")
+    assert [tool.name for tool in await cache_module.initialize_mcp_tools()] == ["reports"]
+    assert cache_module._server_tool_cache["reports"] is not prior_entry
+
+
+def test_finite_selection_fences_only_incompatible_frozen_task_servers(reconciler):
+    from deerflow.mcp.tasks.runtime import frozen_task_server_conflicts
+
+    servers = {"changed": _task_server("old"), "same": _task_server("same"), "ordinary": _stdio("ordinary")}
+    _freeze_task_snapshot(servers)
+    edited = {**servers, "changed": _task_server("new")}
+    protected, unavailable = frozen_task_server_conflicts(ExtensionsConfig.model_validate({"mcpServers": edited}))
+    assert protected == {"changed", "same"}
+    assert unavailable == {"changed"}
+
+    protected, unavailable = frozen_task_server_conflicts(ExtensionsConfig.model_validate({"mcpServers": edited, "mcpInterceptors": ["fake:interceptor"]}))
+    assert unavailable == protected == {"changed", "same"}
+
+
+def test_unchanged_frozen_oauth_state_is_shared_with_selected_discovery(reconciler):
+    from deerflow.mcp.tasks.runtime import get_mcp_task_oauth_token_manager
+
+    stable = {
+        "type": "http",
+        "url": "https://reports.example.invalid/mcp",
+        "oauth": {
+            "token_url": "https://reports.example.invalid/token",
+            "grant_type": "refresh_token",
+            "refresh_token": "fixture-refresh",
+        },
+        "task_toolsets": [_task_toolset()],
+    }
+    servers = {"changed": _task_server("old"), "reports": stable}
+    _freeze_task_snapshot(servers)
+    original = get_mcp_task_oauth_token_manager(ExtensionsConfig.model_validate({"mcpServers": servers}))
+    edited = ExtensionsConfig.model_validate({"mcpServers": {**servers, "changed": _task_server("new")}})
+    selected = get_mcp_task_oauth_token_manager(edited, selected=["reports"])
+    assert selected._states["reports"] is original._states["reports"]
+    with pytest.raises(McpTaskConfigurationError):
+        get_mcp_task_oauth_token_manager(edited, selected=["reports", "changed"])

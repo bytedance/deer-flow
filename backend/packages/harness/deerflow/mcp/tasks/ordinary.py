@@ -49,6 +49,7 @@ class McpTaskToolCaller(Protocol):
         request_scoped_headers: bool = False,
         connection_scope: Literal["deployment", "personal"] = "deployment",
         agent_auth: dict[str, Any] | None = None,
+        owner_verified: bool | None = None,
     ) -> Any: ...
 
 
@@ -214,6 +215,7 @@ class OrdinaryMcpTaskDriver:
             thread_incarnation=task.thread_incarnation,
             connection_scope=_connection_scope(task.driver_data),
             **({"agent_auth": task.driver_data["agent_auth"]} if "agent_auth" in task.driver_data else {}),
+            **({"owner_verified": task.driver_data["owner_verified"]} if "owner_verified" in task.driver_data else {}),
         )
         payload = _parse(
             _StatusPayload,
@@ -235,6 +237,7 @@ class OrdinaryMcpTaskDriver:
             thread_incarnation=task.thread_incarnation,
             connection_scope=_connection_scope(task.driver_data),
             **({"agent_auth": task.driver_data["agent_auth"]} if "agent_auth" in task.driver_data else {}),
+            **({"owner_verified": task.driver_data["owner_verified"]} if "owner_verified" in task.driver_data else {}),
         )
         payload = _parse(
             _CancelPayload,

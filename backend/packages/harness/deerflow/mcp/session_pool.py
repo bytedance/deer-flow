@@ -48,7 +48,7 @@ import json
 import logging
 import threading
 from collections import OrderedDict
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -194,8 +194,11 @@ async def call_pooled_session_tool(
     domain: MCPPoolDomain = "deployment",
 ) -> Any:
     """Protect a pooled tool call from LRU eviction and retire on disconnect."""
+    from deerflow.utils.assembly_io import check_assembly_cancelled
+
     with pool._session_call(server_name, scope_key, session, domain=domain):
         try:
+            check_assembly_cancelled()
             return await session.call_tool(tool_name, arguments, **call_kwargs)
         except Exception as error:
             if _is_mcp_transport_disconnect(error):
@@ -478,12 +481,17 @@ class MCPSessionPool:
         ready: asyncio.Future[ClientSession],
         close_evt: asyncio.Event,
         expected_binding: ServerBinding,
+        verify_create: Callable[[], Awaitable[None]] | None,
     ) -> None:
         """Own one MCP session and fence promotion against binding replacement."""
         from langchain_mcp_adapters.sessions import create_session
 
-        cm = create_session(connection)
         try:
+            if verify_create is not None:
+                await verify_create()
+            if not self._binding_is_current(expected_binding):
+                raise StaleMCPBindingError(expected_binding.server_name)
+            cm = create_session(connection)
             session = await cm.__aenter__()
         except BaseException as error:
             if not ready.done():
@@ -499,6 +507,8 @@ class MCPSessionPool:
             return
 
         try:
+            if verify_create is not None:
+                await verify_create()
             await session.initialize()
             loop = asyncio.get_running_loop()
             task = asyncio.current_task()
@@ -561,6 +571,7 @@ class MCPSessionPool:
         *,
         binding: ServerBinding | None = None,
         domain: MCPPoolDomain = "deployment",
+        verify_create: Callable[[], Awaitable[None]] | None = None,
     ) -> ClientSession:
         """Get/create a pooled session while proving the caller owns the current binding."""
         effective_domain = binding.domain if binding is not None else domain
@@ -614,7 +625,7 @@ class MCPSessionPool:
                 evicted = self._evict_idle_locked()
                 ready = current_loop.create_future()
                 close_evt = asyncio.Event()
-                task = current_loop.create_task(self._run_session(key, connection, ready, close_evt, expected_binding))
+                task = current_loop.create_task(self._run_session(key, connection, ready, close_evt, expected_binding, verify_create))
                 self._inflight[key] = (current_loop, ready, task, close_evt)
                 task.add_done_callback(lambda owner: self._discard_owner(key, owner))
 

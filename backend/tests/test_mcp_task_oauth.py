@@ -182,8 +182,17 @@ def _stored_keys(session_factory) -> list[tuple[str, str, str]]:
 
 
 @pytest.mark.asyncio
-async def test_discovery_submit_poll_and_rediscovery_share_rotating_oauth(task_config, rotating_server):
+@pytest.mark.parametrize("edit_sibling", [False, True])
+async def test_discovery_submit_poll_and_rediscovery_share_rotating_oauth(task_config, rotating_server, edit_sibling):
     path, startup = task_config
+    if edit_sibling:
+        document = json.loads(path.read_bytes())
+        document["mcpServers"]["sibling"] = {**document["mcpServers"]["reports"], "url": "https://sibling.example.invalid/mcp"}
+        document["mcpServers"]["sibling"].pop("oauth")
+        document["mcpServers"]["sibling"]["enabled"] = False
+        path.write_text(json.dumps(document), encoding="utf-8")
+        startup = ExtensionsConfig.from_file()
+        set_mcp_task_config_snapshot(startup)
     initial_file = path.read_bytes()
     initial_config = startup.model_dump()
     driver = OrdinaryMcpTaskDriver(McpTaskToolCaller(startup))
@@ -225,7 +234,18 @@ async def test_discovery_submit_poll_and_rediscovery_share_rotating_oauth(task_c
     # refresh too, including tools rebuilt from the unchanged on-disk seed.
     assert await tools[1].ainvoke({})
     reset_mcp_tools_cache()
-    rediscovered = await get_mcp_tools()
+    if edit_sibling:
+        from deerflow.capabilities.runtime import installation_id
+        from deerflow.mcp.user_tools import get_selected_mcp_tools
+
+        # An unrelated durable server becomes incompatible with the current
+        # startup snapshot. Its tools must stay out of the finite view.
+        document["mcpServers"]["sibling"]["enabled"] = True
+        path.write_text(json.dumps(document), encoding="utf-8")
+        ids = [installation_id(name, {}) for name in ("reports", "sibling")]
+        rediscovered = await asyncio.to_thread(get_selected_mcp_tools, ids, "user-1", None, legacy_ids=False)
+    else:
+        rediscovered = await get_mcp_tools()
     assert [tool.name for tool in rediscovered] == ["reports_submit_report", "reports_search"]
     assert await rediscovered[1].ainvoke({})
     assert (await driver.cancel(reference)).status == TaskStatus.CANCELLED
@@ -239,9 +259,13 @@ async def test_discovery_submit_poll_and_rediscovery_share_rotating_oauth(task_c
         ("cancel_report", "Bearer access-2"),
     ]
     assert startup.model_dump() == initial_config
-    assert path.read_bytes() == initial_file
     validate_mcp_task_config_snapshot(startup)
-    validate_mcp_task_config_snapshot(ExtensionsConfig.from_file())
+    if edit_sibling:
+        with pytest.raises(McpTaskConfigurationError, match="sibling"):
+            validate_mcp_task_config_snapshot(ExtensionsConfig.from_file())
+    else:
+        assert path.read_bytes() == initial_file
+        validate_mcp_task_config_snapshot(ExtensionsConfig.from_file())
 
 
 @pytest.mark.asyncio
@@ -302,16 +326,15 @@ def test_separate_managers_deduplicate_refresh_across_event_loops(task_config, r
     state = managers[0]._states["reports"]
     original_lock = state.lock
     arrivals_lock = threading.Lock()
-    arrivals = 0
+    arrivals: set[int] = set()
 
     class ObservedLock:
-        def acquire(self):
-            nonlocal arrivals
+        def acquire(self, *, blocking=True):
             with arrivals_lock:
-                arrivals += 1
-                if arrivals == len(managers):
+                arrivals.add(threading.get_ident())
+                if len(arrivals) == len(managers):
                     all_acquiring.set()
-            return original_lock.acquire()
+            return original_lock.acquire(blocking=blocking)
 
         def release(self):
             original_lock.release()
@@ -347,12 +370,12 @@ async def test_cancelled_waiter_does_not_strand_shared_refresh_lock(task_config,
     second = task_runtime.get_mcp_task_oauth_token_manager(ExtensionsConfig.from_file())
     state = first._states["reports"]
     original_lock = state.lock
-    entered = threading.Event()
+    entered = asyncio.Event()
 
     class ObservedLock:
-        def acquire(self):
+        def acquire(self, *, blocking=True):
             entered.set()
-            return original_lock.acquire()
+            return original_lock.acquire(blocking=blocking)
 
         def release(self):
             original_lock.release()
@@ -361,7 +384,7 @@ async def test_cancelled_waiter_does_not_strand_shared_refresh_lock(task_config,
     original_lock.acquire()
     waiter = asyncio.create_task(first.get_authorization_header("reports"))
     try:
-        assert await asyncio.to_thread(entered.wait, 5), "waiter never reached lock acquisition"
+        await asyncio.wait_for(entered.wait(), 5)
         waiter.cancel()
     finally:
         original_lock.release()
@@ -369,8 +392,6 @@ async def test_cancelled_waiter_does_not_strand_shared_refresh_lock(task_config,
         await asyncio.wait_for(waiter, 5)
     following = asyncio.create_task(second.get_authorization_header("reports"))
     try:
-        # asyncio.wait has a bounded return even if cancellation cleanup must
-        # wait for an executor thread stuck acquiring a leaked lock.
         done, _pending = await asyncio.wait({following}, timeout=5)
         assert following in done, "cancelled waiter leaked the shared refresh lock"
         assert following.result() == "Bearer access-1"
@@ -474,6 +495,10 @@ async def test_personal_connection_cannot_reuse_same_named_deployment_oauth(task
     monkeypatch.setattr("deerflow.mcp.user_config.get_paths", lambda: Paths(base_dir=tmp_path))
     personal = startup.mcp_servers["reports"].model_dump(mode="json")
     personal["oauth"]["refresh_token"] = "personal-seed"
+    if operation == "durable_call":
+        # A fresh token inside the refresh window still authorizes this call.
+        # The same call should not start a second token exchange.
+        personal["oauth"]["refresh_skew_seconds"] = 120
     personal["personal_public_network"] = True
     path = user_mcp_config_path("user-1")
     path.parent.mkdir(parents=True, exist_ok=True)

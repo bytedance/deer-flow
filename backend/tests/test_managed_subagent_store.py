@@ -185,7 +185,7 @@ def test_concurrent_sql_updates_invalidate_the_registry_after_each_commit(sql_st
     definition = _definition()
     sql_store.create(definition)
     original_signature = sql_store.signature()
-    first = definition.model_copy(update={"description": "First commit"})
+    first = definition.model_copy(update={"description": "First commit", "mcp_plugins": ["catalog-id"]})
     second = definition.model_copy(update={"description": "Second commit"})
 
     observer = SqlManagedSubagentStore(sql_store._url)
@@ -213,7 +213,7 @@ def test_concurrent_sql_updates_invalidate_the_registry_after_each_commit(sql_st
     event.listen(engine, "before_cursor_execute", pause_before_write)
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pending = pool.submit(sql_store.update, second)
+            pending = pool.submit(sql_store.update_with, definition.name, lambda latest: latest.model_copy(update={"description": second.description}))
             try:
                 assert writer_ready.wait(timeout=10)
                 sql_store.update(first)
@@ -226,6 +226,7 @@ def test_concurrent_sql_updates_invalidate_the_registry_after_each_commit(sql_st
     finally:
         event.remove(engine, "before_cursor_execute", pause_before_write)
 
+    assert observer.get(definition.name).mcp_plugins == ["catalog-id"]
     assert observer.get(definition.name).description == second.description
     registry_clock.monotonic = lambda: registry._MANAGED_SIGNATURE_TTL_SECONDS
     assert registry.get_subagent_config(definition.name, app_config=config).description == second.description
@@ -305,3 +306,187 @@ def test_store_rejects_windows_reserved_device_names(request, store_fixture):
     store = request.getfixturevalue(store_fixture)
     with pytest.raises(ValueError, match="reserved Windows device name"):
         store.create(_definition("nul"))
+
+
+@pytest.mark.parametrize(("selection", "valid"), [("a", False), ([""], False), (["   "], False), ([" a "], True), ([1], False), (["a", "a"], False), ({"id": "a"}, False)])
+def test_mcp_selections_are_strict_in_all_definitions(selection, valid):
+    from deerflow.config.subagents_config import CustomSubagentConfig, SubagentOverrideConfig
+    from deerflow.subagents.config import SubagentConfig
+
+    for cls in (ManagedSubagentDefinition, CustomSubagentConfig, SubagentConfig, SubagentOverrideConfig):
+        kwargs = {} if cls is SubagentOverrideConfig else {"description": "Read", "system_prompt": "Read"}
+        if cls in (ManagedSubagentDefinition, SubagentConfig):
+            kwargs["name"] = "reader"
+        if valid:
+            assert cls(**kwargs, mcp_plugins=selection).mcp_plugins == selection
+        else:
+            with pytest.raises(ValueError):
+                cls(**kwargs, mcp_plugins=selection)
+
+
+@pytest.mark.parametrize("sql_store", ["sqlite", "postgres"], indirect=True)
+def test_sql_mcp_selection_storage_shape(sql_store):
+    _check_selection_storage(sql_store, None)
+
+
+def test_file_mcp_selection_storage_shape(file_store, tmp_path):
+    _check_selection_storage(file_store, tmp_path / "managed-subagents/researcher.json")
+
+
+def _check_selection_storage(store, path):
+    store.create(_definition())
+    for selected in (None, [], ["catalog-id"], None):
+        store.update(_definition(mcp_plugins=selected))
+        if path is not None:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        else:
+            with store._Session() as session:
+                data = session.scalar(select(ManagedSubagentRow.definition))
+        assert data["tools"] is None
+        assert ("mcp_plugins" in data) == (selected is not None)
+        assert data.get("mcp_plugins") == selected
+        assert store.get("researcher").mcp_plugins == selected
+        assert store.list() == [store.get("researcher")]
+
+
+def _edit_file_definition(root, holding, contended, changes, *, hold=False):
+    from unittest.mock import patch
+
+    from deerflow.config import paths
+
+    os.environ["DEER_FLOW_HOME"] = str(root)
+    paths._paths = None
+    store = FileManagedSubagentStore()
+
+    if hold:
+
+        def first_change(definition):
+            holding.set()
+            assert contended.wait(timeout=30)
+            return definition.model_copy(update=changes)
+
+        store.update_with("researcher", first_change)
+        return
+
+    assert holding.wait(timeout=30)
+    if os.name == "nt":
+        import errno
+        import msvcrt
+
+        lock = msvcrt.locking
+
+        def observe_lock(fd, mode, count):
+            try:
+                return lock(fd, mode, count)
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    contended.set()
+                raise
+
+        observer = patch.object(msvcrt, "locking", observe_lock)
+    else:
+        import fcntl
+
+        lock = fcntl.flock
+
+        def observe_lock(fd, mode):
+            try:
+                return lock(fd, mode | fcntl.LOCK_NB)
+            except BlockingIOError:
+                contended.set()
+                return lock(fd, mode)
+
+        observer = patch.object(fcntl, "flock", observe_lock)
+    with observer:
+        store.update_with("researcher", lambda definition: definition.model_copy(update=changes))
+
+
+def test_concurrent_processes_merge_independent_fields(file_store, tmp_path):
+    import multiprocessing
+
+    file_store.create(_definition())
+    context = multiprocessing.get_context("spawn")
+    holding, contended = context.Event(), context.Event()
+    processes = [
+        context.Process(target=_edit_file_definition, args=(tmp_path, holding, contended, {"mcp_plugins": ["catalog-id"]}), kwargs={"hold": True}),
+        context.Process(target=_edit_file_definition, args=(tmp_path, holding, contended, {"description": "Edited"})),
+    ]
+    try:
+        for process in processes:
+            process.start()
+        for process in processes:
+            process.join(timeout=60)
+            assert process.exitcode == 0
+        saved = file_store.get("researcher")
+        assert saved.mcp_plugins == ["catalog-id"]
+        assert saved.description == "Edited"
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=10)
+
+
+def test_failed_binding_update_cleans_staging_file_and_releases_lock(file_store, tmp_path, monkeypatch):
+    original = _definition(mcp_plugins=["before"])
+    file_store.create(original)
+    root = tmp_path / "managed-subagents"
+    flushed = Event()
+
+    def fail_fsync(fd):
+        flushed.set()
+        raise OSError("storage unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_fsync)
+        with pytest.raises(OSError, match="storage unavailable"):
+            file_store.update_with("researcher", lambda old: old.model_copy(update={"mcp_plugins": []}))
+    assert flushed.is_set()
+    assert not list(root.glob("*.tmp"))
+    assert file_store.get("researcher") == original
+    file_store.update_with("researcher", lambda old: old.model_copy(update={"mcp_plugins": []}))
+    assert file_store.get("researcher").mcp_plugins == []
+
+
+@pytest.mark.parametrize("store_fixture", ["file_store", "sql_store"])
+def test_full_replacement_can_repair_an_invalid_stored_definition(request, tmp_path, store_fixture):
+    store = request.getfixturevalue(store_fixture)
+    original = _definition()
+    store.create(original)
+    document = original.model_dump(mode="json")
+    document["mcp_plugins"] = True
+    if store_fixture == "file_store":
+        path = tmp_path / "managed-subagents/researcher.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+    else:
+        with store._Session.begin() as session:
+            session.scalar(select(ManagedSubagentRow)).definition = document
+    with pytest.raises(ValueError, match="Expected a list"):
+        store.update_with("researcher", lambda existing: existing)
+    replacement = _definition(mcp_plugins=[])
+    store.update(replacement)
+    assert store.get("researcher") == replacement
+
+
+def test_legacy_store_can_read_without_atomic_edit_support():
+    from deerflow.persistence.managed_subagents.base import ManagedSubagentStore
+
+    class LegacyStore(ManagedSubagentStore):
+        def get(self, name):
+            return _definition(name)
+
+        def list(self):
+            return [self.get("researcher")]
+
+        def signature(self):
+            return 1
+
+        def create(self, definition):
+            raise AssertionError("unexpected write")
+
+        update = delete = create
+
+    store = LegacyStore()
+    assert store.list()[0].name == "researcher"
+    with pytest.raises(NotImplementedError, match="update_with"):
+        store.update_with("researcher", lambda definition: definition)

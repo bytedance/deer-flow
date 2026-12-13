@@ -6,7 +6,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import anyio
 import pytest
@@ -155,11 +155,14 @@ async def test_personal_stdio_task_call_uses_personal_pool_domain() -> None:
     pool.get_session = AsyncMock(return_value=session)
 
     caller = McpTaskToolCaller(ExtensionsConfig())
-    personal_caller = McpTaskToolCaller(_config())
+    config = _config()
+    personal_caller = McpTaskToolCaller(config)
+    revision = SimpleNamespace(is_current=lambda: True)
 
     with (
         patch.object(caller, "_personal_caller_for", return_value=personal_caller),
-        patch("deerflow.mcp.task_tool_caller.require_personal_mcp_access", new_callable=AsyncMock),
+        patch("deerflow.mcp.user_config.load_user_mcp_catalog", return_value=(config, {}, revision)),
+        patch("deerflow.mcp.personal_access._admin_checker", AsyncMock(return_value=True)),
         patch("deerflow.mcp.task_tool_caller.get_session_pool", return_value=pool),
         patch(
             "deerflow.mcp.task_tool_caller._prepare_stdio_connection",
@@ -539,8 +542,10 @@ async def test_http_task_call_authenticates_session_initialization() -> None:
                 "X-Static": "configured",
                 "Authorization": "Bearer task-token",
             },
+            "httpx_client_factory": ANY,
         }
     )
+    assert callable(create_session.call_args.args[0]["httpx_client_factory"])
     session.initialize.assert_awaited_once_with()
     session.call_tool.assert_awaited_once_with(
         "status_report",
@@ -585,8 +590,10 @@ async def test_remote_task_uses_persisted_user_for_user_scoped_auth(transport: s
                 "X-Static": "configured",
                 "Authorization": "Bearer user-token",
             },
+            "httpx_client_factory": ANY,
         }
     )
+    assert callable(create_session.call_args.args[0]["httpx_client_factory"])
     session.initialize.assert_awaited_once_with()
     session.call_tool.assert_awaited_once_with("status_report" if operation == "get_status" else "cancel_report", {"task_id": "remote-1"})
 

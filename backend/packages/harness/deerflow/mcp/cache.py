@@ -4,8 +4,8 @@ import asyncio
 import json
 import logging
 import threading
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,6 +23,8 @@ from deerflow.mcp.lifecycle import (
     parse_mcp_lifecycle,
 )
 from deerflow.mcp.tools import ServerDiscoveryResult
+from deerflow.utils.assembly_io import await_assembly_work, check_assembly_cancelled, has_assembly_cancellation
+from deerflow.utils.file_io import await_drained
 
 if TYPE_CHECKING:
     from deerflow.mcp.session_pool import MCPSessionPool
@@ -88,6 +90,7 @@ class _McpReconciliation:
     signature: _ConfigSignature | None = None
     retire_unlisted: bool = False
     force_rebind: frozenset[str] = frozenset()
+    protected: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +98,10 @@ class McpReconciliationPending:
     """State a committed transition retired outside the cache critical section."""
 
     retired_pool: "MCPSessionPool | None" = None
+
+
+class McpDiscoveryChanged(RuntimeError):
+    """The configuration or active session pool changed during discovery."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +119,7 @@ class _ServerToolCacheEntry:
     snapshot: str = field(repr=False)
     interceptors: str = field(repr=False)
     result: ServerDiscoveryResult = field(repr=False)
+    remote_generation: str | None = field(default=None, repr=False)
 
 
 _mcp_tools_cache: list[BaseTool] | None = None
@@ -124,6 +132,7 @@ _cache_initialized = False
 _init_lock = threading.RLock()  # Guards cache state transitions.
 _init_condition = threading.Condition(_init_lock)
 _initializing_generation: int | None = None
+_server_discoveries: set[tuple[int, str]] = set()
 _cache_generation = 0
 
 # Cache-invalidation key for the resolved extensions config file. We track the
@@ -469,7 +478,12 @@ def _binding_matches(
     return pool is not None and result.pool is pool and binding is not None and binding.domain == "deployment" and binding.server_name == name and binding.fingerprint == fingerprint and pool._binding_is_current(binding)
 
 
-def _evict_server_tool_entries_locked(revision: _AppliedMcpRevision, pool: "MCPSessionPool") -> None:
+def _remote_discovery_generation(revision: _AppliedMcpRevision, name: str) -> str | None:
+    # Stdio checks the exact pool binding in _binding_matches.
+    return revision.lifecycle_tokens.get(name) if name not in revision.stdio_connections else None
+
+
+def _evict_server_tool_entries_locked(revision: _AppliedMcpRevision, pool: "MCPSessionPool", rebind: frozenset[str]) -> None:
     """Drop per-server results a newly applied revision no longer justifies.
 
     Caller must hold ``_init_condition``. This runs *after* the caller has
@@ -492,12 +506,12 @@ def _evict_server_tool_entries_locked(revision: _AppliedMcpRevision, pool: "MCPS
     diverge.
     """
     snapshots = revision.server_snapshots
-    stale = [name for name, entry in _server_tool_cache.items() if snapshots.get(name) != entry.snapshot or not _binding_matches(entry.result, name, revision.stdio_connections.get(name), pool)]
+    stale = [name for name, entry in _server_tool_cache.items() if name in rebind or snapshots.get(name) != entry.snapshot or not _binding_matches(entry.result, name, revision.stdio_connections.get(name), pool)]
     for name in stale:
         del _server_tool_cache[name]
 
 
-def _install_claimed_revision_locked(pool, revision: _AppliedMcpRevision, *, previous: _AppliedMcpRevision | None) -> None:
+def _install_claimed_revision_locked(pool, revision: _AppliedMcpRevision, *, previous: _AppliedMcpRevision | None, unchanged_frozen: frozenset[str] = frozenset()) -> None:
     """Install ``revision``'s deployment epochs before discovery runs.
 
     Recording an applied baseline must mean the epochs are actually in place, not
@@ -513,7 +527,7 @@ def _install_claimed_revision_locked(pool, revision: _AppliedMcpRevision, *, pre
     """
     active, removed = _deployment_binding_delta(previous, revision)
     if previous is None:
-        force_rebind: frozenset[str] = frozenset(active)
+        force_rebind = frozenset(active) - unchanged_frozen
     else:
         force_rebind = lifecycle_delta(previous.lifecycle_tokens, revision.lifecycle_tokens, active)
     pool.reconcile_bindings(
@@ -555,7 +569,16 @@ def _has_mcp_reconciliation_state() -> bool:
     return _cache_initialized or _applied_mcp_revision is not None or _initializing_generation is not None or bool(_server_tool_cache) or (pool is not None and bool(pool.retained_server_names(domain="deployment")))
 
 
-def _plan_mcp_reconciliation_locked() -> _McpReconciliation | None:
+def _exclude_unavailable_task_bindings(revision: _AppliedMcpRevision, unavailable: frozenset[str], previous_tokens: Mapping[str, str]) -> _AppliedMcpRevision:
+    # A skipped connection still has its last applied epoch. Remember that
+    # token so its next compatible revision can reconcile any missed change.
+    connections = {name: fingerprint for name, fingerprint in revision.stdio_connections.items() if name not in unavailable}
+    lifecycle = {name: token for name, token in revision.lifecycle_tokens.items() if name not in unavailable}
+    lifecycle.update({name: previous_tokens[name] for name in unavailable if name in previous_tokens})
+    return replace(revision, stdio_connections=connections, lifecycle_tokens=lifecycle)
+
+
+def _plan_mcp_reconciliation_locked(*, preserve_frozen: bool = False) -> _McpReconciliation | None:
     """Classify the currently observed MCP configuration against applied state.
 
     Returns ``None`` when there is nothing to apply, a ``selective`` plan when
@@ -571,6 +594,8 @@ def _plan_mcp_reconciliation_locked() -> _McpReconciliation | None:
     classification and application, so two readers can never apply revisions
     out of order).
     """
+    from deerflow.mcp.tasks.runtime import frozen_task_lifecycle_tokens, frozen_task_server_conflicts, unchanged_frozen_task_bindings
+
     global _applied_mcp_revision, _config_path, _config_signature
 
     if not _has_mcp_reconciliation_state():
@@ -618,17 +643,35 @@ def _plan_mcp_reconciliation_locked() -> _McpReconciliation | None:
         logger.info("Extensions config could not be read as a stable MCP revision; treating the MCP cache as stale")
         return _McpReconciliation(_RECONCILE_FULL)
     candidate_config, revision = loaded
+    from deerflow.mcp.oauth import forget_retained_mcp_oauth_rotations
 
+    forget_retained_mcp_oauth_rotations(None, candidate_config.mcp_servers.keys(), deployment=candidate_config)
     applied = _applied_mcp_revision
-    force_rebind = lifecycle_delta(applied.lifecycle_tokens, revision.lifecycle_tokens, revision.stdio_connections) if applied is not None else frozenset()
-    if applied is not None and revision.effective_snapshot == applied.effective_snapshot and not force_rebind:
+    _, unavailable = frozen_task_server_conflicts(candidate_config)
+    if unavailable:
+        # Classify changes against the epochs we can actually install. A
+        # deferred token cannot trigger a rebind on an equivalent rewrite.
+        previous_tokens = applied.lifecycle_tokens if applied is not None else frozen_task_lifecycle_tokens()
+        revision = _exclude_unavailable_task_bindings(revision, unavailable, previous_tokens)
+    force_rebind = lifecycle_delta(applied.lifecycle_tokens, revision.lifecycle_tokens, revision.server_snapshots.keys() - unavailable) if applied is not None else frozenset()
+    if applied is not None and revision.effective_snapshot == applied.effective_snapshot and revision.stdio_connections == applied.stdio_connections and not force_rebind:
         logger.info("Extensions config changed but the effective MCP configuration and active lifecycle generations did not; keeping cached MCP tools and sessions")
-        # Snapshot equality implies equal stdio_connections, so no active epoch
-        # changes; but a tombstone-only history advance must still be recorded.
-        # The published tool cache is deliberately left untouched.
         _applied_mcp_revision = revision
         _config_path, _config_signature = current_path, current_signature
         return None
+
+    if preserve_frozen and unavailable:
+        if applied is None or revision.interceptors != applied.interceptors:
+            unchanged = unchanged_frozen_task_bindings(candidate_config, revision.lifecycle_tokens)
+            force_rebind = frozenset(revision.stdio_connections) - unchanged
+        return _McpReconciliation(
+            _RECONCILE_SELECTIVE,
+            revision=revision,
+            path=current_path,
+            signature=current_signature,
+            force_rebind=force_rebind,
+            protected=unavailable,
+        )
 
     if applied is not None and revision.interceptors != applied.interceptors:
         logger.info("MCP global interceptor chain changed; cache is stale")
@@ -653,17 +696,17 @@ def _plan_mcp_reconciliation_locked() -> _McpReconciliation | None:
             # full reset rather than risk serving a stale interceptor chain.
             logger.info("MCP configuration changed with no applicable baseline but retained server entries; resetting conservatively")
             return _McpReconciliation(_RECONCILE_FULL)
-        # No trusted baseline: conservatively re-epoch every active deployment
-        # binding (same fingerprint included) and tombstone unlisted deployment
-        # state, without replacing the pool or touching personal state.
-        logger.info("MCP configuration changed without an applicable selective baseline; conservatively rebinding deployment state")
+        # Re-epoch bindings lacking a baseline. A compatible startup snapshot
+        # can prove an unchanged durable binding even before any discovery.
+        unchanged = unchanged_frozen_task_bindings(candidate_config, revision.lifecycle_tokens)
+        logger.info("MCP configuration changed without an applicable selective baseline; rebinding deployment state without startup proof")
         return _McpReconciliation(
             _RECONCILE_SELECTIVE,
             revision=revision,
             path=current_path,
             signature=current_signature,
             retire_unlisted=True,
-            force_rebind=frozenset(revision.stdio_connections),
+            force_rebind=frozenset(revision.stdio_connections) - unchanged,
         )
 
     return _McpReconciliation(
@@ -682,13 +725,15 @@ def _invalidate_published_tools_locked() -> None:
     ``_apply_mcp_reconciliation_locked`` did not change, so unchanged stdio
     sessions keep serving. Caller must hold ``_init_condition``.
     """
-    global _mcp_tools_cache, _cache_initialized, _mcp_config_snapshot, _cache_generation
+    global _mcp_tools_cache, _cache_initialized, _mcp_config_snapshot, _cache_generation, _initializing_generation
 
     _mcp_tools_cache = None
     _cache_initialized = False
     _mcp_config_snapshot = None
     _cache_generation += 1
-    _init_condition.notify_all()
+    # A superseded owner cleans up independently of the next initializer.
+    _initializing_generation = None
+    _notify_cache_waiters_locked()
 
 
 def _apply_mcp_reconciliation_locked(plan: _McpReconciliation):
@@ -710,6 +755,9 @@ def _apply_mcp_reconciliation_locked(plan: _McpReconciliation):
         assert revision is not None
         pool = get_session_pool()
         active, removed = _deployment_binding_delta(_applied_mcp_revision, revision)
+        if plan.protected:
+            active = {name: fingerprint for name, fingerprint in active.items() if name not in plan.protected}
+            removed = set(removed) - plan.protected
         previous_connections = _applied_mcp_revision.stdio_connections if _applied_mcp_revision is not None else {}
         re_epoching = sorted(name for name, fingerprint in active.items() if previous_connections.get(name) != fingerprint)
         logger.info(
@@ -729,7 +777,7 @@ def _apply_mcp_reconciliation_locked(plan: _McpReconciliation):
         # Evict only after the new epoch is installed: a lifecycle-token rotation
         # keeps the fingerprint but replaces the binding object, so evaluating
         # reuse against the pre-transition pool would wrongly retain the entry.
-        _evict_server_tool_entries_locked(revision, pool)
+        _evict_server_tool_entries_locked(revision, pool, plan.force_rebind)
 
         _applied_mcp_revision = revision
         _config_path, _config_signature = plan.path, plan.signature
@@ -776,7 +824,7 @@ def _plan_committed_mcp_reconciliation_locked(
         return None
 
     applied = _applied_mcp_revision
-    force_rebind = lifecycle_delta(applied.lifecycle_tokens, revision.lifecycle_tokens, revision.stdio_connections) if applied is not None else frozenset()
+    force_rebind = lifecycle_delta(applied.lifecycle_tokens, revision.lifecycle_tokens, revision.server_snapshots) if applied is not None else frozenset()
     if applied is not None and revision.effective_snapshot == applied.effective_snapshot and not force_rebind:
         # Equal snapshot implies equal active connections, so only the consumed
         # token map (e.g. tombstones) can have moved; record it without touching
@@ -888,8 +936,58 @@ def _is_cache_stale() -> bool:
 
 def _wait_for_initialization(generation: int | None) -> None:
     """Wait for an in-flight initialization without binding to any event loop."""
+
+    def settled():
+        return _cache_initialized or _initializing_generation != generation
+
     with _init_condition:
-        _init_condition.wait_for(lambda: _cache_initialized or _initializing_generation != generation)
+        _wait_for_cache_condition_locked(settled)
+
+
+def _wait_for_cache_condition_locked(settled: Callable[[], bool]) -> None:
+    if not has_assembly_cancellation():
+        _init_condition.wait_for(settled)
+        return
+    while not settled():
+        check_assembly_cancelled()
+        _init_condition.wait(timeout=0.1)
+    check_assembly_cancelled()
+
+
+_async_cache_waiters: set[asyncio.Future[None]] = set()
+
+
+def _wake_cache_waiter(waiter: asyncio.Future[None]) -> None:
+    if not waiter.done():
+        waiter.set_result(None)
+
+
+def _notify_cache_waiters_locked() -> None:
+    _init_condition.notify_all()
+    for waiter in _async_cache_waiters:
+        try:
+            waiter.get_loop().call_soon_threadsafe(_wake_cache_waiter, waiter)
+        except RuntimeError:
+            # A caller-owned loop can close as notification is scheduled.
+            if not waiter.get_loop().is_closed():
+                raise
+
+
+async def _wait_for_cache_change(settled: Callable[[], bool]) -> None:
+    """Wait for cache state changes without occupying a default executor thread."""
+    loop = asyncio.get_running_loop()
+    while True:
+        with _init_condition:
+            check_assembly_cancelled()
+            if settled():
+                return
+            waiter = loop.create_future()
+            _async_cache_waiters.add(waiter)
+        try:
+            await await_assembly_work(waiter)
+        finally:
+            with _init_condition:
+                _async_cache_waiters.discard(waiter)
 
 
 async def initialize_mcp_tools() -> list[BaseTool]:
@@ -902,10 +1000,11 @@ async def initialize_mcp_tools() -> list[BaseTool]:
     """
     global _mcp_tools_cache, _cache_initialized, _config_path, _config_signature
     global _initializing_generation, _cache_generation, _mcp_config_snapshot, _initialized_without_config
-    global _cache_reset_marker_signature, _applied_mcp_revision, _server_tool_cache
+    global _cache_reset_marker_signature, _server_tool_cache
 
     while True:
         with _init_condition:
+            check_assembly_cancelled()
             if _cache_initialized:
                 logger.info("MCP tools already initialized")
                 return _mcp_tools_cache or []
@@ -917,14 +1016,14 @@ async def initialize_mcp_tools() -> list[BaseTool]:
 
             waiting_generation = _initializing_generation
 
-        await asyncio.to_thread(_wait_for_initialization, waiting_generation)
+        await _wait_for_cache_change(lambda: _cache_initialized or _initializing_generation != waiting_generation)
 
     loaded_tools = None
     loaded_snapshot = None
     loaded_lifecycle = None
     loaded_fingerprints: dict[str, str] = {}
     loaded_revision = None
-    reusable_entries: dict[str, _ServerToolCacheEntry] = {}
+    claims: set[tuple[int, str]] = set()
     pending_entries: dict[str, _ServerToolCacheEntry] = {}
     candidate_groups: dict[str, ServerDiscoveryResult] = {}
     post_path = None
@@ -943,8 +1042,9 @@ async def initialize_mcp_tools() -> list[BaseTool]:
         # Read the exact revision we hand to discovery. Comparing pre/post file
         # snapshots alone cannot prove which revision produced the tools, because
         # get_mcp_tools() would otherwise read the file itself.
+        loaded_file_state = await asyncio.to_thread(_current_config_state)
         try:
-            loaded_config = ExtensionsConfig.from_file()
+            loaded_config = await asyncio.to_thread(ExtensionsConfig.from_file)
         except Exception as exc:
             # Never let a resolved-credential ValidationError reach a caller's
             # logger: from_file() resolves $VAR values before validation, so the
@@ -958,105 +1058,155 @@ async def initialize_mcp_tools() -> list[BaseTool]:
         loaded_snapshot = _effective_mcp_config_snapshot(loaded_config)
         loaded_fingerprints = _stdio_fingerprints(loaded_config)
         try:
-            loaded_lifecycle = effective_tokens(loaded_config, parse_mcp_lifecycle(loaded_config.model_extra or {}))
+            loaded_ledger = parse_mcp_lifecycle(loaded_config.model_extra or {})
+            loaded_lifecycle = effective_tokens(loaded_config, loaded_ledger)
         except InvalidMcpLifecycle:
             # An unverifiable ledger can never be published. Returning an empty
             # result would make the lazy caller retry forever and respawn stdio
             # servers, so retire any local state and abort discovery instead.
-            with _init_condition:
-                retired_for_invalid = _reset_mcp_tools_cache_state_and_retire_pool_locked()
-            if retired_for_invalid is not None:
-                retired_for_invalid.close_all_sync()
+            def retire_invalid_revision() -> bool:
+                with _init_condition:
+                    if _cache_generation != claim_generation or _current_config_state() != loaded_file_state:
+                        return False
+                    retired = _reset_mcp_tools_cache_state_and_retire_pool_locked()
+                if retired is not None:
+                    retired.close_all_sync()
+                return True
+
+            if not await await_drained(asyncio.to_thread(retire_invalid_revision)):
+                return []
             logger.warning("Extensions config mcpLifecycle is invalid; aborting MCP tool discovery")
             raise RuntimeError("Extensions config contains an invalid mcpLifecycle; fix or remove it before using MCP tools") from None
-        loaded_reset_signature = _current_cache_reset_marker_signature(_resolve_config_path())
+        loaded_reset_signature = await asyncio.to_thread(_current_cache_reset_marker_signature, loaded_file_state[0])
+
         # Claim the exact pool this generation owns under the same lock the
         # reset path takes, so verify-generation + capture-pool is one atomic
         # ownership handoff. A superseded initializer must never resolve the
         # singleton after the reset: that would install its stale fingerprint
         # into the replacement pool the successor initializer runs on.
-        retired_before_claim = None
         # The retired pool is always torn down, even when the validation further
         # down fails: reset_session_pool() only fences and unlinks the singleton,
         # so skipping close_all_sync() would leave that pool's owners running
         # without ever receiving a close signal. The teardown itself stays
         # outside every lock.
-        try:
-            with _init_condition:
-                if _cache_generation != claim_generation:
-                    logger.info("MCP cache was reset before tool discovery; discarding superseded initialization")
-                    return []
+        def claim_revision():
+            global _applied_mcp_revision, _cache_reset_marker_signature, _config_path, _config_signature, _initializing_generation
+            nonlocal claim_generation, loaded_file_state, loaded_revision
+            retired_before_claim = None
+            try:
+                with _init_condition:
+                    check_assembly_cancelled()
+                    if _cache_generation != claim_generation:
+                        logger.info("MCP configuration changed before tool discovery; discarding superseded initialization")
+                        return None
+                    current_path, current_signature = _current_config_state()
+                    if (current_path, current_signature) != loaded_file_state:
+                        # The edit may have landed just before from_file() read it,
+                        # or may only change the spelling of an effective setting.
+                        # Reuse the loaded revision only if it still matches disk.
+                        current = _read_stable_mcp_revision(current_path, current_signature) if current_path is not None and current_signature is not None else None
+                        if current is None or current[1].effective_snapshot != loaded_snapshot or current[1].lifecycle_tokens != loaded_lifecycle:
+                            logger.info("MCP configuration changed before tool discovery; discarding superseded initialization")
+                            return None
+                        loaded_file_state = current_path, current_signature
 
-                claimed_pool = get_session_pool()
-                if loaded_reset_signature != _cache_reset_marker_signature and _shared_reset_has_local_state_locked(claimed_pool):
-                    # A shared reset published after the last staleness check but
-                    # before this claim must retire local MCP state: adopting its
-                    # marker here would swallow the reset and keep serving pooled
-                    # sessions created before it. Retire first, then re-own this
-                    # claim under the new generation on the replacement pool. A
-                    # process with no local MCP state — not even a durable-task
-                    # caller's deployment binding — has nothing to retire, so it
-                    # adopts the current generation instead: that is how a restart
-                    # picks up an existing marker without a needless reset, and why
-                    # personal-domain-only state keeps its domain boundary.
-                    logger.info("Shared MCP cache reset generation changed before this claim; retiring local MCP state")
-                    retired_before_claim = _reset_mcp_tools_cache_state_and_retire_pool_locked()
-                    claim_generation = _cache_generation
-                    _initializing_generation = claim_generation
                     claimed_pool = get_session_pool()
-                # Claim the revision by *installing* it, not merely recording it, and
-                # do so before discovery runs: the applied baseline then really means
-                # "these deployment epochs are in place". A later observation must be
-                # classifiable against this revision even when nothing was ever
-                # published (failed/cancelled discovery), so a residual stdio binding
-                # from this revision can still be retired. An unbuildable revision
-                # clears the baseline instead, keeping the next change conservative
-                # rather than diffing against state we cannot trust.
-                # Record the marker this claim observed before anything can fail
-                # below: if it differed, the reset above already retired the state
-                # that generation required, so it must not be re-applied on retry.
-                _cache_reset_marker_signature = loaded_reset_signature
-                previous_revision = _applied_mcp_revision
-                loaded_revision = _derived_applied_revision(loaded_config)
-                if loaded_revision is None:
-                    _applied_mcp_revision = None
-                else:
-                    rejection = _frozen_task_snapshot_rejects(loaded_config)
-                    if rejection is not None:
-                        # Fail exactly as get_mcp_tools() would, but before any epoch
-                        # is installed, so the durable callers that still use the
-                        # frozen startup configuration keep working.
-                        logger.warning(
-                            "MCP configuration revision is rejected by the frozen durable-task snapshot (%s); no binding epoch installed",
-                            type(rejection).__name__,
-                        )
-                        raise rejection
-                    _install_claimed_revision_locked(claimed_pool, loaded_revision, previous=previous_revision)
-                    _applied_mcp_revision = loaded_revision
-                # Select the entries this exact revision may reuse. The revision
-                # and the pool are both fixed under this lock, and ``_binding_matches``
-                # proves the entry still owns the pool's current binding. An
-                # untrusted revision (``loaded_revision is None``) reuses nothing.
-                # Compare each entry's wrapper chain, not the applied baseline:
-                # a claim can observe an interceptor edit after reconciliation,
-                # and a failed claim already advanced that baseline on retry.
-                if loaded_revision is not None:
-                    for name in loaded_config.get_discoverable_mcp_servers():
-                        entry = _server_tool_cache.get(name)
-                        if (
-                            entry is not None
-                            and loaded_revision.server_snapshots.get(name) == entry.snapshot
-                            and loaded_revision.interceptors == entry.interceptors
-                            and _binding_matches(entry.result, name, loaded_fingerprints.get(name), claimed_pool)
-                        ):
-                            reusable_entries[name] = entry
-        finally:
-            if retired_before_claim is not None:
-                retired_before_claim.close_all_sync()
+                    if loaded_reset_signature != _cache_reset_marker_signature and _shared_reset_has_local_state_locked(claimed_pool):
+                        # A shared reset published after the last staleness check but
+                        # before this claim must retire local MCP state: adopting its
+                        # marker here would swallow the reset and keep serving pooled
+                        # sessions created before it. Retire first, then re-own this
+                        # claim under the new generation on the replacement pool. A
+                        # process with no local MCP state — not even a durable-task
+                        # caller's deployment binding — has nothing to retire, so it
+                        # adopts the current generation instead: that is how a restart
+                        # picks up an existing marker without a needless reset, and why
+                        # personal-domain-only state keeps its domain boundary.
+                        logger.info("Shared MCP cache reset generation changed before this claim; retiring local MCP state")
+                        retired_before_claim = _reset_mcp_tools_cache_state_and_retire_pool_locked()
+                        claim_generation = _cache_generation
+                        _initializing_generation = claim_generation
+                        claimed_pool = get_session_pool()
+                    # Claim the revision by *installing* it, not merely recording it, and
+                    # do so before discovery runs: the applied baseline then really means
+                    # "these deployment epochs are in place". A later observation must be
+                    # classifiable against this revision even when nothing was ever
+                    # published (failed/cancelled discovery), so a residual stdio binding
+                    # from this revision can still be retired. An unbuildable revision
+                    # clears the baseline instead, keeping the next change conservative
+                    # rather than diffing against state we cannot trust.
+                    # Record the marker this claim observed before anything can fail
+                    # below: if it differed, the reset above already retired the state
+                    # that generation required, so it must not be re-applied on retry.
+                    _cache_reset_marker_signature = loaded_reset_signature
+                    previous_revision = _applied_mcp_revision
+                    loaded_revision = _derived_applied_revision(loaded_config)
+                    if loaded_revision is None:
+                        _applied_mcp_revision = None
+                    else:
+                        rejection = _frozen_task_snapshot_rejects(loaded_config)
+                        if rejection is not None:
+                            # Fail exactly as get_mcp_tools() would, but before any epoch
+                            # is installed, so the durable callers that still use the
+                            # frozen startup configuration keep working.
+                            logger.warning(
+                                "MCP configuration revision is rejected by the frozen durable-task snapshot (%s); no binding epoch installed",
+                                type(rejection).__name__,
+                            )
+                            raise rejection
+                        from deerflow.mcp.tasks.runtime import unchanged_frozen_task_bindings
 
-        enabled_names = [name for name, server in loaded_config.get_discoverable_mcp_servers().items() if not server.uses_user_scoped_stdio_auth]
+                        unchanged = frozenset()
+                        if previous_revision is None and loaded_ledger is not None:
+                            # The full initializer may have skipped an incompatible
+                            # revision. Only a ledger distinguishes the same-fingerprint
+                            # transitions it could have missed before this claim.
+                            unchanged = unchanged_frozen_task_bindings(loaded_config, loaded_ledger.servers)
+                        from deerflow.mcp.oauth import forget_retained_mcp_oauth_rotations
+
+                        forget_retained_mcp_oauth_rotations(None, loaded_config.mcp_servers.keys(), deployment=loaded_config)
+                        _install_claimed_revision_locked(claimed_pool, loaded_revision, previous=previous_revision, unchanged_frozen=unchanged)
+                        _applied_mcp_revision = loaded_revision
+                        _config_path, _config_signature = loaded_file_state
+                return claimed_pool
+            finally:
+                if retired_before_claim is not None:
+                    retired_before_claim.close_all_sync()
+
+        claimed_pool = await await_drained(asyncio.to_thread(claim_revision))
+        if claimed_pool is None:
+            return []
+
+        enabled_names = _shared_server_names(loaded_config)
+        try:
+            while True:
+                with _init_condition:
+                    check_assembly_cancelled()
+                    reserved = _reserve_server_discoveries_locked(claim_generation, enabled_names, loaded_revision, claimed_pool)
+                    if reserved is not None:
+                        reusable_entries, claims = reserved
+                        break
+                # A competing finite discovery can fail without reconciling
+                # a write that landed while we waited.
+                await _wait_for_cache_change(lambda: claim_generation != _cache_generation or all((claim_generation, name) not in _server_discoveries for name in enabled_names))
+                await asyncio.to_thread(verify_selected_discovery_generation, claim_generation)
+        except McpDiscoveryChanged:
+            return []
         missing_names = [name for name in enabled_names if name not in reusable_entries]
         discovered_groups: dict[str, ServerDiscoveryResult] = {}
+
+        def verify_discovery_revision() -> None:
+            with _init_condition:
+                if _cache_generation != claim_generation:
+                    raise McpDiscoveryChanged("MCP cache changed during discovery")
+                path, signature = _current_config_state()
+                if _current_cache_reset_marker_signature(path) != loaded_reset_signature:
+                    raise McpDiscoveryChanged("MCP cache reset during discovery")
+                if (path, signature) != loaded_file_state:
+                    current = _read_stable_mcp_revision(path, signature) if path is not None and signature is not None else None
+                    if current is None or current[1].effective_snapshot != loaded_snapshot or current[1].lifecycle_tokens != loaded_lifecycle:
+                        raise McpDiscoveryChanged("MCP configuration changed during discovery")
+
         try:
             if missing_names:
                 # Only the missing servers are re-discovered; ``get_mcp_tools_by_server``
@@ -1066,7 +1216,11 @@ async def initialize_mcp_tools() -> list[BaseTool]:
                     extensions_config=loaded_config,
                     server_names=missing_names,
                     session_pool=claimed_pool,
+                    verify_selection=verify_discovery_revision,
                 )
+        except McpDiscoveryChanged:
+            await asyncio.to_thread(refresh_mcp_cache_if_active)
+            return []
         except StaleMCPBindingError:
             # The pool this claim owns was retired while discovery was running.
             # That is the same cache race as a generation change, so keep the
@@ -1088,7 +1242,12 @@ async def initialize_mcp_tools() -> list[BaseTool]:
             for name, result in discovered_groups.items():
                 snapshot = loaded_revision.server_snapshots.get(name)
                 if snapshot is not None:
-                    pending_entries[name] = _ServerToolCacheEntry(snapshot=snapshot, interceptors=loaded_revision.interceptors, result=result)
+                    pending_entries[name] = _ServerToolCacheEntry(
+                        snapshot=snapshot,
+                        interceptors=loaded_revision.interceptors,
+                        result=result,
+                        remote_generation=_remote_discovery_generation(loaded_revision, name),
+                    )
         if enabled_names and not candidate_groups:
             # No enabled server produced a successful discovery result: this is
             # a total discovery failure, not a legitimately empty configuration
@@ -1098,10 +1257,10 @@ async def initialize_mcp_tools() -> list[BaseTool]:
             # claim) without spinning inside a single ``get_cached_mcp_tools``.
             raise RuntimeError("MCP discovery produced no results for any enabled server")
         loaded_tools = _flatten_server_tool_groups(enabled_names, candidate_groups)
-        post_path, post_sig = _current_config_state()
-        post_reset_signature = _current_cache_reset_marker_signature(post_path)
+        post_path, post_sig = await asyncio.to_thread(_current_config_state)
+        post_reset_signature = await asyncio.to_thread(_current_cache_reset_marker_signature, post_path)
         if post_path is not None and post_sig is not None:
-            post_loaded = _read_stable_mcp_revision(post_path, post_sig)
+            post_loaded = await asyncio.to_thread(_read_stable_mcp_revision, post_path, post_sig)
             if post_loaded is not None:
                 _post_config, post_revision = post_loaded
                 post_snapshot = post_revision.effective_snapshot
@@ -1116,27 +1275,30 @@ async def initialize_mcp_tools() -> list[BaseTool]:
             # config that appeared mid-flight is not published as an unpinned
             # cache; the snapshot comparison still rejects a different revision.
             try:
-                fallback_snapshot = _effective_mcp_config_snapshot(ExtensionsConfig.from_file())
+                fallback = await asyncio.to_thread(ExtensionsConfig.from_file)
+                fallback_snapshot = _effective_mcp_config_snapshot(fallback)
             except Exception as exc:
                 logger.warning(
                     "Could not load extensions config after MCP tool discovery (%s); discarding result",
                     type(exc).__name__,
                 )
                 fallback_snapshot = None
-            recheck_path, recheck_sig = _current_config_state()
+            recheck_path, recheck_sig = await asyncio.to_thread(_current_config_state)
             post_snapshot = fallback_snapshot if recheck_path is None and recheck_sig is None else None
             post_lifecycle = {}
         init_succeeded = True
     finally:
         if not init_succeeded:
             with _init_condition:
+                _server_discoveries.difference_update(claims)
                 if _initializing_generation == claim_generation:
                     _initializing_generation = None
-                _init_condition.notify_all()
+                _notify_cache_waiters_locked()
 
     retired_pool = None
     with _init_condition:
         try:
+            check_assembly_cancelled()
             if _cache_generation != claim_generation:
                 logger.info("MCP cache was reset during initialization; discarding stale result")
                 return []
@@ -1176,9 +1338,10 @@ async def initialize_mcp_tools() -> list[BaseTool]:
                 logger.info("MCP tools initialized: %d tool(s) loaded (config path: %s)", len(_mcp_tools_cache), _config_path)
                 return _mcp_tools_cache
         finally:
+            _server_discoveries.difference_update(claims)
             if _initializing_generation == claim_generation:
                 _initializing_generation = None
-            _init_condition.notify_all()
+            _notify_cache_waiters_locked()
 
     if retired_pool is not None:
         retired_pool.close_all_sync()
@@ -1202,6 +1365,7 @@ def get_cached_mcp_tools() -> list[BaseTool]:
         retired_pool = None
         waiting_generation = None
         with _init_condition:
+            check_assembly_cancelled()
             plan = _plan_mcp_reconciliation_locked()
             if plan is not None:
                 if plan.kind == _RECONCILE_SELECTIVE:
@@ -1227,8 +1391,7 @@ def get_cached_mcp_tools() -> list[BaseTool]:
         if waiting_generation is not None:
             # Re-acquire the condition before waiting so the predicate cannot miss
             # a wakeup, and wait on the exact generation that was observed.
-            with _init_condition:
-                _init_condition.wait_for(lambda: _cache_initialized or _initializing_generation != waiting_generation)
+            _wait_for_initialization(waiting_generation)
             continue
 
         logger.info("MCP tools not initialized, performing lazy initialization...")
@@ -1245,9 +1408,10 @@ def get_cached_mcp_tools() -> list[BaseTool]:
                 asyncio.run(initialize_mcp_tools())
             elif loop.is_running():
                 import concurrent.futures
+                from contextvars import copy_context
 
                 with concurrent.futures.ThreadPoolExecutor() as executor:
-                    future = executor.submit(asyncio.run, initialize_mcp_tools())
+                    future = executor.submit(copy_context().run, asyncio.run, initialize_mcp_tools())
                     future.result()
             else:
                 loop.run_until_complete(initialize_mcp_tools())
@@ -1265,7 +1429,152 @@ def get_cached_mcp_tools() -> list[BaseTool]:
                 return _mcp_tools_cache or []
 
 
-def refresh_mcp_cache_if_active() -> bool:
+def _shared_server_names(config) -> list[str]:
+    return [name for name, server in config.get_discoverable_mcp_servers().items() if not server.uses_user_scoped_stdio_auth]
+
+
+def _reserve_server_discoveries_locked(generation, names, revision, pool):
+    if generation != _cache_generation:
+        raise McpDiscoveryChanged("MCP bindings changed before discovery")
+    entries = {}
+    if revision is not None:
+        for name in names:
+            entry = _server_tool_cache.get(name)
+            if (
+                entry is not None
+                and entry.snapshot == revision.server_snapshots.get(name)
+                and entry.interceptors == revision.interceptors
+                and entry.remote_generation == _remote_discovery_generation(revision, name)
+                and _binding_matches(entry.result, name, revision.stdio_connections.get(name), pool)
+            ):
+                entries[name] = entry
+    claims = {(generation, name) for name in names if name not in entries}
+    if not claims.isdisjoint(_server_discoveries):
+        return None
+    _server_discoveries.update(claims)
+    return entries, claims
+
+
+def _selected_discovery_pool_locked(config, source: tuple[Path | None, _ConfigSignature | None], unavailable: frozenset[str]) -> "MCPSessionPool":
+    """Pin a finite discovery to the current pool without populating the global tool list."""
+    global _applied_mcp_revision, _cache_reset_marker_signature, _config_path, _config_signature
+
+    from deerflow.config.extensions_config import ExtensionsConfig
+    from deerflow.mcp.session_pool import get_session_pool
+    from deerflow.mcp.tasks.runtime import frozen_task_lifecycle_tokens, unchanged_frozen_task_bindings
+
+    path, signature = _current_config_state()
+    if (path, signature) != source:
+        raise McpDiscoveryChanged("MCP catalog changed before discovery")
+    marker = _current_cache_reset_marker_signature(path)
+    current = ExtensionsConfig.from_file()
+    if _effective_mcp_config_snapshot(current) != _effective_mcp_config_snapshot(config) or _current_config_state() != (path, signature):
+        raise McpDiscoveryChanged("MCP configuration changed before discovery")
+    pool = get_session_pool()
+    if _applied_mcp_revision is None:
+        revision = _mcp_revision_from_config(config)
+        unchanged = unchanged_frozen_task_bindings(config, revision.lifecycle_tokens)
+        if unavailable:
+            revision = _exclude_unavailable_task_bindings(revision, unavailable, frozen_task_lifecycle_tokens())
+            active = revision.stdio_connections
+            pool.reconcile_bindings(active, (), domain="deployment", force_rebind=frozenset(active) - unchanged)
+        else:
+            _install_claimed_revision_locked(pool, revision, previous=None, unchanged_frozen=unchanged)
+        _applied_mcp_revision = revision
+        _cache_reset_marker_signature = marker
+        _config_path, _config_signature = path, signature
+    elif marker != _cache_reset_marker_signature or _applied_mcp_revision.effective_snapshot != _effective_mcp_config_snapshot(config):
+        raise McpDiscoveryChanged("MCP configuration changed during reconciliation")
+    return pool
+
+
+def discover_selected_servers(
+    config,
+    names: list[str],
+    owner: str | None,
+    *,
+    source: tuple[Path | None, _ConfigSignature | None] | None,
+    verify_catalog: Callable[[], None] | None = None,
+) -> tuple[dict[str, ServerDiscoveryResult], int]:
+    """Reuse published groups before name deduplication. Keep user-scoped results local."""
+    from deerflow.mcp.session_pool import StaleMCPBindingError
+    from deerflow.mcp.tasks.runtime import frozen_task_server_conflicts
+    from deerflow.mcp.tools import _flatten_server_tool_groups, get_mcp_tools_by_server
+    from deerflow.tools.sync import make_sync_tool_wrapper
+
+    global _mcp_tools_cache
+
+    with _init_condition:
+        check_assembly_cancelled()
+        _, unavailable = frozen_task_server_conflicts(config) if names else (frozenset(), frozenset())
+        names = [name for name in names if name not in unavailable]
+        if not names:
+            return {}, _cache_generation
+        assert source is not None
+        pool = _selected_discovery_pool_locked(config, source, unavailable)
+        generation = _cache_generation
+        revision = _applied_mcp_revision
+        assert revision is not None
+        shared = {name for name in names if not config.mcp_servers[name].uses_user_scoped_stdio_auth}
+        while (reserved := _reserve_server_discoveries_locked(generation, shared, revision, pool)) is None:
+            _init_condition.wait(timeout=0.1)
+            check_assembly_cancelled()
+        entries, claims = reserved
+        groups = {name: entry.result for name, entry in entries.items()}
+
+    try:
+
+        def verify_selection() -> None:
+            check_assembly_cancelled()
+            verify_selected_discovery_generation(generation, source=source)
+            if verify_catalog is not None:
+                verify_catalog()
+            check_assembly_cancelled()
+
+        # A reservation wait can cross a write even when the previous claim
+        # failed without advancing the deployment generation.
+        verify_selection()
+        missing = [name for name in names if name not in groups]
+        if missing:
+            discover = make_sync_tool_wrapper(get_mcp_tools_by_server, "selected MCP discovery")
+            try:
+                groups.update(discover(config, server_names=missing, stdio_user_id=owner, session_pool=pool, finite_selection=True, verify_selection=verify_selection))
+            except StaleMCPBindingError as exc:
+                raise McpDiscoveryChanged("MCP bindings changed before discovery") from exc
+        verify_selection()
+        with _init_condition:
+            check_assembly_cancelled()
+            if generation != _cache_generation or any(not _binding_matches(group, name, revision.stdio_connections.get(name), pool) for name, group in groups.items()):
+                raise McpDiscoveryChanged("MCP bindings changed during discovery")
+            recovered = shared.intersection(groups).difference(entries)
+            for name in recovered:
+                _server_tool_cache[name] = _ServerToolCacheEntry(
+                    revision.server_snapshots[name],
+                    revision.interceptors,
+                    groups[name],
+                    remote_generation=_remote_discovery_generation(revision, name),
+                )
+            if recovered and _cache_initialized:
+                # A finite retry can repair a partial full discovery. Publish
+                # both views under the same lock, preserving declaration order.
+                published = {name: entry.result for name, entry in _server_tool_cache.items()}
+                _mcp_tools_cache = _flatten_server_tool_groups(_shared_server_names(config), published)
+        return groups, generation
+    finally:
+        with _init_condition:
+            _server_discoveries.difference_update(claims)
+            _notify_cache_waiters_locked()
+
+
+def verify_selected_discovery_generation(generation: int, *, source: tuple[Path | None, _ConfigSignature | None] | None = None) -> None:
+    """Reject a reset or reconfiguration during another catalog's discovery."""
+    refresh_mcp_cache_if_active(preserve_frozen=source is not None)
+    with _init_condition:
+        if generation != _cache_generation or (source is not None and _current_config_state() != source):
+            raise McpDiscoveryChanged("MCP bindings changed during discovery")
+
+
+def refresh_mcp_cache_if_active(*, preserve_frozen: bool = False) -> bool:
     """Retire stale MCP cache state without lazily initializing tools.
 
     Tool assembly skips ``get_cached_mcp_tools()`` when no MCP server is
@@ -1292,7 +1601,7 @@ def refresh_mcp_cache_if_active() -> bool:
     retired_pool = None
     retired = False
     with _init_condition:
-        plan = _plan_mcp_reconciliation_locked()
+        plan = _plan_mcp_reconciliation_locked(preserve_frozen=preserve_frozen)
         if plan is not None:
             retired_pool = _apply_mcp_reconciliation_locked(plan)
             retired = True
@@ -1303,23 +1612,18 @@ def refresh_mcp_cache_if_active() -> bool:
 
 def _reset_mcp_tools_cache_state() -> None:
     """Reset cache state under ``_init_condition`` / ``_init_lock``."""
-    global _mcp_tools_cache, _cache_initialized, _config_path, _config_signature
-    global _cache_generation, _mcp_config_snapshot, _initialized_without_config
+    global _config_path, _config_signature, _initialized_without_config
     global _cache_reset_marker_signature, _applied_mcp_revision
 
-    _mcp_tools_cache = None
     _server_tool_cache.clear()
-    _cache_initialized = False
     _config_path = None
     _config_signature = None
-    _mcp_config_snapshot = None
     _initialized_without_config = False
     _cache_reset_marker_signature = None
     # The replacement pool starts with no bindings, so there is no applied
     # reconciliation baseline to diff against until the next discovery runs.
     _applied_mcp_revision = None
-    _cache_generation += 1
-    _init_condition.notify_all()
+    _invalidate_published_tools_locked()
 
 
 def _reset_mcp_tools_cache_state_and_retire_pool_locked():

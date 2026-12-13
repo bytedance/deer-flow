@@ -133,7 +133,7 @@ def _server_subject(key: McpOAuthTokenKey) -> str:
     return f"MCP server '{key.server_key}'"
 
 
-def oauth_config_fingerprint(oauth: McpOAuthConfig) -> str:
+def oauth_config_fingerprint(oauth: McpOAuthConfig, *, deployment_generation: str | None = None) -> str:
     """Identify the configured token chain, so a changed seed wins over a stored rotation.
 
     Covers what makes an issued refresh token valid: endpoint, client, grant,
@@ -142,6 +142,10 @@ def oauth_config_fingerprint(oauth: McpOAuthConfig) -> str:
     is stored, never the seed itself.
     """
     identity = [oauth.token_url, oauth.client_id, oauth.grant_type, oauth.scope, oauth.audience, oauth.refresh_token]
+    if deployment_generation is not None:
+        # Preserve legacy rows when the catalog has never advanced this grant.
+        # A replacement generation must not read the retired grant's row.
+        identity.append(deployment_generation)
     return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 

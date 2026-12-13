@@ -111,7 +111,7 @@ from deerflow.runtime.secret_context import (
     validate_run_metadata_secrets,
 )
 from deerflow.runtime.stream_modes import normalize_stream_modes
-from deerflow.runtime.user_context import get_current_user, reset_current_user, set_current_user
+from deerflow.runtime.user_context import EMBEDDED_STORAGE_FALLBACK_KEY, get_current_user, reset_current_user, set_current_user
 from deerflow.sandbox.lease import SANDBOX_SERVER_OWNED_CONTEXT_KEYS
 from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
 from deerflow.scheduler.runtime import ScheduledLaunchClaim, scheduler_tools_enabled
@@ -1259,6 +1259,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: frozenset[str] = (
             "__run_tool_progress_recorder",
             "__run_input_control",
             "__tool_approval_runtime",
+            EMBEDDED_STORAGE_FALLBACK_KEY,
             "langgraph_auth_user",
             "langgraph_auth_user_id",
             THREAD_INCARNATION_METADATA_GUARD_KEY,

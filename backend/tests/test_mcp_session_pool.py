@@ -7,6 +7,7 @@ import stat
 import sys
 import threading
 import weakref
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -29,6 +30,33 @@ def _reset_pool():
     reset_session_pool()
     yield
     reset_session_pool()
+
+
+@pytest.mark.asyncio
+async def test_new_session_is_checked_in_its_owner_before_launch_and_initialization(monkeypatch):
+    pool = MCPSessionPool()
+    caller = asyncio.current_task()
+    events = []
+
+    async def verify_create():
+        assert asyncio.current_task() is not caller
+        events.append("verified")
+
+    async def initialize():
+        events.append("initialized")
+
+    @asynccontextmanager
+    async def create_session(_connection):
+        events.append("opened")
+        yield SimpleNamespace(initialize=initialize)
+        events.append("closed")
+
+    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", create_session)
+    try:
+        await pool.get_session("docs", "user:thread", {"transport": "stdio", "command": "offline-fixture"}, domain="personal", verify_create=verify_create)
+    finally:
+        await pool.close_all()
+    assert events == ["verified", "opened", "verified", "initialized", "closed"]
 
 
 def _legacy_tool_runtime(*, thread_id: str = "default"):

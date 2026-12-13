@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError
@@ -59,8 +60,14 @@ class SqlManagedSubagentStore(ManagedSubagentStore):
             raise ManagedSubagentExistsError(f"Managed subagent '{definition.name}' already exists") from exc
 
     def update(self, definition: ManagedSubagentDefinition) -> None:
-        document = definition.model_dump(mode="json")
-        stmt = select(ManagedSubagentRow).where(ManagedSubagentRow.name == definition.name)
+        self._update_document(definition.name, lambda _: definition)
+
+    def update_with(self, name: str, change: Callable[[ManagedSubagentDefinition], ManagedSubagentDefinition]) -> ManagedSubagentDefinition:
+        return self._update_document(name, lambda document: change(ManagedSubagentDefinition.model_validate(document)))
+
+    def _update_document(self, name: str, change: Callable[[dict[str, Any]], ManagedSubagentDefinition]) -> ManagedSubagentDefinition:
+        normalized = _normalized_name(name)
+        stmt = select(ManagedSubagentRow).where(ManagedSubagentRow.name == normalized)
         with self._Session() as session:
             # Serialize writers before reading updated_at, so each sees the
             # preceding commit's stamp even when both clocks return the same time.
@@ -70,8 +77,11 @@ class SqlManagedSubagentStore(ManagedSubagentStore):
                 stmt = stmt.with_for_update()
             row = session.execute(stmt).scalar_one_or_none()
             if row is None:
-                raise FileNotFoundError(f"Managed subagent not found: {definition.name}")
-            row.definition = document
+                raise FileNotFoundError(f"Managed subagent not found: {name}")
+            updated = change(row.definition)
+            if updated.name != normalized:
+                raise ValueError("Cannot rename a managed subagent")
+            row.definition = updated.model_dump(mode="json")
             # Peer registries key their snapshots by (id, updated_at), so
             # advance the stamp even when the wall clock stalls or moves back.
             now = datetime.now(UTC)
@@ -83,6 +93,7 @@ class SqlManagedSubagentStore(ManagedSubagentStore):
                     now = current + timedelta(microseconds=1)
             row.updated_at = now
             session.commit()
+            return updated
 
     def delete(self, name: str) -> bool:
         normalized = _normalized_name(name)

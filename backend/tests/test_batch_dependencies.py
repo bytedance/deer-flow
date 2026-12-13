@@ -168,7 +168,7 @@ async def test_cancelled_batch_does_not_release_waiting_dependencies(repo):
         max_live_items=5,
         max_running_items=4,
     )
-    now = datetime(2026, 1, 1, tzinfo=UTC)
+    now = datetime.now(UTC)
     claimed = {item["item_key"]: item for item in await claim(repo, now=now, limit=4)}
     artifact = {"path": "reports/done.md"}
     assert await finish(repo, claimed["done"], result_artifact=artifact, completed_at=now)
@@ -246,7 +246,7 @@ async def test_cancelled_batch_does_not_release_waiting_dependencies(repo):
 @pytest.mark.asyncio
 async def test_batch_cancel_rolls_back_after_item_update(repo):
     await create(repo, [{"key": "a", "prompt": "A"}], continuation={"prompt": "Summarize"})
-    now = datetime(2026, 1, 1, tzinfo=UTC)
+    now = datetime.now(UTC)
     item = (await claim(repo, now=now))[0]
     batch_before = await repo.get_batch("batch", user_id="owner")
     assert batch_before["continuation_status"] == "pending"
@@ -294,3 +294,92 @@ async def test_capped_attempt_can_retry_before_releasing_its_dependent(repo):
     ready = await claim(repo)
     assert [item["item_key"] for item in ready] == ["b"]
     assert ready[0]["attempt"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovery", ["expired", "blocked"])
+async def test_worker_summary_preserves_pause_after_scan(repo, monkeypatch, recovery):
+    if get_engine().dialect.name != "sqlite":
+        pytest.skip("PostgreSQL locks the parent during the scan")
+    from deerflow.persistence.subagent_batches.model import SubagentBatchRow
+
+    items = [{"key": "a", "prompt": "Source"}, {"key": "b", "prompt": "Independent"}]
+    if recovery == "blocked":
+        items.append({"key": "d", "prompt": "Needs source", "depends_on": ["a"]})
+    await create(repo, items)
+    now = datetime.now(UTC)
+    (first,) = await claim(repo, now=now, limit=1)
+    if recovery == "blocked":
+        assert await finish(repo, first, succeeded=False)
+    await repo.pause_batch("batch", user_id="owner")
+    resumed = await repo.resume_batch("batch", user_id="owner")
+    assert resumed["status"] == "queued"
+
+    session = get_session_factory()()
+    execute = session.execute
+    paused = False
+
+    async def pause_after_scan(statement, *args, **kwargs):
+        nonlocal paused
+        result = await execute(statement, *args, **kwargs)
+        if not paused and getattr(statement, "is_select", False) and statement.column_descriptions[0]["entity"] is SubagentBatchRow:
+            peer = await repo.pause_batch("batch", user_id="owner")
+            assert peer["status"] == "paused"
+            paused = True
+        return result
+
+    monkeypatch.setattr(session, "execute", pause_after_scan)
+    worker = SubagentBatchRepository(lambda: session)
+    claimed = await claim(worker, now=now + timedelta(seconds=121))
+    assert paused
+    assert claimed == []
+    current = await repo.get_batch("batch", user_id="owner")
+    assert current["status"] == "paused"
+    assert current["counts"]["queued"] == 1
+    await repo.resume_batch("batch", user_id="owner")
+    assert [it["item_key"] for it in await claim(repo)] == ["b"]
+    assert await claim(repo) == []
+
+
+@pytest.mark.asyncio
+async def test_dependency_failure_rolls_back_with_parent_summary(repo, monkeypatch):
+    await create(repo, [{"key": "a", "prompt": "Source"}, {"key": "d", "prompt": "Needs source", "depends_on": ["a"]}])
+    (first,) = await claim(repo)
+    assert await finish(repo, first, succeeded=False)
+
+    async def interrupt(session, batch, *, now):
+        raise RuntimeError("interrupted before summary")
+
+    monkeypatch.setattr(repo, "_refresh_batch_status", interrupt)
+    with pytest.raises(RuntimeError, match="interrupted before summary"):
+        await claim(repo)
+    reopened = SubagentBatchRepository(get_session_factory())
+    previous = await reopened.get_batch("batch", user_id="owner")
+    assert previous["counts"]["failed"] == 1
+    assert previous["counts"]["pending"] == 1
+    assert await claim(reopened) == []
+    final = await reopened.get_batch("batch", user_id="owner")
+    assert final["counts"]["failed"] == 2
+    assert final["status"] == "failed"
+    assert final["completed_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_poll_repairs_incomplete_dependency_summary(repo):
+    from sqlalchemy import update
+
+    from deerflow.persistence.subagent_batches.model import SubagentBatchRow
+
+    await create(repo, [{"key": "a", "prompt": "Source"}, {"key": "d", "prompt": "Needs source", "depends_on": ["a"]}])
+    (first,) = await claim(repo)
+    assert await finish(repo, first, succeeded=False)
+    assert await claim(repo) == []
+    # A historical SQLite process could commit the dependency UPDATE
+    # separately and exit before publishing the parent's terminal state.
+    async with get_session_factory()() as session:
+        await session.execute(update(SubagentBatchRow).where(SubagentBatchRow.id == "batch").values(status="running", completed_at=None))
+        await session.commit()
+    assert await claim(repo) == []
+    final = await repo.get_batch("batch", user_id="owner")
+    assert final["status"] == "failed"
+    assert final["completed_at"] is not None

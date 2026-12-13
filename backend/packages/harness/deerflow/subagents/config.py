@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from deerflow.config.prompt_overlay import PromptOverlay
+from deerflow.config.subagents_config import normalize_inherited_mcp_selection, validate_mcp_selection
 
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
@@ -19,6 +20,8 @@ class SubagentConfig:
         description: When Claude should delegate to this subagent.
         system_prompt: The system prompt that guides the subagent's behavior.
         tools: Optional list of tool names to allow. If None, inherits all tools.
+        mcp_plugins: Installation IDs, an empty list to disable MCP, or None to inherit.
+        mcp_personal_owners: Managed personal installation owners. An empty map pins all IDs to deployment.
         disallowed_tools: Optional list of tool names to deny.
         skills: Optional allowlist for skill discovery, activation, and sandbox files.
                 If None, inherits the parent agent's available skills (all enabled
@@ -58,6 +61,14 @@ class SubagentConfig:
     max_turns: int = 50
     timeout_seconds: int = 900
     prompt_overlay: PromptOverlay = field(default_factory=PromptOverlay)
+    mcp_plugins: list[str] | None = None
+    mcp_personal_owners: dict[str, str] | None = None
+
+    def __post_init__(self) -> None:
+        validate_mcp_selection(self.mcp_plugins)
+
+    def effective_mcp_plugins(self, metadata: dict) -> list[str] | None:
+        return self.mcp_plugins if self.mcp_plugins is not None else normalize_inherited_mcp_selection(metadata.get("mcp_plugins"))
 
 
 def _default_model_name(app_config: "AppConfig") -> str:
