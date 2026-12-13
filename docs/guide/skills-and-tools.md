@@ -83,6 +83,10 @@ The `.xlsx` reader continues to use the spatial extension. Legacy workbooks that
 cannot be opened are reported and skipped while other input files continue;
 analysis fails if no tables can be loaded.
 
+The data-analysis console preview displays carriage returns and line feeds in
+column names and values as `\r` and `\n` so each result row fits on one line.
+Export to CSV or JSON to preserve the original line breaks.
+
 Administrators can see **Could not load** warnings in Capability Center > Skills
 when their own custom skill's `SKILL.md` contains invalid YAML. Warnings show the
 package-relative file and, when available, its line and column, with a quoting
