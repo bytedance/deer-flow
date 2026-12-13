@@ -343,11 +343,15 @@ def test_open_create_labels_sandbox_identity_and_mode(monkeypatch):
 
     backend.create(thread_id="thread", sandbox_id="labelled-open")
 
-    assert captured["labels"] == {
+    labels = captured["labels"]
+    # The per-start token identifies this exact start to a later reconcile.
+    start_token = labels.pop("deerflow.start_token")
+    assert labels == {
         "deerflow.sandbox_id": "labelled-open",
         "deerflow.role": "sandbox",
         "deerflow.network_mode": "open",
     }
+    assert len(start_token) == 32
 
 
 def test_create_internal_network_isolates_both_gateway_families_and_labels_policy(monkeypatch):
@@ -3567,7 +3571,10 @@ def test_restricted_network_proxy_enforces_and_approves_real_traffic(monkeypatch
         direct = sandbox_fetch("https://example.com/", use_proxy=False)
         assert direct.returncode != 0
     finally:
-        backend._cleanup_restricted_resources(sandbox_id)
+        # This test builds the sidecar set by hand, so it has no start token to
+        # authorize the rollback's gated stop; stop its own container directly.
+        backend._stop_container(container_name)
+        backend._cleanup_restricted_resources(sandbox_id, stop_sandbox=False)
         release_port(port)
 
 

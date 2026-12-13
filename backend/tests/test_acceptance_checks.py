@@ -1427,6 +1427,7 @@ class TestTestsPassedLeaf:
         assert "passing test summary" in leaf["detail"]
 
     def test_wrapped_command_still_matches(self):
+        # A silent cd prefix leaves the summary attributable to make test.
         executions = [_bash_execution("cd backend && make test", output_tail="3 passed")]
         verdict = check_acceptance_criteria(["tests_passed:make test"], bash_executions=executions)
 
@@ -2158,11 +2159,6 @@ class TestTestsPassedLeaf:
         leaf = verdict["leaves"][0]
         assert leaf["checked"] is False
         assert leaf["holds"] is False
-
-    def test_silent_preceding_segments_keep_output_attributable(self):
-        executions = [_bash_execution("cd backend && make test", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:make test"], bash_executions=executions)
-        assert verdict["leaves"][0]["holds"] is True
 
     def test_non_silent_invocation_forms_are_rejected(self):
         """PR review: allowlisted names with output-emitting forms —
