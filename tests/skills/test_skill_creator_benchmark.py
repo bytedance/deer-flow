@@ -844,3 +844,79 @@ def test_load_run_results_tolerates_malformed_eval_metadata_and_orders_evals_num
     assert benchmark["metadata"]["delta_eval_ids"] == [1, expected_eval2_id]
     assert benchmark["run_summary"]["delta"]["pass_rate"] == "+0.50"
 
+
+def test_duplicate_eval_and_run_ids_warn_and_skip_without_skewing_stats(
+    tmp_path, benchmark_script, capsys
+):
+    eval_case = tmp_path / "leading_zero_eval"
+    _write_grade_json(eval_case / "eval-7" / "with_skill" / "run-1", pass_rate=1.0)
+    _write_grade_json(eval_case / "eval-7" / "without_skill" / "run-1", pass_rate=0.5)
+    _write_grade_json(eval_case / "eval-007" / "with_skill" / "run-1", pass_rate=0.0)
+
+    benchmark = benchmark_script["generate_benchmark"](eval_case)
+    err = capsys.readouterr().err
+
+    assert benchmark["metadata"]["evals_run"] == [7]
+    assert benchmark["metadata"]["runs_per_configuration"] == 1
+    assert "run_counts_by_eval" not in benchmark["metadata"]
+    assert benchmark["run_summary"]["with_skill"]["pass_rate"]["mean"] == 1.0
+    assert benchmark["run_summary"]["delta"]["pass_rate"] == "+0.50"
+    assert "duplicate eval_id 7" in err
+    assert "eval-007" in err
+    assert "eval-7" in err
+
+    run_case = tmp_path / "leading_zero_run"
+    _write_grade_json(run_case / "eval-1" / "with_skill" / "run-1", pass_rate=1.0)
+    _write_grade_json(run_case / "eval-1" / "with_skill" / "run-01", pass_rate=0.0)
+    _write_grade_json(run_case / "eval-1" / "without_skill" / "run-1", pass_rate=0.5)
+
+    benchmark = benchmark_script["generate_benchmark"](run_case)
+    err = capsys.readouterr().err
+
+    assert benchmark["metadata"]["runs_per_configuration"] == 1
+    assert "run_counts_by_eval" not in benchmark["metadata"]
+    assert benchmark["run_summary"]["with_skill"]["pass_rate"]["mean"] == 1.0
+    assert benchmark["run_summary"]["delta"]["pass_rate"] == "+0.50"
+    assert "duplicate run_number 1" in err
+    assert "run-01" in err
+    assert "run-1" in err
+
+    meta_case = tmp_path / "metadata_collision"
+    _write_grade_json(meta_case / "eval-1" / "with_skill" / "run-1", pass_rate=1.0)
+    _write_grade_json(meta_case / "eval-1" / "without_skill" / "run-1", pass_rate=0.5)
+    (meta_case / "eval-1" / "eval_metadata.json").write_text(
+        json.dumps({"eval_id": 2}), encoding="utf-8"
+    )
+    _write_grade_json(meta_case / "eval-2" / "with_skill" / "run-1", pass_rate=0.0)
+    _write_grade_json(meta_case / "eval-2" / "without_skill" / "run-1", pass_rate=0.5)
+
+    benchmark = benchmark_script["generate_benchmark"](meta_case)
+    err = capsys.readouterr().err
+
+    assert benchmark["metadata"]["evals_run"] == [2]
+    assert benchmark["metadata"]["runs_per_configuration"] == 1
+    assert "run_counts_by_eval" not in benchmark["metadata"]
+    assert benchmark["run_summary"]["with_skill"]["pass_rate"]["mean"] == 1.0
+    assert benchmark["run_summary"]["delta"]["pass_rate"] == "+0.50"
+    assert "duplicate eval_id 2" in err
+    assert "eval-2" in err
+    assert "eval-1" in err
+
+
+def test_zero_padded_non_colliding_eval_and_run_dirs_aggregate_without_warning(
+    tmp_path, benchmark_script, capsys
+):
+    for name, with_pr, without_pr in (("eval-01", 1.0, 0.5), ("eval-02", 0.8, 0.4)):
+        _write_grade_json(tmp_path / name / "with_skill" / "run-01", pass_rate=with_pr)
+        _write_grade_json(
+            tmp_path / name / "without_skill" / "run-01", pass_rate=without_pr
+        )
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+    err = capsys.readouterr().err
+
+    assert benchmark["metadata"]["evals_run"] == [1, 2]
+    assert benchmark["metadata"]["runs_per_configuration"] == 1
+    assert benchmark["run_summary"]["delta"]["pass_rate"] == "+0.45"
+    assert err == ""
+

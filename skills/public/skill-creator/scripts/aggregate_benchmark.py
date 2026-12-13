@@ -94,15 +94,15 @@ def _parse_prefixed_number(entry: Path, prefix: str) -> int | None:
     return int(suffix)
 
 
-def _list_eval_dirs(directory: Path) -> list[tuple[int, Path]]:
-    """Return `(eval_id, path)` pairs for strict `eval-<digits>` dirs, sorted numerically."""
+def _list_prefixed_dirs(directory: Path, prefix: str) -> list[tuple[int, Path]]:
+    """Return `(number, path)` pairs for strict `<prefix><digits>` dirs, sorted numerically."""
     return sorted(
         (
-            (eval_num, entry)
-            for entry in directory.glob("eval-*")
-            if (eval_num := _parse_prefixed_number(entry, "eval-")) is not None
+            (num, entry)
+            for entry in directory.glob(f"{prefix}*")
+            if (num := _parse_prefixed_number(entry, prefix)) is not None
         ),
-        key=lambda item: (item[0], item[1].name),
+        key=lambda item: (item[0], len(item[1].name), item[1].name),
     )
 
 
@@ -132,8 +132,8 @@ def load_run_results(benchmark_dir: Path) -> dict:
     """
     # Support both layouts: eval dirs directly under benchmark_dir, or under runs/
     runs_dir = benchmark_dir / "runs"
-    runs_eval_dirs = _list_eval_dirs(runs_dir) if runs_dir.is_dir() else []
-    root_eval_dirs = _list_eval_dirs(benchmark_dir)
+    runs_eval_dirs = _list_prefixed_dirs(runs_dir, "eval-") if runs_dir.is_dir() else []
+    root_eval_dirs = _list_prefixed_dirs(benchmark_dir, "eval-")
     if runs_eval_dirs:
         eval_dirs = runs_eval_dirs
     elif root_eval_dirs:
@@ -144,18 +144,23 @@ def load_run_results(benchmark_dir: Path) -> dict:
 
     results: dict[str, list] = {}
     has_flat_runs = False
+    seen_eval_dirs: dict[int, Path] = {}
 
     for dir_eval_id, eval_dir in eval_dirs:
         eval_id = _read_eval_id(eval_dir, dir_eval_id)
+        if eval_id in seen_eval_dirs:
+            print(
+                f"Warning: ignoring duplicate eval_id {eval_id} in {eval_dir} (already seen in {seen_eval_dirs[eval_id]})",
+                file=sys.stderr,
+            )
+            continue
+        seen_eval_dirs[eval_id] = eval_dir
 
         # Discover config directories dynamically rather than hardcoding names
         for config_dir in sorted(eval_dir.iterdir()):
             if not config_dir.is_dir():
                 continue
-            run_dirs = sorted(
-                ((run_num, d) for d in config_dir.glob("run-*") if (run_num := _parse_prefixed_number(d, "run-")) is not None),
-                key=lambda item: (item[0], item[1].name),
-            )
+            run_dirs = _list_prefixed_dirs(config_dir, "run-")
             is_flat = not run_dirs and (config_dir / "grading.json").exists()
             if is_flat:
                 # Flat layout (eval-<ID>/<config>/{outputs/,grading.json}) as
@@ -168,7 +173,15 @@ def load_run_results(benchmark_dir: Path) -> dict:
             if not is_flat:
                 results.setdefault(config, [])
 
+            seen_run_dirs: dict[int, Path] = {}
             for run_number, run_dir in run_dirs:
+                if run_number in seen_run_dirs:
+                    print(
+                        f"Warning: ignoring duplicate run_number {run_number} in {run_dir} (already seen in {seen_run_dirs[run_number]})",
+                        file=sys.stderr,
+                    )
+                    continue
+                seen_run_dirs[run_number] = run_dir
                 grading_file = run_dir / "grading.json"
 
                 if not grading_file.exists():
