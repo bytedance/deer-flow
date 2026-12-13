@@ -21,6 +21,7 @@ from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
 from deerflow.config.app_config import AppConfig
 from deerflow.config.paths import SkillSandboxScope
 from deerflow.config.sandbox_config import SandboxConfig
+from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
 from deerflow.skills.types import SkillCategory
 
 _PAYLOAD_UNSET = object()
@@ -422,7 +423,9 @@ def test_discover_failure_redacts_key_from_log(monkeypatch, caplog):
     monkeypatch.setattr(requests, "get", mock_get)
 
     with caplog.at_level(logging.DEBUG, logger="deerflow.community.aio_sandbox.remote_backend"):
-        assert backend.discover("abc123") is None
+        with pytest.raises(SandboxRecoveryDeferredError) as exc:
+            backend.discover("abc123")
+    assert "secret" not in str(exc.value)
     assert "secret" not in caplog.text
     assert "[REDACTED]" in caplog.text
 
@@ -831,7 +834,7 @@ def test_create_request_error_without_response_keeps_cached_lark_broker_mode(mon
 
 def test_discovery_reports_actual_broker_mode_and_generation(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
-    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: _StubResponse(payload={"sandbox_url": "http://sandbox", "container_id": "pod-generation", "lark_cli_broker": True}))
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: _StubResponse(payload=_running_pod(sandbox_id="sandbox", container_id="pod-generation", service_pod_uid="pod-generation", lark_cli_broker=True)))
     info = backend.discover("sandbox")
     assert info.lark_cli_broker is True
     assert info.container_id == "pod-generation"
@@ -1224,26 +1227,80 @@ def test_discover_delegates_to_provisioner_discover(monkeypatch):
     assert result == expected
 
 
-def test_provisioner_discover_returns_none_on_404(monkeypatch):
+def _running_pod(**changes):
+    payload = {
+        "sandbox_id": "abc123",
+        "sandbox_url": "http://k3s:31001",
+        "container_id": "pod-a",
+        "service_pod_uid": "pod-a",
+        "status": "Running",
+        "pod_ready": True,
+        "sandbox_crash_looping": False,
+        "lark_cli_broker": False,
+    }
+    return {**payload, **changes}
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"status": "Pending"},
+        {"status": "Terminating"},
+        {"status": "Unknown"},
+        {"pod_ready": False},
+        {"pod_ready": "true"},
+        {"container_id": None},
+        {"sandbox_id": "different"},
+        {"service_pod_uid": "previous"},
+        {"service_pod_uid": None},
+        {"sandbox_url": "http://sandbox:99999"},
+        {"sandbox_url": "http://user:password@sandbox"},
+        {"sandbox_url": "http://sandbox/other?query=1"},
+    ],
+)
+def test_discovery_defers_unverified_pods(monkeypatch, changes):
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: _StubResponse(payload=_running_pod(**changes)))
+
+    with pytest.raises(SandboxRecoveryDeferredError):
+        backend.discover("abc123")
+
+
+@pytest.mark.parametrize("response", [_StubResponse(status_code=503), _StubResponse(status_code=302), _StubResponse(payload=[]), _StubResponse(json_exc=ValueError("invalid JSON"))])
+def test_discovery_does_not_treat_status_errors_as_absence(monkeypatch, response):
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: response)
+
+    with pytest.raises(SandboxRecoveryDeferredError):
+        backend.discover("abc123")
+
+
+@pytest.mark.parametrize("exists", [True, False, None])
+def test_provisioner_discover_requires_confirmed_absence_on_404(monkeypatch, exists):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
-    def mock_get(url: str, timeout: int, headers=None):
-        return _StubResponse(status_code=404)
+    def get(url, **kwargs):
+        if not url.endswith("/presence") or exists is None:
+            return _StubResponse(status_code=404)
+        return _StubResponse(payload={"sandbox_id": "abc123", "exists": exists, "container_id": "pod-a" if exists else None})
 
-    monkeypatch.setattr(requests, "get", mock_get)
-
-    assert backend._provisioner_discover("abc123") is None
+    monkeypatch.setattr(requests, "get", get)
+    if exists is False:
+        assert backend.discover("abc123") is None
+    else:
+        with pytest.raises(SandboxRecoveryDeferredError):
+            backend.discover("abc123")
 
 
 def test_provisioner_discover_returns_info_on_success(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
     def mock_get(url: str, timeout: int, headers=None):
-        return _StubResponse(payload={"sandbox_id": "abc123", "sandbox_url": "http://k3s:31001"})
+        return _StubResponse(payload=_running_pod())
 
     monkeypatch.setattr(requests, "get", mock_get)
 
-    info = backend._provisioner_discover("abc123")
+    info = backend.discover("abc123")
     assert info is not None
     assert info.sandbox_id == "abc123"
     assert info.sandbox_url == "http://k3s:31001"
@@ -1256,17 +1313,11 @@ def test_provisioner_discover_marks_insufficient_shell_capacity_for_replacement(
     )
 
     def mock_get(url: str, timeout: int, headers=None):
-        return _StubResponse(
-            payload={
-                "sandbox_id": "abc123",
-                "sandbox_url": "http://k3s:31001",
-                "max_shell_sessions": 10,
-            }
-        )
+        return _StubResponse(payload=_running_pod(max_shell_sessions=10))
 
     monkeypatch.setattr(requests, "get", mock_get)
 
-    info = backend._provisioner_discover("abc123")
+    info = backend.discover("abc123")
 
     assert info is not None
     assert info.requires_replacement is True
@@ -1306,7 +1357,7 @@ def test_create_checks_runtime_minimum_without_sending_image_override(monkeypatc
         assert backend.create("thread-a", "example").sandbox_url == "http://sandbox:8080"
 
 
-def test_provisioner_discover_returns_none_on_request_exception(monkeypatch):
+def test_provisioner_discover_defers_on_request_exception(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
     def mock_get(url: str, timeout: int, headers=None):
@@ -1314,7 +1365,8 @@ def test_provisioner_discover_returns_none_on_request_exception(monkeypatch):
 
     monkeypatch.setattr(requests, "get", mock_get)
 
-    assert backend._provisioner_discover("abc123") is None
+    with pytest.raises(SandboxRecoveryDeferredError):
+        backend.discover("abc123")
 
 
 def test_provisioner_create_forwards_sandbox_environment(monkeypatch):

@@ -2056,6 +2056,8 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             self._assert_active_identity_available_locked(info.sandbox_id, key)
             self._assert_warm_identity_available_locked(info.sandbox_id, key)
 
+        if isinstance(self._backend, RemoteSandboxBackend):
+            self._backend.verify_discovered(info)
         sandbox = self._new_client(info)
         # Ownership first, so a failure cannot leave a tracked-but-unowned sandbox.
         # There is no container to roll back (we did not create it), but the
@@ -2641,6 +2643,44 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
 
         return await self._create_sandbox_async(thread_id, sandbox_id, user_id=user_id)
 
+    def _discover_for_acquire(self, sandbox_id: str, *, user_id: str) -> SandboxInfo | None:
+        """Resolve a cold miss under the thread lock, off the event loop."""
+        remote = isinstance(self._backend, RemoteSandboxBackend)
+        if remote:
+            # Resume a known teardown before a missing Service defers discovery.
+            self._retire_absent_quarantine(sandbox_id)
+        info = self._backend.discover(sandbox_id)
+        if info is None:
+            return None
+        self._check_sandbox_reuse_policy(info, user_id)
+        if not info.requires_replacement:
+            return info
+        if not remote:
+            if not self._replace_incompatible_sandbox(info, time.time()):
+                raise SandboxPolicyReplacementDeferredError(sandbox_id)
+            return None
+
+        failed = info.pending_recovery is not None
+        if (failed and not self._config.get("auto_restart", True)) or not self._adoptable_after_grace(sandbox_id, time.time()):
+            self._defer_probe(info, "the discovered Pod cannot be replaced yet")
+        with get_sandbox_lease_manager(self).reserve_idle_teardown(sandbox_id) as idle:
+            if not idle or not self._reserve_local_teardown(sandbox_id, lambda: sandbox_id not in self._sandboxes and sandbox_id not in self._sandbox_infos and sandbox_id not in self._warm_pool):
+                self._defer_probe(info, "the discovered Pod is still in use")
+            try:
+                # Recheck under the lease. A healthy observation can authorize
+                # policy replacement, while a failed one must still be failed.
+                self._retire_failed_runtime(info, destroy_ready=not failed, destroy_incompatible=not failed)
+            finally:
+                self._finish_local_teardown(sandbox_id)
+
+        # A same-name successor must supply its own readiness and binding proof.
+        current = self._backend.discover(sandbox_id)
+        if current is not None:
+            self._check_sandbox_reuse_policy(current, user_id)
+            if current.requires_replacement:
+                self._defer_probe(current, "the discovered replacement is not usable")
+        return current
+
     def _discover_or_create_with_lock(self, thread_id: str, sandbox_id: str, *, user_id: str | None = None) -> str:
         """Discover an existing sandbox or create a new one under a cross-process file lock.
 
@@ -2665,14 +2705,9 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
 
                 self._resume_docker_teardowns(sandbox_id)
                 # Backend discovery: another process may have created the container.
-                discovered = self._backend.discover(sandbox_id)
+                discovered = self._discover_for_acquire(sandbox_id, user_id=effective_user_id)
                 if discovered is not None:
-                    self._check_sandbox_reuse_policy(discovered, effective_user_id)
-                    if discovered.requires_replacement:
-                        if not self._replace_incompatible_sandbox(discovered, time.time()):
-                            raise SandboxPolicyReplacementDeferredError(sandbox_id)
-                    else:
-                        return self._register_discovered_sandbox(thread_id, discovered, user_id=effective_user_id)
+                    return self._register_discovered_sandbox(thread_id, discovered, user_id=effective_user_id)
 
                 return self._create_sandbox(thread_id, sandbox_id, user_id=effective_user_id)
             finally:
@@ -2710,22 +2745,10 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             # Docker and perform a health check; keep it off the event loop.
             if self._uses_docker:
                 await run_sync_lifecycle_operation(self._resume_docker_teardowns, sandbox_id)
-            discovered = await run_sync_lifecycle_operation(self._backend.discover, sandbox_id)
+            discovered = await run_sync_lifecycle_operation(self._discover_for_acquire, sandbox_id, user_id=effective_user_id)
             if discovered is not None:
-                await run_sync_lifecycle_operation(self._check_sandbox_reuse_policy, discovered, effective_user_id)
-                if discovered.requires_replacement:
-                    replaced = await run_sync_lifecycle_operation(
-                        self._replace_incompatible_sandbox,
-                        discovered,
-                        time.time(),
-                    )
-                    if not replaced:
-                        raise SandboxPolicyReplacementDeferredError(sandbox_id)
-                else:
-                    # Registration publishes ownership, which is blocking store
-                    # IO (filesystem or network depending on the backend) — same
-                    # reason every other step in this coroutine is offloaded.
-                    return await run_sync_lifecycle_operation(self._register_discovered_sandbox, thread_id, discovered, user_id=effective_user_id)
+                # Registration publishes ownership and probes a remote endpoint.
+                return await run_sync_lifecycle_operation(self._register_discovered_sandbox, thread_id, discovered, user_id=effective_user_id)
 
             # Keep the entire async create lifecycle under the cross-process flock.
             # Shielding only individual to_thread workers is insufficient: cancellation
@@ -2865,13 +2888,27 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 # cleanup must also remove its previous policy resources.
                 current.requires_replacement = True
                 if isinstance(self._backend, RemoteSandboxBackend):
+                    if not store.contains_generation(current):
+                        raise SandboxRecoveryDeferredError(sandbox_id, "cannot verify the quarantined Pod UID")
                     self._backend.destroy_generation(current)
                 else:
                     self._destroy_discovered_instance(current)
             # DELETE acceptance cannot prove the Pod/container vanished.
             # Also recheck when it disappeared between our observations.
             if current is not None and expected_remote_generation is not None and isinstance(self._backend, RemoteSandboxBackend):
-                absent = self._backend.wait_for_pod_removal(sandbox_id)
+                absent = self._backend.wait_for_pod_removal(sandbox_id, expected_uid=expected_remote_generation)
+                if absent:
+                    successor = self._backend.inspect_runtime(sandbox_id)
+                    if successor is not None:
+                        if successor.sandbox_id != sandbox_id or not successor.generation:
+                            raise SandboxRecoveryDeferredError(sandbox_id, "could not verify the Pod after deletion")
+                        if successor.generation != expected_remote_generation:
+                            if retire_replaced:
+                                store.retire_replaced_generations(successor)
+                                with self._lock:
+                                    getattr(self, "_cleanup_retry_ids", set()).discard(sandbox_id)
+                            return False
+                        absent = False
             else:
                 absent = self._backend.is_absent(sandbox_id)
             if absent is not True:

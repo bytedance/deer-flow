@@ -28,8 +28,9 @@ from urllib.parse import unquote, urlsplit
 
 import httpx
 import requests
+from pydantic import AnyHttpUrl
 
-from deerflow.community.provider_credentials import REDACTION_MARKER, redact_secret
+from deerflow.community.provider_credentials import REDACTION_MARKER, redact_secret, reject_url_userinfo
 from deerflow.config.paths import sandbox_data_thread_id
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
 from deerflow.integrations.lark_cli import (
@@ -39,10 +40,11 @@ from deerflow.integrations.lark_cli import (
 )
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+from deerflow.sandbox.recovery import SandboxFailureEvidence
 from deerflow.skills.storage import user_should_see_legacy_skills
 
 from .backend import InstanceProbe, SandboxBackend, SandboxCreationError, compare_generation, probe_endpoint
-from .sandbox_info import SandboxInfo
+from .sandbox_info import PendingRecovery, SandboxInfo
 
 logger = logging.getLogger(__name__)
 
@@ -404,15 +406,21 @@ class RemoteSandboxBackend(SandboxBackend):
         """Require a Pod-presence attestation independent of Service readiness."""
         return self.inspect_runtime(sandbox_id) is None
 
-    def wait_for_pod_removal(self, sandbox_id: str, *, timeout: float = 35.0) -> bool:
-        """Wait for confirmed absence after the provisioner accepts deletion."""
+    def wait_for_pod_removal(self, sandbox_id: str, *, timeout: float = 35.0, expected_uid: str | None = None) -> bool:
+        """Wait until the name is absent, or the specified Pod has been replaced."""
         deadline = time.monotonic() + timeout
-        while not self.is_absent(sandbox_id):
+        while True:
+            if expected_uid is None:
+                removed = self.is_absent(sandbox_id)
+            else:
+                current = self.inspect_runtime(sandbox_id)
+                removed = current is None or (current.generation is not None and current.generation != expected_uid)
+            if removed:
+                return True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
             time.sleep(min(0.5, remaining))
-        return True
 
     def probe_instance(self, info: SandboxInfo) -> InstanceProbe:
         data = self._read_provisioner_status(info.sandbox_id)
@@ -460,10 +468,18 @@ class RemoteSandboxBackend(SandboxBackend):
     def discover(self, sandbox_id: str) -> SandboxInfo | None:
         """Discover an existing sandbox via the provisioner.
 
-        Calls ``GET /api/sandboxes/{sandbox_id}`` and returns info if
-        the Pod exists.
+        A confirmed absence permits creation. An uncertain status defers
+        acquisition. The provider checks policy before probing a candidate.
         """
         return self._provisioner_discover(sandbox_id)
+
+    def verify_discovered(self, info: SandboxInfo) -> None:
+        """Check the data plane after policy admission, then recheck its target."""
+        if probe_endpoint(info) != "ready":
+            raise SandboxRecoveryDeferredError(info.sandbox_id, "the sandbox endpoint is not ready")
+        current = self.discover(info.sandbox_id)
+        if current is None or current.requires_replacement or current.generation != info.generation or current.sandbox_url != info.sandbox_url or current.lark_cli_broker is not info.lark_cli_broker:
+            raise SandboxRecoveryDeferredError(info.sandbox_id, "the Pod or its Service changed during the readiness probe")
 
     def list_running(self) -> list[SandboxInfo]:
         """Return all sandboxes currently managed by the provisioner.
@@ -687,7 +703,7 @@ class RemoteSandboxBackend(SandboxBackend):
 
         if resp.status_code == 404:
             return None
-        if not resp.ok:
+        if resp.status_code != 200:
             # The upstream body can echo request headers or proxy diagnostics,
             # and this error is logged by _check_tracked_sandbox_alive; report
             # the operation and status without copying it.
@@ -699,18 +715,39 @@ class RemoteSandboxBackend(SandboxBackend):
         return data
 
     def _provisioner_discover(self, sandbox_id: str) -> SandboxInfo | None:
-        """GET /api/sandboxes/{sandbox_id} → discover existing sandbox."""
+        """Return a candidate, or None only when the Pod is confirmed absent."""
         try:
-            resp = requests.get(
-                f"{self._provisioner_url}/api/sandboxes/{sandbox_id}",
-                headers=self._auth_headers(),
-                timeout=10,
-            )
-            if resp.status_code == 404:
-                return None
-            resp.raise_for_status()
-            data = resp.json()
-            return self._sandbox_info(data, sandbox_id)
-        except requests.RequestException as exc:
-            logger.debug(f"Provisioner discover failed for {sandbox_id}: {self._safe_error_text(exc)}")
-            return None
+            data = self._read_provisioner_status(sandbox_id)
+            if data is None:
+                if self.is_absent(sandbox_id):
+                    return None
+                raise SandboxRecoveryDeferredError(sandbox_id, "the Pod still exists without a usable Service")
+        except (RuntimeError, ValueError) as exc:
+            logger.debug("Provisioner discovery failed for %s: %s", sandbox_id, self._safe_error_text(exc))
+            raise SandboxRecoveryDeferredError(sandbox_id, "could not verify Pod status or presence") from None
+
+        phase = data.get("status")
+        if phase not in ("Running", "Failed", "Succeeded"):
+            raise SandboxRecoveryDeferredError(sandbox_id, "the Pod is not running")
+        uid = data.get("container_id")
+        if data.get("sandbox_id") != sandbox_id or not isinstance(uid, str) or not uid.strip() or data.get("service_pod_uid") != uid:
+            raise SandboxRecoveryDeferredError(sandbox_id, "cannot verify the Service binding to the Pod UID; check the provisioner version")
+        url = data.get("sandbox_url")
+        if not isinstance(url, str) or not _is_usable_sandbox_url(url):
+            raise SandboxRecoveryDeferredError(sandbox_id, "invalid sandbox endpoint")
+        try:
+            reject_url_userinfo(AnyHttpUrl(url))
+        except ValueError:
+            raise SandboxRecoveryDeferredError(sandbox_id, "expected a sandbox Service origin") from None
+        origin = urlsplit(url)
+        if origin.path not in ("", "/") or origin.query or origin.fragment:
+            raise SandboxRecoveryDeferredError(sandbox_id, "expected a sandbox Service origin")
+        info = self._sandbox_info(data, sandbox_id)
+        if phase in ("Failed", "Succeeded") or data.get("sandbox_crash_looping") is True:
+            # Discovery is read-only. The provider rechecks this observation
+            # under the ownership lease before retiring this specific UID.
+            info.pending_recovery = PendingRecovery(SandboxFailureEvidence.SUSPECT)
+            info.requires_replacement = True
+        elif data.get("pod_ready") is not True or data.get("sandbox_crash_looping") is not False:
+            raise SandboxRecoveryDeferredError(sandbox_id, "Pod readiness is unconfirmed")
+        return info

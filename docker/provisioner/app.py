@@ -887,6 +887,8 @@ class SandboxResponse(BaseModel):
     container_id: str | None = None
     lark_cli_broker: bool | None = None
     sandbox_crash_looping: bool = False
+    pod_ready: bool = False
+    service_pod_uid: str | None = None
 
 
 class SandboxPresenceResponse(BaseModel):
@@ -1770,6 +1772,7 @@ def _sandbox_response(
     sandbox_id: str,
     sandbox_url: str,
     *,
+    service: k8s_client.V1Service | None = None,
     required_capacity: int | None = None,
     required_bash_capacity: int | None = None,
     required_broker: bool | None = None,
@@ -1815,11 +1818,21 @@ def _sandbox_response(
     container_statuses = getattr(pod.status, "container_statuses", None) or []
     sandbox_status = next((item for item in container_statuses if item.name == "sandbox"), None)
     waiting = getattr(getattr(sandbox_status, "state", None), "waiting", None)
+    crash_looping = getattr(waiting, "reason", None) == "CrashLoopBackOff"
+    conditions = getattr(pod.status, "conditions", None) or []
+    pod_ready = status == "Running" and not crash_looping and getattr(sandbox_status, "ready", None) is True and any(c.type == "Ready" and c.status == "True" for c in conditions)
+    # The URL and binding must come from the same Service read. A Service
+    # with the right name can outlive a Pod or point to a different target.
+    service_pod_uid = None
+    if service is not None and not getattr(service.metadata, "deletion_timestamp", None) and getattr(service.spec, "selector", None) == {"sandbox-id": sandbox_id}:
+        service_pod_uid = (service.metadata.annotations or {}).get(_SERVICE_POD_UID)
     return SandboxResponse(
         sandbox_id=sandbox_id,
         sandbox_url=sandbox_url,
         status=status,
-        sandbox_crash_looping=getattr(waiting, "reason", None) == "CrashLoopBackOff",
+        sandbox_crash_looping=crash_looping,
+        pod_ready=pod_ready,
+        service_pod_uid=service_pod_uid,
         max_shell_sessions=capacity,
         max_bash_sessions=bash_capacity,
         container_id=getattr(metadata, "uid", None),
@@ -2087,11 +2100,18 @@ def sandbox_presence(sandbox_id: str):
 @app.get("/api/sandboxes/{sandbox_id}", response_model=SandboxResponse)
 def get_sandbox(sandbox_id: str):
     """Return current status and URL for a sandbox."""
-    sandbox_url = _sandbox_access_url(sandbox_id)
-    if not sandbox_url:
-        raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' not found")
-
-    return _sandbox_response(sandbox_id, sandbox_url)
+    try:
+        service = core_v1.read_namespaced_service(_svc_name(sandbox_id), K8S_NAMESPACE)
+        sandbox_url = _url_from_service(service, sandbox_id)
+        if not sandbox_url:
+            raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' not found")
+        return _sandbox_response(sandbox_id, sandbox_url, service=service)
+    except ApiException as exc:
+        # A Service can outlive its Pod. Only a Kubernetes 404 means that
+        # one of them is missing. The presence route checks the Pod alone.
+        if exc.status != 404:
+            raise
+        raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' not found") from exc
 
 
 @app.get("/api/sandboxes")
@@ -2114,7 +2134,7 @@ def list_sandboxes():
         if not sandbox_url:
             continue
         try:
-            response = _sandbox_response(sid, sandbox_url)
+            response = _sandbox_response(sid, sandbox_url, service=svc)
         except (ApiException, RuntimeError) as exc:
             if isinstance(exc, ApiException) and exc.status == 404:
                 continue

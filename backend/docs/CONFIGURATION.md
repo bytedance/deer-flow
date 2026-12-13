@@ -1717,7 +1717,19 @@ time, so parallel tool calls can wait for a slow runtime health check.
 Recovery verifies the runtime's identity and retires a confirmed failure under
 the ownership lease before acquiring a replacement.
 
-Set `sandbox.auto_restart` to `false` to skip proactive liveness checks.
+For remote AIO, a Gateway that has no local client verifies an existing Pod
+before the first tool call. It checks the Pod UID, Service binding and
+readiness, probes `GET /v1/sandbox`, then confirms the same Pod still serves
+that URL. If the state is uncertain, acquisition returns a retryable error.
+A missing Service permits creation only after the provisioner confirms the
+Pod is absent.
+
+Upgrade the [provisioner](../../docker/provisioner/README.md) before the
+Gateway. Drain and recreate legacy Services without a verified Pod UID
+binding. Missing readiness or binding evidence defers cold adoption even
+when automatic restart is disabled.
+
+Set `sandbox.auto_restart` to `false` to skip proactive liveness checks on cached clients.
 Docker network restrictions still apply, and failures reported by an existing
 client still go through recovery. Restart the Gateway to apply this setting.
 A command that was already submitted is never replayed automatically.

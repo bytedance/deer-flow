@@ -123,6 +123,69 @@ def test_sandbox_response_reports_terminating_status_without_requirements(monkey
     assert response.sandbox_url == "http://sandbox"
 
 
+@pytest.mark.parametrize(
+    "phase, deleting, pod_ready, container_ready, expected",
+    [
+        ("Running", False, "True", True, True),
+        ("Running", False, "False", True, False),
+        ("Running", False, "True", False, False),
+        ("Running", True, "True", True, False),
+        ("Pending", False, "True", True, False),
+        ("Running", False, None, True, False),
+        ("Running", False, "True", None, False),
+    ],
+)
+def test_status_attests_pod_readiness_and_service_target(monkeypatch, provisioner_module, phase, deleting, pod_ready, container_ready, expected):
+    mod = provisioner_module
+    pod = _pod(phase=phase, deletion_timestamp="now" if deleting else None)
+    pod.status.conditions = [SimpleNamespace(type="Ready", status=pod_ready)] if pod_ready is not None else []
+    pod.status.container_statuses = [SimpleNamespace(name="sidecar", ready=True), SimpleNamespace(name="sandbox", ready=container_ready)]
+    service = mod._build_service("test", pod_uid=pod.metadata.uid)
+    service.spec.ports[0].node_port = 31001
+    core = MagicMock()
+    core.read_namespaced_pod.return_value = pod
+    core.read_namespaced_service.return_value = service
+    monkeypatch.setattr(mod, "core_v1", core)
+
+    status = mod.get_sandbox("test")
+
+    assert status.pod_ready is expected
+    assert status.service_pod_uid == status.container_id == "pod-generation"
+    assert status.status == ("Terminating" if deleting else phase)
+
+
+@pytest.mark.parametrize("mutation", ["wrong-selector", "terminating", "legacy"])
+def test_status_withholds_unverified_service_binding(monkeypatch, provisioner_module, mutation):
+    mod = provisioner_module
+    service = mod._build_service("test", pod_uid="pod-generation")
+    service.spec.ports[0].node_port = 31001
+    if mutation == "wrong-selector":
+        service.spec.selector = {"sandbox-id": "other"}
+    elif mutation == "terminating":
+        service.metadata.deletion_timestamp = "now"
+    else:
+        service.metadata.annotations = None
+    core = MagicMock()
+    core.read_namespaced_service.return_value = service
+    core.read_namespaced_pod.return_value = _pod()
+    monkeypatch.setattr(mod, "core_v1", core)
+    assert mod.get_sandbox("test").service_pod_uid is None
+
+
+@pytest.mark.parametrize("status", [404, 403, 500])
+def test_status_only_maps_a_missing_pod_to_not_found(monkeypatch, provisioner_module, status):
+    mod = provisioner_module
+    core = MagicMock()
+    core.read_namespaced_service.return_value = mod._build_service("test", pod_uid="old")
+    core.read_namespaced_service.return_value.spec.ports[0].node_port = 31001
+    core.read_namespaced_pod.side_effect = mod.ApiException(status=status)
+    monkeypatch.setattr(mod, "core_v1", core)
+
+    with pytest.raises(mod.HTTPException if status == 404 else mod.ApiException) as err:
+        mod.get_sandbox("test")
+    assert (err.value.status_code if status == 404 else err.value.status) == status
+
+
 def test_list_sandboxes_keeps_terminating_entries_visible(monkeypatch, provisioner_module):
     """One Terminating Pod must not fail or empty the whole fleet listing."""
     core = MagicMock()

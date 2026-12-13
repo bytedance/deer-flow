@@ -46,7 +46,7 @@ def test_provisioner_reports_crash_loop_for_named_sandbox_container(monkeypatch,
         status=SimpleNamespace(phase=phase, container_statuses=[status]),
     )
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda _id: "http://sandbox.test")
+    core.read_namespaced_service.return_value = _node_port_service("test")
     provisioner_result = provisioner_module.get_sandbox("test")
     monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: SimpleNamespace(status_code=200, ok=True, json=provisioner_result.model_dump))
 
@@ -1165,6 +1165,34 @@ async def test_capacity_upgrade_preserves_peer_pod_after_discovery_error(monkeyp
     monkeypatch.setattr(provisioner_module, "core_v1", core)
     deleted_under_lease = []
     discovery_failed = False
+    original_read_service = core.read_namespaced_service
+    original_read_pod = core.read_namespaced_pod
+
+    def read_service(*args):
+        service = original_read_service(*args)
+        service.metadata.annotations = {"deer-flow/pod-uid": core._pod_uid(sid)}
+        service.metadata.uid = "service-a"
+        service.metadata.resource_version = "1"
+        service.spec.selector = {"sandbox-id": sid}
+        return service
+
+    def read_pod(*args):
+        pod = original_read_pod(*args)
+        pod.status.conditions = [SimpleNamespace(type="Ready", status="True")]
+        pod.status.container_statuses = [SimpleNamespace(name="sandbox", ready=True)]
+        return pod
+
+    original_delete_service = core.delete_namespaced_service
+
+    def delete_service(name, namespace, body):
+        assert body.preconditions.uid == "service-a"
+        assert body.preconditions.resource_version == "1"
+        original_delete_service(name, namespace)
+
+    monkeypatch.setattr(core, "read_namespaced_service", read_service)
+    monkeypatch.setattr(core, "read_namespaced_pod", read_pod)
+    monkeypatch.setattr(core, "delete_namespaced_service", delete_service)
+    monkeypatch.setattr(requests.Session, "get", lambda *a, **kw: SimpleNamespace(status_code=200))
 
     def response(status, payload):
         result = requests.Response()
@@ -1177,18 +1205,21 @@ async def test_capacity_upgrade_preserves_peer_pod_after_discovery_error(monkeyp
         if not discovery_failed:
             discovery_failed = True
             return response(503, {"detail": "temporarily unavailable"})
-        return response(200, provisioner_module.get_sandbox(sid).model_dump())
-
-    def post(_url, *, json, **_kwargs):
         try:
-            result = provisioner_module.create_sandbox(provisioner_module.CreateSandboxRequest(**json))
+            result = provisioner_module.sandbox_presence(sid) if _url.endswith("/presence") else provisioner_module.get_sandbox(sid)
+            return response(200, result.model_dump())
         except provisioner_module.HTTPException as exc:
             return response(exc.status_code, {"detail": exc.detail})
-        return response(200, result.model_dump())
 
-    def delete(_url, **_kwargs):
+    def post(_url, *, json, **_kwargs):
+        assert deleted_under_lease, "a failed status read must not start a create"
+        return response(200, provisioner_module.create_sandbox(provisioner_module.CreateSandboxRequest(**json)).model_dump())
+
+    def delete(url, **kwargs):
+        assert url.endswith(f"/{sid}/recovery")
+        assert kwargs["params"] == {"pod_uid": core._pod_uid(sid)}
         deleted_under_lease.append((shared.owner(sid), old._ownership.claim(sid)))
-        return response(200, provisioner_module.destroy_sandbox(sid))
+        return response(200, provisioner_module.destroy_sandbox_generation(sid, **kwargs["params"]))
 
     monkeypatch.setattr(requests, "get", get)
     monkeypatch.setattr(requests, "post", post)
@@ -1208,17 +1239,17 @@ async def test_capacity_upgrade_preserves_peer_pod_after_discovery_error(monkeyp
         return await asyncio.to_thread(new._discover_or_create_with_lock, "thread-a", sid, user_id="user-a")
 
     try:
-        with pytest.raises(RuntimeError, match="409"):
+        with pytest.raises(provider_mod.SandboxRecoveryDeferredError):
             await acquire()
         assert core.pod_shell_capacities[sid] == 10
         assert core.created_pods == []
         assert sid in core.service_sandboxes
         assert shared.owner(sid) == "old-gateway"
 
-        with pytest.raises(provider_mod.SandboxPolicyReplacementDeferredError):
+        with pytest.raises(provider_mod.SandboxRecoveryDeferredError):
             await acquire()
         old._ownership.release(sid)
-        with pytest.raises(provider_mod.SandboxPolicyReplacementDeferredError):
+        with pytest.raises(provider_mod.SandboxRecoveryDeferredError):
             await acquire()
         assert deleted_under_lease == []
 
@@ -1493,7 +1524,7 @@ class _RecordingCoreV1:
         self.created_services.append(sandbox_id)
         self.service_sandboxes.add(sandbox_id)
 
-    def delete_namespaced_service(self, _name: str, _namespace: str) -> None:
+    def delete_namespaced_service(self, _name: str, _namespace: str, body=None) -> None:
         self._record_k8s_call()
         self.service_sandboxes.discard(_sandbox_id_from_service_name(_name))
 

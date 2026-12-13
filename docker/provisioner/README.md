@@ -115,11 +115,24 @@ Get status and URL of a specific sandbox.
 {
   "sandbox_id": "abc-123",
   "sandbox_url": "http://host.docker.internal:32123",
-  "status": "Running"
+  "status": "Running",
+  "container_id": "pod-uid-a",
+  "service_pod_uid": "pod-uid-a",
+  "pod_ready": true,
+  "sandbox_crash_looping": false
 }
 ```
 
-**Status Values**: `Pending`, `Running`, `Succeeded`, `Failed`, `Unknown`, `NotFound`
+A Pod with a deletion timestamp reports `Terminating`. For `pod_ready` to be
+true, the Pod must be Running with a true Ready condition and a ready
+`sandbox` container outside a crash loop. The Service must select this
+sandbox and carry the matching `deer-flow/pod-uid` annotation for the
+Gateway to adopt it. A missing binding requires a controlled replacement.
+Do not infer the UID from a reused sandbox name.
+
+A 404 can mean the Service has no usable URL or the Pod is gone.
+`GET /api/sandboxes/{sandbox_id}/presence` checks the Pod independently.
+Only a confirmed absence allows a cold caller to create a new Pod.
 
 ### `DELETE /api/sandboxes/{sandbox_id}`
 Destroy a sandbox Pod + Service.
