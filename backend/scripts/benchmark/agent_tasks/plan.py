@@ -10,15 +10,27 @@ the network. ``plan`` refuses when:
 - a task needs a scenario this batch does not support (``interaction:
   autonomous`` needs the internal-caller token; ``sandbox: docker`` needs a
   shell this host does not have);
-- a task or arm patch sets a runner-owned setting (``config.RUNNER_OWNED``) or
-  a top-level key that ``config.yaml`` does not have;
+- a task or arm patch sets a runner-owned setting (``config.RUNNER_OWNED``),
+  names a class outside ``config.ALLOWED_USE``, or sets a top-level key that
+  is not a field of ``AppConfig``;
+- a seed file would not be stored under its own name, a script of the
+  scripted model cannot be played, or the value of a referenced variable
+  occurs in a staged file;
 - the arms' patches differ outside the declared lever, or not at it;
-- the two arms assemble to the same descriptor, so nothing shows that the
-  lever took effect.
+- the two arms assemble to the same agent, so nothing shows that the lever
+  took effect.
+
+``plan`` gives the execution an id and stages every task (``spec.stage_task``)
+and every script once. With ``--out`` the copies go to ``staged/`` in the
+output directory, and ``run`` plays them; without it they go to a scratch
+directory that ends with the plan.
 
 Descriptors are redacted (``config.redact``) before they are written or
 fingerprinted, so neither a file nor a published fingerprint is derived from
-a credential.
+a credential. Whether the arms differ is decided on the resolved descriptors:
+each assembly process returns a digest of its unredacted descriptor, salted
+with a value that ``plan`` holds in memory and passes in the environment. The
+digests are compared in memory and written nowhere.
 """
 
 from __future__ import annotations
@@ -27,6 +39,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import shutil
 import subprocess
 import tempfile
 import uuid
@@ -35,12 +49,28 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .bundle import ARM_FILE, EXPERIMENT_FILE, ArmRecord, ExperimentRecord, TaskDigests, arm_dir, write_json
-from .config import BACKEND_DIR, check_redactable, env_references, leaf_paths, merged_models, model_identity, owned_reason, redact_tree, redaction_values, referenced_values, trial_config, trial_context
-from .spec import ExperimentSpec, TaskSpec, require_unique_tasks, task_grader_digest, task_input_digest
+from .bundle import ARM_FILE, EXPERIMENT_FILE, STAGED_DIR, ArmRecord, ExperimentRecord, TaskDigests, arm_dir, file_sha256, new_execution_id, staged_scripts_dir, staged_tasks_dir, write_json
+from .config import (
+    BACKEND_DIR,
+    check_redactable,
+    env_references,
+    foreign_uses,
+    is_scripted,
+    leaf_paths,
+    merged_models,
+    model_identity,
+    owned_reason,
+    redact_tree,
+    redaction_values,
+    referenced_values,
+    trial_budget,
+    trial_config,
+    trial_context,
+    values_in_files,
+)
+from .scripted_model import ScriptFault, load_script
+from .spec import ExperimentSpec, TaskSpec, require_unique_tasks, seed_name_problems, stage_task, task_grader_digest, task_input_digest
 
-# Descriptor fields that are reported but are not part of the fingerprint.
-BY_TASK_FILE = "by_task.json"
 # Words in a key name that mark a credential. A string under such a key, or
 # anywhere below it, must be a ``$NAME`` reference.
 _SECRET_WORDS = frozenset({"key", "token", "secret", "password", "passwd", "authorization", "auth", "cookie", "credential", "bearer", "jwt"})
@@ -93,35 +123,57 @@ def _header_key(key: Any) -> bool:
     return bool(words) and words[-1] in _HEADER_WORDS
 
 
-def literal_secrets(value: Any, path: str = "", *, secret: bool = False) -> list[str]:
+def _counts_or_describes(key: Any, value: Any) -> bool:
+    """Whether a number or boolean under ``key`` is a setting and not a credential.
+
+    A key whose last word describes a credential (``auth.enabled``,
+    ``token_limit``) holds no credential, and a key that ends in the plural
+    ``tokens`` holds a count (``max_tokens``).
+    """
+    words = _words(key)
+    if not words:
+        return False
+    if words[-1] in _DESCRIBING_LAST_WORDS:
+        return True
+    return words[-1] == "tokens" and isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def literal_secrets(value: Any, path: str = "", *, secret: bool = False, headers: bool = False, key: Any = None) -> list[str]:
     """Paths (with the reason) of values that hold a credential instead of referring to one.
 
-    Refused: a string at or anywhere below a secret-like key, or anywhere in a
-    mapping of headers, that is not a ``$NAME`` reference; a URL with user
-    info; a ``Bearer <token>`` value. A reference is ``$`` and a valid variable
-    name, so ``$`` and ``$1`` are literal values. DeerFlow's config loader
-    resolves a ``$NAME`` only when it is the whole value, so ``Bearer $TOKEN``
-    and ``https://user:$PASS@host`` reach the provider as written; the variable
-    must hold the whole value. Numbers and booleans pass: ``max_tokens`` shares
-    the key words. The value itself never appears in the result.
+    Refused: a value at or anywhere below a secret-like key that is not a
+    ``$NAME`` reference, numbers and booleans included, except a number or
+    boolean that ``_counts_or_describes`` reads as a setting; every literal
+    value anywhere in a mapping of headers, numbers included; a URL with user
+    info; a ``Bearer <token>`` value. The meaning of the key decides and not
+    the type of the value: ``api_key: 12345678`` is a credential. A reference
+    is ``$`` and a valid variable name, so ``$`` and ``$1`` are literal values.
+    DeerFlow's config loader resolves a ``$NAME`` only when it is the whole
+    value, so ``Bearer $TOKEN`` and ``https://user:$PASS@host`` reach the
+    provider as written; the variable must hold the whole value. The value
+    itself never appears in the result.
 
     A false positive costs nothing but a variable: any value can be given by
     reference.
     """
     found: list[str] = []
     if isinstance(value, Mapping):
-        for key, item in value.items():
-            below = secret or _secret_key(key) or (_header_key(key) and isinstance(item, Mapping))
-            found += literal_secrets(item, f"{path}.{key}" if path else str(key), secret=below)
+        for item_key, item in value.items():
+            in_headers = headers or (_header_key(item_key) and isinstance(item, Mapping))
+            below = secret or in_headers or _secret_key(item_key)
+            found += literal_secrets(item, f"{path}.{item_key}" if path else str(item_key), secret=below, headers=in_headers, key=item_key)
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            found += literal_secrets(item, f"{path}[{index}]", secret=secret)
+            found += literal_secrets(item, f"{path}[{index}]", secret=secret, headers=headers, key=key)
     elif isinstance(value, str) and value:
         if _BEARER.match(value):
             found.append(f"{path} (a bearer token; put the whole header value in a variable)")
         elif _URL_USERINFO.match(value):
             found.append(f"{path} (a URL with user info; put the whole URL in a variable)")
         elif secret and not _REFERENCE.match(value):
+            found.append(path)
+    elif isinstance(value, bool | int | float):
+        if headers or (secret and not _counts_or_describes(key, value)):
             found.append(path)
     return found
 
@@ -159,27 +211,40 @@ def _config_fields() -> frozenset[str]:
 
 
 def check_patches(spec: ExperimentSpec, tasks: list[TaskSpec]) -> None:
-    """Refuse a task or arm patch that sets a runner-owned setting or a key ``config.yaml`` does not have.
+    """Refuse a task or arm patch that sets a runner-owned setting, names a class it may not, or sets a key ``AppConfig`` does not have.
 
-    ``AppConfig`` keeps an unknown top-level key without complaint, so a
-    misspelled section, or a dotted key such as ``"run_events.track_token_usage"``,
-    would set nothing and still look like a difference between the arms.
+    ``AppConfig`` keeps an unknown top-level key as an extra value without
+    checking it. The Gateway reads a few such keys (``uploads``, ``channels``),
+    and a misspelled section or a dotted key such as
+    ``"run_events.track_token_usage"`` sets nothing and still looks like a
+    difference between the arms. Nothing tells the two apart, so every key
+    outside ``AppConfig``'s fields is refused.
     """
     fields = _config_fields()
     patches = [(f"arms.{arm}.config", arm_spec.config) for arm, arm_spec in spec.arms.items()] + [(f"tasks.{task.id}.config", task.config) for task in tasks]
     owned: list[str] = []
     unknown: list[str] = []
+    classes: list[str] = []
     for where, patch in patches:
         for path in leaf_paths(patch):
             hit = owned_reason(path)
             if hit is not None:
                 owned.append(f"{format_path(path, where)} (runner-owned {format_path(hit[0])}: {hit[1]})")
         unknown += [format_path((key,), where) for key in patch if key not in fields]
+        classes += [f"{where}.{path}" for path in foreign_uses(patch)]
     problems = []
     if owned:
         problems.append("patches may not set settings the runner owns, because the comparison and its evidence depend on them: " + "; ".join(owned))
+    if classes:
+        problems.append(
+            "patches may name only the classes in config.ALLOWED_USE outside models:, because the Gateway imports a class with its own privileges "
+            "and a tool class can act on the host, reach the network or call a model outside models: " + ", ".join(classes)
+        )
     if unknown:
-        problems.append("these keys are not settings of config.yaml, so they would change nothing (write a nested setting as nested keys): " + ", ".join(unknown))
+        problems.append(
+            "these keys are not fields of AppConfig; AppConfig keeps such a key unchecked, the Gateway reads a few of them, and plan cannot tell one it reads "
+            "from a misspelling or a dotted key that sets nothing (write a nested setting as nested keys): " + ", ".join(unknown)
+        )
     if problems:
         raise PlanRefused("; ".join(problems))
 
@@ -226,6 +291,42 @@ def check_supported(tasks: list[TaskSpec]) -> None:
         problems.append(f"sandbox 'docker' needs a shell sandbox, which this runner does not provide: {', '.join(docker)}")
     if problems:
         raise PlanRefused("unsupported tasks; " + "; ".join(problems))
+
+
+def check_seed_names(tasks: list[TaskSpec]) -> None:
+    """Refuse a seed file the Gateway would not store under its own name (``spec.seed_name_problems``).
+
+    The upload endpoint skips such a file and still answers with success, so
+    the input digest would cover a file the agent never gets.
+    """
+    problems = [f"{task.id}: {problem}" for task in tasks for problem in seed_name_problems(task)]
+    if problems:
+        raise PlanRefused("the agent would not get these seed files as they are named, and the input digest covers them: " + "; ".join(problems))
+
+
+def scripted_tasks(spec: ExperimentSpec, tasks: list[TaskSpec]) -> list[TaskSpec]:
+    """The tasks one of whose trials can call the scripted model, after the task and arm patches."""
+    ids = {task_id for task_id, _, _, model in merged_models(spec, tasks) if is_scripted(model)}
+    return [task for task in tasks if task.id in ids]
+
+
+def check_scripts(spec: ExperimentSpec, tasks: list[TaskSpec], scripts_dir: Path) -> None:
+    """Refuse a scripted task without a script, or with one that cannot be played (``load_script``).
+
+    This reads the scripts where they are; ``plan_claimed`` loads the staged
+    copies again, because those are what the trials play.
+    """
+    from .trial import script_path
+
+    needed = scripted_tasks(spec, tasks)
+    missing = [task.id for task in needed if not script_path(task, scripts_dir).is_file()]
+    if missing:
+        raise PlanRefused(f"the scripted model has no script for: {', '.join(missing)} (looked in {scripts_dir})")
+    for task in needed:
+        try:
+            load_script(script_path(task, scripts_dir))
+        except ScriptFault as fault:
+            raise PlanRefused(str(fault)) from fault
 
 
 def _patch_differences(spec: ExperimentSpec) -> list[tuple[str, tuple[str, ...]]]:
@@ -373,65 +474,133 @@ def check_experiment(spec: ExperimentSpec, tasks: list[TaskSpec]) -> dict[str, s
     check_patches(spec, tasks)
     check_credentials(spec, tasks)
     check_supported(tasks)
+    check_seed_names(tasks)
     check_lever(spec)
     values = referenced_values(trial_references(spec, tasks))
     check_redactable(values)
     return values
 
 
-def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None = None) -> ExperimentRecord:
-    """Assemble each arm for each task in its own process and compare the arms.
+def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None = None, scripts_dir: Path | None = None) -> ExperimentRecord:
+    """Stage the inputs, assemble each arm for each task in its own process, and compare the arms.
 
-    Writes ``experiment.json`` and one ``arms/<arm>/arm.json`` when ``out`` is
-    given, after claiming ``out`` (``claim_output``). The arm record holds the
-    assembly of the first task. A task's own patch can make an arm assemble
-    differently, so ``arms/<arm>/by_task.json`` lists the fingerprint of every
-    task, and each trial is checked against the fingerprint of its own task.
+    Writes ``experiment.json``, ``staged/`` and one ``arms/<arm>/arm.json``
+    when ``out`` is given, after claiming ``out`` (``claim_output``). The arm
+    record holds the assembly of the first task. A task's own patch can make
+    an arm assemble differently, so ``ExperimentRecord.fingerprints`` holds the
+    fingerprint of every planned trial, and each trial is checked against the
+    fingerprint of its own task. ``scripts_dir`` defaults to ``scripted/``.
     """
+    from .trial import SCRIPTS_DIR
+
+    scripts_dir = Path(scripts_dir or SCRIPTS_DIR).absolute()
     if out is not None:
         out = Path(out).absolute()
         require_new_output(out)
     check_experiment(spec, tasks)
+    check_scripts(spec, tasks, scripts_dir)
     if out is not None:
         claim_output(out)
-    return plan_claimed(spec, tasks, out=out)
+    return plan_claimed(spec, tasks, out=out, scripts_dir=scripts_dir)
 
 
-def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None) -> ExperimentRecord:
-    """``plan_experiment`` for a caller that has run ``check_experiment`` and holds ``out``."""
+def stage_inputs(spec: ExperimentSpec, tasks: list[TaskSpec], root: Path, scripts_dir: Path, values: Mapping[str, str]) -> tuple[list[TaskSpec], dict[str, str]]:
+    """Stage every task and every script below ``root``; return the staged tasks and the scripts' SHA-256 by task id.
+
+    Each staged script is loaded, because it is what a trial plays. A value
+    that redaction replaces may not occur in a staged file: redaction never
+    rewrites ``staged/``, so the trial would either play the value or keep it
+    in the output directory.
+    """
+    from .trial import script_path
+
+    staged = [stage_task(task, staged_tasks_dir(root)) for task in tasks]
+    scripts: dict[str, str] = {}
+    for task in scripted_tasks(spec, staged):
+        target = script_path(task, staged_scripts_dir(root))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(script_path(task, scripts_dir), target)
+        try:
+            load_script(target)
+        except ScriptFault as fault:
+            raise PlanRefused(str(fault)) from fault
+        scripts[task.id] = file_sha256(target)
+    found = values_in_files(root / STAGED_DIR, values, relative_to=root)
+    if found:
+        raise PlanRefused(
+            f"the values of referenced variables occur in staged files: {', '.join(found)}; the runner replaces such a value by its $NAME in every file a trial "
+            "leaves and never rewrites staged/, so a trial would play a file that is not the planned one or keep the value in the output directory. "
+            "Change the file, or give the variable a value that does not occur in it"
+        )
+    return staged, scripts
+
+
+def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None, scripts_dir: Path | None = None) -> ExperimentRecord:
+    """``plan_experiment`` for a caller that has run ``check_experiment`` and ``check_scripts`` and holds ``out``."""
     started_at = datetime.now(UTC).isoformat()
-    from .trial import assemble_in_subprocess
+    from .trial import SCRIPTS_DIR, assemble_in_subprocess
 
+    scripts_dir = Path(scripts_dir or SCRIPTS_DIR).absolute()
     references = trial_references(spec, tasks)
+    values = redaction_values(references)
+    # Held in memory only: the resolved digests cannot be tied to a value without it.
+    salt = secrets.token_hex(32)
     assemblies: dict[str, dict[str, dict[str, Any]]] = {arm: {} for arm in ("control", "treatment")}
     with tempfile.TemporaryDirectory(prefix="agent-tasks-plan-") as scratch:
-        for task in tasks:
+        root = out if out is not None else Path(scratch) / "plan"
+        try:
+            staged, scripts = stage_inputs(spec, tasks, root, scripts_dir, values)
+        except BaseException:
+            # A refused copy can hold the value it was refused for.
+            shutil.rmtree(root / STAGED_DIR, ignore_errors=True)
+            raise
+        # Read while the copies exist: without ``out`` they go with the scratch directory.
+        digests = {task.id: TaskDigests(input=task_input_digest(task), grader=task_grader_digest(task)) for task in staged}
+        for task in staged:
             for arm in assemblies:
-                work = Path(scratch) / task.id / arm
+                work = Path(scratch) / "assembly" / task.id / arm
                 home = work / "home"
-                assemblies[arm][task.id] = assemble_in_subprocess(work, trial_config(spec, task, spec.arms[arm], home), trial_context(task, spec.arms[arm]), text=task.turns[0], redact_names=sorted(references))
+                assemblies[arm][task.id] = assemble_in_subprocess(
+                    work,
+                    trial_config(spec, task, spec.arms[arm], home),
+                    trial_context(task, spec.arms[arm]),
+                    text=task.turns[0],
+                    redact_names=sorted(references),
+                    recursion_limit=trial_budget(spec, task).max_steps,
+                    salt=salt,
+                )
 
     diff: list[str] = []
     identical = []
-    for task in tasks:
+    aliased = []
+    for task in staged:
         control, treatment = assemblies["control"][task.id], assemblies["treatment"][task.id]
         if control["fingerprint"] == treatment["fingerprint"]:
             identical.append(task.id)
+        elif control["resolved"] == treatment["resolved"]:
+            aliased.append(task.id)
         diff += [path for path in descriptor_diff(control["descriptor"], treatment["descriptor"]) if path not in diff]
     if identical:
         fingerprint = assemblies["control"][identical[0]]["fingerprint"][:12]
         raise PlanRefused(
             f"both arms assemble to the same descriptor (fingerprint {fingerprint}) for: {', '.join(identical)}; this version cannot check that the declared lever {spec.declared_lever!r} took effect, so it does not run the comparison"
         )
+    if aliased:
+        raise PlanRefused(
+            f"the arms' descriptors differ only before the references in them are resolved, and both arms assemble the same agent for: {', '.join(aliased)}; two variable names for one value are no lever, so the comparison does not run"
+        )
 
     head, diff_sha = git_provenance()
     spec_dump = spec.model_dump(mode="json")
     record = ExperimentRecord(
         name=spec.name,
+        execution_id=new_execution_id(),
         declared_lever=spec.declared_lever,
         spec=spec_dump,
         spec_sha256=_sha256_json(spec_dump),
-        tasks={task.id: TaskDigests(input=task_input_digest(task), grader=task_grader_digest(task)) for task in tasks},
+        tasks=digests,
+        scripts=scripts,
+        fingerprints={arm: {task_id: item["fingerprint"] for task_id, item in by_task.items()} for arm, by_task in assemblies.items()},
         trials=spec.trials,
         model=model_identity(spec.model),
         git_head=head,
@@ -441,14 +610,15 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
     )
     if out is not None:
         write_json(out / EXPERIMENT_FILE, record)
-        first = tasks[0].id
+        first = staged[0].id
         for arm, by_task in assemblies.items():
             arm_spec = spec.arms[arm]
             write_json(
                 arm_dir(out, arm) / ARM_FILE,
                 ArmRecord(arm=arm, config_patch=arm_spec.config, context=arm_spec.context, fingerprint=by_task[first]["fingerprint"], descriptor=by_task[first]["descriptor"]),
             )
-            write_json(arm_dir(out, arm) / BY_TASK_FILE, {task_id: item["fingerprint"] for task_id, item in by_task.items()})
-        # The descriptors were redacted where they were built; this covers what else was written.
-        redact_tree(out, redaction_values(references))
+        # The descriptors were redacted where they were built; this covers what
+        # else was written. ``staged/`` holds no value (``stage_inputs``) and is
+        # never rewritten.
+        redact_tree(out, values, skip=[out / STAGED_DIR])
     return record

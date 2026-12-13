@@ -28,7 +28,7 @@ from typing import Any
 
 import yaml
 
-from .spec import ArmSpec, Budget, ExperimentSpec, TaskSpec
+from .spec import MAX_STEPS, ArmSpec, Budget, ExperimentSpec, TaskSpec
 
 BACKEND_DIR = Path(__file__).resolve().parents[3]
 
@@ -48,7 +48,9 @@ FILE_TOOLS: list[dict[str, Any]] = [
 ]
 
 # Pins that do not depend on the trial home. Every section pinned here is also
-# runner-owned (``RUNNER_OWNED``), so no patch can undo a pin.
+# runner-owned (``RUNNER_OWNED``), so no patch can undo a pin, except ``tools``
+# and ``tool_groups``: a patch may drop or configure the file tools, and may
+# name no class outside ``ALLOWED_USE``.
 PINS: dict[str, Any] = {
     "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
     "tool_groups": [{"name": "file:read"}, {"name": "file:write"}],
@@ -74,6 +76,14 @@ PINS: dict[str, Any] = {
     "guardrails": {"enabled": False},
     "acp_agents": {},
     "voice_input": None,
+    # A tool approval waits for a person, and no one answers in a trial.
+    "hitl_approval": {"enabled": False},
+    # Computer use acts on the desktop of the machine that runs the trial.
+    "computer_use": {"enabled": False},
+    # The ceiling a run's ``recursion_limit`` is clamped to. Every run is sent
+    # ``budget.max_steps``, which is at most ``MAX_STEPS``, so the clamp never
+    # changes what a request asks for.
+    "max_recursion_limit": MAX_STEPS,
 }
 
 # The settings the runner owns, with the reason. ``plan`` refuses a task or arm
@@ -103,7 +113,20 @@ RUNNER_OWNED: dict[tuple[str, ...], str] = {
     ("acp_agents",): "external agents with their own models",
     ("voice_input",): "a transcription model outside models:",
     ("scheduler",): "background agent runs outside the trial's turns",
+    ("hitl_approval",): "a tool approval pauses the run for a person, nobody answers it, and the trial would be graded as the agent's failure",
+    ("computer_use",): "a trial may not reach the machine that runs it: computer use acts on the host's desktop, and assembly probes the host's permissions",
+    ("recursion_limit",): "the step limit is the trial's budget.max_steps, sent with every run; the config default never applies",
+    ("max_recursion_limit",): "the ceiling the step limit is clamped to; a lower one would cut every run short without the request showing it",
+    ("authorization",): "an authorization provider is a class imported with Gateway privileges, and it decides which of the trial's HTTP calls succeed",
 }
+
+# The ``use`` values a patch may name outside ``models:``. A ``use`` is a class
+# path that the Gateway imports with its own privileges: a tool path can start a
+# browser on the host, reach the network, or call a model outside ``models:``
+# (a search tool with its own model), and any path runs its module's import code.
+# A patch may still drop, reorder or configure the file tools. The pinned
+# sandbox provider is listed so the baseline passes; ``sandbox`` is owned.
+ALLOWED_USE: frozenset[str] = frozenset({*(tool["use"] for tool in FILE_TOOLS), PINS["sandbox"]["use"]})
 
 # The host variables a trial process inherits. Everything else is dropped, so a
 # variable DeerFlow starts reading later (tracing, deployment, auth, dotenv
@@ -222,10 +245,36 @@ def _at(config: Any, path: Path_) -> Any:
 
 
 def check_owned(merged: Mapping[str, Any], baseline: Mapping[str, Any]) -> None:
-    """Refuse a merged config that differs from the baseline at a runner-owned setting."""
+    """Refuse a merged config that differs from the baseline at a runner-owned setting, or names a class it may not."""
     changed = [".".join(path) for path in RUNNER_OWNED if _at(merged, path) != _at(baseline, path)]
     if changed:
         raise ValueError(f"a patch changed runner-owned settings: {', '.join(changed)}; see RUNNER_OWNED in config.py")
+    foreign = foreign_uses(merged)
+    if foreign:
+        raise ValueError(f"a patch names classes outside ALLOWED_USE: {', '.join(foreign)}; see ALLOWED_USE in config.py")
+
+
+def foreign_uses(config: Any, path: str = "") -> list[str]:
+    """Paths of the ``use`` values in ``config`` outside ``models:`` that are not in ``ALLOWED_USE``.
+
+    ``models:`` is left out: a model's class is checked by the provider gate of
+    ``run`` (``--live``), and the scripted model is the offline one.
+    """
+    found: list[str] = []
+    if isinstance(config, Mapping):
+        for key, item in config.items():
+            if not path and key == "models":
+                continue
+            where = f"{path}.{key}" if path else str(key)
+            if key == "use" and not isinstance(item, Mapping | list):
+                if item not in ALLOWED_USE:
+                    found.append(where)
+            else:
+                found += foreign_uses(item, where)
+    elif isinstance(config, list):
+        for index, item in enumerate(config):
+            found += foreign_uses(item, f"{path}[{index}]")
+    return found
 
 
 def trial_context(task: TaskSpec, arm: ArmSpec) -> dict[str, Any]:
@@ -235,9 +284,11 @@ def trial_context(task: TaskSpec, arm: ArmSpec) -> dict[str, Any]:
 def trial_budget(spec: ExperimentSpec, task: TaskSpec) -> Budget:
     """The experiment's budget, or the task's.
 
-    ``run`` enforces only ``wall_seconds``. ``max_tokens`` is recorded and not
-    enforced during the run in this batch: the grader marks an over-budget
-    trial as ``budget`` afterwards. A live cap comes with the spend cap.
+    ``run`` enforces ``wall_seconds``, and starts every run with
+    ``max_steps`` as its ``recursion_limit``, which the Gateway enforces.
+    ``max_tokens`` is recorded and not enforced during the run in this batch:
+    the grader marks an over-budget trial as ``budget`` afterwards. A live cap
+    comes with the spend cap.
     """
     return spec.budget or task.budget
 
@@ -290,7 +341,24 @@ def referenced_values(names: Iterable[str], environ: Mapping[str, str] | None = 
 
 
 _PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
-_PROXY_USER_INFO = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://(?P<user_info>[^/?#@\s]+)@")
+_URL_USER_INFO = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://(?P<user_info>[^/?#@\s]+)@")
+
+
+def url_credentials(name: str, value: str) -> dict[str, str]:
+    """The user info and the password of a URL value, each under a name derived from ``name``.
+
+    ``https://user:pw@host`` gives ``{name}_USER_INFO`` (``user:pw``) and
+    ``{name}_PASSWORD`` (``pw``); a value that is not such a URL gives nothing.
+    A log or an error message can show a part without the rest of the URL.
+    """
+    match = _URL_USER_INFO.match(value)
+    if match is None:
+        return {}
+    user_info = match.group("user_info")
+    found = {f"{name}_USER_INFO": user_info}
+    if ":" in user_info:
+        found[f"{name}_PASSWORD"] = user_info.split(":", 1)[1]
+    return found
 
 
 def inherited_secrets(environ: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -298,43 +366,72 @@ def inherited_secrets(environ: Mapping[str, str] | None = None) -> dict[str, str
 
     A trial inherits the proxy variables, and a connection error prints the
     proxy's URL. For ``HTTPS_PROXY=http://user:pw@host`` the whole value, the
-    user info and the password get a name each, because a log can show any of
-    the three. No config references them, so ``check_redactable`` does not
-    apply: a part shorter than ``MIN_REDACTED_LENGTH`` is replaced only where
-    it stands inside a longer part.
+    user info and the password get a name each (``url_credentials``), because a
+    log can show any of the three. No config references them, so
+    ``check_redactable`` does not apply: a part shorter than
+    ``MIN_REDACTED_LENGTH`` is replaced only where it stands inside a longer part.
     """
     environ = os.environ if environ is None else environ
     found: dict[str, str] = {}
     for name in _PROXY_ENV:
         value = environ.get(name, "")
-        match = _PROXY_USER_INFO.match(value)
-        if match is None:
-            continue
-        user_info = match.group("user_info")
-        found[name] = value
-        found[f"{name}_USER_INFO"] = user_info
-        if ":" in user_info:
-            found[f"{name}_PASSWORD"] = user_info.split(":", 1)[1]
+        parts = url_credentials(name, value)
+        if parts:
+            found[name] = value
+            found.update(parts)
     return found
 
 
+def _add_value(values: dict[str, str], name: str, value: str) -> None:
+    """Add ``value`` under ``name``, or under a free variant of it when another value holds the name.
+
+    The value is redacted either way; only the replacement text differs.
+    """
+    if value in values.values():
+        return
+    candidate, number = name, 1
+    while candidate in values:
+        number += 1
+        candidate = f"{name}_{number}"
+    values[candidate] = value
+
+
 def redaction_values(names: Iterable[str], environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Every value the runner replaces in the files it writes: the referenced variables and ``inherited_secrets``."""
-    return inherited_secrets(environ) | referenced_values(names, environ)
+    """Every value the runner replaces in the files it writes.
+
+    The referenced variables come first and keep their names. Then the user
+    info and password of each referenced URL (``url_credentials``), and the
+    proxy credentials a trial inherits (``inherited_secrets``). A derived value
+    is never dropped for its name: when a referenced variable has that name,
+    the derived value is replaced under a numbered variant of it.
+    """
+    referenced = referenced_values(names, environ)
+    values = dict(referenced)
+    derived = [item for name, value in referenced.items() for item in url_credentials(name, value).items()]
+    for name, value in [*derived, *inherited_secrets(environ).items()]:
+        _add_value(values, name, value)
+    return values
 
 
 def check_redactable(values: Mapping[str, str]) -> None:
-    """Refuse a referenced variable whose value is too short to redact safely."""
+    """Refuse a referenced variable whose value, or a credential in its URL, is too short to redact safely."""
     short = sorted(name for name, value in values.items() if len(value) < MIN_REDACTED_LENGTH)
-    if short:
+    parts = []
+    for name, value in sorted(values.items()):
+        for part_name, part in url_credentials(name, value).items():
+            if len(part) < MIN_REDACTED_LENGTH:
+                parts.append(f"{'the password' if part_name.endswith('_PASSWORD') else 'the user info'} in ${name}")
+    if short or parts:
+        named = [*("$" + name for name in short), *parts]
         raise ValueError(
-            f"the values of {', '.join('$' + name for name in short)} are shorter than {MIN_REDACTED_LENGTH} characters; "
-            "the runner replaces every referenced value by its $NAME in the files it writes, and a value that short would also replace "
-            "unrelated text. Write a value that is not a secret into the config as it is, or use a longer one"
+            f"the values of {', '.join(named)} are shorter than {MIN_REDACTED_LENGTH} characters; "
+            "the runner replaces every referenced value, and the user info and password of a referenced URL, by a $NAME in the files it writes, "
+            "and a value that short would also replace unrelated text or stay where it appears alone. "
+            "Write a value that is not a secret into the config as it is, or use a longer one"
         )
 
 
-def _forms(value: str) -> list[str]:
+def value_forms(value: str) -> list[str]:
     """``value`` as it appears in plain text and inside a JSON string."""
     return list(dict.fromkeys([value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]]))
 
@@ -344,7 +441,7 @@ def redact_text(text: str, values: Mapping[str, str]) -> str:
     for name, value in sorted(values.items(), key=lambda item: -len(item[1])):
         if len(value) < MIN_REDACTED_LENGTH:
             continue
-        for form in _forms(value):
+        for form in value_forms(value):
             text = text.replace(form, f"${name}")
     return text
 
@@ -360,20 +457,24 @@ def redact(value: Any, values: Mapping[str, str]) -> Any:
     return value
 
 
-def redact_tree(root: Path, values: Mapping[str, str]) -> list[Path]:
+def redact_tree(root: Path, values: Mapping[str, str], *, skip: Iterable[Path] = ()) -> list[Path]:
     """Redact every file below ``root`` in place. Returns the files it changed or removed.
 
     A text file is rewritten with ``redact_text``. A file that is not UTF-8
     text and holds a value (the trial's SQLite store) cannot be rewritten
-    without breaking it, so it is removed. Links are not followed.
+    without breaking it, so it is removed. Links are not followed. Nothing at
+    or below a path in ``skip`` is read or written.
     """
     from .bundle import write_text_atomic
 
-    needles = [form.encode("utf-8") for value in values.values() if len(value) >= MIN_REDACTED_LENGTH for form in _forms(value)]
+    needles = [form.encode("utf-8") for value in values.values() if len(value) >= MIN_REDACTED_LENGTH for form in value_forms(value)]
+    skipped = [Path(path) for path in skip]
     touched: list[Path] = []
     if not needles or not root.exists():
         return touched
     for path in sorted(root.rglob("*")):
+        if any(path == other or other in path.parents for other in skipped):
+            continue
         if path.is_symlink() or not path.is_file():
             continue
         data = path.read_bytes()
@@ -389,16 +490,42 @@ def redact_tree(root: Path, values: Mapping[str, str]) -> list[Path]:
     return touched
 
 
-def trial_model_name(config: Mapping[str, Any], context: Mapping[str, Any]) -> str | None:
-    """The name of the model the lead agent of this trial uses.
+def values_in_files(root: Path, values: Mapping[str, str], *, relative_to: Path | None = None) -> list[str]:
+    """``$NAME in <file>`` for each value of ``values`` that occurs in a file below ``root``.
+
+    The same forms and the same shortest length as ``redact_tree``, so a file
+    named here is a file redaction would rewrite. Files are named relative to
+    ``relative_to`` (default ``root``). The values never appear in the result.
+    """
+    found = []
+    if not root.exists():
+        return found
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        data = path.read_bytes()
+        for name, value in sorted(values.items()):
+            if len(value) >= MIN_REDACTED_LENGTH and any(form.encode("utf-8") in data for form in value_forms(value)):
+                found.append(f"${name} in {path.relative_to(relative_to or root).as_posix()}")
+    return found
+
+
+def trial_model_name(config: Mapping[str, Any], context: Mapping[str, Any], environ: Mapping[str, str] | None = None) -> str | None:
+    """The name of the model the lead agent of this trial uses, as the config writes it.
 
     The same rule as the lead agent's: a ``model_name`` (or ``model``) in the
-    run context when the config has that model, else the first model.
+    run context when the config has that model, else the first model. The lead
+    agent compares with the names after the loader resolved them, so a ``$NAME``
+    is resolved here too, and the result is the configured form: ``$NAME`` and
+    never its value.
     """
+    environ = os.environ if environ is None else environ
     names = [str(model.get("name")) for model in config.get("models") or [] if isinstance(model, Mapping)]
     requested = context.get("model_name") or context.get("model")
-    if requested in names:
-        return str(requested)
+    for name in names:
+        resolved = environ.get(name[1:]) if name.startswith("$") and len(name) > 1 else name
+        if resolved is not None and resolved == requested:
+            return name
     return names[0] if names else None
 
 
