@@ -432,7 +432,11 @@ class SubagentBatchService:
         self._poller: asyncio.Task[None] | None = None
         self._stopping = False
         self._stop_drains = 0
+        self._stop_epoch = 0
         self._stop_cleanup_task: asyncio.Task[None] | None = None
+        self._stop_cancelled_execution_ids: set[str] = set()
+        self._stop_active_passes: list[asyncio.Event] = []
+        self._active_passes: set[asyncio.Event] = set()
         self._executions: dict[str, asyncio.Task[None]] = {}
         self._execution_ids: dict[str, str] = {}
         self._item_batches: dict[str, str] = {}
@@ -462,6 +466,7 @@ class SubagentBatchService:
             # competing cancellations and clearing one another's state.
             self._stopping = True
             self._stop.set()
+            self._stop_epoch = getattr(self, "_stop_epoch", 0) + 1
             poller = self._poller
 
             # Issue every owned-work cancellation before the first await. The
@@ -469,9 +474,11 @@ class SubagentBatchService:
             # slow, cancellation of this caller must not prevent native/item
             # cancellation from being requested.
             execution_ids = list(self._execution_ids.values())
+            self._stop_cancelled_execution_ids = set(execution_ids)
             for execution_id in execution_ids:
                 request_cancel_background_task(execution_id)
             tasks = [*self._executions.values(), *getattr(self, "_continuations", {}).values()]
+            self._stop_active_passes = list(getattr(self, "_active_passes", ()))
 
             if poller is not None:
                 poller.cancel()
@@ -494,12 +501,47 @@ class SubagentBatchService:
     ) -> None:
         if poller is not None:
             await asyncio.gather(poller, return_exceptions=True)
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        drained_passes: set[asyncio.Event] = set()
+        pending_passes: list[asyncio.Event] = list(getattr(self, "_stop_active_passes", ()))
+        while True:
+            for pass_done in list(getattr(self, "_active_passes", ())):
+                if pass_done not in drained_passes and pass_done not in pending_passes:
+                    pending_passes.append(pass_done)
+            if not pending_passes:
+                break
+            batch_passes, pending_passes = pending_passes, []
+            drained_passes.update(batch_passes)
+            await asyncio.gather(*(pass_done.wait() for pass_done in batch_passes))
+        cancelled_execution_ids = getattr(self, "_stop_cancelled_execution_ids", None)
+        if cancelled_execution_ids is None:
+            cancelled_execution_ids = set()
+        cancelled_tasks: set[asyncio.Task[Any]] = set(tasks)
+        gathered: set[asyncio.Task[Any]] = set()
+        pending: list[asyncio.Task[Any]] = list(tasks)
+        while True:
+            continuations = getattr(self, "_continuations", {})
+            for execution_id in list(self._execution_ids.values()):
+                if execution_id not in cancelled_execution_ids:
+                    cancelled_execution_ids.add(execution_id)
+                    request_cancel_background_task(execution_id)
+            for task in (*self._executions.values(), *continuations.values()):
+                if task not in cancelled_tasks:
+                    cancelled_tasks.add(task)
+                    if not task.done():
+                        task.cancel()
+                if task not in gathered and task not in pending:
+                    pending.append(task)
+            if not pending:
+                break
+            batch, pending = pending, []
+            gathered.update(batch)
+            await asyncio.gather(*batch, return_exceptions=True)
         self._executions.clear()
         self._execution_ids.clear()
         self._item_batches.clear()
         getattr(self, "_continuations", {}).clear()
+        self._stop_cancelled_execution_ids = set()
+        self._stop_active_passes = []
         if self._poller is poller:
             self._poller = None
         self._stop_drains = 0
@@ -522,39 +564,162 @@ class SubagentBatchService:
                 pass
 
     async def run_once(self, *, now: datetime) -> None:
-        if self._dispatch_continuation is not None:
-            owner = f"{self._lease_owner[:80]}:{uuid.uuid4().hex}"
-            for batch in await self._repository.claim_continuations(now=now, lease_owner=owner, lease_seconds=self._config.lease_seconds, exclude_batch_ids=tuple(self._continuations)):
-                task = asyncio.create_task(self._continue_batch(batch, owner), name=f"subagent-batch-followup-{batch['id']}")
-                self._continuations[batch["id"]] = task
-                task.add_done_callback(lambda _, key=batch["id"]: self._continuations.pop(key, None))
-        available = max(0, self._runtime_config.max_running - len(self._executions))
-        if available <= 0:
+        if self._stopping or self._stop.is_set():
             return
-        # A process identity is not a fence for a later claim by that process.
-        claim_owner = f"{self._lease_owner[:80]}:{uuid.uuid4().hex}"
-        items = await self._repository.claim_items(
-            now=now,
-            lease_owner=claim_owner,
-            lease_seconds=self._config.lease_seconds,
-            limit=available,
-            exclude_item_ids=tuple(self._executions),
-        )
-        for item in items:
-            item_id = item["id"]
-            if item_id in self._executions:
-                continue
-            task = asyncio.create_task(
-                self._execute_item(item, lease_owner=claim_owner),
-                name=f"subagent-batch-item-{item_id}",
-            )
-            self._executions[item_id] = task
-            task.add_done_callback(
-                lambda _task, current_id=item_id: self._executions.pop(
-                    current_id,
-                    None,
+        pass_epoch = getattr(self, "_stop_epoch", 0)
+        active_passes = getattr(self, "_active_passes", None)
+        pass_done: asyncio.Event | None = None
+        if active_passes is not None:
+            pass_done = asyncio.Event()
+            active_passes.add(pass_done)
+        try:
+            if self._dispatch_continuation is not None:
+                owner = f"{self._lease_owner[:80]}:{uuid.uuid4().hex}"
+                batches, continuation_cancelled = await self._await_claim(
+                    self._repository.claim_continuations(
+                        now=now,
+                        lease_owner=owner,
+                        lease_seconds=self._config.lease_seconds,
+                        exclude_batch_ids=tuple(self._continuations),
+                    ),
+                    name="subagent-batch-claim-continuations",
                 )
+                if continuation_cancelled is not None or self._stopping or self._stop.is_set() or getattr(self, "_stop_epoch", 0) != pass_epoch:
+                    await self._release_unstarted_continuations(batches, lease_owner=owner)
+                    if continuation_cancelled is not None:
+                        raise continuation_cancelled
+                    return
+                for batch in batches:
+                    batch_id = batch["id"]
+                    if batch_id in self._continuations:
+                        continue
+                    task = asyncio.create_task(self._continue_batch(batch, owner), name=f"subagent-batch-followup-{batch_id}")
+                    self._continuations[batch_id] = task
+                    task.add_done_callback(lambda done, key=batch_id: self._continuations.pop(key, None) if self._continuations.get(key) is done else None)
+            if self._stopping or self._stop.is_set() or getattr(self, "_stop_epoch", 0) != pass_epoch:
+                return
+            available = max(0, self._runtime_config.max_running - len(self._executions))
+            if available <= 0:
+                return
+            # A process identity is not a fence for a later claim by that process.
+            claim_owner = f"{self._lease_owner[:80]}:{uuid.uuid4().hex}"
+            items, claim_cancelled = await self._await_claim(
+                self._repository.claim_items(
+                    now=now,
+                    lease_owner=claim_owner,
+                    lease_seconds=self._config.lease_seconds,
+                    limit=available,
+                    exclude_item_ids=tuple(self._executions),
+                ),
+                name="subagent-batch-claim-items",
             )
+            if claim_cancelled is not None or self._stopping or self._stop.is_set() or getattr(self, "_stop_epoch", 0) != pass_epoch:
+                await self._release_unstarted_claims(items, lease_owner=claim_owner)
+                if claim_cancelled is not None:
+                    raise claim_cancelled
+                return
+            for item in items:
+                item_id = item["id"]
+                if item_id in self._executions:
+                    continue
+                task = asyncio.create_task(
+                    self._execute_item(item, lease_owner=claim_owner),
+                    name=f"subagent-batch-item-{item_id}",
+                )
+                self._executions[item_id] = task
+                task.add_done_callback(lambda done, current_id=item_id: self._executions.pop(current_id, None) if self._executions.get(current_id) is done else None)
+        finally:
+            if pass_done is not None and active_passes is not None:
+                active_passes.discard(pass_done)
+                pass_done.set()
+
+    async def _await_claim(
+        self,
+        coro: Coroutine[Any, Any, list[dict[str, Any]]],
+        *,
+        name: str,
+    ) -> tuple[list[dict[str, Any]], asyncio.CancelledError | None]:
+        """Let an in-flight durable claim finish so shutdown can release committed leases."""
+        claim_task = asyncio.create_task(coro, name=name)
+        cancellation: asyncio.CancelledError | None = None
+        while not claim_task.done():
+            try:
+                await asyncio.wait({claim_task})
+            except asyncio.CancelledError as error:
+                if cancellation is None:
+                    cancellation = error
+        try:
+            claimed = claim_task.result()
+        except Exception:
+            if cancellation is not None:
+                logger.warning("In-flight %s failed during shutdown", name, exc_info=True)
+                raise cancellation from None
+            raise
+        return claimed, cancellation
+
+    async def _drain_unstarted_release(
+        self,
+        coro: Coroutine[Any, Any, Any],
+        *,
+        name: str,
+        failure_message: str,
+        target_id: str,
+    ) -> asyncio.CancelledError | None:
+        release_task = asyncio.create_task(coro, name=name)
+        cancellation: asyncio.CancelledError | None = None
+        while not release_task.done():
+            try:
+                await asyncio.wait({release_task})
+            except asyncio.CancelledError as error:
+                if cancellation is None:
+                    cancellation = error
+        if not release_task.cancelled():
+            try:
+                release_task.result()
+            except Exception:
+                logger.warning(failure_message, target_id, exc_info=True)
+        return cancellation
+
+    async def _release_unstarted_claims(self, items: list[dict[str, Any]], *, lease_owner: str) -> None:
+        requeue = getattr(self._repository, "requeue_item_after_admission_failure", None)
+        if not callable(requeue) or not items:
+            return
+        released_at = datetime.now(UTC)
+        cancellation: asyncio.CancelledError | None = None
+        for item in items:
+            item_id = item.get("id")
+            if not item_id:
+                continue
+            deferred = await self._drain_unstarted_release(
+                requeue(item_id, lease_owner=lease_owner, error=None, now=released_at),
+                name=f"subagent-batch-requeue-{item_id}",
+                failure_message="Failed to release unstarted batch claim on shutdown (item_id=%s)",
+                target_id=item_id,
+            )
+            if cancellation is None and deferred is not None:
+                cancellation = deferred
+        if cancellation is not None:
+            raise cancellation
+
+    async def _release_unstarted_continuations(self, batches: list[dict[str, Any]], *, lease_owner: str) -> None:
+        finish = getattr(self._repository, "finish_continuation", None)
+        if not callable(finish) or not batches:
+            return
+        cancellation: asyncio.CancelledError | None = None
+        for batch in batches:
+            batch_id = batch.get("id")
+            if not batch_id:
+                continue
+            deferred = await self._drain_unstarted_release(
+                finish(batch_id, lease_owner=lease_owner, status="pending"),
+                name=f"subagent-batch-release-followup-{batch_id}",
+                failure_message="Failed to release unstarted batch continuation on shutdown (batch_id=%s)",
+                target_id=batch_id,
+            )
+            if cancellation is None and deferred is not None:
+                cancellation = deferred
+        if cancellation is not None:
+            raise cancellation
 
     @property
     def max_items_per_batch(self) -> int:
@@ -747,9 +912,16 @@ class SubagentBatchService:
         return batch
 
     async def _execute_item(self, item: dict[str, Any], *, lease_owner: str) -> None:
-        async with BatchItemLease(self._repository, item_id=item["id"], owner=lease_owner, seconds=self._config.lease_seconds) as lease:
-            if lease.valid:
-                await self._execute_leased_item(item, lease)
+        entered = False
+        try:
+            async with BatchItemLease(self._repository, item_id=item["id"], owner=lease_owner, seconds=self._config.lease_seconds) as lease:
+                entered = True
+                if lease.valid:
+                    await self._execute_leased_item(item, lease)
+        except asyncio.CancelledError:
+            if not entered:
+                await self._release_unstarted_claims([item], lease_owner=lease_owner)
+            raise
 
     def _bind_principal_resolver(self, batch: dict[str, Any]) -> Callable[[], Awaitable[Principal]] | None:
         if self._resolve_principal is None:
@@ -844,6 +1016,8 @@ class SubagentBatchService:
                     item_id,
                 )
                 return
+            if self._stopping or self._stop.is_set():
+                raise asyncio.CancelledError
             if view_pin is not None and not view_pin.is_live():
                 # The pin lapsed while the renewal was pending, so another run
                 # may already rebuild the view: launch on the item's own view.
@@ -994,6 +1168,8 @@ class SubagentBatchService:
                 provider_unavailable=(result.status is not SubagentStatus.COMPLETED and _has_provider_unavailable_fallback(result)),
             )
         except asyncio.CancelledError:
+            if execution_id is None and lease.valid:
+                await self._release_unstarted_claims([item], lease_owner=lease.owner)
             # Do not finalize on process shutdown. The durable lease expires and
             # another worker reclaims the same stable item key.
             raise
@@ -1088,6 +1264,16 @@ class SubagentBatchService:
         finally:
             if not check.done():
                 check.cancel()
+            cancellation: asyncio.CancelledError | None = None
             # The checklist's sandbox offload drains before releasing its
             # holder, even when shutdown or a lost lease cancels this task.
-            await asyncio.gather(check, return_exceptions=True)
+            while not check.done():
+                try:
+                    await asyncio.wait({check})
+                except asyncio.CancelledError as error:
+                    if cancellation is None:
+                        cancellation = error
+            if not check.cancelled():
+                check.exception()
+            if cancellation is not None:
+                raise cancellation
