@@ -1671,10 +1671,11 @@ class TestSlashActivationPersistsSkillContext:
         monkeypatch.setattr(mw, "get_or_new_skill_storage", lambda **kwargs: storage)
         return SkillActivationMiddleware(slash_source_owner_token=_SLASH_SOURCE_OWNER_TOKEN, available_skills=available_skills)
 
-    def _turn(self, middleware, *, message, context, skill_context=()):
+    def _turn(self, middleware, *, message, context, skill_context=(), skill_references=None):
+        additional_kwargs = {"skill_references": list(skill_references)} if skill_references else {}
         request = ModelRequest(
             model=object(),
-            messages=[HumanMessage(content=message, id="m1")],
+            messages=[HumanMessage(content=message, id="m1", additional_kwargs=additional_kwargs)],
             state={"messages": [], "skill_context": list(skill_context)},
             runtime=SimpleNamespace(context=context),
         )
@@ -1745,6 +1746,28 @@ class TestSlashActivationPersistsSkillContext:
         activated = self._middleware(tmp_path, monkeypatch, [skill])
         self._turn(activated, message="/erp-report pull it", context=context)
 
-        # The skill was uninstalled (or its directory disappeared) mid-run.
-        uninstalled = self._middleware(tmp_path, monkeypatch, [])
+        # The skill was uninstalled (or its directory disappeared) mid-run. Keep an
+        # unrelated skill enabled so the registry is non-empty: the per-path miss
+        # in the persistence loop is what must drop the entry, not an empty
+        # registry short-circuiting before the loop.
+        other = _make_secret_skill(tmp_path, "other-skill", [SecretRequirement("OTHER_TOKEN")])
+        uninstalled = self._middleware(tmp_path, monkeypatch, [other])
         assert self._after_agent(uninstalled, context) is None
+
+    def test_multi_skill_activation_persists_every_reference(self, tmp_path, monkeypatch):
+        first = _make_secret_skill(tmp_path, "erp-report", [SecretRequirement("ERP_TOKEN")])
+        second = _make_secret_skill(tmp_path, "crm-sync", [SecretRequirement("CRM_TOKEN")])
+        middleware = self._middleware(tmp_path, monkeypatch, [first, second])
+        context = {"secrets": {"ERP_TOKEN": "tok-erp", "CRM_TOKEN": "tok-crm"}}
+        self._turn(middleware, message="sync both", context=context, skill_references=["erp-report", "crm-sync"])
+
+        update = self._after_agent(middleware, context)
+
+        assert update is not None
+        assert [entry["name"] for entry in update["skill_context"]] == ["erp-report", "crm-sync"]
+        assert [entry["path"] for entry in update["skill_context"]] == [
+            first.get_container_file_path("/mnt/skills"),
+            second.get_container_file_path("/mnt/skills"),
+        ]
+        assert "tok-erp" not in repr(update)
+        assert "tok-crm" not in repr(update)
