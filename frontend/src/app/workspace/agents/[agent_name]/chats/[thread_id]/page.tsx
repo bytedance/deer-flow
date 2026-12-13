@@ -46,6 +46,7 @@ import { WorkspaceSidebarTrigger } from "@/components/workspace/workspace-sideba
 import { useAgent } from "@/core/agents";
 import { useAuth } from "@/core/auth/AuthProvider";
 import { hasPermission, PERMISSIONS } from "@/core/auth/permissions";
+import { type WorkerReferencePayload } from "@/core/coordination/references";
 import {
   useBrowserControlEnabled,
   useKnowledgeBaseEnabled,
@@ -463,7 +464,11 @@ export default function AgentChatPage() {
     [regenerateMessage, threadId],
   );
   const handleEditAndRegenerate = useCallback(
-    (messageId: string, replacementText: string) =>
+    (
+      messageId: string,
+      replacementText: string,
+      workerReferences?: WorkerReferencePayload[],
+    ) =>
       editAndRegenerateMessage(
         threadId,
         messageId,
@@ -471,6 +476,7 @@ export default function AgentChatPage() {
         currentKnowledgeScopeSnapshot
           ? { [KNOWLEDGE_SCOPE_KEY]: currentKnowledgeScopeSnapshot }
           : undefined,
+        workerReferences,
       ),
     [currentKnowledgeScopeSnapshot, editAndRegenerateMessage, threadId],
   );
