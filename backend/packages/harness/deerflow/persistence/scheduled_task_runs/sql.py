@@ -187,10 +187,12 @@ class ScheduledTaskRunRepository:
         self._run_repository = run_repository or RunRepository(session_factory)
         self._recovery_terminal_publisher = recovery_terminal_publisher
         self._finalization_observer: FinalizationObserver | None = None
-        # Occurrences whose startup repair failed. Nothing later in a
-        # single-instance poll revisits a ``running`` occurrence whose durable
-        # run is missing, so the service retries these exact identities.
-        self._startup_recovery_pending: list[tuple[str, str]] = []
+        # Occurrences whose startup repair failed, with the launch-claim
+        # generation observed at the scan. Nothing later in a single-instance
+        # poll revisits a ``running`` occurrence whose durable run is missing,
+        # so the service retries these exact identities while the generation
+        # still matches.
+        self._startup_recovery_pending: list[tuple[str, str, int]] = []
 
     def set_finalization_observer(self, callback: FinalizationObserver | None) -> None:
         self._finalization_observer = callback
@@ -1099,6 +1101,7 @@ class ScheduledTaskRunRepository:
             select(
                 ScheduledTaskRunRow.id,
                 ScheduledTaskRunRow.task_id,
+                ScheduledTaskRunRow.attempt_count,
             )
             .where(ScheduledTaskRunRow.status.in_(EXECUTING_RUN_STATUSES))
             .order_by(
@@ -1116,10 +1119,11 @@ class ScheduledTaskRunRepository:
     async def retry_pending_startup_recovery(self, *, error: str, now: datetime) -> int:
         """Retry the startup occurrences whose repair failed, one poll at a time.
 
-        Only identities that failed at startup are revisited. The per-row lock
-        and status checks skip a row that another pass already recovered, and
-        an occurrence still holds its task's active slot, so no new owner can
-        appear between startup and this retry.
+        Only identities that failed at startup are revisited, and each carries
+        the launch-claim generation observed at that time. Under the row lock
+        the retry skips a row whose ``attempt_count`` advanced, so a queue
+        reclaim that started the occurrence again is never mistaken for the
+        dead attempt and cannot release its slot or interrupt its live run.
         """
         pending = list(self._startup_recovery_pending)
         if not pending:
@@ -1128,15 +1132,22 @@ class ScheduledTaskRunRepository:
         self._startup_recovery_pending = failed
         return recovered
 
-    async def _recover_stale_occurrences(self, row_keys: list[tuple[str, str]], *, error: str, now: datetime, phase: str) -> tuple[int, list[tuple[str, str]]]:
+    async def _recover_stale_occurrences(self, row_keys: list[tuple[str, str, int]], *, error: str, now: datetime, phase: str) -> tuple[int, list[tuple[str, str, int]]]:
         recovered = 0
-        failed: list[tuple[str, str]] = []
-        for row_id, task_id in row_keys:
+        failed: list[tuple[str, str, int]] = []
+        for row_id, task_id, attempt_count in row_keys:
             try:
                 async with self._sf() as session:
                     task = await self._lock_task(session, task_id)
                     row = await session.get(ScheduledTaskRunRow, row_id, with_for_update=True)
                     if row is None or row.status not in EXECUTING_RUN_STATUSES:
+                        await session.rollback()
+                        continue
+                    # The scan only identified a candidate. A queue reclaim can
+                    # requeue and start this same occurrence while a retry is
+                    # outstanding, so the recorded generation must still match
+                    # under the lock before this pass changes its lease/status.
+                    if int(row.attempt_count or 0) != attempt_count:
                         await session.rollback()
                         continue
                     row.lease_owner = None
@@ -1151,7 +1162,7 @@ class ScheduledTaskRunRepository:
             except Exception:
                 # The per-row session above rolls back this occurrence only;
                 # the remaining candidates of the pass still finish.
-                failed.append((row_id, task_id))
+                failed.append((row_id, task_id, attempt_count))
                 logger.exception(
                     "Failed to reconcile stale scheduled occurrence %s %s; continuing with the remaining occurrences",
                     row_id,

@@ -637,3 +637,64 @@ async def test_recover_expired_launch_claims_leaves_an_unverifiable_launch_queue
             assert occurrence is not None
             assert occurrence.status == "queued"
             assert occurrence.run_id is None
+
+
+@pytest.mark.asyncio
+async def test_startup_retry_skips_an_occurrence_reclaimed_for_a_new_attempt(tmp_path, caplog, monkeypatch):
+    """A retained startup identity must not touch a later launch attempt.
+
+    If the first poll retry also fails, the queue can reclaim the expired
+    launch and start the occurrence again. The retry then carries the old
+    attempt generation and must skip the row under the lock instead of
+    finalizing the live run and releasing its slot.
+    """
+    import logging
+
+    async with _database(tmp_path) as (_engine, sf):
+        tasks, occurrences, now = await _launching_occurrence(sf, schedule_type="cron", suffix="attempt-fence")
+        occurrence_id = "occurrence-attempt-fence"
+        async with sf() as session:
+            row = await session.get(ScheduledTaskRunRow, occurrence_id)
+            assert row is not None
+            row.lease_expires_at = datetime(2000, 1, 1, tzinfo=UTC)
+            await session.commit()
+
+        original = occurrences._find_underlying_run
+        calls = 0
+
+        async def failing(session, row, task):
+            nonlocal calls
+            if row.id == occurrence_id and calls == 0:
+                calls += 1
+                raise RuntimeError("simulated read failure")
+            return await original(session, row, task)
+
+        monkeypatch.setattr(occurrences, "_find_underlying_run", failing)
+        with caplog.at_level(logging.ERROR):
+            assert await occurrences.mark_stale_active_runs(error="restart") == 0
+
+        # The queue reclaims the expired launch and starts a new attempt.
+        assert await occurrences.recover_expired_launch_claims(error="recovery", now=now) == 1
+        claimed = await occurrences.claim_queued_run(occurrence_id, lease_owner="new-launcher", now=now, lease_seconds=120, global_max_concurrent_runs=3)
+        assert claimed is not None
+        await occurrences.update_status(occurrence_id, status="running", run_id="run-new", started_at=now)
+        async with sf() as session:
+            session.add(
+                RunRow(
+                    run_id="run-new",
+                    thread_id="thread-attempt-fence",
+                    user_id="user-1",
+                    status="running",
+                    metadata_json={"scheduled_task_id": "task-attempt-fence", "scheduled_task_run_id": occurrence_id},
+                )
+            )
+            await session.commit()
+
+        # The retained identity belongs to the dead attempt: skip, do not finalize.
+        assert await occurrences.retry_pending_startup_recovery(error="restart", now=now) == 0
+        assert calls == 1, "the fenced retry must not even look up the new attempt"
+        async with sf() as session:
+            row = await session.get(ScheduledTaskRunRow, occurrence_id)
+            assert row is not None
+            assert row.status == "running"
+            assert row.run_id == "run-new"
