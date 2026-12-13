@@ -291,15 +291,20 @@ function BatchItems({
   });
   const retry = useRetrySubagentBatchItem(threadId, batch.id);
   const nextPageInFlight = useRef(false);
+  // A batch refresh can replace the page request before its promise settles.
+  const [loadingMore, setLoadingMore] = useState(false);
+  const pagePending = loadingMore || query.isFetchingNextPage;
 
   async function loadNextPage() {
     // A second click can arrive before the query observer disables the button.
     if (nextPageInFlight.current) return;
     nextPageInFlight.current = true;
+    setLoadingMore(true);
     try {
       await query.fetchNextPage();
     } finally {
       nextPageInFlight.current = false;
+      setLoadingMore(false);
     }
   }
 
@@ -342,12 +347,10 @@ function BatchItems({
           size="sm"
           variant="outline"
           className="w-full"
-          disabled={query.isFetchingNextPage}
+          disabled={pagePending}
           onClick={() => void loadNextPage()}
         >
-          {query.isFetchingNextPage && (
-            <LoaderCircleIcon className="animate-spin" />
-          )}
+          {pagePending && <LoaderCircleIcon className="animate-spin" />}
           {t.common.loadMore}
         </Button>
       )}

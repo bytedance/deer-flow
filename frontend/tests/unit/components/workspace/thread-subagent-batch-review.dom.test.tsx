@@ -49,6 +49,7 @@ const SOURCE_ID = "0123456789abcdef0123456789abcdef-1";
 const SECOND_SOURCE_ID = "0123456789abcdef0123456789abcdef-2";
 const clients: QueryClient[] = [];
 const noLocaleChange = () => undefined;
+let listedBatch: SubagentBatch;
 let detail: SubagentBatchItemDetail;
 let compactItem: SubagentBatchItem;
 
@@ -95,6 +96,7 @@ const item: SubagentBatchItem = {
 
 beforeEach(() => {
   mocks.workerRunning = false;
+  listedBatch = batch;
   compactItem = { ...item };
   detail = {
     ...item,
@@ -124,20 +126,20 @@ beforeEach(() => {
   };
   fetchItemPage.mockReset();
   fetchItemPage.mockImplementation(() => Response.json([compactItem]));
-  mocks.fetch.mockImplementation(async (input: string) => {
+  mocks.fetch.mockImplementation(async (input: string, init?: RequestInit) => {
     const { pathname: path, searchParams } = new URL(input, "http://test");
     if (path === ITEMS_URL)
       return fetchItemPage(
         searchParams.get("offset"),
         searchParams.get("limit"),
       );
-    const value =
-      path === BATCH_URL ? [batch] : path === DETAIL_URL ? detail : undefined;
-    if (value === undefined)
-      throw new Error(`Unexpected HTTP request: ${input}`);
-    return new Response(JSON.stringify(value), {
-      headers: { "Content-Type": "application/json" },
-    });
+    if (path === `${BATCH_URL}/${batch.id}/pause` && init?.method === "POST") {
+      listedBatch = { ...listedBatch, status: "paused" };
+      return Response.json(listedBatch);
+    }
+    if (path === BATCH_URL) return Response.json([listedBatch]);
+    if (path === DETAIL_URL) return Response.json(detail);
+    throw new Error(`Unexpected HTTP request: ${input}`);
   });
 });
 afterEach(() => {
@@ -327,37 +329,35 @@ describe("cached batch items", () => {
     });
   }
 
+  const rows = Object.freeze(
+    Array.from({ length: 101 }, (_, position) =>
+      Object.freeze({
+        ...item,
+        id: "item-" + position,
+        item_key: "record-" + position,
+        position,
+        status: "succeeded",
+        completed_at: batch.updated_at,
+      }),
+    ),
+  );
+
+  function pendingPage() {
+    let resolve!: (response: Response) => void;
+    const promise = new Promise<Response>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
   it("coalesces rapid clicks and retries a failed page without losing rows", async () => {
-    const rows = Object.freeze(
-      Array.from({ length: 101 }, (_, position) =>
-        Object.freeze({
-          ...item,
-          id: "item-" + position,
-          item_key: "record-" + position,
-          position,
-          status: "succeeded",
-          completed_at: batch.updated_at,
-        }),
-      ),
-    );
-    mocks.fetch.mockResolvedValueOnce(
-      Response.json([
-        {
-          ...batch,
-          status: "completed",
-          total_items: rows.length,
-          completed_at: batch.updated_at,
-          counts: { ...batch.counts, running: 0, succeeded: rows.length },
-        },
-      ]),
-    );
-    function pendingPage() {
-      let resolve!: (response: Response) => void;
-      const promise = new Promise<Response>((done) => {
-        resolve = done;
-      });
-      return { promise, resolve };
-    }
+    listedBatch = {
+      ...batch,
+      status: "completed",
+      total_items: rows.length,
+      completed_at: batch.updated_at,
+      counts: { ...batch.counts, running: 0, succeeded: rows.length },
+    };
     const failed = pendingPage();
     const retried = pendingPage();
     fetchItemPage
@@ -396,6 +396,48 @@ describe("cached batch items", () => {
     expect(
       screen.queryByRole("button", { name: enUS.common.loadMore }),
     ).toBeNull();
+  });
+
+  it("keeps Load more disabled during a pause refresh that interrupts pagination", async () => {
+    mocks.workerRunning = true;
+    const firstPage = rows.slice(0, 100);
+    const lastPage = [{ ...rows[100]!, status: "running", completed_at: null }];
+    listedBatch = {
+      ...batch,
+      total_items: rows.length,
+      counts: { ...batch.counts, succeeded: firstPage.length },
+    };
+    const pending = pendingPage();
+    const refresh = pendingPage();
+    fetchItemPage
+      .mockReturnValueOnce(Response.json(firstPage))
+      .mockReturnValueOnce(pending.promise)
+      .mockReturnValueOnce(refresh.promise)
+      .mockReturnValueOnce(Response.json(lastPage));
+    const t = await openItems();
+    const more = await screen.findByRole("button", {
+      name: enUS.common.loadMore,
+    });
+
+    fireEvent.click(more);
+    await waitFor(() => expect(more).toHaveProperty("disabled", true));
+    fireEvent.click(screen.getByRole("button", { name: t.pause }));
+    await screen.findByRole("button", { name: t.resume });
+    await waitFor(() => expect(fetchItemPage).toHaveBeenCalledTimes(3));
+    expect(more).toHaveProperty("disabled", true);
+
+    pending.resolve(Response.json(lastPage));
+    refresh.resolve(Response.json(firstPage));
+    await waitFor(() => expect(more).toHaveProperty("disabled", false));
+    expect(screen.queryByText("record-100")).toBeNull();
+    fireEvent.click(more);
+    await screen.findByText("record-100");
+    expect(fetchItemPage.mock.calls.map(([offset]) => offset)).toEqual([
+      "0",
+      "100",
+      "0",
+      "100",
+    ]);
   });
 
   it("retains the open terminal-page report and its evidence after a refresh error", async () => {
