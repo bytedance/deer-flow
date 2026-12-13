@@ -752,11 +752,14 @@ def test_session_cookie_policy_allows_operator_opt_in_for_public_http(monkeypatc
     assert policy.max_age == 7 * 24 * 3600
 
 
-def _registration_cookies(resp) -> SimpleCookie:
-    assert resp.status_code == 201
+def _auth_cookies(resp) -> SimpleCookie:
     cookies = SimpleCookie()
     for header in _get_set_cookie_headers(resp):
         cookies.load(header)
+    # Report cookie names without exposing token values in assertion output.
+    names = sorted(cookies)
+    for name in ("access_token", "csrf_token"):
+        assert name in names, f"{name} cookie missing from Set-Cookie headers for {resp.request.url.path}"
     assert cookies["access_token"]["httponly"]
     assert not cookies["csrf_token"]["httponly"]
     return cookies
@@ -770,7 +773,8 @@ def test_register_http_cookie_httponly_true_secure_false(make_auth_client):
         "/api/v1/auth/register",
         json={"email": _unique_email("http-cookie"), "password": "Tr0ub4dor3a"},
     )
-    cookies = _registration_cookies(resp)
+    assert resp.status_code == 201
+    cookies = _auth_cookies(resp)
     assert not any(cookie["secure"] for cookie in cookies.values())
     assert not cookies["access_token"]["max-age"]
     assert not cookies["csrf_token"]["max-age"]
@@ -785,7 +789,8 @@ def test_register_https_cookie_httponly_true_secure_true(make_auth_client):
         json={"email": _unique_email("https-cookie"), "password": "Tr0ub4dor3a"},
         headers={"x-forwarded-proto": "https"},
     )
-    cookies = _registration_cookies(resp)
+    assert resp.status_code == 201
+    cookies = _auth_cookies(resp)
     access, csrf = cookies["access_token"], cookies["csrf_token"]
     assert access["secure"] and csrf["secure"]
     # iOS may discard session cookies when a home-screen PWA exits. Both
@@ -817,7 +822,7 @@ def test_register_remember_me_false_keeps_access_and_csrf_session_only(make_auth
 
 
 def test_login_https_sets_secure_cookie(make_auth_client):
-    """HTTPS login → access_token cookie has secure flag."""
+    """Forwarded HTTPS sets Secure on both login cookies."""
     _setup_config()
     client = make_auth_client()
     email = _unique_email("https-login")
@@ -828,10 +833,9 @@ def test_login_https_sets_secure_cookie(make_auth_client):
         headers={"x-forwarded-proto": "https"},
     )
     assert resp.status_code == 200
-    cookie_header = resp.headers.get("set-cookie", "")
-    assert "access_token=" in cookie_header
-    assert "httponly" in cookie_header.lower()
-    assert "secure" in cookie_header.lower()
+    cookies = _auth_cookies(resp)
+    assert cookies["access_token"]["secure"]
+    assert cookies["csrf_token"]["secure"]
 
 
 def test_login_remember_me_false_keeps_access_and_csrf_session_only(make_auth_client):
