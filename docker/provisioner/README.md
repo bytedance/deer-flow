@@ -48,11 +48,10 @@ the K8s client path is also made async or explicitly offloaded.
 
 Host machine with a running Kubernetes cluster (Docker Desktop K8s, OrbStack, minikube, kind, etc.)
 
-The provisioner's Kubernetes identity needs `patch` on Services in the sandbox
-namespace for conditional binding reconciliation. The Helm Role includes this
-permission. Apply the RBAC update first, upgrade the provisioner, then upgrade
-the Gateway. A provisioner rollback that removes the cold-adoption fields makes
-new Gateways defer cold acquisition until the compatible provisioner is restored.
+Upgrade the provisioner before the Gateway. A provisioner rollback that removes
+the cold-adoption fields makes new Gateways defer cold acquisition until the
+compatible provisioner is restored. Cold discovery requires no additional RBAC
+permissions.
 
 ### Enable Kubernetes in Docker Desktop
 1. Open Docker Desktop settings
@@ -96,9 +95,12 @@ Create a new sandbox Pod + Service.
 
 `user_id` is optional for backwards compatibility and defaults to `default`. When `USERDATA_PVC_NAME` is set, the provisioner uses it to isolate PVC-backed user-data directories.
 
-Create responses include the same readiness and binding fields as single-sandbox
-status responses. The idempotent, AlreadyExists and same-name replacement paths
-reconcile the Service annotation against the attested Pod before returning.
+Create responses include the same observed readiness and binding fields as
+single-sandbox status responses. A new Service carries the UID returned by this
+request's successful Pod creation. An AlreadyExists response, a retained Service
+or a same-name replacement can leave that proof missing or stale. POST preserves
+existing Service annotations and reports an unverified binding as null. Pod
+adoption marks and creation rollback protections retain their existing behavior.
 
 When the Gateway mounts that same storage at its DeerFlow home and the PVC
 subpaths align, set `sandbox.thread_data_mounts: true` in the Gateway's
@@ -136,18 +138,19 @@ Get status and URL of a specific sandbox.
 A Pod with a deletion timestamp reports `Terminating`. For `pod_ready` to be
 true, the Pod must be Running with a true Ready condition and a ready
 `sandbox` container outside a crash loop. The Service must select this
-sandbox, match the observed Pod's labels and carry its matching
-`deer-flow/pod-uid` annotation for cold adoption. Single-sandbox GET and POST
-reconcile missing or stale annotations only on managed, non-terminating Services
-whose selector already targets that Pod. The metadata-only patch is conditional
-on the Service UID and resourceVersion; the Pod UID and selector are checked
-before and after the write. Version conflicts get at most three attempts per
-request. A successor requires a fresh request and its own proof. List requests
-only report their observed state and do not reconcile bindings.
+sandbox, match the observed Pod's labels and carry its matching creation-time
+`deer-flow/pod-uid` annotation for cold adoption. Both single-sandbox GET and
+list requests are read-only. URL and binding come from one Service snapshot,
+and readiness and Pod identity come from one Pod snapshot. An unverified binding
+is reported as null. Status reads never derive or overwrite a binding from a
+current Pod observation.
 
-A write failure leaves discovery deferred. Check Service patch permissions,
-resource deletion state, management labels and selectors before retrying.
-Uncertainty does not authorize creation or deletion. Pod Ready remains required
+Missing response fields require a provisioner-first upgrade. Missing or stale
+creation proof requires operator-coordinated draining and replacement of the
+affected Pod and Service, respecting active users and ownership leases. Retrying
+status reads leaves that proof unchanged and can continue to defer cold
+acquisition. Uncertainty does not authorize creation or deletion.
+Pod Ready remains required
 even when the sandbox container alone is ready, including while a broker sidecar
 is starting. The full cold-admission gate does not cover Gateway warm-pool
 reclaim or startup batch adoption.

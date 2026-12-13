@@ -19,8 +19,8 @@ metadata:
     app.kubernetes.io/component: provisioner
 rules:
   # Verbs mirror docker/provisioner/app.py: get/list/watch/create/delete on
-  # pods and services, plus patch on pods for adoption marks and on services
-  # for UID/resourceVersion-fenced reconciliation of their Pod bindings.
+  # pods and services, plus patch on pods for the adoption mark a concurrent
+  # creator writes before a Pod it did not create is reported Running.
   # pods/exec and events stay unused and dropped (least privilege). These verbs
   # still apply to *all* Pods in the namespace - scoping to sandbox Pods is
   # deferred (see README "Not yet enforced").
@@ -28,7 +28,7 @@ rules:
     resources: ["pods", "pods/log", "services"]
     verbs: ["get", "list", "watch", "create", "delete"]
   - apiGroups: [""]
-    resources: ["pods", "services"]
+    resources: ["pods"]
     verbs: ["patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

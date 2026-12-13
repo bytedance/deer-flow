@@ -1025,59 +1025,114 @@ def test_double_already_exists_race_reads_winner_without_rollback(monkeypatch, p
     delete_pod.assert_not_called()
 
 
-@pytest.mark.parametrize("path", ["new", "pod-race", "stale-service", "replacement"])
-def test_create_attests_a_service_binding_for_cold_discovery(monkeypatch, provisioner_module, path):
+@pytest.mark.parametrize("path", ["new", "pod-race", "stale-service", "replacement", "existing-legacy", "existing-stale"])
+def test_create_preserves_service_creation_proof(monkeypatch, provisioner_kubernetes, path):
     from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
 
-    mod = provisioner_module
+    state = provisioner_kubernetes
+    mod = state.module
     sid = "binding-cold"
-    core = _RecordingCoreV1(event_loop_thread_id=-1)
-    monkeypatch.setattr(mod, "core_v1", core)
-    if path == "pod-race":
-        core.pod_shell_capacities[sid] = 10
-        core.pod_uids[sid] = "pod-race-winner"
-        conflict = MagicMock(side_effect=ApiException(status=409))
-        monkeypatch.setattr(core, "create_namespaced_pod", conflict)
-    elif path == "stale-service":
-        core.service_sandboxes.add(sid)
-        core.services[sid] = _node_port_service(sid)
-        core.services[sid].metadata.annotations = {"deer-flow/pod-uid": "retired", "peer/note": "keep"}
-        conflict = MagicMock(side_effect=ApiException(status=409))
-        monkeypatch.setattr(core, "create_namespaced_service", conflict)
-    elif path == "replacement":
-        read_service = core.read_namespaced_service
-        replaced = []
+    monkeypatch.setattr(mod, "SANDBOX_SERVICE_TYPE", "NodePort")
+    pod = state.api_client.sanitize_for_serialization(mod._build_pod(sid, sid))
+    pod["metadata"]["uid"] = "pod-existing"
+    pod["status"] = {
+        "phase": "Running",
+        "conditions": [{"type": "Ready", "status": "True"}],
+        "containerStatuses": [{"name": "sandbox", "image": "sandbox", "imageID": "sandbox", "ready": True, "restartCount": 0}],
+    }
+    service = state.api_client.sanitize_for_serialization(mod._build_service(sid, pod_uid="retired"))
+    service["metadata"].update(uid="service-a", resourceVersion="1")
+    service["metadata"]["annotations"]["peer/note"] = "keep"
+    service["spec"]["ports"][0]["nodePort"] = 31001
+    state.pod = deepcopy(pod) if path in {"pod-race", "existing-legacy", "existing-stale"} else None
+    state.service = deepcopy(service) if path in {"stale-service", "existing-legacy", "existing-stale"} else None
+    if path == "existing-legacy":
+        del state.service["metadata"]["annotations"]["deer-flow/pod-uid"]
+    original_annotations = deepcopy(state.service["metadata"]["annotations"]) if state.service else None
+    state.created_pod = False
+    state.replaced = False
+    root = f"/api/v1/namespaces/{mod.K8S_NAMESPACE}"
+    pod_path = f"{root}/pods/{mod._pod_name(sid)}"
+    service_path = f"{root}/services/{mod._svc_name(sid)}"
 
-        def replace_during_url_wait(*args):
-            service = read_service(*args)
-            if core.created_pods and not replaced:
-                core.pod_uids[sid] = "pod-successor"
-                replaced.append(True)
-            return service
+    def dispatch(method, request_path, body):
+        if method == "GET":
+            if request_path == service_path:
+                if path == "replacement" and state.created_pod and not state.replaced:
+                    state.pod["metadata"]["uid"] = "pod-successor"
+                    state.replaced = True
+                resource = state.service
+            elif request_path == pod_path:
+                resource = state.pod
+            elif request_path == f"{root}/services":
+                return 200, {"kind": "ServiceList", "items": [state.service] if state.service else []}
+            else:
+                assert request_path == f"{root}/pods"
+                return 200, {"kind": "PodList", "items": []}
+            return (200, resource) if resource else (404, {"kind": "Status"})
+        if method == "POST" and request_path == f"{root}/pods":
+            if state.pod:
+                return 409, {"kind": "Status"}
+            state.pod = deepcopy(body)
+            state.pod["metadata"]["uid"] = "pod-created"
+            state.pod["status"] = deepcopy(pod["status"])
+            state.created_pod = True
+            return 201, state.pod
+        if method == "POST" and request_path == f"{root}/services":
+            if state.service:
+                return 409, {"kind": "Status"}
+            state.service = deepcopy(body)
+            state.service["metadata"].update(uid="service-a", resourceVersion="1")
+            state.service["spec"]["ports"][0]["nodePort"] = 31001
+            return 201, state.service
+        assert method == "PATCH" and request_path == pod_path, (method, request_path, body)
+        assert body["metadata"]["uid"] == state.pod["metadata"]["uid"]
+        state.pod["metadata"].setdefault("annotations", {}).update(body["metadata"]["annotations"])
+        return 200, state.pod
 
-        monkeypatch.setattr(core, "read_namespaced_service", replace_during_url_wait)
-
+    state.dispatch = dispatch
     created = mod.create_sandbox(mod.CreateSandboxRequest(sandbox_id=sid))
-    assert created.service_pod_uid == created.container_id == core.pod_uids[sid]
-    assert mod.get_sandbox(sid).service_pod_uid == created.container_id
-    if path in {"pod-race", "stale-service"}:
-        conflict.assert_called_once()
-    elif path == "replacement":
-        assert replaced == [True]
-    assert core.deleted_pods == []
+    assert created.container_id == state.pod["metadata"]["uid"]
+    assert created.service_pod_uid == (created.container_id if path == "new" else None)
+    assert not any(method in {"PATCH", "PUT", "DELETE"} and request_path == service_path for method, request_path, _ in state.calls)
+    if original_annotations is not None:
+        assert state.service["metadata"]["annotations"] == original_annotations
+    for method, request_path, body in state.calls:
+        if method == "POST" and request_path == f"{root}/services":
+            assert (body["metadata"].get("annotations") or {}).get("deer-flow/pod-uid") == ("pod-created" if state.created_pod else None)
+    if path == "replacement":
+        assert state.replaced
 
-    def status(*args, **kwargs):
-        result = requests.Response()
-        result.status_code = 200
-        result._content = json.dumps(mod.get_sandbox(sid).model_dump()).encode()
-        return result
+    requests_seen = []
 
-    monkeypatch.setattr(requests, "get", status)
-    monkeypatch.setattr(requests.Session, "get", lambda *args, **kwargs: SimpleNamespace(status_code=200))
+    def send(adapter, request, **kwargs):
+        requests_seen.append((request.method, request.url))
+        response = requests.Response()
+        response.request = request
+        response.url = request.url
+        response.status_code = 200
+        if request.url == f"http://provisioner:8002/api/sandboxes/{sid}":
+            payload = mod.get_sandbox(sid).model_dump()
+        else:
+            assert request.url == f"{created.sandbox_url}/v1/sandbox"
+            payload = {}
+        response._content = json.dumps(payload).encode()
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
     backend = RemoteSandboxBackend("http://provisioner:8002")
-    candidate = backend.discover(sid)
-    assert candidate is not None and candidate.generation == created.container_id
-    backend.verify_discovered(candidate)
+    cold_start = len(state.calls)
+    if path == "new":
+        candidate = backend.discover(sid)
+        assert candidate is not None and candidate.generation == created.container_id
+        backend.verify_discovered(candidate)
+        assert len(requests_seen) == 3
+    else:
+        with pytest.raises(SandboxRecoveryDeferredError, match="Service binding is unverified"):
+            backend.discover(sid)
+        assert len(requests_seen) == 1
+    assert all(method == "GET" for method, _, _ in state.calls[cold_start:])
 
 
 def test_service_already_exists_keeps_the_pod_this_request_created(monkeypatch, provisioner_module):
@@ -1474,7 +1529,6 @@ class _RecordingCoreV1:
         self.service_read_failures = service_read_failures or {}
         self.service_read_counts: dict[str, int] = {}
         self.services: dict[str, object] = {}
-        self.service_patches: list[dict] = []
         self.created_pods: list[str] = []
         self.created_pod_specs: dict[str, object] = {}
         self.created_services: list[str] = []
@@ -1589,18 +1643,6 @@ class _RecordingCoreV1:
         stored.metadata.resource_version = "1"
         stored.spec.ports[0].node_port = 32123
         self.services[sandbox_id] = stored
-
-    def patch_namespaced_service(self, name: str, namespace: str, body):
-        self._record_k8s_call()
-        sandbox_id = _sandbox_id_from_service_name(name)
-        service = self.services.setdefault(sandbox_id, _node_port_service(sandbox_id))
-        metadata = body["metadata"]
-        if metadata["uid"] != service.metadata.uid or metadata["resourceVersion"] != service.metadata.resource_version:
-            raise ApiException(status=409)
-        service.metadata.annotations = {**(service.metadata.annotations or {}), **metadata["annotations"]}
-        service.metadata.resource_version = str(int(service.metadata.resource_version) + 1)
-        self.service_patches.append(deepcopy(body))
-        return deepcopy(service)
 
     def delete_namespaced_service(self, _name: str, _namespace: str, body=None) -> None:
         self._record_k8s_call()

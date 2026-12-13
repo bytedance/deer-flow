@@ -33,8 +33,8 @@ make test-blocking-io
 
 ## Absence, quarantine and reuse
 
-- **Cold adoption verifies readiness and Service binding.** Probe, then recheck
-  identity before publishing. Binding repair uses UID/resourceVersion conditions.
+- **Cold adoption probes and rechecks readiness and binding before publishing.**
+- **Discovery and enumeration are read-only**, also on policy or network mismatch.
 - **Only a confirmed absence retires a record.** An accepted DELETE, a discovery
   that returns nothing, a stopped container or a failed probe proves nothing. A
   probe failure raises. The remote proof inspects the Pod, because the status

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -123,6 +125,44 @@ def test_sandbox_response_reports_terminating_status_without_requirements(monkey
     assert response.sandbox_url == "http://sandbox"
 
 
+@pytest.fixture
+def sandbox_response_state(monkeypatch, provisioner_kubernetes):
+    state = provisioner_kubernetes
+    mod = state.module
+    monkeypatch.setattr(mod, "SANDBOX_SERVICE_TYPE", "NodePort")
+    pod = mod._build_pod("test", "test")
+    pod.metadata.uid = "pod-generation"
+    pod.status = mod.k8s_client.V1PodStatus(
+        phase="Running",
+        conditions=[mod.k8s_client.V1PodCondition(type="Ready", status="True")],
+        container_statuses=[mod.k8s_client.V1ContainerStatus(name="sandbox", image="sandbox", image_id="sandbox", ready=True, restart_count=0)],
+    )
+    service = mod._build_service("test", pod_uid=pod.metadata.uid)
+    service.metadata.uid = "service-a"
+    service.metadata.resource_version = "1"
+    service.metadata.annotations["peer/note"] = "keep"
+    service.spec.ports[0].node_port = 31001
+    state.pod, state.service = pod, service
+    state.services_path = f"/api/v1/namespaces/{mod.K8S_NAMESPACE}/services"
+    state.service_path = f"{state.services_path}/{service.metadata.name}"
+    state.pod_path = f"/api/v1/namespaces/{mod.K8S_NAMESPACE}/pods/{pod.metadata.name}"
+    state.errors = {}
+
+    def dispatch(method, path, body):
+        assert method == "GET", (method, path, body)
+        if path in state.errors:
+            return state.errors[path], {"kind": "Status", "message": "injected read failure"}
+        if path == state.service_path:
+            return 200, state.service
+        if path == state.pod_path:
+            return 200, state.pod
+        assert path == state.services_path
+        return 200, {"apiVersion": "v1", "kind": "ServiceList", "items": [state.service]}
+
+    state.dispatch = dispatch
+    return state
+
+
 @pytest.mark.parametrize(
     "phase, deleting, pod_ready, container_ready, expected",
     [
@@ -135,213 +175,83 @@ def test_sandbox_response_reports_terminating_status_without_requirements(monkey
         ("Running", False, "True", None, False),
     ],
 )
-def test_status_attests_pod_readiness_and_service_target(monkeypatch, provisioner_module, phase, deleting, pod_ready, container_ready, expected):
-    mod = provisioner_module
-    pod = _pod(phase=phase, deletion_timestamp="now" if deleting else None)
-    pod.status.conditions = [SimpleNamespace(type="Ready", status=pod_ready)] if pod_ready is not None else []
-    pod.status.container_statuses = [SimpleNamespace(name="sidecar", ready=True), SimpleNamespace(name="sandbox", ready=container_ready)]
-    service = mod._build_service("test", pod_uid=pod.metadata.uid)
-    service.spec.ports[0].node_port = 31001
-    core = MagicMock()
-    core.read_namespaced_pod.return_value = pod
-    core.read_namespaced_service.return_value = service
-    monkeypatch.setattr(mod, "core_v1", core)
+def test_status_attests_pod_readiness_and_service_target(sandbox_response_state, phase, deleting, pod_ready, container_ready, expected):
+    state = sandbox_response_state
+    model = state.module.k8s_client
+    state.pod.status.phase = phase
+    state.pod.metadata.deletion_timestamp = datetime(2026, 12, 13, tzinfo=UTC) if deleting else None
+    state.pod.status.conditions = [model.V1PodCondition(type="Ready", status=pod_ready)] if pod_ready is not None else []
+    sandbox = state.pod.status.container_statuses[0]
+    state.pod.status.container_statuses = [model.V1ContainerStatus(name="sidecar", image="sidecar", image_id="sidecar", ready=True, restart_count=0)]
+    if container_ready is not None:
+        sandbox.ready = container_ready
+        state.pod.status.container_statuses.append(sandbox)
 
-    status = mod.get_sandbox("test")
+    status = state.module.get_sandbox("test")
 
     assert status.pod_ready is expected
     assert status.service_pod_uid == status.container_id == "pod-generation"
     assert status.status == ("Terminating" if deleting else phase)
 
 
-@pytest.mark.parametrize("mutation", ["wrong-selector", "terminating", "legacy"])
-def test_status_withholds_unverified_service_binding(monkeypatch, provisioner_module, mutation):
-    mod = provisioner_module
-    service = mod._build_service("test", pod_uid="pod-generation")
-    service.spec.ports[0].node_port = 31001
+@pytest.mark.parametrize("mutation", ["valid", "wrong-selector", "terminating", "legacy", "old-pod", "service-label", "pod-label"])
+def test_status_and_list_preserve_service_creation_proof(sandbox_response_state, mutation):
+    state = sandbox_response_state
+    service = state.service
     if mutation == "wrong-selector":
         service.spec.selector = {"sandbox-id": "other"}
     elif mutation == "terminating":
-        service.metadata.deletion_timestamp = "now"
-    else:
+        service.metadata.deletion_timestamp = datetime(2026, 12, 13, tzinfo=UTC)
+    elif mutation == "legacy":
         service.metadata.annotations = None
-    core = MagicMock()
-    core.read_namespaced_service.return_value = service
-    core.read_namespaced_pod.return_value = _pod()
-    monkeypatch.setattr(mod, "core_v1", core)
-    assert mod.get_sandbox("test").service_pod_uid is None
+    elif mutation == "old-pod":
+        service.metadata.annotations["deer-flow/pod-uid"] = "old-pod"
+    elif mutation == "service-label":
+        service.metadata.labels["app"] = "another-controller"
+    elif mutation == "pod-label":
+        state.pod.metadata.labels["sandbox-id"] = "other"
+    snapshot = deepcopy((state.pod, service))
+    expected = "pod-generation" if mutation == "valid" else None
+
+    assert state.module.get_sandbox("test").service_pod_uid == expected
+    assert state.module.get_sandbox("test").service_pod_uid == expected
+    listed = state.module.list_sandboxes()
+    assert listed["sandboxes"][0].service_pod_uid == expected
+    assert (state.pod, state.service) == snapshot
+    assert [(method, path) for method, path, _ in state.calls] == [
+        ("GET", state.service_path),
+        ("GET", state.pod_path),
+        ("GET", state.service_path),
+        ("GET", state.pod_path),
+        ("GET", state.services_path),
+        ("GET", state.pod_path),
+    ]
 
 
-@pytest.mark.parametrize("binding", [None, "old-pod"])
-def test_status_repairs_a_managed_service_binding_without_replacing_resources(service_binding_state, binding):
-    state = service_binding_state
-    state.service.metadata.annotations = {"peer/note": "keep", **({"deer-flow/pod-uid": binding} if binding else {})}
-    state.core.list_namespaced_service.return_value = SimpleNamespace(items=[state.service])
-    listed = state.mod.list_sandboxes()
-    assert listed["sandboxes"][0].service_pod_uid == binding
-    state.core.patch_namespaced_service.assert_not_called()
+@pytest.mark.parametrize("resource", ["service", "pod"])
+@pytest.mark.parametrize("status", [404, 403, 429, 500])
+def test_status_only_maps_missing_resources_to_not_found(sandbox_response_state, resource, status):
+    state = sandbox_response_state
+    mod = state.module
+    path = state.service_path if resource == "service" else state.pod_path
+    state.errors[path] = status
 
-    first = state.mod.get_sandbox("test")
-    assert first.service_pod_uid == first.container_id == "pod-generation"
-    assert first.pod_ready is True
-    assert state.mod.get_sandbox("test").service_pod_uid == "pod-generation"
-    assert state.service.metadata.annotations == {"peer/note": "keep", "deer-flow/pod-uid": "pod-generation"}
-    assert state.writes == [{"metadata": {"uid": "service-a", "resourceVersion": "1", "annotations": {"deer-flow/pod-uid": "pod-generation"}}}]
-    state.core.patch_namespaced_service.assert_called_once()
-    state.core.create_namespaced_pod.assert_not_called()
-    state.core.delete_namespaced_pod.assert_not_called()
-    state.core.delete_namespaced_service.assert_not_called()
-
-
-@pytest.fixture
-def service_binding_state(monkeypatch, provisioner_module):
-    from copy import deepcopy
-
-    mod = provisioner_module
-    pod = _pod()
-    pod.status.conditions = [SimpleNamespace(type="Ready", status="True")]
-    pod.status.container_statuses = [SimpleNamespace(name="sandbox", ready=True)]
-    service = mod._build_service("test", pod_uid="old")
-    service.metadata.uid = "service-a"
-    service.metadata.resource_version = "1"
-    service.metadata.annotations["peer/note"] = "keep"
-    service.spec.ports[0].node_port = 31001
-    core = MagicMock()
-    core.read_namespaced_pod.side_effect = lambda *args: deepcopy(pod)
-    core.read_namespaced_service.side_effect = lambda *args: deepcopy(service)
-    writes = []
-
-    def patch(name, namespace, body):
-        assert name == mod._svc_name("test")
-        assert namespace == mod.K8S_NAMESPACE
-        metadata = body["metadata"]
-        if metadata["uid"] != service.metadata.uid or metadata["resourceVersion"] != service.metadata.resource_version:
-            raise mod.ApiException(status=409)
-        writes.append(deepcopy(body))
-        service.metadata.annotations.update(metadata["annotations"])
-        service.metadata.resource_version = str(int(service.metadata.resource_version) + 1)
-        return deepcopy(service)
-
-    core.patch_namespaced_service.side_effect = patch
-    monkeypatch.setattr(mod, "core_v1", core)
-    return SimpleNamespace(mod=mod, pod=pod, service=service, core=core, writes=writes)
-
-
-@pytest.mark.parametrize("race", ["version", "service-replaced", "pod-replaced", "persistent-version"])
-def test_status_binding_reconciliation_fences_races_and_bounds_conflicts(service_binding_state, race):
-    from copy import deepcopy
-
-    state = service_binding_state
-    original_patch = state.core.patch_namespaced_service.side_effect
-    attempts = []
-
-    def patch(name, namespace, body):
-        attempts.append(deepcopy(body))
-        if race == "persistent-version" or len(attempts) == 1:
-            if race in {"version", "persistent-version"}:
-                state.service.metadata.resource_version = str(int(state.service.metadata.resource_version) + 1)
-                raise state.mod.ApiException(status=409)
-            state.pod.metadata.uid = "pod-b"
-            if race == "service-replaced":
-                state.service.metadata.uid = "service-b"
-                state.service.metadata.resource_version = "2"
-                state.service.metadata.annotations["deer-flow/pod-uid"] = "pod-b"
-                raise state.mod.ApiException(status=409)
-            state.pod.metadata.uid = "pod-generation"
-            result = original_patch(name, namespace, body)
-            state.pod.metadata.uid = "pod-b"
-            return result
-        return original_patch(name, namespace, body)
-
-    state.core.patch_namespaced_service.side_effect = patch
-    if race == "version":
-        result = state.mod.get_sandbox("test")
-        assert result.service_pod_uid == result.container_id == "pod-generation"
-        assert [item["metadata"]["resourceVersion"] for item in attempts] == ["1", "2"]
-    else:
-        with pytest.raises(state.mod.HTTPException) as error:
-            state.mod.get_sandbox("test")
-        assert error.value.status_code == 409
-        if race == "persistent-version":
-            assert len(attempts) == 3
-            assert state.writes == []
-        else:
-            assert len(attempts) == 1
-            successor = state.mod.get_sandbox("test")
-            assert successor.service_pod_uid == successor.container_id == "pod-b"
-            if race == "service-replaced":
-                assert state.writes == []
-            else:
-                assert [item["metadata"]["annotations"]["deer-flow/pod-uid"] for item in state.writes] == ["pod-generation", "pod-b"]
-    assert state.service.metadata.annotations["peer/note"] == "keep"
-    state.core.create_namespaced_pod.assert_not_called()
-    state.core.delete_namespaced_pod.assert_not_called()
-    state.core.delete_namespaced_service.assert_not_called()
-
-
-@pytest.mark.parametrize("annotation", ["old", "pod-generation"])
-def test_status_does_not_attest_a_pod_outside_the_service_selector(service_binding_state, annotation):
-    state = service_binding_state
-    state.pod.metadata.labels = {"sandbox-id": "other"}
-    state.service.metadata.annotations["deer-flow/pod-uid"] = annotation
-
-    response = state.mod.get_sandbox("test")
-
-    assert response.service_pod_uid != response.container_id
-    state.core.patch_namespaced_service.assert_not_called()
-
-
-@pytest.mark.parametrize("status", [403, 500])
-def test_status_reports_unavailable_binding_reconciliation_without_runtime_changes(service_binding_state, status):
-    state = service_binding_state
-    state.core.patch_namespaced_service.side_effect = state.mod.ApiException(status=status, reason="fixture-secret")
-
-    with pytest.raises(state.mod.HTTPException) as error:
-        state.mod.get_sandbox("test")
-
-    assert error.value.status_code == 503
-    assert "Service patch permission" in error.value.detail
-    assert "fixture-secret" not in error.value.detail
-    assert state.writes == []
-    state.core.create_namespaced_pod.assert_not_called()
-    state.core.delete_namespaced_pod.assert_not_called()
-    state.core.delete_namespaced_service.assert_not_called()
-
-
-def test_status_observes_a_binding_patch_whose_response_was_lost(service_binding_state):
-    from urllib3.exceptions import ProtocolError
-
-    state = service_binding_state
-    original_patch = state.core.patch_namespaced_service.side_effect
-
-    def lose_response(*args):
-        original_patch(*args)
-        raise ProtocolError("fixture-secret")
-
-    state.core.patch_namespaced_service.side_effect = lose_response
-    with pytest.raises(state.mod.HTTPException) as error:
-        state.mod.get_sandbox("test")
-    assert error.value.status_code == 503
-    assert "fixture-secret" not in error.value.detail
-
-    result = state.mod.get_sandbox("test")
-    assert result.service_pod_uid == result.container_id == "pod-generation"
-    state.core.patch_namespaced_service.assert_called_once()
-    assert len(state.writes) == 1
-
-
-@pytest.mark.parametrize("status", [404, 403, 500])
-def test_status_only_maps_a_missing_pod_to_not_found(monkeypatch, provisioner_module, status):
-    mod = provisioner_module
-    core = MagicMock()
-    core.read_namespaced_service.return_value = mod._build_service("test", pod_uid="old")
-    core.read_namespaced_service.return_value.spec.ports[0].node_port = 31001
-    core.read_namespaced_pod.side_effect = mod.ApiException(status=status)
-    monkeypatch.setattr(mod, "core_v1", core)
-
-    with pytest.raises(mod.HTTPException if status == 404 else mod.ApiException) as err:
+    with pytest.raises(mod.HTTPException if status == 404 else mod.ApiException) as error:
         mod.get_sandbox("test")
-    assert (err.value.status_code if status == 404 else err.value.status) == status
+
+    assert (error.value.status_code if status == 404 else error.value.status) == status
+    assert ("GET", path, None) in state.calls
+
+
+def test_status_requires_a_usable_service_url(sandbox_response_state):
+    state = sandbox_response_state
+    state.service.spec.ports[0].node_port = None
+
+    with pytest.raises(state.module.HTTPException) as error:
+        state.module.get_sandbox("test")
+
+    assert error.value.status_code == 404
+    assert state.calls == [("GET", state.service_path, None)]
 
 
 def test_list_sandboxes_keeps_terminating_entries_visible(monkeypatch, provisioner_module):

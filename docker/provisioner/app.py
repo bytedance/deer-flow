@@ -1828,9 +1828,13 @@ def _sandbox_response(
         service is not None
         and not getattr(service.metadata, "deletion_timestamp", None)
         and getattr(service.spec, "selector", None) == {"sandbox-id": sandbox_id}
+        and (getattr(service.metadata, "labels", None) or {}).get("app") == "deer-flow-sandbox"
+        and (getattr(service.metadata, "labels", None) or {}).get("sandbox-id") == sandbox_id
         and (getattr(metadata, "labels", None) or {}).get("sandbox-id") == sandbox_id
     ):
-        service_pod_uid = (service.metadata.annotations or {}).get(_SERVICE_POD_UID)
+        binding = (service.metadata.annotations or {}).get(_SERVICE_POD_UID)
+        if isinstance(binding, str) and binding and binding == getattr(metadata, "uid", None):
+            service_pod_uid = binding
     return SandboxResponse(
         sandbox_id=sandbox_id,
         sandbox_url=sandbox_url,
@@ -1846,85 +1850,26 @@ def _sandbox_response(
 
 
 
-def _sandbox_response_with_service_binding(
+def _read_sandbox_response(
     sandbox_id: str,
     *,
     required_capacity: int | None = None,
     required_bash_capacity: int | None = None,
     required_broker: bool | None = None,
 ) -> SandboxResponse:
-    """Repair stale Service metadata with conditional writes, then attest it.
-
-    Discovery never replaces a runtime. Only a managed Service whose selector
-    already targets this sandbox can have its UID annotation reconciled.
-    """
+    """Read URL, creation proof and Pod readiness without mutating resources."""
     service = core_v1.read_namespaced_service(_svc_name(sandbox_id), K8S_NAMESPACE)
-    service_uid = getattr(service.metadata, "uid", None)
-    pod_uid = None
-    requirements = {"required_capacity": required_capacity, "required_bash_capacity": required_bash_capacity, "required_broker": required_broker}
-    for attempt in range(3):
-        if getattr(service.metadata, "uid", None) != service_uid:
-            raise HTTPException(status_code=409, detail="Sandbox Service was replaced during binding reconciliation; retry the request")
-        sandbox_url = _url_from_service(service, sandbox_id)
-        if not sandbox_url:
-            raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' not found")
-        response = _sandbox_response(sandbox_id, sandbox_url, service=service, **requirements)
-        if pod_uid is None:
-            pod_uid = response.container_id
-        elif response.container_id != pod_uid:
-            raise HTTPException(status_code=409, detail="Sandbox Pod was replaced during binding reconciliation; retry the request")
-        if pod_uid and response.service_pod_uid == pod_uid:
-            return response
-        metadata = service.metadata
-        labels = metadata.labels or {}
-        version = getattr(metadata, "resource_version", None)
-        if (
-            not pod_uid
-            or response.status == "Terminating"
-            or getattr(metadata, "deletion_timestamp", None)
-            or labels.get("app") != "deer-flow-sandbox"
-            or labels.get("sandbox-id") != sandbox_id
-            or service.spec.selector != {"sandbox-id": sandbox_id}
-            or not isinstance(service_uid, str)
-            or not service_uid
-            or not isinstance(version, str)
-            or not version
-        ):
-            return response
-        # Re-read before writing too: a same-name Pod can change after the
-        # response snapshot, and its labels must actually satisfy the selector.
-        current_pod = core_v1.read_namespaced_pod(_pod_name(sandbox_id), K8S_NAMESPACE)
-        pod_metadata = current_pod.metadata
-        if getattr(pod_metadata, "uid", None) != pod_uid or getattr(pod_metadata, "deletion_timestamp", None):
-            raise HTTPException(status_code=409, detail="Sandbox Pod was replaced or started terminating before binding reconciliation; retry the request")
-        if (getattr(pod_metadata, "labels", None) or {}).get("sandbox-id") != sandbox_id:
-            return response
-        try:
-            patched = core_v1.patch_namespaced_service(
-                _svc_name(sandbox_id),
-                K8S_NAMESPACE,
-                {"metadata": {"uid": service_uid, "resourceVersion": version, "annotations": {_SERVICE_POD_UID: pod_uid}}},
-            )
-        except ApiException as exc:
-            if exc.status == 409 and attempt < 2:
-                # A peer may only have changed unrelated annotations. Re-read
-                # both resources, but keep the original Service and Pod UIDs.
-                service = core_v1.read_namespaced_service(_svc_name(sandbox_id), K8S_NAMESPACE)
-                continue
-            if exc.status in {404, 409, 422}:
-                raise HTTPException(status_code=409, detail="Sandbox Service changed during binding reconciliation; retry the request") from None
-            raise HTTPException(status_code=503, detail="Service binding reconciliation is unavailable; check Kubernetes availability and the provisioner's Service patch permission") from None
-        except urllib3.exceptions.HTTPError:
-            raise HTTPException(status_code=503, detail="Service binding reconciliation is unavailable; check Kubernetes connectivity and retry") from None
-        sandbox_url = _url_from_service(patched, sandbox_id)
-        if getattr(patched.metadata, "uid", None) != service_uid or not sandbox_url:
-            raise HTTPException(status_code=409, detail="Sandbox Service changed during binding reconciliation; retry the request")
-        # The patch is conditional on the Service, not on the separate Pod.
-        # A fresh Pod observation prevents its receipt from attesting a successor.
-        verified = _sandbox_response(sandbox_id, sandbox_url, service=patched, **requirements)
-        if verified.container_id != pod_uid or verified.service_pod_uid != pod_uid:
-            raise HTTPException(status_code=409, detail="Sandbox Pod was replaced or its Service binding changed during reconciliation; retry the request")
-        return verified
+    sandbox_url = _url_from_service(service, sandbox_id)
+    if not sandbox_url:
+        raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' not found")
+    return _sandbox_response(
+        sandbox_id,
+        sandbox_url,
+        service=service,
+        required_capacity=required_capacity,
+        required_bash_capacity=required_bash_capacity,
+        required_broker=required_broker,
+    )
 
 
 # ── API endpoints ────────────────────────────────────────────────────────
@@ -1986,7 +1931,7 @@ def create_sandbox(req: CreateSandboxRequest):
     existing_url = _sandbox_access_url(sandbox_id, tolerate_read_errors=True)
     if existing_url:
         try:
-            response = _sandbox_response_with_service_binding(
+            response = _read_sandbox_response(
                 sandbox_id,
                 required_capacity=max_shell_sessions,
                 required_bash_capacity=max_bash_sessions,
@@ -2073,7 +2018,7 @@ def create_sandbox(req: CreateSandboxRequest):
     # A concurrent creator can win the 409 race with a lower-capacity Pod.
     # Never claim that the requested value was applied without reading it back.
     try:
-        response = _sandbox_response_with_service_binding(
+        response = _read_sandbox_response(
             sandbox_id,
             required_capacity=max_shell_sessions,
             required_bash_capacity=max_bash_sessions,
@@ -2186,7 +2131,7 @@ def sandbox_presence(sandbox_id: str):
 def get_sandbox(sandbox_id: str):
     """Return current status and URL for a sandbox."""
     try:
-        return _sandbox_response_with_service_binding(sandbox_id)
+        return _read_sandbox_response(sandbox_id)
     except ApiException as exc:
         # A Service can outlive its Pod. Only a Kubernetes 404 means that
         # one of them is missing. The presence route checks the Pod alone.

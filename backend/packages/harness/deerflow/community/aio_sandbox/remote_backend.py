@@ -406,15 +406,14 @@ class RemoteSandboxBackend(SandboxBackend):
         """Require a Pod-presence attestation independent of Service readiness."""
         return self.inspect_runtime(sandbox_id) is None
 
-    def wait_for_pod_removal(self, sandbox_id: str, *, timeout: float = 35.0, expected_uid: str | None = None) -> bool:
+    def wait_for_pod_removal(self, sandbox_id: str, *, expected_uid: str, timeout: float = 35.0) -> bool:
         """Wait until the name is absent, or the specified Pod has been replaced."""
+        if not isinstance(expected_uid, str) or not expected_uid.strip():
+            raise ValueError("An expected Pod UID is required before waiting for removal")
         deadline = time.monotonic() + timeout
         while True:
-            if expected_uid is None:
-                removed = self.is_absent(sandbox_id)
-            else:
-                current = self.inspect_runtime(sandbox_id)
-                removed = current is None or (current.generation is not None and current.generation != expected_uid)
+            current = self.inspect_runtime(sandbox_id)
+            removed = current is None or (current.generation is not None and current.generation != expected_uid)
             if removed:
                 return True
             remaining = deadline - time.monotonic()
@@ -736,7 +735,7 @@ class RemoteSandboxBackend(SandboxBackend):
         if missing:
             raise SandboxRecoveryDeferredError(sandbox_id, f"provisioner is missing cold-adoption fields ({', '.join(missing)}); upgrade the provisioner before the Gateway")
         if data.get("service_pod_uid") != uid:
-            raise SandboxRecoveryDeferredError(sandbox_id, "Service binding is unverified; check provisioner reconciliation, the Service deletion state, managed labels and selector, and Kubernetes Service patch permission")
+            raise SandboxRecoveryDeferredError(sandbox_id, "Service binding is unverified. Check its creation-time Pod UID, deletion state, managed labels and selector. Missing or stale proof requires operator-coordinated replacement")
         url = data.get("sandbox_url")
         if not isinstance(url, str) or not _is_usable_sandbox_url(url):
             raise SandboxRecoveryDeferredError(sandbox_id, "invalid sandbox endpoint")
@@ -749,7 +748,7 @@ class RemoteSandboxBackend(SandboxBackend):
             raise SandboxRecoveryDeferredError(sandbox_id, "expected a sandbox Service origin")
         info = self._sandbox_info(data, sandbox_id)
         if phase in ("Failed", "Succeeded") or data.get("sandbox_crash_looping") is True:
-            # Discovery does not replace a runtime. The provider rechecks it
+            # Discovery is read-only. The provider rechecks this observation
             # under the ownership lease before retiring this specific UID.
             info.pending_recovery = PendingRecovery(SandboxFailureEvidence.SUSPECT)
             info.requires_replacement = True

@@ -591,6 +591,13 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             self._local_teardown.add(sandbox_id)
             return True
 
+    def _reserve_untracked_teardown(self, sandbox_id: str) -> bool:
+        """Reserve teardown while the sandbox is absent from all local caches."""
+        return self._reserve_local_teardown(
+            sandbox_id,
+            lambda: sandbox_id not in self._sandboxes and sandbox_id not in self._sandbox_infos and sandbox_id not in self._warm_pool,
+        )
+
     def _finish_local_teardown(self, sandbox_id: str) -> None:
         with self._lock:
             self._local_teardown.discard(sandbox_id)
@@ -2664,7 +2671,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         if (failed and not self._config.get("auto_restart", True)) or not self._adoptable_after_grace(sandbox_id, time.time()):
             self._defer_probe(info, "the discovered Pod cannot be replaced yet")
         with get_sandbox_lease_manager(self).reserve_idle_teardown(sandbox_id) as idle:
-            if not idle or not self._reserve_local_teardown(sandbox_id, lambda: sandbox_id not in self._sandboxes and sandbox_id not in self._sandbox_infos and sandbox_id not in self._warm_pool):
+            if not idle or not self._reserve_untracked_teardown(sandbox_id):
                 self._defer_probe(info, "the discovered Pod is still in use")
             try:
                 # Recheck under the lease. A healthy observation can authorize
@@ -2794,10 +2801,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         adopt/acquire can slip between them (same pairing as
         ``_destroy_warm_entry``).
         """
-        if not self._reserve_local_teardown(
-            sandbox_id,
-            lambda: sandbox_id not in self._sandboxes and sandbox_id not in self._sandbox_infos and sandbox_id not in self._warm_pool,
-        ):
+        if not self._reserve_untracked_teardown(sandbox_id):
             logger.warning(
                 "Not destroying unready sandbox %s: adopted or being torn down by this instance",
                 sandbox_id,
@@ -2824,10 +2828,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         store = self._quarantine_store()
         if not store.contains(info):
             return
-        if not self._reserve_local_teardown(
-            sandbox_id,
-            lambda: sandbox_id not in self._sandboxes and sandbox_id not in self._sandbox_infos and sandbox_id not in self._warm_pool,
-        ):
+        if not self._reserve_untracked_teardown(sandbox_id):
             raise SandboxPolicyReplacementDeferredError(
                 sandbox_id,
                 reason="is quarantined and still tracked; its cleanup is deferred until the in-flight teardown finishes",

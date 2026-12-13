@@ -1130,19 +1130,35 @@ def test_provisioner_verifies_pod_absence_after_status_404(monkeypatch, pod_exis
         assert backend._provisioner_is_alive("abc123") is False
 
 
-@pytest.mark.parametrize("absent", [False, True], ids=["still-present", "removed"])
-def test_wait_for_pod_removal_verifies_presence_across_polls(monkeypatch, absent):
+@pytest.mark.parametrize("exists, generation, removed", [(True, "pod-a", False), (False, None, True), (True, "pod-b", True), (True, None, False)], ids=["still-present", "removed", "replaced", "unverified"])
+def test_wait_for_pod_removal_verifies_presence_across_polls(monkeypatch, exists, generation, removed):
     from deerflow.community.aio_sandbox import remote_backend
 
     backend = RemoteSandboxBackend("http://provisioner:8002")
-    presence = iter((False, absent))
-    monkeypatch.setattr(backend, "is_absent", lambda _id: next(presence))
+    presence = iter(
+        (
+            {"sandbox_id": "abc123", "exists": True, "container_id": "pod-a"},
+            {"sandbox_id": "abc123", "exists": exists, "container_id": generation},
+        )
+    )
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: _StubResponse(payload=next(presence)))
     time_values = iter((0.0, 0.0, 0.5))
     sleep = Mock()
     monkeypatch.setattr(remote_backend, "time", SimpleNamespace(monotonic=lambda: next(time_values), sleep=sleep))
 
-    assert backend.wait_for_pod_removal("abc123", timeout=0.5) is absent
+    assert backend.wait_for_pod_removal("abc123", expected_uid="pod-a", timeout=0.5) is removed
     sleep.assert_called_once_with(0.5)
+
+
+@pytest.mark.parametrize("uid", [None, "", "  "])
+def test_wait_for_pod_removal_requires_an_expected_generation(monkeypatch, uid):
+    request = Mock(side_effect=AssertionError("an unverified generation must not authorize polling"))
+    monkeypatch.setattr(requests, "get", request)
+
+    with pytest.raises(ValueError, match="Pod UID"):
+        RemoteSandboxBackend("http://provisioner:8002").wait_for_pod_removal("abc123", expected_uid=uid)
+
+    request.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1293,6 +1309,9 @@ def test_discovery_distinguishes_upgrade_binding_and_readiness_diagnostics(monke
         assert missing in str(error.value)
     else:
         assert "upgrade" not in str(error.value)
+        if diagnostic == "Service binding is unverified":
+            assert "creation-time Pod UID" in str(error.value)
+            assert "operator-coordinated replacement" in str(error.value)
     probe.assert_not_called()
 
 
