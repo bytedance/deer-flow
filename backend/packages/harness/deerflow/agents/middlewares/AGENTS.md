@@ -109,7 +109,5 @@ that cross loops own separate futures; notify them outside the state lock.
 
 ## Read-before-write evidence
 
-Bind each mark to the invocation-local `read_snapshot` returned by the read,
-including ranged or truncated views. Never re-read a newer version to mark an
-older result. Without captured evidence, custom reads must match the complete
-current file exactly; partial or transformed custom results do not grant marks.
+Bind read marks to the call's snapshot, even for partial views. A later read
+may see a new version. Without a snapshot, require an exact full-file match.
