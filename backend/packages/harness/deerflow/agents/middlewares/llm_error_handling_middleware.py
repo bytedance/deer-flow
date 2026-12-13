@@ -881,16 +881,22 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         # too, so they come out of the budget before the history is trimmed;
         # otherwise a large prompt or tool catalog leaves the retry over the same
         # limit it was supposed to clear.
+        detail = _extract_error_detail(exc)
+        output_cap = self._declared_output_cap(request)
         system_tokens = system_prompt_tokens(request)
         tool_tokens = tool_schema_tokens(getattr(request, "tools", None))
-        current = count_tokens_approximately(list(messages)) + system_tokens + tool_tokens
-        limit_target = overflow_target_tokens(exc, _extract_error_detail(exc), current, output_reserve_tokens=self._declared_output_cap(request))
-        target = limit_target - system_tokens - tool_tokens
-        if target <= 0 and tool_tokens:
+        prompt_tokens = count_tokens_approximately(list(messages)) + system_tokens
+        if tool_tokens:
+            target = overflow_target_tokens(exc, detail, prompt_tokens + tool_tokens, output_reserve_tokens=output_cap) - system_tokens - tool_tokens
+            trimmed = trim_messages_to_budget(messages, target_tokens=target) if target > 0 else None
+            if trimmed is not None:
+                return replace_request_messages(request, trimmed)
             # This middleware wraps the deferred-tool filter, so request.tools can
-            # still hold schemas the provider never receives. Never let that
-            # overcount cancel the retry: fall back to the system-prompt reserve.
-            target = limit_target - system_tokens
+            # still hold schemas the provider never receives. When reserving them
+            # leaves nothing to trim toward, retry with the system-prompt reserve
+            # alone, sized as if no tools were bound, so counting tools never
+            # cancels a retry that would have been sent without them.
+        target = overflow_target_tokens(exc, detail, prompt_tokens, output_reserve_tokens=output_cap) - system_tokens
         if target <= 0:
             return None
         trimmed = trim_messages_to_budget(messages, target_tokens=target)

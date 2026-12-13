@@ -67,6 +67,9 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
         tools = getattr(request, "tools", None)
         if not isinstance(tools, list) or not tools:
             return 0
+        # Keyed by identity: a bound tool's name, description and schema do not
+        # change in place (customizations copy the tool), so the same objects
+        # serialize to the same count.
         key = tuple(tools)
         cached = self._tool_tokens_cache
         if cached is not None and len(cached[0]) == len(key) and all(a is b for a, b in zip(cached[0], key)):

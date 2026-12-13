@@ -426,8 +426,8 @@ contains one, reserving the request's declared output cap when one exists, and
 otherwise reduces the rejected request substantially. It reserves the system
 prompt and bound tool schemas the same way. Because it wraps the deferred-tool
 filter, its tool list can include schemas the provider never receives; when
-reserving them would leave no room for history, it falls back to reserving the
-system prompt alone so the retry still runs. A
+reserving them leaves no request it can trim to, it sizes the retry as if no
+tools were bound, so counting tools never cancels a retry. A
 provider overflow that cannot be reduced, for example because the current turn
 alone is larger than the window, still reaches the user as an error. The
 proactive guard also does nothing when the model entry has no
