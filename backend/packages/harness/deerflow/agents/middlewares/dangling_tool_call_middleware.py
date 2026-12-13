@@ -470,6 +470,53 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
             return messages
         return [rewritten.get(index, msg) for index, msg in enumerate(messages)]
 
+    def _pair_tool_results(self, messages: list) -> tuple[dict[tuple[int, int], ToolMessage], set[int]]:
+        """Map each tool call, as (message index, call position), to the result that answers it.
+
+        A tool-call id is unique only within one response: some providers number
+        every response's calls from ``call_0``. So a result answers the most recent
+        preceding AIMessage that issued its id, never an earlier turn's call. An
+        interrupted call whose id a later turn reused stays unanswered instead of
+        taking that turn's result, and a result that the latest call with its id
+        already received is not handed to an earlier one. A result stored before any
+        call with its id answers the first later call that issues it.
+
+        Returns the pairs and the indexes of the results they use.
+        """
+        results: dict[tuple[int, int], ToolMessage] = {}
+        paired: set[int] = set()
+        # Unanswered calls of the most recent AIMessage that issued each id.
+        open_calls: dict[object, deque[tuple[int, int]]] = {}
+        # Results stored before any call with their id.
+        early_results: dict[object, deque[int]] = defaultdict(deque)
+
+        for index, msg in enumerate(messages):
+            if getattr(msg, "type", None) == "ai":
+                issued: dict[object, deque[tuple[int, int]]] = {}
+                for position, tc in enumerate(self._message_tool_calls(msg)):
+                    tc_id = tc.get("id")
+                    if not tc_id:
+                        continue
+                    unanswered = issued.setdefault(tc_id, deque())
+                    early = early_results.get(tc_id)
+                    if early:
+                        result_index = early.popleft()
+                        results[(index, position)] = messages[result_index]
+                        paired.add(result_index)
+                    else:
+                        unanswered.append((index, position))
+                # Replace, not merge: this turn now owns every id it issued.
+                open_calls.update(issued)
+            elif isinstance(msg, ToolMessage):
+                if msg.tool_call_id in open_calls:
+                    unanswered = open_calls[msg.tool_call_id]
+                    if unanswered:
+                        results[unanswered.popleft()] = msg
+                        paired.add(index)
+                else:
+                    early_results[msg.tool_call_id].append(index)
+        return results, paired
+
     def _build_patched_messages(self, messages: list) -> list | None:
         """Return messages with tool results grouped after their tool-call AIMessage.
 
@@ -477,33 +524,20 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         preserving already-valid transcripts unchanged.
         """
         normalized = self._normalize_tool_call_ids(messages)
-
-        tool_messages_by_id: dict[str, deque[ToolMessage]] = defaultdict(deque)
-        for msg in normalized:
-            if isinstance(msg, ToolMessage):
-                tool_messages_by_id[msg.tool_call_id].append(msg)
-
-        tool_call_ids: set[str] = set()
-        for msg in normalized:
-            if getattr(msg, "type", None) != "ai":
-                continue
-            for tc in self._message_tool_calls(msg):
-                tc_id = tc.get("id")
-                if tc_id:
-                    tool_call_ids.add(tc_id)
+        results_by_call, paired_results = self._pair_tool_results(normalized)
 
         patched: list = []
         patch_count = 0
         drop_count = 0
-        for msg in normalized:
+        for index, msg in enumerate(normalized):
             if isinstance(msg, ToolMessage):
-                if msg.tool_call_id in tool_call_ids:
+                if index in paired_results:
                     continue  # Will be re-emitted after its AIMessage
-                # Orphan: ToolMessage whose originating AIMessage tool_call is
-                # no longer in the request (e.g. removed by summarization).
-                # Drop it silently from the model request so strict providers
-                # do not reject it with HTTP 400. Persisted state is untouched;
-                # this only affects the single model call.
+                # Orphan: no call in the request owns this result. Its call was
+                # removed (e.g. by summarization), or the call with its id
+                # already has a result. Drop it from the model request so strict
+                # providers do not reject it with HTTP 400. Persisted state is
+                # untouched; this only affects the single model call.
                 drop_count += 1
                 continue
 
@@ -514,13 +548,12 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
 
             # Intentionally inspect the original message so empty names can be
             # classified before the sanitized message replaces them.
-            for tc in self._message_tool_calls(msg):
+            for position, tc in enumerate(self._message_tool_calls(msg)):
                 tc_id = tc.get("id")
                 if not tc_id:
                     continue
 
-                tool_msg_queue = tool_messages_by_id.get(tc_id)
-                existing_tool_msg = tool_msg_queue.popleft() if tool_msg_queue else None
+                existing_tool_msg = results_by_call.get((index, position))
                 if existing_tool_msg is not None:
                     if tc.get("invalid_tool_name") and _has_invalid_tool_name(existing_tool_msg.name):
                         existing_tool_msg = existing_tool_msg.model_copy(update={"name": tc["name"]})
