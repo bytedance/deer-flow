@@ -454,7 +454,10 @@ def _assemble_from_features(
     # middlewares, and the always-last ClarificationMiddleware.
     from deerflow.agents.middlewares.model_content_compatibility_middleware import ModelContentCompatibilityMiddleware
 
-    chain.append(ModelContentCompatibilityMiddleware())
+    # The factory has no model capability profile. The vision feature already
+    # sends images to the model in a user message, so it declares a model that
+    # accepts them; without it the capability is unknown.
+    chain.append(ModelContentCompatibilityMiddleware(supports_vision=True if feat.vision is not False else None))
 
     # --- [14] Clarification (always last among built-ins) ---
     chain.append(ClarificationMiddleware())

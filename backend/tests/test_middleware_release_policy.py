@@ -220,6 +220,12 @@ def _make_system_message_coalescing_middleware():
     return SystemMessageCoalescingMiddleware()
 
 
+def _make_context_budget_middleware():
+    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
+
+    return ContextBudgetMiddleware(32_768, output_reserve_tokens=2_048)
+
+
 def _make_dynamic_context_middleware():
     from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware
 
@@ -244,6 +250,7 @@ _MIDDLEWARE_DECLARATIONS = [
     ("deerflow.agents.middlewares.subagent_limit_middleware", "SubagentLimitMiddleware", _make_subagent_limit_middleware),
     ("deerflow.agents.middlewares.terminal_response_middleware", "TerminalResponseMiddleware", _make_terminal_response_middleware),
     ("deerflow.agents.middlewares.llm_error_handling_middleware", "LLMErrorHandlingMiddleware", _make_llm_error_handling_middleware),
+    ("deerflow.agents.middlewares.context_budget_middleware", "ContextBudgetMiddleware", _make_context_budget_middleware),
     (
         "deerflow.agents.middlewares.model_length_finish_reason_middleware",
         "ModelLengthFinishReasonMiddleware",

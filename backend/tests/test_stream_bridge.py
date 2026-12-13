@@ -35,9 +35,9 @@ _INVALID_NUMERIC_REDIS_CURSORS = [
 
 
 def _stream_id_gt(left: str, right: str) -> bool:
-    left_ms, left_seq = left.split("-", 1)
-    right_ms, right_seq = right.split("-", 1)
-    return (int(left_ms), int(left_seq)) > (int(right_ms), int(right_seq))
+    left_ms, left_separator, left_seq = left.partition("-")
+    right_ms, right_separator, right_seq = right.partition("-")
+    return (int(left_ms), int(left_seq) if left_separator else 0) > (int(right_ms), int(right_seq) if right_separator else 0)
 
 
 class _FakeRedis:
@@ -2136,6 +2136,22 @@ def test_parse_event_seq(event_id, expected):
 )
 def test_parse_stream_id(event_id, expected):
     assert RedisStreamBridge._parse_stream_id(event_id) == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("event_id", "expected"),
+    [("0", True), ("0-0", True), ("123", True), ("123-4", True), ("abc", False), ("", False), (None, False), ("18446744073709551616-0", False)],
+)
+async def test_redis_is_replay_cursor_matches_subscribe_gap_detection(redis_bridge, event_id, expected):
+    run_id = "redis-run-cursor-format"
+    await redis_bridge.publish(run_id, "values", {"step": 1})
+    await redis_bridge.publish_end(run_id)
+    with anyio.fail_after(2):
+        entries = [entry async for entry in redis_bridge.subscribe(run_id, last_event_id=event_id)]
+
+    assert isinstance(entries[0], StreamGap) is expected
+    assert redis_bridge.is_replay_cursor(event_id) is expected
 
 
 @pytest.mark.anyio

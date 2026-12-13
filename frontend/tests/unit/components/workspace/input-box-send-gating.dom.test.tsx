@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, rs } from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
   screen,
   waitFor,
 } from "@testing-library/react";
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { toast } from "sonner";
 
 import { PromptInputProvider } from "@/components/ai-elements/prompt-input";
@@ -16,6 +17,10 @@ import { ThreadContext } from "@/components/workspace/messages/context";
 import { AuthProvider } from "@/core/auth/AuthProvider";
 import { DEFAULT_LOCALE, type Locale } from "@/core/i18n";
 import { I18nProvider } from "@/core/i18n/context";
+import {
+  buildComposerDraftKey,
+  writeComposerDraft,
+} from "@/core/threads/composer-draft";
 
 rs.mock("next/navigation", () => ({
   useRouter: () => ({ push: rs.fn(), replace: rs.fn(), refresh: rs.fn() }),
@@ -52,6 +57,8 @@ function typeText(container: HTMLElement, value: string): void {
   fireEvent.change(textarea, { target: { value } });
 }
 
+type ComposerSubmit = NonNullable<ComponentProps<typeof InputBox>["onSubmit"]>;
+
 function renderComposer({
   canCreateRuns,
   onSubmit,
@@ -59,18 +66,23 @@ function renderComposer({
   onGoalChange,
   isWelcomeMode = false,
   locale = DEFAULT_LOCALE,
+  latestReply,
 }: {
   canCreateRuns?: boolean;
-  onSubmit: () => void;
+  onSubmit: ComposerSubmit;
   onPrepareThread?: () => void | Promise<void>;
   onGoalChange?: () => void;
   isWelcomeMode?: boolean;
   locale?: Locale;
+  latestReply?: string;
 }) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
-  const tree = (onSubmitProp: () => void): ReactNode => (
+  const messages = latestReply
+    ? [{ id: "reply-1", type: "ai", content: latestReply }]
+    : [];
+  const tree = (status: "ready" | "streaming"): ReactNode => (
     <I18nProvider initialLocale={locale}>
       <QueryClientProvider client={queryClient}>
         <AuthProvider
@@ -83,14 +95,14 @@ function renderComposer({
           }}
         >
           <ThreadContext.Provider
-            value={{ thread: { messages: [] } as never, isMock: true }}
+            value={{ thread: { messages } as never, isMock: !latestReply }}
           >
             <PromptInputProvider>
               <InputBox
                 threadId="thread-1"
-                status="ready"
+                status={status}
                 context={{ mode: "flash" } as never}
-                onSubmit={onSubmitProp}
+                onSubmit={onSubmit}
                 canCreateRuns={canCreateRuns}
                 onPrepareThread={onPrepareThread}
                 onGoalChange={onGoalChange}
@@ -102,7 +114,12 @@ function renderComposer({
       </QueryClientProvider>
     </I18nProvider>
   );
-  return render(tree(onSubmit));
+  const rendered = render(tree(latestReply ? "streaming" : "ready"));
+  return {
+    ...rendered,
+    queryClient,
+    finishStreaming: () => rendered.rerender(tree("ready")),
+  };
 }
 
 beforeEach(() => {
@@ -124,7 +141,7 @@ function submitForm(container: HTMLElement, text: string) {
   fireEvent.submit(form);
 }
 
-function mockCommandRequests(events: string[] = []) {
+function mockCommandRequests(events: string[] = [], followup?: string) {
   const fetchMock = rs.fn(
     async (input: RequestInfo | URL, init?: RequestInit) => {
       const url =
@@ -136,21 +153,131 @@ function mockCommandRequests(events: string[] = []) {
       const isCommand = url.endsWith("/goal") || url.endsWith("/compact");
       if (isCommand) {
         events.push(init?.method ?? "GET");
+        return Response.json({ goal: null, compacted: true });
       }
-      return new Response(
-        JSON.stringify(isCommand ? { goal: null, compacted: true } : {}),
-        {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        },
-      );
+      if (url.endsWith("/skills")) return Response.json({ skills: [] });
+      if (followup && url.endsWith("/suggestions/config")) {
+        return Response.json({ enabled: true, max_suggestions: 3 });
+      }
+      if (followup && url.endsWith("/suggestions")) {
+        return Response.json({ suggestions: [followup] });
+      }
+      return Response.json({});
     },
   );
   rs.stubGlobal("fetch", fetchMock);
   return fetchMock;
 }
 
+const UNFINISHED_TEMPLATE_MESSAGE =
+  "Replace the suggestion placeholder before sending.";
+
 describe("InputBox send gating (runs:create)", () => {
+  it("still blocks an unfinished field after trimming and appending a follow-up", async () => {
+    const field = "[topic]";
+    const text = `  Research ${field}  `;
+    const start = text.indexOf(field);
+    writeComposerDraft(
+      window.sessionStorage,
+      buildComposerDraftKey({ userId: "user-1", threadId: "thread-1" }),
+      {
+        text,
+        skillName: null,
+        suggestionPlaceholder: {
+          start,
+          end: start + field.length,
+          text: field,
+        },
+      },
+    );
+    const followup = "Compare two examples";
+    mockCommandRequests([], followup);
+    const warn = rs.spyOn(toast, "warning");
+    const onSubmit = rs.fn();
+    const { finishStreaming, queryClient } = renderComposer({
+      onSubmit,
+      latestReply: "Happy to help.",
+    });
+    const textarea = screen.getByRole<HTMLTextAreaElement>("textbox");
+    await waitFor(() => expect(textarea.value).toBe(text));
+    await waitFor(() =>
+      expect(queryClient.getQueryData(["suggestionsConfig"])).toMatchObject({
+        enabled: true,
+      }),
+    );
+    finishStreaming();
+    fireEvent.click(await screen.findByRole("button", { name: followup }));
+    fireEvent.click(screen.getByRole("button", { name: "Append & send" }));
+
+    await waitFor(() =>
+      expect(warn).toHaveBeenCalledWith(UNFINISHED_TEMPLATE_MESSAGE),
+    );
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(textarea.value).toBe(`Research ${field}\n${followup}`);
+  });
+
+  it("checks the template draft that was submitted even if the user edits it", async () => {
+    mockCommandRequests();
+    const warn = rs.spyOn(toast, "warning");
+    const onSubmit = rs.fn();
+    const { container } = renderComposer({ onSubmit, isWelcomeMode: true });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Research" }));
+    fireEvent.click(getSubmitButton(container));
+    typeText(container, "Research email etiquette");
+
+    await waitFor(() =>
+      expect(warn).toHaveBeenCalledWith(UNFINISHED_TEMPLATE_MESSAGE),
+    );
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(container.querySelector("textarea")?.value).toBe(
+      "Research email etiquette",
+    );
+  });
+
+  it("cleans up sent attachments while keeping a newer identical template and its attachments", async () => {
+    mockCommandRequests();
+    rs.spyOn(URL, "createObjectURL").mockReturnValue("blob:notes");
+    rs.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    const warn = rs.spyOn(toast, "warning");
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const onSubmit = rs.fn<ComposerSubmit>(() => finished);
+    const { container } = renderComposer({ onSubmit, isWelcomeMode: true });
+    const text =
+      "Conduct a deep dive research on [topic], and summarize the findings.";
+    const fileInput = screen.getByLabelText("Upload files");
+    const sentFile = new File(["First send"], "notes.txt");
+    const nextFile = new File(["Newly attached notes"], "notes.txt");
+    const attachmentButtons = () =>
+      screen.getAllByRole("button", { name: "Remove attachment: notes.txt" });
+
+    fireEvent.change(fileInput, { target: { files: [sentFile] } });
+    submitForm(container, text);
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0]?.[0].files[0]?.file).toBe(sentFile);
+    fireEvent.click(screen.getByRole("button", { name: "Research" }));
+    fireEvent.change(fileInput, { target: { files: [nextFile] } });
+    expect(attachmentButtons()).toHaveLength(2);
+
+    await act(async () => finish());
+    expect(container.querySelector("textarea")?.value).toBe(text);
+    expect(attachmentButtons()).toHaveLength(1);
+    fireEvent.click(getSubmitButton(container));
+    await waitFor(() =>
+      expect(warn).toHaveBeenCalledWith(UNFINISHED_TEMPLATE_MESSAGE),
+    );
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+
+    submitForm(container, "Research email etiquette");
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
+    const nextAttachments = onSubmit.mock.calls[1]?.[0].files;
+    expect(nextAttachments).toHaveLength(1);
+    expect(nextAttachments?.[0]?.file).toBe(nextFile);
+  });
+
   it.each([false, true])(
     "rejects goal-set before thread preparation or goal writes (welcome=%s)",
     async (isWelcomeMode) => {

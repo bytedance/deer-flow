@@ -616,6 +616,9 @@ count and never emulate it by repeatedly calling `task`.
 - Keep simultaneously runnable items independent. Declare prerequisite item keys
   in `depends_on` and name the result paths needed by dependent items.
 - Give every item a stable unique key; retries reuse that key as idempotency identity.
+- When items differ only by a number (chunk files 1..M), pass `item_template`
+  with `{n}` and `count` instead of listing every item in `items`. Its prompt
+  stays self-contained and short, and its items have no `depends_on`.
 - Set total, live-window, and running concurrency separately. A high total never
   implies that all items become live or run at once.
 - Use `batch_status` for compact progress and `cancel_batch` for cancellation.
@@ -1051,19 +1054,9 @@ Rules:
 """
 
 
-def _build_acp_section(*, app_config: AppConfig | None = None, bash_available: bool = True) -> str:
+def _build_acp_section(*, app_config: AppConfig, bash_available: bool = True) -> str:
     """Build the ACP agent prompt section, only if ACP agents are configured."""
-    if app_config is None:
-        try:
-            from deerflow.config.acp_config import get_acp_agents
-
-            agents = get_acp_agents()
-        except Exception:
-            return ""
-    else:
-        agents = getattr(app_config, "acp_agents", {}) or {}
-
-    if not agents:
+    if not getattr(app_config, "acp_agents", None):
         return ""
 
     return (
@@ -1229,7 +1222,13 @@ def apply_prompt_template(
     # Get deferred tools section (tool_search)
     deferred_tools_section = get_deferred_tools_prompt_section(deferred_names=deferred_names)
 
-    # Build ACP agent section only if ACP agents are configured
+    memory_tool_section = _build_memory_tool_section(app_config=app_config, memory_enabled=memory_enabled)
+
+    if app_config is None:
+        from deerflow.config import get_app_config
+
+        app_config = get_app_config()
+
     acp_section = _build_acp_section(app_config=app_config, bash_available=bash_available)
     custom_mounts_section = _build_custom_mounts_section(app_config=app_config)
     acp_and_mounts_section = "\n".join(section for section in (acp_section, custom_mounts_section) if section)
@@ -1241,8 +1240,6 @@ def apply_prompt_template(
         if skill_names is not None
         else "- Skill First: Always load the relevant skill before starting **complex** tasks.\n"
     )
-
-    memory_tool_section = _build_memory_tool_section(app_config=app_config, memory_enabled=memory_enabled)
 
     # Script guidance only helps when a tool can run the script. Without `bash` (the default
     # LocalSandboxProvider has host bash off) models wrote helper scripts nothing could run.
@@ -1275,9 +1272,5 @@ def apply_prompt_template(
         acp_section=acp_and_mounts_section,
         workspace_scripts_guidance=workspace_scripts_guidance,
     )
-    if app_config is None:
-        from deerflow.config import get_app_config
-
-        app_config = get_app_config()
     overlay = getattr(app_config, "lead_prompt_overlay", None)
     return overlay.apply(rendered_prompt) if overlay is not None else rendered_prompt

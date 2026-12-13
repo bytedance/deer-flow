@@ -331,6 +331,176 @@ async def test_pause_resume_cancel_and_owner_scope(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_repeated_provider_unavailability_pauses_durable_batch(tmp_path) -> None:
+    repo = await _repo(tmp_path)
+    await _create(repo, count=5, max_live=5, max_running=5, max_attempts=2)
+    now = datetime.now(UTC)
+    claimed = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=3)
+    assert len(claimed) == 3
+
+    for index, item in enumerate(claimed):
+        assert await repo.finalize_item(
+            item["id"],
+            lease_owner="worker-1",
+            succeeded=False,
+            result=None,
+            result_preview=None,
+            result_truncated=False,
+            error="The configured LLM provider is temporarily unavailable.",
+            stop_reason=None,
+            token_usage=None,
+            model_name="model-a",
+            completed_at=now + timedelta(seconds=index + 1),
+            provider_unavailable=True,
+        )
+
+    batch = await repo.get_batch("batch-1", user_id="user-1")
+    assert batch is not None
+    assert batch["status"] == "paused"
+    assert batch["pause_reason"] == "Provider unavailable after 3 consecutive subagent item failures. Resume after the model endpoint recovers."
+    items = await repo.list_items("batch-1", user_id="user-1")
+    assert items is not None
+    assert sum(item["attempt"] == 1 for item in items) == 3
+    assert all(item["status"] != "failed" for item in items)
+    assert await repo.claim_items(now=now + timedelta(seconds=4), lease_owner="worker-2", lease_seconds=60, limit=10) == []
+
+    await close_engine()
+    repo = await _repo(tmp_path)
+    recovered = await repo.get_batch("batch-1", user_id="user-1")
+    assert recovered is not None and recovered["status"] == "paused"
+    assert recovered["pause_reason"] == batch["pause_reason"]
+
+
+@pytest.mark.asyncio
+async def test_outage_pause_waits_for_resume_before_dispatching_continuation(tmp_path) -> None:
+    repo = await _repo(tmp_path)
+    await _create(
+        repo,
+        count=4,
+        max_live=4,
+        max_running=4,
+        max_attempts=1,
+        continuation={"prompt": "Summarize completed work"},
+    )
+    now = datetime.now(UTC)
+    claimed = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=4)
+    assert len(claimed) == 4
+
+    for index, item in enumerate(claimed):
+        assert await repo.finalize_item(
+            item["id"],
+            lease_owner="worker-1",
+            succeeded=False,
+            result=None,
+            result_preview=None,
+            result_truncated=False,
+            error="The configured LLM provider is temporarily unavailable.",
+            stop_reason=None,
+            token_usage=None,
+            model_name="model-a",
+            completed_at=now + timedelta(seconds=index + 1),
+            provider_unavailable=True,
+        )
+        batch = await repo.get_batch("batch-1", user_id="user-1")
+        assert batch is not None
+        if index < 2:
+            assert batch["status"] == "running"
+        else:
+            assert batch["status"] == "paused"
+
+    assert await repo.claim_continuations(now=now + timedelta(seconds=5), lease_owner="worker-2", lease_seconds=60) == []
+
+    resumed = await repo.resume_batch("batch-1", user_id="user-1")
+    assert resumed is not None and resumed["status"] == "failed"
+    continuations = await repo.claim_continuations(now=now + timedelta(seconds=6), lease_owner="worker-2", lease_seconds=60)
+    assert [batch["id"] for batch in continuations] == ["batch-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_repository", ["sqlite"], indirect=True)
+async def test_concurrent_provider_failures_pause_batch(batch_repository, monkeypatch) -> None:
+    repo = batch_repository
+    await _create(repo, count=5, max_live=5, max_running=5, max_attempts=2)
+    now = datetime.now(UTC)
+    claimed = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=3)
+    assert len(claimed) == 3
+    barrier = asyncio.Barrier(3)
+    original_read = repo._owned_item_for_update
+
+    async def read_before_any_write(*args, **kwargs):
+        rows = await original_read(*args, **kwargs)
+        await asyncio.wait_for(barrier.wait(), timeout=10)
+        return rows
+
+    monkeypatch.setattr(repo, "_owned_item_for_update", read_before_any_write)
+    tasks = [
+        asyncio.create_task(
+            repo.finalize_item(
+                item["id"],
+                lease_owner="worker-1",
+                succeeded=False,
+                result=None,
+                result_preview=None,
+                result_truncated=False,
+                error="Provider unavailable",
+                stop_reason=None,
+                token_usage=None,
+                model_name="test-model",
+                completed_at=now,
+                provider_unavailable=True,
+            )
+        )
+        for item in claimed
+    ]
+    try:
+        assert all(await asyncio.wait_for(asyncio.gather(*tasks), timeout=15))
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    batch = await repo.get_batch("batch-1", user_id="user-1")
+    assert batch is not None and batch["status"] == "paused"
+    assert "3 consecutive" in batch["pause_reason"]
+    assert await repo.claim_items(now=now, lease_owner="worker-2", lease_seconds=60, limit=5) == []
+
+
+@pytest.mark.asyncio
+async def test_success_resets_provider_unavailability_streak(batch_repository) -> None:
+    repo = batch_repository
+    await _create(repo, count=4, max_live=4, max_running=1, max_attempts=2)
+    now = datetime.now(UTC)
+
+    async def finish_next(index: int, *, succeeded: bool, provider_unavailable: bool = False) -> None:
+        item = (await repo.claim_items(now=now + timedelta(seconds=index), lease_owner=f"worker-{index}", lease_seconds=60, limit=1))[0]
+        assert await repo.finalize_item(
+            item["id"],
+            lease_owner=f"worker-{index}",
+            succeeded=succeeded,
+            result="done" if succeeded else None,
+            result_preview="done" if succeeded else None,
+            result_truncated=False,
+            error=None if succeeded else "provider failure",
+            stop_reason=None,
+            token_usage=None,
+            model_name="model-a",
+            completed_at=now + timedelta(seconds=index + 1),
+            provider_unavailable=provider_unavailable,
+        )
+
+    await finish_next(1, succeeded=False, provider_unavailable=True)
+    await finish_next(2, succeeded=False, provider_unavailable=True)
+    await finish_next(3, succeeded=True)
+    await finish_next(4, succeeded=False, provider_unavailable=True)
+    await finish_next(5, succeeded=False, provider_unavailable=True)
+
+    batch = await repo.get_batch("batch-1", user_id="user-1")
+    assert batch is not None and batch["status"] != "paused"
+    assert await repo.claim_items(now=now + timedelta(seconds=6), lease_owner="worker-6", lease_seconds=60, limit=1)
+
+
+@pytest.mark.asyncio
 async def test_retry_item_keeps_paused_batch_paused_until_resume(tmp_path) -> None:
     repo = await _repo(tmp_path)
     await _create(repo, count=3, max_live=3, max_running=3, max_attempts=1)

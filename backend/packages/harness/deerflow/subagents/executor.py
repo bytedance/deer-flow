@@ -1087,6 +1087,8 @@ class SubagentExecutor:
 
         self.sandbox_state = sandbox_state
         self._parent_sandbox_skills = frozenset(parent_sandbox_skills) if parent_sandbox_skills is not None else None
+        # Set when the agent is built; see _create_agent.
+        self.shares_parent_sandbox_view: bool | None = None
         self.thread_data = thread_data
         self.uploaded_files = deepcopy(uploaded_files) if uploaded_files is not None else None
         self.context_snapshot = context_snapshot
@@ -1264,11 +1266,16 @@ class SubagentExecutor:
         skill_authorization = self._resolve_skill_authorization()
         if skill_authorization is not None:
             middleware_kwargs["skill_authorization"] = skill_authorization
-        # Durable workers and standalone executors have no live parent view.
+        # Standalone executors have no parent view; durable batch workers pass
+        # the submitting lead's view while they hold a pin on its revision.
         # A restricted view can share the parent sandbox only when both
         # assembled policies select exactly the same skill files.
-        if (self.config.skills is not None or skill_authorization is not None) and self._available_skill_names != self._parent_sandbox_skills:
+        restricted = self.config.skills is not None or skill_authorization is not None
+        if restricted and self._available_skill_names != self._parent_sandbox_skills:
             middleware_kwargs["isolate_skill_files"] = True
+        # Whether this agent reuses the parent sandbox only because its view
+        # matches the parent's; a durable batch worker keeps that view pinned.
+        self.shares_parent_sandbox_view = restricted and self._parent_sandbox_skills is not None and self._available_skill_names == self._parent_sandbox_skills
         if mcp_routing_middleware is not None:
             middleware_kwargs["mcp_routing_middleware"] = mcp_routing_middleware
         middlewares = build_subagent_runtime_middlewares(**middleware_kwargs)

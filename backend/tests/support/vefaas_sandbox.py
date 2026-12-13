@@ -120,6 +120,22 @@ class FakeVeFaaSServer:
         self.requests.append((action, payload, dict(request.headers)))
 
         if action == "CreateSandbox":
+            image_info = payload.get("InstanceImageInfo")
+            if image_info is not None:
+                port = image_info.get("Port") if isinstance(image_info, dict) else None
+                if not isinstance(port, int) or isinstance(port, bool) or port <= 0:
+                    return httpx.Response(
+                        400,
+                        json={
+                            "ResponseMetadata": {
+                                "RequestId": "req-create-invalid-image-info",
+                                "Error": {
+                                    "Code": "InvalidParameter",
+                                    "Message": "InstanceImageInfo.Port is required when InstanceImageInfo is provided",
+                                },
+                            }
+                        },
+                    )
             snapshot_id = payload.get("SnapshotId")
             if self.validate_snapshot_on_create and snapshot_id and snapshot_id not in self.snapshots:
                 return httpx.Response(
@@ -137,6 +153,7 @@ class FakeVeFaaSServer:
                 "Metadata": dict(payload.get("Metadata") or {}),
                 "Envs": list(payload.get("Envs") or []),
                 "Timeout": payload.get("Timeout"),
+                "InstanceImageInfo": dict(image_info) if isinstance(image_info, dict) else None,
                 "InstanceTosMountConfig": payload.get("InstanceTosMountConfig"),
                 "SnapshotId": snapshot_id,
                 "AutoPauseConfig": payload.get("AutoPauseConfig"),

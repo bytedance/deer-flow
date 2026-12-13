@@ -9,6 +9,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import type { ComponentProps, ReactNode } from "react";
+import { toast } from "sonner";
 
 import { PromptInputProvider } from "@/components/ai-elements/prompt-input";
 import { InputBox } from "@/components/workspace/input-box";
@@ -24,6 +25,7 @@ import { DEFAULT_LOCALE } from "@/core/i18n";
 import { I18nProvider } from "@/core/i18n/context";
 import {
   buildComposerDraftKey,
+  readComposerDraft,
   writeComposerDraft,
 } from "@/core/threads/composer-draft";
 
@@ -760,6 +762,40 @@ describe("reference review regressions", () => {
     await waitFor(() => expect(submit).toHaveBeenCalled());
     expect(submit.mock.calls[0]![1].conversationReferences).toBeUndefined();
     expect(submit.mock.calls[0]![0].text).toContain("@Writer brief");
+  });
+  it("keeps the original template field when disabled references on both sides are flattened", async () => {
+    capability.enabled = false;
+    const threadId = "disabled-template-refs";
+    const key = buildComposerDraftKey({ userId: "user-1", threadId });
+    const field = "[topic]";
+    const text = `${referenceToken("conversation", "source-1", "Brief [topic]")} research ${field} ${referenceToken("conversation", "source-2", "Notes")}`;
+    const start = text.indexOf(field);
+    saveDraft(threadId, text, {
+      suggestionPlaceholder: { start, end: start + field.length, text: field },
+    });
+    const warn = rs.spyOn(toast, "warning");
+    const submit = rs.fn();
+    const { container } = renderComposer(threadId, submit);
+    const normalized = "@Brief [topic] research [topic] @Notes";
+    const normalizedStart = normalized.lastIndexOf(field);
+
+    await waitFor(() =>
+      expect(readComposerDraft(window.sessionStorage, key)).toMatchObject({
+        text: normalized,
+        suggestionPlaceholder: {
+          start: normalizedStart,
+          end: normalizedStart + field.length,
+          text: field,
+        },
+      }),
+    );
+    fireEvent.submit(container.querySelector("form")!);
+    await waitFor(() =>
+      expect(warn).toHaveBeenCalledWith(
+        "Replace the suggestion placeholder before sending.",
+      ),
+    );
+    expect(submit).not.toHaveBeenCalled();
   });
   it("uses the current capability limit on paste, edits, and picker counts", async () => {
     capability.maxReferences = 4;

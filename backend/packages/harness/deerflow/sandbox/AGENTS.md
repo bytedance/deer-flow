@@ -85,19 +85,17 @@ Windows. The portable string assertions do not replace it.
 - A failed or incomplete directory traversal is an error. Returning a partial
   listing makes the model believe that files do not exist.
 - Search roots decide what counts as noise. `search.ignore_rules_for()` hides
-  `*.log`, `logs/` and the other data-looking names everywhere except the user's
-  own files; a glob the caller spelled out wins over those defaults. The local
-  provider labels a root from its mount table, so a host path the tools resolved
-  from `/mnt/user-data/...` still counts as user data, and a skills mount or any
-  other root keeps the repository filter. Remote providers label the root with
-  `search.is_user_data_path()` before any path rewrite: e2b and Tenki map the
-  virtual prefix under a home directory, so the original path decides, not the
-  resolved one. A search rooted at the virtual prefix itself therefore treats
-  the whole backing home as user data, including a skills root an operator
-  configured inside it; a search addressed at the home path directly keeps the
-  repository filter. In-flight `.upload-*.part`
-  files stay hidden in both root types. A file named as the search root is read
-  at any size; the 1 MB bound only skips files a directory walk discovers.
+  `*.log`, `logs/` and other data-looking names except in the user's own files;
+  an explicit glob wins. The local provider labels a root from its mount table,
+  so a host path the tools resolved from `/mnt/user-data/...` counts as user
+  data, and a skills mount or other root keeps the repository filter. Remote
+  providers label the root with `search.is_user_data_path()` on the path before
+  any rewrite, because e2b and Tenki map the prefix under a home directory. A
+  search rooted at the virtual prefix therefore treats the whole backing home as
+  user data, including a skills root inside it; a search at the home path
+  directly keeps the repository filter. `.upload-*.part` files stay hidden in
+  both types. A file named as the search root is read at any size; the 1 MB
+  bound only skips files a directory walk discovers.
 - Same-path write serialization is scoped to `(sandbox.id, path)`. Two isolated
   sandboxes use the same virtual paths and must not contend.
 
@@ -107,3 +105,7 @@ Reuse the shared pieces: `derive_sandbox_scope_token`, `AcquireSerializer`,
 `WarmPoolLifecycleMixin` and the ownership store in
 [aio_sandbox](../community/aio_sandbox/AGENTS.md). Scoped command hooks default to
 pass-through, so a provider without server-side sessions needs no change.
+
+- **A provider that reports a failed read as text returns `ReadFailureText`
+  and sets `marks_read_failures`.** Otherwise `str_replace` refuses an
+  unmarked remote `Error: ...` result on it.
