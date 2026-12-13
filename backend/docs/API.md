@@ -232,6 +232,16 @@ checkpoint, except for the keys the server owns there: `step`, `source`,
 }
 ```
 
+#### Session Capability Scope
+
+`GET /api/threads/{thread_id}/capability-scope` returns the thread's narrowing
+selection for Skills and MCP installations. `PUT` replaces it. Both categories
+use `null` to inherit the enabled/custom-agent default, `[]` to select none, or
+a list of names (Skills) / installation IDs (MCP). `PUT` validates entries
+against the caller's live catalog and returns `422` for anything not currently
+enabled and visible; the effective set is re-intersected on every turn. See
+[CAPABILITY_SCOPE.md](CAPABILITY_SCOPE.md).
+
 #### Get Thread State
 
 ```http

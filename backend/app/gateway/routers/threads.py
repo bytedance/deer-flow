@@ -64,6 +64,7 @@ from app.gateway.share_fork import SHARE_IMPORT_COMPLETE_KEY, SHARE_IMPORT_HISTO
 from app.gateway.utils import sanitize_log_param
 from deerflow.agents.human_input import extract_unanswered_human_input_request
 from deerflow.agents.thread_state import THREAD_STATE_REDUCER_FIELDS
+from deerflow.capabilities.scope import THREAD_CAPABILITY_SCOPE_METADATA_KEY
 from deerflow.config.app_config import AppConfig
 from deerflow.config.paths import Paths, get_paths
 from deerflow.config.summarization_config import ContextSize
@@ -136,7 +137,10 @@ def _optional_run_event_store(request: Request) -> Any:
 # ``deerflow_origin`` marks a thread the server created for a schedule or an
 # extension; only the server sets it (``create_thread`` below, run admission).
 # The share-import keys decide whether run admission rewrites a copy's history.
-_SERVER_RESERVED_METADATA_KEYS: frozenset[str] = frozenset({"owner_id", "user_id", THREAD_PROJECT_METADATA_KEY, DEERFLOW_ORIGIN_KEY, SHARE_IMPORT_COMPLETE_KEY, SHARE_IMPORT_HISTORY_MARKED_KEY})
+# The capability-scope key is written only by the validated
+# ``/threads/{thread_id}/capability-scope`` route; accepting it through generic
+# metadata would let a client seed an unvalidated scope.
+_SERVER_RESERVED_METADATA_KEYS: frozenset[str] = frozenset({"owner_id", "user_id", THREAD_PROJECT_METADATA_KEY, DEERFLOW_ORIGIN_KEY, SHARE_IMPORT_COMPLETE_KEY, SHARE_IMPORT_HISTORY_MARKED_KEY, THREAD_CAPABILITY_SCOPE_METADATA_KEY})
 # Checkpoint metadata the server writes and later reads back as trusted:
 # LangGraph's lineage keys and delta counters (``step`` drives the next turn,
 # ``parents`` the history walk, and ``counters_since_delta_snapshot`` is read
@@ -1263,6 +1267,10 @@ async def _branch_thread_with_reservation(
         "branch_parent_message_id": body.message_id,
         "branch_created_at": now,
     }
+    if THREAD_CAPABILITY_SCOPE_METADATA_KEY in source_metadata:
+        # The branch continues the source conversation under the same capability
+        # selection; it can be changed independently after creation.
+        branch_metadata[THREAD_CAPABILITY_SCOPE_METADATA_KEY] = source_metadata[THREAD_CAPABILITY_SCOPE_METADATA_KEY]
     # A branch extends its source conversation, so the new row inherits the
     # source thread's project membership — an unassigned branch would surface
     # under Recent chats instead of the source thread's project group. The

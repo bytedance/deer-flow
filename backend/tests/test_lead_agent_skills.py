@@ -2,6 +2,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from deerflow.agents.lead_agent.prompt import get_skills_prompt_section
+from deerflow.capabilities.scope import CAPABILITY_SCOPE_CONTEXT_KEY
 from deerflow.config.agents_config import AgentConfig
 from deerflow.skills.types import Skill
 
@@ -654,3 +655,98 @@ def test_make_lead_agent_keeps_lead_skill_policy_empty_when_delegating(monkeypat
     sandbox_mw = next(m for m in agent_kwargs["middleware"] if isinstance(m, SandboxMiddleware))
     assert sandbox_mw._available_skills == set()
     assert "task" in [tool.name for tool in agent_kwargs["tools"]]
+
+
+def _assemble_with_capability_scope(monkeypatch, config: dict, *, agent_config=None):
+    """Assemble the default/custom agent and capture scope-sensitive inputs."""
+    from unittest.mock import MagicMock
+
+    from deerflow.agents.lead_agent import agent as lead_agent_module
+
+    monkeypatch.setattr(lead_agent_module, "_resolve_model_name", lambda x=None, **kwargs: "default-model")
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: "model")
+    monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda *args, **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
+    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda x, *, user_id=None: agent_config or AgentConfig(name="test", skills=None))
+    monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda available_skills, *, app_config, user_id=None, skill_storage=None: [])
+
+    captured_prompt_skills: list[set[str] | None] = []
+
+    def capture_prompt(**kwargs):
+        captured_prompt_skills.append(kwargs.get("available_skills"))
+        return "mock_prompt"
+
+    monkeypatch.setattr(lead_agent_module, "apply_prompt_template", capture_prompt)
+
+    captured_tools: dict = {}
+
+    def capture_tools(**kwargs):
+        captured_tools.update(kwargs)
+        return [NamedTool("bash")]
+
+    monkeypatch.setattr("deerflow.tools.get_available_tools", capture_tools)
+
+    mock_app_config = MagicMock()
+    # make_lead_agent freezes the delta snapshot frequency from the app config;
+    # a bare MagicMock attribute cannot survive the freeze's positivity check.
+    mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.authorization.enabled = False
+    mock_app_config.tool_search.enabled = False
+    mock_app_config.skills.container_path = "/mnt/skills"
+    mock_app_config.skills.deferred_discovery = False
+    monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: mock_app_config)
+
+    lead_agent_module.make_lead_agent(config)
+    return captured_prompt_skills[-1], captured_tools.get("mcp_plugins"), config["metadata"]
+
+
+def test_session_scope_narrows_an_ordinary_chat(monkeypatch):
+    config = {"configurable": {CAPABILITY_SCOPE_CONTEXT_KEY: {"skills": ["s1"], "mcp_plugins": ["m1"]}}}
+    prompt_skills, tool_mcp_plugins, metadata = _assemble_with_capability_scope(monkeypatch, config)
+
+    assert prompt_skills == {"s1"}
+    assert tool_mcp_plugins == ["m1"]
+    assert metadata["available_skills"] == ["s1"]
+    assert metadata["mcp_plugins"] == ["m1"]
+
+
+def test_session_scope_intersects_a_custom_agent_allowlist(monkeypatch):
+    agent_config = AgentConfig(name="test", skills=["s1", "s2"], mcp_plugins=["m1", "m2"])
+    config = {"configurable": {"agent_name": "test", CAPABILITY_SCOPE_CONTEXT_KEY: {"skills": ["s2", "s3"], "mcp_plugins": ["m2", "m3"]}}}
+    prompt_skills, tool_mcp_plugins, metadata = _assemble_with_capability_scope(monkeypatch, config, agent_config=agent_config)
+
+    assert prompt_skills == {"s2"}
+    assert tool_mcp_plugins == ["m2"]
+    assert metadata["available_skills"] == ["s2"]
+    assert metadata["mcp_plugins"] == ["m2"]
+
+
+def test_session_scope_empty_selection_denies_skills_and_mcp(monkeypatch):
+    config = {"configurable": {CAPABILITY_SCOPE_CONTEXT_KEY: {"skills": [], "mcp_plugins": []}}}
+    prompt_skills, tool_mcp_plugins, metadata = _assemble_with_capability_scope(monkeypatch, config)
+
+    assert prompt_skills == set()
+    assert tool_mcp_plugins == []
+    assert metadata["available_skills"] == []
+    assert metadata["mcp_plugins"] == []
+
+
+def test_session_scope_malformed_value_fails_closed(monkeypatch):
+    config = {"configurable": {CAPABILITY_SCOPE_CONTEXT_KEY: {"skills": "not-a-list"}}}
+    prompt_skills, tool_mcp_plugins, metadata = _assemble_with_capability_scope(monkeypatch, config)
+
+    assert prompt_skills == set()
+    assert tool_mcp_plugins == []
+    assert metadata["available_skills"] == []
+    assert metadata["mcp_plugins"] == []
+
+
+def test_absent_session_scope_preserves_the_agent_selection(monkeypatch):
+    agent_config = AgentConfig(name="test", skills=None, mcp_plugins=["m1"])
+    prompt_skills, tool_mcp_plugins, metadata = _assemble_with_capability_scope(monkeypatch, {"configurable": {"agent_name": "test"}}, agent_config=agent_config)
+
+    assert prompt_skills is None
+    assert tool_mcp_plugins == ["m1"]
+    assert metadata["available_skills"] is None
+    assert metadata["mcp_plugins"] == ["m1"]

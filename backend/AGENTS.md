@@ -68,3 +68,10 @@ no API key.
   migrations guide.
 
 - **Notification preferences are a send-time trust boundary.** Malformed provider or per-event resolver output must fail closed and remain retryable without consuming an attempt; never treat malformed data as opt-in.
+
+- **Session capability scope is server-owned run context.** Admission reads the
+  thread's `deerflow_capability_scope` metadata and pins it for assembly after
+  `inject_authenticated_user_context` clears server-owned keys; only the
+  validated scope route writes the metadata. The effective set is the agent
+  allowlist intersected with the live catalog on every turn. See
+  [docs/CAPABILITY_SCOPE.md](docs/CAPABILITY_SCOPE.md).

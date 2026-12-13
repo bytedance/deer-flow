@@ -6913,3 +6913,81 @@ async def test_start_run_forwards_sanitized_client_context_to_runtime_context_on
     assert stored["kwargs"]["config"] == expected_stored_config
     assert record.kwargs["config"] == expected_stored_config
     assert body.config == original_config
+
+
+@pytest.mark.asyncio
+async def test_start_run_pins_the_thread_capability_scope(_stub_app_config):
+    """Admission resolves the thread's stored scope into both run-config sections.
+
+    A client-supplied copy is scrubbed/overwritten: the selection is
+    server-owned, like the pinned project snapshot.
+    """
+    from unittest.mock import patch
+
+    from langgraph.store.memory import InMemoryStore
+
+    from app.gateway.routers.thread_runs import RunCreateRequest
+    from app.gateway.services import start_run
+    from deerflow.capabilities.scope import CAPABILITY_SCOPE_CONTEXT_KEY, THREAD_CAPABILITY_SCOPE_METADATA_KEY
+    from deerflow.persistence.thread_meta.memory import MemoryThreadMetaStore
+    from deerflow.runtime import RunManager
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    stored_scope = {"skills": ["s1"], "mcp_plugins": ["m1"]}
+    forged_scope = {"skills": ["s2"], "mcp_plugins": ["m2"]}
+    store = InMemoryStore()
+    thread_store = MemoryThreadMetaStore(store)
+    await thread_store.create("scoped-run-thread", metadata={THREAD_CAPABILITY_SCOPE_METADATA_KEY: stored_scope})
+
+    body = RunCreateRequest(
+        input={"messages": [{"role": "user", "content": "hello"}]},
+        config={"configurable": {CAPABILITY_SCOPE_CONTEXT_KEY: forged_scope}},
+    )
+    request = _make_start_run_request(RunManager(store=MemoryRunStore()), thread_store=thread_store)
+    captured: dict[str, object] = {}
+
+    async def fake_run_agent(*_args, **kwargs):
+        captured["config"] = kwargs["config"]
+
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+        patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
+    ):
+        record = await start_run(body, "scoped-run-thread", request)
+        await record.task
+
+    config = captured["config"]
+    assert config["configurable"][CAPABILITY_SCOPE_CONTEXT_KEY] == stored_scope
+    assert config["context"][CAPABILITY_SCOPE_CONTEXT_KEY] == stored_scope
+
+
+@pytest.mark.asyncio
+async def test_start_run_drops_a_forged_scope_on_an_unscoped_thread(_stub_app_config):
+    from unittest.mock import patch
+
+    from app.gateway.routers.thread_runs import RunCreateRequest
+    from app.gateway.services import start_run
+    from deerflow.capabilities.scope import CAPABILITY_SCOPE_CONTEXT_KEY
+    from deerflow.runtime import RunManager
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    body = RunCreateRequest(
+        input={"messages": [{"role": "user", "content": "hello"}]},
+        config={"configurable": {CAPABILITY_SCOPE_CONTEXT_KEY: {"skills": ["s2"], "mcp_plugins": []}}},
+    )
+    request = _make_start_run_request(RunManager(store=MemoryRunStore()))
+    captured: dict[str, object] = {}
+
+    async def fake_run_agent(*_args, **kwargs):
+        captured["config"] = kwargs["config"]
+
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+        patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
+    ):
+        record = await start_run(body, "unscoped-run-thread", request)
+        await record.task
+
+    config = captured["config"]
+    assert CAPABILITY_SCOPE_CONTEXT_KEY not in config.get("configurable", {})
+    assert CAPABILITY_SCOPE_CONTEXT_KEY not in config.get("context", {})

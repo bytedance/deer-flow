@@ -4430,3 +4430,96 @@ def test_task_tool_binds_the_preflight_config_on_the_happy_path(monkeypatch):
 
     assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "completed"
     assert captured["config"].model == "inherit"
+
+
+def test_task_tool_caps_explicit_subagent_skills_with_the_session_scope(monkeypatch):
+    """A custom subagent allowlist cannot escape the thread's capability scope."""
+    from deerflow.capabilities.scope import CAPABILITY_SCOPE_CONTEXT_KEY
+
+    config = _make_subagent_config()
+    config = SubagentConfig(
+        name=config.name,
+        description=config.description,
+        system_prompt=config.system_prompt,
+        max_turns=config.max_turns,
+        timeout_seconds=config.timeout_seconds,
+        skills=["specialist-skill", "other-skill"],
+    )
+    runtime = _make_runtime()
+    runtime.context[CAPABILITY_SCOPE_CONTEXT_KEY] = {"skills": ["specialist-skill"], "mcp_plugins": None}
+    captured = {}
+
+    class DummyExecutor:
+        def __init__(self, **kwargs):
+            captured["config"] = kwargs["config"]
+
+        def execute_async(self, prompt, task_id=None):
+            return task_id or "generated-task-id"
+
+    monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
+    monkeypatch.setattr(task_tool_module, "SubagentExecutor", DummyExecutor)
+    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _name, **_kwargs: config)
+    monkeypatch.setattr(
+        task_tool_module,
+        "get_background_task_result",
+        lambda _: _make_result(FakeSubagentStatus.COMPLETED, result="done"),
+    )
+    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _payload: None)
+    monkeypatch.setattr(task_tool_module.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", MagicMock(return_value=[]))
+
+    _run_task_tool(
+        runtime=runtime,
+        description="执行任务",
+        prompt="use skills",
+        subagent_type="general-purpose",
+        tool_call_id="tc-skills-scoped",
+    )
+
+    assert captured["config"].skills == ["specialist-skill"]
+
+
+def test_task_tool_empty_session_scope_disables_skills_for_an_explicit_subagent(monkeypatch):
+    from deerflow.capabilities.scope import CAPABILITY_SCOPE_CONTEXT_KEY
+
+    config = _make_subagent_config()
+    config = SubagentConfig(
+        name=config.name,
+        description=config.description,
+        system_prompt=config.system_prompt,
+        max_turns=config.max_turns,
+        timeout_seconds=config.timeout_seconds,
+        skills=["specialist-skill"],
+    )
+    runtime = _make_runtime()
+    runtime.context[CAPABILITY_SCOPE_CONTEXT_KEY] = {"skills": [], "mcp_plugins": None}
+    captured = {}
+
+    class DummyExecutor:
+        def __init__(self, **kwargs):
+            captured["config"] = kwargs["config"]
+
+        def execute_async(self, prompt, task_id=None):
+            return task_id or "generated-task-id"
+
+    monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
+    monkeypatch.setattr(task_tool_module, "SubagentExecutor", DummyExecutor)
+    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _name, **_kwargs: config)
+    monkeypatch.setattr(
+        task_tool_module,
+        "get_background_task_result",
+        lambda _: _make_result(FakeSubagentStatus.COMPLETED, result="done"),
+    )
+    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _payload: None)
+    monkeypatch.setattr(task_tool_module.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", MagicMock(return_value=[]))
+
+    _run_task_tool(
+        runtime=runtime,
+        description="执行任务",
+        prompt="use skills",
+        subagent_type="general-purpose",
+        tool_call_id="tc-skills-scope-empty",
+    )
+
+    assert captured["config"].skills == []

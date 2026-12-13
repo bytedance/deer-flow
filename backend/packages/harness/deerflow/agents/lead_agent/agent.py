@@ -59,6 +59,7 @@ from deerflow.authz.principal import build_principal_from_context
 from deerflow.authz.provider import AuthzDecision, AuthzRequest
 from deerflow.authz.runtime import resolve_authorization_provider
 from deerflow.authz.tool_filter import apply_tool_authorization
+from deerflow.capabilities.scope import CapabilityScope, scope_from_run_config
 from deerflow.config.agents_config import load_agent_config, validate_agent_name
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.computer_use_config import ComputerUseConfig
@@ -875,6 +876,13 @@ def _available_skill_names(agent_config, is_bootstrap: bool) -> set[str] | None:
     return None
 
 
+def _narrow_mcp_plugins(available: list[str] | None, scope: CapabilityScope | None) -> list[str] | None:
+    """Apply a session scope to an agent's MCP installation selection."""
+    if scope is None:
+        return available
+    return scope.narrow_mcp_plugins(available)
+
+
 def _insert_hitl_approval_middleware(middlewares: list, final_tools: list, app_config: AppConfig, *, supports_resume: bool, model_name: str | None = None) -> None:
     hitl_config = getattr(app_config, "hitl_approval", None)
     if hitl_config is None or hitl_config.enabled is not True:
@@ -1117,6 +1125,14 @@ def _assemble_lead_agent(
     if isinstance(config.get("context"), dict):
         config["context"]["subagent_enabled"] = subagent_enabled
     available_skills = _available_skill_names(agent_config, is_bootstrap)
+    # A thread's session capability scope narrows the capabilities the agent
+    # may assemble for this run. It composes with the custom-agent allowlist
+    # (intersection) and never widens it. Bootstrap assembly keeps its own
+    # fixed capability set so agent setup still works.
+    capability_scope = None if is_bootstrap else scope_from_run_config(cfg)
+    if capability_scope is not None:
+        available_skills = capability_scope.narrow_skills(available_skills)
+    effective_mcp_plugins = _narrow_mcp_plugins(getattr(agent_config, "mcp_plugins", None), capability_scope)
 
     # Phase 3: enforce skill authorization (Layer 1). Filter the skill
     # allowlist by the provider's "skill" policy so denied skills never
@@ -1240,7 +1256,7 @@ def _assemble_lead_agent(
             "is_plan_mode": is_plan_mode,
             "subagent_enabled": subagent_enabled,
             "tool_groups": agent_config.tool_groups if agent_config else None,
-            "mcp_plugins": getattr(agent_config, "mcp_plugins", None),
+            "mcp_plugins": sorted(effective_mcp_plugins) if effective_mcp_plugins is not None else None,
             "available_skills": sorted(available_skills) if available_skills is not None else None,
             "allowed_subagents": list(allowed_subagents) if allowed_subagents is not None else None,
             "memory_enabled": memory_enabled,
@@ -1443,7 +1459,7 @@ def _assemble_lead_agent(
         mcp_user_id=resolved_user_id,
         model_name=model_name,
         groups=agent_config.tool_groups if agent_config else None,
-        mcp_plugins=getattr(agent_config, "mcp_plugins", None),
+        mcp_plugins=effective_mcp_plugins,
         subagent_enabled=subagent_enabled,
         include_conversation_reader=callable(cfg.get(CONVERSATION_READER_CONTEXT_KEY)) and not bool(cfg.get("is_subagent")),
         **({"mcp_browser_user": runtime_context[MCP_BROWSER_USER_CONTEXT_KEY]} if isinstance(runtime_context, Mapping) and runtime_context.get(MCP_BROWSER_USER_CONTEXT_KEY) and not cfg.get("is_subagent") else {}),

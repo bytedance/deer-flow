@@ -21,6 +21,7 @@ from langgraph.types import Command
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.middlewares.receipt_verification import verify_receipt_citations
 from deerflow.authz.principal import normalize_authz_attributes
+from deerflow.capabilities.scope import scope_from_run_config
 from deerflow.community.ragflow.sources import cited_source_artifact
 from deerflow.config import get_app_config
 from deerflow.extensions import resolve_run_extensions
@@ -1175,6 +1176,13 @@ async def task_tool(
         knowledge_scope = execution_scope(parent_context[KNOWLEDGE_SCOPE_RUNTIME_KEY])
 
     resolved_skills = resolve_subagent_skills(config, metadata.get("available_skills"))
+    # A thread's session scope caps delegated skill access even when the
+    # subagent definition carries its own explicit allowlist: the child can
+    # never see more than the parent turn was scoped to. Parent metadata
+    # already carries the narrowed MCP selection below.
+    capability_scope = scope_from_run_config(parent_context)
+    if capability_scope is not None:
+        resolved_skills = capability_scope.narrow_skill_list(resolved_skills)
     if resolved_skills != config.skills:
         overrides["skills"] = resolved_skills
 

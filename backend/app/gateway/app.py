@@ -62,6 +62,7 @@ from app.gateway.routers import (
     subagents,
     suggestions,
     thread_activity,
+    thread_capabilities,
     thread_runs,
     threads,
     trash,
@@ -1460,6 +1461,7 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     # Thread cleanup API is mounted at /api/threads/{thread_id}
     app.include_router(search.router)
     app.include_router(threads.router)
+    app.include_router(thread_capabilities.router)
     app.include_router(shares.router)
 
     # Per-user activity feed (own prefix, so /api/threads/{thread_id} never captures it)

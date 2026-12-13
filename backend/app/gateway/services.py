@@ -57,6 +57,7 @@ from deerflow.agents.middlewares.tool_output_budget_middleware import TOOL_OUTPU
 from deerflow.agents.middlewares.tool_receipt import TOOL_RECEIPT_KEY, TOOL_RECEIPT_LEDGER_KEY
 from deerflow.agents.middlewares.tool_transform_meta import TOOL_TRANSFORMS_KEY
 from deerflow.agents.middlewares.view_image_middleware import _IMAGE_CONTEXT_MESSAGE_MARKER_KEY
+from deerflow.capabilities.scope import CAPABILITY_SCOPE_CONTEXT_KEY, resolve_thread_capability_scope
 from deerflow.computer.middleware import COMPUTER_OBSERVATION_MARKER_KEY, COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY
 from deerflow.config.agents_config import load_agent_config
 from deerflow.config.app_config import AppConfig, get_app_config
@@ -1267,6 +1268,10 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: frozenset[str] = (
             # never survive in either run-config section.
             PROJECT_CONTEXT_KEY,
             AGENT_AUTH_CONTEXT_KEY,
+            # Server-owned session capability scope, resolved once at admission
+            # from thread metadata. A client-supplied copy must never survive
+            # in either run-config section.
+            CAPABILITY_SCOPE_CONTEXT_KEY,
             # Obsolete run field. Discard it even on internal requests.
             "github_token",
             MCP_BROWSER_USER_CONTEXT_KEY,
@@ -2972,6 +2977,23 @@ async def start_run_reporting_reuse(
             internal_owner_user=internal_owner_user,
             request_context=getattr(body, "context", None),
         )
+
+        # Resolve the thread's persisted capability scope once per run and pin
+        # it as server-owned run context. Lead-agent assembly narrows the
+        # skill/MCP selection from it; the stored names are re-intersected with
+        # the live enabled/authorized catalog on every turn. Resolution
+        # failure proceeds unscoped (see the resolver contract). This runs
+        # after ``inject_authenticated_user_context`` because that helper
+        # clears every server-owned context key from both sections.
+        capability_scope = await resolve_thread_capability_scope(run_ctx.thread_store, thread_id)
+        for section in ("configurable", "context"):
+            values = config.get(section)
+            if not isinstance(values, dict):
+                continue
+            if capability_scope is None:
+                values.pop(CAPABILITY_SCOPE_CONTEXT_KEY, None)
+            else:
+                values[CAPABILITY_SCOPE_CONTEXT_KEY] = capability_scope
 
         if (
             user is not None
