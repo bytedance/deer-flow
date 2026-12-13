@@ -3,6 +3,7 @@
 import json
 import os
 from contextlib import suppress
+from io import StringIO
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,7 @@ class _FakeClient:
         self.stream_kwargs = None
 
     def stream(self, message, *, thread_id=None, **kwargs):
+        self.message = message
         self.stream_kwargs = kwargs
         yield StreamEvent(type="messages-tuple", data={"type": "ai", "content": "hi", "id": "m1"})
         yield StreamEvent(type="end", data={"usage": {"total_tokens": 1}})
@@ -37,6 +39,14 @@ def test_main_print_outputs_final_ai_answer(monkeypatch, capsys):
     rc = cli.main(["--print", "hello"])
     assert rc == 0
     assert capsys.readouterr().out == "hi\n"
+
+
+@pytest.mark.parametrize("mode", ["--print", "--json", "--cli"])
+def test_piped_message_keeps_first_line_indentation(monkeypatch, mode):
+    monkeypatch.setattr(cli, "_make_session", _FakeSession)
+    monkeypatch.setattr(cli.sys, "stdin", StringIO("  - apple\n  - banana\n"))
+    assert cli.main([mode]) == 0
+    assert _FakeSession.latest.client.message == "  - apple\n  - banana"
 
 
 def test_main_print_passes_explicit_recursion_limit(monkeypatch, capsys):
