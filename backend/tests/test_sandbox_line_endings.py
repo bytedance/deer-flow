@@ -409,7 +409,6 @@ def test_a_ranged_read_snippet_is_never_reported_missing(case, data) -> None:
     content, new_str, replace_all = case
     assume("\r\r\n" not in content)
     lines = split_file_lines(content)
-    assume(lines)
     # A single blank line gives an empty snippet. Two blank lines still
     # exercise the separator, so allow an empty first line with a successor.
     last_start = len(lines) - 1 if lines[-1] else len(lines) - 2
