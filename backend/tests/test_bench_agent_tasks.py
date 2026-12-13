@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,8 +14,14 @@ from support.symlinks import symlink_or_skip
 
 from scripts.benchmark.agent_tasks import cli, synthetic, trial
 from scripts.benchmark.agent_tasks.bundle import (
+    EVENTS_FILE,
     EXPERIMENT_FILE,
     GRADES_FILE,
+    RUNS_FILE,
+    SEAL_FILE,
+    STATE_FILE,
+    TRIAL_FILE,
+    USER_DATA_DIR,
     USER_DATA_MANIFEST_FILE,
     CheckResult,
     ExperimentRecord,
@@ -24,18 +31,24 @@ from scripts.benchmark.agent_tasks.bundle import (
     TrialError,
     TrialKey,
     iter_trials,
+    load_staged_task,
     read_experiment,
     read_grades,
     read_json,
+    seal_digest,
+    seal_trial,
+    staged_tasks_dir,
     stray_trial_directories,
     trial_dir,
     user_data_path,
+    verify_seal,
     write_json,
     write_jsonl,
 )
 from scripts.benchmark.agent_tasks.cli import build_parser
 from scripts.benchmark.agent_tasks.scripted_model import ScriptError, ScriptFault, load_script
 from scripts.benchmark.agent_tasks.spec import (
+    Budget,
     ExperimentSpec,
     TaskSpec,
     is_task_id,
@@ -43,6 +56,8 @@ from scripts.benchmark.agent_tasks.spec import (
     load_task,
     load_tasks,
     require_unique_tasks,
+    seed_name_problems,
+    stage_task,
     task_grader_digest,
     task_input_digest,
 )
@@ -211,6 +226,232 @@ def test_user_data_path_normalizes_and_never_maps_an_outside_path_inside(given: 
     assert user_data_path(given) == expected
 
 
+def _copy_of_task(tmp_path: Path, task_id: str = "deliver-csv-summary") -> Path:
+    source = load_tasks([task_id])[0].root
+    assert source is not None
+    root = tmp_path / "tasks" / task_id
+    shutil.copytree(source, root, ignore=shutil.ignore_patterns("__pycache__"))
+    return root
+
+
+def _files(root: Path) -> list[str]:
+    return sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
+
+
+def test_the_step_limit_is_part_of_the_budget_and_of_the_agent_input(tmp_path: Path):
+    # What the web UI sends. A run without a value gets the Gateway's default,
+    # which stopped a real model after six calls.
+    assert Budget().max_steps == 1000
+    for refused in (0, 1001):
+        with pytest.raises(ValidationError):
+            Budget(max_steps=refused)
+
+    root = _copy_of_task(tmp_path)
+    before = load_task(root)
+    _edit(root / "task.yaml", "budget: {max_steps: 200}\n")
+    after = load_task(root)
+
+    assert after.budget.max_steps == 200
+    assert task_input_digest(after) != task_input_digest(before) and task_grader_digest(after) == task_grader_digest(before)
+
+
+def test_a_staged_task_is_the_planned_task_and_nothing_else(tmp_path: Path):
+    root = _copy_of_task(tmp_path)
+    secret = tmp_path / "outside.json"
+    secret.write_text('{"kept": "elsewhere"}', encoding="utf-8")
+    symlink_or_skip(root / "hidden" / "linked.json", secret)
+    task = load_task(root)
+    # A caller may change a loaded task; the copy must be the task it passed in.
+    task.turns = ["a turn that task.yaml does not hold"]
+    digests = task_input_digest(task), task_grader_digest(task)
+
+    staged = stage_task(task, tmp_path / "staged")
+
+    assert staged.root == tmp_path / "staged" / task.id and staged.turns == task.turns
+    assert (task_input_digest(staged), task_grader_digest(staged)) == digests
+    # Exactly what the two digests cover: the validation fixtures stay behind.
+    assert _files(staged.root) == ["hidden/expected.json", "hidden/linked.json", "probe.py", "seed/uploads/sales.csv", "task.yaml"]
+    assert not (staged.root / "hidden" / "linked.json").is_symlink()
+
+    # A change to the source after staging does not reach the copy.
+    _edit(root / "hidden" / "expected.json", "\n")
+    _edit(root / "seed" / "uploads" / "sales.csv", "9999,north,1,paid\n")
+    assert (task_input_digest(load_task(staged.root)), task_grader_digest(load_task(staged.root))) == digests
+
+    with pytest.raises(ValueError, match="staged once and never written over"):
+        stage_task(task, tmp_path / "staged")
+
+
+def test_a_task_that_changes_while_it_is_staged_leaves_no_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = _copy_of_task(tmp_path)
+    task = load_task(root)
+    copyfile = shutil.copyfile
+
+    def copy_then_change(source, target):
+        copyfile(source, target)
+        if Path(source).name == "sales.csv":
+            _edit(Path(target), "9999,north,1,paid\n")
+
+    monkeypatch.setattr(shutil, "copyfile", copy_then_change)
+
+    with pytest.raises(ValueError, match="changed while it was being staged"):
+        stage_task(task, tmp_path / "staged")
+    assert not (tmp_path / "staged" / task.id).exists()
+
+
+def test_the_staged_copy_is_checked_against_the_plan_before_it_is_used(tmp_path: Path):
+    task = load_task(_copy_of_task(tmp_path))
+    out = tmp_path / "out"
+    plan = synthetic.write_plan(out, [task])
+    copy = staged_tasks_dir(out) / task.id
+
+    loaded = load_staged_task(out, task.id, plan)
+    assert loaded.root == copy and plan.tasks[task.id] == TaskDigests(input=task_input_digest(task), grader=task_grader_digest(task))
+
+    with pytest.raises(ValueError, match="is not in the plan"):
+        load_staged_task(out, "another-task", plan)
+    _edit(copy / "hidden" / "expected.json", "\n")
+    with pytest.raises(ValueError, match=r"changed after planning \(grader digest\)"):
+        load_staged_task(out, task.id, plan)
+    _edit(copy / "seed" / "uploads" / "sales.csv", "9999,north,1,paid\n")
+    with pytest.raises(ValueError, match=r"changed after planning \(input and grader digest\)"):
+        load_staged_task(out, task.id, plan)
+    (copy / "task.yaml").write_text("turns: [", encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot be read"):
+        load_staged_task(out, task.id, plan)
+    shutil.rmtree(copy)
+    with pytest.raises(ValueError, match="is missing"):
+        load_staged_task(out, task.id, plan)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a file name cannot hold a colon there")
+def test_a_seed_file_the_gateway_would_not_store_is_reported(tmp_path: Path):
+    root = _copy_of_task(tmp_path)
+    (root / "seed" / "uploads" / "bad:name.csv").write_text("a,b\n", encoding="utf-8")
+
+    problems = seed_name_problems(load_task(root))
+
+    # The upload endpoint skips such a file and still answers with success, so
+    # the digest would count a file the agent never got.
+    assert len(problems) == 1 and problems[0].startswith("seed/uploads/bad:name.csv: the Gateway refuses this file name")
+    assert [seed_name_problems(task) for task in load_tasks()] == [[], [], []]
+
+
+def _sealed_pair(tmp_path: Path, name: str = "out") -> tuple[Path, ExperimentRecord, Path, Path]:
+    task = load_tasks(["deliver-csv-summary"])[0]
+    out = tmp_path / name
+    plan = synthetic.write_plan(out, [task])
+    events = synthetic.delivery_events("summarize", ["outputs/summary.json"])
+    control, treatment = (synthetic.write_trial(out, task_id=task.id, arm=arm, events=events, files={"outputs/summary.json": "{}"}) for arm in ("control", "treatment"))
+    return out, plan, control, treatment
+
+
+def test_a_synthetic_trial_of_a_planned_run_carries_the_execution_id_and_a_seal(tmp_path: Path):
+    out, plan, control, treatment = _sealed_pair(tmp_path)
+
+    assert len(plan.execution_id) == 32 and read_experiment(out) == plan
+    assert {TrialBundle(directory).record.execution_id for directory in (control, treatment)} == {plan.execution_id}
+    assert plan.fingerprints["control"]["deliver-csv-summary"] == TrialBundle(control).record.assembly_fingerprint != TrialBundle(treatment).record.assembly_fingerprint
+    assert verify_seal(out, control, plan) is None and verify_seal(out, treatment, plan) is None
+    seal = read_json(control / SEAL_FILE)
+    assert (seal["execution_id"], seal["task_id"], seal["arm"], seal["rep"]) == (plan.execution_id, "deliver-csv-summary", "control", 1)
+    assert sorted(seal["files"]) == ["events.jsonl", "gateway.log", "runs.json", "trial.json", "user-data.manifest.json"]
+
+    # Evidence built by hand has no plan: no execution id, no seal, and nothing to verify.
+    bare = synthetic.write_trial(tmp_path / "bare", task_id="t")
+    assert TrialBundle(bare).record.execution_id is None and not (bare / SEAL_FILE).exists() and seal_digest(bare) is None
+    assert verify_seal(tmp_path / "bare", bare, None) is None
+    with pytest.raises(ValueError, match="has no plan"):
+        seal_trial(tmp_path / "bare", bare)
+    with pytest.raises(ValueError, match="is not a trial directory"):
+        seal_trial(out, control / USER_DATA_DIR)
+
+
+def _replace_with(source: Path):
+    def change(out: Path, control: Path, treatment: Path) -> None:
+        shutil.rmtree(control)
+        shutil.copytree(source if source.is_absolute() else out / source, control)
+
+    return change
+
+
+def _other_execution(out: Path, control: Path, treatment: Path) -> None:
+    # A second run of the same experiment: same name, same task, same arm, same repetition.
+    _, _, foreign, _ = _sealed_pair(out.parent, "second")
+    shutil.rmtree(control)
+    shutil.copytree(foreign, control)
+
+
+def _edit_plan(out: Path, control: Path, treatment: Path) -> None:
+    write_json(out / EXPERIMENT_FILE, read_json(out / EXPERIMENT_FILE) | {"trials": 2})
+
+
+def _link_user_data(out: Path, control: Path, treatment: Path) -> None:
+    outside = out.parent / "outside"
+    shutil.move(control / USER_DATA_DIR, outside)
+    symlink_or_skip(control / USER_DATA_DIR, outside, target_is_directory=True)
+
+
+def _link_a_file(out: Path, control: Path, treatment: Path) -> None:
+    (control / RUNS_FILE).unlink()
+    symlink_or_skip(control / RUNS_FILE, treatment / RUNS_FILE)
+
+
+def _link_inside_user_data(out: Path, control: Path, treatment: Path) -> None:
+    symlink_or_skip(control / USER_DATA_DIR / "outputs" / "more.json", out / EXPERIMENT_FILE)
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (lambda out, control, treatment: _edit(control / EVENTS_FILE, "{}\n"), "events.jsonl was changed after the trial was sealed"),
+        (lambda out, control, treatment: _edit(control / TRIAL_FILE, "\n"), "trial.json was changed after the trial was sealed"),
+        (lambda out, control, treatment: (control / RUNS_FILE).unlink(), "runs.json was sealed and is missing"),
+        (lambda out, control, treatment: (control / STATE_FILE).write_text("{}", encoding="utf-8"), "state.json was added after the trial was sealed"),
+        (lambda out, control, treatment: (control / SEAL_FILE).unlink(), "seal.json is missing"),
+        (lambda out, control, treatment: (control / SEAL_FILE).write_text("[]", encoding="utf-8"), "seal.json cannot be read"),
+        # The other arm's evidence, and the same trial of another run of this experiment.
+        (lambda out, control, treatment: _replace_with(treatment)(out, control, treatment), "sealed as deliver-csv-summary/treatment/1, and lies in deliver-csv-summary/control/1"),
+        (_other_execution, "sealed by execution"),
+        (_edit_plan, "experiment.json was changed after the trial was sealed"),
+        (_link_user_data, "user-data holds a symbolic link"),
+        (_link_inside_user_data, "user-data holds a symbolic link (user-data/outputs/more.json)"),
+        (_link_a_file, "a symbolic link stands in for runs.json"),
+    ],
+)
+def test_a_seal_does_not_hold_for_evidence_that_was_changed_or_moved(tmp_path: Path, change, reason: str):
+    out, plan, control, treatment = _sealed_pair(tmp_path)
+
+    change(out, control, treatment)
+
+    found = verify_seal(out, control, read_experiment(out))
+    assert found is not None and reason in found
+    # The other trial was not touched; only a change to the plan reaches it.
+    assert (verify_seal(out, treatment, read_experiment(out)) is None) == (change is not _edit_plan)
+
+
+def test_sealing_again_makes_a_seal_that_an_earlier_grade_does_not_name(tmp_path: Path):
+    out, plan, control, _ = _sealed_pair(tmp_path)
+    before = seal_digest(control)
+    assert before == hashlib.sha256((control / SEAL_FILE).read_bytes()).hexdigest()
+
+    _edit(control / EVENTS_FILE, "{}\n")
+    seal_trial(out, control)
+
+    # ``run`` seals once, at the end. Whatever seals again covers the files as
+    # they are now, and a grade made of the earlier evidence carries the earlier digest.
+    assert verify_seal(out, control, plan) is None and seal_digest(control) != before
+
+
+def test_a_sealed_trial_cannot_be_checked_once_its_plan_is_gone(tmp_path: Path):
+    out, plan, control, _ = _sealed_pair(tmp_path)
+
+    (out / EXPERIMENT_FILE).unlink()
+
+    assert read_experiment(out) is None
+    assert "names a plan and out/experiment.json is missing" in (verify_seal(out, control, None) or "")
+
+
 def test_synthetic_trial_round_trips_through_the_bundle_reader(tmp_path: Path):
     events = synthetic.delivery_events("summarize", ["outputs/summary.json"])
     synthetic.write_trial(tmp_path, task_id="deliver-csv-summary", arm="treatment", rep=2, events=events, files={"outputs/summary.json": '{"grand_total": 1400}'})
@@ -278,6 +519,9 @@ def test_grades_round_trip_and_keep_excluded_trials_without_a_verdict(tmp_path: 
     write_jsonl(tmp_path / GRADES_FILE, [graded, blocked])
 
     assert read_grades(tmp_path) == [graded, blocked]
+    # Metrics that nothing filled in are no measurement: a row without them must not read as a complete cost of zero.
+    assert graded.metrics.total_tokens == 0 and graded.metrics.usage_complete is False
+    assert (graded.execution_id, graded.seal_sha256) == (None, None)
 
 
 def test_a_record_is_written_whole_and_survives_text_that_has_no_utf8_form(tmp_path: Path):
@@ -310,10 +554,25 @@ def test_a_plan_that_cannot_be_read_is_an_error_and_a_missing_one_is_not(tmp_pat
     assert read_experiment(tmp_path) is None
 
     record = ExperimentRecord(
-        name="demo", declared_lever="tool_search.enabled", spec=EXPERIMENT, spec_sha256="0" * 64, tasks={"t": TaskDigests(input="a", grader="b")}, trials=1, model={"name": "scripted"}, started_at="2026-01-01T00:00:00Z"
+        name="demo",
+        execution_id="0" * 32,
+        declared_lever="tool_search.enabled",
+        spec=EXPERIMENT,
+        spec_sha256="0" * 64,
+        tasks={"t": TaskDigests(input="a", grader="b")},
+        trials=1,
+        model={"name": "scripted"},
+        started_at="2026-01-01T00:00:00Z",
     )
     write_json(tmp_path / EXPERIMENT_FILE, record)
     assert read_experiment(tmp_path) == record
+
+    # A plan of the version before this one has no execution id, so nothing
+    # would tie its trials to it. Neither spelling of that is read.
+    for older in ({"schema_version": 1}, {"execution_id": None}):
+        write_json(tmp_path / EXPERIMENT_FILE, record.model_dump(mode="json") | older)
+        with pytest.raises(ValueError, match="not an experiment record this version can read"):
+            read_experiment(tmp_path)
 
     # The shape before the digest was split: one string per task. Reading on
     # without it would skip the comparison of the task files.
@@ -385,3 +644,6 @@ def test_cli_exposes_the_pipeline_stages():
     assert parser.parse_args(["validate-tasks"]).tasks == []
     for stage in ("grade", "report"):
         assert parser.parse_args([stage, "x"]).out == Path("x").resolve()
+    # Grading reads the tasks the plan staged, unless the caller names fixed ones.
+    assert parser.parse_args(["grade", "x"]).tasks is None
+    assert parser.parse_args(["grade", "x", "--tasks", "fixed"]).tasks == Path("fixed").resolve()

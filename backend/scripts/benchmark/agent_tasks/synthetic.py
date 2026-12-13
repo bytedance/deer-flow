@@ -19,12 +19,14 @@ Three things a reader must not assume, because real runs break them:
 from __future__ import annotations
 
 import hashlib
+import json
 import shutil
 from pathlib import Path
 from typing import Any
 
 from .bundle import (
     EVENTS_FILE,
+    EXPERIMENT_FILE,
     GATEWAY_LOG_FILE,
     RUNS_FILE,
     STATE_FILE,
@@ -32,15 +34,21 @@ from .bundle import (
     USER_DATA_DIR,
     USER_DATA_MANIFEST_FILE,
     VIRTUAL_USER_DATA,
+    ExperimentRecord,
+    TaskDigests,
     TrialError,
     TrialRecord,
     TrialStatus,
+    new_execution_id,
+    read_experiment,
+    seal_trial,
+    staged_tasks_dir,
     trial_dir,
     user_data_manifest,
     write_json,
     write_jsonl,
 )
-from .spec import Budget
+from .spec import Budget, TaskSpec, stage_task, task_grader_digest, task_input_digest
 
 CLOCK = "2026-01-01T00:00:00+00:00"
 USER_ID = "00000000-0000-4000-8000-000000000000"
@@ -400,6 +408,38 @@ def run_record(events: list[dict[str, Any]], *, status: str = "success", stop_re
     }
 
 
+def arm_fingerprint(arm: str) -> str:
+    """The fingerprint ``write_plan`` and ``write_trial`` give an arm: it depends on the arm alone."""
+    return hashlib.sha256(arm.encode("utf-8")).hexdigest()
+
+
+def write_plan(out: Path, tasks: list[TaskSpec], *, experiment: str = "synthetic", trials: int = 1, lever: str = "tool_search.enabled") -> ExperimentRecord:
+    """Write the plan of a synthetic run: ``experiment.json`` and the staged tasks.
+
+    It is what ``plan`` leaves, without an assembly: the tasks are staged with
+    ``stage_task``, the record has a new execution id, the digests of the staged
+    tasks and one fingerprint per arm. Write it before the trials, so that
+    ``write_trial`` gives them its execution id and seals them.
+    """
+    staged = [stage_task(task, staged_tasks_dir(out)) for task in tasks]
+    spec = {"name": experiment, "declared_lever": lever, "trials": trials, "tasks": [task.id for task in tasks]}
+    record = ExperimentRecord(
+        name=experiment,
+        execution_id=new_execution_id(),
+        declared_lever=lever,
+        spec=spec,
+        spec_sha256=hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest(),
+        tasks={task.id: TaskDigests(input=task_input_digest(task), grader=task_grader_digest(task)) for task in staged},
+        fingerprints={arm: {task.id: arm_fingerprint(arm) for task in staged} for arm in ("control", "treatment")},
+        trials=trials,
+        model={"name": MODEL_NAME},
+        descriptor_diff=[lever],
+        started_at=CLOCK,
+    )
+    write_json(out / EXPERIMENT_FILE, record)
+    return record
+
+
 def write_trial(
     out: Path,
     *,
@@ -418,6 +458,9 @@ def write_trial(
     budget: Budget | None = None,
     fingerprint: str | None = "",
     state: dict[str, Any] | None = None,
+    exit_code: int | None = 0,
+    redacted_files: list[str] | None = None,
+    seal: bool | None = None,
 ) -> Path:
     """Write one trial directory and return it.
 
@@ -425,9 +468,18 @@ def write_trial(
     user-data path. With neither ``events`` nor ``runs`` the trial has no run.
     ``fingerprint`` defaults to a value that depends only on the arm, as in a
     valid experiment; pass the same value for both arms to model identical arms.
+
+    When ``out`` holds a plan (``write_plan``), the trial gets the plan's
+    execution id and is sealed, as a trial of ``run`` is. ``seal=False`` leaves
+    the seal out. A test that changes a sealed trial's files to model something
+    that happened during the run seals it again with ``bundle.seal_trial``; one
+    that models a change after the run does not.
     """
     if fingerprint == "":
-        fingerprint = hashlib.sha256(arm.encode("utf-8")).hexdigest()
+        fingerprint = arm_fingerprint(arm)
+    plan = read_experiment(out)
+    if seal is None:
+        seal = plan is not None
     directory = trial_dir(out, task_id, arm, rep)
     target = directory / USER_DATA_DIR
     if target.exists():
@@ -444,13 +496,16 @@ def write_trial(
     if runs is None:
         runs = [run_record(events)] if events else []
     record = TrialRecord(
-        experiment=experiment,
+        experiment=plan.name if plan is not None else experiment,
+        execution_id=plan.execution_id if plan is not None else None,
         task_id=task_id,
         arm=arm,
         rep=rep,
         order=order,
         status=status,
         error=error,
+        exit_code=exit_code,
+        redacted_files=redacted_files or [],
         thread_id=THREAD_ID if runs else None,
         run_ids=[run["run_id"] for run in runs],
         interaction="interactive",
@@ -468,4 +523,6 @@ def write_trial(
         write_json(directory / STATE_FILE, state)
     write_json(directory / USER_DATA_MANIFEST_FILE, user_data_manifest(target))
     (directory / GATEWAY_LOG_FILE).write_text("", encoding="utf-8")
+    if seal:
+        seal_trial(out, directory)
     return directory

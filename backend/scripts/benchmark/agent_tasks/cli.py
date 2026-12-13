@@ -2,7 +2,7 @@
 
     python -m scripts.benchmark.agent_tasks plan <experiment>
     python -m scripts.benchmark.agent_tasks run <experiment> --out <dir>
-    python -m scripts.benchmark.agent_tasks grade <dir>
+    python -m scripts.benchmark.agent_tasks grade <dir> [--tasks <dir>]
     python -m scripts.benchmark.agent_tasks report <dir>
     python -m scripts.benchmark.agent_tasks validate-tasks
 
@@ -52,7 +52,8 @@ def _run(args: argparse.Namespace) -> int:
 def _grade(args: argparse.Namespace) -> int:
     from .checks import grade_output
 
-    grades = grade_output(args.out)
+    # Without ``--tasks`` a trial is graded with the copy of its task that ``plan`` staged.
+    grades = grade_output(args.out) if args.tasks is None else grade_output(args.out, tasks_dir=args.tasks)
     for stray in stray_trial_directories(args.out):
         print(f"ignored {stray}: not a trial directory (trials/<task>/<arm>/<repetition>)", file=sys.stderr)
     counts: dict[str, int] = {}
@@ -103,6 +104,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     grade = sub.add_parser("grade", help="Grade collected evidence; no Gateway and no model call")
     grade.add_argument("out", type=_output_directory)
+    grade.add_argument(
+        "--tasks",
+        type=_output_directory,
+        default=None,
+        metavar="DIR",
+        help="Grade with the tasks in DIR and not with the copies the plan staged, for a run whose checks were fixed afterwards; the report says so",
+    )
     grade.set_defaults(handler=_grade)
 
     report = sub.add_parser("report", help="Compare the arms from grades.jsonl")

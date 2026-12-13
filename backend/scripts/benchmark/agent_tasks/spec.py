@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal
@@ -53,11 +54,23 @@ class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+# ``recursion_limit`` as the web UI sends it, and ``max_recursion_limit`` as a
+# Gateway has it by default.
+MAX_STEPS = 1000
+
+
 class Budget(_Model):
     """Limits applied to one trial. Both arms always get the same budget."""
 
     wall_seconds: float = Field(default=600, gt=0)
     max_tokens: int | None = Field(default=None, gt=0)
+    # The graph's step limit, sent with every run as ``recursion_limit``. A step
+    # is one node of the agent graph and not one model call: a model call with
+    # its middleware takes more than ten. The default is what the web UI sends,
+    # and the upper bound is the most a Gateway accepts by default. Without a
+    # value in the request a run gets the Gateway's own default, which stops a
+    # real model after a few calls.
+    max_steps: int = Field(default=MAX_STEPS, gt=0, le=MAX_STEPS)
 
 
 class CheckSpec(BaseModel):
@@ -158,7 +171,7 @@ class TaskSpec(_Model):
 
     @property
     def hidden_dir(self) -> Path:
-        """Expected values for probes. A trial never copies this directory."""
+        """Expected values for probes. No trial gives this directory to the agent."""
         return self._dir("hidden")
 
     @property
@@ -277,9 +290,10 @@ def task_input_digest(task: TaskSpec) -> str:
     It covers the turns, the scenario's context, config patch, budget,
     interaction mode and sandbox, and the files of ``seed_uploads``: the same
     list the trial uploads, so a file is hashed exactly when the agent gets it.
-    ``plan`` records the digest in ``experiment.json``. When it differs at
-    grading time the evidence answers a different question, and ``grade``
-    refuses the trial.
+    ``plan`` records the digest in ``experiment.json`` and stages the task
+    (``stage_task``). ``run`` and ``grade`` check the staged copy against the
+    digest before they use it: a copy that no longer has it is not the task the
+    experiment planned.
     """
     return _digest(task, task.model_dump(mode="json", include=set(_INPUT_FIELDS)), task.seed_uploads())
 
@@ -288,9 +302,10 @@ def task_grader_digest(task: TaskSpec) -> str:
     """SHA-256 over what grades the result.
 
     It covers the checks in ``task.yaml``, ``probe.py`` and every file under
-    ``hidden/``. A finished run may be graded again after a check is fixed, so
-    a difference here does not refuse the trial: ``grade`` records the digest it
-    graded with, and ``report`` says when it is not the planned one.
+    ``hidden/``. ``grade`` reads them from the staged copy, which must have the
+    planned digest. A finished run may be graded again after a check is fixed:
+    ``grade --tasks <dir>`` names the fixed tasks, records the digest it graded
+    with, and ``report`` says that it is not the planned one.
 
     ``reference/`` and ``negative/`` are in neither digest. They test the
     checks and take no part in grading a trial.
@@ -298,8 +313,76 @@ def task_grader_digest(task: TaskSpec) -> str:
     return _digest(task, {"checks": [check.model_dump(mode="json") for check in task.checks]}, [*_tree_files(task.probe_path), *_tree_files(task.hidden_dir)])
 
 
+def seed_name_problems(task: TaskSpec) -> list[str]:
+    """The seed files a Gateway would not store under their own name.
+
+    The upload endpoint skips a file whose name it refuses and still answers
+    with success when another file of the request was stored, so such a file
+    would be hashed into the input digest and never reach the agent. The rule
+    is the Gateway's own function, so the two cannot drift apart.
+    """
+    from deerflow.uploads.manager import normalize_filename
+
+    problems = []
+    for path in task.seed_uploads():
+        try:
+            stored = normalize_filename(path.name)
+        except ValueError as error:
+            problems.append(f"seed/uploads/{path.name}: the Gateway refuses this file name ({error})")
+            continue
+        if stored != path.name:
+            problems.append(f"seed/uploads/{path.name}: the Gateway would store this file as {stored!r}")
+    return problems
+
+
+def stage_task(task: TaskSpec, tasks_root: Path) -> TaskSpec:
+    """Write a copy of ``task`` to ``<tasks_root>/<task.id>`` and return the copy, loaded.
+
+    The copy holds what the two digests cover and nothing else: ``task.yaml``,
+    the files of ``seed_uploads``, ``probe.py`` and ``hidden/``. ``task.yaml`` is
+    written from ``task`` as it is in memory, so a caller that changed a loaded
+    task gets the task it passed in. A symbolic link among the files is copied
+    as the file it points to.
+
+    ``plan`` stages every task once into the output directory. From then on
+    ``run`` uploads the seed files of the copy and ``grade`` reads the checks,
+    the probe and the hidden answers of the copy, so a change to ``tasks/``
+    after planning reaches neither arm and neither grade.
+
+    Raises ``ValueError`` when the copy already exists, or when its digests are
+    not the ones ``task`` had before copying: the task then changed while it was
+    being copied, and no copy is left behind.
+    """
+    if task.root is None:
+        raise ValueError("task was not loaded from a directory")
+    target = Path(tasks_root) / task.id
+    if target.exists() or target.is_symlink():
+        raise ValueError(f"{target} already exists; a task is staged once and never written over")
+    expected = (task_input_digest(task), task_grader_digest(task))
+    try:
+        target.mkdir(parents=True)
+        (target / "task.yaml").write_text(yaml.safe_dump(task.model_dump(mode="json"), sort_keys=False, allow_unicode=True), encoding="utf-8", newline="\n")
+        for source in [*task.seed_uploads(), *_tree_files(task.probe_path), *_tree_files(task.hidden_dir)]:
+            copy = target / source.relative_to(task.root)
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, copy)
+        staged = load_task(target)
+        found = (task_input_digest(staged), task_grader_digest(staged))
+    except BaseException:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
+    if found != expected:
+        shutil.rmtree(target, ignore_errors=True)
+        raise ValueError(f"task {task.id} changed while it was being staged: the copy does not have the digests the task had; plan the experiment again")
+    return staged
+
+
 def _read_yaml(path: Path) -> dict[str, Any]:
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as error:
+        # A ``ValueError`` like every other fault of a task or experiment file, so a caller reports it and does not crash.
+        raise ValueError(f"{path} is not valid YAML: {error}") from error
     if not isinstance(data, dict):
         raise ValueError(f"{path} must hold a mapping")
     return data

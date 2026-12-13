@@ -5,6 +5,8 @@ directory can be graded again without a model call.
 
     <out>/
       experiment.json                    ExperimentRecord
+      staged/tasks/<task>/               the task as planned (``spec.stage_task``)
+      staged/scripts/<task>.yaml         the scripted model's script, when one is used
       arms/<arm>/arm.json                ArmRecord
       trials/<task>/<arm>/<rep>/
         trial.json                       TrialRecord
@@ -14,6 +16,7 @@ directory can be graded again without a model call.
         user-data/{uploads,workspace,outputs}/
         user-data.manifest.json          path, size and SHA-256 per file
         gateway.log                      stdout and stderr of the trial process
+        seal.json                        EvidenceSeal, written last
       grades.jsonl                       GradeRecord, one line per trial
       report.json, report.md
 
@@ -26,6 +29,17 @@ A trial may keep other files in its directory; graders read only the ones above.
 Every file is written whole and then renamed into place, so a reader never
 sees half of one. A file in the output directory is data: a reader checks
 what it says against the plan and the directory it lies in before acting on it.
+
+An output directory belongs to one execution, and three things tie its files
+to it. ``plan`` gives the execution an id, which every trial record, seal and
+grade repeats. ``plan`` stages the tasks and scripts once, and ``run`` and
+``grade`` read the staged copies after checking them against the digests in the
+plan. ``run`` seals each trial's evidence when the trial is over, and ``grade``
+reads a trial only when its seal still holds (``verify_seal``).
+
+This guards against accidents: a directory copied from another run, a file
+edited or lost, a task changed while a run is under way. It is not a signature.
+Whoever rewrites the evidence, its seal and the plan together is not detected.
 """
 
 from __future__ import annotations
@@ -34,16 +48,17 @@ import hashlib
 import json
 import os
 import posixpath
+import uuid
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .spec import Budget
+from .spec import Budget, TaskSpec, load_task, task_grader_digest, task_input_digest
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 EXPERIMENT_FILE = "experiment.json"
 ARM_FILE = "arm.json"
@@ -54,9 +69,15 @@ STATE_FILE = "state.json"
 USER_DATA_DIR = "user-data"
 USER_DATA_MANIFEST_FILE = "user-data.manifest.json"
 GATEWAY_LOG_FILE = "gateway.log"
+SEAL_FILE = "seal.json"
+STAGED_DIR = "staged"
 GRADES_FILE = "grades.jsonl"
 REPORT_JSON_FILE = "report.json"
 REPORT_MD_FILE = "report.md"
+
+# The files of a trial directory that a grader reads, and so the files a seal
+# covers. ``user-data/`` is covered through its manifest.
+SEALED_FILES = (TRIAL_FILE, RUNS_FILE, EVENTS_FILE, STATE_FILE, USER_DATA_MANIFEST_FILE, GATEWAY_LOG_FILE)
 
 # The agent sees the thread's user data below this prefix.
 VIRTUAL_USER_DATA = "/mnt/user-data"
@@ -70,6 +91,15 @@ class _Record(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     schema_version: int = SCHEMA_VERSION
+
+    @field_validator("schema_version")
+    @classmethod
+    def _is_this_version(cls, value: int) -> int:
+        # A record of another version can lack what this one relies on, such as
+        # the execution id, and would be read as if nothing were missing.
+        if value != SCHEMA_VERSION:
+            raise ValueError(f"record has schema version {value}; this version reads {SCHEMA_VERSION}")
+        return value
 
 
 class TrialError(BaseModel):
@@ -93,6 +123,9 @@ class TrialRecord(_Record):
     """
 
     experiment: str
+    # ``ExperimentRecord.execution_id`` of the run that made this trial. ``None``
+    # only in evidence that was built by hand and has no plan.
+    execution_id: str | None = None
     task_id: str
     arm: str
     rep: int = Field(ge=1)
@@ -101,6 +134,10 @@ class TrialRecord(_Record):
     order: int = Field(ge=0)
     status: TrialStatus
     error: TrialError | None = None
+    # The exit code of the trial process as ``run`` saw it. ``None`` when no
+    # process was started or it had to be killed without one. A record the
+    # process wrote stands when the code is not zero; the grade flags it.
+    exit_code: int | None = None
     thread_id: str | None = None
     run_ids: list[str] = Field(default_factory=list)
     interaction: Literal["interactive", "autonomous"]
@@ -112,6 +149,10 @@ class TrialRecord(_Record):
     # the two arms of a pair must differ in it.
     assembly_fingerprint: str | None = None
     budget: Budget
+    # Evidence files in which ``run`` replaced a referenced value by its
+    # ``$NAME``, as paths relative to the trial directory. A file under
+    # ``user-data/`` in this list is no longer what the agent wrote.
+    redacted_files: list[str] = Field(default_factory=list)
     started_at: str
     finished_at: str
     wall_seconds: float = Field(ge=0)
@@ -148,12 +189,21 @@ class TaskDigests(BaseModel):
 
 class ExperimentRecord(_Record):
     name: str
+    # One value per ``plan``. Two runs of one experiment file have the same
+    # name and different ids, so a trial directory copied from the other run
+    # does not pass for one of this run.
+    execution_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     declared_lever: str
     spec: dict[str, Any]
     spec_sha256: str
     # Every planned task. With ``trials`` it is the list of pairs a complete
     # run holds, so a reader can tell which pairs never ran.
     tasks: dict[str, TaskDigests]
+    # SHA-256 of each staged script, by task id. Empty when no trial uses the
+    # scripted model.
+    scripts: dict[str, str] = Field(default_factory=dict)
+    # ``assembly_fingerprint`` of every planned trial: arm, then task id.
+    fingerprints: dict[str, dict[str, str]] = Field(default_factory=dict)
     trials: int
     # Non-secret identity of the model block: ``name``, ``use``, ``model``.
     model: dict[str, Any]
@@ -163,6 +213,24 @@ class ExperimentRecord(_Record):
     # ``tools`` or ``middlewares.ToolSearchMiddleware``.
     descriptor_diff: list[str] = Field(default_factory=list)
     started_at: str
+
+
+class EvidenceSeal(_Record):
+    """What a trial's evidence was when the trial ended. ``seal_trial`` writes it.
+
+    The seal names the execution and the place of the trial in it, so evidence
+    moved from another run or another trial does not verify. ``files`` holds the
+    SHA-256 of each of ``SEALED_FILES`` that was there; a file added, lost or
+    changed afterwards does not verify either.
+    """
+
+    execution_id: str
+    # SHA-256 of ``experiment.json`` as it was when the trial was sealed.
+    experiment_sha256: str
+    task_id: str
+    arm: str
+    rep: int = Field(ge=1)
+    files: dict[str, str]
 
 
 class CheckResult(BaseModel):
@@ -194,11 +262,18 @@ class TrialMetrics(BaseModel):
     ``middleware_tokens`` is above zero. ``lead_turns`` counts the lead
     agent's responses.
 
-    ``usage_complete`` is false when the totals are a floor and not a
-    measurement: a run has no record, its record carries no usage, or it
-    reports less than the lead agent's own responses in the events add up to.
-    A cost comparison leaves such a trial out; a zero from a missing count is
-    not a cost of zero.
+    ``usage_complete`` is false when the evidence shows that the totals are a
+    floor and not a measurement: a run has no record, its record carries no
+    usage, or it reports less than the lead agent's own responses in the events
+    add up to. A cost comparison leaves such a trial out; a zero from a missing
+    count is not a cost of zero. It is also false in a record that nothing
+    filled in.
+
+    True means that no gap was found, and not that there is none. A subagent or
+    middleware call whose provider returned no usage adds nothing to the totals.
+    The Gateway counts such calls, and the run record it serves over HTTP does
+    not carry the count, so a grader cannot see them. With ``subagent_tokens``
+    or ``middleware_tokens`` above zero the totals can be low without a sign.
 
     ``cache_read_tokens`` and ``llm_latency_ms`` exist only on the lead agent's
     response events. ``lead_input_tokens`` is the input of those same responses,
@@ -225,7 +300,7 @@ class TrialMetrics(BaseModel):
     lead_agent_tokens: int = 0
     subagent_tokens: int = 0
     middleware_tokens: int = 0
-    usage_complete: bool = True
+    usage_complete: bool = False
 
 
 class GradeRecord(_Record):
@@ -242,6 +317,12 @@ class GradeRecord(_Record):
     """
 
     experiment: str
+    # The execution id of the plan this trial was graded under, and the SHA-256
+    # of the trial's ``seal.json`` as it was then. ``report`` counts a row only
+    # when both still name what is in the output directory. ``None`` for
+    # evidence without a plan.
+    execution_id: str | None = None
+    seal_sha256: str | None = None
     task_id: str
     arm: str
     rep: int = Field(ge=1)
@@ -285,6 +366,20 @@ def trial_dir(out: Path, task_id: str, arm: str, rep: int) -> Path:
 
 def arm_dir(out: Path, arm: str) -> Path:
     return out / "arms" / arm
+
+
+def staged_tasks_dir(out: Path) -> Path:
+    """Where ``plan`` stages the tasks: one directory per task id, as under ``tasks/``."""
+    return out / STAGED_DIR / "tasks"
+
+
+def staged_scripts_dir(out: Path) -> Path:
+    """Where ``plan`` stages the scripts of the scripted model."""
+    return out / STAGED_DIR / "scripts"
+
+
+def new_execution_id() -> str:
+    return uuid.uuid4().hex
 
 
 def user_data_path(virtual_or_relative: str) -> str:
@@ -357,6 +452,133 @@ def user_data_manifest(user_data: Path) -> dict[str, Any]:
             content = path.read_bytes()
             files.append({"path": path.relative_to(user_data).as_posix(), "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()})
     return {"files": files}
+
+
+def file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def load_staged_task(out: Path, task_id: str, experiment: ExperimentRecord) -> TaskSpec:
+    """The staged copy of a planned task, checked against the plan.
+
+    Raises ``ValueError`` when the task is not in the plan, when its copy is
+    missing or cannot be loaded, or when the copy does not have the two digests
+    the plan recorded.
+    """
+    planned = experiment.tasks.get(task_id)
+    if planned is None:
+        raise ValueError(f"task {task_id!r} is not in the plan")
+    directory = staged_tasks_dir(out) / task_id
+    if directory.is_symlink() or not (directory / "task.yaml").is_file():
+        raise ValueError(f"the plan's copy of task {task_id} is missing ({directory})")
+    try:
+        task = load_task(directory)
+        found = TaskDigests(input=task_input_digest(task), grader=task_grader_digest(task))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"the plan's copy of task {task_id} cannot be read: {type(error).__name__}: {error}") from error
+    if found != planned:
+        changed = " and ".join(name for name in ("input", "grader") if getattr(found, name) != getattr(planned, name))
+        raise ValueError(f"the plan's copy of task {task_id} was changed after planning ({changed} digest)")
+    return task
+
+
+def _plan_digest(out: Path) -> str | None:
+    path = out / EXPERIMENT_FILE
+    return file_sha256(path) if path.is_file() and not path.is_symlink() else None
+
+
+def _links_below(directory: Path) -> list[str]:
+    """Symbolic links at or below ``directory``, without following any."""
+    if directory.is_symlink():
+        return [directory.name]
+    found = []
+    for root, folders, files in os.walk(directory, followlinks=False):
+        found += [(Path(root) / name).relative_to(directory.parent).as_posix() for name in [*folders, *files] if (Path(root) / name).is_symlink()]
+    return sorted(found)
+
+
+def seal_trial(out: Path, directory: Path) -> EvidenceSeal:
+    """Write ``seal.json`` for the trial in ``directory``. Call it last.
+
+    ``run`` calls it once per trial, whatever the trial's status, after
+    everything else that writes into the directory, redaction included. The
+    place of the trial is read from the directory's path and the execution from
+    the plan in ``out``, so the seal says where the evidence was made and not
+    what a record in it claims.
+    """
+    out, directory = Path(out), Path(directory)
+    experiment = read_experiment(out)
+    plan_digest = _plan_digest(out)
+    if experiment is None or plan_digest is None:
+        raise ValueError(f"{out} has no plan; a trial is sealed against the plan of its run")
+    task_id, arm, rep = directory.parent.parent.name, directory.parent.name, repetition_of(directory.name)
+    if rep is None or directory != trial_dir(out, task_id, arm, rep):
+        raise ValueError(f"{directory} is not a trial directory of {out}")
+    seal = EvidenceSeal(
+        execution_id=experiment.execution_id,
+        experiment_sha256=plan_digest,
+        task_id=task_id,
+        arm=arm,
+        rep=rep,
+        files={name: file_sha256(directory / name) for name in SEALED_FILES if (directory / name).is_file()},
+    )
+    write_json(directory / SEAL_FILE, seal)
+    return seal
+
+
+def verify_seal(out: Path, directory: Path, experiment: ExperimentRecord | None) -> str | None:
+    """Why the evidence in ``directory`` is not what ``run`` sealed, or ``None`` when it is.
+
+    ``grade`` calls it before it reads anything else of a trial, and does not
+    grade a trial that gets a reason. With a plan every trial needs a seal of
+    that plan. Without a plan (``experiment`` is ``None``) only evidence that
+    was never sealed passes: a seal names a plan, and a sealed trial whose plan
+    is gone can no longer be checked.
+    """
+    out, directory = Path(out), Path(directory)
+    path = directory / SEAL_FILE
+    if experiment is None:
+        return f"{SEAL_FILE} names a plan and {out.name}/{EXPERIMENT_FILE} is missing" if path.exists() or path.is_symlink() else None
+    if directory.is_symlink():
+        return "the trial directory is a symbolic link"
+    if path.is_symlink() or not path.is_file():
+        return f"{SEAL_FILE} is missing"
+    try:
+        seal = EvidenceSeal.model_validate(read_json(path))
+    except (OSError, ValueError, RecursionError) as error:
+        return f"{SEAL_FILE} cannot be read: {type(error).__name__}"
+    if seal.execution_id != experiment.execution_id:
+        return f"sealed by execution {seal.execution_id[:12]}, and the plan is execution {experiment.execution_id[:12]}"
+    if seal.experiment_sha256 != _plan_digest(out):
+        return f"{EXPERIMENT_FILE} was changed after the trial was sealed"
+    here = (directory.parent.parent.name, directory.parent.name, repetition_of(directory.name))
+    if (seal.task_id, seal.arm, seal.rep) != here:
+        return f"sealed as {seal.task_id}/{seal.arm}/{seal.rep}, and lies in {here[0]}/{here[1]}/{directory.name}"
+    present = {name for name in SEALED_FILES if (directory / name).exists() or (directory / name).is_symlink()}
+    linked = sorted(name for name in present if (directory / name).is_symlink())
+    if linked:
+        return f"a symbolic link stands in for {', '.join(linked)}"
+    for name in SEALED_FILES:
+        if name in seal.files and name not in present:
+            return f"{name} was sealed and is missing"
+        if name in present and name not in seal.files:
+            return f"{name} was added after the trial was sealed"
+        if name in present and (not (directory / name).is_file() or file_sha256(directory / name) != seal.files[name]):
+            return f"{name} was changed after the trial was sealed"
+    links = _links_below(directory / USER_DATA_DIR)
+    if links:
+        return f"{USER_DATA_DIR} holds a symbolic link ({', '.join(links[:3])}); a grader reads only files inside the trial directory"
+    return None
+
+
+def seal_digest(directory: Path) -> str | None:
+    """SHA-256 of the trial's ``seal.json``, or ``None`` when it has none.
+
+    ``grade`` records it in the grade. ``report`` computes it again: a row whose
+    value is not the seal that is there now grades evidence that has gone.
+    """
+    path = Path(directory) / SEAL_FILE
+    return file_sha256(path) if path.is_file() and not path.is_symlink() else None
 
 
 class TrialBundle:
