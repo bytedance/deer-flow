@@ -1526,6 +1526,18 @@ class TestMakeRunEventStoreExtensions:
         with pytest.raises(TypeError, match="custom"):
             make_run_event_store(RunEventsConfig(backend="custom"), extensions=snapshot)
 
+    def test_factory_failure_names_the_extension(self):
+        from deerflow.config.run_events_config import RunEventsConfig
+        from deerflow.runtime.events.store import make_run_event_store
+
+        def factory(cfg):
+            raise ConnectionError("node unreachable")
+
+        snapshot = _snapshot_with_store("custom", factory, source="custom_ext:install")
+        with pytest.raises(RuntimeError, match=r"run_events\.backend 'custom' factory from extension custom_ext:install failed: node unreachable") as exc_info:
+            make_run_event_store(RunEventsConfig(backend="custom"), extensions=snapshot)
+        assert isinstance(exc_info.value.__cause__, ConnectionError)
+
     def test_two_snapshots_resolve_independently(self):
         from deerflow.config.run_events_config import RunEventsConfig
         from deerflow.extensions import EMPTY_EXTENSIONS

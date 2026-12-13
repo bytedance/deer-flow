@@ -178,10 +178,13 @@ class ExtensionRegistry(ExtensionRegistryContract):
         return True
 
     def run_event_store(self, name: str, factory: RunEventStoreFactory) -> bool:
+        # A rejected name raises so the extension fails to load with a diagnostic:
+        # dropping it silently would surface later as "no loaded extension provides it".
         if not isinstance(name, str) or not re.fullmatch(RUN_EVENTS_BACKEND_PATTERN, name) or name in BUILTIN_RUN_EVENT_BACKENDS:
-            return False
-        if any(existing == name for _, (existing, _) in self._run_event_stores):
-            return False
+            raise ValueError(f"Invalid or reserved run-event store name: {name!r}")
+        for source, (existing, _) in self._run_event_stores:
+            if existing == name:
+                raise ValueError(f"Duplicate run-event store name {name!r}: already registered by extension {source}")
         self._run_event_stores.append((self._source(), (name, factory)))
         return True
 

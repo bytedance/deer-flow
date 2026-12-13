@@ -307,7 +307,9 @@ class ExtensionRegistry(Protocol):
         """Register a run-event store backend selectable as ``run_events.backend: <name>``.
 
         ``factory`` receives a read-only snapshot of the ``run_events`` config and
-        returns a store. False means the host does not support this contribution.
+        returns a store. False means the host does not support this contribution;
+        a host that does raises ``ValueError`` for a name that is malformed,
+        reserved for a built-in, or already registered.
         """
         return False
 

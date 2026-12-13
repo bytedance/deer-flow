@@ -203,23 +203,23 @@ def test_run_event_store_registration_collected():
 @pytest.mark.parametrize("name", ["memory", "db", "jsonl"])
 def test_run_event_store_rejects_builtin_name(name):
     registry = ExtensionRegistry()
-    with registry.attributed_to("ext-a"):
-        assert registry.run_event_store(name, _factory) is False
+    with registry.attributed_to("ext-a"), pytest.raises(ValueError, match="Invalid or reserved"):
+        registry.run_event_store(name, _factory)
     assert registry.build().run_event_store_factories == ()
 
 
-def test_run_event_store_rejects_duplicate_name():
+def test_run_event_store_duplicate_name_raises_naming_the_first_registrant():
     registry = ExtensionRegistry()
     with registry.attributed_to("ext-a"):
         assert registry.run_event_store("custom", _factory) is True
-    with registry.attributed_to("ext-b"):
-        assert registry.run_event_store("custom", _factory) is False
-    assert len(registry.build().run_event_store_factories) == 1
+    with registry.attributed_to("ext-b"), pytest.raises(ValueError, match="Duplicate run-event store name 'custom'.*ext-a"):
+        registry.run_event_store("custom", _factory)
+    assert registry.build().run_event_store_factories == (("ext-a", ("custom", _factory)),)
 
 
 @pytest.mark.parametrize("name", ["", "Custom", "1abc", "_a", "a b", "a" * 65, None, 5])
 def test_run_event_store_rejects_bad_name(name):
     registry = ExtensionRegistry()
-    with registry.attributed_to("ext-a"):
-        assert registry.run_event_store(name, _factory) is False
+    with registry.attributed_to("ext-a"), pytest.raises(ValueError, match="Invalid or reserved"):
+        registry.run_event_store(name, _factory)
     assert registry.build().run_event_store_factories == ()

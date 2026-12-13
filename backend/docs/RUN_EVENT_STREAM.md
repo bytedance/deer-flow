@@ -183,8 +183,10 @@ backend. `producer_fencing: strict` still requires `db`.
 
 For maintainers: the registry only collects factories. `make_run_event_store`
 resolves against the extension snapshot it is passed, never a process-global
-one. `run_event_store()` returns `False` for a built-in name, a duplicate, a
-name that fails the syntax check, or a host without support. The built-in names
+one. `run_event_store()` raises `ValueError` for a built-in name, a duplicate
+or a name that fails the syntax check, so the registering extension fails to
+load with a diagnostic; `False` is reserved for a host without support. A
+factory that raises stops startup with an error naming its extension. The built-in names
 and the name pattern live only in `deerflow/constants.py`
 (`BUILTIN_RUN_EVENT_BACKENDS`, `RUN_EVENTS_BACKEND_PATTERN`).
 

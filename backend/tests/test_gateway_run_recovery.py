@@ -476,6 +476,27 @@ async def test_startup_fails_for_unknown_backend(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_startup_names_the_extension_whose_store_factory_raised(monkeypatch):
+    from deerflow.extensions.registry import ExtensionRegistry
+
+    def factory(_config):
+        raise ConnectionError("node unreachable")
+
+    _patch_startup_to_event_store(monkeypatch)
+    registry = ExtensionRegistry()
+    with registry.attributed_to("custom_ext:install"):
+        registry.run_event_store("custom", factory)
+    app = FastAPI()
+    app.state.extensions = registry.build()
+    app.state.extension_diagnostics = []
+
+    with pytest.raises(RuntimeError, match="Gateway startup stopped: .*custom_ext:install failed: node unreachable"):
+        async with gateway_deps.langgraph_runtime(app, _startup_config("custom")):
+            pytest.fail("startup must not serve when the store factory failed")
+    assert not hasattr(app.state, "run_event_store")
+
+
+@pytest.mark.anyio
 async def test_startup_fails_when_optional_provider_plugin_failed(monkeypatch):
     from deerflow.extensions import load_extensions
     from deerflow.extensions.loader import ExtensionSpec

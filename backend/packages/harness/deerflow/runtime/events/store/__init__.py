@@ -59,7 +59,11 @@ def _make_extension_store(config, extensions: LoadedExtensions | None) -> RunEve
     factories = extensions.run_event_store_factories
     for source, (name, factory) in factories:
         if name == backend:
-            store = factory(_read_only_snapshot(config))
+            snapshot = _read_only_snapshot(config)
+            try:
+                store = factory(snapshot)
+            except Exception as exc:
+                raise RuntimeError(f"run_events.backend {backend!r} factory from extension {source} failed: {exc}") from exc
             if not isinstance(store, RunEventStore):
                 raise TypeError(f"run_events.backend {backend!r} factory from extension {source} returned {type(store).__name__}, not a RunEventStore")
             return store

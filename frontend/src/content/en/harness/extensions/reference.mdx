@@ -48,7 +48,7 @@ A `runtime_checkable` Protocol: the write-only surface passed to `install()`. Ev
 | `service(service: ExtensionService)`                       | `None`  | A Gateway-lifetime service                                                               |
 | `routers(routers: Sequence[Any])`                          | `None`  | FastAPI routers, built during `install()`                                                |
 | `plugin(contribution: PluginContribution)`                 | `bool`  | A full-stack plugin. `True` when accepted, `False` on a host without plugin support. Experimental |
-| `run_event_store(name: str, factory: RunEventStoreFactory)` | `bool` | A named run-event store backend. `True` when accepted; `False` for a built-in name (`memory`, `db`, `jsonl`), a name already registered, a name that fails the syntax check, or a host without support. See [Run-event stores](#run-event-stores) |
+| `run_event_store(name: str, factory: RunEventStoreFactory)` | `bool` | A named run-event store backend. `True` when accepted, `False` on a host without support. Raises `ValueError` for a built-in name (`memory`, `db`, `jsonl`), a name already registered, or a name that fails the syntax check, so the extension fails to load with a diagnostic. See [Run-event stores](#run-event-stores) |
 
 ## Middleware
 
@@ -311,7 +311,7 @@ Frozen dataclass passed to `start()`.
 
 ### `RunEventStoreFactory`
 
-`Callable[[Any], Any]`. Receives a read-only snapshot of the Gateway's `run_events` config and returns the store. The snapshot is a detached copy, so assigning to a field raises and nothing the factory does changes the settings the Gateway runs with. The host checks the result is a `RunEventStore` and stops startup with a `TypeError` otherwise.
+`Callable[[Any], Any]`. Receives a read-only snapshot of the Gateway's `run_events` config and returns the store. The snapshot is a detached copy, so assigning to a field raises and nothing the factory does changes the settings the Gateway runs with. The host checks the result is a `RunEventStore` and stops startup with a `TypeError` otherwise. An exception the factory raises also stops startup, re-raised as a `RuntimeError` that names the backend and the extension.
 
 An operator selects the store by setting `run_events.backend` to its registered name. Config load checks only the name's syntax, `^[a-z][a-z0-9_-]{0,63}$`, because extensions load after config. At startup the Gateway resolves the name against its own loaded extensions. When no loaded extension provides it, for example because an optional plugin failed to load, startup stops with a message naming the backend, the extension-provided backends and the extensions that failed to load. It never falls back to another backend, since run events are persistent state. `producer_fencing: strict` still requires the built-in `db` backend.
 
@@ -564,5 +564,6 @@ The host's contract version as a dotted string, such as `"0.2.10"`. Always equal
 | 0.2.8 | [#6920](https://github.com/bytedance/deer-flow/pull/6920), [#5645](https://github.com/bytedance/deer-flow/pull/5645), [#7075](https://github.com/bytedance/deer-flow/pull/7075) | `AgentRuns.configuration_evidence()`, `read_artifact()`, `configuration_revision()`, and `ActionContext.interaction` (#6920). Completed-run evidence and host-owned updates of existing custom skills: `ExtensionRuntimeDeps.completed_run_evidence` and `skill_mutations`, with `CompletedRunEvidenceReader`, `CompletedRunSnapshot`, `CompletedRunEvent`, `CompletedRunEventPage`, `EvidenceLimits`, `SkillMutationService`, `MutationCapabilities`, `Proposal`, `ProposalBundle`, `BundleFile`, `Operation`, `AssessmentRef`, `AssetRevision`, `HostCheckResult`, `SkillRevisionView`, and the shared `HostCapabilityError` (#5645). The `durable` argument of `configuration_revision()` (#7075) |
 | 0.2.9 | [#7138](https://github.com/bytedance/deer-flow/pull/7138) | `ExecutionFence`, and the `execution_fence` argument of `AgentRuns.start()` and `cancel()` |
 | 0.2.10 | [#7729](https://github.com/bytedance/deer-flow/pull/7729), [#7831](https://github.com/bytedance/deer-flow/pull/7831) | `AgentRuns.send_input()`, `list_inputs()`, `authorize_control()`, `dispatch_input()` (#7729). `CompactionEvent.task_id`, `run_id`, `thread_id`; compaction observers receive the live task store, and every task store carries its `TaskInfo` (#7831) |
+| 0.2.14 | [#9178](https://github.com/bytedance/deer-flow/pull/9178) | `run_event_store` registration with `RunEventStoreFactory` |
 
 No release has removed a public name.
