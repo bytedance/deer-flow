@@ -9,12 +9,15 @@ import copy
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from deerflow.runtime.runs.schemas import PENDING_INPUT_RUN, LatestRunStatus
 from deerflow.runtime.runs.store.base import (
+    SETTLED_TOKEN_RUN_STATUSES,
     LeaseRenewal,
     RunIdempotencyConflict,
     RunStore,
     StatusFinalization,
     canonical_run_created_at,
+    execution_created_at,
     run_is_before_cursor,
     run_sort_key,
 )
@@ -48,6 +51,25 @@ class MemoryRunStore(RunStore):
             rows = await self.list_by_thread(thread_id, user_id=user_id, limit=len(self._runs_by_thread.get(thread_id, {})))
         with_inputs = [row for row in rows if (row.get("run_inputs") or {}).get("items")]
         return copy.deepcopy(with_inputs[:limit])
+
+    async def latest_statuses(self, thread_ids: list[str], *, user_id: str) -> dict[str, LatestRunStatus]:
+        result = {}
+        for thread_id in thread_ids:
+            rows = (self._runs[run_id] for run_id in self._runs_by_thread.get(thread_id, ()))
+            latest = max(
+                (row for row in rows if row.get("user_id") == user_id and row.get("operation_kind", "run") == "run"),
+                key=lambda row: run_sort_key(row.get("created_at"), row["run_id"]),
+                default=None,
+            )
+            if latest is not None:
+                result[thread_id] = LatestRunStatus(
+                    latest["status"],
+                    latest.get("stop_reason"),
+                    (latest.get("metadata") or {}).get(PENDING_INPUT_RUN) == latest["run_id"],
+                    execution_created_at(latest.get("created_at")),
+                    run_id=latest["run_id"],
+                )
+        return result
 
     async def active_input_run(self, thread_id, *, user_id=None):
         for run_id in reversed(self._runs_by_thread.get(thread_id, {})):
@@ -397,7 +419,7 @@ class MemoryRunStore(RunStore):
         return results
 
     async def aggregate_tokens_by_thread(self, thread_id: str, *, include_active: bool = False, user_id: str | None = None) -> dict[str, Any]:
-        statuses = ("success", "error", "running") if include_active else ("success", "error")
+        statuses = (*SETTLED_TOKEN_RUN_STATUSES, "running") if include_active else SETTLED_TOKEN_RUN_STATUSES
         # Use the thread index for an O(runs-in-thread) lookup instead of
         # scanning every run in the process (mirrors ``list_by_thread``).
         run_ids = self._runs_by_thread.get(thread_id) or ()

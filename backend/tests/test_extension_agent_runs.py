@@ -1459,16 +1459,17 @@ async def test_coordinator_recovers_its_decision_and_runs_dependent_workers(work
     body = {"request_id": "plan", "coordinator": True, "objective": "Research and write a report", "run": settings}
     first = (await client.post(url, json=body)).raise_for_status().json()
     task_id = first["task"]["id"]
-    planner_driver = state.coordination_workers._drivers.get((owner, task_id))
     planner_run = first["execution"]["run_id"]
     assert first["task"]["run_settings"] == body["run"]
     assert (await client.post(url, json=body)).raise_for_status().json()["execution"]["run_id"] == planner_run
     assert (await client.post(url, json={**body, "coordinator": False})).status_code == 409
     assert (await client.post(url, json={**body, "run": {"recursion_limit": 401}})).status_code == 409
-    assert (await runs.wait(thread_id=first["assignment"]["thread_id"], run_id=planner_run, timeout=8)).status == "success"
-    # The run can finish before the driver releases its SQLite write transaction.
-    if planner_driver is not None:
-        await asyncio.wait_for(asyncio.shield(planner_driver), 8)
+    async with asyncio.timeout(8):
+        if (driver := state.coordination_workers._drivers.get((owner, task_id))) is not None:
+            # Shield the driver so the outer timeout cannot cancel its SQLite
+            # query mid-transaction and leave the writer lock held.
+            await asyncio.shield(driver)
+        assert (await runs.get(thread_id=first["assignment"]["thread_id"], run_id=planner_run)).status == "success"
     planned = (await client.get(f"{url}/{task_id}")).raise_for_status().json()
     research = next(child for child in planned["children"] if child["objective"] == "wait")
     report = next(child for child in planned["children"] if child["id"] != research["id"])
@@ -1476,16 +1477,18 @@ async def test_coordinator_recovers_its_decision_and_runs_dependent_workers(work
     assert report["status"] == research["status"] == "queued"
     assert report["run_settings"] == research["run_settings"] == settings
 
-    # Keep a read transaction open while recovery admits the first worker.
-    async with state.coordination_workers.repo._sessions() as reader:
-        await reader.execute(text("BEGIN"))
-        assert await reader.scalar(text("SELECT id FROM coord_tasks WHERE id = :task_id"), {"task_id": task_id}) == task_id
-        await _restart_coordination(state)
-        state.coordination_workers.start_recovery()
-        await asyncio.wait_for(entered.wait(), 8)
-    waiting = (await client.get(f"{url}/{report['id']}")).raise_for_status().json()
-    assert waiting["execution"] is None
-    state.release_worker.set()
+    try:
+        # Keep a read transaction open while recovery admits the first worker.
+        async with state.coordination_workers.repo._sessions() as reader:
+            await reader.execute(text("BEGIN"))
+            assert await reader.scalar(text("SELECT id FROM coord_tasks WHERE id = :task_id"), {"task_id": task_id}) == task_id
+            await _restart_coordination(state)
+            state.coordination_workers.start_recovery()
+            await asyncio.wait_for(entered.wait(), 8)
+        waiting = (await client.get(f"{url}/{report['id']}")).raise_for_status().json()
+        assert waiting["execution"] is None
+    finally:
+        state.release_worker.set()
     final = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
     assert {child["id"] for child in final["children"] if child["status"] == "succeeded"} == {research["id"], report["id"]}
     assert final["execution"]["run_id"] == planner_run

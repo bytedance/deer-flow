@@ -104,6 +104,10 @@ def _is_context_overflow(exc: BaseException, *, status: int | None, code: Any) -
     return status in {400, 413, 422}
 
 
+def _is_output_cap(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 # Per-exception retry budget overrides.
 #
 # Some transient errors are retriable in principle but expensive to retry at
@@ -446,6 +450,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             "empty_response_retry_limit": 1,
             "empty_response_retry_scope": "run",
             "error_classification": "structured_evidence_v1",
+            "overflow_retry_budget": "provider_scaled_v1",
         }
 
     def _max_attempts_for(self, exc: BaseException, reason: str = "transient") -> int:
@@ -860,12 +865,20 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         if isinstance(settings, dict):
             for key in ("max_tokens", "max_output_tokens"):
                 value = settings.get(key)
-                if isinstance(value, int) and value > 0:
+                if _is_output_cap(value):
                     return value
-        profile = getattr(getattr(request, "model", None), "profile", None)
+        model = getattr(request, "model", None)
+        # The model entry's max_tokens from config.yaml is a constructor field of
+        # the chat model (ChatOpenAI/ChatAnthropic ``max_tokens``, Gemini
+        # ``max_output_tokens``, Ollama ``num_predict``), not a request setting.
+        for attr in ("max_tokens", "max_completion_tokens", "max_output_tokens", "num_predict"):
+            value = getattr(model, attr, None)
+            if _is_output_cap(value):
+                return value
+        profile = getattr(model, "profile", None)
         if isinstance(profile, dict):
             value = profile.get("max_output_tokens")
-            if isinstance(value, int) and value > 0:
+            if _is_output_cap(value):
                 return value
         return None
 

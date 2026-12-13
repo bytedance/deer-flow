@@ -19,15 +19,15 @@ dev:
 gateway:
 	PYTHONPATH=. PYTHONIOENCODING=utf-8 PYTHONUTF8=1 uv run --locked uvicorn app.gateway.app:app --host 127.0.0.1 --port 8001
 
-# Run all six duration-balanced shards locally (matching CI); wait for every shard on failure.
-TEST_JOBS ?= 6
-TEST_SHARD_TARGETS := test-shard-1 test-shard-2 test-shard-3 test-shard-4 test-shard-5 test-shard-6
+# Run the same duration-balanced shards as CI and wait for every shard on failure.
+TEST_SHARD_TARGETS := $(addprefix test-shard-,1 2 3 4 5 6 7 8)
+TEST_JOBS ?= $(words $(TEST_SHARD_TARGETS))
 .PHONY: test test-shard test-bundled-extensions test-benchmark $(TEST_SHARD_TARGETS)
 test:
 	$(MAKE) --no-print-directory -k -j$(TEST_JOBS) $(TEST_SHARD_TARGETS)
 
 $(TEST_SHARD_TARGETS):
-	$(MAKE) --no-print-directory test-shard SPLITS=6 GROUP=$(patsubst test-shard-%,%,$@)
+	$(MAKE) --no-print-directory test-shard SPLITS=$(words $(TEST_SHARD_TARGETS)) GROUP=$(patsubst test-shard-%,%,$@)
 
 test-live:
 	DEER_FLOW_RUN_LIVE_TESTS=1 PYTHONPATH=. PYTHONIOENCODING=utf-8 PYTHONUTF8=1 uv run pytest -m live tests/ -v -s
@@ -41,15 +41,24 @@ test-blocking-io:
 # read from .test_durations. Shards only READ that file (no --store-durations),
 # so concurrent CI jobs cannot race writes on it. Refresh it with
 # `make test-shard-durations` after a meaningful change to the test set.
-# `make test-shard SPLITS=6 GROUP=2` runs shard 2 of 6; a bare `make test-shard`
-# runs the whole offline suite as a single split; `make test` runs all six shards.
+# `make test-shard SPLITS=8 GROUP=2` runs shard 2 of 8; a bare `make test-shard`
+# runs the whole offline suite as a single split; `make test` runs all shards.
 SPLITS ?= 1
 GROUP ?= 1
 DURATIONS_FILE ?= .test_durations
+TEST_SPLIT ?= cases
+ifeq ($(TEST_SPLIT),files)
+SHARD_ARGS = -p scripts.pytest_file_shards --file-shard $(GROUP) $(SPLITS)
+else ifeq ($(TEST_SPLIT),cases)
+SHARD_ARGS = --splits $(SPLITS) --group $(GROUP) --splitting-algorithm least_duration
+else
+SHARD_ARGS = $(error TEST_SPLIT must be cases or files)
+endif
+
 test-shard:
 	@test -f "$(DURATIONS_FILE)" || \
 		(echo "error: $(DURATIONS_FILE) is missing; run 'make test-shard-durations' to regenerate the duration baseline" >&2; exit 1)
-	PYTHONPATH=. PYTHONIOENCODING=utf-8 PYTHONUTF8=1 uv run pytest -m "not live and not bundled_extension and not benchmark" --ignore=tests/blocking_io --splits $(SPLITS) --group $(GROUP) --splitting-algorithm least_duration --durations-path=$(DURATIONS_FILE) tests/ -q
+	PYTHONPATH=. PYTHONIOENCODING=utf-8 PYTHONUTF8=1 uv run pytest -m "not live and not bundled_extension and not benchmark" --ignore=tests/blocking_io $(SHARD_ARGS) --durations-path=$(DURATIONS_FILE) tests/ -q
 
 # Regenerate .test_durations from the offline core suite (non-live,
 # non-blocking-I/O, non-bundled-extension, non-benchmark) so duration-aware

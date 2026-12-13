@@ -1,5 +1,18 @@
 # Skills & Tools
 
+The chat Steps panel also accepts saved tool-call lists and argument objects
+encoded as complete JSON strings. Each valid named call remains one step, and
+its ID links it to the corresponding result. Malformed JSON lists, non-list
+values, and entries without a valid tool name are hidden from Steps. An ID
+on a hidden call still counts when checking whether a result or shared
+artifact receipt is ambiguous. Only an absent call list or a list that decodes
+to an empty array allows assistant text to end a turn or replace an artifact.
+This keeps intermediate text with its tool result on reconnect and prevents
+Branch and Edit from appearing on an interrupted step. If a named call's
+arguments are missing or cannot be read as a JSON object, its step uses the
+normal fallback label and empty arguments while retaining the result. This
+compatibility handling is for display; it does not repair or execute calls.
+
 **Runtime tool approvals.** HITL approval is **disabled by default**. When it is
 disabled, tool calls can execute without runtime human review, and the Gateway
 logs a warning at startup. Enable `hitl_approval.enabled` to offer Ask and Auto
@@ -45,7 +58,8 @@ General preferences remain in Settings.
 Failed skill requests retain their HTTP error status and a readable fallback
 when the server returns an unusable error body.
 
-The **ppt-generation** skill applies photo EXIF orientation before fitting and
+The **ppt-generation** skill accepts UTF-8 presentation plans with or without a
+byte order mark (BOM). It applies photo EXIF orientation before fitting and
 embedding slide images, so rotated or mirrored photos retain their displayed
 orientation.
 
@@ -68,6 +82,10 @@ convert it, for example by saving it as "CSV UTF-8" in Excel.
 The `.xlsx` reader continues to use the spatial extension. Legacy workbooks that
 cannot be opened are reported and skipped while other input files continue;
 analysis fails if no tables can be loaded.
+
+The data-analysis console preview displays carriage returns and line feeds in
+column names and values as `\r` and `\n` so each result row fits on one line.
+Export to CSV or JSON to preserve the original line breaks.
 
 Administrators can see **Could not load** warnings in Capability Center > Skills
 when their own custom skill's `SKILL.md` contains invalid YAML. Warnings show the
