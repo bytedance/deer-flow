@@ -32,6 +32,7 @@ def load_script(name, skill_root=SKILL_ROOT):
         ("'Write the user''s report'", "Write the user's report"),
         ("Research papers # maintainer note", "Research papers"),
         ("|-\n  First line\n  Second line", "First line\nSecond line"),
+        ("|-\n  Prepare a report.\n  ---\n  Only for invoices.", "Prepare a report.\n---\nOnly for invoices."),
         (">-\n  First paragraph\n\n  Second paragraph", "First paragraph\nSecond paragraph"),
         ("|2-\n  Keep this line\n  And this one", "Keep this line\nAnd this one"),
         ("Plain description", "Plain description"),
