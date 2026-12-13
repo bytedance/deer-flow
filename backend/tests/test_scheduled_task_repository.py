@@ -1287,10 +1287,25 @@ async def test_active_run_status_for_reports_running_recurring_tasks_in_one_quer
 
     sf, tasks, _runs = await _sql_repos(tmp_path)
     try:
-        for task_id in ("task-running", "task-queued", "task-idle"):
+        for task_id in ("task-running", "task-queued", "task-idle", "new", "interrupted", "failed-before-launch", "goal-unchecked", "goal-unmet"):
             await create_task(tasks, task_id)
+        await create_task(tasks, "foreign", user_id="another")
+        # The newest sequence wins even if the earlier row has a later timestamp.
+        earlier = occurrence("early", "task-idle", seq=1, status="unmet", error="evaluator_failed")
+        earlier.created_at += timedelta(days=1)
         async with sf() as session:
-            session.add_all([occurrence("r", "task-running", seq=1, status="running"), occurrence("q", "task-queued", seq=1, status="queued", accounted=False), occurrence("i", "task-idle", seq=1)])
+            session.add_all(
+                [
+                    occurrence("r", "task-running", seq=1, status="running"),
+                    occurrence("q", "task-queued", seq=1, status="queued", accounted=False),
+                    earlier,
+                    occurrence("i", "task-idle", seq=2),
+                    occurrence("stop", "interrupted", seq=1, status="interrupted"),
+                    occurrence("rejected", "failed-before-launch", seq=1, status="failed", accounted=False),
+                    occurrence("unchecked", "goal-unchecked", seq=1, status="unmet", error="evaluator_failed"),
+                    occurrence("unmet", "goal-unmet", seq=1, status="unmet", error="no_progress_detected"),
+                ]
+            )
             await session.commit()
         # A recurring task's own status stays "enabled" while its occurrence runs.
         assert (await tasks.get("task-running", user_id="user-1"))["status"] == "enabled"
@@ -1300,10 +1315,35 @@ async def test_active_run_status_for_reports_running_recurring_tasks_in_one_quer
         event.listen(sync_engine, "before_cursor_execute", listener)
         try:
             result = await tasks.active_run_status_for(["task-running", "task-queued", "task-idle"])
+            assert result == {"task-running": "running", "task-queued": "queued"}
+            assert len([statement for statement in statements if "scheduled_task_runs" in statement]) == 1
+            statements.clear()
+            listed = await tasks.list_by_user("user-1")
         finally:
             event.remove(sync_engine, "before_cursor_execute", listener)
-        assert result == {"task-running": "running", "task-queued": "queued"}
-        assert len([statement for statement in statements if "scheduled_task_runs" in statement]) == 1
+        # The list includes the latest occurrence, even when launch failed.
+        by_id = {row["id"]: row for row in listed}
+        assert {task_id: row["latest_occurrence_status"] for task_id, row in by_id.items()} == {
+            "task-running": "running",
+            "task-queued": "queued",
+            "task-idle": "success",
+            "new": None,
+            "interrupted": "interrupted",
+            "failed-before-launch": "failed",
+            "goal-unchecked": "unmet",
+            "goal-unmet": "unmet",
+        }
+        assert [row["id"] for row in listed if row["latest_occurrence_goal_check_failed"]] == ["goal-unchecked"]
+        assert len(statements) == 1
+        assert by_id["task-idle"]["latest_occurrence_created_at"] == "2026-10-01T01:02:00+00:00"
+        assert by_id["new"]["latest_occurrence_created_at"] is None
+        assert by_id["failed-before-launch"]["latest_occurrence_created_at"] == "2026-10-01T01:01:00+00:00"
+
+        await tasks.update("task-idle", user_id="user-1", updates={"title": "Renamed task"})
+        renamed = next(row for row in await tasks.list_by_user("user-1") if row["id"] == "task-idle")
+        assert renamed["title"] == "Renamed task"
+        assert renamed["latest_occurrence_status"] == "success"
+        assert renamed["latest_occurrence_created_at"] == by_id["task-idle"]["latest_occurrence_created_at"]
     finally:
         await close_engine()
 

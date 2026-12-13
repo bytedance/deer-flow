@@ -128,6 +128,8 @@ def plan_launch(
     args = parser.parse_args(_strip_chat(argv))
     positional = " ".join(args.message).strip() or None
     resume = args.resume
+    if resume is not None and not resume.strip():
+        parser.error("--resume requires a non-blank thread id or title")
     continue_recent = bool(args.continue_recent)
     headless_requested = args.print is not _UNSET or args.json is not _UNSET or args.cli
     if args.recursion_limit is not None and not headless_requested:

@@ -15,5 +15,10 @@
   },
   "devDependencies": {
     "esbuild": "0.25.12"
+  },
+  "overrides": {
+    "exceljs": {
+      "unzipper": "0.12.5"
+    }
   }
 }

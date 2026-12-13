@@ -22,7 +22,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 _AIO_DEFAULT_MAX_SHELL_SESSIONS = 10
 _APPLE_GENERATION_LABEL = "deerflow.generation"
+_START_TOKEN_LABEL = "deerflow.start_token"
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,18 @@ class _RestrictedProxyState:
     """Track this call's proxy boundary, also identifying its cleanup entry."""
 
     proxy_may_exist: bool = False
+
+
+@dataclass(eq=False)
+class _UncertainStart:
+    """Identify an open-mode port whose container start outcome is unknown.
+
+    ``start_token`` is also written to the container as a label, so a later
+    attempt can prove a leftover came from this exact start rather than from
+    an older or newer generation of the same sandbox.
+    """
+
+    start_token: str = field(default_factory=lambda: secrets.token_hex(16))
 
 
 @dataclass(frozen=True)
@@ -342,14 +355,18 @@ def _docker_bridge_gateway_ip() -> str | None:
     return candidate
 
 
-_DOCKER_SERVER_IS_DESKTOP: bool | None = None
+_DOCKER_SERVER_OS_UNSET = object()
+_DOCKER_SERVER_OS: object = _DOCKER_SERVER_OS_UNSET
 
 
-def _docker_server_is_desktop() -> bool:
-    """Detect Desktop from the daemon, including a Linux DooD Gateway."""
-    global _DOCKER_SERVER_IS_DESKTOP
-    if _DOCKER_SERVER_IS_DESKTOP is not None:
-        return _DOCKER_SERVER_IS_DESKTOP
+def _docker_server_operating_system() -> str | None:
+    """Query and cache the Docker daemon's OperatingSystem string.
+
+    Transient probe failures are not cached so subsequent calls can retry.
+    """
+    global _DOCKER_SERVER_OS
+    if _DOCKER_SERVER_OS is not _DOCKER_SERVER_OS_UNSET:
+        return _DOCKER_SERVER_OS if isinstance(_DOCKER_SERVER_OS, str) else None
     try:
         result = subprocess.run(
             ["docker", "info", "--format", "{{json .OperatingSystem}}"],
@@ -361,26 +378,41 @@ def _docker_server_is_desktop() -> bool:
         )
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
         logger.warning("Could not identify the Docker server platform; assuming non-Desktop: %s", exc)
-        return False
+        return None
     if result.returncode != 0:
         logger.warning("Could not identify the Docker server platform; assuming non-Desktop: %s", (result.stderr or "").strip())
-        return False
+        return None
     raw = (result.stdout or "").strip()
     try:
         operating_system = json.loads(raw)
     except json.JSONDecodeError:
         operating_system = raw
-    is_desktop = isinstance(operating_system, str) and "docker desktop" in operating_system.lower()
-    _DOCKER_SERVER_IS_DESKTOP = is_desktop
-    return is_desktop
+    normalized = operating_system if isinstance(operating_system, str) else None
+    _DOCKER_SERVER_OS = normalized
+    return normalized
+
+
+def _docker_server_is_desktop() -> bool:
+    """Detect Desktop from the daemon, including a Linux DooD Gateway."""
+    operating_system = _docker_server_operating_system()
+    return isinstance(operating_system, str) and "docker desktop" in operating_system.lower()
+
+
+def _docker_server_uses_loopback_bind() -> bool:
+    """Detect Docker daemons (Docker Desktop, OrbStack) that forward host.docker.internal to host loopback."""
+    if _docker_server_is_desktop():
+        return True
+    operating_system = _docker_server_operating_system()
+    return isinstance(operating_system, str) and "orbstack" in operating_system.lower()
 
 
 def _clear_docker_desktop_cache() -> None:
-    global _DOCKER_SERVER_IS_DESKTOP
-    _DOCKER_SERVER_IS_DESKTOP = None
+    global _DOCKER_SERVER_OS
+    _DOCKER_SERVER_OS = _DOCKER_SERVER_OS_UNSET
 
 
 _docker_server_is_desktop.cache_clear = _clear_docker_desktop_cache  # type: ignore[attr-defined]
+_docker_server_uses_loopback_bind.cache_clear = _clear_docker_desktop_cache  # type: ignore[attr-defined]
 
 
 def _resolve_docker_bind_host(sandbox_host: str | None = None, bind_host: str | None = None) -> str:
@@ -398,10 +430,10 @@ def _resolve_docker_bind_host(sandbox_host: str | None = None, bind_host: str | 
     follows the daemon's ``host-gateway-ip`` mapping (customizable, possibly
     IPv6), so resolving it yields exactly where the gateway will connect —
     the published port and the advertised sandbox URL always match. On
-    Docker Desktop, resolving ``host.docker.internal`` yields an internal VM
-    gateway address that the host OS cannot bind, so Desktop daemons default
-    to host loopback (127.0.0.1) for ``host.docker.internal``; Desktop forwards
-    ``host.docker.internal`` to host loopback automatically. Custom non-loopback
+    Docker Desktop and OrbStack, resolving ``host.docker.internal`` yields an
+    internal VM gateway address that the host OS cannot bind, so Desktop
+    daemons default to host loopback (127.0.0.1) for ``host.docker.internal``;
+    they forward ``host.docker.internal`` to host loopback automatically. Custom non-loopback
     sandbox hosts on Desktop daemons continue to bind their resolved address.
     Only when resolution fails does the
     default bridge gateway serve as a best-effort fallback (with a warning).
@@ -441,7 +473,7 @@ def _resolve_docker_bind_host(sandbox_host: str | None = None, bind_host: str | 
         logger.debug("Docker sandbox bind: 127.0.0.1 (loopback default)")
         return "127.0.0.1"
 
-    if _docker_server_is_desktop() and host.strip().rstrip(".").lower() in (
+    if _docker_server_uses_loopback_bind() and host.strip().rstrip(".").lower() in (
         "host.docker.internal",
         "gateway.docker.internal",
         "docker.for.mac.host.internal",
@@ -449,7 +481,7 @@ def _resolve_docker_bind_host(sandbox_host: str | None = None, bind_host: str | 
         "docker.for.win.host.internal",
         "docker.for.win.localhost",
     ):
-        logger.debug("Docker sandbox bind: 127.0.0.1 (Docker Desktop host loopback)")
+        logger.debug("Docker sandbox bind: 127.0.0.1 (Desktop daemon host loopback)")
         return "127.0.0.1"
 
     resolved = _resolve_sandbox_host_address(host)
@@ -570,8 +602,8 @@ def _effective_docker_network_target(raw: str) -> str:
     if "=" not in value:
         return value.lower()
     target = ""
-    for field in next(csv.reader([value])):
-        key, _, val = field.partition("=")
+    for part in next(csv.reader([value])):
+        key, _, val = part.partition("=")
         key = key.strip().lower()
         val = val.strip().lower()  # Docker lowercases the whole field as well
         if key == "name":
@@ -668,6 +700,14 @@ class LocalContainerBackend(SandboxBackend):
     # daemon itself is wedged rather than truncating a slow-but-progressing stop.
     _STOP_TIMEOUT_SECONDS = 120.0
     _REMOVAL_CONFIRM_TIMEOUT = 2.0
+
+    # Wall clock for a single `start`. `docker run -d` / `container run -d`
+    # returns once the container has started, but it also performs the first
+    # image pull. The sandbox image is larger than the proxy sidecar image, so
+    # this budget is deliberately above the proxy pull timeout. The bound only
+    # stops a wedged CLI from blocking sandbox creation forever; the port stays
+    # reserved because the outcome is unknown, per the module's port rule.
+    _START_TIMEOUT_SECONDS = 600.0
 
     def __init__(
         self,
@@ -1035,9 +1075,17 @@ class LocalContainerBackend(SandboxBackend):
 
         Raises:
             RuntimeError: If the container fails to start.
+            subprocess.TimeoutExpired: If the runtime CLI does not return within
+                the start timeout. In open mode the port stays reserved and is
+                recorded for reconciliation, because the container may have
+                been created; restricted modes roll back through the sidecar
+                cleanup instead.
         """
         del user_id, provision_lark_cli_runtime, provision_lark_cli_broker
         container_name = f"{self._container_prefix}-{sandbox_id}"
+
+        if self._network_mode == "open":
+            self._reconcile_uncertain_open_start(sandbox_id)
 
         # Retry loop: if Docker rejects the port (e.g. a stale container still
         # holds the binding after a process restart), skip that port and try the
@@ -1052,7 +1100,11 @@ class LocalContainerBackend(SandboxBackend):
         for _attempt in range(10):
             port = get_free_port(start_port=_next_start)
             proxy_state = _RestrictedProxyState() if self._network_mode != "open" else None
-            token = proxy_state if proxy_state is not None else object()
+            # The open-mode token marks a start whose outcome is unknown, so the
+            # next request can reconcile a leftover Created container before
+            # retrying; the restricted token records proxy removal evidence.
+            uncertain_start = None if proxy_state is not None else _UncertainStart()
+            token = proxy_state if proxy_state is not None else uncertain_start
             # Register before the runtime can expose this attempt to teardown.
             with self._pending_cleanup_ports_lock:
                 self._unknown_cleanup_ports.setdefault(sandbox_id, {})[port] = token
@@ -1062,7 +1114,9 @@ class LocalContainerBackend(SandboxBackend):
                         apple_generation = secrets.token_hex(16)
                         labels = {_APPLE_GENERATION_LABEL: apple_generation}
                     else:
-                        labels = self._sandbox_labels(sandbox_id)
+                        # Record which start created this container, so a later
+                        # attempt can tell this generation from a newer one.
+                        labels = {**self._sandbox_labels(sandbox_id), _START_TOKEN_LABEL: uncertain_start.start_token}
                     container_id = self._start_container(
                         container_name,
                         port,
@@ -1101,7 +1155,12 @@ class LocalContainerBackend(SandboxBackend):
                     if not released:
                         raise
                 elif isinstance(exc, RuntimeError):
-                    self._release_startup_port(sandbox_id, port, token)
+                    # A non-zero runtime exit can happen after the container was
+                    # created (for example a failed host-port bind), so release
+                    # the reservation only with the same evidence the timeout
+                    # path uses: a vacant name, or the removal of this start's
+                    # own leftover.
+                    self._reconcile_uncertain_open_start(sandbox_id)
                 if not isinstance(exc, RuntimeError):
                     raise
                 err = str(exc)
@@ -1115,6 +1174,11 @@ class LocalContainerBackend(SandboxBackend):
                 # the deterministic sandbox container for this sandbox_id. Try to
                 # discover and adopt the existing container instead of failing.
                 if "is already in use by container" in err_lower or "conflict. the container name" in err_lower:
+                    if proxy_state is None:
+                        # Docker refused at create time, so this attempt created
+                        # no container and its reservation holds nothing; keep
+                        # only the reservations a prior uncertain start owns.
+                        self._release_startup_port(sandbox_id, port, token)
                     logger.warning(f"Container name {container_name} already in use, attempting to discover existing sandbox instance")
                     try:
                         existing = self.discover(sandbox_id)
@@ -1165,6 +1229,151 @@ class LocalContainerBackend(SandboxBackend):
         release_port(port)
         return True
 
+    def _reconcile_uncertain_open_start(self, sandbox_id: str) -> None:
+        """Resolve this process's prior open-mode start before retrying it.
+
+        ``docker run --rm`` can time out, or exit non-zero after the daemon
+        already created the container, and that container then stays in
+        ``Created`` state: ``--rm`` only removes a container that ran, and
+        ``discover`` only sees running containers, so both the name and the
+        reserved port would otherwise be stranded. Reconcile only entries
+        this process recorded as uncertain. Release their ports once the
+        runtime proves the name vacant, or after removing the inspected
+        generation by its immutable ID without force: a container that starts
+        between inspection and removal refuses the removal, and a name reused by
+        a newer generation keeps both. Removal also requires the container's
+        recorded start label, so a generation this process did not start stays.
+        A name provably held by another generation releases the reservations
+        instead, because every attempt shares this one name and none of them
+        can own a container while another generation holds it. Any other
+        uncertainty retains both.
+        """
+        with self._pending_cleanup_ports_lock:
+            uncertain = {port: token for port, token in self._unknown_cleanup_ports.get(sandbox_id, {}).items() if isinstance(token, _UncertainStart)}
+        if not uncertain:
+            return
+
+        container_name = f"{self._container_prefix}-{sandbox_id}"
+        try:
+            entry = self._inspect_container_entries([container_name], timeout=5).get(container_name)
+        except RuntimeError:
+            logger.warning(
+                "Could not inspect the container from an uncertain start for sandbox %s; retaining its reservations",
+                sandbox_id,
+                exc_info=True,
+            )
+            return
+
+        if entry is not None:
+            if self._runtime != "docker" or (entry.get("State") or {}).get("Running") is not False:
+                # Apple Container exposes no Docker creation state, and a
+                # running or unrecognized container may be adoptable; neither
+                # authorizes removing the container or releasing its port.
+                # This is also the one outcome that never self-heals, so name
+                # the retained reservations and the manual cleanup step.
+                logger.warning(
+                    "Container %s for sandbox %s cannot be proven to be a non-running leftover; retaining ports %s. Inspect it and remove it with `%s rm` if the sandbox stays unavailable",
+                    container_name,
+                    sandbox_id,
+                    sorted(uncertain),
+                    self._runtime,
+                )
+                return
+            labels = (entry.get("Config") or {}).get("Labels") or {}
+            if labels.get("deerflow.role") != "sandbox" or labels.get("deerflow.sandbox_id") != sandbox_id:
+                logger.warning(
+                    "Container %s from an uncertain start is not owned by sandbox %s; not removing it and releasing ports %s",
+                    container_name,
+                    sandbox_id,
+                    sorted(uncertain),
+                )
+                # Every attempt uses this deterministic name, so a holder that
+                # is provably not ours means none of our uncertain attempts
+                # created a container; their reservations hold nothing.
+                self._release_uncertain_ports(sandbox_id, uncertain)
+                return
+            if labels.get(_START_TOKEN_LABEL) not in {token.start_token for token in uncertain.values()}:
+                # The name holds a generation this process did not record as
+                # an uncertain start; it belongs to another attempt or an
+                # older process, and removing it could delete live work.
+                logger.warning(
+                    "Container %s from an uncertain start was not created by a recorded start; not removing it and releasing ports %s",
+                    container_name,
+                    sorted(uncertain),
+                )
+                self._release_uncertain_ports(sandbox_id, uncertain)
+                return
+            container_id = entry.get("Id")
+            if not isinstance(container_id, str) or not container_id:
+                logger.warning(
+                    "Container %s from an uncertain start has no runtime generation; retaining its reservations",
+                    container_name,
+                )
+                return
+            try:
+                # Remove the inspected generation, not the reusable name, and
+                # without force: a container that started after the inspection
+                # refuses removal, and a newer generation under the same name is
+                # left untouched.
+                removed = subprocess.run(
+                    [self._runtime, "rm", container_id],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                )
+            except (OSError, subprocess.SubprocessError):
+                # An unconfirmed removal must retain the container and its
+                # reservations; the next attempt reconciles again.
+                logger.warning(
+                    "Could not remove leftover container %s from an uncertain start; retaining its reservations",
+                    container_name,
+                    exc_info=True,
+                )
+                return
+            if removed.returncode != 0:
+                if not _is_no_such_container_error(removed.stderr or "", container_id):
+                    logger.warning(
+                        "Could not remove leftover container %s (%s) from an uncertain start; retaining its reservations: %s",
+                        container_name,
+                        container_id,
+                        (removed.stderr or "").strip(),
+                    )
+                    return
+                # The inspected generation is already gone, but the
+                # deterministic name can have been reused since. Release only
+                # after a fresh inspection proves the name vacant.
+                try:
+                    reused = self._inspect_container_entries([container_name], timeout=5).get(container_name)
+                except RuntimeError:
+                    logger.warning(
+                        "Could not confirm the name %s is vacant after an uncertain start; retaining its reservations",
+                        container_name,
+                        exc_info=True,
+                    )
+                    return
+                if reused is not None:
+                    logger.info(
+                        "Container name %s is held by a newer generation after an uncertain start; retaining its reservations",
+                        container_name,
+                    )
+                    return
+                logger.info("Leftover container %s from an uncertain start was already gone", container_name)
+            else:
+                logger.info("Removed leftover container %s from an uncertain start", container_name)
+
+        self._release_uncertain_ports(sandbox_id, uncertain)
+
+    def _release_uncertain_ports(self, sandbox_id: str, uncertain: dict[int, _UncertainStart]) -> None:
+        """Release the given uncertain reservations that this process still owns."""
+        with self._pending_cleanup_ports_lock:
+            current = self._unknown_cleanup_ports.get(sandbox_id)
+            for port, token in uncertain.items():
+                if current is not None and current.get(port) is token:
+                    self._forget_unknown_cleanup_port(sandbox_id, port)
+                    release_port(port)
+
     def _start_restricted_sandbox(
         self,
         sandbox_id: str,
@@ -1178,6 +1387,11 @@ class LocalContainerBackend(SandboxBackend):
     ) -> str:
         proxy_name, network_name = self._resource_names(sandbox_id)
         egress_network_name = self._egress_network_name(sandbox_id)
+        # Record which start created the main container. The shared restricted
+        # labels are identical for every launch of this sandbox under one
+        # policy, so only a per-start label lets the rollback prove a leftover
+        # came from this attempt before removing it.
+        start_token = secrets.token_hex(16)
         resource_status = self._restricted_resources_status(sandbox_id)
         if resource_status == "mismatch":
             # Enumeration/provisioning is deliberately non-destructive. A
@@ -1217,7 +1431,7 @@ class LocalContainerBackend(SandboxBackend):
                     "PROXY_SERVER": f"{proxy_name}:3128",
                     "PROXY_EXCLUDE": "localhost,127.0.0.1,::1",
                 },
-                labels=self._restricted_labels(sandbox_id, "sandbox"),
+                labels={**self._restricted_labels(sandbox_id, "sandbox"), _START_TOKEN_LABEL: start_token},
             )
         except BaseException as exc:
             message = str(exc).lower()
@@ -1238,7 +1452,7 @@ class LocalContainerBackend(SandboxBackend):
                 if resource_status != "missing":
                     raise
             try:
-                self._cleanup_restricted_resources(sandbox_id, proxy_state=proxy_state)
+                self._cleanup_restricted_resources(sandbox_id, proxy_state=proxy_state, start_token=start_token)
             except Exception:
                 logger.warning("Restricted sandbox rollback failed for %s", sandbox_id, exc_info=True)
             raise
@@ -1359,8 +1573,9 @@ class LocalContainerBackend(SandboxBackend):
             "-c",
             f"while [ ! -f {_NETWORK_PROXY_CONTAINER_SCRIPT} ]; do sleep 0.05; done; exec python {_NETWORK_PROXY_CONTAINER_SCRIPT} serve",
         ]
-        # First use may pull the sidecar image. Match the sandbox create path's
-        # tolerance for an image download instead of killing Docker mid-pull.
+        # First use may pull the sidecar image. The proxy image is typically
+        # smaller than the sandbox image, so this shorter budget is still
+        # generous for its download and avoids killing Docker mid-pull.
         if proxy_state is not None:
             proxy_state.proxy_may_exist = True
         try:
@@ -2111,24 +2326,37 @@ class LocalContainerBackend(SandboxBackend):
         remove_proxy: bool = True,
         strict: bool = False,
         proxy_state: _RestrictedProxyState | None = None,
+        start_token: str | None = None,
     ) -> None:
         """Tear down the restricted sidecar set.
 
         ``strict=True`` makes any stage failure raise so the caller retains the
         quarantine fence. Best-effort rollback logs stop/remove failures;
         network CLI exceptions can still interrupt it. ``proxy_state`` records
-        confirmed proxy removal independently of subsequent network failures.
+        confirmed proxy removal independently of subsequent network failures,
+        and ``start_token`` bounds both the stop and the removal to the attempt
+        that carries it; without one, the main container is left to fenced
+        replacement.
         """
         _, network_name = self._resource_names(sandbox_id)
         egress_network_name = self._egress_network_name(sandbox_id)
         if stop_sandbox:
+            container_name = f"{self._container_prefix}-{sandbox_id}"
+            # Every stop is gated on the attempt's token; a caller without one
+            # cannot prove which generation holds the name, so the helper leaves
+            # the container to fenced replacement instead of stopping by name.
             try:
-                self._stop_container(f"{self._container_prefix}-{sandbox_id}")
+                self._discard_stopped_restricted_sandbox(
+                    sandbox_id,
+                    container_name,
+                    start_token=start_token,
+                    stop=start_token is not None,
+                )
             except Exception:
                 if strict:
                     raise
                 logger.warning(
-                    "Failed to stop sandbox container for %s during best-effort cleanup",
+                    "Failed to discard the sandbox container from a failed start for %s during best-effort cleanup",
                     sandbox_id,
                     exc_info=True,
                 )
@@ -2147,6 +2375,162 @@ class LocalContainerBackend(SandboxBackend):
                 )
         for current_network_name in (network_name, egress_network_name):
             self._remove_network(current_network_name, strict=strict)
+
+    def _discard_stopped_restricted_sandbox(
+        self,
+        sandbox_id: str,
+        container_name: str,
+        *,
+        start_token: str | None = None,
+        stop: bool = False,
+    ) -> None:
+        """Discard the restricted sandbox container a failed start left behind.
+
+        ``docker stop`` does not remove a ``--rm`` container that never ran, and
+        its deterministic name then keeps the resource set at ``mismatch``: the
+        next start refuses before ``docker run``, and the leftover container also
+        blocks network removal. The shared labels alone cannot prove provenance,
+        because every launch of this sandbox under one policy carries them, so
+        the caller passes the attempt's own ``start_token`` and both the stop
+        and the removal require a match. Act only on the inspected generation,
+        by its immutable ID and without force: the name may already belong to a
+        different generation, which must not be stopped or removed. ``stop``
+        additionally stops this attempt's own container when it did start, which
+        an uncertain ``docker run`` outcome can leave running.
+        """
+        try:
+            entry = self._inspect_container_entries([container_name], timeout=5).get(container_name)
+        except RuntimeError:
+            if not stop or start_token is None:
+                raise
+            # An uncertain start can leave the daemon unable to answer a name
+            # lookup while the container still exists. The per-attempt token
+            # label proves provenance just as well, so resolve the generation
+            # by label and keep acting on IDs only.
+            logger.warning(
+                "Could not inspect sandbox container %s; resolving this start attempt's container by token",
+                container_name,
+                exc_info=True,
+            )
+            self._discard_sandbox_attempt_by_start_token(sandbox_id, container_name, start_token)
+            return
+        if entry is None:
+            return
+        labels = (entry.get("Config") or {}).get("Labels") or {}
+        if not self._labels_match(labels, self._restricted_labels(sandbox_id, "sandbox")):
+            logger.warning(
+                "Sandbox container %s is not owned by sandbox %s; not stopping or removing it",
+                container_name,
+                sandbox_id,
+            )
+            return
+        if start_token is None:
+            logger.warning(
+                "Sandbox container %s has no recorded start attempt to match; not stopping or removing it",
+                container_name,
+            )
+            return
+        if labels.get(_START_TOKEN_LABEL) != start_token:
+            logger.warning(
+                "Sandbox container %s was not created by this start attempt; not stopping or removing it",
+                container_name,
+            )
+            return
+        container_id = entry.get("Id")
+        if not isinstance(container_id, str) or not container_id:
+            logger.warning(
+                "Sandbox container %s from a failed start has no runtime generation; not stopping or removing it",
+                container_name,
+            )
+            return
+        if (entry.get("State") or {}).get("Running") is not False:
+            if not stop:
+                # A running or unrecognized container may be adoptable or live;
+                # the name alone does not authorize touching it.
+                logger.warning(
+                    "Sandbox container %s was not stopped by the rollback; retaining it",
+                    container_name,
+                )
+                return
+            # Stop this attempt's own generation, not the reusable name, which a
+            # later generation may already hold.
+            self._stop_and_remove_restricted_container(container_name, container_id)
+        else:
+            # Remove the inspected generation, not the reusable name, and
+            # without force: a container that started after the inspection
+            # refuses removal.
+            self._remove_docker_container(container_id)
+        logger.info("Removed sandbox container %s from a failed restricted start", container_name)
+
+    def _stop_and_remove_restricted_container(self, container_name: str, container_id: str) -> None:
+        """Stop this attempt's container by ID, then remove it without force.
+
+        A failed stop must not skip the cleanup chance the pre-token rollback
+        had: a non-forced remove still refuses a container that kept running.
+        """
+        try:
+            self._stop_container(container_id)
+        except Exception:
+            logger.warning(
+                "Failed to stop sandbox container %s from a failed start; attempting a non-forced removal",
+                container_name,
+                exc_info=True,
+            )
+        self._remove_docker_container(container_id)
+
+    def _discard_sandbox_attempt_by_start_token(self, sandbox_id: str, container_name: str, start_token: str) -> None:
+        """Stop and remove a failed start's container when its name cannot be inspected.
+
+        The token label is written when the container is created, so matching it
+        proves the container came from this attempt without trusting the name.
+        Every matched generation is stopped and removed by its immutable ID.
+        """
+        result = subprocess.run(
+            [
+                "docker",
+                "ps",
+                "-aq",
+                # ``ps -q`` truncates IDs to 12 characters, but the removal
+                # confirmation below compares the full daemon-side ID.
+                "--no-trunc",
+                "--filter",
+                f"label=deerflow.sandbox_id={sandbox_id}",
+                "--filter",
+                "label=deerflow.role=sandbox",
+                "--filter",
+                f"label={_START_TOKEN_LABEL}={start_token}",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"Failed to resolve the sandbox container by start token: {(result.stderr or '').strip() or '<empty>'}")
+        container_ids = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if not container_ids:
+            logger.warning(
+                "No container carries the start token of the failed attempt for %s; leaving the name to fenced replacement",
+                container_name,
+            )
+            return
+        errors: list[Exception] = []
+        for container_id in container_ids:
+            try:
+                self._stop_and_remove_restricted_container(container_name, container_id)
+            except Exception as exc:
+                # Keep discarding the remaining token-matched generations; the
+                # caller still learns that the teardown was incomplete.
+                errors.append(exc)
+                logger.warning(
+                    "Failed to discard sandbox container %s from a failed start",
+                    container_id,
+                    exc_info=True,
+                )
+        if errors:
+            raise errors[0]
+        logger.info("Removed the sandbox container from a failed restricted start by its attempt token")
 
     def _remove_network(self, identifier: str, *, strict: bool) -> None:
         result = subprocess.run(
@@ -2371,6 +2755,10 @@ class LocalContainerBackend(SandboxBackend):
 
         Raises:
             RuntimeError: If container fails to start.
+            subprocess.TimeoutExpired: If the runtime CLI does not start the
+                container within the start timeout. The port reservation is
+                left in place, and the propagated exception carries only the
+                runtime and subcommand because callers persist and publish it.
         """
         cmd = [self._runtime, "run"]
 
@@ -2582,6 +2970,7 @@ class LocalContainerBackend(SandboxBackend):
                 encoding="utf-8",
                 errors="replace",
                 check=True,
+                timeout=self._START_TIMEOUT_SECONDS,
             )
         except (FileNotFoundError, PermissionError):
             if on_spawn_failure is not None:
@@ -2590,6 +2979,25 @@ class LocalContainerBackend(SandboxBackend):
         except subprocess.CalledProcessError as e:
             logger.error(f"Failed to start container using {self._runtime}: {e.stderr}")
             raise RuntimeError(f"Failed to start sandbox container: {e.stderr}")
+        except subprocess.TimeoutExpired as exc:
+            # The CLI may have created the container before it wedged, so keep
+            # the port reservation and re-raise. This exception becomes the run
+            # error message that is persisted and published to clients, so
+            # replace its argv with the runtime and subcommand: the full command
+            # contains bind-mount host paths, and only the server log keeps it
+            # (with environment values redacted). Clear the captured output too
+            # so serializing the exception object cannot expose it either.
+            logger.error(
+                "Timed out after %ss starting container using %s: %s",
+                self._START_TIMEOUT_SECONDS,
+                self._runtime,
+                log_cmd,
+            )
+            exc.cmd = [self._runtime, "run"]
+            exc.args = (exc.cmd, exc.timeout)
+            exc.output = None
+            exc.stderr = None
+            raise
 
         container_id = result.stdout.strip()
         logger.info(f"Started container {container_name} (ID: {container_id}) using {self._runtime}")

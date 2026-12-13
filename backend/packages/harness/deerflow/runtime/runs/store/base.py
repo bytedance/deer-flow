@@ -15,7 +15,16 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from deerflow.runtime.runs.schemas import LatestRunStatus
 from deerflow.utils.time import coerce_iso
+
+SETTLED_TOKEN_RUN_STATUSES: tuple[str, ...] = (
+    "success",
+    "error",
+    "interrupted",
+    "timeout",
+    "waiting_for_input",
+)
 
 
 @dataclass(frozen=True)
@@ -85,6 +94,14 @@ def format_run_cursor_created_at(value: str) -> str:
     return dt.isoformat().replace("+00:00", "Z")
 
 
+def execution_created_at(value: object) -> str | None:
+    """UTC admission time for comparing the latest run with a schedule change."""
+    try:
+        return format_run_cursor_created_at(coerce_iso(value))
+    except (ValueError, OverflowError):
+        return None
+
+
 def parse_run_created_at(value: object) -> datetime:
     """Parse a stored run timestamp into an aware UTC datetime for keyset order."""
     iso = coerce_iso(value)
@@ -135,6 +152,10 @@ class RunStore(abc.ABC):
         preserve receipts that alias the same directory on some volumes.
         """
         raise NotImplementedError("Run inputs are unavailable in this store")
+
+    async def latest_statuses(self, thread_ids: list[str], *, user_id: str) -> dict[str, LatestRunStatus]:
+        """Latest agent run per visible thread; optional for third-party stores."""
+        return {}
 
     async def active_input_run(self, thread_id, *, user_id=None):
         raise NotImplementedError("Run inputs are unavailable in this store")
@@ -385,7 +406,12 @@ class RunStore(abc.ABC):
 
     @abc.abstractmethod
     async def aggregate_tokens_by_thread(self, thread_id: str, *, include_active: bool = False, user_id: str | None = None) -> dict[str, Any]:
-        """Aggregate token usage for completed runs in a thread.
+        """Aggregate token usage for settled runs in a thread.
+
+        Settled statuses (``success``, ``error``, ``interrupted``, ``timeout``,
+        ``waiting_for_input``) are always included; ``include_active=True``
+        additionally includes ``running`` progress snapshots (``pending`` runs
+        are excluded).
 
         Returns a dict with keys: total_tokens, total_input_tokens,
         total_output_tokens, total_runs, by_model (model_name → {tokens, runs}),

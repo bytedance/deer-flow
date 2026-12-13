@@ -26,6 +26,7 @@ import pytest
 from langchain.agents.middleware.types import ModelRequest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
+from support.scaling import LINEAR_LIMIT, growth
 
 from deerflow.agents.middlewares.tool_output_budget_middleware import (
     _BASH_EXIT_MARKER_TAIL_RE,
@@ -44,7 +45,7 @@ from deerflow.agents.middlewares.tool_output_budget_middleware import (
     _snap_to_line_boundary,
     _tool_message_over_budget,
 )
-from deerflow.agents.middlewares.tool_output_synopsis import build_tool_output_synopsis
+from deerflow.agents.middlewares.tool_output_synopsis import _CODE_HINTS, _looks_code, build_tool_output_synopsis
 from deerflow.agents.middlewares.tool_transform_meta import tool_content_fingerprint, tool_result_source_digest
 from deerflow.config.app_config import AppConfig
 from deerflow.config.sandbox_config import SandboxConfig
@@ -582,6 +583,41 @@ class TestToolOutputSynopsis:
         assert "XML document with root tag feed." in synopsis.summary
         assert "root tag: feed" in synopsis.structure
         assert "entry: 2" in synopsis.structure
+
+    # Each result is what the former ``^\s*`` hints returned. A keyword line
+    # counts after blank lines and after any indentation, including a carriage
+    # return, and each keyword line below is found by a different hint.
+    @pytest.mark.parametrize("keyword_line", ["import os", "def main():", "fn main() {"])
+    @pytest.mark.parametrize("indent", ["", "  ", "\t", "\r", "\u3000", "\x0b\x0c"], ids=["none", "spaces", "tab", "cr", "ideographic", "vt-ff"])
+    def test_code_hints_skip_any_indentation_after_blank_lines(self, keyword_line, indent):
+        assert _looks_code("out\n\n" + indent + keyword_line)
+
+    # A keyword counts only at the start of a line, which a carriage return
+    # alone does not end.
+    @pytest.mark.parametrize(
+        "content,looks_code",
+        [
+            ("x\r\nimport os", True),
+            ("x\rimport os", False),
+            ("a import b", False),
+            ("the class Foo is old", False),
+            ("we use std::io; here", False),
+            ("out\n\n\n\n", False),
+        ],
+    )
+    def test_code_hints_keep_their_line_starts(self, content, looks_code):
+        assert _looks_code(content) is looks_code
+
+    # Bash output of up to 20,000 characters reaches the synopsis by default,
+    # and the scan holds the GIL. Each hint is measured on its own, so that the
+    # linear cost of the others cannot hide a quadratic one.
+    @pytest.mark.parametrize("hint", range(len(_CODE_HINTS)))
+    @pytest.mark.parametrize("line", ["\n", "  \n", "\t\u3000\n"], ids=["blank", "spaces", "unicode-space"])
+    def test_code_hints_are_linear_in_blank_lines(self, hint, line):
+        assert growth(lambda n: _CODE_HINTS[hint].search(line * 50 * n), 20) < LINEAR_LIMIT
+
+    def test_blank_output_synopsis_is_linear(self):
+        assert growth(lambda n: build_tool_output_synopsis("\n" * 50 * n, tool_name="bash"), 20) < LINEAR_LIMIT
 
     # ------------------------------------------------------------------
     # Regression tests for the @willem-bd review of PR #3377.

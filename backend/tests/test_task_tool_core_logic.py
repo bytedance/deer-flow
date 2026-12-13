@@ -17,6 +17,13 @@ from langgraph.types import Command
 
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE
+from deerflow.sandbox.skill_view import (
+    SHARED_THREAD_SKILL_VIEW_KEY,
+    SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY,
+    SHARED_THREAD_SKILL_VIEW_STATE_KEY,
+    SharedThreadSkillViewSnapshot,
+)
+from deerflow.skills.projection import ThreadSkillViewRevision
 from deerflow.subagents.capacity import SubagentExecutionCapacity
 from deerflow.subagents.config import SubagentConfig
 from deerflow.subagents.status_contract import (
@@ -34,6 +41,8 @@ from deerflow.subagents.status_contract import (
 # NOTE: conftest.py replaces deerflow.subagents.executor with a MagicMock, so the
 # executor-bound names inside task_tool are mocks; tests patch them explicitly.
 task_tool_module = importlib.import_module("deerflow.tools.builtins.task_tool")
+
+_MISSING = object()
 
 
 def test_parent_loop_middleware_recorder_requires_the_journal_owner_loop():
@@ -454,6 +463,272 @@ def test_task_tool_forwards_the_run_extension_snapshot_to_executor(monkeypatch):
     assert captured["executor_kwargs"]["extensions"] is loaded
 
     assert assemble_tools.call_args.kwargs["extensions"] is loaded
+
+
+_TEST_VIEW_REVISION = ThreadSkillViewRevision(("specialist-skill",), "source-signature", "view-signature")
+
+
+def _capture_task_executor_kwargs(monkeypatch, runtime, *, result=None):
+    captured = {}
+    if result is None:
+        result = _make_result(FakeSubagentStatus.COMPLETED, result="done")
+
+    class DummyExecutor:
+        def __init__(self, **kwargs):
+            captured["executor_kwargs"] = kwargs
+
+        def execute_async(self, prompt, task_id=None):
+            return task_id or "generated-task-id"
+
+    monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
+    monkeypatch.setattr(task_tool_module, "SubagentExecutor", DummyExecutor)
+    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _name, **_kwargs: _make_subagent_config())
+    monkeypatch.setattr(
+        task_tool_module,
+        "get_background_task_result",
+        lambda _: result,
+    )
+    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _event: None)
+    monkeypatch.setattr(task_tool_module.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
+
+    _run_task_tool(runtime=runtime, description="test", prompt="p", subagent_type="general-purpose", tool_call_id="tc-view")
+    return captured["executor_kwargs"]
+
+
+@pytest.mark.parametrize(
+    ("context_view", "state_view", "expected"),
+    [
+        (_MISSING, ["specialist-skill"], _MISSING),
+        (_MISSING, ("specialist-skill",), _MISSING),
+        (_MISSING, "not-a-skill-view", _MISSING),
+        (_MISSING, None, _MISSING),
+        ((), ["stale-skill"], ()),
+        (("live-skill",), ["stale-skill"], ("live-skill",)),
+    ],
+    ids=[
+        "checkpointed-list-without-revision",
+        "checkpointed-tuple-without-revision",
+        "invalid-checkpoint-value",
+        "no-recorded-view",
+        "live-empty-view",
+        "live-view-wins",
+    ],
+)
+def test_task_tool_resolves_the_parent_skill_view_from_context_or_checkpoint(monkeypatch, context_view, state_view, expected):
+    """A live context has just prepared its view; a checkpointed one without a
+    revision cannot be verified and must keep the isolated path."""
+    runtime = _make_runtime()
+    if context_view is not _MISSING:
+        runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] = context_view
+    if state_view is not None:
+        runtime.state[SHARED_THREAD_SKILL_VIEW_STATE_KEY] = state_view
+
+    executor_kwargs = _capture_task_executor_kwargs(monkeypatch, runtime)
+
+    if expected is _MISSING:
+        assert "parent_sandbox_skills" not in executor_kwargs
+    else:
+        assert executor_kwargs["parent_sandbox_skills"] == expected
+
+
+class _FakeViewPin:
+    def __init__(self, skills):
+        self.skills = skills
+        self.released = False
+        self.ttl_seconds = 30
+
+    def release(self):
+        self.released = True
+
+    def is_live(self):
+        return not self.released
+
+
+@pytest.mark.parametrize(
+    ("pin_skills", "expected"),
+    [
+        (("specialist-skill",), ("specialist-skill",)),
+        (None, _MISSING),
+    ],
+    ids=["revision-verified", "revision-changed-before-resume"],
+)
+def test_task_tool_verifies_a_checkpointed_view_before_reusing_the_parent_sandbox(monkeypatch, pin_skills, expected):
+    """A checkpointed view may describe a projection that was rebuilt before
+    the resume, so it is pinned only after the revision is verified."""
+    runtime = _make_runtime(app_config=SimpleNamespace(custom_agents={}))
+    runtime.state[SHARED_THREAD_SKILL_VIEW_STATE_KEY] = ["specialist-skill"]
+    runtime.state[SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY] = _TEST_VIEW_REVISION.to_json()
+    calls = []
+    pin = _FakeViewPin(pin_skills) if pin_skills is not None else None
+
+    def fake_pin(recorded, **kwargs):
+        calls.append((recorded, kwargs))
+        return pin
+
+    monkeypatch.setattr("deerflow.subagents.batch_service.pin_parent_sandbox_skill_view", fake_pin)
+
+    executor_kwargs = _capture_task_executor_kwargs(monkeypatch, runtime)
+
+    assert len(calls) == 1
+    recorded, pin_kwargs = calls[0]
+    assert recorded == {"skills": ["specialist-skill"], "revision": _TEST_VIEW_REVISION.to_json()}
+    assert pin_kwargs["item_skills"] is None
+    assert pin_kwargs["thread_id"] == "thread-1"
+    assert pin_kwargs["user_id"] == executor_kwargs["user_id"]
+    assert pin_kwargs["app_config"] is runtime.context["app_config"]
+    assert pin_kwargs["owner"].startswith("task:tc-view:")
+    assert pin_kwargs["holder"] == "task tc-view"
+    assert pin_kwargs["ttl_seconds"] > 0
+    if expected is _MISSING:
+        assert "parent_sandbox_skills" not in executor_kwargs
+        assert pin is None
+    else:
+        assert executor_kwargs["parent_sandbox_skills"] == expected
+        assert pin is not None and pin.released is True
+
+
+def test_task_tool_keeps_the_resumed_view_pin_fresh_while_the_task_runs(monkeypatch):
+    """A pinned view is refreshed on the batch cadence, then stopped at teardown."""
+    runtime, pin = _resumed_view_pin_runtime(monkeypatch, _FakeViewPin(("specialist-skill",)))
+    heartbeat = {}
+
+    def fake_keep(view_pin, *, every, on_lost):
+        heartbeat.update(pin=view_pin, every=every, on_lost=on_lost)
+
+        async def keep_running():
+            await asyncio.Event().wait()
+
+        return keep_running()
+
+    monkeypatch.setattr("deerflow.subagents.batch_service._keep_view_pin", fake_keep)
+    futures = []
+    real_ensure_future = asyncio.ensure_future
+
+    def record_ensure_future(awaitable, *args, **kwargs):
+        future = real_ensure_future(awaitable, *args, **kwargs)
+        futures.append(future)
+        return future
+
+    monkeypatch.setattr(task_tool_module.asyncio, "ensure_future", record_ensure_future)
+
+    _capture_task_executor_kwargs(monkeypatch, runtime)
+
+    assert heartbeat["pin"] is pin
+    assert heartbeat["every"] == pytest.approx(pin.ttl_seconds / 6)
+    heartbeats = [future for future in futures if getattr(future.get_coro(), "__qualname__", "").endswith("keep_running")]
+    assert heartbeats and heartbeats[-1].cancelled() is True
+    assert pin.released is True
+
+
+def test_task_tool_cancels_a_resumed_task_when_its_view_pin_is_lost(monkeypatch):
+    """Losing the pin stops the child instead of letting it run on a revoked view."""
+    runtime, _pin = _resumed_view_pin_runtime(monkeypatch, _FakeViewPin(("specialist-skill",)))
+    heartbeat = {}
+    cancelled = []
+    monkeypatch.setattr(task_tool_module, "request_cancel_background_task", cancelled.append)
+
+    def fake_keep(view_pin, *, every, on_lost):
+        heartbeat["on_lost"] = on_lost
+
+        async def keep_running():
+            return None
+
+        return keep_running()
+
+    monkeypatch.setattr("deerflow.subagents.batch_service._keep_view_pin", fake_keep)
+
+    _capture_task_executor_kwargs(monkeypatch, runtime)
+    heartbeat["on_lost"]()
+
+    assert cancelled == ["tc-view"]
+
+
+def _resumed_view_pin_runtime(monkeypatch, pin):
+    runtime = _make_runtime(app_config=SimpleNamespace(custom_agents={}))
+    runtime.state[SHARED_THREAD_SKILL_VIEW_STATE_KEY] = ["specialist-skill"]
+    runtime.state[SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY] = _TEST_VIEW_REVISION.to_json()
+    monkeypatch.setattr("deerflow.subagents.batch_service.pin_parent_sandbox_skill_view", lambda *args, **kwargs: pin)
+    return runtime, pin
+
+
+def test_task_tool_keeps_the_isolated_path_without_a_checkpointed_revision(monkeypatch):
+    runtime = _make_runtime()
+    runtime.state[SHARED_THREAD_SKILL_VIEW_STATE_KEY] = ["specialist-skill"]
+    calls = []
+
+    def fake_pin(*args, **kwargs):
+        calls.append((args, kwargs))
+        return _FakeViewPin(("specialist-skill",))
+
+    monkeypatch.setattr("deerflow.subagents.batch_service.pin_parent_sandbox_skill_view", fake_pin)
+
+    executor_kwargs = _capture_task_executor_kwargs(monkeypatch, runtime)
+
+    assert calls == []
+    assert "parent_sandbox_skills" not in executor_kwargs
+
+
+@pytest.mark.asyncio
+async def test_cancelled_resume_releases_a_pin_reserved_after_cancellation(monkeypatch):
+    pin = _FakeViewPin(("specialist-skill",))
+    started = asyncio.Event()
+    allow_reservation = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def reserve(*args, **kwargs):
+        loop.call_soon_threadsafe(started.set)
+        assert allow_reservation.wait(timeout=5)
+        return pin
+
+    monkeypatch.setattr("deerflow.subagents.batch_service.pin_parent_sandbox_skill_view", reserve)
+    pinning = asyncio.create_task(
+        task_tool_module._pin_resumed_shared_skill_view(
+            SharedThreadSkillViewSnapshot(pin.skills, _TEST_VIEW_REVISION, True),
+            config=_make_subagent_config(),
+            thread_id="thread-1",
+            user_id="alice",
+            app_config=SimpleNamespace(),
+            tool_call_id="tc-pin",
+            capacity=None,
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        pinning.cancel()
+        allow_reservation.set()
+        with pytest.raises(asyncio.CancelledError):
+            await pinning
+        assert pin.released
+    finally:
+        allow_reservation.set()
+        if not pinning.done():
+            pinning.cancel()
+            await asyncio.gather(pinning, return_exceptions=True)
+
+
+def test_resumed_task_keeps_the_pin_until_timed_out_execution_tears_down(monkeypatch):
+    runtime = _make_runtime(app_config=SimpleNamespace(custom_agents={}))
+    runtime.state[SHARED_THREAD_SKILL_VIEW_STATE_KEY] = ["specialist-skill"]
+    runtime.state[SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY] = _TEST_VIEW_REVISION.to_json()
+    pin = _FakeViewPin(("specialist-skill",))
+    result = _make_result(FakeSubagentStatus.TIMED_OUT, error="timed out")
+    result.execution_done_event = threading.Event()
+    deferred_releases = []
+    monkeypatch.setattr("deerflow.subagents.batch_service.pin_parent_sandbox_skill_view", lambda *args, **kwargs: pin)
+    monkeypatch.setattr("deerflow.subagents.batch_service._schedule_release", lambda release, **kwargs: deferred_releases.append(release))
+    monkeypatch.setattr(task_tool_module, "_schedule_deferred_subagent_cleanup", MagicMock())
+
+    try:
+        executor_kwargs = _capture_task_executor_kwargs(monkeypatch, runtime, result=result)
+        assert executor_kwargs["parent_sandbox_skills"] == pin.skills
+        assert not pin.released
+        assert len(deferred_releases) == 1
+    finally:
+        result.execution_done_event.set()
+        for release in deferred_releases:
+            asyncio.run(release)
+    assert pin.released
 
 
 def test_task_tool_installs_and_closes_narrow_middleware_recorder(monkeypatch):
