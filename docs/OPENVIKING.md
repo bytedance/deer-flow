@@ -519,11 +519,15 @@ the sibling `deerflow-extension-api` workspace package automatically):
 
 ```bash
 # From a local checkout:
-uv tool install --python 3.12 ./backend/packages/harness
+uv tool install --python 3.12 --with 'mcp<2' ./backend/packages/harness
 
 # Or directly from GitHub:
-uv tool install --python 3.12 "git+https://github.com/bytedance/deer-flow.git#subdirectory=backend/packages/harness"
+uv tool install --python 3.12 --with 'mcp<2' "git+https://github.com/bytedance/deer-flow.git#subdirectory=backend/packages/harness"
 ```
+
+Because `uv tool install` does not read `backend/uv.lock`, pass `--with 'mcp<2'`
+to avoid installing `mcp>=2` (which breaks `McpError` imports until
+[#7856](https://github.com/bytedance/deer-flow/issues/7856) is resolved).
 
 When installing without a repository checkout, create a `config.yaml` manually
 (and optionally set `DEER_FLOW_SKILLS_PATH` if you want to load DeerFlow skills
@@ -531,11 +535,11 @@ from disk).
 
 > [!NOTE]
 > If you install into an existing virtual environment with standard `pip`
-> instead of `uv`, pass both workspace packages together because
-> `deerflow-extension-api` is not on PyPI:
+> instead of `uv`, pass `'mcp<2'` along with both workspace packages together
+> because `deerflow-extension-api` is not on PyPI:
 >
 > ```bash
-> pip install ./backend/packages/extension-api ./backend/packages/harness
+> pip install 'mcp<2' ./backend/packages/extension-api ./backend/packages/harness
 > ```
 
 #### Model configuration and credentials
