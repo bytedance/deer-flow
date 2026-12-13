@@ -4118,7 +4118,7 @@ def _omitted_str_replace_arg() -> None:
 
 # These callbacks belong to one tool call and receive the tool's locked
 # snapshot. The middleware owns each policy and its structured error.
-_BATCH_VERSION_CHECK: ContextVar[tuple[str | None, str, Callable[[str], ToolMessage | None]] | None] = ContextVar("str_replace_batch_version_check", default=None)
+_BATCH_VERSION_CHECK: ContextVar[tuple[str | None, str, Callable[[str | OSError | UnicodeDecodeError], ToolMessage | None]] | None] = ContextVar("str_replace_batch_version_check", default=None)
 _BATCH_SYNTAX_CHECK: ContextVar[tuple[str | None, str, Callable[[str, str], ToolMessage | None]] | None] = ContextVar("str_replace_batch_syntax_check", default=None)
 
 
@@ -4239,6 +4239,13 @@ def str_replace_tool(
     error = _validate_str_replace_args(old_str, new_str, replace_all, edits)
     if error is not None:
         return error
+    version_check = _BATCH_VERSION_CHECK.get()
+    syntax_check = _BATCH_SYNTAX_CHECK.get()
+    tool_call_id = getattr(runtime, "tool_call_id", None)
+    for name, check in (("read-before-write", version_check), ("syntax", syntax_check)):
+        if check is not None and (edits is None or not tool_call_id or check[:2] != (tool_call_id, path)):
+            logger.error("str_replace stopped because its batch %s check did not match the tool call", name)
+            return "Error: Could not verify the str_replace batch guards. No changes were written."
     try:
         requested_path = path
         _reject_readonly_virtual_write_path(path)
@@ -4252,7 +4259,12 @@ def str_replace_tool(
                 path = _resolve_and_validate_user_data_path(path, thread_data)
             # Custom mount paths are resolved by LocalSandbox._resolve_path()
         with get_file_operation_lock(sandbox, path):
-            content = sandbox.read_file(path)
+            try:
+                content = sandbox.read_file(path)
+            except (OSError, UnicodeDecodeError) as exc:
+                if version_check is not None and (blocked := version_check[2](exc)) is not None:
+                    return blocked
+                raise
             if read_result_reports_failure(runtime, content, sandbox=sandbox):
                 # read_file reported a failed read as text. Writing it back
                 # would replace text inside the message and either create the
@@ -4261,21 +4273,14 @@ def str_replace_tool(
                 # check, so an unmarked error string cannot be written back.
                 return content
             if edits is not None:
-                call = (getattr(runtime, "tool_call_id", None), requested_path)
-                version_check = _BATCH_VERSION_CHECK.get()
-                if version_check is not None and version_check[:2] == call:
-                    blocked = version_check[2](content)
-                    if blocked is not None:
-                        return blocked
+                if version_check is not None and (blocked := version_check[2](content)) is not None:
+                    return blocked
                 replaced, error = _batch_str_replace(content, edits)
                 if error is not None:
                     return error
                 assert replaced is not None
-                syntax_check = _BATCH_SYNTAX_CHECK.get()
-                if syntax_check is not None and syntax_check[:2] == call:
-                    blocked = syntax_check[2](content, replaced)
-                    if blocked is not None:
-                        return blocked
+                if syntax_check is not None and (blocked := syntax_check[2](content, replaced)) is not None:
+                    return blocked
             elif not old_str:
                 # A no-op edit. str.replace("", new_str) would insert new_str at
                 # every character boundary, so this cannot fall through.

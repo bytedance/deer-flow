@@ -289,7 +289,7 @@ class HarnessGuardMiddleware(AgentMiddleware):
             yield batch
             return
         check = partial(self._check_spliced_syntax, request, path, reject_empty_json=True)
-        token = _BATCH_SYNTAX_CHECK.set((getattr(request.runtime, "tool_call_id", None), path, check))
+        token = _BATCH_SYNTAX_CHECK.set((request.tool_call.get("id"), path, check))
         try:
             yield batch
         finally:

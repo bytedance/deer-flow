@@ -1,7 +1,10 @@
 """Tests for the read-before-write gate (issue #3857, output layer)."""
 
+import errno
 import hashlib
+import logging
 import posixpath
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -68,7 +71,7 @@ def batch_file(tmp_path, monkeypatch):
     return target, reads, writes, state
 
 
-def _batch_test_graph(*turns, gate=True, replacement_tool=None):
+def _batch_test_graph(*turns, gate=True, replacement_tool=None, inner_middleware=()):
     from _agent_e2e_helpers import FakeToolCallingModel
     from langchain.agents import create_agent
 
@@ -83,10 +86,11 @@ def _batch_test_graph(*turns, gate=True, replacement_tool=None):
         )
         for index, turn in enumerate(turns)
     ]
+    middleware = [ReadBeforeWriteMiddleware()] if gate else []
     return create_agent(
         FakeToolCallingModel(responses=[*calls, AIMessage(content="done")]),
         tools=[read_file_tool, replacement_tool or str_replace_tool],
-        middleware=[ReadBeforeWriteMiddleware()] if gate else [],
+        middleware=[*middleware, *inner_middleware],
         state_schema=ThreadState,
     )
 
@@ -157,6 +161,67 @@ async def test_batch_without_read_mark_and_model_side_elision(batch_file, gate):
     assert projected_edits[0]["old_str"] != edits[0]["old_str"]
     assert projected_edits[0]["new_str"] != edits[0]["new_str"]
     assert projected_edits[1] == edits[1]
+
+
+@pytest.mark.parametrize("check", ["read-before-write", "syntax"])
+@pytest.mark.parametrize("mismatch", ["call_id", "path"])
+def test_batch_with_mismatched_guard_stops_before_writing(batch_file, caplog, check, mismatch):
+    from langchain.agents.middleware import AgentMiddleware
+
+    from deerflow.agents.middlewares.harness_guard_middleware import HarnessGuardMiddleware
+    from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+    from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+    from deerflow.config.harness_guard_config import HarnessGuardConfig
+
+    class ChangeToolRequest(AgentMiddleware):
+        def wrap_tool_call(self, request, handler):
+            if mismatch == "call_id":
+                return handler(replace(request, runtime=replace(request.runtime, tool_call_id=None)))
+            call = request.tool_call
+            args = {**call["args"], "path": call["args"]["path"].replace("/test.py", "/./test.py")}
+            return handler(request.override(tool_call={**call, "args": args}))
+
+    target, _, writes, state = batch_file
+    target = target.with_suffix(".py")
+    source = b"value = 1\n"
+    target.write_bytes(source)
+    edits = [{"old_str": "1", "new_str": ")"}]
+    guard = HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True))
+    middleware = [guard] if check == "syntax" else []
+    graph = _batch_test_graph(
+        [("str_replace", {"path": "/mnt/user-data/workspace/test.py", "edits": edits})],
+        gate=check == "read-before-write",
+        inner_middleware=[*middleware, ToolErrorHandlingMiddleware(), ChangeToolRequest()],
+    )
+    result = graph.invoke(state, context={"thread_id": "batch-test"})
+    message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
+    writes.assert_not_called()
+    assert target.read_bytes() == source
+    assert message.additional_kwargs[TOOL_META_KEY]["status"] == "error"
+    assert any(record.levelno >= logging.WARNING and check in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_errno", [None, errno.EACCES, errno.EPERM, errno.EIO, errno.EFBIG], ids=["utf8", "eacces", "eperm", "eio", "efbig"])
+async def test_batch_classifies_unreadable_locked_snapshot(batch_file, read_errno):
+    from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
+    from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+
+    target, reads, writes, state = batch_file
+    source = b"\xff" if read_errno is None else b"anchor"
+    target.write_bytes(source)
+    if read_errno is not None:
+        reads.side_effect = OSError(read_errno, "provider refused read")
+    path = "/mnt/user-data/workspace/test.txt"
+    graph = _batch_test_graph([("str_replace", {"path": path, "edits": [{"old_str": "anchor", "new_str": "edited"}]})])
+    result = await graph.ainvoke(state, context={"thread_id": "batch-test"})
+    message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
+    reads.assert_called_once()
+    writes.assert_not_called()
+    assert target.read_bytes() == source
+    assert message.status == "error"
+    assert message.additional_kwargs[WRITE_BLOCK_KEY] == {"path": path, "tool": "str_replace"}
+    assert message.additional_kwargs[TOOL_META_KEY]["recommended_next_action"] == "try_alternative"
 
 
 @pytest.mark.asyncio

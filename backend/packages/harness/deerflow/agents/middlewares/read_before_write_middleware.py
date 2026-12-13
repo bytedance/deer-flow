@@ -365,8 +365,8 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
 
     @contextmanager
     def _batch_version_check(self, request: ToolCallRequest, path: str) -> Iterator[None]:
-        check = partial(self._check_current_version, request, path)
-        token = _BATCH_VERSION_CHECK.set((getattr(request.runtime, "tool_call_id", None), path, check))
+        check = partial(self._check_batch_snapshot, request, path)
+        token = _BATCH_VERSION_CHECK.set((request.tool_call.get("id"), path, check))
         try:
             yield
         finally:
@@ -389,23 +389,9 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
             return None
         except SandboxAuthorizationError:
             raise
-        except UnicodeDecodeError:
-            # The file exists but has no text form, so read_file can never
-            # stamp a mark for it: failing open here would let a write replace
-            # it unread, just like the EFBIG case below.
-            return self._blocked_result(tool_call, path, _UNREADABLE_MESSAGE.format(tool_name=tool_name, path=path))
         except Exception as exc:
-            if isinstance(exc, OSError):
-                detail = exc.strerror or str(exc)
-                if exc.errno == errno.EFBIG:
-                    # The file exists but is over the read limit, so read_file can
-                    # never stamp a mark for it: failing open here would let
-                    # write_file replace it unread.
-                    return self._blocked_result(tool_call, path, _TOO_LARGE_MESSAGE.format(tool_name=tool_name, path=path, detail=detail))
-                if exc.errno in (errno.EACCES, errno.EPERM, errno.EIO):
-                    # The file exists but the provider cannot read it, so a read
-                    # can never mark it: failing open would allow an unread replacement.
-                    return self._blocked_result(tool_call, path, _UNREADABLE_IO_MESSAGE.format(tool_name=tool_name, path=path, detail=detail))
+            if (blocked := self._unreadable_file_block(tool_call, path, exc)) is not None:
+                return blocked
             logger.warning("read-before-write gate could not inspect %r; allowing the write (fail-open)", path, exc_info=True)
             return None
         if read_result_reports_failure(request.runtime, current):
@@ -415,6 +401,25 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
             logger.debug("read-before-write gate got a failed read for %r; allowing the write (fail-open)", path)
             return None
         return self._check_current_version(request, path, current)
+
+    def _check_batch_snapshot(self, request: ToolCallRequest, path: str, snapshot: str | OSError | UnicodeDecodeError) -> ToolMessage | None:
+        if isinstance(snapshot, str):
+            return self._check_current_version(request, path, snapshot)
+        return self._unreadable_file_block(request.tool_call, path, snapshot)
+
+    def _unreadable_file_block(self, tool_call: dict[str, Any], path: str, exc: Exception) -> ToolMessage | None:
+        # A file that cannot be read as text cannot get a read mark. Keep the
+        # same classification for the preflight and the locked batch snapshot.
+        tool_name = str(tool_call.get("name", "write"))
+        if isinstance(exc, UnicodeDecodeError):
+            return self._blocked_result(tool_call, path, _UNREADABLE_MESSAGE.format(tool_name=tool_name, path=path))
+        if isinstance(exc, OSError):
+            detail = exc.strerror or str(exc)
+            if exc.errno == errno.EFBIG:
+                return self._blocked_result(tool_call, path, _TOO_LARGE_MESSAGE.format(tool_name=tool_name, path=path, detail=detail))
+            if exc.errno in (errno.EACCES, errno.EPERM, errno.EIO):
+                return self._blocked_result(tool_call, path, _UNREADABLE_IO_MESSAGE.format(tool_name=tool_name, path=path, detail=detail))
+        return None
 
     def _check_current_version(self, request: ToolCallRequest, path: str, current: str) -> ToolMessage | None:
         tool_call = request.tool_call
