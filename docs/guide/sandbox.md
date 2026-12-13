@@ -385,6 +385,11 @@ storage permissions. An unclean shutdown can leave `.tool-output-*.tmp` files in
 `tool_output.storage_subdir` (default `.tool-results`) under thread outputs.
 Remove leftovers during thread-data maintenance with all Gateway writers stopped,
 or when deleting the corresponding inactive thread's data.
+When the Gateway writes, restores or removes these files directly in thread
+outputs (local containers, or `thread_data_mounts: true`), it does not follow a
+symlink at `outputs` or at `tool_output.storage_subdir`, because the sandbox can
+create one pointing anywhere on the Gateway host. That output then uses the
+inline fallback, and recovery skips it.
 
 Workspace change summaries scan up to 2,000 files by default, in sorted order:
 the workspace root first, then outputs. A workspace that alone reaches the limit

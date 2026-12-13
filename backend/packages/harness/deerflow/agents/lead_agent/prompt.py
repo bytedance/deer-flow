@@ -129,14 +129,16 @@ class SkillCacheResetPublishError(RuntimeError):
     """
 
 
-def publish_skills_cache_reset(*, user_id: str | None = None) -> str | None:
+def publish_skills_cache_reset(*, user_id: str | None = None, local_cache_invalidated: bool = True) -> str | None:
     """Publish a skills cache reset to every Gateway process sharing the config directory.
 
-    Call after the skill change is durable on disk and this process has
-    refreshed its own caches: peers retire their prompt-layer caches on their
-    next lookup (within one poll interval), while this process remembers the
-    generation so it does not retire the caches it just rebuilt. ``user_id``
-    scopes the reset to one user's custom-skill entries, mirroring
+    Call after the skill change is durable on disk. Peers retire their caches
+    on the next lookup after the poll interval. By default the publisher
+    ignores its own reset because it has already refreshed its caches. Pass
+    ``local_cache_invalidated=False`` if that refresh failed so the publisher
+    also applies the reset on its next poll.
+
+    ``user_id`` scopes the reset to one user's custom-skill entries, mirroring
     :func:`invalidate_user_skill_cache`; omit it for public-skill and
     whole-catalog changes.
 
@@ -162,7 +164,8 @@ def publish_skills_cache_reset(*, user_id: str | None = None) -> str | None:
         generation = SKILLS_CACHE_RESET_MARKER.publish(config_path, user_id=user_id)
     except (OSError, ValueError) as exc:
         raise SkillCacheResetPublishError(f"Could not publish the shared skills cache reset marker ({type(exc).__name__})") from exc
-    _skills_cache_reset_tracker.note_own_publication(generation)
+    if local_cache_invalidated:
+        _skills_cache_reset_tracker.note_own_publication(generation)
     return generation
 
 

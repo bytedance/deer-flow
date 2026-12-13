@@ -378,6 +378,9 @@ make test-blocking-io
 # Behavior suites of the bundled extension examples
 make test-bundled-extensions
 
+# Offline tests for benchmark scripts
+make test-benchmark
+
 # Live DeerFlowClient integration tests (explicit opt-in)
 # Requires a valid root config.yaml and API credentials.
 make test-live
@@ -429,27 +432,34 @@ breaking the handler alone would leave the helper test green.
    `"[]"` for an empty list. Check the old and surviving tests fail on the
    intended assertion, then pass with the correct behavior. Keep the case if
    the evidence is inconclusive. A skipped test cannot prove equivalence.
-3. Check the full offline and blocking-I/O suites above. Account for every
-   changed ID and skip, including cases added upstream. Update affected
-   `backend/.test_durations` keys and preserve unrelated timings.
+3. Run all non-live backend suites on both revisions. In addition to
+   `make test`, run `make test-blocking-io`, `make test-bundled-extensions`
+   and `make test-benchmark`. Account for every changed ID and skip, including
+   cases added upstream. Update affected `backend/.test_durations` keys and
+   preserve unrelated timings.
 4. In the PR, report test and support line changes, timing conditions and
    remaining gaps. Have a reviewer verify the mapping before merging.
 
-For a focused comparison, run this from `backend/` on each revision with
-the same paths. Keep both JSON reports outside the checkout.
+For the focused comparison in step 1, set `--source` to the module or package
+under review. The example below covers message serialization in `deerflow.client`.
+Run it from `backend/` on both revisions with the same source and test paths.
+Keep both JSON reports outside the checkout.
 
 ```bash
 report_dir=$(mktemp -d)
 PYTHONPATH=. uv run --with coverage python -m coverage run --branch \
   --data-file="$report_dir/.coverage" \
-  --source=app,packages/harness/deerflow,packages/extension-api/deerflow_extension_api \
+  --source=deerflow.client \
   -m pytest -q tests/test_serialize_message_content.py
 uv run --with coverage python -m coverage json --data-file="$report_dir/.coverage" -o "$report_dir/coverage.json"
 ```
 
 Compare `executed_lines` and `executed_branches` for each file in the reports.
-Run the full affected suites without tracing to verify timing assertions.
-Coverage instrumentation can slow down even unchanged code.
+If the behavior crosses package boundaries, repeat the comparison on both
+revisions with a broader scope such as
+`--source=app,packages/harness/deerflow,packages/extension-api/deerflow_extension_api`.
+Run the full suites in step 3 without tracing so instrumentation does not
+affect timing assertions.
 
 ### PR Regression Checks
 
