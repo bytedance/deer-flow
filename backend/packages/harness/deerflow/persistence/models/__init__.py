@@ -32,6 +32,7 @@ from deerflow.persistence.managed_subagents.model import ManagedSubagentRow
 from deerflow.persistence.mcp_agent_grants.model import McpAgentGrantRow
 from deerflow.persistence.mcp_oauth_tokens.model import McpOAuthTokenRow
 from deerflow.persistence.mcp_tasks.model import McpTaskRow
+from deerflow.persistence.mcp_user_credentials.model import McpUserCredentialRow
 from deerflow.persistence.models.run_event import RunEventRow, RunEventThreadSeqRow
 from deerflow.persistence.notification_deliveries.model import NotificationDeliveryRow
 from deerflow.persistence.personal_access_tokens.model import PersonalAccessTokenRow
@@ -51,6 +52,7 @@ from deerflow.persistence.user.model import UserPreferenceRow, UserRow
 from deerflow.persistence.webhook_delivery.model import WebhookDeliveryRow
 
 __all__ = [
+    "McpUserCredentialRow",
     "ShareArtifactRow",
     "ThreadShareRow",
     "ToolApprovalRow",

@@ -44,6 +44,7 @@ from app.gateway.routers import (
     mcp,
     mcp_agent_auth,
     mcp_tasks,
+    mcp_user_credentials,
     mcp_user_oauth,
     memory,
     models,
@@ -805,9 +806,10 @@ async def _gateway_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     # Initialize LangGraph runtime components (StreamBridge, RunManager, checkpointer, store)
     from app.gateway.mcp_oauth_tokens import mcp_oauth_token_persistence
+    from app.gateway.mcp_user_credentials import mcp_user_credential_persistence
     from app.gateway.personal_mcp_access import personal_mcp_authority
 
-    async with personal_mcp_authority(), mcp_oauth_token_persistence(startup_config), _runtime_with_mcp_pool_shutdown(app, startup_config):
+    async with personal_mcp_authority(), mcp_oauth_token_persistence(startup_config), mcp_user_credential_persistence(startup_config), _runtime_with_mcp_pool_shutdown(app, startup_config):
         logger.info("LangGraph runtime initialised")
 
         # Check admin bootstrap state and migrate orphan threads after admin exists.
@@ -1430,6 +1432,7 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     app.include_router(mcp.router)
     app.include_router(personal_mcp.router)
     app.include_router(mcp_user_oauth.router)
+    app.include_router(mcp_user_credentials.router)
 
     # Durable MCP tasks are scoped to their owning thread.
     app.include_router(mcp_tasks.router)

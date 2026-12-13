@@ -30,6 +30,7 @@ from langchain_core.tools import ToolException
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpUserScopedAuthConfig
 from deerflow.mcp.client import build_server_params, without_env_var
+from deerflow.mcp.credential_store import McpCredentialStoreUnavailable, McpUserCredential, get_mcp_user_credential_store
 from deerflow.mcp.headers import (
     apply_header_overrides,
     header_spellings,
@@ -42,6 +43,17 @@ logger = logging.getLogger(__name__)
 _CREDENTIAL_SCOPE_KEY = secrets.token_bytes(32)
 _CREDENTIAL_GENERATIONS_LOCK = threading.Lock()
 _CREDENTIAL_GENERATIONS: dict[tuple[str, str, str], tuple[str | None, int]] = {}
+
+
+def resolve_user_credential(server_name: str, user_id: str, auth: McpUserScopedAuthConfig) -> McpUserCredential | None:
+    """Resolve one credential. SQL and key loading require a worker thread."""
+    if auth.credential_source == "database":
+        try:
+            return get_mcp_user_credential_store().load(user_id, server_name)
+        except McpCredentialStoreUnavailable:
+            raise ToolException("MCP credential storage is unavailable. Try again later.") from None
+    value = auth.users.get(user_id, "")
+    return McpUserCredential(value, "") if value else None
 
 
 def _credential_generation(server_name: str, user_id: str, env_var: str, credential: str | None) -> str | None:
@@ -71,12 +83,20 @@ def user_scoped_stdio_catalog_revision(user_id: str, mcp_plugins: list[str] | No
             selected = selected_mcp_server_names(mcp_plugins, config)
             servers = {name: server for name, server in servers.items() if name in selected}
         entries = []
+        database_revisions = None
         for name, server in servers.items():
             if not server.uses_user_scoped_stdio_auth:
                 continue
             snapshot = server.model_dump(mode="json")
             snapshot["user_auth"]["users"] = {user_id: server.user_auth.users.get(user_id, "")}
+            if server.user_auth.credential_source == "database":
+                if database_revisions is None:
+                    database_revisions = get_mcp_user_credential_store().revisions(user_id)
+                snapshot["credential_revision"] = database_revisions.get(name)
             entries.append((name, snapshot))
+    except McpCredentialStoreUnavailable:
+        # An outage must never reuse a previously successful catalog revision.
+        return secrets.token_hex(32)
     except Exception:
         return None
     if not entries:
@@ -107,7 +127,8 @@ async def resolve_stdio_user_connection(
     auth = server.user_auth if server is not None else None
     if server is None or not server.enabled or server.type != "stdio" or auth is None or not auth.enabled or auth.env_var != env_var:
         raise ToolException("This MCP server credential configuration changed; start a new run")
-    credential = auth.users.get(user_id, "")
+    resolved = await asyncio.to_thread(resolve_user_credential, server_name, user_id, auth)
+    credential = resolved.value if resolved else ""
     generation = _credential_generation(server_name, user_id, env_var, credential or None)
     if not credential:
         raise ToolException(f"No credential is configured for your account on MCP server '{server_name}'.")
@@ -118,6 +139,8 @@ async def resolve_stdio_user_connection(
     # Track changes without retaining credentials. The counter makes rolling a
     # credential back to an earlier value produce a new session generation.
     assert generation is not None
+    if resolved and resolved.revision:
+        generation = hmac.new(_CREDENTIAL_SCOPE_KEY, f"{generation}:{resolved.revision}".encode(), "sha256").hexdigest()
     return connection, generation
 
 
@@ -145,6 +168,7 @@ def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> A
     ``build_oauth_tool_interceptor``).
     """
     user_auth_by_server: dict[str, McpUserScopedAuthConfig] = {}
+    urls_by_server: dict[str, str | None] = {}
     # The server's static header spellings, so a configured ``header`` that
     # differs from the static one only in case still *replaces* it at the
     # adapter's case-sensitive connection merge (see ``mcp/headers.py``).
@@ -157,6 +181,7 @@ def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> A
             # rather than through HTTP request metadata.
             continue
         user_auth_by_server[server_name] = server_config.user_auth
+        urls_by_server[server_name] = server_config.url
         spellings_by_server[server_name] = header_spellings(server_config.headers)
 
     if not user_auth_by_server:
@@ -178,7 +203,16 @@ def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> A
         # Empty string covers a `$ENV_VAR` reference whose variable was unset:
         # ExtensionsConfig.resolve_env_variables stores "" for those, and an
         # empty credential must fail closed rather than send an empty header.
-        credential = user_auth.users.get(user_id, "")
+        if user_auth.credential_source == "database":
+            try:
+                live = await asyncio.to_thread(ExtensionsConfig.from_file)
+            except Exception:
+                raise ToolException("The MCP credential configuration is unavailable. Try again later.") from None
+            server = live.get_enabled_mcp_servers().get(request.server_name)
+            if server is None or server.type not in ("http", "sse") or server.user_auth != user_auth or server.url != urls_by_server[request.server_name]:
+                raise ToolException("This MCP server credential configuration changed; start a new run")
+        resolved = await asyncio.to_thread(resolve_user_credential, request.server_name, user_id, user_auth)
+        credential = resolved.value if resolved else ""
         if not credential:
             if user_auth.on_missing == "passthrough":
                 return await handler(request)
@@ -193,7 +227,8 @@ def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> A
             # UUID via the embedded Gateway). It is the caller's own id, so
             # surfacing it leaks nothing across users.
             raise ToolException(
-                f"No credential is configured for your account (user id '{user_id}') on MCP server '{request.server_name}'. Ask the operator to add this exact id to that server's user_auth.users map (or set its environment variable)."
+                f"No credential is configured for your account (user id '{user_id}') on MCP server '{request.server_name}'. "
+                "Configure your credential using the user credential API when database storage is enabled, or ask the operator to update user_auth.users."
             )
 
         # A credential the transport would refuse (trailing newline from a

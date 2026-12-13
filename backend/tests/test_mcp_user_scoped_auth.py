@@ -746,7 +746,8 @@ async def test_stdio_discovery_ignores_unselected_and_disabled_servers(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_stdio_discovery_and_calls_isolate_real_user_processes(monkeypatch, tmp_path):
+@pytest.mark.parametrize("credential_source", ["config", "database"])
+async def test_stdio_discovery_and_calls_isolate_real_user_processes(monkeypatch, tmp_path, credential_source):
     import sys
 
     from deerflow.config.paths import Paths
@@ -767,6 +768,24 @@ async def test_stdio_discovery_and_calls_isolate_real_user_processes(monkeypatch
         newline="\n",
     )
     config = _stdio_config({"alice": "alice-secret", "bob": "bob-secret"})
+    engine = None
+    store = None
+    if credential_source == "database":
+        import sqlalchemy as sa
+        from cryptography.fernet import Fernet
+        from sqlalchemy.orm import sessionmaker
+
+        from deerflow.config.credentials_key import CredentialsCipher
+        from deerflow.mcp import credential_store
+        from deerflow.persistence.mcp_user_credentials import McpUserCredentialRow, SqlMcpUserCredentialRepository
+
+        engine = sa.create_engine(f"sqlite:///{(tmp_path / 'credentials.db').as_posix()}")
+        McpUserCredentialRow.__table__.create(engine)
+        store = credential_store.McpUserCredentialStore(SqlMcpUserCredentialRepository(sessionmaker(engine)), cipher=CredentialsCipher.from_keys([Fernet.generate_key()]))
+        for owner, value in config.mcp_servers["shared"].user_auth.users.items():
+            await asyncio.to_thread(store.save, owner, "shared", value)
+        config.mcp_servers["shared"].user_auth = config.mcp_servers["shared"].user_auth.model_copy(update={"credential_source": "database", "users": {}})
+        monkeypatch.setattr(credential_store, "_store", store)
     config.mcp_servers["shared"].command = sys.executable
     config.mcp_servers["shared"].args = [str(script)]
     monkeypatch.setattr(ExtensionsConfig, "from_file", classmethod(lambda cls, config_path=None: config))
@@ -789,10 +808,16 @@ async def test_stdio_discovery_and_calls_isolate_real_user_processes(monkeypatch
             await alice_tool.coroutine(deerflow_runtime=runtime("bob"))
 
         first_keys = set(pool._entries)
-        config.mcp_servers["shared"].user_auth.users["alice"] = "rotated-secret"
+        if store is not None:
+            await asyncio.to_thread(store.save, "alice", "shared", "rotated-secret")
+        else:
+            config.mcp_servers["shared"].user_auth.users["alice"] = "rotated-secret"
         await alice_tool.coroutine(deerflow_runtime=runtime("alice"))
         assert len(set(pool._entries) - first_keys) == 1
-        config.mcp_servers["shared"].user_auth.users.pop("alice")
+        if store is not None:
+            await asyncio.to_thread(store.revoke, "alice", "shared")
+        else:
+            config.mcp_servers["shared"].user_auth.users.pop("alice")
         with pytest.raises(ToolException, match="No credential"):
             await alice_tool.coroutine(deerflow_runtime=runtime("alice"))
 
@@ -801,6 +826,8 @@ async def test_stdio_discovery_and_calls_isolate_real_user_processes(monkeypatch
         assert all(mcp_scope_belongs_to_thread(key[1], user_id="bob", thread_id="thread") for key in pool._entries)
     finally:
         await pool.close_all()
+        if engine is not None:
+            await asyncio.to_thread(engine.dispose)
 
 
 @pytest.mark.asyncio

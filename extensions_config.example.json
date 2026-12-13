@@ -29,6 +29,17 @@
       },
       "description": "Optional anonymous Parallel Search tools for web search and fetching requested URLs"
     },
+    "user-auth-example": {
+      "enabled": false,
+      "type": "http",
+      "url": "https://mcp.example.invalid/mcp",
+      "user_auth": {
+        "credential_source": "database",
+        "header": "Authorization",
+        "on_missing": "deny"
+      },
+      "description": "Per-user encrypted SQL credentials managed through /api/mcp/user-credentials"
+    },
     "openviking": {
       "enabled": false,
       "type": "http",

@@ -144,6 +144,103 @@ connection settings.
 
 User-scoped stdio credentials cannot currently be combined with `task_toolsets`.
 
+## Database storage for per-user credentials
+
+Deployment MCP servers can keep each user's credential encrypted in SQL by
+setting `user_auth.credential_source` to `"database"`. The default `"config"`
+preserves the existing `users` mapping. This applies to stdio, HTTP and SSE.
+The JSON file holds server settings only when database storage is selected.
+
+```json
+{
+  "mcpServers": {
+    "shared": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["your-mcp-server"],
+      "user_auth": {
+        "credential_source": "database",
+        "env_var": "SERVICE_TOKEN",
+        "on_missing": "deny"
+      }
+    },
+    "remote": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "user_auth": {
+        "credential_source": "database",
+        "header": "Authorization"
+      }
+    }
+  }
+}
+```
+
+Configure `database.backend` as `sqlite` or `postgres` in `config.yaml`. Gateway
+startup creates or migrates the `mcp_user_credentials` table. The composite key
+is the authenticated storage user ID and deployment server name. Secret values
+use the existing Fernet credentials cipher. Multi-instance deployments require
+shared PostgreSQL and the same `DEER_FLOW_CREDENTIALS_KEY` on every instance.
+Back up that key separately from the database. The memory database backend
+cannot serve this credential source.
+
+An authenticated interactive session can manage its own credentials through
+the following API. Send normal session cookies and the CSRF header required by
+your deployment. PATs and internal tokens cannot manage these credentials.
+
+```http
+GET /api/mcp/user-credentials
+PUT /api/mcp/user-credentials/remote
+Content-Type: application/json
+
+{"credential": "Bearer your-token"}
+```
+
+`GET` returns enabled database-backed server names and a `configured` boolean.
+It never returns credentials. `PUT` saves or replaces one credential and returns
+204. The value is literal, with a maximum of 16,384 characters. For HTTP/SSE,
+include any required scheme such as `Bearer` in the value. No environment
+variable substitution is performed on saved credentials.
+
+```http
+DELETE /api/mcp/user-credentials/remote
+```
+
+`DELETE` returns 204 and clears the ciphertext. A versioned tombstone invalidates
+cached stdio catalogs on other workers. Existing credentials for disabled or
+removed servers can also be deleted by their known name. Percent-encode server
+names when placing them in URLs. Responses use `Cache-Control: no-store`.
+These endpoints currently have no dedicated frontend settings screen.
+
+Database mode requires an empty `users` map and `on_missing: "deny"`. Missing,
+revoked or undecryptable credentials deny calls. Storage failures deny calls
+without falling back to static server credentials. HTTP/SSE calls reread the
+credential for each request. Cached HTTP/SSE tools reject a changed destination
+or credential configuration and require a new run. Stdio discovery and calls use
+the caller's current credential, and each committed change creates a new session generation, including
+changing a value back to an earlier value. Calls already in progress are allowed
+to finish. Revocation does not revoke the upstream service's token.
+
+To migrate an existing `users` mapping, preserve the values securely, remove
+the mapping, and switch the server to database storage during a maintenance
+window. Each user then saves their credential through their own session.
+Credentials remain unavailable until saved. There is no automatic import or
+administrator API for writing another user's secret. Remove credentials before
+repurposing a server name for a different service.
+
+For encryption-key rotation, list the new key first and retain the old key in
+`DEER_FLOW_CREDENTIALS_KEY` until all credentials encrypted by it have been saved
+again. New writes use the first key and reads try all configured keys. See
+[credentials-key configuration](CONFIGURATION.md#credentials-encryption-key-deer_flow_credentials_key)
+for the key-list format.
+
+The Gateway installs the credential store for its runtime lifetime. Embedded
+harness hosts must bootstrap the SQL schema and install an
+`McpUserCredentialStore` with `set_mcp_user_credential_store` themselves, restoring
+the previous store at shutdown. Synchronous store operations belong in worker
+threads when called from async code. Database credentials are deployment-server
+configuration and cannot be selected for personal MCP connections.
+
 ## OpenViking MCP Tools
 
 OpenViking's official server exposes a Streamable HTTP MCP endpoint at `/mcp`.
