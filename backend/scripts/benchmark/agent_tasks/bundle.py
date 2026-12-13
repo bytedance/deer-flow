@@ -637,16 +637,20 @@ def repetition_of(name: str) -> int | None:
 
 def _record_directories(out: Path) -> list[Path]:
     root = out / "trials"
-    return [path.parent for path in root.glob(f"*/*/*/{TRIAL_FILE}")] if root.is_dir() else []
+    if not root.is_dir():
+        return []
+    return sorted({path.parent for name in (TRIAL_FILE, SEAL_FILE) for path in root.glob(f"*/*/*/{name}")})
 
 
 def iter_trials(out: Path) -> Iterator[TrialBundle]:
-    """Every trial directory that has a ``trial.json``, ordered by task, arm, repetition.
+    """Every trial directory that has a ``trial.json`` or a ``seal.json``, ordered by task, arm, repetition.
 
-    A directory that is not named for a repetition is not a trial directory,
-    whatever it holds: a copy someone left beside a trial must not be graded as
-    a second trial, and must not stop the grading of the others.
-    ``stray_trial_directories`` lists those.
+    A sealed directory that lost its record is still a trial that ran: it is
+    listed, its seal no longer holds, and it must not read as a trial that
+    never started. A directory that is not named for a repetition is not a
+    trial directory, whatever it holds: a copy someone left beside a trial must
+    not be graded as a second trial, and must not stop the grading of the
+    others. ``stray_trial_directories`` lists those.
     """
     found = [(directory, repetition_of(directory.name)) for directory in _record_directories(out)]
     trials = [(directory.parent.parent.name, directory.parent.name, rep, directory) for directory, rep in found if rep is not None]
@@ -655,7 +659,7 @@ def iter_trials(out: Path) -> Iterator[TrialBundle]:
 
 
 def stray_trial_directories(out: Path) -> list[Path]:
-    """Directories below ``trials/`` that hold a ``trial.json`` and are not named for a repetition."""
+    """Directories below ``trials/`` that hold a record or a seal and are not named for a repetition."""
     return sorted(directory for directory in _record_directories(out) if repetition_of(directory.name) is None)
 
 

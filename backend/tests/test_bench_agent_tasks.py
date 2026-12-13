@@ -443,6 +443,17 @@ def test_sealing_again_makes_a_seal_that_an_earlier_grade_does_not_name(tmp_path
     assert verify_seal(out, control, plan) is None and seal_digest(control) != before
 
 
+def test_a_sealed_trial_that_lost_its_record_is_still_listed(tmp_path: Path):
+    out, plan, control, treatment = _sealed_pair(tmp_path)
+
+    (control / TRIAL_FILE).unlink()
+
+    # It ran, so it must not read as a trial that never started; its seal says what is wrong with it.
+    assert [bundle.directory for bundle in iter_trials(out)] == [control, treatment]
+    assert verify_seal(out, control, plan) == "trial.json was sealed and is missing"
+    assert stray_trial_directories(out) == []
+
+
 def test_a_sealed_trial_cannot_be_checked_once_its_plan_is_gone(tmp_path: Path):
     out, plan, control, _ = _sealed_pair(tmp_path)
 
