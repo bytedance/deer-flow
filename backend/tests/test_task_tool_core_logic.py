@@ -1496,9 +1496,11 @@ def test_task_tool_context_mode_schema_rejects_unknown_mode():
 
 
 @pytest.mark.parametrize("mcp_plugins", [None, [], ["stable-plugin"]])
-def test_task_tool_propagates_tool_groups_to_subagent(monkeypatch, mcp_plugins):
+@pytest.mark.parametrize("child", [None, [], ["worker-plugin"]])
+def test_task_tool_propagates_tool_groups_to_subagent(monkeypatch, mcp_plugins, child):
     """Verify tool_groups from parent metadata are passed to get_available_tools(groups=...)."""
     config = _make_subagent_config()
+    config.mcp_plugins = child
     parent_tool_groups = ["file:read", "file:write", "bash"]
     runtime = SimpleNamespace(
         state={
@@ -1544,8 +1546,20 @@ def test_task_tool_propagates_tool_groups_to_subagent(monkeypatch, mcp_plugins):
 
     assert _task_tool_message(output).content == "Task Succeeded. Result: done"
     assert captured["uploaded_files"] == []
-    # The key assertion: groups should be propagated from parent metadata
-    get_available_tools.assert_called_once_with(model_name="ark-model", groups=parent_tool_groups, subagent_enabled=False, include_upload_tool=True, mcp_user_id="alice", **({"mcp_plugins": mcp_plugins} if mcp_plugins is not None else {}))
+    selected = child if child is not None else mcp_plugins
+    selection_kwargs = {}
+    if selected is not None:
+        selection_kwargs = {"mcp_plugins": selected, "subagent_mcp_legacy_ids": child is None, "subagent_mcp_explicit": child is not None}
+        if selected and child is None:
+            selection_kwargs["mcp_preserve_inherited_names"] = True
+    get_available_tools.assert_called_once_with(
+        model_name="ark-model",
+        groups=parent_tool_groups,
+        subagent_enabled=False,
+        include_upload_tool=True,
+        mcp_user_id="alice",
+        **selection_kwargs,
+    )
 
 
 def test_task_tool_uses_subagent_model_override_for_tool_loading(monkeypatch):

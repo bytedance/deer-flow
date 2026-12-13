@@ -7887,6 +7887,53 @@ class TestExecutionTimeoutStartsAtAdmission:
         return executor
 
     @pytest.mark.anyio
+    async def test_queued_batch_loads_approval_policy_when_it_gets_capacity(self, classes, base_config, monkeypatch):
+        from deerflow.config.app_config import AppConfig
+        from deerflow.config.hitl_approval_config import HitlApprovalConfig
+
+        module = importlib.import_module("deerflow.subagents.executor")
+        initial = AppConfig.model_validate(
+            {
+                "models": [{"name": "offline", "use": "langchain_openai:ChatOpenAI", "model": "offline"}],
+                "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+                "hitl_approval": {"enabled": True, "default_mode": "full", "allowed_modes": ["ask", "full"]},
+            }
+        )
+        current = initial
+        policy_reads = []
+
+        def read_config(*, use_runtime_override):
+            policy_reads.append(use_runtime_override)
+            return current
+
+        monkeypatch.setattr(module, "get_app_config", read_config)
+        capacity = self._capacity()
+        executor = classes["SubagentExecutor"](
+            config=base_config,
+            tools=[],
+            thread_id="approval-policy-capacity",
+            app_config=initial,
+            execution_capacity=capacity,
+            tool_approval_mode="full",
+            reload_approval_policy=True,
+        )
+        admitted = AsyncMock()
+        monkeypatch.setattr(executor, "_aexecute_admitted", admitted)
+
+        async with capacity.slot():
+            execution = asyncio.create_task(executor._aexecute("Wait for current policy"))
+            async with asyncio.timeout(5):
+                while capacity.snapshot().queued == 0:
+                    await asyncio.sleep(0)
+            assert not policy_reads
+            current = initial.model_copy(update={"hitl_approval": HitlApprovalConfig(enabled=True, default_mode="ask", allowed_modes=["ask"])})
+        result = await asyncio.wait_for(execution, timeout=5)
+        assert result.status is classes["SubagentStatus"].FAILED
+        assert "Tool approval mode is not allowed" in result.error
+        assert policy_reads == [False]
+        admitted.assert_not_awaited()
+
+    @pytest.mark.anyio
     async def test_async_queue_wait_does_not_consume_execution_timeout(self, classes, base_config, monkeypatch):
         from dataclasses import replace
 
@@ -8337,3 +8384,13 @@ class TestExecutionTimeoutStartsAtAdmission:
             if execution_id is not None:
                 module.request_cancel_background_task(execution_id)
                 module.force_cleanup_background_task(execution_id)
+
+
+def test_executor_legacy_positional_context(classes, base_config):
+    snapshot, gate = object(), object()
+    # Slots 27 through 32 were positional in the public constructor.
+    executor = classes["SubagentExecutor"](base_config, [], *([None] * 13), False, *([None] * 10), snapshot, "incarnation", gate, None, None, ("skill",))
+    assert executor.context_snapshot is snapshot
+    assert executor.thread_incarnation == "incarnation"
+    assert executor.input_gate is gate
+    assert executor._parent_sandbox_skills == {"skill"}

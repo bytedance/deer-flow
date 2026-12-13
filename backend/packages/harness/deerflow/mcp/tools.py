@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
@@ -14,13 +14,13 @@ from typing import Any
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
-from langchain_core.tools import BaseTool, StructuredTool
+from langchain_core.tools import BaseTool, StructuredTool, ToolException
 from langgraph.config import get_config
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, resolve_effective_mcp_routing
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, Paths, get_paths
 from deerflow.constants import DEFAULT_MCP_SESSION_INIT_TIMEOUT, MCP_TMP_SUBDIR
-from deerflow.mcp.client import build_server_params, build_servers_config, stdio_binding_fingerprint, without_env_var
+from deerflow.mcp.client import build_server_params, build_servers_config, deployment_transport_verifier, guard_mcp_http_connection, guard_personal_http_connection, mcp_http_request_scope, stdio_binding_fingerprint, without_env_var
 from deerflow.mcp.headers import apply_header_overrides
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors, compose_tool_interceptors
 from deerflow.mcp.oauth import OAuthTokenManager, build_oauth_tool_interceptor, get_initial_oauth_headers
@@ -35,6 +35,7 @@ from deerflow.mcp.session_pool import (
 from deerflow.mcp.tasks import ORDINARY_MCP_TASK_DRIVER, TaskSubmitRequest
 from deerflow.mcp.tasks.runtime import (
     McpTaskConfigurationError,
+    frozen_task_server_conflicts,
     get_mcp_task_oauth_token_manager,
     get_mcp_task_submitter,
     validate_mcp_task_config_snapshot,
@@ -42,7 +43,7 @@ from deerflow.mcp.tasks.runtime import (
 from deerflow.mcp.user_scoped_auth import resolve_stdio_user_connection
 from deerflow.mcp_scope import mcp_session_scope_key, runtime_thread_incarnation
 from deerflow.reflection import resolve_variable
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import is_ownerless_subagent, resolve_runtime_owner, resolve_runtime_user_id
 from deerflow.tools.mcp_metadata import tag_mcp_routing, tag_mcp_tool
 from deerflow.tools.resource_placeholder import model_visible_location, resource_placeholder_text
 from deerflow.tools.sync import make_sync_tool_wrapper
@@ -847,12 +848,21 @@ def _make_session_pool_tool(
             session_env.setdefault("TMP", str(tmp_dir))
             session_env.setdefault("TEMP", str(tmp_dir))
             session_connection["env"] = session_env
+
+        async def verify_personal_session() -> None:
+            from deerflow.mcp.personal_access import require_current_personal_connection
+
+            await require_current_personal_connection(user_id, server_name)
+
+        if effective_domain == "personal":
+            await verify_personal_session()
         if binding is not None:
             session_request = pool.get_session(
                 server_name,
                 scope_key,
                 session_connection,
                 binding=binding,
+                **({"verify_create": verify_personal_session} if effective_domain == "personal" else {}),
             )
         elif effective_domain == "deployment":
             # Compatibility for direct unit-test fakes that construct this
@@ -990,6 +1000,7 @@ def _make_background_submit_tool(
     cancel_tool: str,
     connection_scope: str,
     agent_auth: bool = False,
+    requires_verified_owner: bool = False,
 ) -> BaseTool:
     background_contract = f"Submitted as durable background task {task_name!r}; returns a DeerFlow task ID immediately and status polling is handled automatically."
 
@@ -997,6 +1008,14 @@ def _make_background_submit_tool(
         deerflow_runtime: Runtime | None = None,
         **arguments: Any,
     ) -> dict[str, Any]:
+        # A detached worker cannot recover the live absence of an owner from
+        # the compatibility storage ID recorded for this task.
+        from deerflow.utils.assembly_io import check_assembly_cancelled
+
+        check_assembly_cancelled()
+        owner_verified = not is_ownerless_subagent(deerflow_runtime) and resolve_runtime_owner(deerflow_runtime) is not None
+        if requires_verified_owner and not owner_verified:
+            raise ToolException("This background MCP tool requires an identified owner")
         submitter = get_mcp_task_submitter()
         thread_id = _extract_thread_id(deerflow_runtime)
         user_id = resolve_runtime_user_id(deerflow_runtime)
@@ -1023,6 +1042,7 @@ def _make_background_submit_tool(
                     "status_tool": status_tool,
                     "cancel_tool": cancel_tool,
                     "connection_scope": connection_scope,
+                    "owner_verified": owner_verified,
                     **({"agent_auth": agent_reference} if agent_reference is not None else {}),
                 },
             ),
@@ -1039,7 +1059,7 @@ def _make_background_submit_tool(
         description=(f"{tool.description}\n\n{background_contract}" if tool.description else background_contract),
         args_schema=tool.args_schema,
         coroutine=submit_in_background,
-        metadata=tool.metadata,
+        metadata={**(tool.metadata or {}), "deerflow_mcp_durable_submit": True},
     )
 
 
@@ -1079,6 +1099,7 @@ def _configure_task_tools_for_server(
     hidden = {raw_name for toolset in server_config.task_toolsets for raw_name in (toolset.status_tool, toolset.cancel_tool)}
     submit_by_name = {toolset.submit_tool: toolset for toolset in server_config.task_toolsets}
     configured: list[BaseTool] = []
+    requires_verified_owner = server_config.type in ("http", "sse") and server_config.user_auth is not None and server_config.user_auth.enabled
     for tool in tools:
         raw_name = _raw_mcp_tool_name(
             tool,
@@ -1101,6 +1122,7 @@ def _configure_task_tools_for_server(
                 cancel_tool=toolset.cancel_tool,
                 connection_scope=connection_scope,
                 agent_auth=server_config.agent_auth,
+                requires_verified_owner=requires_verified_owner,
             )
         )
     return configured
@@ -1122,9 +1144,15 @@ class ServerDiscoveryResult:
     binding: ServerBinding | None = field(default=None, repr=False)
 
 
+def _is_durable_submit(tool: BaseTool) -> bool:
+    return (getattr(tool, "metadata", None) or {}).get("deerflow_mcp_durable_submit") is True
+
+
 def _flatten_server_tool_groups(
     enabled_order: Collection[str],
     groups: Mapping[str, ServerDiscoveryResult],
+    *,
+    include_durable_submit: bool = True,
 ) -> list[BaseTool]:
     """Flatten grouped results in enabled-server declaration order.
 
@@ -1152,6 +1180,8 @@ def _flatten_server_tool_groups(
         if name not in groups:
             continue
         for tool in groups[name].tools:
+            if not include_durable_submit and _is_durable_submit(tool):
+                continue
             bound_name = getattr(tool, "name", None)
             if isinstance(bound_name, str) and bound_name in serving_server:
                 logger.warning(
@@ -1223,6 +1253,8 @@ def _prepare_server_client(
     initial_oauth_header: str | None,
     oauth_token_manager: OAuthTokenManager,
     connection_scope: MCPPoolDomain = "deployment",
+    personal_user_id: str | None = None,
+    verify_deployment: Callable[[], Awaitable[None]] | None = None,
 ) -> _PreparedServerClient:
     """Build the client/interceptors for one selected server."""
     server_cfg = extensions_config.mcp_servers.get(server_name)
@@ -1232,13 +1264,40 @@ def _prepare_server_client(
     server_view = extensions_config.model_copy(
         update={"mcp_servers": {server_name: extensions_config.mcp_servers[server_name]}},
     )
+
+    async def allow_personal_call(name: str) -> bool:
+        from deerflow.mcp.personal_access import require_current_personal_connection
+
+        assert personal_user_id is not None
+        await require_current_personal_connection(personal_user_id, name)
+        return True
+
+    async def allow_deployment_call(_name: str) -> bool:
+        assert verify_deployment is not None
+        await verify_deployment()
+        return True
+
     tool_interceptors = build_mcp_tool_interceptors(
         server_view,
         connection_scope=connection_scope,
-        oauth_builder=lambda config: build_oauth_tool_interceptor(config, token_manager=oauth_token_manager),
+        verify_deployment_user_auth=verify_deployment is not None,
+        oauth_builder=lambda config: build_oauth_tool_interceptor(
+            config,
+            token_manager=oauth_token_manager,
+            allow_server=allow_personal_call if personal_user_id is not None else allow_deployment_call if verify_deployment is not None else None,
+        ),
         resolver=resolve_variable,
         target_logger=logger,
     )
+    if transport != "stdio" or personal_user_id is not None:
+
+        async def verify_before_call(request: Any, handler: Any) -> Any:
+            if personal_user_id is not None:
+                await allow_personal_call(server_name)
+            async with mcp_http_request_scope():
+                return await handler(request)
+
+        tool_interceptors.append(verify_before_call)
     if transport != "stdio":
         # Outermost, so it sees the result after every other interceptor.
         tool_interceptors = [_structured_only_text_interceptor, *tool_interceptors]
@@ -1249,6 +1308,12 @@ def _prepare_server_client(
             connection.get("headers", {}),
             {"Authorization": initial_oauth_header},
         )
+
+    if transport in ("sse", "http"):
+        if personal_user_id is not None:
+            guard_personal_http_connection(connection, personal_user_id, server_name)
+        else:
+            guard_mcp_http_connection(connection, verify_deployment)
 
     client = client_cls(
         {server_name: connection},
@@ -1265,51 +1330,106 @@ def _prepare_server_client(
     )
 
 
+async def _list_verified_stdio_tools(
+    prepared: _PreparedServerClient,
+    load_mcp_tools_fn: Any,
+    verify_request: Callable[[], Awaitable[None]],
+) -> list[BaseTool]:
+    from deerflow.mcp.cache import McpDiscoveryChanged
+
+    denied = None
+    async with prepared.client.session(prepared.server_name, auto_initialize=False) as session:
+
+        class VerifiedToolListing:
+            async def list_tools(self, *args, **kwargs):
+                await verify_request()
+                return await session.list_tools(*args, **kwargs)
+
+        try:
+            await verify_request()
+            await session.initialize()
+            # The stdio binding replaces these tool coroutines with pooled
+            # calls. This SDK session owns only initialization and listing.
+            return await load_mcp_tools_fn(
+                VerifiedToolListing(),
+                callbacks=prepared.client.callbacks,
+                server_name=prepared.server_name,
+                tool_interceptors=prepared.tool_interceptors,
+                tool_name_prefix=prepared.tool_name_prefix,
+            )
+        except (McpDiscoveryChanged, ToolException) as exc:
+            # Preserve the policy signal across the SDK's AnyIO task groups.
+            denied = exc
+    assert denied is not None
+    raise denied
+
+
 async def _discover_server_tools(
     prepared_client: _PreparedServerClient,
     *,
     load_mcp_tools_fn: Any,
+    allow_server: Callable[[str], Awaitable[bool]] | None = None,
 ) -> tuple[str, _RawServerDiscovery | None]:
     """Run only the discovery await for one selected MCP server."""
+    from deerflow.mcp.cache import McpDiscoveryChanged
+
     server_name = prepared_client.server_name
     connection = prepared_client.connection
     client = prepared_client.client
 
-    try:
-        if prepared_client.tool_name_prefix:
-            discovery = client.get_tools(server_name=server_name)
-        else:
-            discovery = load_mcp_tools_fn(
-                None,
-                connection=connection,
-                callbacks=client.callbacks,
-                server_name=server_name,
-                tool_interceptors=client.tool_interceptors,
-                tool_name_prefix=False,
-            )
+    if allow_server is not None and not await allow_server(server_name):
+        return server_name, None
 
+    async def verify_request() -> None:
+        assert allow_server is not None
+        if not await allow_server(server_name):
+            raise ToolException("The selected personal MCP connection is no longer available")
+
+    async def list_tools():
+        if allow_server is not None and connection.get("transport", "stdio") == "stdio":
+            return await _list_verified_stdio_tools(prepared_client, load_mcp_tools_fn, verify_request)
+        if prepared_client.tool_name_prefix:
+            return await client.get_tools(server_name=server_name)
+        return await load_mcp_tools_fn(
+            None,
+            connection=connection,
+            callbacks=client.callbacks,
+            server_name=server_name,
+            tool_interceptors=client.tool_interceptors,
+            tool_name_prefix=False,
+        )
+
+    async def discover():
+        discovery = list_tools()
         if prepared_client.session_init_timeout is not None:
             # Timeout tool discovery (subprocess spawn + initialize +
             # tools/list) so a hung stdio server cannot block agent
             # construction indefinitely. This runs per server so one slow
             # server does not prevent healthy siblings from contributing.
             try:
-                server_tools = await asyncio.wait_for(discovery, timeout=prepared_client.session_init_timeout)
+                return await asyncio.wait_for(discovery, timeout=prepared_client.session_init_timeout)
             except TimeoutError:
                 logger.warning(
                     "Skipping MCP server '%s' after tool discovery timed out (%.1fs)",
                     server_name,
                     prepared_client.session_init_timeout,
                 )
-                return server_name, None
-        else:
-            server_tools = await discovery
+                return None
+        return await discovery
 
+    try:
+        if allow_server is not None and connection.get("transport") in ("sse", "http"):
+            async with mcp_http_request_scope(verify_request):
+                server_tools = await discover()
+        else:
+            server_tools = await discover()
+        if server_tools is None:
+            return server_name, None
         return server_name, _RawServerDiscovery(
             tools=list(server_tools),
             tool_interceptors=prepared_client.tool_interceptors,
         )
-    except (asyncio.CancelledError, StaleMCPBindingError, McpTaskConfigurationError):
+    except (asyncio.CancelledError, StaleMCPBindingError, McpTaskConfigurationError, McpDiscoveryChanged):
         raise
     except Exception as e:
         # Never interpolate ``e`` nor attach its traceback: ``ExtensionsConfig``
@@ -1425,6 +1545,9 @@ def _wrap_discovered_server_tools(
 async def _resolve_discovery_config(
     extensions_config: ExtensionsConfig | None,
     personal_user_id: str | None,
+    server_names: Collection[str] | None = None,
+    *,
+    finite_selection: bool = False,
 ) -> ExtensionsConfig:
     """Resolve and authorize config outside the public discovery error handler."""
     if extensions_config is None:
@@ -1436,20 +1559,29 @@ async def _resolve_discovery_config(
         extensions_config = ExtensionsConfig.from_file()
 
     if personal_user_id is None:
-        validate_mcp_task_config_snapshot(extensions_config)
+        if not finite_selection:
+            validate_mcp_task_config_snapshot(extensions_config)
         return extensions_config
 
     from deerflow.mcp.personal_access import authorized_personal_config
     from deerflow.mcp.tasks.runtime import is_mcp_task_runtime_available
     from deerflow.mcp.user_config import load_user_mcp_config
 
-    current = await asyncio.to_thread(load_user_mcp_config, personal_user_id)
+    try:
+        current = await asyncio.to_thread(load_user_mcp_config, personal_user_id)
+    except (OSError, ValueError):
+        # Validation errors can include credential-bearing input fields.
+        raise McpTaskConfigurationError("Personal MCP configuration could not be reread") from None
     if current != extensions_config:
         raise McpTaskConfigurationError("Personal MCP configuration changed during discovery; retry the run")
-    extensions_config = current = await authorized_personal_config(personal_user_id, current)
+    if server_names is not None:
+        selected = {name: server for name, server in current.mcp_servers.items() if name in server_names and server.enabled}
+        return await authorized_personal_config(personal_user_id, current.model_copy(update={"mcp_servers": selected}))
+
+    current = await authorized_personal_config(personal_user_id, current)
     if any(server.task_toolsets for server in current.mcp_servers.values()) and not is_mcp_task_runtime_available():
         raise McpTaskConfigurationError("Personal MCP task toolsets require the platform's durable task runtime")
-    return extensions_config
+    return current
 
 
 def _prepare_server_discovery(
@@ -1535,42 +1667,100 @@ def _prepare_server_discovery(
 async def _discover_and_wrap_prepared(
     adapter_symbols: tuple[Any, Any],
     prepared: _PreparedServerDiscovery,
+    *,
+    finite_selection: bool = False,
+    verify_selection: Callable[[], None] | None = None,
+    live_deployment: bool = False,
 ) -> dict[str, ServerDiscoveryResult]:
     """Run the OAuth/discovery phase, then wrap successful results in order."""
+    from deerflow.mcp.lifecycle import refresh_grant_tokens
+    from deerflow.mcp.personal_access import authorized_personal_config, require_current_personal_connection
+    from deerflow.utils.assembly_io import await_assembly_work, check_assembly_cancelled, has_assembly_cancellation
+
     client_cls, load_mcp_tools_fn = adapter_symbols
     extensions_config = prepared.config
-    oauth_token_manager = OAuthTokenManager.from_extensions_config(extensions_config, owner_user_id=prepared.personal_user_id) if prepared.connection_scope == "personal" else get_mcp_task_oauth_token_manager(extensions_config)
+    owner = prepared.personal_user_id
+    if owner is not None:
+        oauth_config = extensions_config
+        if finite_selection:
+            oauth_config = extensions_config.model_copy(update={"mcp_servers": {name: extensions_config.mcp_servers[name] for name in prepared.server_names}})
+        oauth_token_manager = OAuthTokenManager.from_extensions_config(oauth_config, owner_user_id=owner, retain_rotations=True)
+    elif finite_selection:
+        oauth_token_manager = get_mcp_task_oauth_token_manager(extensions_config, selected=prepared.server_names, retain_rotations=True, live_deployment=live_deployment)
+    else:
+        oauth_token_manager = get_mcp_task_oauth_token_manager(extensions_config, retain_rotations=True, live_deployment=live_deployment)
 
+    generations = refresh_grant_tokens(extensions_config) if live_deployment and owner is None else {}
+    deployment_verifiers = {
+        name: deployment_transport_verifier(name, extensions_config.mcp_servers[name], refresh_generation=generations.get(name))
+        for name, connection in prepared.connections.items()
+        if live_deployment and owner is None and connection.get("transport") in ("http", "sse")
+    }
+
+    async def allow_server(name: str) -> bool:
+        check_assembly_cancelled()
+        if verify_selection is not None:
+            await asyncio.to_thread(verify_selection)
+        if owner is not None:
+            try:
+                await require_current_personal_connection(owner, name, verify_selection=verify_selection)
+            except ToolException:
+                return False
+        if name in deployment_verifiers:
+            try:
+                await deployment_verifiers[name]()
+            except ToolException:
+                return False
+        check_assembly_cancelled()
+        return True
+
+    needs_verification = verify_selection is not None or owner is not None or has_assembly_cancellation() or bool(deployment_verifiers)
     # Only selected, valid connections reach this point. Selected-but-invalid
     # servers are intentionally not contacted for OAuth headers (F1 contract).
     initial_oauth_headers = await get_initial_oauth_headers(
         extensions_config,
         token_manager=oauth_token_manager,
         server_names=set(prepared.connections),
+        **({"allow_server": allow_server} if needs_verification else {}),
     )
 
-    prepared_clients = [
-        _prepare_server_client(
-            extensions_config,
-            server_name,
-            prepared.connections[server_name],
-            client_cls=client_cls,
-            initial_oauth_header=initial_oauth_headers.get(server_name),
-            oauth_token_manager=oauth_token_manager,
-            connection_scope=prepared.connection_scope,
+    prepared_clients = []
+    for name in prepared.server_names:
+        if not await allow_server(name):
+            continue
+        prepared_clients.append(
+            _prepare_server_client(
+                extensions_config,
+                name,
+                prepared.connections[name],
+                client_cls=client_cls,
+                initial_oauth_header=initial_oauth_headers.get(name),
+                oauth_token_manager=oauth_token_manager,
+                connection_scope=prepared.connection_scope,
+                personal_user_id=owner,
+                verify_deployment=deployment_verifiers.get(name),
+            )
         )
-        for server_name in prepared.server_names
-    ]
 
-    pairs = await asyncio.gather(
-        *(
+    discovery_tasks = [
+        asyncio.create_task(
             _discover_server_tools(
                 prepared_client,
                 load_mcp_tools_fn=load_mcp_tools_fn,
+                allow_server=allow_server if needs_verification else None,
             )
-            for prepared_client in prepared_clients
         )
-    )
+        for prepared_client in prepared_clients
+    ]
+    discovery = asyncio.gather(*discovery_tasks)
+    try:
+        pairs = await await_assembly_work(discovery)
+    except BaseException:
+        for task in discovery_tasks:
+            task.cancel()
+        await asyncio.gather(discovery, *discovery_tasks, return_exceptions=True)
+        raise
+    check_assembly_cancelled()
     raw_by_server = {server_name: raw for server_name, raw in pairs if raw is not None}
     prepared_by_server = {prepared_client.server_name: prepared_client for prepared_client in prepared_clients}
 
@@ -1585,20 +1775,33 @@ async def _discover_and_wrap_prepared(
         user_auth = server_config.user_auth if server_config is not None else None
         if prepared.stdio_user_id is not None and user_auth is not None and user_auth.enabled and user_auth.env_var:
             wrapper_connection = without_env_var(prepared_client.connection, user_auth.env_var)
-        groups[server_name] = _wrap_discovered_server_tools(
-            extensions_config,
-            server_name,
-            wrapper_connection,
-            raw_discovery,
-            tool_name_prefix=prepared_client.tool_name_prefix,
-            session_init_timeout=prepared_client.session_init_timeout,
-            pool=prepared.pool,
-            binding=prepared.bindings.get(server_name),
-            ownership_domain=prepared.ownership_domain,
-            connection_scope=prepared.connection_scope,
-            stdio_user_id=prepared.stdio_user_id,
-        )
+        try:
+            groups[server_name] = _wrap_discovered_server_tools(
+                extensions_config,
+                server_name,
+                wrapper_connection,
+                raw_discovery,
+                tool_name_prefix=prepared_client.tool_name_prefix,
+                session_init_timeout=prepared_client.session_init_timeout,
+                pool=prepared.pool,
+                binding=prepared.bindings.get(server_name),
+                ownership_domain=prepared.ownership_domain,
+                connection_scope=prepared.connection_scope,
+                stdio_user_id=prepared.stdio_user_id,
+            )
+        except McpTaskConfigurationError as exc:
+            if not finite_selection:
+                raise
+            logger.warning("Skipping invalid task toolset on MCP server %r (%s)", server_name, type(exc).__name__)
 
+    if owner is not None and groups:
+        discovered = extensions_config.model_copy(update={"mcp_servers": {name: extensions_config.mcp_servers[name] for name in groups}})
+        authorized = await authorized_personal_config(owner, discovered)
+        groups = {name: group for name, group in groups.items() if name in authorized.mcp_servers}
+        if verify_selection is not None:
+            await asyncio.to_thread(verify_selection)
+
+    check_assembly_cancelled()
     logger.info(
         "Discovered %d tool(s) from %d MCP server(s)",
         sum(len(result.tools) for result in groups.values()),
@@ -1708,6 +1911,8 @@ async def get_mcp_tools_by_server(
     personal_user_id: str | None = None,
     stdio_user_id: str | None = None,
     session_pool: MCPSessionPool | None = None,
+    finite_selection: bool = False,
+    verify_selection: Callable[[], None] | None = None,
 ) -> dict[str, ServerDiscoveryResult]:
     """Discover selected enabled MCP servers independently.
 
@@ -1727,6 +1932,11 @@ async def get_mcp_tools_by_server(
             superseded claim cannot install bindings into a replacement pool;
             ``None`` resolves the current singleton.
 
+        finite_selection: Keep failures in an individual server's task
+            configuration from disabling other selected servers.
+        verify_selection: Recheck the current selection after awaited MCP
+            preparation phases, before starting discovery.
+
     Returns:
         One entry per server whose discovery succeeded, keyed by server name.
         A server whose discovery failed or timed out is **absent**; a server
@@ -1736,7 +1946,15 @@ async def get_mcp_tools_by_server(
     if adapter_symbols is None:
         return {}
 
-    extensions_config = await _resolve_discovery_config(extensions_config, personal_user_id)
+    live_deployment = extensions_config is None or verify_selection is not None
+    extensions_config = await _resolve_discovery_config(extensions_config, personal_user_id, server_names, finite_selection=finite_selection)
+    if finite_selection and personal_user_id is None:
+        _, frozen_servers = frozen_task_server_conflicts(extensions_config)
+        if frozen_servers:
+            candidates = extensions_config.mcp_servers if server_names is None else server_names
+            server_names = [name for name in candidates if name not in frozen_servers]
+    if verify_selection is not None:
+        await asyncio.to_thread(verify_selection)
     prepared = _prepare_server_discovery(
         extensions_config,
         server_names=server_names,
@@ -1746,7 +1964,7 @@ async def get_mcp_tools_by_server(
     )
     if prepared is None:
         return {}
-    return await _discover_and_wrap_prepared(adapter_symbols, prepared)
+    return await _discover_and_wrap_prepared(adapter_symbols, prepared, finite_selection=finite_selection, verify_selection=verify_selection, live_deployment=live_deployment)
 
 
 async def get_user_scoped_stdio_mcp_tools(

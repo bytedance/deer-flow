@@ -1,9 +1,7 @@
 """Administrator-granted MCP identities stay owner-bound and revocable."""
 
 import asyncio
-import importlib.util
 import json
-import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,23 +42,6 @@ from deerflow.persistence.mcp_agent_grants.sql import SqlMcpAgentGrantStore
 def test_agent_auth_rejects_competing_sources_and_unsupported_transports(options):
     with pytest.raises(ValidationError):
         McpServerConfig.model_validate({"type": "http", "url": "https://mcp.example", "agent_auth": True, **options})
-
-
-@pytest.fixture
-def real_subagents(monkeypatch):
-    # conftest stubs this module to break collection-time import cycles.
-    # Restore production execution, including its persistent loop and registry.
-    path = Path(__file__).parents[1] / "packages/harness/deerflow/subagents/executor.py"
-    spec = importlib.util.spec_from_file_location("_mcp_auth_executor", path)
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, module)
-    spec.loader.exec_module(module)
-    for name in ("deerflow.tools.builtins.task_tool", "deerflow.subagents.batch_service"):
-        target = importlib.import_module(name)
-        for attribute in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "force_cleanup_background_task", "get_background_task_result", "request_cancel_background_task", "run_on_isolated_subagent_loop"):
-            monkeypatch.setattr(target, attribute, getattr(module, attribute))
-    yield module
-    module._shutdown_isolated_subagent_loop()
 
 
 def test_admission_pins_the_approved_definition(agent_auth_env):
@@ -182,7 +163,7 @@ def test_personal_file_cannot_claim_deployment_credentials(agent_auth_env):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("admitted", [False, True])
-async def test_existing_tool_rejects_newly_enabled_protection(agent_auth_env, agent_mcp_transport, admitted):
+async def test_existing_tool_rejects_newly_enabled_protection(agent_auth_env, agent_mcp_transport, admitted, monkeypatch, tmp_path):
     from langchain_core.messages import AIMessage
     from langgraph.graph import END, START, MessagesState, StateGraph
     from langgraph.prebuilt import ToolNode
@@ -194,6 +175,9 @@ async def test_existing_tool_rejects_newly_enabled_protection(agent_auth_env, ag
     old = agent_auth_env.config.model_copy(deep=True)
     old.extensions.mcp_servers["tickets"].agent_auth = False
     old.extensions.mcp_servers["tickets"].user_auth = McpUserScopedAuthConfig(users={"alice": "Bearer research-client-old-user"})
+    path = tmp_path / "extensions.json"
+    path.write_text(old.extensions.model_dump_json(by_alias=True, exclude_none=True), encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
     set_app_config(old)
     graph = StateGraph(MessagesState, context_schema=dict)
     graph.add_node("tools", ToolNode(await get_mcp_tools(old.extensions), handle_tool_errors=False))
@@ -215,6 +199,39 @@ async def test_existing_tool_rejects_newly_enabled_protection(agent_auth_env, ag
         pop_current_app_config()
     assert len(agent_mcp_transport.calls) == 1
     assert agent_mcp_transport.token_clients == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry_point", ["ordinary", "durable"])
+async def test_standalone_uses_its_supplied_user_mapping(agent_auth_env, agent_mcp_transport, monkeypatch, tmp_path, entry_point):
+    from langchain_core.messages import AIMessage
+    from langgraph.graph import END, START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode
+
+    from deerflow.config.extensions_config import McpUserScopedAuthConfig
+    from deerflow.mcp.task_tool_caller import McpTaskToolCaller
+    from deerflow.mcp.tools import get_mcp_tools
+
+    app = agent_auth_env.config.model_copy(deep=True)
+    local = app.extensions.mcp_servers["tickets"]
+    local.agent_auth = False
+    local.user_auth = McpUserScopedAuthConfig(users={"alice": "Bearer research-client-fixture"})
+    set_app_config(app)
+    unrelated = tmp_path / "extensions.json"
+    unrelated.write_text('{"mcpServers": {}}', encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(unrelated))
+
+    if entry_point == "durable":
+        await McpTaskToolCaller(app.extensions).call_tool(server_name="tickets", tool_name="search", arguments={}, user_id="alice", thread_id="thread-1")
+    else:
+        graph = StateGraph(MessagesState, context_schema=dict)
+        graph.add_node("tools", ToolNode(await get_mcp_tools(app.extensions), handle_tool_errors=False))
+        graph.add_edge(START, "tools")
+        graph.add_edge("tools", END)
+        messages = [AIMessage(content="", tool_calls=[{"name": "tickets_search", "args": {}, "id": "call-1", "type": "tool_call"}])]
+        await graph.compile().ainvoke({"messages": messages}, context={"user_id": "alice"})
+
+    assert agent_mcp_transport.calls == [("search", "Bearer research-client-fixture")]
 
 
 @pytest.mark.asyncio
@@ -528,9 +545,11 @@ def test_gateway_admits_owner_and_assembles_the_verified_snapshot(agent_auth_env
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("independent", [False, True])
 @pytest.mark.parametrize("delegation", ["task", "batch_task"])
-@pytest.mark.parametrize("revoked", [False, True])
-async def test_delegation_inherits_parent_identity_including_durable_recovery(agent_auth_env, agent_mcp_transport, real_subagents, tmp_path, monkeypatch, delegation, revoked):
+@pytest.mark.parametrize("admission", ["valid", "revoked", "missing"])
+async def test_delegation_inherits_parent_identity_including_durable_recovery(agent_auth_env, agent_mcp_transport, real_subagents, tmp_path, monkeypatch, delegation, admission, independent):
+    revoked = admission == "revoked"
     from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
     from langchain_core.messages import AIMessage
     from langgraph.graph import END, START, StateGraph
@@ -555,6 +574,11 @@ async def test_delegation_inherits_parent_identity_including_durable_recovery(ag
     env.config.summarization.enabled = False
     env.config.title.enabled = False
     env.config.subagent_batches.enabled = True
+    from deerflow.capabilities.runtime import installation_id
+    from deerflow.config.subagents_config import SubagentOverrideConfig
+
+    if independent:
+        env.config.subagents.agents["general-purpose"] = SubagentOverrideConfig(mcp_plugins=[installation_id("tickets", {})])
     # A child with its own admin binding must still use its caller's identity.
     child_binding = env.config.mcp_agent_auth["research-tickets"].model_copy(deep=True)
     child_binding.agent = "general-purpose"
@@ -596,8 +620,8 @@ async def test_delegation_inherits_parent_identity_including_durable_recovery(ag
         result = await asyncio.wait_for(
             graph.compile().ainvoke(
                 {"messages": [AIMessage(content="", tool_calls=[{"name": delegation, "args": args, "id": "delegate-1", "type": "tool_call"}])]},
-                config={"metadata": {"model_name": "offline", "tool_groups": ["mcp"], "available_skills": []}},
-                context={"user_id": "alice", "thread_id": "t-delegate", "run_id": "r-delegate", AGENT_AUTH_CONTEXT_KEY: authority},
+                config={"metadata": {"model_name": "offline", "tool_groups": ["mcp"], "available_skills": [], "mcp_plugins": [] if independent else None}},
+                context={"app_config": env.config, "user_id": "alice", "thread_id": "t-delegate", "run_id": "r-delegate", **({AGENT_AUTH_CONTEXT_KEY: authority} if admission != "missing" else {})},
             ),
             timeout=30,
         )
@@ -606,8 +630,10 @@ async def test_delegation_inherits_parent_identity_including_durable_recovery(ag
             batch_id = message.additional_kwargs["subagent_batch_id"]
             async with get_session_factory()() as session:
                 saved_spec = (await session.get(SubagentBatchRow, batch_id)).execution_spec
-            references = saved_spec["mcp_agent_auth"]
-            assert references[0]["binding"] == "research-tickets"
+            if admission == "missing":
+                assert "mcp_agent_auth" not in saved_spec
+            else:
+                assert saved_spec["mcp_agent_auth"][0]["binding"] == "research-tickets"
             assert "private-client-secret" not in json.dumps(saved_spec)
             if revoked:
                 env.config.mcp_agent_auth["research-tickets"].enabled = False
@@ -616,8 +642,9 @@ async def test_delegation_inherits_parent_identity_including_durable_recovery(ag
             await asyncio.wait_for(asyncio.gather(*list(restarted._executions.values())), timeout=30)
             saved = await repo.get_batch(batch_id, user_id="alice")
             assert saved["counts"]["succeeded"] == 1, saved
-        if revoked:
-            assert any("revoked" in str(message.content) for message in observed), observed
+        if revoked or admission == "missing":
+            reason = "revoked" if revoked else "No admitted agent credential"
+            assert any(reason in str(message.content) for message in observed), observed
             assert agent_mcp_transport.calls == []
             assert agent_mcp_transport.token_clients == []
         else:

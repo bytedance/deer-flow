@@ -283,3 +283,24 @@ def ci_marked_modules() -> dict[str, set[str]]:
                     if marker in value:
                         modules.add(path.relative_to(tests_dir).as_posix())
     return marked
+
+
+@pytest.fixture
+def real_subagents(monkeypatch):
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    # conftest stubs this module to break collection-time import cycles.
+    # Restore production execution, including its persistent loop and registry.
+    path = Path(__file__).parents[1] / "packages/harness/deerflow/subagents/executor.py"
+    spec = importlib.util.spec_from_file_location("_mcp_auth_executor", path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    for name in ("deerflow.tools.builtins.task_tool", "deerflow.subagents.batch_service"):
+        target = importlib.import_module(name)
+        for attribute in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "force_cleanup_background_task", "get_background_task_result", "request_cancel_background_task", "run_on_isolated_subagent_loop"):
+            monkeypatch.setattr(target, attribute, getattr(module, attribute))
+    yield module
+    module._shutdown_isolated_subagent_loop()

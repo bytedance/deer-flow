@@ -4,9 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from datetime import UTC, datetime
 
 logger = logging.getLogger(__name__)
+
+batch_item_admission: ContextVar[Callable[[], Awaitable[bool]] | None] = ContextVar("batch_item_admission", default=None)
+
+
+def batch_item_time(repository, now: datetime | None = None) -> datetime | None:
+    """Existing host repositories require UTC datetimes for all item writes."""
+    if now is not None or getattr(repository, "uses_database_item_clock", False) is True:
+        return now
+    return datetime.now(UTC)
 
 
 class BatchItemLease:
@@ -18,21 +30,47 @@ class BatchItemLease:
         self.owner = owner
         self._seconds = seconds
         self.valid = True
+        self.invalidated = threading.Event()
         self._stop = asyncio.Event()
         self._renew_lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
+        self._expiry: asyncio.TimerHandle | None = None
+        self._on_invalidated: Callable[[], None] | None = None
+
+    def on_invalidated(self, callback: Callable[[], None] | None) -> None:
+        self._on_invalidated = callback
+        if callback is not None and not self.valid:
+            callback()
+
+    def _invalidate(self) -> None:
+        if self.valid:
+            self.valid = False
+            self.invalidated.set()
+            if self._on_invalidated is not None:
+                self._on_invalidated()
 
     async def renew(self) -> bool:
         async with self._renew_lock:
             if not self.valid:
                 return False
+            loop = asyncio.get_running_loop()
+            # A delayed reply does not extend the last confirmed lease. The
+            # request start conservatively bounds the next confirmed expiry.
+            expires_at = loop.time() + self._seconds
             try:
-                result = await self._repository.renew_item_lease(self.item_id, lease_owner=self.owner, lease_seconds=self._seconds, now=datetime.now(UTC))
-                self.valid = result["valid"]
+                result = await self._repository.renew_item_lease(self.item_id, lease_owner=self.owner, lease_seconds=self._seconds, now=batch_item_time(self._repository))
             except Exception:
-                self.valid = False
+                self._invalidate()
                 logger.exception("Durable batch lease renewal failed (item_id=%s)", self.item_id)
-            return self.valid
+                return False
+            now = loop.time()
+            if not result["valid"] or not self.valid or now >= expires_at or (self._expiry is not None and now >= self._expiry.when()):
+                self._invalidate()
+                return False
+            if self._expiry is not None:
+                self._expiry.cancel()
+            self._expiry = loop.call_at(expires_at, self._invalidate)
+            return True
 
     async def _heartbeat(self) -> None:
         while not self._stop.is_set():
@@ -49,6 +87,9 @@ class BatchItemLease:
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         self._stop.set()
+        if self._expiry is not None:
+            self._expiry.cancel()
+        self._invalidate()
         if self._task is None:
             return
         cancellation: asyncio.CancelledError | None = None

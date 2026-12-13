@@ -158,6 +158,96 @@ def _expire_access_tokens() -> None:
     _Clock.current = _Clock.current + timedelta(seconds=300)
 
 
+@pytest.mark.asyncio
+async def test_in_memory_rotation_follows_the_grant_across_requests(endpoint, monkeypatch):
+    from collections import OrderedDict
+    from weakref import WeakValueDictionary
+
+    from deerflow.mcp import oauth
+
+    monkeypatch.setattr(oauth, "_retained_rotations", OrderedDict())
+    monkeypatch.setattr(oauth, "_live_rotations", WeakValueDictionary())
+    monkeypatch.setattr(oauth, "_unpersisted_rotations", {})
+
+    def discover(resource):
+        config = _config(extra_token_params={"resource": resource})
+        oauth.forget_retained_mcp_oauth_rotations(None, config.mcp_servers.keys(), deployment=config)
+        return OAuthTokenManager.from_extensions_config(config, live_deployment=True, retain_rotations=True)
+
+    original = discover("first")
+    assert await original.get_authorization_header(SERVER) == "Bearer access-1"
+    changed = discover("second")
+    assert await changed.get_authorization_header(SERVER) == "Bearer access-2"
+    assert await discover("second").get_authorization_header(SERVER) == "Bearer access-2"
+    assert await original.get_authorization_header(SERVER) == "Bearer access-3"
+    assert [form["resource"] for form in endpoint.forms] == [["first"], ["second"], ["first"]]
+    assert endpoint.refresh_requests == ["refresh-0", "refresh-1", "refresh-2"]
+
+
+@pytest.mark.asyncio
+async def test_request_change_preserves_a_pending_rotation(session_factory, cipher, endpoint, monkeypatch):
+    from deerflow.mcp.oauth import drain_mcp_oauth_rotations
+
+    store = McpOAuthTokenStore(SqlMcpOAuthTokenRepository(session_factory), cipher=cipher)
+    _fail_next_writes(store, monkeypatch)
+    try:
+        first = OAuthTokenManager.from_extensions_config(_config(), token_store=store, live_deployment=True, retain_rotations=True)
+        assert await first.get_authorization_header(SERVER) == "Bearer access-1"
+        assert _rows(session_factory)[0].refresh_token_enc is None
+
+        revised = _config(extra_token_params={"resource": "revised"})
+        second = OAuthTokenManager.from_extensions_config(revised, token_store=store, live_deployment=True, retain_rotations=True)
+        assert await second.get_authorization_header(SERVER) == "Bearer access-2"
+        assert await _replica(session_factory, cipher, revised).get_authorization_header(SERVER) == "Bearer access-2"
+        assert endpoint.refresh_requests == ["refresh-0", "refresh-1"]
+        assert endpoint.forms[-1]["resource"] == ["revised"]
+    finally:
+        await drain_mcp_oauth_rotations(store)
+
+
+@pytest.mark.asyncio
+async def test_recreated_deployment_grant_ignores_the_previous_persisted_chain(session_factory, cipher, endpoint):
+    from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
+    from deerflow.mcp.tasks.runtime import get_mcp_task_oauth_token_manager, set_mcp_task_config_snapshot
+
+    def manager(raw):
+        store = McpOAuthTokenStore(SqlMcpOAuthTokenRepository(session_factory), cipher=cipher)
+        return OAuthTokenManager.from_extensions_config(ExtensionsConfig.model_validate(raw), token_store=store, live_deployment=True)
+
+    initial = _config().model_dump(by_alias=True)
+    original = manager(initial)
+    assert await original.get_authorization_header(SERVER) == "Bearer access-1"
+    assert await manager(initial).get_authorization_header(SERVER) == "Bearer access-1"
+    assert endpoint.refresh_requests == ["refresh-0"]
+
+    removed = {"mcpServers": {}}
+    removed[LIFECYCLE_KEY] = plan_mcp_lifecycle(initial, removed)
+    restored = {**initial, LIFECYCLE_KEY: plan_mcp_lifecycle(removed, initial)}
+    # The provider accepts the seed for the replacement grant. The older row
+    # still exists because the configuration publisher could not delete it.
+    endpoint.refresh_token = "refresh-0"
+    assert await manager(restored).get_authorization_header(SERVER) == "Bearer access-2"
+    assert await manager(restored).get_authorization_header(SERVER) == "Bearer access-2"
+
+    task_server = {**restored["mcpServers"][SERVER], "task_toolsets": [{"name": SERVER, "submit_tool": "submit", "status_tool": "status", "cancel_tool": "cancel"}]}
+    task_config = ExtensionsConfig.model_validate({**restored, "mcpServers": {SERVER: task_server}})
+    previous_store = set_mcp_oauth_token_store(McpOAuthTokenStore(SqlMcpOAuthTokenRepository(session_factory), cipher=cipher))
+    try:
+        set_mcp_task_config_snapshot(task_config)
+        durable = get_mcp_task_oauth_token_manager(task_config, live_deployment=True)
+        assert await durable.get_authorization_header(SERVER) == "Bearer access-2"
+    finally:
+        set_mcp_task_config_snapshot(None)
+        set_mcp_oauth_token_store(previous_store)
+
+    adjusted_request = _config(extra_token_params={"resource": "fixture-reports"}).model_dump(by_alias=True)
+    adjusted_request[LIFECYCLE_KEY] = plan_mcp_lifecycle(restored, adjusted_request)
+    assert adjusted_request[LIFECYCLE_KEY] == restored[LIFECYCLE_KEY]
+    assert await manager(adjusted_request).get_authorization_header(SERVER) == "Bearer access-3"
+    assert endpoint.refresh_requests == ["refresh-0", "refresh-0", "refresh-2"]
+    assert len(_rows(session_factory)) == 1
+
+
 def _delegated_attempt(store, key, state, *, ttl_seconds=300):
     return store.begin_delegated(
         key,
@@ -271,6 +361,73 @@ async def test_peer_uses_the_rotated_refresh_token_without_calling_the_token_end
     # ... and A adopts B's result instead of refreshing with its stale copy.
     assert await a.get_authorization_header(SERVER) == "Bearer access-2"
     assert endpoint.refresh_requests == ["refresh-0", "refresh-1"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_refresh_keeps_the_rotated_token_available_to_peers(session_factory, cipher, endpoint, monkeypatch):
+    from deerflow.mcp.oauth import drain_mcp_oauth_rotations
+
+    first = _replica(session_factory, cipher)
+    peer = _replica(session_factory, cipher)
+    sent, deliver = asyncio.Event(), asyncio.Event()
+    original = httpx.AsyncClient
+
+    class HeldResponseClient(original):
+        async def send(self, request, **kwargs):
+            response = await super().send(request, **kwargs)
+            sent.set()
+            await deliver.wait()
+            return response
+
+    monkeypatch.setattr(httpx, "AsyncClient", HeldResponseClient)
+    caller = asyncio.create_task(first.get_authorization_header(SERVER))
+    try:
+        await asyncio.wait_for(sent.wait(), 5)
+        caller.cancel()
+        drain = asyncio.create_task(drain_mcp_oauth_rotations(first._token_store))
+        deliver.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(caller, 5)
+        await asyncio.wait_for(drain, 5)
+    finally:
+        deliver.set()
+        await asyncio.gather(caller, return_exceptions=True)
+    assert await peer.get_authorization_header(SERVER) == "Bearer access-1"
+    assert endpoint.refresh_requests == ["refresh-0"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_cancelling_refresh_during_preflight_leaves_the_seed_available(session_factory, cipher, endpoint, persistent):
+    from deerflow.mcp.oauth import guarded_oauth_header
+
+    first = _replica(session_factory, cipher) if persistent else OAuthTokenManager.from_extensions_config(_config())
+    entered, resume = asyncio.Event(), asyncio.Event()
+    checks = 0
+
+    async def allow_request():
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            entered.set()
+            await resume.wait()
+        return True
+
+    caller = asyncio.create_task(guarded_oauth_header(first, SERVER, allow_request))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        caller.cancel()
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(caller, 5)
+    finally:
+        resume.set()
+        await asyncio.gather(caller, return_exceptions=True)
+
+    assert endpoint.refresh_requests == []
+    peer = _replica(session_factory, cipher) if persistent else first
+    assert await asyncio.wait_for(peer.get_authorization_header(SERVER), 5) == "Bearer access-1"
+    assert endpoint.refresh_requests == ["refresh-0"]
 
 
 @pytest.mark.asyncio
@@ -580,6 +737,7 @@ class _SlowStreamingTokenServer:
 
         self.requests: list[str] = []
         self.started = threading.Event()
+        self.finish = threading.Event()
         endpoint = self
         current = {"refresh_token": "refresh-0", "generation": 0}
 
@@ -615,7 +773,8 @@ class _SlowStreamingTokenServer:
                     self.wfile.write(f"{len(piece):x}\r\n".encode() + piece + b"\r\n")
                     self.wfile.flush()
                     time_module.sleep(chunk_delay)
-                self.wfile.write(b"0\r\n\r\n")
+                if endpoint.finish.wait(20):
+                    self.wfile.write(b"0\r\n\r\n")
 
         self._server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
         self._server.daemon_threads = True
@@ -627,6 +786,7 @@ class _SlowStreamingTokenServer:
         return self
 
     def __exit__(self, *exc):
+        self.finish.set()
         self._server.shutdown()
         self._server.server_close()
 
@@ -639,15 +799,36 @@ def test_a_slow_token_response_keeps_its_lease_until_the_token_lands(session_fac
     monkeypatch.setattr(oauth_store, "REFRESH_LEASE_SECONDS", 0.6)
     monkeypatch.setattr(oauth_store, "REFRESH_POLL_SECONDS", 0.05)
 
-    # About 1.8 s of streaming: three times the lease.
-    with _SlowStreamingTokenServer(chunks=6, chunk_delay=0.3) as server:
+    # Advance the database observation only once the owner reaches renewal.
+    # The response remains open beyond the original expiry on both dialects.
+    clock, observed = 1_000.0, 0
+    beyond_original_expiry = threading.Event()
+    monkeypatch.setattr("deerflow.persistence.mcp_oauth_tokens.sql.db_now", lambda _dialect: sa.literal(clock))
+    with _SlowStreamingTokenServer(chunks=6, chunk_delay=0.01) as server:
         config = _config(token_url=server.url)
         a = _replica(session_factory, cipher, config)
         b = _replica(session_factory, cipher, config)
+        renew = a._token_store.renew
+
+        def advance_and_renew(*args, **kwargs):
+            nonlocal clock, observed
+            clock += 0.25
+            renewed = renew(*args, **kwargs)
+            assert renewed
+            observed += 1
+            if observed == 3:
+                beyond_original_expiry.set()
+            return renewed
+
+        monkeypatch.setattr(a._token_store, "renew", advance_and_renew)
         with ThreadPoolExecutor(max_workers=2) as executor:
             first = executor.submit(lambda: asyncio.run(a.get_authorization_header(SERVER)))
-            assert server.started.wait(10), "replica A never reached the token endpoint"
-            second = executor.submit(lambda: asyncio.run(b.get_authorization_header(SERVER)))
+            try:
+                assert server.started.wait(10), "replica A never reached the token endpoint"
+                assert beyond_original_expiry.wait(10), "replica A did not renew beyond its original expiry"
+                second = executor.submit(lambda: asyncio.run(b.get_authorization_header(SERVER)))
+            finally:
+                server.finish.set()
             assert first.result(timeout=20) == "Bearer access-1"
             assert second.result(timeout=20) == "Bearer access-1"
     assert server.requests == ["refresh-0"]

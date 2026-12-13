@@ -485,6 +485,179 @@ def test_oauth_refresh_token_rotation_persists_rotated_value(monkeypatch):
     assert post_calls[1]["data"]["refresh_token"] == "rt-rotated-1"
 
 
+@pytest.mark.asyncio
+async def test_stopped_local_rotation_remains_available_to_a_new_discovery_manager(monkeypatch):
+    from collections import OrderedDict
+    from weakref import WeakValueDictionary
+
+    from deerflow.mcp import oauth
+
+    monkeypatch.setattr(oauth, "_retained_rotations", OrderedDict())
+    monkeypatch.setattr(oauth, "_live_rotations", WeakValueDictionary())
+    monkeypatch.setattr(oauth, "_unpersisted_rotations", {})
+    monkeypatch.setattr(oauth, "_MAX_RETAINED_ROTATIONS", 1)
+    monkeypatch.setattr(oauth, "_MAX_PENDING_ROTATIONS", 1, raising=False)
+    config = ExtensionsConfig.model_validate(
+        {
+            "mcpServers": {
+                "local": {
+                    "type": "http",
+                    "url": "https://reports.test/mcp",
+                    "oauth": {"grant_type": "refresh_token", "token_url": "https://issuer.test/token", "refresh_token": "test-seed"},
+                }
+            }
+        }
+    )
+    send_started, complete = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    class HeldClient(_MockAsyncClient):
+        async def post(self, url, data):
+            requests.append(data["refresh_token"])
+            send_started.set()
+            await complete.wait()
+            return await super().post(url, data)
+
+    monkeypatch.setattr("httpx.AsyncClient", lambda **kwargs: HeldClient(payload={"access_token": "available", "expires_in": 3600, "refresh_token": "test-rotated"}, post_calls=[], **kwargs))
+    owner = OAuthTokenManager.from_extensions_config(config, owner_user_id="alice", retain_rotations=True)
+    pending = asyncio.create_task(owner.get_authorization_header("local"))
+    try:
+        await asyncio.wait_for(send_started.wait(), 5)
+        other_owner = OAuthTokenManager.from_extensions_config(config, owner_user_id="bob", retain_rotations=True)
+        concurrent = OAuthTokenManager.from_extensions_config(config, owner_user_id="alice", retain_rotations=True)
+        assert concurrent._states["local"] is owner._states["local"]
+        pending.cancel()
+        complete.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(pending, 5)
+    finally:
+        complete.set()
+        await asyncio.gather(pending, return_exceptions=True)
+
+    del owner, concurrent, pending
+    other_owner = OAuthTokenManager.from_extensions_config(config, owner_user_id="bob", retain_rotations=True)
+    assert all(key[1].owner_user_id == "bob" for key in oauth._retained_rotations)
+    retry = OAuthTokenManager.from_extensions_config(config, owner_user_id="alice", retain_rotations=True)
+    assert await retry.get_authorization_header("local") == "Bearer available"
+    assert requests == ["test-seed"]
+
+    with pytest.raises(oauth.McpOAuthTokenStoreUnavailable, match="space to retain"):
+        await other_owner.get_authorization_header("local")
+    assert requests == ["test-seed"]
+
+    oauth.forget_retained_mcp_oauth_rotations("alice", set())
+    assert await other_owner.get_authorization_header("local") == "Bearer available"
+    assert requests == ["test-seed", "test-seed"]
+
+
+@pytest.mark.asyncio
+async def test_retained_deployment_oauth_survives_toggle_and_description_edits(monkeypatch):
+    from collections import OrderedDict
+    from weakref import WeakValueDictionary
+
+    from deerflow.mcp import oauth
+
+    monkeypatch.setattr(oauth, "_retained_rotations", OrderedDict())
+    monkeypatch.setattr(oauth, "_live_rotations", WeakValueDictionary())
+    monkeypatch.setattr(oauth, "_unpersisted_rotations", {})
+    monkeypatch.setattr(oauth, "get_mcp_oauth_token_store", lambda: None)
+    post_calls = []
+    response = {"access_token": "fixture-access", "expires_in": 3600, "refresh_token": "fixture-rotated"}
+    monkeypatch.setattr("httpx.AsyncClient", lambda **kwargs: _MockAsyncClient(response, post_calls, **kwargs))
+    server = {
+        "type": "http",
+        "url": "https://fixture.test/mcp",
+        "oauth": {"grant_type": "refresh_token", "token_url": "https://issuer.test/token", "refresh_token": "fixture-original"},
+    }
+
+    def config(**changes):
+        return ExtensionsConfig.model_validate({"mcpServers": {"fixture": {**server, **changes}}})
+
+    manager = OAuthTokenManager.from_extensions_config(config(), retain_rotations=True, live_deployment=True)
+    assert await manager.get_authorization_header("fixture") == "Bearer fixture-access"
+
+    disabled = config(enabled=False, description="updated description")
+    oauth.forget_retained_mcp_oauth_rotations(None, disabled.mcp_servers.keys(), deployment=disabled)
+    assert not OAuthTokenManager.from_extensions_config(disabled, retain_rotations=True, live_deployment=True).has_oauth_servers()
+
+    reenabled = config(description="updated description")
+    oauth.forget_retained_mcp_oauth_rotations(None, reenabled.mcp_servers.keys(), deployment=reenabled)
+    resumed = OAuthTokenManager.from_extensions_config(reenabled, retain_rotations=True, live_deployment=True)
+    assert await resumed.get_authorization_header("fixture") == "Bearer fixture-access"
+    assert [call["data"]["refresh_token"] for call in post_calls] == ["fixture-original"]
+
+    later = datetime.now(UTC) + timedelta(hours=2)
+
+    class LaterDatetime(datetime):
+        @classmethod
+        def now(cls, tz):
+            return later
+
+    monkeypatch.setattr(oauth, "datetime", LaterDatetime)
+    new_secret = config(oauth={**server["oauth"], "client_secret": "fixture-secret-v2"})
+    oauth.forget_retained_mcp_oauth_rotations(None, new_secret.mcp_servers.keys(), deployment=new_secret)
+    same_grant = OAuthTokenManager.from_extensions_config(new_secret, retain_rotations=True, live_deployment=True)
+    assert await same_grant.get_authorization_header("fixture") == "Bearer fixture-access"
+    assert post_calls[-1]["data"]["refresh_token"] == "fixture-rotated"
+    assert post_calls[-1]["data"]["client_secret"] == "fixture-secret-v2"
+
+    revised = config(oauth={**server["oauth"], "refresh_token": "fixture-replacement"})
+    oauth.forget_retained_mcp_oauth_rotations(None, revised.mcp_servers.keys(), deployment=revised)
+    replacement = OAuthTokenManager.from_extensions_config(revised, retain_rotations=True, live_deployment=True)
+    assert await replacement.get_authorization_header("fixture") == "Bearer fixture-access"
+    assert [call["data"]["refresh_token"] for call in post_calls] == ["fixture-original", "fixture-rotated", "fixture-replacement"]
+
+
+@pytest.mark.asyncio
+async def test_personal_catalog_read_retires_removed_rotations_only_for_that_owner(monkeypatch, tmp_path):
+    import json
+    from collections import OrderedDict
+    from weakref import WeakValueDictionary
+
+    from deerflow.mcp import oauth
+    from deerflow.mcp.user_config import load_user_mcp_catalog, load_user_mcp_config, user_mcp_config_path
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    monkeypatch.setattr(oauth, "_retained_rotations", OrderedDict())
+    monkeypatch.setattr(oauth, "_live_rotations", WeakValueDictionary())
+    monkeypatch.setattr(oauth, "_unpersisted_rotations", {})
+    monkeypatch.setattr(oauth, "get_mcp_oauth_token_store", lambda: None)
+    monkeypatch.setattr("httpx.AsyncClient", lambda **kwargs: _MockAsyncClient({"access_token": "fixture-access", "refresh_token": "fixture-rotated"}, [], **kwargs))
+    server = {
+        "enabled": True,
+        "type": "http",
+        "url": "https://fixture.test/mcp",
+        "oauth": {"grant_type": "refresh_token", "token_url": "https://issuer.test/refresh", "refresh_token": "fixture-seed"},
+    }
+
+    def write(owner, servers):
+        path = user_mcp_config_path(owner)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+
+    managers = {}
+    for owner in ("alice", "bob"):
+        write(owner, {"reports": server})
+        config = load_user_mcp_config(owner)
+        manager = OAuthTokenManager.from_extensions_config(config, owner_user_id=owner, retain_rotations=True)
+        server_name = manager.oauth_server_names()[0]
+        assert await manager.get_authorization_header(server_name) == "Bearer fixture-access"
+        managers[owner] = manager, server_name
+
+    alice, alice_name = managers["alice"]
+    write("alice", {"reports": {**server, "enabled": False}})
+    load_user_mcp_catalog("alice")
+    assert await alice.get_authorization_header(alice_name) == "Bearer fixture-access"
+    write("alice", {})
+    load_user_mcp_catalog("alice")
+    with pytest.raises(oauth.McpOAuthTokenStoreUnavailable, match="retired"):
+        await alice.get_authorization_header(alice_name)
+    assert {key[1].owner_user_id for key in oauth._unpersisted_rotations} == {"bob"}
+    bob, bob_name = managers["bob"]
+    assert await bob.get_authorization_header(bob_name) == "Bearer fixture-access"
+
+
 def test_get_authorization_header_concurrent_threads_no_deadlock(monkeypatch):
     """Concurrent callers on different event loops/threads must not deadlock.
 
@@ -599,28 +772,46 @@ def test_get_authorization_header_concurrent_threads_no_deadlock(monkeypatch):
     assert len(post_calls) == 1
 
 
+@pytest.mark.asyncio
+async def test_client_credentials_exchange_drains_when_assembly_stops(monkeypatch):
+    from threading import Event
+
+    import httpx
+
+    from deerflow.utils.assembly_io import cancel_assembly_when
+
+    started, drained = asyncio.Event(), asyncio.Event()
+    stop = Event()
+
+    async def respond(_request):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            drained.set()
+
+    class Client(httpx.AsyncClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **{**kwargs, "transport": httpx.MockTransport(respond), "trust_env": False})
+
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    config = ExtensionsConfig.model_validate({"mcpServers": {"docs": {"type": "http", "url": "https://fixture.invalid/mcp", "oauth": {"token_url": "https://fixture.invalid/token", "client_id": "fixture", "client_secret": "fixture"}}}})
+    manager = OAuthTokenManager.from_extensions_config(config)
+    with cancel_assembly_when(stop):
+        exchange = asyncio.create_task(manager.get_authorization_header("docs"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        stop.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(exchange), timeout=5)
+        assert drained.is_set()
+    finally:
+        exchange.cancel()
+        await asyncio.gather(exchange, return_exceptions=True)
+
+
 def test_get_authorization_header_cancelled_while_waiting_does_not_leak_lock(monkeypatch):
-    """A caller cancelled while waiting on the per-server lock must not leak it.
-
-    ``get_authorization_header`` runs ``lock.acquire()`` on a real OS thread via
-    ``asyncio.to_thread`` so a blocking wait never blocks the event loop. Once that
-    thread has actually started running ``lock.acquire()``, Python cannot interrupt
-    it: cancelling the *caller* only stops the caller from continuing, it does not
-    stop the thread. If cancellation at that await let the thread go on to acquire
-    the lock unobserved (nobody left holding a reference that will call
-    ``release()`` for it), the lock would stay held forever and every subsequent
-    call for this server would block permanently at the same line -- the very
-    cross-thread deadlock this file's lock was introduced to fix, reintroduced via
-    a different path.
-
-    This test holds the per-server lock (simulating another in-flight caller),
-    starts a second caller that has to wait for it, cancels that waiter while it
-    is genuinely blocked in its executor thread, releases the original holder, and
-    then asserts a third caller completes within a bounded timeout and performs
-    exactly one token fetch. Every potentially-hanging await is wrapped in a
-    bounded timeout so a regression fails this test quickly instead of hanging the
-    suite.
-    """
+    """A cancelled waiter leaves refresh ownership with its current holder."""
     post_calls: list[dict[str, Any]] = []
 
     def _client_factory(*args, **kwargs):
@@ -665,44 +856,19 @@ def test_get_authorization_header_cancelled_while_waiting_does_not_leak_lock(mon
         try:
             waiter = asyncio.create_task(manager.get_authorization_header("secure-http"))
 
-            # Let the waiter's asyncio.to_thread(lock.acquire) actually get
-            # scheduled onto an executor thread and start genuinely blocking on
-            # the real lock before cancelling it -- otherwise the cancellation
-            # could land before the thread even starts, which would not exercise
-            # the bug.
-            await asyncio.sleep(0.2)
-
+            await asyncio.sleep(0)
+            assert not waiter.done()
+            # With one executor thread, an owner must still be able to save.
+            asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+            assert await asyncio.wait_for(asyncio.to_thread(lambda: "available"), 5) == "available"
             waiter.cancel()
-            # The original holder finishes its own work and releases *before* we
-            # wait on the cancelled waiter: a correct fix must keep the lock's
-            # eventual acquisition shielded from this coroutine's cancellation and
-            # wait for it to actually land before releasing, so awaiting the
-            # cancelled waiter can legitimately block until the lock is free
-            # either way.
-            lock.release()
-
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(waiter, timeout=5)
-
-            # The crux of the regression: under the bug, the waiter's abandoned
-            # executor thread went on to acquire the lock with nobody left to
-            # release it, so this third call would block forever. Bound it so a
-            # regression fails fast instead of hanging the test itself.
-            third = await asyncio.wait_for(manager.get_authorization_header("secure-http"), timeout=5)
-            assert third == "Bearer after-cancel-token"
+            assert lock.locked()
         finally:
-            # Test-only safety net, independent of the assertions above: under
-            # the bug, the lock is left permanently locked with a background
-            # thread (from whichever caller's orphaned acquisition landed last)
-            # still parked on a *subsequent* acquire() that will now never
-            # return. asyncio.run()'s own teardown joins every thread the
-            # default executor ever created before it returns, so leaving that
-            # thread stuck would hang this test process at interpreter/loop
-            # shutdown even after the failure above is already reported. Forcing
-            # the lock open here lets any such thread finish so the process can
-            # exit; it is a no-op once the fix keeps the lock correctly balanced.
-            if lock.locked():
-                lock.release()
+            lock.release()
+        third = await asyncio.wait_for(manager.get_authorization_header("secure-http"), timeout=5)
+        assert third == "Bearer after-cancel-token"
 
     asyncio.run(scenario())
 

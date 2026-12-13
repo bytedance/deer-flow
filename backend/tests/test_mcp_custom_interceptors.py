@@ -327,7 +327,11 @@ def test_custom_interceptor_builder_runs_once_per_enabled_server():
 
     assert len(built) == 2, f"builder ran {len(built)} times, expected once per server"
     assert len(clients) == 2
-    per_client = [interceptors[-1] for _names, interceptors in clients]
+    # HTTP clients now wrap the transport inside the custom chain.
+    assert [names for names, _ in clients] == [{"alpha"}, {"beta"}]
+    assert all(chain[-1].__name__ == "verify_before_call" for _, chain in clients)
+    assert [[fn for fn in chain if fn in built] for _, chain in clients] == [[built[0]], [built[1]]]
+    per_client = [interceptors[-2] for _names, interceptors in clients]
     assert per_client[0] is built[0]
     assert per_client[1] is built[1]
     assert per_client[0] is not per_client[1]

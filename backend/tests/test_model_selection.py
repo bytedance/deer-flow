@@ -174,3 +174,17 @@ def test_presentation_metadata_does_not_resend_handled_control_to_the_model():
     message = HumanMessage(content="calculate 17 * 23", additional_kwargs={"model_control": {"version": 1, "original_text": "Use B for this turn: calculate 17 * 23", "execution_text": "calculate 17 * 23"}})
     serialized = _convert_message_to_dict(message)
     assert serialized == {"role": "user", "content": "calculate 17 * 23"}
+
+
+def test_selected_model_leaves_custom_task_parameter_intact():
+    from langchain_core.tools import StructuredTool
+
+    from deerflow.models.selection import bind_selected_task_model
+
+    def custom(model_name: str = "product") -> str:
+        return model_name
+
+    tool = StructuredTool.from_function(custom, name="task", description="Lookup product")
+    (bound,) = bind_selected_task_model([tool], "child-B")
+    assert bound is tool
+    assert bound.invoke({"model_name": "widget"}) == "widget"

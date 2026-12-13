@@ -1,10 +1,12 @@
 """Current host authority for personal connections saved with admin privileges."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 
 from langchain_core.tools import ToolException
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
+from deerflow.utils.assembly_io import check_assembly_cancelled
 
 PersonalMcpAdminChecker = Callable[[str], Awaitable[bool]]
 _admin_checker: PersonalMcpAdminChecker | None = None
@@ -37,6 +39,37 @@ async def _is_current_admin(owner: str) -> bool:
 async def require_personal_mcp_access(owner: str, server: McpServerConfig) -> None:
     if requires_admin(server) and not await _is_current_admin(owner):
         raise ToolException("Current administrator access is required for this personal MCP connection; save it again under your current permissions")
+
+
+async def require_current_personal_connection(owner: str, server_name: str, *, verify_selection: Callable[[], None] | None = None) -> None:
+    """Revalidate an owner-bound runtime name after asynchronous preparation."""
+    from deerflow.mcp.user_config import load_user_mcp_catalog
+
+    check_assembly_cancelled()
+    try:
+        config, _, revision = await asyncio.to_thread(load_user_mcp_catalog, owner)
+    except (OSError, ValueError):
+        raise ToolException("This personal MCP connection could not be verified") from None
+    server = config.mcp_servers.get(server_name)
+    if server is None or not server.enabled:
+        raise ToolException("This personal MCP connection was changed, disabled or removed; start a new run")
+    await require_personal_mcp_access(owner, server)
+
+    def verify_revision() -> None:
+        if not revision.is_current():
+            raise ToolException("This personal MCP configuration changed during preparation; retry the call")
+        if verify_selection is not None:
+            verify_selection()
+
+    await asyncio.to_thread(verify_revision)
+    # Catalog I/O can wait on another thread. Check the live role again at
+    # dispatch, after the connection and the selection have been confirmed.
+    check_assembly_cancelled()
+    await require_personal_mcp_access(owner, server)
+    # The authority lookup can itself wait on the Gateway's account database.
+    # Confirm that the binding still spans that lookup before dispatch.
+    await asyncio.to_thread(verify_revision)
+    check_assembly_cancelled()
 
 
 async def authorized_personal_config(owner: str, config: ExtensionsConfig) -> ExtensionsConfig:

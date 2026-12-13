@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -139,6 +140,9 @@ async def test_mcp_tool_name_prefix_can_be_disabled_per_server_without_disabling
 
 @pytest.mark.asyncio
 async def test_personal_discovery_routes_stdio_wrapper_to_personal_pool_domain() -> None:
+    session = AsyncMock()
+    listed_tools = object()
+    session.list_tools.return_value = listed_tools
     extensions_config = ExtensionsConfig.model_validate(
         {
             "mcpServers": {
@@ -163,22 +167,32 @@ async def test_personal_discovery_routes_stdio_wrapper_to_personal_pool_domain()
             self.callbacks = callbacks
             self.tool_interceptors = tool_interceptors or []
 
-        async def get_tools(self, *, server_name=None):
+        @asynccontextmanager
+        async def session(self, server_name, *, auto_initialize):
             assert server_name == "github"
-            return [_tool("github_search")]
+            assert not auto_initialize
+            yield session
+
+    async def load_tools(session_for_listing, **kwargs):
+        assert kwargs["server_name"] == "github"
+        assert await session_for_listing.list_tools() is listed_tools
+        return [_tool("github_search")]
 
     with (
         patch("deerflow.mcp.user_config.load_user_mcp_config", return_value=extensions_config),
         patch("deerflow.mcp.personal_access.authorized_personal_config", new_callable=AsyncMock, return_value=extensions_config),
+        patch("deerflow.mcp.personal_access.require_current_personal_connection", new_callable=AsyncMock),
         patch("deerflow.mcp.tools.build_servers_config", return_value=servers_config),
         patch("deerflow.mcp.tools.get_initial_oauth_headers", new_callable=AsyncMock, return_value={}),
         patch("deerflow.mcp.tools.build_mcp_tool_interceptors", return_value=[]),
         patch("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient),
+        patch("langchain_mcp_adapters.tools.load_mcp_tools", load_tools),
         patch("deerflow.mcp.tools._make_session_pool_tool", side_effect=lambda tool, *_args, **_kwargs: tool) as wrap_tool,
     ):
         tools = await get_mcp_tools(extensions_config, personal_user_id="alice")
 
     assert [tool.name for tool in tools] == ["github_search"]
+    session.initialize.assert_awaited_once()
     wrap_tool.assert_called_once()
     assert wrap_tool.call_args.kwargs["ownership_domain"] == "personal"
 
@@ -220,6 +234,7 @@ async def test_personal_stdio_wrapper_uses_personal_pool_domain(tmp_path: Path) 
     mock_pool.get_session = AsyncMock(return_value=mock_session)
 
     with (
+        patch("deerflow.mcp.personal_access.require_current_personal_connection", new_callable=AsyncMock),
         patch("deerflow.mcp.tools.get_session_pool", return_value=mock_pool),
         patch("deerflow.mcp.tools.get_paths", return_value=MagicMock()),
         patch(

@@ -41,7 +41,7 @@ _INVALID_PROGRAM = textwrap.dedent(
     from deerflow.mcp.session_pool import normalized_connection_fingerprint
     from deerflow.mcp.tools import ServerDiscoveryResult
 
-    async def _fake_by_server(*, extensions_config, server_names=None, session_pool=None, personal_user_id=None):
+    async def _fake_by_server(*, extensions_config, server_names=None, session_pool=None, personal_user_id=None, verify_selection=None):
         calls["n"] += 1
         groups = {}
         for name, connection in build_servers_config(extensions_config).items():
@@ -80,7 +80,7 @@ _RECOVERY_PROGRAM = textwrap.dedent(
     from deerflow.mcp.session_pool import normalized_connection_fingerprint
     from deerflow.mcp.tools import ServerDiscoveryResult
 
-    async def _fake_by_server(*, extensions_config, server_names=None, session_pool=None, personal_user_id=None):
+    async def _fake_by_server(*, extensions_config, server_names=None, session_pool=None, personal_user_id=None, verify_selection=None):
         calls["n"] += 1
         groups = {}
         for name, connection in build_servers_config(extensions_config).items():

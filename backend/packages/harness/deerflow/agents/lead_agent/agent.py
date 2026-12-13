@@ -1439,8 +1439,10 @@ def _assemble_lead_agent(
     extra_tools = [update_agent] if agent_name and not is_webhook_channel else []
     # Resolve the model once so tool guidance uses the same effective settings.
     chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=resolved_app_config, attach_tracing=False, model_overrides=agent_model_overrides)
+    inherited_mcp_deployment: dict[str, str] = {}
     raw_tools = get_available_tools(
         mcp_user_id=resolved_user_id,
+        **({"inherited_mcp_deployment": inherited_mcp_deployment} if subagent_enabled and getattr(agent_config, "mcp_plugins", None) else {}),
         model_name=model_name,
         groups=agent_config.tool_groups if agent_config else None,
         mcp_plugins=getattr(agent_config, "mcp_plugins", None),
@@ -1477,6 +1479,10 @@ def _assemble_lead_agent(
     )
     layer_one = layer_one_outcome(authorization_candidates, authorized_tools)
     configured_tools = [tool for tool in authorized_tools if id(tool) in configured_tool_ids]
+    if inherited_mcp_deployment:
+        from deerflow.tools.tools import bind_inherited_deployment_mcp
+
+        configured_tools = bind_inherited_deployment_mcp(configured_tools, resolved_user_id, inherited_mcp_deployment)
     late_tools = [tool for tool in authorized_tools if id(tool) not in configured_tool_ids]
     final_tools, setup = assemble_deferred_tools(configured_tools, enabled=resolved_app_config.tool_search.enabled)
     final_tools.extend(late_tools)

@@ -19,8 +19,9 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from deerflow.config.agents_config import AgentConfig, load_agent_soul
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, get_extensions_config
 from deerflow.config.mcp_agent_auth_config import BindingId, DefinitionDigest, McpAgentCredentialBinding, McpAgentGrantSubject, StoredMcpAgentGrant
+from deerflow.mcp.client import bind_mcp_http_credential_verifier
 from deerflow.mcp.headers import apply_header_overrides, header_spellings
-from deerflow.mcp.oauth import OAuthTokenManager
+from deerflow.mcp.oauth import OAuthTokenManager, guarded_oauth_header
 from deerflow.runtime.context_keys import AGENT_AUTH_CONTEXT_KEY
 from deerflow.runtime.user_context import resolve_runtime_user_id
 
@@ -302,16 +303,27 @@ def build_agent_auth_interceptor(extensions_config: ExtensionsConfig) -> Any | N
             raise McpAgentAuthorizationError(f"MCP destination no longer matches binding '{reference.binding}'")
         binding = await asyncio.to_thread(_current_binding, reference, authority.user_id)
         manager = _token_manager(reference, binding)
+
+        async def verify_credential() -> None:
+            await asyncio.to_thread(_current_binding, reference, authority.user_id)
+
+        async def allow_exchange() -> bool:
+            await verify_credential()
+            return True
+
         try:
-            authorization = await manager.get_authorization_header(reference.server)
+            authorization = await guarded_oauth_header(manager, reference.server, allow_exchange)
         except Exception:
             raise ToolException(f"Could not acquire the agent credential for MCP server '{reference.server}'") from None
         if not authorization:
             raise ToolException(f"Missing agent credential for MCP server '{reference.server}'")
-        # Token acquisition may await an external identity provider.
-        await asyncio.to_thread(_current_binding, reference, authority.user_id)
+
+        # Token acquisition may await an identity provider. Keep the same
+        # admitted binding through SDK initialization and request dispatch.
+        await verify_credential()
         logger.info("MCP agent credential selected for server=%s agent=%s owner=%s binding=%s", reference.server, reference.agent, authority.user_id, reference.binding)
         headers = apply_header_overrides(request.headers, {"Authorization": authorization}, spellings=header_spellings(server.headers))
-        return await handler(request.override(headers=headers))
+        with bind_mcp_http_credential_verifier(verify_credential):
+            return await handler(request.override(headers=headers))
 
     return agent_auth_interceptor

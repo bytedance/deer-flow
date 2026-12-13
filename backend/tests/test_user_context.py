@@ -326,3 +326,13 @@ def test_runtime_user_id_falls_back_to_default_outside_runnable_context(monkeypa
     monkeypatch.setattr("langgraph.config.get_config", raise_no_config)
 
     assert resolve_runtime_user_id(None) == DEFAULT_USER_ID
+
+
+def test_runtime_owner_distinguishes_missing_identity_from_a_real_default_user(monkeypatch):
+    from types import SimpleNamespace
+
+    from deerflow.runtime import user_context
+
+    monkeypatch.setattr(user_context, "get_current_user", lambda: None)
+    assert user_context.resolve_runtime_owner(None) is None
+    assert user_context.resolve_runtime_owner(SimpleNamespace(context={"user_id": user_context.DEFAULT_USER_ID})) == user_context.DEFAULT_USER_ID

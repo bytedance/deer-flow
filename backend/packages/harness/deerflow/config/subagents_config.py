@@ -1,8 +1,9 @@
 """Configuration for the subagent system loaded from config.yaml."""
 
 import logging
+from typing import Annotated
 
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, BeforeValidator, Field, ValidationInfo, field_validator
 
 from deerflow.config._boolean_guards import reject_boolean
 from deerflow.config.prompt_overlay import PromptOverlay
@@ -86,8 +87,43 @@ def default_subagent_token_budget(*, summarization_enabled: bool = False) -> Tok
     return TokenBudgetConfig(enabled=True, max_tokens=max_tokens, warn_threshold=0.7)
 
 
+def validate_mcp_selection(value: object, *, allow_blank: bool = False) -> list[str] | None:
+    """Preserve the empty selection and exact, unique installation IDs."""
+    if value is None:
+        return None
+    if not isinstance(value, list) or any(not isinstance(item, str) or not item or (not allow_blank and not item.strip()) for item in value):
+        raise ValueError("Expected a list of nonblank MCP installation IDs")
+    if len(set(value)) != len(value):
+        raise ValueError("Duplicate MCP installation ID")
+    return value
+
+
+def normalize_inherited_mcp_selection(value: object) -> list[str] | None:
+    """Keep the historical set semantics of the Lead and pre-upgrade snapshots."""
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        # Preserve exact historic IDs. Legacy config admitted padded IDs,
+        # and the original selector compared them without normalization.
+        return list(dict.fromkeys(item for item in value if item))
+    return validate_mcp_selection(value)
+
+
+McpSelection = Annotated[list[str] | None, BeforeValidator(validate_mcp_selection)]
+
+
+def _validate_yaml_mcp_selection(value: object) -> list[str] | None:
+    selected = validate_mcp_selection(value)
+    if selected is not None and any(reference.startswith(("deployment:", "personal:")) and not reference.partition(":")[2].strip() for reference in selected):
+        raise ValueError("Expected a nonblank MCP installation ID after the catalog prefix")
+    return selected
+
+
+McpYamlSelection = Annotated[list[str] | None, BeforeValidator(_validate_yaml_mcp_selection)]
+
+
 class SubagentOverrideConfig(BaseModel):
     """Per-agent configuration overrides."""
+
+    mcp_plugins: McpYamlSelection = None
 
     prompt_overlay: PromptOverlay = Field(default_factory=PromptOverlay, description="Operator-owned literal extensions around this subagent's system prompt")
 
@@ -131,6 +167,8 @@ class SubagentOverrideConfig(BaseModel):
 
 class CustomSubagentConfig(BaseModel):
     """User-defined subagent type declared in config.yaml."""
+
+    mcp_plugins: McpYamlSelection = None
 
     description: str = Field(
         description="When the lead agent should delegate to this subagent",
@@ -338,15 +376,8 @@ def get_subagents_app_config() -> SubagentsAppConfig:
 def load_subagents_config_from_dict(config_dict: dict) -> None:
     """Load subagents configuration from a dictionary."""
     global _subagents_config
-    # The app-config reload path (app_config.py) round-trips via
-    # ``config.subagents.model_dump()``, which serializes a default
-    # ``token_budget`` into the dict. Re-constructing from that dict would make
-    # ``model_fields_set`` contain ``token_budget`` and flip
-    # ``_token_budget_is_default`` to False — breaking the
-    # summarization-coupled recompute in ``get_token_budget_for`` (#3875 Phase
-    # 3). Drop the key when its value still equals the no-compaction default so
-    # the default_factory fires on reconstruction and the "user did not set
-    # this" signal is preserved.
+    # Some callers supply a full model dump. Preserve the summarization-coupled
+    # token default when that dump includes the no-compaction default.
     tb = config_dict.get("token_budget")
     if tb is not None and tb == default_subagent_token_budget(summarization_enabled=False).model_dump():
         config_dict = {k: v for k, v in config_dict.items() if k != "token_budget"}

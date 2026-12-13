@@ -16,6 +16,18 @@ _FileSignature = tuple[int, int, int, int, int] | None
 
 
 @dataclass(frozen=True)
+class PersonalMcpConfigRevision:
+    path: Path
+    signature: _FileSignature
+
+    def is_current(self) -> bool:
+        try:
+            return _file_signature(self.path) == self.signature
+        except OSError:
+            return False
+
+
+@dataclass(frozen=True)
 class PersonalMcpConfigSnapshot:
     path: Path
     signature: _FileSignature
@@ -28,10 +40,14 @@ def user_mcp_config_path(user_id: str) -> Path:
 
 
 def read_user_mcp_config(user_id: str) -> dict[str, Any]:
-    path = user_mcp_config_path(user_id)
-    if not path.exists():
+    return _read_user_mcp_config(user_mcp_config_path(user_id))
+
+
+def _read_user_mcp_config(path: Path) -> dict[str, Any]:
+    try:
+        return read_raw_extensions_config(path)
+    except FileNotFoundError:
         return {"mcpServers": {}}
-    return read_raw_extensions_config(path)
 
 
 def personal_server_name(user_id: str, name: str, configuration: dict[str, Any]) -> str:
@@ -55,15 +71,41 @@ def personal_server_name_variants(user_id: str, name: str, configuration: dict[s
 
 def load_user_mcp_config(user_id: str) -> ExtensionsConfig:
     """Read literal user values; personal files cannot resolve host $ENV secrets."""
-    raw = read_user_mcp_config(user_id)
+    return load_user_mcp_catalog(user_id)[0]
+
+
+def load_user_mcp_catalog(user_id: str) -> tuple[ExtensionsConfig, dict[str, str], PersonalMcpConfigRevision]:
+    """Return parsed installation IDs and runtime names from one stable file revision."""
+    from deerflow.mcp.oauth import forget_retained_mcp_oauth_rotations
+
+    path = user_mcp_config_path(user_id)
+    for _ in range(3):
+        revision = PersonalMcpConfigRevision(path, _file_signature(path))
+        raw = _read_user_mcp_config(path)
+        config, identities = _parse_user_mcp_catalog(user_id, raw)
+        if revision.is_current():
+            present_names = {runtime_name for name, definition in raw.get("mcpServers", {}).items() for runtime_name in personal_server_name_variants(user_id, name, definition)}
+            forget_retained_mcp_oauth_rotations(user_id, present_names, still_current=revision.is_current)
+            return config, identities, revision
+    raise OSError("Personal MCP catalog changed during loading")
+
+
+def _parse_user_mcp_catalog(user_id: str, raw: dict[str, Any]) -> tuple[ExtensionsConfig, dict[str, str]]:
+    from deerflow.capabilities.runtime import installation_id
+
     servers = {}
-    for name, definition in raw.get("mcpServers", {}).items():
+    identities = {}
+    records = raw.get("mcpServers", {})
+    if not isinstance(records, dict) or any(not isinstance(definition, dict) for definition in records.values()):
+        raise ValueError("Personal MCP servers must be objects keyed by name")
+    for name, definition in records.items():
         runtime_name = personal_server_name(user_id, name, definition)
+        identities[runtime_name] = installation_id(name, definition)
         servers[runtime_name] = {**definition, "tool_name_prefix": True}
     config = ExtensionsConfig.model_validate({"mcpServers": servers})
     if any(server.agent_auth or server.uses_browser_oauth for server in config.mcp_servers.values()):
         raise ValueError("agent_auth and user_oauth are available only for deployment MCP servers")
-    return config
+    return config, identities
 
 
 def _file_signature(path: Path) -> _FileSignature:

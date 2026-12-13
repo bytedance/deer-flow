@@ -16,11 +16,13 @@ from deerflow.community.ragflow.sources import durable_source_artifact
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
+from deerflow.config.subagents_config import normalize_inherited_mcp_selection, validate_mcp_selection
 from deerflow.extensions import LoadedExtensions, get_loaded_extensions
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+from deerflow.runtime.user_context import DEFAULT_USER_ID
 from deerflow.skills.projection import ThreadSkillViewPin, ThreadSkillViewRevision, pin_thread_skill_view
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
-from deerflow.subagents.batch_lease import BatchItemLease
+from deerflow.subagents.batch_lease import BatchItemLease, batch_item_admission, batch_item_time
 from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchSubmitRequest
 from deerflow.subagents.capacity import SubagentExecutionCapacity
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name
@@ -34,7 +36,7 @@ from deerflow.subagents.executor import (
     run_on_isolated_subagent_loop,
 )
 from deerflow.subagents.provider_failures import PROVIDER_OUTAGE_REASONS
-from deerflow.utils.assembly_io import run_assembly
+from deerflow.utils.assembly_io import cancel_assembly_when, run_assembly
 from deerflow.utils.file_io import run_file_io
 
 logger = logging.getLogger(__name__)
@@ -73,6 +75,99 @@ def _submission_digest(request: BatchSubmitRequest) -> str:
     for chunk in json.JSONEncoder(separators=(",", ":")).iterencode(payload):
         digest.update(chunk.encode("utf-8"))
     return digest.hexdigest()
+
+
+def _batch_mcp_owner(spec: dict[str, Any], owner: str, *, principal: Principal | None = None) -> str | None:
+    # Older submitters did not distinguish a missing user from the local
+    # default bucket. An explicitly bound user can still have that name.
+    principal_matches = principal is not None and principal.user_id == owner
+    historical_owner = "mcp_scope_version" not in spec and owner != DEFAULT_USER_ID
+    verified = spec.get("mcp_owner_verified", principal_matches or historical_owner)
+    if type(verified) is not bool:
+        raise ValueError("Invalid batch MCP owner")
+    return owner if verified else None
+
+
+def _scoped_mcp_selection(spec: dict[str, Any], owner: str) -> tuple[list[str], dict[str, str]]:
+    selected = validate_mcp_selection(spec.get("mcp_plugins"))
+    personal = validate_mcp_selection(spec.get("mcp_personal_ids"))
+    if personal is None or selected is None or not set(personal).issubset(selected):
+        raise ValueError("Invalid batch MCP scope")
+    return selected, dict.fromkeys(personal, owner)
+
+
+def _batch_mcp_selection_is_explicit(spec: dict[str, Any]) -> bool:
+    explicit = spec.get("mcp_explicit_selection", False)
+    if type(explicit) is not bool:
+        raise ValueError("Invalid batch MCP selection origin")
+    if explicit and not isinstance(spec.get("mcp_plugins"), list):
+        raise ValueError("Explicit batch MCP selection requires an installation list")
+    return explicit
+
+
+def _freeze_batch_mcp_scope(spec: dict[str, Any], owner: str) -> dict[str, Any]:
+    _batch_mcp_selection_is_explicit(spec)
+    result = dict(spec)
+    mcp_owner = _batch_mcp_owner(result, owner)
+    result["mcp_owner_verified"] = mcp_owner is not None
+    legacy_ids = result.pop("mcp_legacy_ids", False)
+    if type(legacy_ids) is not bool:
+        raise ValueError("Invalid batch MCP identity scheme")
+    if "mcp_personal_ids" in result:
+        selected, personal_owners = _scoped_mcp_selection(result, owner)
+        result.pop("mcp_personal_ids")
+    else:
+        selected, personal_owners = validate_mcp_selection(result.get("mcp_plugins"), allow_blank=legacy_ids), None
+    # Legacy workers unpack this nested object into a strict dataclass
+    # before assembly. Even an empty selection needs the current reader:
+    # older workers discover the full catalog before their final filter.
+    config = result.get("subagent_config")
+    if isinstance(config, dict):
+        result["subagent_config"] = {**config, "mcp_scope_version": 1}
+    if selected is None:
+        return {**result, "mcp_scope_version": 1, "mcp_plugins": None, "mcp_scoped_plugins": None}
+    scoped = []
+    if selected:
+        from deerflow.capabilities.runtime import resolve_batch_mcp_selection
+
+        try:
+            scoped = resolve_batch_mcp_selection(selected, mcp_owner, personal_owners, legacy_ids=legacy_ids)
+        except (OSError, ValueError):
+            raise ValueError("Could not resolve MCP installations for this batch") from None
+    # Retain the older Worker's top-level field. The scoped references are
+    # the source of truth for current Workers and can express both catalogs.
+    public_ids = list(dict.fromkeys(reference.partition(":")[2] for reference in scoped))
+    return {**result, "mcp_scope_version": 1, "mcp_plugins": public_ids, "mcp_scoped_plugins": scoped}
+
+
+def _restore_batch_mcp_scope(spec: dict[str, Any]) -> tuple[list[str] | None, bool]:
+    if "mcp_legacy_ids" in spec or "mcp_personal_ids" in spec:
+        raise ValueError("Invalid batch MCP identity scheme")
+    explicit = _batch_mcp_selection_is_explicit(spec)
+    if "mcp_scope_version" not in spec:
+        if explicit or "mcp_scoped_plugins" in spec or "mcp_owner_verified" in spec:
+            raise ValueError("Missing batch MCP scope version")
+        return normalize_inherited_mcp_selection(spec.get("mcp_plugins")), True
+    version = spec["mcp_scope_version"]
+    if type(version) is not int or version != 1:
+        raise ValueError("Unsupported batch MCP scope version")
+    if "mcp_plugins" not in spec or "mcp_scoped_plugins" not in spec:
+        raise ValueError("Incomplete batch MCP scope")
+    selected = validate_mcp_selection(spec.get("mcp_plugins"), allow_blank=True)
+    scoped = validate_mcp_selection(spec.get("mcp_scoped_plugins"), allow_blank=True)
+    if selected is None and scoped is None:
+        return None, False
+    if selected is None or scoped is None:
+        raise ValueError("Invalid batch MCP scope")
+    projected_ids = set()
+    for reference in scoped:
+        domain, _, key = reference.partition(":")
+        if domain not in {"deployment", "personal", "legacy-deployment", "legacy-personal"} or not key:
+            raise ValueError("Invalid batch MCP scope")
+        projected_ids.add(key)
+    if projected_ids != set(selected):
+        raise ValueError("Invalid batch MCP scope")
+    return scoped, False
 
 
 def _browser_evidence_snapshot(artifact: object) -> dict[str, Any] | None:
@@ -447,6 +542,7 @@ class SubagentBatchService:
         self._cancel_continuation = cancel_continuation
         self._resolve_principal = resolve_principal
         self._continuations: dict[str, asyncio.Task] = {}
+        self._unstarted_continuations: set[tuple[str, str]] = set()
 
     async def start(self) -> None:
         if self._stopping:
@@ -504,7 +600,9 @@ class SubagentBatchService:
         # A task cancelled before its first turn never reaches _execute_item's
         # cleanup. Return those claims before waiting for slower shutdown work.
         unstarted, self._unstarted_claims = self._unstarted_claims, set()
+        followups, self._unstarted_continuations = self._unstarted_continuations, set()
         await self._release_unstarted_claims(unstarted)
+        await self._release_unstarted_continuations(followups)
         if poller is not None:
             await asyncio.gather(poller, return_exceptions=True)
         drained_passes: set[asyncio.Event] = set()
@@ -556,7 +654,7 @@ class SubagentBatchService:
     async def _run(self) -> None:
         while not self._stop.is_set():
             try:
-                await self.run_once(now=datetime.now(UTC))
+                await self.run_once()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -569,7 +667,7 @@ class SubagentBatchService:
             except TimeoutError:
                 pass
 
-    async def run_once(self, *, now: datetime) -> None:
+    async def run_once(self, *, now: datetime | None = None) -> None:
         if self._stopping or self._stop.is_set():
             return
         pass_epoch = getattr(self, "_stop_epoch", 0)
@@ -583,7 +681,7 @@ class SubagentBatchService:
                 owner = f"{self._lease_owner[:80]}:{uuid.uuid4().hex}"
                 batches, continuation_cancelled = await self._await_claim(
                     self._repository.claim_continuations(
-                        now=now,
+                        now=now or datetime.now(UTC),
                         lease_owner=owner,
                         lease_seconds=self._config.lease_seconds,
                         exclude_batch_ids=tuple(self._continuations),
@@ -591,7 +689,7 @@ class SubagentBatchService:
                     name="subagent-batch-claim-continuations",
                 )
                 if continuation_cancelled is not None or self._stopping or self._stop.is_set() or getattr(self, "_stop_epoch", 0) != pass_epoch:
-                    await self._release_unstarted_continuations(batches, lease_owner=owner)
+                    await self._release_unstarted_continuations([(batch["id"], owner) for batch in batches if batch.get("id")])
                     if continuation_cancelled is not None:
                         raise continuation_cancelled
                     return
@@ -599,6 +697,7 @@ class SubagentBatchService:
                     batch_id = batch["id"]
                     if batch_id in self._continuations:
                         continue
+                    self._unstarted_continuations.add((batch_id, owner))
                     task = asyncio.create_task(self._continue_batch(batch, owner), name=f"subagent-batch-followup-{batch_id}")
                     self._continuations[batch_id] = task
                     task.add_done_callback(lambda done, key=batch_id: self._continuations.pop(key, None) if self._continuations.get(key) is done else None)
@@ -611,7 +710,7 @@ class SubagentBatchService:
             claim_owner = f"{self._lease_owner[:80]}:{uuid.uuid4().hex}"
             items, claim_cancelled = await self._await_claim(
                 self._repository.claim_items(
-                    now=now,
+                    now=batch_item_time(self._repository, now),
                     lease_owner=claim_owner,
                     lease_seconds=self._config.lease_seconds,
                     limit=available,
@@ -692,11 +791,10 @@ class SubagentBatchService:
         requeue = getattr(self._repository, "requeue_item_after_admission_failure", None)
         if not callable(requeue) or not claims:
             return
-        released_at = datetime.now(UTC)
         cancellation: asyncio.CancelledError | None = None
         for item_id, lease_owner in claims:
             deferred = await self._drain_unstarted_release(
-                requeue(item_id, lease_owner=lease_owner, error=None, now=released_at),
+                requeue(item_id, lease_owner=lease_owner, error=None, now=batch_item_time(self._repository)),
                 name=f"subagent-batch-requeue-{item_id}",
                 failure_message="Failed to release unstarted batch claim on shutdown (item_id=%s)",
                 target_id=item_id,
@@ -706,15 +804,12 @@ class SubagentBatchService:
         if cancellation is not None:
             raise cancellation
 
-    async def _release_unstarted_continuations(self, batches: list[dict[str, Any]], *, lease_owner: str) -> None:
+    async def _release_unstarted_continuations(self, claims: Collection[tuple[str, str]]) -> None:
         finish = getattr(self._repository, "finish_continuation", None)
-        if not callable(finish) or not batches:
+        if not callable(finish) or not claims:
             return
         cancellation: asyncio.CancelledError | None = None
-        for batch in batches:
-            batch_id = batch.get("id")
-            if not batch_id:
-                continue
+        for batch_id, lease_owner in claims:
             deferred = await self._drain_unstarted_release(
                 finish(batch_id, lease_owner=lease_owner, status="pending"),
                 name=f"subagent-batch-release-followup-{batch_id}",
@@ -770,6 +865,8 @@ class SubagentBatchService:
             raise ValueError(f"max_running_items must be between 1 and {self._config.max_running_items_per_batch}")
         if max_running > max_live:
             raise ValueError("max_running_items must not exceed max_live_items")
+        if any(key in execution_spec for key in ("mcp_plugins", "mcp_personal_ids", "mcp_legacy_ids", "mcp_owner_verified")):
+            execution_spec = await run_assembly(_freeze_batch_mcp_scope, execution_spec, request.user_id)
         return await self._repository.create_batch(
             batch_id=f"subagent-batch-{uuid.uuid4().hex}",
             user_id=request.user_id,
@@ -788,6 +885,7 @@ class SubagentBatchService:
         )
 
     async def _continue_batch(self, batch, owner):
+        self._unstarted_continuations.discard((batch["id"], owner))
         try:
             outcome = await self._dispatch_continuation(batch)
             if outcome and outcome.get("status") == "waiting":
@@ -969,12 +1067,36 @@ class SubagentBatchService:
             principal_resolver = self._bind_principal_resolver(batch)
             principal = await principal_resolver() if principal_resolver is not None else None
             config_data = spec["subagent_config"]
+            if "mcp_scope_version" in config_data:
+                config_data = dict(config_data)
+                required_scope = config_data.pop("mcp_scope_version")
+                if type(required_scope) is not int or required_scope != 1 or spec.get("mcp_scope_version") != required_scope:
+                    raise ValueError("Invalid required batch MCP scope version")
+            if "mcp_plugins" in config_data or "mcp_personal_owners" in config_data:
+                raise ValueError("Unexpected nested MCP selection")
+            owner = batch["user_id"]
+            if not isinstance(owner, str) or not owner or owner != owner.strip():
+                raise ValueError("Invalid batch owner")
+            selected, legacy_ids = _restore_batch_mcp_scope(spec)
+            mcp_owner = _batch_mcp_owner(spec, owner, principal=principal)
+            if mcp_owner is None and not legacy_ids and any(key.startswith(("personal:", "legacy-personal:")) for key in selected or []):
+                raise ValueError("Personal MCP bindings require a batch owner")
             if "prompt_overlay" in config_data:
                 from deerflow.config.prompt_overlay import PromptOverlay
 
                 config_data = {**config_data, "prompt_overlay": PromptOverlay.model_validate(config_data["prompt_overlay"])}
             config = SubagentConfig(**config_data)
+            approval_mode = spec.get("tool_approval_mode")
             app_config = self._app_config or await run_assembly(get_app_config)
+            reload_approval_policy = self._app_config is None
+            if "tool_approval_mode" in spec:
+                from deerflow.approvals.policy import resolve_mode
+
+                if approval_mode not in ("ask", "auto", "full"):
+                    raise ValueError("Invalid recorded tool approval mode")
+                if not reload_approval_policy:
+                    policy = app_config.hitl_approval
+                    approval_mode = resolve_mode(policy, {"tool_approval_mode": approval_mode}) if policy.enabled else None
             from deerflow.tools import get_available_tools
 
             effective_model = resolve_subagent_model_name(
@@ -984,17 +1106,22 @@ class SubagentBatchService:
             )
             # Assemble off-loop: tool assembly may block on MCP cache
             # initialization, which must not stall the calling event loop (issue #5172).
-            tools = await run_assembly(
-                get_available_tools,
-                groups=spec.get("tool_groups"),
-                mcp_plugins=spec.get("mcp_plugins"),
-                model_name=effective_model,
-                subagent_enabled=False,
-                include_upload_tool=False,
-                app_config=app_config,
-                extensions=self._extensions,
-                mcp_user_id=batch["user_id"],
-            )
+            with cancel_assembly_when(lease.invalidated):
+                tools = await run_assembly(
+                    get_available_tools,
+                    groups=spec.get("tool_groups"),
+                    mcp_plugins=selected,
+                    subagent_mcp_legacy_ids=legacy_ids,
+                    subagent_mcp_explicit=spec.get("mcp_explicit_selection") is True,
+                    mcp_preserve_inherited_names=bool(selected) and spec.get("mcp_explicit_selection") is not True,
+                    mcp_scoped_snapshot=not legacy_ids,
+                    model_name=effective_model,
+                    subagent_enabled=False,
+                    include_upload_tool=False,
+                    app_config=app_config,
+                    extensions=self._extensions,
+                    mcp_user_id=mcp_owner or "",
+                )
             # The last awaited assembly step, so the lease check below covers
             # it: pin the lead's sandbox skill view for this item, if the
             # thread still shows the revision the lead submitted with.
@@ -1032,6 +1159,12 @@ class SubagentBatchService:
                 _release_pin_in_background(view_pin)
                 view_pin = None
             executor_kwargs = {}
+            if mcp_owner is None:
+                executor_kwargs["mcp_owner_verified"] = False
+            if approval_mode is not None:
+                executor_kwargs["tool_approval_mode"] = approval_mode
+            if reload_approval_policy:
+                executor_kwargs["reload_approval_policy"] = True
             if principal_resolver is not None:
                 executor_kwargs["principal_resolver"] = principal_resolver
             if "mcp_agent_auth" in spec:
@@ -1063,12 +1196,31 @@ class SubagentBatchService:
                 **executor_kwargs,
             )
             prompt = f"Durable batch item key: {item['item_key']}\nThis item may be retried after a worker crash. Keep side effects idempotent and use the item key as the idempotency identity.\n\n{item['prompt']}"
-            execution_id = executor.execute_async(prompt, task_id=item_id)
-            self._execution_ids[item_id] = execution_id
             marked_running = False
+            loop = asyncio.get_running_loop()
+
+            async def mark_running() -> bool:
+                nonlocal marked_running
+                if not lease.valid:
+                    return False
+                marked_running = await self._repository.mark_item_running(item_id, lease_owner=lease.owner, now=batch_item_time(self._repository))
+                return marked_running and lease.valid
+
+            async def admit_on_owner_loop() -> bool:
+                if asyncio.get_running_loop() is loop:
+                    return await mark_running()
+                return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(mark_running(), loop))
+
+            token = batch_item_admission.set(admit_on_owner_loop)
+            try:
+                with cancel_assembly_when(lease.invalidated):
+                    execution_id = executor.execute_async(prompt, task_id=item_id)
+            finally:
+                batch_item_admission.reset(token)
+            self._execution_ids[item_id] = execution_id
+            lease.on_invalidated(lambda: request_cancel_background_task(execution_id))
             status_poll_every = _lifecycle_poll_seconds(self._config)
             cleanup_deadline: float | None = None
-            loop = asyncio.get_running_loop()
             if view_pin is not None:
                 running_id = execution_id
 
@@ -1090,12 +1242,7 @@ class SubagentBatchService:
                     _stop_pin_heartbeat(pin_heartbeat)
                     await _release_view_pin(pinned)
                 if result.status is SubagentStatus.RUNNING and not marked_running:
-                    marked_running = await self._repository.mark_item_running(
-                        item_id,
-                        lease_owner=lease.owner,
-                        now=datetime.now(UTC),
-                    )
-                    if not marked_running:
+                    if not await mark_running():
                         request_cancel_background_task(execution_id)
                 status_wait = status_poll_every
                 execution_done = getattr(result, "execution_done_event", None)
@@ -1136,7 +1283,7 @@ class SubagentBatchService:
                     item_id,
                     lease_owner=lease.owner,
                     error=result.error,
-                    now=datetime.now(UTC),
+                    now=batch_item_time(self._repository),
                 )
                 return
             if getattr(result, "provider_outage", False):
@@ -1147,7 +1294,7 @@ class SubagentBatchService:
                     item_id,
                     lease_owner=lease.owner,
                     error=result.error,
-                    now=datetime.now(UTC),
+                    now=batch_item_time(self._repository),
                     token_usage=_usage(result.token_usage_records, effective_model),
                     model_name=effective_model,
                     # Waiting out a rate limit is about this item; pausing the
@@ -1190,7 +1337,7 @@ class SubagentBatchService:
                 stop_reason=result.stop_reason,
                 token_usage=_usage(result.token_usage_records, effective_model),
                 model_name=effective_model,
-                completed_at=datetime.now(UTC),
+                completed_at=batch_item_time(self._repository),
                 acceptance_verdict=acceptance_verdict,
                 result_artifact=result_artifact,
                 provider_unavailable=(result.status is not SubagentStatus.COMPLETED and _has_provider_unavailable_fallback(result)),
@@ -1221,9 +1368,10 @@ class SubagentBatchService:
                 stop_reason=None,
                 token_usage=usage,
                 model_name=effective_model if usage else None,
-                completed_at=datetime.now(UTC),
+                completed_at=batch_item_time(self._repository),
             )
         finally:
+            lease.on_invalidated(None)
             self._execution_ids.pop(item_id, None)
             self._item_batches.pop(item_id, None)
             _stop_pin_heartbeat(pin_heartbeat)

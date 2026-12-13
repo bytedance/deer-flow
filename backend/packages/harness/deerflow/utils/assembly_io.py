@@ -9,8 +9,9 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,50 @@ _pending_assemblies = 0
 _pending_lock = threading.Lock()
 _last_starvation_log = 0.0
 _STARVATION_LOG_INTERVAL_SECONDS = 30.0
+_assembly_cancellation: contextvars.ContextVar[tuple[threading.Event, ...]] = contextvars.ContextVar("assembly_cancellation", default=())
+
+
+@contextmanager
+def cancel_assembly_when(event: threading.Event) -> Iterator[None]:
+    """Carry an external stop signal into a synchronous assembly worker."""
+    token = _assembly_cancellation.set((*_assembly_cancellation.get(), event))
+    try:
+        yield
+    finally:
+        _assembly_cancellation.reset(token)
+
+
+def has_assembly_cancellation() -> bool:
+    return bool(_assembly_cancellation.get())
+
+
+def check_assembly_cancelled() -> None:
+    """Stop new work when the owning assembly's async waiter has cancelled."""
+    if any(event.is_set() for event in _assembly_cancellation.get()):
+        raise asyncio.CancelledError
+
+
+async def await_assembly_work[T](work: Awaitable[T]) -> T:
+    """Cancel and drain an owned async operation when its assembly stops."""
+    events = _assembly_cancellation.get()
+    if not events:
+        return await work
+
+    async def watch_stop() -> None:
+        while not any(event.is_set() for event in events):
+            await asyncio.sleep(0.05)
+
+    task = asyncio.ensure_future(work)
+    watcher = asyncio.create_task(watch_stop())
+    try:
+        check_assembly_cancelled()
+        await asyncio.wait((task, watcher), return_when=asyncio.FIRST_COMPLETED)
+        check_assembly_cancelled()
+        return await task
+    finally:
+        task.cancel()
+        watcher.cancel()
+        await asyncio.gather(task, watcher, return_exceptions=True)
 
 
 def _shutdown_assembly_executor() -> None:
@@ -84,6 +129,8 @@ async def run_assembly[**P, T](func: Callable[P, T], /, *args: P.args, **kwargs:
 
     loop = asyncio.get_running_loop()
     ctx = contextvars.copy_context()
+    cancellation = threading.Event()
+    ctx.run(_assembly_cancellation.set, (*_assembly_cancellation.get(), cancellation))
 
     def _work() -> T:
         # The decrement must ride the dispatched work item, not the asyncio
@@ -119,4 +166,8 @@ async def run_assembly[**P, T](func: Callable[P, T], /, *args: P.args, **kwargs:
                 _pending_assemblies -= 1
 
     executor_future.add_done_callback(_release_if_cancelled)
-    return await asyncio.wrap_future(executor_future, loop=loop)
+    try:
+        return await asyncio.wrap_future(executor_future, loop=loop)
+    except asyncio.CancelledError:
+        cancellation.set()
+        raise

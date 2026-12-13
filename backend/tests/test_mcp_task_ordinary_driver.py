@@ -270,3 +270,26 @@ async def test_cancel_is_idempotent_and_preserves_actual_terminal_status(status:
     snapshot = await driver.cancel(_reference())
 
     assert snapshot.status.value == status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_background_driver_preserves_caller_contract(legacy):
+    class LegacyCaller(FakeCaller):
+        async def call_tool(self, *, server_name, tool_name, arguments, user_id, thread_id, thread_incarnation=None, request_scoped_headers=False, connection_scope="deployment", agent_auth=None):
+            return await super().call_tool(tool_name=tool_name)
+
+    caller = (LegacyCaller if legacy else FakeCaller)(
+        _result({"task_id": "remote-1", "status": "running"}),
+        _result({"task_id": "remote-1", "status": "completed"}),
+        _result({"task_id": "remote-1", "status": "cancelled"}),
+    )
+    driver = OrdinaryMcpTaskDriver(caller)
+    request = _request()
+    submission = await driver.submit(replace(request, driver_data={**request.driver_data, "owner_verified": True}))
+    reference = replace(_reference(), driver_data=submission.driver_data)
+    assert (await driver.get_status(reference)).status == TaskStatus.COMPLETED
+    assert (await driver.cancel(reference)).status == TaskStatus.CANCELLED
+    assert [call["tool_name"] for call in caller.calls] == ["submit_report", "get_report_status", "cancel_report"]
+    if not legacy:
+        assert all(call["owner_verified"] is True for call in caller.calls[1:])

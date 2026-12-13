@@ -181,3 +181,29 @@ def test_token_rejects_trailing_newline():
     with pytest.raises(InvalidMcpLifecycle):
         parse_mcp_lifecycle({LIFECYCLE_KEY: {"version": 1, "servers": {"A": "a" * 32 + "\n"}}})
     assert parse_mcp_lifecycle({LIFECYCLE_KEY: {"version": 1, "servers": {"A": "a" * 32}}}) is not None
+
+
+def test_oauth_lifecycle_retains_toggled_grant_but_advances_on_removal():
+    def server(**changes):
+        return {
+            "type": "http",
+            "url": "https://fixture.test/mcp",
+            "oauth": {"grant_type": "refresh_token", "token_url": "https://issuer.test/refresh", "refresh_token": "fixture-seed", "client_secret": "fixture-original"},
+            **changes,
+        }
+
+    initial = {"mcpServers": {"reports": server()}}
+    initial[LIFECYCLE_KEY] = plan_mcp_lifecycle(None, initial)
+    original_generation = initial[LIFECYCLE_KEY]["servers"].get("reports")
+    assert original_generation is not None
+
+    updated_oauth = {**initial["mcpServers"]["reports"]["oauth"], "client_secret": "fixture-replacement"}
+    disabled = {"mcpServers": {"reports": server(enabled=False, description="updated", oauth=updated_oauth)}}
+    disabled[LIFECYCLE_KEY] = plan_mcp_lifecycle(initial, disabled)
+    assert disabled[LIFECYCLE_KEY]["servers"]["reports"] == original_generation
+
+    removed = {"mcpServers": {}}
+    removed[LIFECYCLE_KEY] = plan_mcp_lifecycle(disabled, removed)
+    restored = {"mcpServers": {"reports": server(oauth=updated_oauth)}}
+    restored[LIFECYCLE_KEY] = plan_mcp_lifecycle(removed, restored)
+    assert restored[LIFECYCLE_KEY]["servers"]["reports"] != original_generation

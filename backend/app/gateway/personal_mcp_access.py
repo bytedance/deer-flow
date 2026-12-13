@@ -12,7 +12,7 @@ async def _is_current_admin(owner: str) -> bool:
     if is_auth_disabled() and owner == AUTH_DISABLED_USER_ID:
         return True
     user = await get_local_provider().get_user(owner)
-    return user is not None and user.system_role == "admin"
+    return user is not None and str(user.id) == owner and not user.disabled and not user.needs_setup and user.system_role == "admin"
 
 
 @asynccontextmanager

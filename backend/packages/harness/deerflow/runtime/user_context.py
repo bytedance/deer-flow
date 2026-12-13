@@ -201,7 +201,21 @@ def resolve_config_user_id(config: object | None) -> str:
 
 
 def resolve_runtime_user_id(runtime: object | None) -> str:
-    """Single source of truth for a tool/middleware's effective user_id.
+    """Resolve the storage owner, with a compatibility bucket for local callers."""
+    return resolve_runtime_owner(runtime) or DEFAULT_USER_ID
+
+
+EMBEDDED_STORAGE_FALLBACK_KEY = "__deerflow_embedded_storage_fallback"
+
+
+def is_ownerless_subagent(runtime: object | None) -> bool:
+    """Identify a child whose user ID is a storage fallback supplied by its host."""
+    context = getattr(runtime, "context", None)
+    return isinstance(context, Mapping) and context.get("is_subagent") is True and context.get(EMBEDDED_STORAGE_FALLBACK_KEY) is True
+
+
+def resolve_runtime_owner(runtime: object | None) -> str | None:
+    """Resolve the actual runtime owner when the host supplies an identity.
 
     Resolution order (most authoritative first):
       1. ``runtime.server_info.user.identity`` — populated by current LangGraph
@@ -218,13 +232,9 @@ def resolve_runtime_user_id(runtime: object | None) -> str:
       4. The ``_current_user`` ContextVar — set by the auth middleware at
          request entry. Reliable for in-task work; copied by ``asyncio``
          child tasks and by ``ContextThreadPoolExecutor``.
-      5. ``DEFAULT_USER_ID`` — last-resort fallback so unauthenticated
-         CLI / migration / test paths keep working without raising.
 
-    Tools that persist user-scoped state (custom agents, memory, uploads)
-    MUST call this instead of ``get_effective_user_id()`` directly so they
-    benefit from the runtime.context channel that ``setup_agent`` already
-    relies on.
+    Returns None when the runtime and process context supply no user.
+    Callers that read personal integrations can then omit them entirely.
     """
     server_info = getattr(runtime, "server_info", None)
     server_user_id = _user_id_from_auth_user(getattr(server_info, "user", None))
@@ -236,11 +246,12 @@ def resolve_runtime_user_id(runtime: object | None) -> str:
         return langgraph_user_id
 
     context = getattr(runtime, "context", None)
-    if isinstance(context, Mapping):
+    if isinstance(context, Mapping) and context.get(EMBEDDED_STORAGE_FALLBACK_KEY) is not True:
         ctx_user_id = context.get("user_id")
         if ctx_user_id:
             return str(ctx_user_id)
-    return get_effective_user_id()
+    user = get_current_user()
+    return str(user.id) if user is not None else None
 
 
 def _user_id_from_langgraph_auth() -> str | None:

@@ -5496,6 +5496,16 @@ def test_build_run_config_no_request_config():
     assert "context" not in config
 
 
+@pytest.mark.parametrize("carrier", ["context", "configurable"])
+def test_strip_internal_context_keys_discards_embedded_storage_marker(carrier):
+    from app.gateway.services import strip_internal_context_keys
+    from deerflow.runtime.user_context import EMBEDDED_STORAGE_FALLBACK_KEY
+
+    config = {carrier: {EMBEDDED_STORAGE_FALLBACK_KEY: True}}
+    strip_internal_context_keys(config)
+    assert EMBEDDED_STORAGE_FALLBACK_KEY not in config.get(carrier, {})
+
+
 def test_strip_internal_context_keys_scrubs_config_smuggled_interaction_policy():
     """A non-internal client must not force interaction policy via the free-form
     ``body.config`` either — ``build_run_config`` copies ``config.context`` and

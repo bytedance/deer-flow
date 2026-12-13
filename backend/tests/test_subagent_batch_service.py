@@ -401,6 +401,7 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
             ]
 
         async def mark_item_running(self, *_args, **_kwargs):
+            assert _kwargs["now"].tzinfo is UTC
             self.marked_running = True
             result.status = terminal_status
             result.result = "done" if terminal_status is FakeStatus.COMPLETED else None
@@ -463,6 +464,7 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
     assert repository.finalized is not None
     assert repository.finalized["succeeded"] is (terminal_status is FakeStatus.COMPLETED)
     assert repository.finalized["result"] == ("done" if terminal_status is FakeStatus.COMPLETED else None)
+    assert repository.finalized["completed_at"].tzinfo is UTC
     assert repository.finalized["provider_unavailable"] is expected_provider_unavailable
     assert executor_kwargs["execution_capacity"] is execution_capacity
     assert assembled_tool_kwargs["mcp_user_id"] == "user-1"
@@ -2200,24 +2202,13 @@ def recorded_launches(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("batch_repository", ["sqlite"], indirect=True)
-async def test_execute_leased_item_shutdown_fence_requeues_unstarted_sqlite_claim(batch_repository, recorded_launches) -> None:
+async def test_execute_leased_item_shutdown_fence_requeues_unstarted_sqlite_claim(batch_repository, recorded_launches, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = batch_repository
     await create_batch(repo, count=1, max_live=1, max_running=1, max_attempts=1)
     t0 = datetime.now(UTC)
     claimed = await repo.claim_items(now=t0, lease_owner="worker-1", lease_seconds=30, limit=1)
     assert len(claimed) == 1
     item = claimed[0]
-
-    class _StopDuringRenewLease:
-        owner = "worker-1"
-        valid = True
-
-        def __init__(self, svc: SubagentBatchService) -> None:
-            self._svc = svc
-
-        async def renew(self) -> bool:
-            self._svc._stop.set()
-            return True
 
     service = SubagentBatchService(
         repository=repo,
@@ -2226,8 +2217,18 @@ async def test_execute_leased_item_shutdown_fence_requeues_unstarted_sqlite_clai
         app_config=SimpleNamespace(models=[SimpleNamespace(name="test-model")]),
     )
 
-    with pytest.raises(asyncio.CancelledError):
-        await service._execute_leased_item(item, _StopDuringRenewLease(service))  # type: ignore[arg-type]
+    renew = repo.renew_item_lease
+
+    async def stop_during_renewal(*args, **kwargs):
+        result = await renew(*args, **kwargs)
+        service._stop.set()
+        return result
+
+    async with service_module.BatchItemLease(repo, item_id=item["id"], owner="worker-1", seconds=30) as lease:
+        monkeypatch.setattr(repo, "renew_item_lease", stop_during_renewal)
+        with pytest.raises(asyncio.CancelledError):
+            await service._execute_leased_item(item, lease)
+    assert service._stop.is_set()
 
     assert recorded_launches == []
     await _assert_unstarted_item_requeued(repo, now=t0)
@@ -2257,8 +2258,15 @@ async def _stop_poller_after_claim_commit(service: SubagentBatchService) -> None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("batch_repository", ["sqlite"], indirect=True)
-async def test_start_stop_after_commit_requeues_unstarted_sqlite_claims_preserving_attempt_budget(batch_repository, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("clock_skew", [0, 60])
+async def test_start_stop_after_commit_requeues_unstarted_claims_preserving_attempt_budget(batch_repository, monkeypatch: pytest.MonkeyPatch, clock_skew: int) -> None:
+    # A worker clock ahead of the database must not discard the last attempt.
+    class WorkerClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(seconds=clock_skew)
+
+    monkeypatch.setattr(service_module, "datetime", WorkerClock)
     repo = batch_repository
     await create_batch(repo, count=1, max_live=1, max_running=1, max_attempts=1)
     spawned: list[str] = []
@@ -2432,3 +2440,55 @@ async def test_stop_while_prelaunch_lease_renew_blocked_requeues_unstarted_sqlit
     assert recorded_launches == []
 
     await _assert_unstarted_item_requeued(repo, now=t0)
+
+
+@pytest.mark.asyncio
+async def test_host_batch_repository_receives_utc_datetimes():
+    observed = []
+
+    class LegacyRepository:
+        async def claim_items(self, *, now, **kwargs):
+            observed.append(now)
+            return []
+
+        async def renew_item_lease(self, item_id, *, now, **kwargs):
+            observed.append(now)
+            return {"valid": True, "cancel_requested": False}
+
+        async def requeue_item_after_admission_failure(self, item_id, *, now, **kwargs):
+            observed.append(now)
+            return True
+
+    repo = LegacyRepository()
+    service = SubagentBatchService(repository=repo, config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig())
+    await service.run_once()
+    async with service_module.BatchItemLease(repo, item_id="item", owner="worker", seconds=30) as lease:
+        assert lease.valid
+    await service._release_unstarted_claims([("item", "worker")])
+    assert len(observed) >= 3
+    assert all(isinstance(value, datetime) and value.tzinfo is UTC for value in observed)
+
+
+@pytest.mark.asyncio
+async def test_stop_before_first_continuation_turn_returns_claim(batch_repository):
+    repo = batch_repository
+    await create_batch(repo, count=1, max_live=1, max_running=1, max_attempts=1, continuation={"mode": "auto"})
+    (claimed,) = await repo.claim_items(now=datetime.now(UTC), lease_owner="worker-0", lease_seconds=30, limit=1)
+    assert await finalize_item(repo, claimed["id"], owner="worker-0", succeeded=True)
+
+    dispatch = AsyncMock()
+    service = SubagentBatchService(
+        repository=repo,
+        config=SubagentBatchesConfig(lease_seconds=30),
+        runtime_config=SubagentRuntimeConfig(max_running=1),
+        dispatch_continuation=dispatch,
+    )
+    # Saturate item capacity so no subsequent item claim yields the loop.
+    service._executions["busy"] = asyncio.create_task(asyncio.sleep(60))
+    await service.run_once()
+    assert len(service._continuations) == 1
+    await service.stop()
+    await service.stop()
+    dispatch.assert_not_awaited()
+    batch = await repo.get_batch("batch-1", user_id="user-1")
+    assert batch["continuation_status"] == "pending"

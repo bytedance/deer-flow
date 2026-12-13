@@ -9,6 +9,7 @@ import re
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import asdict, replace
+from functools import wraps
 from typing import Annotated, Any, cast
 
 from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
@@ -28,7 +29,7 @@ from deerflow.mcp_scope import (
     THREAD_INCARNATION_METADATA_GUARD_KEY,
     runtime_thread_incarnation,
 )
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import resolve_runtime_owner, resolve_runtime_user_id
 from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_KEY
 from deerflow.skills.projection import ThreadSkillViewRevision
 from deerflow.subagents.batch_runtime import (
@@ -163,6 +164,7 @@ def _bind_batch_tool(
     if original_coroutine is None:  # pragma: no cover - all batch tools are async
         raise RuntimeError(f"{tool.name} has no async implementation")
 
+    @wraps(original_coroutine)
     async def bound_coroutine(**kwargs):
         submitter_token = _explicit_batch_submitter.set(submitter_provider())
         config_token = _explicit_batch_app_config.set(app_config)
@@ -172,15 +174,18 @@ def _bind_batch_tool(
             _explicit_batch_app_config.reset(config_token)
             _explicit_batch_submitter.reset(submitter_token)
 
+    from deerflow.tools.tools import _register_delegation_copy
+
     # The source tool may carry a sync func around the unbound coroutine (set
     # in place by _ensure_sync_invocable_tool) or none at all; either way the
     # copy's sync path must go through the bound coroutine.
-    return tool.model_copy(
+    bound = tool.model_copy(
         update={
             "coroutine": bound_coroutine,
             "func": make_sync_tool_wrapper(bound_coroutine, tool.name),
         }
     )
+    return _register_delegation_copy(tool, bound)
 
 
 def bind_batch_tools(
@@ -207,7 +212,18 @@ def restrict_batch_continuation(tools: list[BaseTool], *, available: bool) -> li
     """Hide the follow-up argument from the model when authority is absent."""
     if available:
         return tools
-    return [_BatchTaskWithoutAdvertisedContinuation(**dict(tool)) if tool.name == batch_task.name and tool.args_schema is batch_task.args_schema else tool for tool in tools]
+    from deerflow.tools.tools import _matches_builtin, _register_delegation_copy
+
+    restricted = []
+    for entry in tools:
+        if entry.name == batch_task.name and entry.args_schema is batch_task.args_schema:
+            limited = _BatchTaskWithoutAdvertisedContinuation(**dict(entry))
+            if _matches_builtin(entry, batch_task):
+                _register_delegation_copy(batch_task, limited)
+            restricted.append(limited)
+        else:
+            restricted.append(entry)
+    return restricted
 
 
 def _result(tool_call_id: str, *, content: str, batch: dict[str, Any] | None = None, error: bool = False) -> Command:
@@ -378,11 +394,21 @@ async def batch_task(
         if metadata.get("model_name"):
             continuation_context["context"]["model_name"] = metadata["model_name"]
     run_id = context.get("run_id")
+    # Keep the effective selection in the execution spec. The batch service
+    # freezes its scope and identifies snapshots that require a current worker.
+    snapshot = asdict(config)
+    snapshot.pop("mcp_plugins")
+    owners = snapshot.pop("mcp_personal_owners")
+    snapshot["prompt_overlay"] = config.prompt_overlay.model_dump()
+    selected = config.effective_mcp_plugins(metadata)
+    if owners is not None and selected is not None:
+        selected = [key for key in selected if key not in owners or owners[key] == user_id]
     execution_spec = {
-        "subagent_config": {**asdict(config), "prompt_overlay": config.prompt_overlay.model_dump()},
+        "subagent_config": snapshot,
         "parent_model": metadata.get("model_name"),
         "tool_groups": metadata.get("tool_groups"),
-        "mcp_plugins": metadata.get("mcp_plugins"),
+        "mcp_plugins": selected,
+        "mcp_owner_verified": resolve_runtime_owner(runtime) is not None,
         "user_role": context.get("user_role"),
         "oauth_provider": context.get("oauth_provider"),
         "oauth_id": context.get("oauth_id"),
@@ -390,6 +416,12 @@ async def batch_task(
         "is_internal": context.get("is_internal") is True,
         "authz_attributes": normalize_authz_attributes(context.get("authz_attributes")),
     }
+    if selected and config.mcp_plugins is None:
+        execution_spec["mcp_legacy_ids"] = True
+    if config.mcp_plugins is not None:
+        execution_spec["mcp_explicit_selection"] = True
+    if owners is not None and selected:
+        execution_spec["mcp_personal_ids"] = [key for key in selected if key in owners]
     if THREAD_INCARNATION_CONTEXT_KEY in context:
         execution_spec[THREAD_INCARNATION_CONTEXT_KEY] = context[THREAD_INCARNATION_CONTEXT_KEY]
     # The lead's skill view of the thread sandbox and the projection revision
@@ -401,6 +433,27 @@ async def batch_task(
         execution_spec["parent_sandbox_skill_view"] = {"skills": sorted(shared_skill_view), "revision": shared_view_revision.to_json()}
     if KNOWLEDGE_SCOPE_RUNTIME_KEY in context:
         execution_spec["knowledge_scope"] = execution_scope(context[KNOWLEDGE_SCOPE_RUNTIME_KEY])
+    from deerflow.approvals.runtime import ApprovalRuntime
+
+    approval_runtime = context.get("__tool_approval_runtime")
+    if isinstance(approval_runtime, ApprovalRuntime):
+        execution_spec["tool_approval_mode"] = approval_runtime.mode
+    else:
+        from deerflow.approvals.policy import resolve_mode
+        from deerflow.config.app_config import get_app_config
+
+        if app_config is None:
+            try:
+                app_config = await run_assembly(get_app_config)
+            except FileNotFoundError:
+                if "tool_approval_mode" in context:
+                    return _result(tool_call_id, content="Tool approval policy is unavailable", error=True)
+        policy = getattr(app_config, "hitl_approval", None)
+        if policy is not None and policy.enabled:
+            try:
+                execution_spec["tool_approval_mode"] = resolve_mode(policy, context)
+            except ValueError as exc:
+                return _result(tool_call_id, content=str(exc), error=True)
     from deerflow.mcp.agent_auth import export_agent_authority, runtime_agent_authority
 
     agent_authority = export_agent_authority(runtime_agent_authority(runtime))

@@ -7,6 +7,7 @@ import stat
 import sys
 import threading
 import weakref
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -29,6 +30,33 @@ def _reset_pool():
     reset_session_pool()
     yield
     reset_session_pool()
+
+
+@pytest.mark.asyncio
+async def test_new_session_is_checked_in_its_owner_before_launch_and_initialization(monkeypatch):
+    pool = MCPSessionPool()
+    caller = asyncio.current_task()
+    events = []
+
+    async def verify_create():
+        assert asyncio.current_task() is not caller
+        events.append("verified")
+
+    async def initialize():
+        events.append("initialized")
+
+    @asynccontextmanager
+    async def create_session(_connection):
+        events.append("opened")
+        yield SimpleNamespace(initialize=initialize)
+        events.append("closed")
+
+    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", create_session)
+    try:
+        await pool.get_session("docs", "user:thread", {"transport": "stdio", "command": "offline-fixture"}, domain="personal", verify_create=verify_create)
+    finally:
+        await pool.close_all()
+    assert events == ["verified", "opened", "verified", "initialized", "closed"]
 
 
 def _legacy_tool_runtime(*, thread_id: str = "default"):
@@ -3573,3 +3601,56 @@ async def test_cancelled_multi_victim_eviction_tracks_remaining_detached_teardow
             )
 
     assert not pool._teardown_tasks
+
+
+@pytest.mark.parametrize("eager", [False, True])
+@pytest.mark.parametrize("verify", [False, True])
+def test_session_owner_waits_for_registration(monkeypatch, eager, verify):
+    from concurrent.futures import Future
+
+    from deerflow.mcp.session_pool import normalized_connection_fingerprint
+
+    events = []
+    outcome = Future()
+
+    async def check():
+        events.append("check")
+
+    @asynccontextmanager
+    async def open_session(_connection):
+        events.append("open")
+        await asyncio.sleep(0)
+        yield SimpleNamespace(initialize=AsyncMock())
+        events.append("close")
+
+    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", open_session)
+
+    async def probe():
+        loop = asyncio.get_running_loop()
+        if eager:
+            loop.set_task_factory(asyncio.eager_task_factory)
+        pool = MCPSessionPool()
+        connection = {"transport": "stdio", "command": "unused"}
+        binding = pool.ensure_binding("docs", normalized_connection_fingerprint(connection))
+        try:
+            first = await pool.get_session("docs", "scope", connection, binding=binding, verify_create=check if verify else None)
+            assert await pool.get_session("docs", "scope", connection, binding=binding) is first
+            first.initialize.assert_awaited_once()
+        finally:
+            await pool.close_all()
+        assert not pool._inflight
+        assert not pool._entries
+
+    def run():
+        try:
+            outcome.set_result(asyncio.run(probe()))
+        except BaseException as exc:
+            outcome.set_exception(exc)
+
+    # A blocked event loop cannot run its own timeout.
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(timeout=5)
+    assert not worker.is_alive(), "session owner blocked while registering"
+    outcome.result()
+    assert events == (["check", "open", "check", "close"] if verify else ["open", "close"])

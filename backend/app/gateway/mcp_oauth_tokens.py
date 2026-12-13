@@ -6,7 +6,10 @@ from collections.abc import Collection
 from contextlib import asynccontextmanager
 
 from deerflow.config.app_config import AppConfig
+from deerflow.config.extensions_config import ExtensionsConfig
+from deerflow.mcp.oauth import drain_mcp_oauth_rotations, forget_retained_mcp_oauth_rotations
 from deerflow.mcp.oauth_store import McpOAuthTokenStore, McpOAuthTokenStoreUnavailable, get_mcp_oauth_token_store, set_mcp_oauth_token_store
+from deerflow.utils.file_io import await_drained
 
 logger = logging.getLogger(__name__)
 
@@ -43,15 +46,18 @@ async def mcp_oauth_token_persistence(app_config: AppConfig):
         yield
     finally:
         set_mcp_oauth_token_store(previous)
+        if store is not None:
+            await await_drained(drain_mcp_oauth_rotations(store))
 
 
-def forget_unconfigured_mcp_oauth_tokens(owner_user_id: str | None, configured_server_keys: Collection[str]) -> None:
+def forget_unconfigured_mcp_oauth_tokens(owner_user_id: str | None, configured_server_keys: Collection[str], *, deployment: ExtensionsConfig | None = None) -> None:
     """After a saved MCP configuration, drop stored tokens of connections it no longer has.
 
     ``owner_user_id`` is ``None`` for the deployment's servers. Best effort and
     blocking: a database failure is logged by the store and leaves the rows for
     the next save; it never fails the configuration write that already landed.
     """
+    forget_retained_mcp_oauth_rotations(owner_user_id, configured_server_keys, deployment=deployment)
     store = get_mcp_oauth_token_store()
     if store is None:
         return

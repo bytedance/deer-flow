@@ -1013,6 +1013,8 @@ def test_admin_pat_with_subagents_write_manages_managed_subagents(deploy_client)
     assert catalog.status_code == 200
     managed = [item for item in catalog.json()["subagents"] if item["name"] == "ci-planner"]
     assert managed and managed[0]["source"] == "managed"
+    assert managed[0]["description"] == "Plans more"
+    assert managed[0]["system_prompt"] is None
     # The opt-in covers the writes only: the catalog still treats the PAT as
     # a non-admin and withholds prompts.
     assert managed[0].get("system_prompt") in (None, "")

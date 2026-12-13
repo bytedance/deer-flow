@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -174,6 +175,21 @@ class OrdinaryMcpTaskDriver:
 
     def __init__(self, caller: McpTaskToolCaller) -> None:
         self._caller = caller
+        # Negotiate once, never retry a remote operation on TypeError. Opaque
+        # callables receive all metadata, as do the built-in and **kwargs callers.
+        try:
+            params = inspect.signature(caller.call_tool).parameters
+        except (TypeError, ValueError):
+            self._accepts_owner = True
+        else:
+            self._accepts_owner = "owner_verified" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    def _background_options(self, task: TaskReference) -> dict[str, Any]:
+        data = task.driver_data
+        options = {"agent_auth": data["agent_auth"]} if "agent_auth" in data else {}
+        if "owner_verified" in data and self._accepts_owner:
+            options["owner_verified"] = data["owner_verified"]
+        return options
 
     async def submit(self, request: TaskSubmitRequest) -> TaskSubmission:
         tool_name = _tool_name(request.driver_data, "submit_tool")
@@ -213,7 +229,7 @@ class OrdinaryMcpTaskDriver:
             thread_id=task.thread_id,
             thread_incarnation=task.thread_incarnation,
             connection_scope=_connection_scope(task.driver_data),
-            **({"agent_auth": task.driver_data["agent_auth"]} if "agent_auth" in task.driver_data else {}),
+            **self._background_options(task),
         )
         payload = _parse(
             _StatusPayload,
@@ -234,7 +250,7 @@ class OrdinaryMcpTaskDriver:
             thread_id=task.thread_id,
             thread_incarnation=task.thread_incarnation,
             connection_scope=_connection_scope(task.driver_data),
-            **({"agent_auth": task.driver_data["agent_auth"]} if "agent_auth" in task.driver_data else {}),
+            **self._background_options(task),
         )
         payload = _parse(
             _CancelPayload,

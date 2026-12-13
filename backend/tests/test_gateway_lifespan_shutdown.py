@@ -235,7 +235,7 @@ def test_mcp_oauth_token_store_spans_runtime_startup_and_shutdown():
     from deerflow.mcp import oauth_store
 
     events = []
-    store = object()
+    store = MagicMock(spec=oauth_store.McpOAuthTokenStore)
     previous = oauth_store.get_mcp_oauth_token_store()
 
     @asynccontextmanager

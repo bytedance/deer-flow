@@ -259,7 +259,8 @@ async def test_initialization_keeps_renewing_for_other_workers(repository, monke
 
     async def renew(*args, **kwargs):
         result = await original(*args, **kwargs)
-        renewals.append(kwargs["now"])
+        row = await row_snapshot(repository, args[0])
+        renewals.append(row["lease_expires_at"].replace(tzinfo=UTC))
         if len(renewals) >= 2:
             twice.set()
         return result
@@ -275,7 +276,7 @@ async def test_initialization_keeps_renewing_for_other_workers(repository, monke
         except TimeoutError:
             pytest.fail("a blocked tool assembly received no periodic lease heartbeat")
         # Just beyond the first renewal's expiry, but before the second one's.
-        peer_time = renewals[0] + timedelta(seconds=3, milliseconds=1)
+        peer_time = renewals[0] + timedelta(milliseconds=1)
         assert await repository.claim_items(now=peer_time, lease_owner="peer", lease_seconds=3, limit=1) == []
     finally:
         release.set()
@@ -342,7 +343,9 @@ async def test_recovery_does_not_overwrite_a_renewal_after_its_expiry_read(repos
     recovery = asyncio.create_task(repository.claim_items(now=now + timedelta(seconds=11), lease_owner="recoverer", lease_seconds=10, limit=1))
     try:
         await asyncio.wait_for(paused.wait(), 3)
-        assert (await repository.renew_item_lease(item["id"], lease_owner="live-worker", lease_seconds=10, now=now + timedelta(seconds=12)))["valid"]
+        # The recoverer sampled a later clock. This worker renews while its
+        # lease is still live, so the recoverer's stale row must lose.
+        assert (await repository.renew_item_lease(item["id"], lease_owner="live-worker", lease_seconds=10, now=now + timedelta(seconds=9)))["valid"]
         expected = await row_snapshot(repository, item["id"])
     finally:
         release.set()
@@ -350,6 +353,39 @@ async def test_recovery_does_not_overwrite_a_renewal_after_its_expiry_read(repos
     assert recovery_update_rowcounts == [0], "recovery must attempt an item update and reject the renewed lease"
     assert claimed == []
     assert await row_snapshot(repository, item["id"]) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["renew", "start", "requeue", "finish"])
+async def test_elapsed_lease_cannot_be_written_before_recovery(repository, operation):
+    await create_batch(repository)
+    now = datetime.now(UTC)
+    item = (await repository.claim_items(now=now, lease_owner="original", lease_seconds=5, limit=1))[0]
+    original = await row_snapshot(repository, item["id"])
+
+    expired_at = now + timedelta(seconds=6)
+    if operation == "renew":
+        outcome = await repository.renew_item_lease(item["id"], lease_owner="original", lease_seconds=5, now=expired_at)
+        assert outcome == {"valid": False, "cancel_requested": False}
+    elif operation == "start":
+        assert not await repository.mark_item_running(item["id"], lease_owner="original", now=expired_at)
+    elif operation == "requeue":
+        assert not await repository.requeue_item_after_admission_failure(item["id"], lease_owner="original", error="unavailable", now=expired_at)
+    else:
+        assert not await repository.finalize_item(
+            item["id"],
+            lease_owner="original",
+            succeeded=True,
+            result="done",
+            result_preview="done",
+            result_truncated=False,
+            error=None,
+            stop_reason=None,
+            token_usage=None,
+            model_name=None,
+            completed_at=expired_at,
+        )
+    assert await row_snapshot(repository, item["id"]) == original
 
 
 @pytest.mark.asyncio
@@ -398,6 +434,44 @@ async def test_lost_heartbeat_cancels_execution_before_a_long_poll_interval(repo
 
 
 @pytest.mark.asyncio
+async def test_delayed_renewal_cannot_reactivate_the_local_lease(monkeypatch):
+    from deerflow.subagents.batch_lease import BatchItemLease
+
+    started, release, expired = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original_invalidate = BatchItemLease._invalidate
+
+    def observe_expiry(lease):
+        original_invalidate(lease)
+        expired.set()
+
+    class Repository:
+        calls = 0
+
+        async def renew_item_lease(self, *_args, **_kwargs):
+            self.calls += 1
+            if self.calls > 1:
+                started.set()
+                await release.wait()
+            return {"valid": True}
+
+    monkeypatch.setattr(BatchItemLease, "_invalidate", observe_expiry)
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    async with BatchItemLease(Repository(), item_id="item", owner="generation", seconds=30) as lease:
+        renewal = asyncio.create_task(lease.renew())
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            monkeypatch.setattr(loop, "time", lambda: clock() + 31)
+            await asyncio.wait_for(expired.wait(), 5)
+            assert lease.invalidated.is_set()
+            assert not renewal.done()
+        finally:
+            release.set()
+        assert not await renewal
+        assert not lease.valid
+
+
+@pytest.mark.asyncio
 async def test_heartbeat_exit_drains_an_in_flight_renewal_across_repeated_cancellation():
     from deerflow.subagents.batch_lease import BatchItemLease
 
@@ -436,3 +510,98 @@ async def test_heartbeat_exit_drains_an_in_flight_renewal_across_repeated_cancel
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [True, False], ids=["running-cap", "live-cap"])
+async def test_peer_claim_between_capacity_read_and_selection(repository, monkeypatch, queued):
+    from sqlalchemy import update
+
+    await create_batch(repository, count=2)
+    async with repository._sf() as session:
+        if queued:
+            await session.execute(update(SubagentBatchItemRow).values(status="queued"))
+        else:
+            await session.execute(update(SubagentBatchRow).values(max_live_items=1))
+        await session.commit()
+    counts = repository._counts
+    reads = 0
+    peer = []
+
+    async def interleave(session, batch_id):
+        nonlocal reads
+        snapshot = await counts(session, batch_id)
+        reads += 1
+        if reads == (2 if queued else 1):
+            peer.extend(await repository.claim_items(now=None, lease_owner="peer", lease_seconds=60, limit=1))
+        return snapshot
+
+    monkeypatch.setattr(repository, "_counts", interleave)
+    claimed = await repository.claim_items(now=None, lease_owner="first", lease_seconds=60, limit=1)
+    assert len(peer) == 1
+    assert claimed == []
+    async with repository._sf() as session:
+        final = await counts(session, "batch-lease-test")
+        assert final["leased"] == 1
+        assert final["queued"] == int(queued)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("action", "peer_action"), [("pause", "cancel"), ("resume", "cancel"), ("pause", "finish"), ("cancel", "finish")])
+async def test_batch_control_serializes_with_terminal_write(repository, monkeypatch, action, peer_action):
+    await create_batch(repository)
+    batch_id = "batch-lease-test"
+    item = (await repository.claim_items(now=None, lease_owner="worker", lease_seconds=60, limit=1))[0]
+    if action == "resume":
+        await repository.pause_batch(batch_id, user_id="user-1")
+
+    # Let the independent transaction finish at the last unlocked point:
+    # before the SQLite write reservation, or after an unprotected read.
+    session = repository._sf()
+    original_execute, original_get = session.execute, session.get
+    peer_done = False
+
+    async def finish_peer():
+        nonlocal peer_done
+        if peer_done:
+            return
+        if peer_action == "cancel":
+            peer = await repository.cancel_batch(batch_id, user_id="user-1")
+            assert peer["status"] == "cancelled"
+        else:
+            assert await repository.finalize_item(
+                item["id"],
+                lease_owner="worker",
+                succeeded=True,
+                result="ok",
+                result_preview="ok",
+                result_truncated=False,
+                error=None,
+                stop_reason=None,
+                token_usage=None,
+                model_name=None,
+                completed_at=None,
+            )
+        peer_done = True
+
+    async def execute(statement, *args, **kwargs):
+        if str(statement) == "BEGIN IMMEDIATE":
+            await finish_peer()
+        return await original_execute(statement, *args, **kwargs)
+
+    async def get(*args, **kwargs):
+        row = await original_get(*args, **kwargs)
+        await finish_peer()
+        return row
+
+    monkeypatch.setattr(session, "execute", execute)
+    monkeypatch.setattr(session, "get", get)
+    racing = SubagentBatchRepository(lambda: session)
+    response = await getattr(racing, f"{action}_batch")(batch_id, user_id="user-1")
+    assert peer_done
+    final = await repository.resume_batch(batch_id, user_id="user-1")
+    expected = "cancelled" if peer_action == "cancel" else "completed"
+    assert response["status"] == final["status"] == expected
+    assert final["completed_at"] is not None
+    assert final["counts"]["cancelled" if peer_action == "cancel" else "succeeded"] == 1
+    assert await repository.claim_items(now=None, lease_owner="next", lease_seconds=60, limit=1) == []

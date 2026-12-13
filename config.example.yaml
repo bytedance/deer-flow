@@ -2260,6 +2260,7 @@ subagent_runtime:
 #   # Optional per-agent overrides (applies to both built-in and custom agents)
 #   agents:
 #     general-purpose:
+#       # mcp_plugins: []      # Disable MCP. null inherits the lead's selection.
 #       timeout_seconds: 2700  # 45 minutes for very long deep-research tasks
 #       max_turns: 250         # raise above the 150 default for very deep tasks
 #       # token_budget:        # per-agent override of the global token_budget above
@@ -2280,6 +2281,8 @@ subagent_runtime:
 #   # the `task` tool alongside built-in types (general-purpose, bash).
 #   # custom_agents:
 #   #   analysis:
+#   #     mcp_plugins: ["installation-id"]  # Stable deployment ID from Capability Center
+#   #     # For a personal installation use "personal:<installation-id>".
 #   #     description: "Data analysis specialist for processing datasets and generating insights"
 #   #     system_prompt: |
 #   #       You are a data analysis subagent. Focus on:

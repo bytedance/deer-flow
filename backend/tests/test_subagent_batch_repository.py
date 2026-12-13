@@ -1540,3 +1540,18 @@ def test_ordinary_output_is_not_a_provider_outage() -> None:
     state = {"messages": [AIMessage(content="Here is the summary you asked for.")]}
     assert is_provider_outage(state) is False
     assert is_provider_outage(None) is False
+
+
+@pytest.mark.asyncio
+async def test_provider_backoff_uses_the_item_lease_clock(batch_repository):
+    repo = batch_repository
+    await _create(repo, count=1, max_live=1, max_running=1)
+    (item,) = await repo.claim_items(now=None, lease_owner="worker", lease_seconds=30, limit=1)
+    assert not await repo.requeue_item_after_provider_outage(item["id"], lease_owner="worker", error="busy", now=datetime.now(UTC) + timedelta(minutes=2))
+    assert await repo.requeue_item_after_provider_outage(item["id"], lease_owner="worker", error="busy", now=None)
+    state = await item_state(repo._sf, item["id"])
+    assert (state["status"], state["attempt"], state["provider_retries"]) == ("pending", 0, 1)
+    assert not await repo.claim_items(now=None, lease_owner="worker-2", lease_seconds=30, limit=1)
+    (retry,) = await repo.claim_items(now=datetime.now(UTC) + timedelta(minutes=2), lease_owner="worker-2", lease_seconds=30, limit=1)
+    assert retry["id"] == item["id"]
+    assert retry["attempt"] == 1

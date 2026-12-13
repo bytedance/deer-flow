@@ -5,7 +5,7 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -13,6 +13,7 @@ from sqlalchemy.orm import aliased, defer
 from sqlalchemy.sql.expression import ColumnElement
 
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+from deerflow.persistence.clock import db_now
 from deerflow.persistence.extension_leases.model import ExtensionExecutionLeaseRow
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.subagent_batches.model import SubagentBatchDependencyRow, SubagentBatchItemRow, SubagentBatchRow
@@ -209,6 +210,9 @@ def _item_usage_entries(model_name: str | None, token_usage: dict[str, Any], fal
 
 class SubagentBatchRepository:
     """Durable batch/item state with lease-based multi-worker claiming."""
+
+    # Opt in to sampling the item clock inside the write transaction.
+    uses_database_item_clock = True
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._sf = session_factory
@@ -494,18 +498,35 @@ class SubagentBatchRepository:
         blocked = blocked.union(select(SubagentBatchDependencyRow.item_id).join(blocked, SubagentBatchDependencyRow.prerequisite_id == blocked.c.item_id))
         if (await session.execute(select(blocked.c.item_id).limit(1))).first() is None:
             return
+        # Keep UPDATE as the outermost statement. In sqlite3 legacy
+        # transaction mode a leading WITH does not start a write transaction,
+        # so the failed items could commit before the parent summary.
+        blocked_ids = select(blocked.c.item_id).add_cte(blocked, nest_here=True)
         changed = await session.execute(
             update(SubagentBatchItemRow)
             .where(
                 SubagentBatchItemRow.batch_id == batch.id,
                 SubagentBatchItemRow.status.in_(("pending", "queued")),
-                SubagentBatchItemRow.id.in_(select(blocked.c.item_id)),
+                SubagentBatchItemRow.id.in_(blocked_ids),
             )
             .values(status="failed", error="A prerequisite did not complete successfully", completed_at=now, updated_at=now)
             .returning(SubagentBatchItemRow.id)
             .execution_options(synchronize_session=False)
         )
-        if changed.first() is not None:
+        if changed.first() is None:
+            # An earlier process may have left only terminal items behind.
+            active = select(SubagentBatchItemRow.id).where(SubagentBatchItemRow.batch_id == batch.id, SubagentBatchItemRow.status.not_in(ITEM_TERMINAL_STATUSES)).limit(1)
+            if await session.scalar(active) is not None:
+                return
+        await self._summarize_polled_batch(session, batch, now=now)
+
+    async def _summarize_polled_batch(self, session: AsyncSession, batch: SubagentBatchRow, *, now: datetime) -> None:
+        # Only the scan paths carry an unlocked SQLite parent across an
+        # item write. Re-read it under the writer lock before interpreting
+        # a concurrent pause. Finalization and resume have their own edits.
+        if session.get_bind().dialect.name == "sqlite":
+            await session.refresh(batch)
+        if batch.status not in BATCH_TERMINAL_STATUSES:
             await self._refresh_batch_status(session, batch, now=now)
 
     async def claim_continuations(self, *, now: datetime, lease_owner: str, lease_seconds: int, limit: int = 8, exclude_batch_ids: tuple[str, ...] = ()) -> list[dict]:
@@ -636,10 +657,17 @@ class SubagentBatchRepository:
             )
             return dict(row) if row is not None else None
 
+    @staticmethod
+    async def _lease_clock(session: AsyncSession, observed: datetime | None) -> datetime:
+        if observed is not None:
+            return observed
+        seconds = await session.scalar(select(db_now(session.get_bind().dialect.name)))
+        return datetime.fromtimestamp(seconds, UTC)
+
     async def claim_items(
         self,
         *,
-        now: datetime,
+        now: datetime | None,
         lease_owner: str,
         lease_seconds: int,
         limit: int,
@@ -650,6 +678,8 @@ class SubagentBatchRepository:
             return []
         claimed: list[dict[str, Any]] = []
         async with self._sf() as session:
+            test_clock = now
+            now = await self._lease_clock(session, test_clock)
             expired_items = select(SubagentBatchItemRow.id).where(
                 SubagentBatchItemRow.batch_id == SubagentBatchRow.id,
                 SubagentBatchItemRow.status.in_(("leased", "running")),
@@ -670,6 +700,17 @@ class SubagentBatchRepository:
                 if len(claimed) >= limit:
                     break
                 runnable_batch = select(SubagentBatchRow.id).where(SubagentBatchRow.id == batch.id, SubagentBatchRow.status.in_(("queued", "running")))
+                promotable_batch = claimable_batch = runnable_batch
+                if session.get_bind().dialect.name == "sqlite":
+                    # The scan does not lock the parent on SQLite. A peer can
+                    # consume capacity on a different item before our UPDATE.
+                    # Recheck each budget in the write that consumes it.
+                    sibling = aliased(SubagentBatchItemRow)
+                    occupied = select(func.count()).select_from(sibling).where(sibling.batch_id == batch.id)
+                    live_count = occupied.where(sibling.status.in_(ITEM_ACTIVE_STATUSES)).scalar_subquery()
+                    running_count = occupied.where(sibling.status.in_(("leased", "running"))).scalar_subquery()
+                    promotable_batch = runnable_batch.where(live_count < SubagentBatchRow.max_live_items)
+                    claimable_batch = runnable_batch.where(running_count < SubagentBatchRow.max_running_items)
 
                 expired = list(
                     (
@@ -713,7 +754,7 @@ class SubagentBatchRepository:
                         terminalized_expired |= terminal
 
                 if terminalized_expired:
-                    await self._refresh_batch_status(session, batch, now=now)
+                    await self._summarize_polled_batch(session, batch, now=now)
 
                 # Pausing blocks new work, not recovery of an abandoned attempt.
                 # Retryable items remain queued until an explicit resume.
@@ -744,12 +785,6 @@ class SubagentBatchRepository:
                             )
                         ).scalars()
                     )
-                    promotable_batch = runnable_batch
-                    if session.get_bind().dialect.name == "sqlite":
-                        # SQLite leaves the batch read unlocked. A peer may
-                        # have taken the last slot since we counted live items.
-                        live_count = select(func.count()).where(SubagentBatchItemRow.batch_id == batch.id, SubagentBatchItemRow.status.in_(ITEM_ACTIVE_STATUSES))
-                        promotable_batch = runnable_batch.where(live_count.scalar_subquery() < batch.max_live_items)
                     for item in pending:
                         promoted = await session.execute(
                             update(SubagentBatchItemRow)
@@ -790,7 +825,7 @@ class SubagentBatchRepository:
                         )
                     ).scalars()
                 )
-                expires_at = now + timedelta(seconds=lease_seconds)
+                expires_at = await self._lease_clock(session, test_clock) + timedelta(seconds=lease_seconds)
                 batch_claimed = False
                 for item in runnable:
                     # SQLite's SELECT FOR UPDATE is unlocked: only a successful
@@ -802,7 +837,7 @@ class SubagentBatchRepository:
                             SubagentBatchItemRow.status == "queued",
                             self._dependencies_ready(),
                             SubagentBatchItemRow.cancel_requested_at.is_(None),
-                            SubagentBatchItemRow.batch_id.in_(runnable_batch),
+                            SubagentBatchItemRow.batch_id.in_(claimable_batch),
                             _due(now),
                         )
                         .values(status="leased", attempt=SubagentBatchItemRow.attempt + 1, lease_owner=lease_owner, lease_expires_at=expires_at, started_at=now, updated_at=now, error=None, not_before=None)
@@ -843,22 +878,23 @@ class SubagentBatchRepository:
         return item, batch
 
     @staticmethod
-    async def _write_owned_item(session: AsyncSession, item_id: str, lease_owner: str, values: dict[str, Any], *, statuses: tuple[str, ...] = ("leased", "running")) -> bool:
+    async def _write_owned_item(session: AsyncSession, item_id: str, lease_owner: str, values: dict[str, Any], *, lease_checked_at: datetime, statuses: tuple[str, ...] = ("leased", "running")) -> bool:
         # SQLite ignores FOR UPDATE. Fence at the write itself, not only the
         # earlier SELECT; never flush a dirty ORM snapshot over a newer claim.
-        result = await session.execute(
-            update(SubagentBatchItemRow)
-            .where(
-                SubagentBatchItemRow.id == item_id,
-                SubagentBatchItemRow.lease_owner == lease_owner,
-                SubagentBatchItemRow.status.in_(statuses),
-            )
-            .values(**values)
-            .execution_options(synchronize_session=False)
+        statement = update(SubagentBatchItemRow).where(
+            SubagentBatchItemRow.id == item_id,
+            SubagentBatchItemRow.lease_owner == lease_owner,
+            SubagentBatchItemRow.status.in_(statuses),
         )
+        expiry = SubagentBatchItemRow.lease_expires_at
+        # Compare against the database clock at the write, after any lock
+        # wait. The caller's observation also rules out elapsed leases.
+        live = expiry >= func.clock_timestamp() if session.get_bind().dialect.name == "postgresql" else func.julianday(expiry) >= func.julianday("now")
+        statement = statement.where(expiry >= lease_checked_at, live)
+        result = await session.execute(statement.values(**values).execution_options(synchronize_session=False))
         return result.rowcount == 1
 
-    async def renew_item_lease(self, item_id: str, *, lease_owner: str, lease_seconds: int, now: datetime) -> dict[str, bool]:
+    async def renew_item_lease(self, item_id: str, *, lease_owner: str, lease_seconds: int, now: datetime | None) -> dict[str, bool]:
         async with self._sf() as session:
             item, batch = await self._owned_item_for_update(session, item_id, lease_owner)
             if item is None or batch is None:
@@ -866,7 +902,8 @@ class SubagentBatchRepository:
                 return {"valid": False, "cancel_requested": cancel_requested}
             if item.cancel_requested_at is not None or batch.status == "cancelled":
                 return {"valid": False, "cancel_requested": True}
-            valid = await self._write_owned_item(session, item_id, lease_owner, {"lease_expires_at": now + timedelta(seconds=lease_seconds), "updated_at": now})
+            now = await self._lease_clock(session, now)
+            valid = await self._write_owned_item(session, item_id, lease_owner, {"lease_expires_at": now + timedelta(seconds=lease_seconds), "updated_at": now}, lease_checked_at=now)
             cancel_requested = False
             if not valid:
                 await session.refresh(item)
@@ -875,12 +912,13 @@ class SubagentBatchRepository:
             await session.commit()
             return {"valid": valid, "cancel_requested": cancel_requested}
 
-    async def mark_item_running(self, item_id: str, *, lease_owner: str, now: datetime) -> bool:
+    async def mark_item_running(self, item_id: str, *, lease_owner: str, now: datetime | None) -> bool:
         async with self._sf() as session:
             item, _batch = await self._owned_item_for_update(session, item_id, lease_owner, statuses=("leased",))
             if item is None or item.cancel_requested_at is not None:
                 return False
-            valid = await self._write_owned_item(session, item_id, lease_owner, {"status": "running", "started_at": now, "updated_at": now}, statuses=("leased",))
+            now = await self._lease_clock(session, now)
+            valid = await self._write_owned_item(session, item_id, lease_owner, {"status": "running", "started_at": now, "updated_at": now}, lease_checked_at=now, statuses=("leased",))
             await session.commit()
             return valid
 
@@ -897,7 +935,7 @@ class SubagentBatchRepository:
         stop_reason: str | None,
         token_usage: dict[str, Any] | None,
         model_name: str | None,
-        completed_at: datetime,
+        completed_at: datetime | None,
         acceptance_verdict: AcceptanceVerdict | None = None,
         result_artifact: dict[str, Any] | None = None,
         provider_unavailable: bool = False,
@@ -906,6 +944,7 @@ class SubagentBatchRepository:
             item, batch = await self._owned_item_for_update(session, item_id, lease_owner)
             if item is None:
                 return False
+            completed_at = await self._lease_clock(session, completed_at)
             cancelled = item.cancel_requested_at is not None or batch is None or batch.status == "cancelled"
             values = {
                 "lease_owner": None,
@@ -938,7 +977,7 @@ class SubagentBatchRepository:
                 values.update(status="queued", error=error, started_at=None)
             else:
                 values.update(status="failed", error=error, completed_at=completed_at)
-            if not await self._write_owned_item(session, item_id, lease_owner, values):
+            if not await self._write_owned_item(session, item_id, lease_owner, values, lease_checked_at=completed_at):
                 return False
             if batch is not None:
                 # SQLite ignores FOR UPDATE. The item write serializes writers;
@@ -951,19 +990,20 @@ class SubagentBatchRepository:
             await session.commit()
             return True
 
-    async def requeue_item_after_admission_failure(self, item_id: str, *, lease_owner: str, error: str | None, now: datetime) -> bool:
+    async def requeue_item_after_admission_failure(self, item_id: str, *, lease_owner: str, error: str | None, now: datetime | None) -> bool:
         """Release unadmitted work without consuming its execution attempt."""
         async with self._sf() as session:
             item, batch = await self._owned_item_for_update(session, item_id, lease_owner)
             if item is None:
                 return False
+            now = await self._lease_clock(session, now)
             cancelled = item.cancel_requested_at is not None or batch is None or batch.status == "cancelled"
             values = {"lease_owner": None, "lease_expires_at": None, "updated_at": now}
             if cancelled:
                 values.update(status="cancelled", error="Cancelled by user", completed_at=now)
             else:
                 values.update(status="queued", attempt=max(0, item.attempt - 1), started_at=None, error=error)
-            if not await self._write_owned_item(session, item_id, lease_owner, values):
+            if not await self._write_owned_item(session, item_id, lease_owner, values, lease_checked_at=now):
                 return False
             if batch is not None:
                 await session.refresh(batch)
@@ -1010,7 +1050,7 @@ class SubagentBatchRepository:
         *,
         lease_owner: str,
         error: str | None,
-        now: datetime,
+        now: datetime | None,
         token_usage: dict[str, Any] | None = None,
         model_name: str | None = None,
         pauses_batch: bool = True,
@@ -1055,6 +1095,7 @@ class SubagentBatchRepository:
             item, batch = await self._owned_item_for_update(session, item_id, lease_owner)
             if item is None:
                 return False
+            now = await self._lease_clock(session, now)
             cancelled = item.cancel_requested_at is not None or batch is None or batch.status == "cancelled"
             values: dict[str, Any] = {"lease_owner": None, "lease_expires_at": None, "updated_at": now}
             if token_usage:
@@ -1078,7 +1119,7 @@ class SubagentBatchRepository:
                         not_before=now + provider_backoff_delay(retries),
                         provider_retries=retries,
                     )
-            if not await self._write_owned_item(session, item_id, lease_owner, values):
+            if not await self._write_owned_item(session, item_id, lease_owner, values, lease_checked_at=now):
                 return False
             if batch is not None:
                 # A SQLite parent read has no row lock: preserve a concurrent
@@ -1086,6 +1127,7 @@ class SubagentBatchRepository:
                 await session.refresh(batch)
                 if not cancelled and pauses_batch:
                     self._record_provider_unavailability(batch, provider_unavailable=True, succeeded=False)
+                await session.flush()
                 await self._refresh_batch_status(session, batch, now=now)
             await session.commit()
             return True
@@ -1113,11 +1155,15 @@ class SubagentBatchRepository:
         return await self._set_control(batch_id, user_id=user_id, action="cancel")
 
     async def _set_control(self, batch_id: str, *, user_id: str, action: str) -> dict[str, Any] | None:
-        now = datetime.now(UTC)
         async with self._sf() as session:
+            if session.get_bind().dialect.name == "sqlite":
+                # Serialize the whole short control transition. SQLite ignores
+                # FOR UPDATE, so an unlocked pause can reopen a terminal batch.
+                await session.execute(text("BEGIN IMMEDIATE"))
             batch = await session.get(SubagentBatchRow, batch_id, with_for_update=True)
             if batch is None or batch.user_id != user_id:
                 return None
+            now = datetime.now(UTC)
             if action == "cancel" and batch.continuation_status is not None:
                 await session.execute(update(SubagentBatchRow).where(SubagentBatchRow.id == batch.id, SubagentBatchRow.user_id == user_id).values(continuation_status="cancelled").execution_options(synchronize_session=False))
                 await session.refresh(batch)

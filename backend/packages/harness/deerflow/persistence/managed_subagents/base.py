@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import abc
 import re
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from deerflow.config.subagents_config import McpSelection
 from deerflow.utils.host_paths import windows_incompatible_segment
 
 REQUIRED_DISALLOWED_TOOLS = frozenset({"task", "ask_clarification", "present_files"})
@@ -34,6 +35,9 @@ class ManagedSubagentDefinition(BaseModel):
     display_name: str | None = None
     description: str = Field(min_length=1)
     system_prompt: str = Field(min_length=1)
+    # Old readers forbid extra fields. Preserve their JSON shape for inheritance.
+    mcp_plugins: McpSelection = Field(default=None, exclude_if=lambda value: value is None)
+    mcp_personal_owners: dict[str, str] = Field(default_factory=dict, exclude_if=lambda owners: not owners)
     tools: list[str] | None = None
     disallowed_tools: list[str] = Field(default_factory=lambda: sorted(REQUIRED_DISALLOWED_TOOLS))
     skills: list[str] | None = None
@@ -81,6 +85,8 @@ class ManagedSubagentDefinition(BaseModel):
 
     @model_validator(mode="after")
     def _enforce_worker_tool_boundary(self) -> ManagedSubagentDefinition:
+        if any(key not in (self.mcp_plugins or []) or not owner.strip() or owner.strip() != owner for key, owner in self.mcp_personal_owners.items()):
+            raise ValueError("Invalid personal MCP binding owner")
         denied = list(dict.fromkeys([*self.disallowed_tools, *sorted(REQUIRED_DISALLOWED_TOOLS)]))
         self.disallowed_tools = denied
         return self
@@ -114,6 +120,12 @@ class ManagedSubagentStore(abc.ABC):
     @abc.abstractmethod
     def update(self, definition: ManagedSubagentDefinition) -> None:
         """Replace one existing definition or raise ``FileNotFoundError``."""
+
+    def update_with(self, name: str, change: Callable[[ManagedSubagentDefinition], ManagedSubagentDefinition]) -> ManagedSubagentDefinition:
+        """Apply a partial edit to the latest definition under the store's writer lock."""
+        # Legacy stores can still serve their existing operations. A separate
+        # get and update cannot safely emulate an atomic edit.
+        raise NotImplementedError(f"{type(self).__name__} must implement update_with for atomic edits")
 
     @abc.abstractmethod
     def delete(self, name: str) -> bool:

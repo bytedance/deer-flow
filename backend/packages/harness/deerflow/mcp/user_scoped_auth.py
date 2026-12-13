@@ -28,15 +28,15 @@ from typing import Any
 
 from langchain_core.tools import ToolException
 
-from deerflow.config.extensions_config import ExtensionsConfig, McpUserScopedAuthConfig
-from deerflow.mcp.client import build_server_params, without_env_var
+from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
+from deerflow.mcp.client import bind_mcp_http_credential_verifier, build_server_params, current_deployment_mcp_server, without_env_var
 from deerflow.mcp.headers import (
     apply_header_overrides,
     header_spellings,
     illegal_header_value_reason,
 )
 from deerflow.mcp.session_pool import normalized_connection_fingerprint
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import is_ownerless_subagent, resolve_runtime_user_id
 
 logger = logging.getLogger(__name__)
 _CREDENTIAL_SCOPE_KEY = secrets.token_bytes(32)
@@ -137,14 +137,14 @@ def _current_runtime() -> Any | None:
         return None
 
 
-def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> Any | None:
+def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig, *, verify_deployment: bool = False) -> Any | None:
     """Build a tool interceptor injecting per-user credentials, or ``None``.
 
     Returns ``None`` when no enabled HTTP/SSE server declares an enabled ``user_auth``
     block, so callers can skip registration entirely (mirrors
     ``build_oauth_tool_interceptor``).
     """
-    user_auth_by_server: dict[str, McpUserScopedAuthConfig] = {}
+    http_servers: dict[str, McpServerConfig] = {}
     # The server's static header spellings, so a configured ``header`` that
     # differs from the static one only in case still *replaces* it at the
     # adapter's case-sensitive connection merge (see ``mcp/headers.py``).
@@ -156,16 +156,19 @@ def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> A
             # Stdio credentials are injected by the pooled-session wrapper,
             # rather than through HTTP request metadata.
             continue
-        user_auth_by_server[server_name] = server_config.user_auth
+        http_servers[server_name] = server_config
         spellings_by_server[server_name] = header_spellings(server_config.headers)
 
-    if not user_auth_by_server:
+    if not http_servers:
         return None
 
     async def user_scoped_auth_interceptor(request: Any, handler: Any) -> Any:
-        user_auth = user_auth_by_server.get(request.server_name)
-        if user_auth is None:
+        server_name = request.server_name
+        server = http_servers.get(server_name)
+        if server is None:
             return await handler(request)
+        user_auth = server.user_auth
+        assert user_auth is not None
 
         # Prefer the runtime attached to the request (set by the adapter when
         # the call originates inside a graph); fall back to the ambient
@@ -174,14 +177,39 @@ def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> A
         runtime = getattr(request, "runtime", None)
         if runtime is None:
             runtime = _current_runtime()
-        user_id = resolve_runtime_user_id(runtime)
+        user_id = None if is_ownerless_subagent(runtime) else resolve_runtime_user_id(runtime)
         # Empty string covers a `$ENV_VAR` reference whose variable was unset:
         # ExtensionsConfig.resolve_env_variables stores "" for those, and an
         # empty credential must fail closed rather than send an empty header.
-        credential = user_auth.users.get(user_id, "")
+        credential = user_auth.users.get(user_id, "") if user_id is not None else ""
+
+        async def verify_credential() -> None:
+            if not verify_deployment:
+                return
+            try:
+                current_server = await asyncio.to_thread(current_deployment_mcp_server, server_name)
+            except Exception:
+                raise ToolException("The MCP credential configuration could not be reloaded") from None
+            current_auth = current_server.user_auth if current_server is not None else None
+            if (
+                current_server is None
+                or not current_server.enabled
+                or current_server.agent_auth
+                or current_server.uses_browser_oauth
+                or (current_server.type, current_server.url) != (server.type, server.url)
+                or current_auth is None
+                or not current_auth.enabled
+                or current_auth.header.casefold() != user_auth.header.casefold()
+                or current_auth.on_missing != user_auth.on_missing
+                or (not credential and current_server.headers != server.headers)
+                or (user_id is not None and current_auth.users.get(user_id, "") != credential)
+            ):
+                raise ToolException("The MCP credential configuration changed; start a new run")
+
         if not credential:
             if user_auth.on_missing == "passthrough":
-                return await handler(request)
+                with bind_mcp_http_credential_verifier(verify_credential):
+                    return await handler(request)
             logger.warning(
                 "Denied MCP tool call to server '%s': no user-scoped credential for user '%s'",
                 request.server_name,
@@ -221,6 +249,7 @@ def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> A
             {user_auth.header: credential},
             spellings=spellings_by_server.get(request.server_name),
         )
-        return await handler(request.override(headers=updated_headers))
+        with bind_mcp_http_credential_verifier(verify_credential):
+            return await handler(request.override(headers=updated_headers))
 
     return user_scoped_auth_interceptor

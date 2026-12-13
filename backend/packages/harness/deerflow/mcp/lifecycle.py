@@ -129,14 +129,35 @@ def _stdio_fingerprints(config) -> dict[str, str]:
     return fingerprints
 
 
+def _refresh_grant_fingerprints(config) -> dict[str, str]:
+    from deerflow.mcp.config_normalization import oauth_rotation_revision
+
+    # A disabled connection retains its grant. Deleting it or replacing the
+    # grant changes the generation, including on workers that missed deletion.
+    return {name: oauth_rotation_revision(server) for name, server in config.mcp_servers.items() if server.type in ("http", "sse") and server.oauth is not None and server.oauth.grant_type == "refresh_token"}
+
+
+def refresh_grant_tokens(config) -> dict[str, str]:
+    fingerprints = _refresh_grant_fingerprints(config)
+    if not fingerprints:
+        return {}
+    ledger = parse_mcp_lifecycle(config.model_extra)
+    generations = ledger.servers if ledger is not None else {}
+    return {name: generations.get(name, legacy_token(name, fingerprint)) for name, fingerprint in fingerprints.items()}
+
+
+def _lifecycle_fingerprints(config) -> dict[str, str]:
+    return _stdio_fingerprints(config) | _refresh_grant_fingerprints(config)
+
+
 def effective_tokens(config, ledger: McpLifecycleLedger | None) -> dict[str, str]:
     """Return the effective per-server token map for one parsed config.
 
     Includes explicit ledger entries (tombstones included) plus legacy-derived
-    tokens for active stdio servers that have no ledger entry yet.
+    tokens for stdio servers and refresh grants that have no ledger entry yet.
     """
     tokens: dict[str, str] = dict(ledger.servers) if ledger is not None else {}
-    for server_name, fingerprint in _stdio_fingerprints(config).items():
+    for server_name, fingerprint in _lifecycle_fingerprints(config).items():
         tokens.setdefault(server_name, legacy_token(server_name, fingerprint))
     return tokens
 
@@ -163,13 +184,13 @@ def plan_mcp_lifecycle(
 ) -> dict[str, Any]:
     """Return the full ``mcpLifecycle`` block to embed in ``candidate_raw``.
 
-    The slot of a server is its enabled stdio fingerprint, so any identity change,
+    The slot is the active stdio connection or the configured OAuth grant, so any identity change,
     delete, re-add or brand-new name is one lifecycle transition.  ``previous_raw``
     must be the raw config read *before* the mutation being committed, and must not
     alias ``candidate_raw``.
 
     A previous config whose server schema cannot be parsed is a conservative
-    migration: every candidate stdio server gets a fresh token, and tombstones are
+    migration: every tracked server gets a fresh token, and tombstones are
     kept only when the old ledger itself is valid.  Unreadable JSON is the caller's
     responsibility to abort before reaching this function.
     """
@@ -177,14 +198,14 @@ def plan_mcp_lifecycle(
 
     if candidate_config is None:
         candidate_config = validate_raw_extensions_config(dict(candidate_raw))
-    new_fingerprints = _stdio_fingerprints(candidate_config)
+    new_fingerprints = _lifecycle_fingerprints(candidate_config)
 
     previous_provable = previous_raw is not None
     previous_fingerprints: dict[str, str] = {}
     previous_ledger: McpLifecycleLedger | None = None
     if previous_raw is not None:
         try:
-            previous_fingerprints = _stdio_fingerprints(validate_raw_extensions_config(dict(previous_raw)))
+            previous_fingerprints = _lifecycle_fingerprints(validate_raw_extensions_config(dict(previous_raw)))
         except Exception:  # noqa: BLE001 - schema-invalid previous config
             previous_provable = False
         try:

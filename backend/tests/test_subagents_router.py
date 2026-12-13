@@ -49,8 +49,8 @@ async def test_managed_subagent_writes_route_through_mutation_drain(monkeypatch,
             assert name == "planner"
             return definition
 
-        def update(self, value):
-            return value
+        def update_with(self, name, change):
+            return change(self.get(name))
 
         def delete(self, name):
             assert name == "planner"
@@ -82,7 +82,7 @@ async def test_managed_subagent_writes_route_through_mutation_drain(monkeypatch,
             _request("admin"),
             router.ManagedSubagentUpdateRequest(enabled=False),
         )
-        expected = store.update
+        expected = store.update_with
     else:
         await router.delete_managed_subagent("planner", _request("admin"))
         expected = store.delete
@@ -216,24 +216,36 @@ async def test_ordinary_user_can_list_but_cannot_read_prompts_or_write():
     assert excinfo.value.status_code == 403
 
 
-async def test_read_redaction_and_write_authorization_share_admin_fallback(monkeypatch):
-    await router.create_managed_subagent(
-        _request("admin"),
+async def test_read_redaction_and_write_authorization_share_admin_fallback(monkeypatch, tmp_path):
+    from deerflow.capabilities.runtime import installation_id
+    from deerflow.mcp.user_config import user_mcp_config_path
+
+    catalog = tmp_path / "extensions.json"
+    catalog.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(catalog))
+    personal = user_mcp_config_path("alice")
+    personal.parent.mkdir(parents=True)
+    personal.write_text('{"mcpServers":{"report":{"command":"unused"}}}', encoding="utf-8")
+    key = installation_id("report", {})
+    request_without_middleware_user = SimpleNamespace(state=SimpleNamespace())
+
+    async def resolve_admin(_request):
+        return SimpleNamespace(id="alice", system_role="admin")
+
+    monkeypatch.setattr("app.gateway.deps.get_current_user_from_request", resolve_admin)
+    created = await router.create_managed_subagent(
+        request_without_middleware_user,
         router.ManagedSubagentCreateRequest(
             name="writer",
             description="Writes copy",
             system_prompt="Admin-visible worker prompt.",
+            mcp_plugins=[key],
         ),
     )
-    request_without_middleware_user = SimpleNamespace(state=SimpleNamespace())
-
-    async def resolve_admin(_request):
-        return SimpleNamespace(system_role="admin")
-
-    monkeypatch.setattr("app.gateway.deps.get_current_user_from_request", resolve_admin)
-
+    assert created.mcp_plugins == [key]
     catalog = await router.list_subagents(request_without_middleware_user)
     writer = next(item for item in catalog.subagents if item.name == "writer")
+    assert writer.mcp_plugins == [key]
     assert writer.system_prompt == "Admin-visible worker prompt."
 
     updated = await router.update_managed_subagent(
@@ -242,6 +254,7 @@ async def test_read_redaction_and_write_authorization_share_admin_fallback(monke
         router.ManagedSubagentUpdateRequest(enabled=False),
     )
     assert updated.enabled is False
+    assert updated.mcp_plugins == [key]
 
 
 async def test_builtin_name_is_rejected_at_create():
@@ -342,3 +355,136 @@ async def test_delete_managed_subagent_allows_windows_reserved_names(name: str):
     with pytest.raises(HTTPException) as excinfo:
         await router.delete_managed_subagent(name, _request("admin"))
     assert excinfo.value.status_code == 404
+
+
+async def test_managed_mcp_crud_and_validation(tmp_path, monkeypatch):
+    import json
+
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    path = tmp_path / "extensions.json"
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    servers = {name: {"command": "unused", "enabled": name != "disabled", "capability": {"id": identity}} for name, identity in (("one", "A"), ("two", "B"), ("disabled", "D"), ("three", "C"), ("four", "C"))}
+    monkeypatch.setenv("EXAMPLE_INSTALLATION", "runtime-only")
+    servers["literal"] = {"command": "unused", "capability": {"id": "$EXAMPLE_INSTALLATION"}}
+    servers["browser"] = {
+        "type": "http",
+        "url": "https://monitor.example/mcp",
+        "enabled": True,
+        "capability": {"id": "web"},
+        "user_oauth": {"client_id": "monitor", "issuer": "https://login.example", "redirect_uri": "https://example.com/api/mcp/user-oauth/callback", "scope": "logs:read"},
+    }
+    servers["padded"] = {"command": "unused", "capability": {"id": " Reports "}}
+    path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+    app = FastAPI()
+    app.include_router(router.router)
+
+    @app.middleware("http")
+    async def admin(request, call_next):
+        request.state.user = SimpleNamespace(id="alice", system_role="admin")
+        return await call_next(request)
+
+    body = {"name": "reader", "description": "Read", "system_prompt": "Read", "mcp_plugins": ["A"]}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test/api/subagents/") as client:
+        assert (await client.put("reader", json={"mcp_plugins": ["missing"]})).status_code == 404
+        for invalid in (["web"], ["runtime-only"], ["one"], ["C"], ["D"], ["missing"], ["A", "A"], [" "], [1], "A"):
+            assert (await client.post("", json={**body, "mcp_plugins": invalid}, follow_redirects=True)).status_code == 422
+        response = await client.post("", json=body, follow_redirects=True)
+        assert response.status_code == 201
+        assert response.json()["mcp_plugins"] == ["A"]
+        assert (await client.put("reader", json={"mcp_plugins": ["missing"]})).status_code == 422
+        assert (await client.get("reader")).status_code == 405
+        for changes, expected in [
+            ({"description": "New"}, ["A"]),
+            ({"mcp_plugins": ["$EXAMPLE_INSTALLATION"]}, ["$EXAMPLE_INSTALLATION"]),
+            ({"mcp_plugins": [" Reports "]}, [" Reports "]),
+            ({"mcp_plugins": []}, []),
+            ({"mcp_plugins": ["B"]}, ["B"]),
+            ({"mcp_plugins": None}, None),
+        ]:
+            response = await client.put("reader", json=changes)
+            assert response.status_code == 200
+            assert response.json()["mcp_plugins"] == expected
+            catalog = (await client.get("", follow_redirects=True)).json()["subagents"]
+            assert next(item for item in catalog if item["name"] == "reader")["mcp_plugins"] == expected
+
+
+async def test_managed_personal_installation_is_owner_bound_and_redacted(tmp_path, monkeypatch):
+    import json
+
+    from deerflow.capabilities.runtime import installation_id
+    from deerflow.mcp.user_config import personal_server_name, user_mcp_config_path
+
+    path = tmp_path / "extensions.json"
+    path.write_text('{"mcpServers": {}}', encoding="utf-8", newline="\n")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    personal = user_mcp_config_path("alice")
+    personal.parent.mkdir(parents=True)
+    personal.write_text(json.dumps({"mcpServers": {"my-service": {"command": "unused", "env": {"TEST": "private-value"}}}}), encoding="utf-8", newline="\n")
+    key = installation_id("my-service", {})
+    alice = _request("admin")
+    alice.state.user.id = "alice"
+    peer = _request("member")
+    peer.state.user.id = "bob"
+    body = router.ManagedSubagentCreateRequest(name="reader", description="Read", system_prompt="Read", mcp_plugins=[key])
+    runtime_name = personal_server_name("alice", "my-service", json.loads(personal.read_text(encoding="utf-8"))["mcpServers"]["my-service"])
+    alias = installation_id(runtime_name, {})
+    for invalid in ([alias], [key, alias]):
+        with pytest.raises(HTTPException) as error:
+            await router.create_managed_subagent(alice, body.model_copy(update={"mcp_plugins": invalid}))
+        assert error.value.status_code == 422
+    assert (await router.create_managed_subagent(alice, body)).mcp_plugins == [key]
+    listed = await router.list_subagents(peer)
+    assert next(item for item in listed.subagents if item.name == "reader").mcp_plugins == []
+    assert key not in listed.model_dump_json()
+    assert "alice" not in listed.model_dump_json()
+    assert (await router.update_managed_subagent("reader", alice, router.ManagedSubagentUpdateRequest(description="Updated"))).mcp_plugins == [key]
+    stored = FileManagedSubagentStore().get("reader")
+    assert "private-value" not in stored.model_dump_json()
+    assert stored.mcp_personal_owners == {key: "alice"}
+    path.write_text(json.dumps({"mcpServers": {"same": {"command": "unused", "capability": {"id": key}}}}), encoding="utf-8", newline="\n")
+    with pytest.raises(HTTPException) as error:
+        await router.update_managed_subagent("reader", alice, router.ManagedSubagentUpdateRequest(mcp_plugins=[key]))
+    assert error.value.status_code == 422
+    await router.update_managed_subagent("reader", alice, router.ManagedSubagentUpdateRequest(mcp_plugins=None))
+    assert FileManagedSubagentStore().get("reader").mcp_personal_owners == {}
+
+
+async def test_managed_get_resolves_sqlite_off_the_event_loop(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.persistence.base import Base
+    from deerflow.persistence.managed_subagents import ManagedSubagentRow, make_managed_subagent_store
+
+    config = AppConfig.model_validate(
+        {
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "agent_storage": {"backend": "db"},
+            "database": DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)),
+        }
+    )
+    store = make_managed_subagent_store(config)
+    engine = store._Session.kw["bind"]
+    Base.metadata.create_all(engine, tables=[ManagedSubagentRow.__table__])
+    store.create(router.ManagedSubagentDefinition(name="reader", description="Read", system_prompt="Read", mcp_plugins=[]))
+    set_app_config(config)
+    monkeypatch.setattr(router, "get_managed_subagent_store", make_managed_subagent_store)
+    main = threading.get_ident()
+    resolutions = []
+    resolve = Path.resolve
+
+    def tracked_resolve(path, *args, **kwargs):
+        if path == tmp_path:
+            resolutions.append(threading.get_ident())
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", tracked_resolve)
+    try:
+        catalog = await router.list_subagents(_request("admin"))
+        definition = next(item for item in catalog.subagents if item.name == "reader")
+        assert definition.mcp_plugins == []
+        assert resolutions and main not in resolutions
+    finally:
+        engine.dispose()

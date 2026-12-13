@@ -322,18 +322,11 @@ async def test_run_agent_uses_context_user_id_over_contextvar(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_run_agent_falls_back_to_default_user_when_unset(monkeypatch):
-    """When no user is in the contextvar (and no context.user_id), langfuse_user_id
-    falls back to 'default'.
+    """When no runtime or current-user identity is available, the trace user is default.
 
-    Uses ``monkeypatch.setattr`` to redirect ``get_effective_user_id`` to return
-    ``"default"`` rather than directly mutating the contextvar — direct contextvar
-    operations across pytest test boundaries have produced spooky cross-file
-    pollution when combined with the langfuse OTel global tracer provider.
-
-    The worker resolves the trace user via ``resolve_runtime_user_id(runtime)``;
-    with no ``context.user_id`` it falls back to ``get_effective_user_id()`` — so
-    we patch that fallback at its definition module (``user_context``), which is
-    the name ``resolve_runtime_user_id`` actually calls.
+    The shared autouse fixture binds a sentinel current user for test isolation,
+    so patch the accessor rather than mutating its ContextVar across test files.
+    This keeps the test independent of that fixture and the Langfuse OTel provider.
     """
     monkeypatch.setenv("LANGFUSE_TRACING", "true")
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
@@ -343,7 +336,7 @@ async def test_run_agent_falls_back_to_default_user_when_unset(monkeypatch):
     from deerflow.runtime.user_context import DEFAULT_USER_ID
 
     reset_tracing_config()
-    monkeypatch.setattr(user_context_module, "get_effective_user_id", lambda: DEFAULT_USER_ID)
+    monkeypatch.setattr(user_context_module, "get_current_user", lambda: None)
 
     fake_agent = _FakeAgent()
 
@@ -371,7 +364,7 @@ async def test_run_agent_falls_back_to_default_user_when_unset(monkeypatch):
     )
 
     metadata = fake_agent.captured_config.get("metadata") or {}
-    assert metadata.get("langfuse_user_id") == "default"
+    assert metadata.get("langfuse_user_id") == DEFAULT_USER_ID
 
 
 @pytest.mark.asyncio

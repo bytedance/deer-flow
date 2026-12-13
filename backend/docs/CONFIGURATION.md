@@ -2461,6 +2461,8 @@ This field is a discovery and activation allowlist; a listed skill's `allowed-to
 
 The same semantics apply to `subagents.agents.<name>.skills` and `subagents.custom_agents.<name>.skills`: omitted or `null` exposes all enabled skills, `[]` exposes none, and a list limits discovery and activation. A skill's `allowed-tools` declaration never removes baseline tools; it is compatibility metadata for other agent frameworks.
 
+Use `subagents.agents.<name>.mcp_plugins` or `subagents.custom_agents.<name>.mcp_plugins` to select MCP installations for delegated work. Omit the setting or use `null` to inherit the lead's selection. Use `[]` to disable MCP, or supply a list of installation IDs to select independently. See [MCP installations for delegated work](../../docs/guide/subagents.md#mcp-installations-for-delegated-work) for source references and Batch compatibility.
+
 `LocalSandboxProvider` applies this view through the workspace file tools and
 managed virtual path mappings. Use AIO, provisioner or E2B for workflows that
 also require shell commands.

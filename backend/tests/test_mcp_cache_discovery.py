@@ -27,6 +27,9 @@ import builtins
 import json
 import logging
 import threading
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.tools import StructuredTool
@@ -322,7 +325,7 @@ class _Discovery:
         self.empty = set(empty)
         self.fail = set(fail)
 
-    async def __call__(self, *, extensions_config, server_names=None, session_pool=None, personal_user_id=None):
+    async def __call__(self, *, extensions_config, server_names=None, session_pool=None, personal_user_id=None, verify_selection=None):
         connections = build_servers_config(extensions_config)
         selected = [name for name in connections if server_names is None or name in set(server_names)]
         self.calls.append(tuple(selected))
@@ -596,6 +599,82 @@ async def test_cancelled_initializer_releases_claim(discovery_cache, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_cancelled_async_cache_waiter_drains_independently(discovery_cache, monkeypatch):
+    _write_config(discovery_cache, {"A": _stdio("A")})
+    discovery_started, release_discovery = asyncio.Event(), asyncio.Event()
+    waiter_started = asyncio.Event()
+    original = cache_module._wait_for_cache_change
+    discovery = _Discovery()
+
+    async def discover(*args, **kwargs):
+        discovery_started.set()
+        await release_discovery.wait()
+        return await discovery(*args, **kwargs)
+
+    async def wait_for_owner(settled):
+        waiter_started.set()
+        await original(settled)
+
+    monkeypatch.setattr("deerflow.mcp.tools.get_mcp_tools_by_server", discover)
+    monkeypatch.setattr(cache_module, "_wait_for_cache_change", wait_for_owner)
+    owner = asyncio.create_task(cache_module.initialize_mcp_tools())
+    waiter = None
+    try:
+        await asyncio.wait_for(discovery_started.wait(), 5)
+        waiter = asyncio.create_task(cache_module.initialize_mcp_tools())
+        await asyncio.wait_for(waiter_started.wait(), 5)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiter, 5)
+        assert not cache_module._async_cache_waiters
+        assert not owner.done()
+    finally:
+        release_discovery.set()
+        await asyncio.gather(*([owner, waiter] if waiter is not None else [owner]), return_exceptions=True)
+    assert _names(owner.result()) == ["A"]
+
+
+def test_async_cache_waiters_leave_executor_capacity_for_the_owner(discovery_cache, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    _write_config(discovery_cache, {"A": _stdio("A")})
+    discovery = _Discovery()
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        discovery_started, registered, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        original_wait = cache_module._wait_for_cache_change
+        wait_count = 0
+
+        async def wait_for_change(settled):
+            nonlocal wait_count
+            wait_count += 1
+            if wait_count == 3:
+                registered.set()
+            await original_wait(settled)
+
+        async def discover(*args, **kwargs):
+            discovery_started.set()
+            await finish.wait()
+            await asyncio.to_thread(lambda: None)
+            return await discovery(*args, **kwargs)
+
+        monkeypatch.setattr(cache_module, "_wait_for_cache_change", wait_for_change)
+        monkeypatch.setattr("deerflow.mcp.tools.get_mcp_tools_by_server", discover)
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            owner = tasks.create_task(cache_module.initialize_mcp_tools())
+            await discovery_started.wait()
+            waiters = [tasks.create_task(cache_module.initialize_mcp_tools()) for _ in range(3)]
+            await registered.wait()
+            finish.set()
+        assert all(task.result() is owner.result() for task in waiters)
+        assert not cache_module._async_cache_waiters
+
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
 async def test_personal_binding_is_never_reused_as_deployment(discovery_cache, monkeypatch):
     """A same-named personal binding must not satisfy the deployment reuse check."""
     cfg = discovery_cache
@@ -627,11 +706,11 @@ def _structured_tool(name: str) -> StructuredTool:
 async def test_unchanged_server_oauth_is_not_refetched(discovery_cache, monkeypatch):
     """A partial re-init only fetches OAuth headers for the re-discovered server."""
     cfg = discovery_cache
-    _write_config(cfg, {"A": _stdio("A"), "B": _stdio("B")})
+    _write_config(cfg, {"A": _stdio("A", tool_name_prefix=False), "B": _stdio("B", tool_name_prefix=False)})
 
     oauth_requests: list[set[str]] = []
 
-    async def fake_headers(extensions_config, *, token_manager=None, server_names=None):
+    async def fake_headers(extensions_config, *, token_manager=None, server_names=None, allow_server=None):
         oauth_requests.append(set(server_names or ()))
         return {}
 
@@ -640,19 +719,21 @@ async def test_unchanged_server_oauth_is_not_refetched(discovery_cache, monkeypa
 
     class FakeClient:
         def __init__(self, connections, **kwargs) -> None:
-            self.callbacks = kwargs.get("callbacks") or []
+            self.callbacks = None
             self.tool_interceptors = kwargs.get("tool_interceptors") or []
-            self.tool_name_prefix = kwargs.get("tool_name_prefix", True)
 
-        async def get_tools(self, *, server_name=None):
-            return [_structured_tool(server_name)]
+        @asynccontextmanager
+        async def session(self, server_name, *, auto_initialize):
+            from mcp.types import ListToolsResult, Tool
+
+            yield SimpleNamespace(initialize=AsyncMock(), list_tools=AsyncMock(return_value=ListToolsResult(tools=[Tool(name=server_name, inputSchema={"type": "object"})])))
 
     monkeypatch.setattr("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient)
 
     await cache_module.initialize_mcp_tools()
     assert oauth_requests[-1] == {"A", "B"}
 
-    _write_config(cfg, {"A": _stdio("A", command="cmd-A2"), "B": _stdio("B")})
+    _write_config(cfg, {"A": _stdio("A", command="cmd-A2", tool_name_prefix=False), "B": _stdio("B", tool_name_prefix=False)})
     assert cache_module.refresh_mcp_cache_if_active() is True
     tools = await cache_module.initialize_mcp_tools()
 
@@ -686,6 +767,7 @@ async def test_claim_time_interceptor_change_rewraps_unchanged_servers(discovery
     servers = {"A": _http("A"), "B": _http("B")}
     _write_config(cfg, servers, interceptors=before)
     discovered: list[str] = []
+    calls: list[list[str]] = []
     invoked: list[tuple[str, str]] = []
     fail_discovery = False
 
@@ -696,9 +778,15 @@ async def test_claim_time_interceptor_change_rewraps_unchanged_servers(discovery
     class OfflineClient:
         def __init__(self, connections, *, tool_interceptors, **kwargs):
             self.tool_interceptors = tool_interceptors
+            # Clients are prepared in catalog order. Per-server checks run
+            # concurrently and can reach the SDK in either order.
+            (name,) = connections
+            discovered.append(name)
+            self.calls = []
+            calls.append(self.calls)
 
         async def get_tools(self, *, server_name):
-            discovered.append(server_name)
+            self.calls.append(server_name)
             if fail_discovery:
                 raise RuntimeError("offline discovery failure")
             return [
@@ -760,6 +848,7 @@ async def test_claim_time_interceptor_change_rewraps_unchanged_servers(discovery
 
     changed = ([before] if isinstance(before, str) else before) != after
     assert discovered == ["A", "B", *(["A", "B"] if fail_once else []), "A", *(["B"] if changed else [])]
+    assert calls == [[name] for name in discovered]
     updated_b = next(tool for tool in updated_tools if tool.name == "B_probe")
     assert (updated_b is initial_b) is (not changed)
 
@@ -865,3 +954,39 @@ async def test_committed_interceptor_change_without_baseline_drops_retained_entr
     cache_module.finish_mcp_reconciliation(cache_module.prepare_mcp_reconciliation(committed, config_path=cfg))
 
     assert cache_module._server_tool_cache == {}
+
+
+@pytest.mark.parametrize("recovered", ["query", "other", None])
+def test_selected_backfill_republishes_initialized_cache(discovery_cache, monkeypatch, recovered):
+    from deerflow.mcp.user_tools import get_selected_mcp_tools
+    from deerflow.tools.mcp_metadata import tag_mcp_tool
+
+    _write_config(discovery_cache, {key: {"type": "http", "url": f"https://{key}.example.invalid/mcp", "capability": {"id": key}} for key in ("a", "b")})
+    calls = []
+
+    async def discover(extensions_config, server_names, **kwargs):
+        calls.append(tuple(server_names))
+        groups = {}
+        for key in server_names:
+            if key == "a" and len(calls) == 1:
+                continue
+            name = recovered if key == "a" else "query"
+            tools = ()
+            if name:
+                tool = StructuredTool.from_function(lambda: "ok", name=name, description="Read")
+                tools = (tag_mcp_tool(tool, server_name=key, transport="http"),)
+            groups[key] = ServerDiscoveryResult(tools)
+        return groups
+
+    monkeypatch.setattr("deerflow.mcp.tools.get_mcp_tools_by_server", discover)
+    original = cache_module.get_cached_mcp_tools()
+    assert _names(original) == ["query"]
+    generation = cache_module._cache_generation
+    selected = get_selected_mcp_tools(["a"], None, None, legacy_ids=True)
+    assert _names(selected) == ([recovered] if recovered else [])
+    expected = selected if recovered == "query" else [*selected, *original]
+    current = cache_module.get_cached_mcp_tools()
+    assert len(current) == len(expected)
+    assert all(actual is wanted for actual, wanted in zip(current, expected, strict=True))
+    assert cache_module._cache_generation == generation
+    assert calls == [("a", "b"), ("a",)]

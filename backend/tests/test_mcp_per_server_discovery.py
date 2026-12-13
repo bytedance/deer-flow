@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import builtins
 import logging
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -221,7 +223,7 @@ async def test_task_configuration_error_waits_for_sibling_discovery(monkeypatch)
     manager = MagicMock()
     manager.has_oauth_servers.return_value = False
     monkeypatch.setattr("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient)
-    monkeypatch.setattr("deerflow.mcp.tools.get_mcp_task_oauth_token_manager", lambda config: manager)
+    monkeypatch.setattr("deerflow.mcp.tools.get_mcp_task_oauth_token_manager", lambda config, **kwargs: manager)
     monkeypatch.setattr("deerflow.mcp.tools.get_initial_oauth_headers", AsyncMock(return_value={}))
     monkeypatch.setattr("deerflow.mcp.tools.build_mcp_tool_interceptors", lambda *args, **kwargs: [])
 
@@ -262,7 +264,7 @@ async def test_selected_stdio_isolation_builds_one_client_and_only_its_binding(m
             assert server_name in self.connections
             return [_tool(f"{server_name}_search")]
 
-    async def fake_oauth_headers(_config, *, token_manager=None, server_names=None):
+    async def fake_oauth_headers(_config, *, token_manager=None, server_names=None, allow_server=None):
         oauth_selection.append(set(server_names or ()))
         return {}
 
@@ -430,6 +432,39 @@ async def test_initial_oauth_headers_only_fetch_selected_names(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_initial_oauth_revalidates_each_connection_after_previous_request(monkeypatch):
+    servers = {
+        name: {
+            "type": "http",
+            "url": f"https://{name}.example.invalid/mcp",
+            "oauth": {"token_url": f"https://auth.example.invalid/{name}", "client_id": "fixture", "client_secret": "fixture", "grant_type": "client_credentials"},
+        }
+        for name in ("first", "changed", "last")
+    }
+    eligible = set(servers)
+    contacts = []
+
+    async def respond(request):
+        name = request.url.path.removeprefix("/")
+        contacts.append(name)
+        if name == "first":
+            eligible.remove("changed")
+        return httpx.Response(200, json={"access_token": "fixture-token", "expires_in": 3600})
+
+    class OfflineClient(httpx.AsyncClient):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs, transport=httpx.MockTransport(respond))
+
+    async def allow_server(name):
+        return name in eligible
+
+    monkeypatch.setattr(httpx, "AsyncClient", OfflineClient)
+    headers = await get_initial_oauth_headers(_config(servers), allow_server=allow_server)
+    assert contacts == ["first", "last"]
+    assert set(headers) == {"first", "last"}
+
+
+@pytest.mark.asyncio
 async def test_get_mcp_tools_flattens_grouped_discovery_in_enabled_order(monkeypatch):
     config = _config(
         {
@@ -572,8 +607,11 @@ async def test_personal_discovery_uses_personal_pool_domain_and_task_scope(monke
             self.callbacks = None
             self.tool_interceptors = kwargs.get("tool_interceptors") or []
 
-        async def get_tools(self, *, server_name=None):
-            return [_tool("A_submit")]
+        @asynccontextmanager
+        async def session(self, server_name, *, auto_initialize):
+            from mcp.types import ListToolsResult, Tool
+
+            yield SimpleNamespace(initialize=AsyncMock(), list_tools=AsyncMock(return_value=ListToolsResult(tools=[Tool(name="submit", inputSchema={"type": "object"})])))
 
     def fake_wrapper(tool, server_name, *args, **kwargs):
         ownership_domains.append(kwargs["ownership_domain"])
@@ -584,6 +622,7 @@ async def test_personal_discovery_uses_personal_pool_domain_and_task_scope(monke
         return tools
 
     monkeypatch.setattr("deerflow.mcp.user_config.load_user_mcp_config", lambda owner: config)
+    monkeypatch.setattr("deerflow.mcp.personal_access.require_current_personal_connection", AsyncMock())
     monkeypatch.setattr(
         "deerflow.mcp.personal_access.authorized_personal_config",
         AsyncMock(return_value=config),
@@ -591,7 +630,7 @@ async def test_personal_discovery_uses_personal_pool_domain_and_task_scope(monke
     monkeypatch.setattr("deerflow.mcp.tasks.runtime.is_mcp_task_runtime_available", lambda: True)
     oauth_owners: list[str | None] = []
 
-    def personal_manager_for(config, *, owner_user_id=None):
+    def personal_manager_for(config, *, owner_user_id=None, retain_rotations=False):
         oauth_owners.append(owner_user_id)
         return personal_manager
 
@@ -642,7 +681,8 @@ async def test_stale_binding_propagates_before_any_client_is_built(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_task_configuration_error_propagates_from_grouped_discovery(monkeypatch):
+@pytest.mark.parametrize("isolate", [False, True])
+async def test_task_configuration_error_propagates_from_grouped_discovery(monkeypatch, isolate):
     config = _config(
         {
             "A": {
@@ -657,7 +697,8 @@ async def test_task_configuration_error_propagates_from_grouped_discovery(monkey
                         "cancel_tool": "cancel",
                     }
                 ],
-            }
+            },
+            "B": {"type": "http", "url": "https://b.example/mcp"},
         }
     )
 
@@ -667,17 +708,21 @@ async def test_task_configuration_error_propagates_from_grouped_discovery(monkey
             self.tool_interceptors = kwargs.get("tool_interceptors") or []
 
         async def get_tools(self, *, server_name=None):
-            return []
+            return [] if server_name == "A" else [_tool("B_query")]
 
     manager = MagicMock()
     manager.has_oauth_servers.return_value = False
     monkeypatch.setattr("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient)
-    monkeypatch.setattr("deerflow.mcp.tools.get_mcp_task_oauth_token_manager", lambda config: manager)
+    monkeypatch.setattr("deerflow.mcp.tools.get_mcp_task_oauth_token_manager", lambda config, **kwargs: manager)
     monkeypatch.setattr("deerflow.mcp.tools.get_initial_oauth_headers", AsyncMock(return_value={}))
     monkeypatch.setattr("deerflow.mcp.tools.build_mcp_tool_interceptors", lambda *args, **kwargs: [])
 
-    with pytest.raises(McpTaskConfigurationError, match="missing raw tool"):
-        await get_mcp_tools_by_server(config, server_names={"A"})
+    if isolate:
+        groups = await get_mcp_tools_by_server(config, server_names={"A", "B"}, finite_selection=True)
+        assert {name: [tool.name for tool in group.tools] for name, group in groups.items()} == {"B": ["B_query"]}
+    else:
+        with pytest.raises(McpTaskConfigurationError, match="missing raw tool"):
+            await get_mcp_tools_by_server(config, server_names={"A", "B"})
 
 
 @pytest.mark.asyncio
@@ -704,6 +749,57 @@ async def test_selection_matching_only_unknown_or_disabled_names(monkeypatch, ca
     headers.assert_not_awaited()
     assert "No enabled MCP servers matched the requested selection" in caplog.text
     assert "No enabled MCP servers configured" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stdio_discovery_checks_selection_between_tool_pages(monkeypatch):
+    from threading import Event
+
+    import anyio
+    from mcp.shared.message import SessionMessage
+    from mcp.types import JSONRPCMessage, JSONRPCRequest, JSONRPCResponse
+
+    from deerflow.mcp.cache import McpDiscoveryChanged
+
+    revision_changed = Event()
+    requests = []
+
+    def verify_selection():
+        if revision_changed.is_set():
+            raise McpDiscoveryChanged("The selected configuration changed")
+
+    @asynccontextmanager
+    async def stdio_client(_params):
+        server_send, client_receive = anyio.create_memory_object_stream(0)
+        client_send, server_receive = anyio.create_memory_object_stream(0)
+
+        async def serve():
+            async with server_receive, server_send:
+                async for message in server_receive:
+                    request = message.message.root
+                    if not isinstance(request, JSONRPCRequest):
+                        continue
+                    requests.append(request.method)
+                    if request.method == "initialize":
+                        result = {"protocolVersion": request.params["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "fixture", "version": "1"}}
+                    else:
+                        assert request.method == "tools/list"
+                        revision_changed.set()
+                        result = {"tools": [], "nextCursor": "second-page"}
+                    await server_send.send(SessionMessage(JSONRPCMessage(JSONRPCResponse(jsonrpc="2.0", id=request.id, result=result))))
+
+        async with anyio.create_task_group() as tasks, client_receive, client_send:
+            tasks.start_soon(serve)
+            try:
+                yield client_receive, client_send
+            finally:
+                tasks.cancel_scope.cancel()
+
+    monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", stdio_client)
+    config = _config({"docs": {"command": "offline-fixture"}})
+    with pytest.raises(McpDiscoveryChanged):
+        await get_mcp_tools_by_server(config, server_names={"docs"}, finite_selection=True, verify_selection=verify_selection)
+    assert requests == ["initialize", "tools/list"]
 
 
 @pytest.mark.asyncio

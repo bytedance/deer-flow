@@ -45,6 +45,7 @@ def _build_custom_subagent_config(name: str, *, app_config: Any | None = None) -
         name=name,
         description=custom.description,
         system_prompt=custom.system_prompt,
+        mcp_plugins=custom.mcp_plugins,
         tools=custom.tools,
         disallowed_tools=custom.disallowed_tools,
         skills=custom.skills,
@@ -95,6 +96,8 @@ def _build_managed_subagent_config(name: str, *, app_config: Any | None = None) 
             name=definition.name,
             description=definition.description,
             system_prompt=definition.system_prompt,
+            mcp_plugins=definition.mcp_plugins,
+            mcp_personal_owners=definition.mcp_personal_owners if definition.mcp_plugins else None,
             tools=definition.tools,
             disallowed_tools=definition.disallowed_tools,
             skills=definition.skills,
@@ -143,6 +146,9 @@ def get_subagent_config(name: str, *, app_config: Any | None = None) -> Subagent
 
     overrides = {}
     if agent_override is not None:
+        if "mcp_plugins" in agent_override.model_fields_set:
+            overrides["mcp_plugins"] = agent_override.mcp_plugins
+            overrides["mcp_personal_owners"] = None
         overlay = agent_override.prompt_overlay
         if overlay.prepend or overlay.append:
             overrides["prompt_overlay"] = overlay
