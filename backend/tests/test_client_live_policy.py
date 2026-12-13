@@ -115,6 +115,8 @@ def _assert_collection_skipped(result: subprocess.CompletedProcess[str], reason:
 def _dry_run_make_target(target: str, *extra: str) -> str:
     result = subprocess.run(
         ["make", "-n", target, *extra],
+        # Check the defaults even when this test runs inside a file shard.
+        env={key: value for key, value in os.environ.items() if key not in {"TEST_SPLIT", "MAKEFLAGS", "MAKEOVERRIDES", "MFLAGS"}},
         cwd=BACKEND_ROOT,
         capture_output=True,
         text=True,
