@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
+from support.symlinks import symlink_or_skip
 
 from deerflow.skills.review import LocalDirectoryReader, analyze_skill_package, stable_json_dumps
 from deerflow.skills.review.cli import main as review_cli_main
@@ -840,3 +841,50 @@ def test_cli_fail_on_incomplete_package(tmp_path, capsys):
     assert exit_code == 1
     assert "Summary: 0 blocker(s), 0 error(s)" in output
     assert "Completeness: truncated=True, not_assessed=full_package" in output
+
+
+def test_archive_reader_does_not_count_directory_entries_toward_max_files(tmp_path):
+    archive = tmp_path / "demo.skill"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("nested/", "")
+        zf.writestr("nested/sub/", "")
+        zf.writestr("scripts/", "")
+        zf.writestr("SKILL.md", _valid_skill())
+        zf.writestr("scripts/helper.py", "print('ok')\n")
+
+    snapshot = ArchivePackageReader(archive, limits=PackageLimits(max_files=2)).read()
+
+    _validate_contract("package_snapshot.v1.schema.json", snapshot)
+    assert snapshot["truncated"] is False
+    assert snapshot["reader_errors"] == []
+    assert [entry["path"] for entry in snapshot["files"]] == ["SKILL.md", "scripts/helper.py"]
+
+    overflow = ArchivePackageReader(archive, limits=PackageLimits(max_files=1)).read()
+
+    _validate_contract("package_snapshot.v1.schema.json", overflow)
+    assert overflow["truncated"] is True
+    assert [err["code"] for err in overflow["reader_errors"]] == ["too_many_files"]
+    assert len(overflow["files"]) == 1
+
+
+@pytest.mark.parametrize("symlink_kind", ["directory", "file"])
+def test_local_directory_reader_stops_immediately_when_symlinks_exceed_max_files(tmp_path, symlink_kind):
+    skill_dir = tmp_path / "pkg"
+    _write(skill_dir / "SKILL.md", _valid_skill())
+    if symlink_kind == "directory":
+        target = tmp_path / "outside_dir"
+        _write(target / "nested.txt", "nested\n")
+        for index in range(4):
+            symlink_or_skip(skill_dir / f"0{index}-link", target, target_is_directory=True)
+    else:
+        target = tmp_path / "outside.txt"
+        _write(target, "outside\n")
+        for index in range(4):
+            symlink_or_skip(skill_dir / f"0{index}-link", target)
+
+    snapshot = LocalDirectoryReader(skill_dir, limits=PackageLimits(max_files=2)).read()
+
+    _validate_contract("package_snapshot.v1.schema.json", snapshot)
+    assert snapshot["truncated"] is True
+    assert len(snapshot["files"]) == 2
+    assert [err["code"] for err in snapshot["reader_errors"] if err["code"] == "too_many_files"] == ["too_many_files"]
