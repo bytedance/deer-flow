@@ -65,6 +65,7 @@ class SubagentTokenCollector(BaseCallbackHandler):
                 self._counted_run_ids.add(rid)
                 record: dict[str, int | str | None] = {
                     "source_run_id": rid,
+                    "count_call": 1,
                     "caller": self.caller,
                     "model_name": model_name,
                     "input_tokens": input_tk,

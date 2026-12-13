@@ -6051,6 +6051,7 @@ class TestInterruptedTokenUsage:
             assert _summarize_usage(result.token_usage_records) == {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
             journal = RunJournal(run_id="parent-run", thread_id="parent-thread", event_store=MagicMock())
             _report_usage_records(journal, result)
+            assert journal.get_completion_data()["llm_call_count"] == 1
             if outcome == "cancelled":
                 executor_module.request_cancel_background_task(execution_id)
             elif outcome == "completed":
@@ -6071,9 +6072,11 @@ class TestInterruptedTokenUsage:
             # The final delivery must add only the unseen response, once.
             _report_usage_records(journal, result, final=True)
             _report_usage_records(journal, result, final=True)
-            assert journal.get_completion_data()["total_tokens"] == 45
-            assert journal.get_completion_data()["subagent_tokens"] == 45
-            assert journal.get_completion_data()["token_usage_by_model"]["usage-test-model"] == expected_usage
+            completion = journal.get_completion_data()
+            assert completion["llm_call_count"] == 2
+            assert completion["total_tokens"] == 45
+            assert completion["subagent_tokens"] == 45
+            assert completion["token_usage_by_model"]["usage-test-model"] == expected_usage
         finally:
             if "release" in gate:
                 gate["loop"].call_soon_threadsafe(gate["release"].set)
