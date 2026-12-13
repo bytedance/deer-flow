@@ -2135,7 +2135,8 @@ class SubagentExecutor:
                         cancelled_during_stream = True
                         break
 
-                    result.update_token_usage_records(collector.snapshot_records())
+                    # The parent journal accepts each call ID only once.
+                    result.update_token_usage_records(collector.snapshot_records(include_pending=False))
 
                     # Capture every step message (assistant turns AND tool outputs)
                     # appended since the last chunk. A single super-step can append

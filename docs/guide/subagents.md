@@ -285,7 +285,15 @@ from the live stream with truncated previews.
 Sub-agent cards keep unrecognized structured task statuses in progress. Accompanying
 result text does not turn an unknown status into success or failure.
 
-Cancelled or timed-out background sub-agent executions retain provider-reported token usage from completed model calls, including responses received before their next progress update. Final usage delivery to the parent run does not count earlier progress snapshots twice.
+With token tracking enabled, the parent run's `llm_call_count` includes each
+completed model call by a `task` sub-agent, even when the provider omits token
+usage. If usage is still missing when the task ends, the parent increments
+`missing_usage_calls` for that model and the run's cost stays unknown.
+An explicit zero counts as a call without marking usage as missing.
+
+The parent retains completed calls even if the sub-agent is cancelled or
+times out before its next progress update. The parent counts each call and
+its tokens once, even if the final report repeats a progress snapshot.
 
 For `tests_passed:go test ./...`, packages marked `[no test files]` or `[no tests to run]` do not veto a passing summary from another package. Runs with only zero-test package summaries remain `UNVERIFIED`; failures still take precedence. Under `-v`, a record whose per-case lines are all `--- SKIP` also remains `UNVERIFIED`: Go exits 0 and prints the same `ok` banner, so nothing ran to pass. Non-verbose output cannot separate an all-skipped package from a passing one and stays trusted as recorded. This checks recorded execution evidence, not claim correctness.
 

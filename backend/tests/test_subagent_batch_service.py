@@ -1383,8 +1383,10 @@ async def test_terminal_item_cleanup_fence_budget_does_not_renew_forever(monkeyp
 
 
 def test_usage_keeps_each_models_tokens_and_cache_hits() -> None:
+    unmetered = {"model_name": "unmetered", "count_call": 1, "usage_missing": 1, "total_tokens": 0}
     usage = service_module._usage(
         [
+            unmetered,
             {"model_name": "provider-a", "input_tokens": 100, "output_tokens": 10, "total_tokens": 110, "cache_read_tokens": 70},
             {"model_name": None, "input_tokens": 5, "output_tokens": 1, "total_tokens": 6},
             {"model_name": "provider-a", "input_tokens": 20, "output_tokens": 2, "total_tokens": 22},
@@ -1402,6 +1404,7 @@ def test_usage_keeps_each_models_tokens_and_cache_hits() -> None:
         },
     }
     assert service_module._usage([], "model-a") is None
+    assert service_module._usage([unmetered], "model-a") is None
 
 
 _RECORDED_VIEW = {"skills": ["my-skill"], "revision": {"policy": ["my-skill"], "source_signature": "src", "view_signature": "view"}}
