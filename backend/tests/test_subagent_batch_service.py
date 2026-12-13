@@ -780,11 +780,13 @@ async def test_stopped_item_releases_its_execution_once_it_turns_terminal(monkey
         return True
 
     service, finalized = _running_item_service(monkeypatch, registry, mark_item_running=mark_item_running)
+    service._repository.requeue_item_after_admission_failure = AsyncMock()
     await service.run_once(now=service_module.datetime.now(service_module.UTC))
     await asyncio.wait_for(running.wait(), timeout=1)
 
     await asyncio.wait_for(service.stop(), timeout=1)
 
+    service._repository.requeue_item_after_admission_failure.assert_not_awaited()
     assert "execution-1" in registry.cancelled
     await _wait_until(lambda: "execution-1" not in registry.results)
     assert registry.forced == []
@@ -2053,6 +2055,7 @@ async def _assert_unstarted_item_requeued(repo, *, now: datetime) -> None:
     assert state["status"] == "queued"
     assert state["attempt"] == 0
     assert state["lease_owner"] is None
+    assert state["lease_expires_at"] is None
 
     (reclaimed,) = await repo.claim_items(now=now + timedelta(seconds=60), lease_owner="worker-2", lease_seconds=30, limit=1)
     assert reclaimed["id"] == item["id"]
@@ -2158,6 +2161,20 @@ async def test_start_stop_after_commit_requeues_unstarted_sqlite_claims_preservi
     assert spawned == []
     assert service._executions == {}
     await _assert_unstarted_item_requeued(repo, now=datetime.now(UTC))
+
+
+@pytest.mark.asyncio
+async def test_stop_before_first_item_turn_preserves_attempt(batch_repository) -> None:
+    await create_batch(batch_repository, count=1, max_live=1, max_running=1, max_attempts=1)
+    service = SubagentBatchService(repository=batch_repository, config=SubagentBatchesConfig(lease_seconds=30), runtime_config=SubagentRuntimeConfig())
+    service._execute_item = AsyncMock(wraps=service._execute_item)
+    now = datetime.now(UTC)
+    await service.run_once(now=now)
+    # Stop in this turn. Scheduling stop() separately would let the item start.
+    await service.stop()
+    service._execute_item.assert_called_once()
+    service._execute_item.assert_not_awaited()
+    await _assert_unstarted_item_requeued(batch_repository, now=now)
 
 
 @pytest.mark.asyncio
