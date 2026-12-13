@@ -10,6 +10,7 @@ from fastapi import HTTPException
 
 from app.channels.connection_identity import feishu_private_binding
 from app.gateway.deps import get_agent_runs
+from deerflow.agents.human_input import extract_unanswered_human_input_request
 from deerflow.persistence.coordination.model import WAITING_FOR_CLARIFICATION, TaskStatus
 from deerflow.persistence.coordination.sql import TaskConflict, TaskNotFound
 from deerflow.persistence.coordination.workers import THREAD_PREFIX, WORKER_CHECKPOINT_RUN, WORKER_SHUTDOWN
@@ -251,22 +252,29 @@ class CoordinationWorkers:
             result_text = None
             status = run.status
             restart = run.stop_reason == WORKER_SHUTDOWN or (run.stop_reason == ORPHAN_RECOVERY_STOP_REASON and run.error in (STARTUP_ORPHAN_RECOVERY_ERROR, LEASE_ORPHAN_RECOVERY_ERROR))
+            # Both chat replies and interrupt resumes have a resume key. Only chat replies carry messages.
+            answering = execution["resume_key"] is not None and "messages" in execution["frozen_input"]
             if "expected_revision" in execution["frozen_input"]:
                 if restart and await self.repo.recover_checkpoint(owner, task_id, execution["id"], run.run_id, None):
                     continue
-            elif restart:
+            elif restart or (answering and status == "error"):
                 state = await runs.coordination_recovery_checkpoint(thread_id=thread, run_id=run.run_id)
-                if state and state.get("checkpoint_id") and state.get("metadata", {}).get(WORKER_CHECKPOINT_RUN) == run.run_id and state.get("next"):
-                    if any(task.get("interrupts") for task in state.get("tasks", [])):
-                        status = "waiting_for_input"
-                    else:
-                        await self.repo.recover_checkpoint(owner, task_id, execution["id"], run.run_id, state["checkpoint_id"])
-                        continue
+                if state and state.get("checkpoint_id"):
+                    checkpoint_run = state.get("metadata", {}).get(WORKER_CHECKPOINT_RUN)
+                    if restart and checkpoint_run == run.run_id and state.get("next"):
+                        if any(task.get("interrupts") for task in state.get("tasks", [])):
+                            status = "waiting_for_input"
+                        else:
+                            await self.repo.recover_checkpoint(owner, task_id, execution["id"], run.run_id, state["checkpoint_id"])
+                            continue
+                    # A reply that fails before graph entry leaves the asking run's checkpoint at the head.
+                    elif not state.get("next") and checkpoint_run and (checkpoint_run == run.run_id or answering):
+                        if extract_unanswered_human_input_request(state["values"].get("messages")):
+                            status = WAITING_FOR_CLARIFICATION
             elif status == "success" and not run.stop_reason:
                 # A failed checkpoint read must leave the turn unsettled for recovery.
                 if await runs.coordination_awaiting_reply(thread_id=thread, run_id=run.run_id):
                     status = WAITING_FOR_CLARIFICATION
-                    logger.info("Pausing worker inbox for task %s; thread has an unanswered question", task_id)
                 try:
                     artifacts = await runs.coordination_artifacts(thread_id=thread, run_id=run.run_id)
                     if status == "success" and execution["frozen_input"].get("collect_result"):
@@ -280,6 +288,8 @@ class CoordinationWorkers:
                         status = "delivery_failed"
             elif status == "success":
                 status = "stopped"
+            if status == WAITING_FOR_CLARIFICATION:
+                logger.info("Pausing worker inbox for task %s; thread has an unanswered question", task_id)
             if not await self.repo.settle(owner, task_id, execution["id"], run.run_id, status, artifacts, result_text=result_text):
                 return  # The Coordinator's children are still running.
             if "expected_revision" in execution["frozen_input"] or execution["frozen_input"].get("collect_result"):
