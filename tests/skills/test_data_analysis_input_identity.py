@@ -344,10 +344,11 @@ def test_excel_paths_and_sheet_names_are_bound_as_values(analysis, tmp_path):
         assert con.execute("SELECT value FROM owner_s_sales").fetchall() == [(7,)]
 
 
-def test_a_hive_style_directory_does_not_override_csv_columns(analysis, tmp_path):
+@pytest.mark.parametrize("name", ["sales.csv", "report[1].csv"])
+def test_a_hive_style_directory_does_not_override_csv_columns(analysis, tmp_path, name):
     directory = tmp_path / "year=2025"
     directory.mkdir()
-    source = directory / "sales.csv"
+    source = directory / name
     source.write_text("year,amount\n1999,5\n", encoding="utf-8")
 
     table_map = {}
