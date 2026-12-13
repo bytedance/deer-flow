@@ -84,31 +84,30 @@ def _read_timing_number(timing_data: dict, key: str, timing_file: Path) -> int |
     return value
 
 
-def _eval_dir_sort_key(path: Path) -> tuple[int, int, str]:
-    """Order numeric eval-* directories numerically before non-numeric names."""
-    parts = path.name.split("-")
-    if len(parts) >= 2 and parts[1].isascii() and parts[1].isdigit():
-        return (0, int(parts[1]), path.name)
-    return (1, 0, path.name)
-
-
-def _list_eval_dirs(directory: Path) -> list[Path]:
-    """Return sorted eval-* directories under *directory*, ignoring non-directories."""
-    return sorted((entry for entry in directory.glob("eval-*") if entry.is_dir()), key=_eval_dir_sort_key)
-
-
-def _parse_run_number(entry: Path) -> int | None:
-    """Return the integer run number for strict `run-<digits>` directories."""
-    if not entry.is_dir():
+def _parse_prefixed_number(entry: Path, prefix: str) -> int | None:
+    """Return the integer suffix for strict `<prefix><digits>` directories."""
+    if not entry.is_dir() or not entry.name.startswith(prefix):
         return None
-    suffix = entry.name.removeprefix("run-")
+    suffix = entry.name.removeprefix(prefix)
     if not suffix or not suffix.isascii() or not suffix.isdigit():
         return None
     return int(suffix)
 
 
-def _read_eval_id(eval_dir: Path, eval_idx: int) -> int | str:
-    """Read eval_id safely from eval_metadata.json or the directory name."""
+def _list_eval_dirs(directory: Path) -> list[tuple[int, Path]]:
+    """Return `(eval_id, path)` pairs for strict `eval-<digits>` dirs, sorted numerically."""
+    return sorted(
+        (
+            (eval_num, entry)
+            for entry in directory.glob("eval-*")
+            if (eval_num := _parse_prefixed_number(entry, "eval-")) is not None
+        ),
+        key=lambda item: (item[0], item[1].name),
+    )
+
+
+def _read_eval_id(eval_dir: Path, fallback_eval_id: int) -> int:
+    """Read a numeric eval_id from eval_metadata.json, falling back to *fallback_eval_id*."""
     metadata_path = eval_dir / "eval_metadata.json"
     if metadata_path.exists():
         try:
@@ -117,14 +116,11 @@ def _read_eval_id(eval_dir: Path, eval_idx: int) -> int | str:
         except (json.JSONDecodeError, UnicodeDecodeError, OSError):
             metadata = None
         raw_id = metadata.get("eval_id") if isinstance(metadata, dict) else None
-        if isinstance(raw_id, (int, str)) and not isinstance(raw_id, bool):
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool):
             return raw_id
-        return eval_idx
-
-    parts = eval_dir.name.split("-")
-    if len(parts) >= 2 and parts[1].isascii() and parts[1].isdigit():
-        return int(parts[1])
-    return eval_idx
+        if isinstance(raw_id, str) and raw_id.isascii() and raw_id.isdigit():
+            return int(raw_id)
+    return fallback_eval_id
 
 
 def load_run_results(benchmark_dir: Path) -> dict:
@@ -149,15 +145,15 @@ def load_run_results(benchmark_dir: Path) -> dict:
     results: dict[str, list] = {}
     has_flat_runs = False
 
-    for eval_idx, eval_dir in enumerate(eval_dirs):
-        eval_id = _read_eval_id(eval_dir, eval_idx)
+    for dir_eval_id, eval_dir in eval_dirs:
+        eval_id = _read_eval_id(eval_dir, dir_eval_id)
 
         # Discover config directories dynamically rather than hardcoding names
         for config_dir in sorted(eval_dir.iterdir()):
             if not config_dir.is_dir():
                 continue
             run_dirs = sorted(
-                ((run_num, d) for d in config_dir.glob("run-*") if (run_num := _parse_run_number(d)) is not None),
+                ((run_num, d) for d in config_dir.glob("run-*") if (run_num := _parse_prefixed_number(d, "run-")) is not None),
                 key=lambda item: (item[0], item[1].name),
             )
             is_flat = not run_dirs and (config_dir / "grading.json").exists()

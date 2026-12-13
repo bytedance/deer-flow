@@ -734,6 +734,13 @@ def test_viewer_labels_only_the_declared_delta_method(metadata, delta, heading):
     assert f">{delta}</td>" in html
 
 
+def _write_grade_json(run_dir: Path, pass_rate: float) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "grading.json").write_text(
+        json.dumps({"summary": {"pass_rate": pass_rate}}), encoding="utf-8"
+    )
+
+
 def test_load_run_results_ignores_non_directory_and_non_numeric_entries(
     tmp_path, benchmark_script
 ):
@@ -741,6 +748,12 @@ def test_load_run_results_ignores_non_directory_and_non_numeric_entries(
     runs_dir.mkdir()
     (runs_dir / "eval-notes.md").write_text("stray file", encoding="utf-8")
     (tmp_path / "eval-summary.md").write_text("stray file", encoding="utf-8")
+    for stray_dir in (
+        runs_dir / "eval-debug",
+        tmp_path / "eval-debug",
+        tmp_path / "eval-1-backup",
+    ):
+        _write_grade_json(stray_dir / "with_skill" / "run-1", pass_rate=0.0)
 
     for run_number in (10, 2, 1):
         write_run(tmp_path, run_number=run_number)
@@ -748,53 +761,86 @@ def test_load_run_results_ignores_non_directory_and_non_numeric_entries(
     config_dir = tmp_path / "eval-1" / "with_skill"
     (config_dir / "run-notes.md").write_text("stray file", encoding="utf-8")
     (config_dir / "run-debug").mkdir()
-    backup_dir = config_dir / "run-1-backup"
-    backup_dir.mkdir()
-    (backup_dir / "grading.json").write_text(
-        json.dumps({"summary": {"pass_rate": 0.0}}), encoding="utf-8"
-    )
+    _write_grade_json(config_dir / "run-1-backup", pass_rate=0.0)
 
     flat_config = tmp_path / "eval-2" / "with_skill"
     flat_config.mkdir(parents=True)
     (flat_config / "run-notes.md").write_text("stray file", encoding="utf-8")
     (flat_config / "run-debug").mkdir()
-    (flat_config / "grading.json").write_text(
-        json.dumps({"summary": {"pass_rate": 1.0}}), encoding="utf-8"
-    )
+    _write_grade_json(flat_config, pass_rate=1.0)
 
     benchmark = benchmark_script["generate_benchmark"](tmp_path)
 
+    assert benchmark["metadata"]["evals_run"] == [1, 2]
     eval1_runs = [r for r in benchmark["runs"] if r["eval_id"] == 1]
     assert [r["run_number"] for r in eval1_runs] == [1, 2, 10]
     eval2_runs = [r for r in benchmark["runs"] if r["eval_id"] == 2]
     assert [r["run_number"] for r in eval2_runs] == [1]
 
 
+def test_stray_non_numeric_eval_dir_does_not_collide_or_skew_delta(
+    tmp_path, benchmark_script
+):
+    for eval_id, with_pr, without_pr in ((1, 1.0, 0.5), (2, 0.8, 0.4)):
+        _write_grade_json(tmp_path / f"eval-{eval_id}" / "with_skill" / "run-1", with_pr)
+        _write_grade_json(
+            tmp_path / f"eval-{eval_id}" / "without_skill" / "run-1", without_pr
+        )
+    for stray_dir in ("eval-debug", "eval-2-backup"):
+        _write_grade_json(tmp_path / stray_dir / "with_skill" / "run-1", pass_rate=0.0)
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    assert benchmark["metadata"]["evals_run"] == [1, 2]
+    assert benchmark["metadata"]["runs_per_configuration"] == 1
+    assert "run_counts_by_eval" not in benchmark["metadata"]
+    assert benchmark["run_summary"]["delta"]["pass_rate"] == "+0.45"
+
+
 @pytest.mark.parametrize(
-    "raw_metadata,expected_first_eval_id",
+    "raw_metadata,expected_eval2_id",
     [
         (None, 2),
-        (b"[]", 0),
-        (b"null", 0),
-        (b"\xff\xfe", 0),
-        (b'{"eval_id": null}', 0),
-        (b'{"eval_id": true}', 0),
+        (b"[]", 2),
+        (b"null", 2),
+        (b"\xff\xfe", 2),
+        (b'{"eval_id": null}', 2),
+        (b'{"eval_id": true}', 2),
+        (b'{"eval_id": "abc"}', 2),
+        (b'{"eval_id": "5"}', 5),
+        (b'{"eval_id": 7}', 7),
     ],
-    ids=["absent", "array", "null", "invalid-utf8", "null-id", "bool-id"],
+    ids=[
+        "absent",
+        "array",
+        "null",
+        "invalid-utf8",
+        "null-id",
+        "bool-id",
+        "non-numeric-str-id",
+        "digit-str-id",
+        "int-id",
+    ],
 )
 def test_load_run_results_tolerates_malformed_eval_metadata_and_orders_evals_numerically(
-    tmp_path, benchmark_script, raw_metadata, expected_first_eval_id
+    tmp_path, benchmark_script, raw_metadata, expected_eval2_id
 ):
-    for eval_num in (10, 2):
-        run_dir = tmp_path / f"eval-{eval_num}" / "with_skill" / "run-1"
-        run_dir.mkdir(parents=True)
-        (run_dir / "grading.json").write_text(
-            json.dumps({"summary": {"pass_rate": 1.0}}), encoding="utf-8"
+    for eval_num in (1, 2):
+        _write_grade_json(tmp_path / f"eval-{eval_num}" / "with_skill" / "run-1", 1.0)
+        _write_grade_json(
+            tmp_path / f"eval-{eval_num}" / "without_skill" / "run-1", 0.5
         )
+    _write_grade_json(tmp_path / "eval-10" / "with_skill" / "run-1", 1.0)
     if raw_metadata is not None:
         (tmp_path / "eval-2" / "eval_metadata.json").write_bytes(raw_metadata)
 
     benchmark = benchmark_script["generate_benchmark"](tmp_path)
 
-    assert [r["eval_id"] for r in benchmark["runs"]] == [expected_first_eval_id, 10]
+    with_skill_ids = [
+        r["eval_id"] for r in benchmark["runs"] if r["configuration"] == "with_skill"
+    ]
+    assert with_skill_ids == [1, expected_eval2_id, 10]
+    assert benchmark["metadata"]["evals_run"] == [1, expected_eval2_id, 10]
+    assert benchmark["metadata"]["delta_eval_ids"] == [1, expected_eval2_id]
+    assert benchmark["run_summary"]["delta"]["pass_rate"] == "+0.50"
 
