@@ -318,9 +318,13 @@ class RunStore(abc.ABC):
     async def start_run(self, run_id: str) -> bool:
         """Atomically transition a pending run to running.
 
-        Returns ``False`` when the row is missing or no longer pending.
+        Returns ``False`` when the row is missing, no longer pending or retired.
         """
         pass
+
+    async def start_run_with_outcome(self, run_id: str, *, owner_worker_id: str | None) -> str | None:
+        """Return the status committed by this start, or None if another writer won."""
+        return "running" if await self.start_run(run_id) else None
 
     @abc.abstractmethod
     async def delete(self, run_id: str) -> None:
