@@ -3,7 +3,7 @@ import itertools
 import logging
 import threading
 from functools import wraps
-from weakref import ReferenceType
+from weakref import WeakValueDictionary
 
 from langchain.tools import BaseTool
 from langchain_core.language_models import BaseChatModel
@@ -162,16 +162,24 @@ def _write_file_budget_note(max_tokens: int | None) -> str | None:
     )
 
 
+# Only framework-created copies are delegation slots. Hosts may reuse any
+# combination of name, schema and entry points. Do not infer provenance from
+# those fields or keep a graph (and its runtime) alive after disposal.
+_delegation_copies: WeakValueDictionary[tuple[int, int], BaseTool] = WeakValueDictionary()
+_delegation_lock = threading.Lock()
+
+
+def _register_delegation_copy(original: BaseTool, bound: BaseTool) -> BaseTool:
+    with _delegation_lock:
+        _delegation_copies[id(original), id(bound)] = bound
+    return bound
+
+
 def _matches_builtin(tool: BaseTool, original: BaseTool) -> bool:
-    # Runtime-bound copies keep the native coroutine after schema selection.
-    coroutine = getattr(tool, "coroutine", None)
-    native = original.coroutine
-    if native is None:
-        return False
-    if coroutine is native:
+    if tool is original:
         return True
-    binding = getattr(coroutine, "_deerflow_binding", None)
-    return isinstance(binding, ReferenceType) and binding() is coroutine and getattr(coroutine, "__wrapped__", None) is native
+    with _delegation_lock:
+        return _delegation_copies.get((id(original), id(tool))) is tool
 
 
 def bind_inherited_deployment_mcp(tools: list[BaseTool], owner: str, eligible: dict[str, str]) -> list[BaseTool]:

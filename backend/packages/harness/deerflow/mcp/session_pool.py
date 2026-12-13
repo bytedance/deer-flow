@@ -487,6 +487,10 @@ class MCPSessionPool:
         from langchain_mcp_adapters.sessions import create_session
 
         try:
+            # An eager task factory can enter here while get_session still
+            # holds the pool lock. Wait for registration before any callbacks
+            # or binding checks, even if all transport operations are eager.
+            await asyncio.sleep(0)
             if verify_create is not None:
                 await verify_create()
             if not self._binding_is_current(expected_binding):

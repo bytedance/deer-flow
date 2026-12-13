@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import json
 import re
-import weakref
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import asdict, replace
@@ -175,18 +174,18 @@ def _bind_batch_tool(
             _explicit_batch_app_config.reset(config_token)
             _explicit_batch_submitter.reset(submitter_token)
 
-    # functools.wraps alone does not identify a framework binding. A further
-    # decorator copies this reference but cannot become the same coroutine.
-    bound_coroutine._deerflow_binding = weakref.ref(bound_coroutine)
+    from deerflow.tools.tools import _register_delegation_copy
+
     # The source tool may carry a sync func around the unbound coroutine (set
     # in place by _ensure_sync_invocable_tool) or none at all; either way the
     # copy's sync path must go through the bound coroutine.
-    return tool.model_copy(
+    bound = tool.model_copy(
         update={
             "coroutine": bound_coroutine,
             "func": make_sync_tool_wrapper(bound_coroutine, tool.name),
         }
     )
+    return _register_delegation_copy(tool, bound)
 
 
 def bind_batch_tools(
@@ -213,7 +212,18 @@ def restrict_batch_continuation(tools: list[BaseTool], *, available: bool) -> li
     """Hide the follow-up argument from the model when authority is absent."""
     if available:
         return tools
-    return [_BatchTaskWithoutAdvertisedContinuation(**dict(tool)) if tool.name == batch_task.name and tool.args_schema is batch_task.args_schema else tool for tool in tools]
+    from deerflow.tools.tools import _matches_builtin, _register_delegation_copy
+
+    restricted = []
+    for entry in tools:
+        if entry.name == batch_task.name and entry.args_schema is batch_task.args_schema:
+            limited = _BatchTaskWithoutAdvertisedContinuation(**dict(entry))
+            if _matches_builtin(entry, batch_task):
+                _register_delegation_copy(batch_task, limited)
+            restricted.append(limited)
+        else:
+            restricted.append(entry)
+    return restricted
 
 
 def _result(tool_call_id: str, *, content: str, batch: dict[str, Any] | None = None, error: bool = False) -> Command:

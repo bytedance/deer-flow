@@ -130,7 +130,7 @@ def bind_selected_task_model(tools: list[Any], model_name: str) -> list[Any]:
     from pydantic import Field, create_model
 
     from deerflow.tools.builtins import task_tool
-    from deerflow.tools.tools import _matches_builtin
+    from deerflow.tools.tools import _matches_builtin, _register_delegation_copy
 
     selected = []
     for tool in tools:
@@ -143,5 +143,5 @@ def bind_selected_task_model(tools: list[Any], model_name: str) -> list[Any]:
             __base__=schema,
             model_name=(Literal[model_name] | None, Field(default=model_name, description="The user's selected model for this child task; the parent model is unchanged.")),
         )
-        selected.append(tool.model_copy(update={"args_schema": selected_schema}))
+        selected.append(_register_delegation_copy(task_tool, tool.model_copy(update={"args_schema": selected_schema})))
     return selected

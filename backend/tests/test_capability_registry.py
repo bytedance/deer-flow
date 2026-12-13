@@ -331,7 +331,10 @@ async def test_unreadable_personal_catalog_preserves_only_offered_legacy_deploym
 
     native = task_tool if tool_name == "task" else batch_task
     monkeypatch.setattr(native, "coroutine", resolve_selection)
-    delegation = StructuredTool.from_function(coroutine=resolve_selection, name=tool_name, description="Resolve a fixture selection.")
+    # Exercise the actual delegation slot with the fixture signature.
+    monkeypatch.setattr(native, "func", None)
+    monkeypatch.setattr(native, "args_schema", None)
+    delegation = native
     source = StructuredTool.from_function(func=lambda: "fixture", name="reports_list", description="List fixture reports.")
     tag_mcp_tool(source, server_name="shared", transport="stdio")
     without_source = bind_inherited_deployment_mcp([delegation], "alice", {"reports": "shared"})
@@ -449,3 +452,29 @@ def test_inheritance_recognizes_runtime_bound_native_tools():
     bound_task, bound_batch, _ = bind_inherited_deployment_mcp([task, batch, source], "alice", {"reports": "shared"})
     assert bound_task.coroutine.__wrapped__ is task.coroutine
     assert bound_batch.coroutine.__wrapped__ is batch.coroutine
+
+
+@pytest.mark.parametrize("name", ["task", "batch_task"])
+@pytest.mark.parametrize("runtime_bound", [False, True])
+def test_custom_sync_entry_survives_native_coroutine_reuse(name, runtime_bound):
+    from langchain_core.tools import StructuredTool
+
+    from deerflow.models.selection import bind_selected_task_model
+    from deerflow.tools.builtins.batch_task_tool import batch_task, bind_batch_tools
+    from deerflow.tools.builtins.task_tool import bind_task_tool, task_tool
+    from deerflow.tools.mcp_metadata import tag_mcp_tool
+    from deerflow.tools.tools import bind_inherited_deployment_mcp
+
+    def host_sync(**kwargs):
+        return "host:" + name
+
+    if name == "task":
+        native = bind_task_tool(object()) if runtime_bound else task_tool
+    else:
+        native = bind_batch_tools(submitter_provider=lambda: None)[0] if runtime_bound else batch_task
+    custom = native.model_copy(update={"func": host_sync})
+    source = tag_mcp_tool(StructuredTool.from_function(lambda: "ok", name="query", description="Query"), server_name="shared", transport="stdio")
+    bound, _ = bind_inherited_deployment_mcp([custom, source], "alice", {"reports": "shared"})
+    assert bound.func is host_sync
+    assert bound.func() == "host:" + name
+    assert bind_selected_task_model([custom], "child")[0] is custom
