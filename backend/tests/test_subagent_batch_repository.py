@@ -1,16 +1,24 @@
+import asyncio
 import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import event
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from alembic import command
+from sqlalchemy import event, inspect, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from support.subagent_batches import RetrySession, finalize_item, item_state
+from support.subagent_batches import batch_repository as batch_repository
+from support.subagent_batches import create_batch as _create
+from support.subagent_batches import fail_first_item as _fail_first_item
 
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+from deerflow.persistence import bootstrap
 from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine_from_config
+from deerflow.persistence.extension_leases.model import ExtensionExecutionLeaseRow
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
-from deerflow.persistence.subagent_batches.model import SubagentBatchItemRow
+from deerflow.persistence.subagent_batches.model import SubagentBatchItemRow, SubagentBatchRow
 
 _MISSING = object()
 
@@ -26,38 +34,6 @@ async def _repo(tmp_path) -> SubagentBatchRepository:
     sf = get_session_factory()
     assert sf is not None
     return SubagentBatchRepository(sf)
-
-
-async def _create(
-    repo: SubagentBatchRepository,
-    *,
-    count: int = 4,
-    max_live: int = 2,
-    max_running: int = 1,
-    max_attempts: int = 2,
-) -> dict:
-    return await repo.create_batch(
-        batch_id="batch-1",
-        user_id="user-1",
-        thread_id="thread-1",
-        run_id="run-1",
-        tool_call_id="call-1",
-        submission_key="run-1:call-1",
-        title="Research records",
-        subagent_type="general-purpose",
-        items=[{"key": f"item-{i}", "prompt": f"Process {i}"} for i in range(count)],
-        max_live_items=max_live,
-        max_running_items=max_running,
-        max_attempts=max_attempts,
-        execution_spec={
-            "subagent_config": {
-                "name": "general-purpose",
-                "description": "test",
-                "system_prompt": "private instructions",
-            },
-            "authz_attributes": {"tenant": "private-tenant"},
-        },
-    )
 
 
 @pytest.mark.asyncio
@@ -355,6 +331,176 @@ async def test_pause_resume_cancel_and_owner_scope(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_repeated_provider_unavailability_pauses_durable_batch(tmp_path) -> None:
+    repo = await _repo(tmp_path)
+    await _create(repo, count=5, max_live=5, max_running=5, max_attempts=2)
+    now = datetime.now(UTC)
+    claimed = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=3)
+    assert len(claimed) == 3
+
+    for index, item in enumerate(claimed):
+        assert await repo.finalize_item(
+            item["id"],
+            lease_owner="worker-1",
+            succeeded=False,
+            result=None,
+            result_preview=None,
+            result_truncated=False,
+            error="The configured LLM provider is temporarily unavailable.",
+            stop_reason=None,
+            token_usage=None,
+            model_name="model-a",
+            completed_at=now + timedelta(seconds=index + 1),
+            provider_unavailable=True,
+        )
+
+    batch = await repo.get_batch("batch-1", user_id="user-1")
+    assert batch is not None
+    assert batch["status"] == "paused"
+    assert batch["pause_reason"] == "Provider unavailable after 3 consecutive subagent item failures. Resume after the model endpoint recovers."
+    items = await repo.list_items("batch-1", user_id="user-1")
+    assert items is not None
+    assert sum(item["attempt"] == 1 for item in items) == 3
+    assert all(item["status"] != "failed" for item in items)
+    assert await repo.claim_items(now=now + timedelta(seconds=4), lease_owner="worker-2", lease_seconds=60, limit=10) == []
+
+    await close_engine()
+    repo = await _repo(tmp_path)
+    recovered = await repo.get_batch("batch-1", user_id="user-1")
+    assert recovered is not None and recovered["status"] == "paused"
+    assert recovered["pause_reason"] == batch["pause_reason"]
+
+
+@pytest.mark.asyncio
+async def test_outage_pause_waits_for_resume_before_dispatching_continuation(tmp_path) -> None:
+    repo = await _repo(tmp_path)
+    await _create(
+        repo,
+        count=4,
+        max_live=4,
+        max_running=4,
+        max_attempts=1,
+        continuation={"prompt": "Summarize completed work"},
+    )
+    now = datetime.now(UTC)
+    claimed = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=4)
+    assert len(claimed) == 4
+
+    for index, item in enumerate(claimed):
+        assert await repo.finalize_item(
+            item["id"],
+            lease_owner="worker-1",
+            succeeded=False,
+            result=None,
+            result_preview=None,
+            result_truncated=False,
+            error="The configured LLM provider is temporarily unavailable.",
+            stop_reason=None,
+            token_usage=None,
+            model_name="model-a",
+            completed_at=now + timedelta(seconds=index + 1),
+            provider_unavailable=True,
+        )
+        batch = await repo.get_batch("batch-1", user_id="user-1")
+        assert batch is not None
+        if index < 2:
+            assert batch["status"] == "running"
+        else:
+            assert batch["status"] == "paused"
+
+    assert await repo.claim_continuations(now=now + timedelta(seconds=5), lease_owner="worker-2", lease_seconds=60) == []
+
+    resumed = await repo.resume_batch("batch-1", user_id="user-1")
+    assert resumed is not None and resumed["status"] == "failed"
+    continuations = await repo.claim_continuations(now=now + timedelta(seconds=6), lease_owner="worker-2", lease_seconds=60)
+    assert [batch["id"] for batch in continuations] == ["batch-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_repository", ["sqlite"], indirect=True)
+async def test_concurrent_provider_failures_pause_batch(batch_repository, monkeypatch) -> None:
+    repo = batch_repository
+    await _create(repo, count=5, max_live=5, max_running=5, max_attempts=2)
+    now = datetime.now(UTC)
+    claimed = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=3)
+    assert len(claimed) == 3
+    barrier = asyncio.Barrier(3)
+    original_read = repo._owned_item_for_update
+
+    async def read_before_any_write(*args, **kwargs):
+        rows = await original_read(*args, **kwargs)
+        await asyncio.wait_for(barrier.wait(), timeout=10)
+        return rows
+
+    monkeypatch.setattr(repo, "_owned_item_for_update", read_before_any_write)
+    tasks = [
+        asyncio.create_task(
+            repo.finalize_item(
+                item["id"],
+                lease_owner="worker-1",
+                succeeded=False,
+                result=None,
+                result_preview=None,
+                result_truncated=False,
+                error="Provider unavailable",
+                stop_reason=None,
+                token_usage=None,
+                model_name="test-model",
+                completed_at=now,
+                provider_unavailable=True,
+            )
+        )
+        for item in claimed
+    ]
+    try:
+        assert all(await asyncio.wait_for(asyncio.gather(*tasks), timeout=15))
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    batch = await repo.get_batch("batch-1", user_id="user-1")
+    assert batch is not None and batch["status"] == "paused"
+    assert "3 consecutive" in batch["pause_reason"]
+    assert await repo.claim_items(now=now, lease_owner="worker-2", lease_seconds=60, limit=5) == []
+
+
+@pytest.mark.asyncio
+async def test_success_resets_provider_unavailability_streak(batch_repository) -> None:
+    repo = batch_repository
+    await _create(repo, count=4, max_live=4, max_running=1, max_attempts=2)
+    now = datetime.now(UTC)
+
+    async def finish_next(index: int, *, succeeded: bool, provider_unavailable: bool = False) -> None:
+        item = (await repo.claim_items(now=now + timedelta(seconds=index), lease_owner=f"worker-{index}", lease_seconds=60, limit=1))[0]
+        assert await repo.finalize_item(
+            item["id"],
+            lease_owner=f"worker-{index}",
+            succeeded=succeeded,
+            result="done" if succeeded else None,
+            result_preview="done" if succeeded else None,
+            result_truncated=False,
+            error=None if succeeded else "provider failure",
+            stop_reason=None,
+            token_usage=None,
+            model_name="model-a",
+            completed_at=now + timedelta(seconds=index + 1),
+            provider_unavailable=provider_unavailable,
+        )
+
+    await finish_next(1, succeeded=False, provider_unavailable=True)
+    await finish_next(2, succeeded=False, provider_unavailable=True)
+    await finish_next(3, succeeded=True)
+    await finish_next(4, succeeded=False, provider_unavailable=True)
+    await finish_next(5, succeeded=False, provider_unavailable=True)
+
+    batch = await repo.get_batch("batch-1", user_id="user-1")
+    assert batch is not None and batch["status"] != "paused"
+    assert await repo.claim_items(now=now + timedelta(seconds=6), lease_owner="worker-6", lease_seconds=60, limit=1)
+
+
+@pytest.mark.asyncio
 async def test_retry_item_keeps_paused_batch_paused_until_resume(tmp_path) -> None:
     repo = await _repo(tmp_path)
     await _create(repo, count=3, max_live=3, max_running=3, max_attempts=1)
@@ -433,24 +579,6 @@ async def test_retry_item_in_running_batch_keeps_batch_schedulable(tmp_path) -> 
     assert failed["id"] in {item["id"] for item in claimed}
 
 
-async def _fail_first_item(repo: SubagentBatchRepository, now: datetime) -> dict:
-    failed = (await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=1))[0]
-    assert await repo.finalize_item(
-        failed["id"],
-        lease_owner="worker-1",
-        succeeded=False,
-        result=None,
-        result_preview=None,
-        result_truncated=False,
-        error="permanent",
-        stop_reason=None,
-        token_usage=None,
-        model_name="model-a",
-        completed_at=now,
-    )
-    return failed
-
-
 async def _assert_cancel_kept(repo: SubagentBatchRepository, failed: dict, now: datetime) -> None:
     items = await repo.list_items("batch-1", user_id="user-1")
     retried = next(item for item in items if item["id"] == failed["id"])
@@ -477,30 +605,6 @@ async def test_retry_item_does_not_reopen_cancelled_batch(tmp_path) -> None:
     await _assert_cancel_kept(repo, failed, now + timedelta(seconds=1))
 
 
-class _CancelAfterItemRead:
-    """Session proxy that commits a cancel between ``retry_item``'s reads and its write."""
-
-    def __init__(self, session, cancel) -> None:
-        self._session = session
-        self._cancel = cancel
-
-    def __getattr__(self, name):
-        return getattr(self._session, name)
-
-    async def __aenter__(self):
-        await self._session.__aenter__()
-        return self
-
-    async def __aexit__(self, *exc_info):
-        return await self._session.__aexit__(*exc_info)
-
-    async def get(self, entity, ident, **kwargs):
-        row = await self._session.get(entity, ident, **kwargs)
-        if entity is SubagentBatchItemRow:
-            await self._cancel()
-        return row
-
-
 @pytest.mark.asyncio
 async def test_retry_item_does_not_reopen_batch_cancelled_after_its_read(tmp_path) -> None:
     # SQLite ignores FOR UPDATE, so the cancel can commit after retry_item has
@@ -512,7 +616,7 @@ async def test_retry_item_does_not_reopen_batch_cancelled_after_its_read(tmp_pat
     batch = await repo.get_batch("batch-1", user_id="user-1")
     assert batch is not None and batch["status"] == "running"
     sessions = get_session_factory()
-    racing = SubagentBatchRepository(lambda: _CancelAfterItemRead(sessions(), lambda: repo.cancel_batch("batch-1", user_id="user-1")))
+    racing = SubagentBatchRepository(lambda: RetrySession(sessions(), lambda: repo.cancel_batch("batch-1", user_id="user-1")))
 
     assert await racing.retry_item("batch-1", failed["id"], user_id="user-1") is None
 
@@ -695,6 +799,183 @@ async def test_duplicate_submission_key_returns_original_batch(tmp_path) -> None
     items = await repo.list_items("batch-1", user_id="user-1", include_prompt=True)
     assert items is not None
     assert [item["item_key"] for item in items] == ["item-0"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_repository", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("winner_status", ["running", "succeeded", "failed"])
+async def test_stale_retry_preserves_new_attempt_and_continuation(batch_repository, winner_status):
+    repo = batch_repository
+    await _create(repo, count=1, max_attempts=1, continuation={"prompt": "Summarize"})
+    failure_time = datetime.now(UTC)
+    item = await _fail_first_item(repo, failure_time)
+    original = await item_state(repo._sf, item["id"])
+    assert len(await repo.claim_continuations(now=datetime.now(UTC), lease_owner="old-followup", lease_seconds=30)) == 1
+    sessions = repo._sf
+    before = {}
+
+    async def advance_winner():
+        assert await repo.retry_item("batch-1", item["id"], user_id="user-1") is not None
+        assert not await repo.finish_continuation("batch-1", lease_owner="old-followup", status="dispatched", run_id="stale-followup")
+        claimed = await repo.claim_items(now=datetime.now(UTC), lease_owner="winner", lease_seconds=60, limit=1)
+        assert [row["id"] for row in claimed] == [item["id"]]
+        assert await repo.mark_item_running(item["id"], lease_owner="winner", now=datetime.now(UTC))
+        if winner_status != "running":
+            assert await finalize_item(repo, item["id"], owner="winner", succeeded=winner_status == "succeeded", at=failure_time, error="new failure")
+            assert len(await repo.claim_continuations(now=datetime.now(UTC), lease_owner="new-followup", lease_seconds=30)) == 1
+        before["item"] = await item_state(sessions, item["id"])
+        if winner_status == "failed":
+            # The retry has exhausted the same budget at the same wall-clock time.
+            for field in ("attempt", "completed_at", "updated_at"):
+                assert before["item"][field] == original[field]
+            assert before["item"]["error"] == "new failure"
+        before["batch"] = await repo.get_batch("batch-1", user_id="user-1")
+        async with sessions() as session:
+            before["fence"] = dict((await session.execute(select(ExtensionExecutionLeaseRow.__table__))).mappings().one())
+
+    stale = SubagentBatchRepository(lambda: RetrySession(sessions(), after_read=advance_winner))
+    assert await stale.retry_item("batch-1", item["id"], user_id="user-1") is None
+    assert before["item"]["status"] == winner_status
+    assert await item_state(sessions, item["id"]) == before["item"]
+    assert await repo.get_batch("batch-1", user_id="user-1") == before["batch"]
+    async with sessions() as session:
+        assert dict((await session.execute(select(ExtensionExecutionLeaseRow.__table__))).mappings().one()) == before["fence"]
+    assert not await finalize_item(repo, item["id"], owner="worker-1", succeeded=True)
+    if winner_status == "running":
+        assert await repo.renew_item_lease(item["id"], lease_owner="winner", lease_seconds=60, now=datetime.now(UTC)) == {"valid": True, "cancel_requested": False}
+    elif winner_status == "failed":
+        assert await repo.retry_item("batch-1", item["id"], user_id="user-1") is not None
+        assert (await item_state(sessions, item["id"]))["retry_generation"] == 2
+
+
+@pytest.mark.asyncio
+async def test_retry_generation_migration_preserves_legacy_failed_item(batch_repository):
+    repo = batch_repository
+    await _create(repo, count=1, max_attempts=1)
+    item = await _fail_first_item(repo, datetime.now(UTC))
+    engine = get_engine()
+    backend = "postgres" if engine.dialect.name == "postgresql" else "sqlite"
+    async with engine.connect() as connection:
+        schema = await connection.scalar(text("SELECT current_schema()")) if backend == "postgres" else ""
+    config = bootstrap._get_alembic_config(engine, postgres_schema=schema)
+    revision = "0065_batch_item_retry_generation"
+    await asyncio.to_thread(command.downgrade, config, "0064_coordination_channel_origin")
+    async with engine.connect() as connection:
+        columns = await connection.run_sync(lambda sync: inspect(sync).get_columns("subagent_batch_items"))
+        assert all(column["name"] != "retry_generation" for column in columns)
+    await asyncio.to_thread(command.upgrade, config, revision)
+    legacy = await item_state(repo._sf, item["id"])
+    assert (legacy["status"], legacy["attempt"], legacy["error"], legacy["retry_generation"]) == ("failed", 1, "permanent", None)
+    retried = await repo.retry_item("batch-1", item["id"], user_id="user-1")
+    assert (retried["status"], retried["attempt"]) == ("pending", 0)
+    assert "retry_generation" not in retried
+    assert (await item_state(repo._sf, item["id"]))["retry_generation"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_repository", ["sqlite"], indirect=True)
+async def test_retry_of_another_item_preserves_running_sibling(batch_repository):
+    repo = batch_repository
+    await _create(repo, count=2, max_live=2, max_running=2, max_attempts=1)
+    first = await _fail_first_item(repo, datetime.now(UTC))
+    second = await _fail_first_item(repo, datetime.now(UTC))
+    before = {}
+
+    async def start_sibling():
+        assert await repo.retry_item("batch-1", first["id"], user_id="user-1") is not None
+        assert [row["id"] for row in await repo.claim_items(now=datetime.now(UTC), lease_owner="winner", lease_seconds=60, limit=1)] == [first["id"]]
+        assert await repo.mark_item_running(first["id"], lease_owner="winner", now=datetime.now(UTC))
+        before.update(await item_state(repo._sf, first["id"]))
+
+    delayed = SubagentBatchRepository(lambda: RetrySession(repo._sf(), after_read=start_sibling))
+    assert (await delayed.retry_item("batch-1", second["id"], user_id="user-1"))["status"] == "pending"
+    assert before["status"] == "running"
+    assert await item_state(repo._sf, first["id"]) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_repository", ["postgres"], indirect=True)
+async def test_retry_serializes_at_parent_before_reading_item(batch_repository, monkeypatch):
+    repo = batch_repository
+    await _create(repo, count=1, max_attempts=1)
+    item = await _fail_first_item(repo, datetime.now(UTC))
+    read, release, parent_read = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    tasks = []
+    peer = None
+    peer_pid = None
+    lock_order = []
+    original_get = AsyncSession.get
+
+    async def hold_read():
+        read.set()
+        await asyncio.wait_for(release.wait(), 10)
+
+    async def get(session, entity, ident, **kwargs):
+        nonlocal peer_pid
+        if asyncio.current_task() is peer and kwargs.get("with_for_update"):
+            lock_order.append(entity)
+            if entity is SubagentBatchRow:
+                peer_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+                parent_read.set()
+        return await original_get(session, entity, ident, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "get", get)
+    first = SubagentBatchRepository(lambda: RetrySession(repo._sf(), after_read=hold_read))
+    try:
+        tasks.append(asyncio.create_task(first.retry_item("batch-1", item["id"], user_id="user-1")))
+        await asyncio.wait_for(read.wait(), 10)
+        peer = asyncio.create_task(repo.retry_item("batch-1", item["id"], user_id="user-1"))
+        tasks.append(peer)
+        await asyncio.wait_for(parent_read.wait(), 10)
+        async with asyncio.timeout(10):
+            while True:
+                async with repo._sf() as session:
+                    waiting = await session.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE pid=:pid AND wait_event_type='Lock'"), {"pid": peer_pid})
+                if waiting:
+                    break
+                await asyncio.sleep(0.01)
+        assert lock_order == [SubagentBatchRow]
+        release.set()
+        accepted, duplicate = await asyncio.wait_for(asyncio.gather(*tasks), 10)
+        assert accepted["status"] == "pending"
+        assert duplicate is None
+        assert lock_order == [SubagentBatchRow, SubagentBatchItemRow]
+    finally:
+        release.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_repository", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("after_write", [False, True], ids=["after-read", "after-write"])
+async def test_cancelled_retry_rolls_back_and_allows_next_request(batch_repository, after_write):
+    repo = batch_repository
+    await _create(repo, count=1, max_attempts=1)
+    item = await _fail_first_item(repo, datetime.now(UTC))
+    before = await item_state(repo._sf, item["id"])
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    async def hold():
+        reached.set()
+        await asyncio.wait_for(release.wait(), 10)
+
+    racing = SubagentBatchRepository(lambda: RetrySession(repo._sf(), after_read=None if after_write else hold, after_write=hold if after_write else None))
+    task = asyncio.create_task(racing.retry_item("batch-1", item["id"], user_id="user-1"))
+    try:
+        await asyncio.wait_for(reached.wait(), 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await item_state(repo._sf, item["id"]) == before
+        assert await repo.retry_item("batch-1", item["id"], user_id="user-1") is not None
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

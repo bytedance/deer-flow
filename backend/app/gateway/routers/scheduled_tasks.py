@@ -28,7 +28,7 @@ from app.gateway.deps import (
 )
 from app.gateway.routers.auth import require_session_source
 from app.gateway.scheduled_task_errors import active_occurrence_error, active_occurrence_message, repository_error, scheduler_error
-from app.gateway.scheduled_task_validation import prepare_resume_updates, validate_scheduled_task_create, validate_scheduled_task_update
+from app.gateway.scheduled_task_validation import expected_schedule_for_update, prepare_resume_updates, validate_scheduled_task_create, validate_scheduled_task_update
 from app.scheduler.service import TASK_CHANGED_ERROR
 from deerflow.config.agents_config import AGENT_NAME_PATTERN, load_agent_config
 from deerflow.persistence.scheduled_tasks import ActiveScheduledTaskMutationConflict, ScheduledTaskQuotaExceeded
@@ -319,11 +319,16 @@ async def list_scheduled_tasks(request: Request, owner_user_id: str | None = Non
     repo = get_scheduled_task_repo(request)
     if owner_id is None:
         return []
-    tasks = await repo.list_by_user(owner_id)
     if owner_user_id is not None:
+        tasks = await repo.list_by_user(owner_id, include_latest_occurrence=False)
         active = await repo.active_run_status_for([task["id"] for task in tasks])
         return [_admin_task_summary(task, active.get(task["id"])) for task in tasks]
-    return await _with_run_state(repo, tasks)
+    try:
+        include_latest_occurrence = (await asyncio.to_thread(get_config)).sidebar_run_status
+    except Exception:
+        logger.warning("Could not load sidebar run status configuration", exc_info=True)
+        include_latest_occurrence = False
+    return await _with_run_state(repo, await repo.list_by_user(owner_id, include_latest_occurrence=include_latest_occurrence))
 
 
 @router.post("/scheduled-tasks")
@@ -423,6 +428,7 @@ async def update_scheduled_task(task_id: str, request: Request, body: ScheduledT
             user_id=str(user.id),
             updates=updates,
             require_mutable=True,
+            expected_schedule=expected_schedule_for_update(existing, updates),
         )
     except (ActiveScheduledTaskMutationConflict, ValueError) as exc:
         raise repository_error(exc) from exc
@@ -496,6 +502,7 @@ async def resume_scheduled_task(task_id: str, request: Request, body: ScheduledT
             user_id=str(user.id),
             updates=updates,
             require_mutable=True,
+            expected_schedule=existing,
         )
     except (ActiveScheduledTaskMutationConflict, ValueError) as exc:
         raise repository_error(exc) from exc

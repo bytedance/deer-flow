@@ -18,13 +18,14 @@ from deerflow_extension_api import CompactionEvent, ExtensionData, canonical_has
 from langchain.agents import AgentState
 from langchain.agents.middleware import SummarizationMiddleware
 from langchain.agents.middleware.summarization import DEFAULT_SUMMARY_PROMPT
-from langchain_core.messages import AnyMessage, HumanMessage, RemoveMessage, SystemMessage, get_buffer_string
+from langchain_core.messages import AnyMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage, get_buffer_string
 from langchain_core.runnables import RunnableBinding
 from langgraph.config import get_config
 from langgraph.constants import TAG_NOSTREAM
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.runtime import Runtime
 
+from deerflow.agents.middlewares.durable_context_middleware import durable_context_history_to_keep, durable_context_messages_to_rescue, is_durable_context_data
 from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_context_reminder
 from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.model_length_termination_detectors import OllamaLengthDetector, default_detectors
@@ -843,17 +844,75 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
     async def abefore_model(self, state: AgentState, runtime: Runtime) -> dict | None:
         return await self._amaybe_summarize(state, runtime)
 
+    def _token_trigger_budget(self) -> int | None:
+        """Return the smallest token threshold among the trigger clauses, if any."""
+        budgets: list[int] = []
+        for clause in self._trigger_clauses or []:
+            for kind, value in clause.items():
+                if kind == "tokens":
+                    budgets.append(max(int(value), 1))
+                elif kind == "fraction":
+                    max_input_tokens = self._get_profile_limits()
+                    if max_input_tokens is not None:
+                        budgets.append(max(int(max_input_tokens * value), 1))
+        return min(budgets) if budgets else None
+
+    def _reserve_cutoff_for_replay(self, messages: list[AnyMessage], cutoff_index: int, replay_tokens: int) -> int:
+        """Move the cutoff later so the retained tail leaves room for a replayed slash skill.
+
+        The retention policy picks the cutoff from state alone. A slash skill replayed
+        into every model call of its run is not in state, so a tail that fits the
+        policy can still push the next request past the token trigger. This only
+        moves the cutoff forward (summarizes more); it never keeps more than the
+        policy would.
+        """
+        budget = self._token_trigger_budget()
+        if budget is None or replay_tokens <= 0 or not messages:
+            return cutoff_index
+        target = max(budget - replay_tokens, 1)
+        start = max(cutoff_index, 0)
+        if self._partial_token_counter(messages[start:]) <= target:
+            return cutoff_index
+        left, right = start, len(messages)
+        while left < right:
+            mid = (left + right) // 2
+            if self._partial_token_counter(messages[mid:]) <= target:
+                right = mid
+            else:
+                left = mid + 1
+        if len(messages) == 1:
+            return cutoff_index
+        candidate = min(left, len(messages) - 1)
+        safe = self._find_safe_cutoff_point(messages, candidate)
+        if safe < candidate and self._partial_token_counter(messages[safe:]) > target:
+            # Moving back to the AI message that issued a parallel tool batch keeps
+            # the whole batch, which can exceed the budget again. Cut after the batch.
+            # When the batch ends the list (the usual tool-loop follow-up), the cutoff
+            # is the end of the list: the current-user rescue keeps the active request.
+            after_batch = candidate
+            while after_batch < len(messages) and isinstance(messages[after_batch], ToolMessage):
+                after_batch += 1
+            safe = after_batch
+        return max(safe, start)
+
     def _prepare_compaction(
         self,
         state: AgentState,
         *,
         force: bool = False,
+        runtime: Runtime | None = None,
     ) -> tuple[list[AnyMessage], list[AnyMessage], str | None, int] | None:
         messages = state["messages"]
         self._ensure_message_ids(messages)
 
         previous_summary = state.get("summary_text") if isinstance(state.get("summary_text"), str) else None
         trigger_messages = self._messages_for_trigger_count(messages, previous_summary)
+        # A slash skill replayed into every model call of its run lives only in
+        # the request, not in state. Count it so the trigger sees what the model will.
+        from deerflow.agents.middlewares.skill_activation_middleware import replayed_slash_activation_messages
+
+        replayed = replayed_slash_activation_messages(messages, getattr(runtime, "context", None))
+        trigger_messages = [*trigger_messages, *replayed]
         total_tokens = self.token_counter(trigger_messages)
         if not force and not self._should_summarize(trigger_messages, total_tokens):
             return None
@@ -866,6 +925,8 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         messages = [message for message in messages if not (isinstance(message, HumanMessage) and message.name == TODO_REMINDER_MESSAGE_NAME)]
 
         cutoff_index = self._determine_cutoff_index(messages)
+        if replayed:
+            cutoff_index = self._reserve_cutoff_for_replay(messages, cutoff_index, self.token_counter(replayed))
         if cutoff_index <= 0:
             return None
 
@@ -885,6 +946,13 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         messages_to_summarize, preserved_messages = self._preserve_required_context(messages_to_summarize, preserved_messages, latest_user_id=latest_user_id)
         if not messages_to_summarize:
             return None
+        if replayed:
+            # Compaction may remove the response to the slash activation call while
+            # keeping the slash message. Record that it was answered first, so the
+            # next call is not mistaken for a retry and stamped with usage again.
+            from deerflow.agents.middlewares.skill_activation_middleware import note_slash_activation_answered
+
+            note_slash_activation_answered(messages, getattr(runtime, "context", None))
         return messages_to_summarize, preserved_messages, previous_summary, total_tokens
 
     def _freeze_compaction_sources(self, messages_to_summarize: list[AnyMessage]) -> tuple[str, ...]:
@@ -991,7 +1059,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         so it can be reported distinctly from "nothing to compact"; the automatic path
         leaves it False and swallows the failure, retrying on a later triggered turn.
         """
-        prepared = self._prepare_compaction(state, force=force)
+        prepared = self._prepare_compaction(state, force=force, runtime=runtime)
         if prepared is None:
             return None
         messages_to_summarize, preserved_messages, previous_summary, total_tokens = prepared
@@ -1038,7 +1106,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         raise_on_failure: bool = False,
     ) -> ContextCompactionResult | None:
         """Async counterpart of :meth:`compact_state` (see it for ``raise_on_failure``)."""
-        prepared = self._prepare_compaction(state, force=force)
+        prepared = self._prepare_compaction(state, force=force, runtime=runtime)
         if prepared is None:
             return None
         messages_to_summarize, preserved_messages, previous_summary, total_tokens = prepared
@@ -1128,17 +1196,28 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         first-turn long analysis keeps its ``__user`` request while its early
         AI/Tool turns still compress.
 
+        Durable-context data messages ride along the same way. They are the
+        persisted summary/ledger/registry view, and compressing them would make
+        the next request silently lose it — the block is append-only history, so
+        there is no later re-render to fall back on. Only the reconstructable
+        tail is rescued (the last full refresh plus the updates after it);
+        blocks a later refresh supersedes compress with the history.
+
         Rescuing the whole partition is legitimate: ``_prepare_compaction``
         skips compaction when there is no history left to summarize.
         """
+        rescued_durable = set(map(id, durable_context_messages_to_rescue(messages_to_summarize, later=preserved_messages)))
         rescued: list[AnyMessage] = []
         remaining: list[AnyMessage] = []
         for msg in messages_to_summarize:
-            if isinstance(msg, SystemMessage) or is_dynamic_context_reminder(msg) or (latest_user_id is not None and msg.id == latest_user_id):
+            if isinstance(msg, SystemMessage) or is_dynamic_context_reminder(msg) or (latest_user_id is not None and msg.id == latest_user_id) or id(msg) in rescued_durable:
                 rescued.append(msg)
-            else:
+            elif not is_durable_context_data(msg):
                 remaining.append(msg)
-        return remaining, rescued + preserved_messages
+            # Superseded durable projections are framework-owned renderings, not
+            # conversation sources. Drop them instead of letting the summary model
+            # preserve information that the latest refresh retired.
+        return remaining, durable_context_history_to_keep(rescued + preserved_messages)
 
     def _fire_hooks(
         self,

@@ -21,6 +21,7 @@ import {
 import { toast } from "sonner";
 
 import type { PromptInputMessage } from "@/components/ai-elements/prompt-input";
+import { getToolCalls } from "@/core/messages/tool-calls";
 
 import { getAPIClient } from "../api";
 import { GatewayApiError } from "../api/errors";
@@ -91,6 +92,7 @@ import {
   buildThreadsSearchQueryOptions,
   DEFAULT_THREAD_SEARCH_PARAMS,
   filterThreadSearchResults,
+  THREAD_SEARCH_REFETCH_INTERVAL_MS,
   type ThreadSearchParams,
 } from "./thread-search-query";
 import {
@@ -295,7 +297,7 @@ export function getToolResultStatus(
     if (message.type !== "ai") {
       continue;
     }
-    for (const toolCall of message.tool_calls ?? []) {
+    for (const toolCall of getToolCalls(message)) {
       if (toolCall.name === toolName && toolCall.id) {
         latestToolCallId = toolCall.id;
         latestToolCallIndex = messageIndex;
@@ -1875,6 +1877,18 @@ export function useCoalescedStreamMessages(
   return isStreaming && snapshot !== null ? snapshot : messages;
 }
 
+function mergeRunCreatedThread(
+  snapshot: AgentThread,
+  cached: AgentThread,
+): AgentThread {
+  return {
+    ...snapshot,
+    ...cached,
+    metadata: { ...snapshot.metadata, ...cached.metadata },
+    values: { ...snapshot.values, ...cached.values },
+  };
+}
+
 export function upsertThreadInSearchCache(
   queryClient: QueryClient,
   thread: AgentThread,
@@ -1900,18 +1914,7 @@ export function upsertThreadInSearchCache(
         if (index !== existingIndex) {
           return t;
         }
-        return {
-          ...thread,
-          ...t,
-          metadata: {
-            ...(thread.metadata ?? {}),
-            ...(t.metadata ?? {}),
-          },
-          values: {
-            ...thread.values,
-            ...t.values,
-          },
-        };
+        return mergeRunCreatedThread(thread, t);
       });
     },
   );
@@ -1945,18 +1948,7 @@ export function upsertThreadInInfiniteCache(
         ...page,
         threads: page.threads.map((t) =>
           t.thread_id === thread.thread_id
-            ? {
-                ...thread,
-                ...t,
-                metadata: {
-                  ...(thread.metadata ?? {}),
-                  ...(t.metadata ?? {}),
-                },
-                values: {
-                  ...thread.values,
-                  ...t.values,
-                },
-              }
+            ? mergeRunCreatedThread(thread, t)
             : t,
         ),
       }));
@@ -2451,7 +2443,7 @@ export function useThreadStream({
       handleStreamStart(meta.thread_id, meta.run_id);
       if (!hiddenFromThreadLists) {
         const now = new Date().toISOString();
-        upsertThreadInSearchCache(queryClient, {
+        const snapshot: AgentThread = {
           thread_id: meta.thread_id,
           created_at: now,
           updated_at: now,
@@ -2465,22 +2457,9 @@ export function useThreadStream({
             artifacts: [],
           },
           interrupts: {},
-        });
-        upsertThreadInInfiniteCache(queryClient, {
-          thread_id: meta.thread_id,
-          created_at: now,
-          updated_at: now,
-          metadata: context.agent_name
-            ? { agent_name: context.agent_name }
-            : {},
-          status: "busy",
-          values: {
-            title: t.pages.newChat,
-            messages: [],
-            artifacts: [],
-          },
-          interrupts: {},
-        });
+        };
+        upsertThreadInSearchCache(queryClient, snapshot);
+        upsertThreadInInfiniteCache(queryClient, snapshot);
       }
       if (context.agent_name && !isMock) {
         void getAPIClient()
@@ -4430,7 +4409,10 @@ export function useInfiniteThreads(
     sortOrder: "desc",
     select: ["thread_id", "updated_at", "values", "metadata"],
   },
-  { enabled = true }: { enabled?: boolean } = {},
+  {
+    enabled = true,
+    watchExecution = false,
+  }: { enabled?: boolean; watchExecution?: boolean } = {},
 ) {
   const apiClient = getAPIClient();
   return useInfiniteQuery<
@@ -4452,7 +4434,20 @@ export function useInfiniteThreads(
     getNextPageParam: (lastPage, allPages) =>
       getInfiniteThreadsNextPageParam(lastPage, allPages),
     select: selectInfiniteThreads,
-    refetchOnWindowFocus: false,
+    // The workspace sidebar outlives the stream when the user opens another
+    // chat. Refresh its shared list, not one runs endpoint per sidebar row.
+    refetchInterval: (query) =>
+      watchExecution &&
+      query.state.data?.pages.some((page) =>
+        page.threads.some(
+          ({ execution_status }) =>
+            execution_status === "running" || execution_status === "queued",
+        ),
+      )
+        ? THREAD_SEARCH_REFETCH_INTERVAL_MS
+        : false,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: watchExecution,
     enabled,
   });
 }

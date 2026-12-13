@@ -117,7 +117,11 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
     @staticmethod
     def _model_request(request: ModelRequest) -> ModelRequest:
         messages = [tool_result_for_model(message) if isinstance(message, ToolMessage) else message for message in request.messages]
-        if all(projected is original for projected, original in zip(messages, request.messages, strict=True)):
+        messages_changed = any(projected is not original for projected, original in zip(messages, request.messages, strict=True))
+        # With tools bound, add the contract from the first call: a system prompt
+        # that changes after the first tool result invalidates provider prefix
+        # caches and the signatures of earlier Anthropic thinking blocks.
+        if not messages_changed and not request.tools:
             return request
         system = request.system_message
         if system is None:
@@ -125,6 +129,8 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         elif not system.additional_kwargs.get(_TOOL_RESULT_CONTRACT_KEY):
             content = system.content + "\n\n" + _TOOL_RESULT_CONTRACT if isinstance(system.content, str) else [*system.content, {"type": "text", "text": _TOOL_RESULT_CONTRACT}]
             system = system.model_copy(update={"content": content, "additional_kwargs": {**system.additional_kwargs, _TOOL_RESULT_CONTRACT_KEY: True}})
+        elif not messages_changed:
+            return request
         return request.override(messages=messages, system_message=system)
 
     @override
@@ -418,6 +424,7 @@ def _build_runtime_middlewares(
     authorization_infrastructure_tools: Iterable[object] = (),
     available_skills: set[str] | None = None,
     owns_agent_skill_projection: bool = True,
+    isolate_skill_files: bool = False,
     skill_authorization=None,
     user_id: str | None = None,
     skill_storage: SkillStorage | None = None,
@@ -470,6 +477,8 @@ def _build_runtime_middlewares(
             available_skills=available_skills,
             owns_agent_skill_projection=owns_agent_skill_projection,
             skill_storage=skill_storage,
+            isolate_skill_files=isolate_skill_files,
+            app_config=app_config,
         )
     )
 
@@ -652,6 +661,7 @@ def build_subagent_runtime_middlewares(
     mcp_routing_middleware: AgentMiddleware | None = None,
     agent_name: str | None = None,
     available_skills: set[str] | None = None,
+    isolate_skill_files: bool = False,
     user_id: str | None = None,
     authorization_provider=None,
     skill_authorization=None,
@@ -689,6 +699,8 @@ def build_subagent_runtime_middlewares(
         authorization_provider=authorization_provider,
         authorization_infrastructure_tools=((deferred_setup.tool_search_tool,) if authorization_provider is not None and deferred_setup is not None and deferred_setup.tool_search_tool is not None else ()),
         owns_agent_skill_projection=False,
+        available_skills=available_skills if isolate_skill_files else None,
+        isolate_skill_files=isolate_skill_files,
         skill_authorization=skill_authorization,
         user_id=user_id,
         skill_storage=skill_storage,
@@ -895,7 +907,7 @@ def build_subagent_runtime_middlewares(
     # checkpoints are never written.
     from deerflow.agents.middlewares.model_content_compatibility_middleware import ModelContentCompatibilityMiddleware
 
-    middlewares.append(ModelContentCompatibilityMiddleware(supports_vision=model_config.supports_vision if model_config is not None else True))
+    middlewares.append(ModelContentCompatibilityMiddleware(supports_vision=model_config.supports_vision if model_config is not None else None))
 
     # SubagentDateContextMiddleware (#4781) — inject framework-owned temporal
     # context before the first model call without registering the lead agent's

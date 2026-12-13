@@ -342,3 +342,19 @@ def test_excel_paths_and_sheet_names_are_bound_as_values(analysis, tmp_path):
         analysis["_load_excel"](con, str(path), table_map)
         assert table_map == {"owner's sales": "owner_s_sales"}
         assert con.execute("SELECT value FROM owner_s_sales").fetchall() == [(7,)]
+
+
+@pytest.mark.parametrize("name", ["sales.csv", "report[1].csv"])
+def test_a_hive_style_directory_does_not_override_csv_columns(analysis, tmp_path, name):
+    directory = tmp_path / "year=2025"
+    directory.mkdir()
+    source = directory / name
+    source.write_text("year,amount\n1999,5\n", encoding="utf-8")
+
+    table_map = {}
+    with duckdb.connect() as con:
+        analysis["_load_csv"](con, str(source), table_map)
+        table = next(iter(table_map.values()))
+        rows = con.execute(f'SELECT year, amount FROM "{table}"').fetchall()
+
+    assert rows == [(1999, 5)]

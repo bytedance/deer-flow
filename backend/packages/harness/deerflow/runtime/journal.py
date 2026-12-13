@@ -61,7 +61,7 @@ _LEGACY_SUMMARY_MESSAGE_NAME = "summary"
 # lease-loss close cannot hang forever on an uncooperative backend. This is a
 # bound on waiting, not proof the underlying I/O stopped.
 _WRITE_SETTLE_TIMEOUT_SECONDS = 5.0
-_PERSISTED_HIDDEN_HUMAN_INPUT_RESPONSE_SOURCES = frozenset({"ask_clarification", "sandbox_network"})
+_PERSISTED_HIDDEN_HUMAN_INPUT_RESPONSE_SOURCES = frozenset({"ask_clarification", "sandbox_network", "computer_takeover"})
 _MAX_RUN_SKILL_SNAPSHOTS = 64
 
 

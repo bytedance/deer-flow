@@ -38,6 +38,7 @@ from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
 from deerflow.runtime.context_keys import CHECKPOINT_AGENT_NAME_METADATA_KEY
 from deerflow.runtime.goal import build_goal_outcome, build_goal_state, write_thread_goal
 from deerflow.runtime.user_context import reset_current_user, set_current_user
+from deerflow.sandbox.exceptions import SandboxCapacityExceededError
 from deerflow.uploads.companions import companion_names, register_companion, resolve_companion
 from deerflow.utils.file_outline import extract_outline_for_file
 
@@ -347,6 +348,29 @@ class _RawStateAccessor:
         return await self.checkpointer.aput(write_config, checkpoint, metadata, new_versions)
 
 
+class _RecordingSandboxProvider:
+    """Stands in for the configured provider in thread deletion."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.calls: list[tuple[str, str | None]] = []
+        self.on_call = None
+
+    def delete_thread_storage(self, thread_id: str, *, user_id: str | None) -> None:
+        self.calls.append((thread_id, user_id))
+        if self.on_call is not None:
+            self.on_call()
+        if self.error is not None:
+            raise self.error
+
+
+@pytest.fixture(autouse=True)
+def sandbox_provider(monkeypatch):
+    provider = _RecordingSandboxProvider()
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_initialized_sandbox_provider", lambda: provider)
+    return provider
+
+
 @pytest.fixture(autouse=True)
 def _patch_checkpoint_state_builder(monkeypatch):
     def _builder(request, *, thread_id, assistant_id=None, checkpoint_id=None):
@@ -502,6 +526,81 @@ def test_delete_thread_route_cleans_thread_directory(tmp_path):
     assert not thread_dir.exists()
 
 
+def _delete_thread_route_setup(tmp_path):
+    paths = Paths(tmp_path)
+    owner = User(email="thread-owner@example.com", password_hash="x")
+    user_id = str(owner.id)
+    work_dir = paths.sandbox_work_dir("thread-route", user_id=user_id)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    (work_dir / "notes.txt").write_text("hello", encoding="utf-8")
+    app = make_authed_test_app(user_factory=lambda: owner, bind_current_user=True)
+    app.state.run_manager = _ThreadTestRunManager()
+    app.include_router(threads.router)
+    return paths, user_id, app
+
+
+def test_delete_thread_route_does_not_start_a_provider_without_retained_storage(tmp_path, monkeypatch):
+    paths, user_id, app = _delete_thread_route_setup(tmp_path)
+    start_provider = MagicMock(side_effect=FileNotFoundError("No sandbox config on disk"))
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_initialized_sandbox_provider", lambda: None)
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", start_provider)
+    with patch("app.gateway.routers.threads.get_paths", return_value=paths), TestClient(app) as client:
+        response = client.delete("/api/threads/thread-route")
+
+    assert response.status_code == 200, response.text
+    assert not paths.thread_dir("thread-route", user_id=user_id).exists()
+    start_provider.assert_not_called()
+
+
+@pytest.mark.parametrize("cold_start", [False, True])
+def test_delete_thread_route_deletes_sandbox_files_before_local_data(tmp_path, sandbox_provider, monkeypatch, cold_start):
+    paths, user_id, app = _delete_thread_route_setup(tmp_path)
+    thread_dir = paths.thread_dir("thread-route", user_id=user_id)
+    local_data_at_call: list[bool] = []
+    sandbox_provider.on_call = lambda: local_data_at_call.append(thread_dir.exists())
+    if cold_start:
+        from deerflow.config.app_config import AppConfig, peek_current_app_config
+
+        config = AppConfig.model_validate({"sandbox": {"use": "deerflow.community.opensandbox:OpenSandboxProvider", "thread_workspace": {"size": "2Gi"}}})
+        app.state.thread_workspace_config = config
+
+        def initialize_provider():
+            assert peek_current_app_config() is config
+            return sandbox_provider
+
+        monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_initialized_sandbox_provider", lambda: None)
+        monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", initialize_provider)
+
+    with patch("app.gateway.routers.threads.get_paths", return_value=paths):
+        with TestClient(app) as client:
+            response = client.delete("/api/threads/thread-route")
+
+    assert response.status_code == 200
+    assert sandbox_provider.calls == [("thread-route", user_id)]
+    assert local_data_at_call == [True]
+    assert not thread_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (RuntimeError("remote unreachable"), 500),
+        (SandboxCapacityExceededError(), 503),
+    ],
+)
+def test_delete_thread_route_keeps_the_thread_when_sandbox_files_remain(tmp_path, sandbox_provider, error, status):
+    paths, user_id, app = _delete_thread_route_setup(tmp_path)
+    sandbox_provider.error = error
+
+    with patch("app.gateway.routers.threads.get_paths", return_value=paths):
+        with TestClient(app) as client:
+            response = client.delete("/api/threads/thread-route")
+
+    assert response.status_code == status
+    # Nothing was deleted, so the user can retry.
+    assert (paths.sandbox_work_dir("thread-route", user_id=user_id) / "notes.txt").read_text(encoding="utf-8") == "hello"
+
+
 def test_delete_thread_route_closes_browser_session(tmp_path):
     """Deleting a thread tears down its live browser session so a later caller
     who reuses the id cannot inherit the retained page/cookies."""
@@ -524,6 +623,51 @@ def test_delete_thread_route_closes_browser_session(tmp_path):
 
     assert response.status_code == 200
     manager.close_session.assert_awaited_once_with("thread-browser")
+
+
+def test_delete_thread_route_closes_computer_sessions(tmp_path):
+    """Deleting a thread tears down its process-local Computer Use sessions across all incarnations."""
+    paths = Paths(tmp_path)
+    owner = User(email="computer-owner@example.com", password_hash="x")
+
+    app = make_authed_test_app(user_factory=lambda: owner, bind_current_user=True)
+    app.state.run_manager = _ThreadTestRunManager()
+    app.include_router(threads.router)
+
+    manager = SimpleNamespace(close_thread=AsyncMock(return_value=1))
+    with (
+        patch("app.gateway.routers.threads.get_paths", return_value=paths),
+        patch("deerflow.computer.get_computer_session_manager", return_value=manager),
+    ):
+        with TestClient(app) as client:
+            response = client.delete("/api/threads/thread-computer")
+
+    assert response.status_code == 200
+    manager.close_thread.assert_awaited_once_with(
+        user_id=str(owner.id),
+        thread_id="thread-computer",
+    )
+
+
+def test_delete_thread_route_isolates_failing_computer_cleanup(tmp_path):
+    """A failing Computer Use teardown stays best-effort and never turns thread deletion into 500."""
+    paths = Paths(tmp_path)
+
+    app = make_authed_test_app()
+    app.state.run_manager = _ThreadTestRunManager()
+    app.include_router(threads.router)
+
+    manager = SimpleNamespace(close_thread=AsyncMock(side_effect=RuntimeError("simulated computer teardown failure")))
+    with (
+        patch("app.gateway.routers.threads.get_paths", return_value=paths),
+        patch("deerflow.computer.get_computer_session_manager", return_value=manager),
+    ):
+        with TestClient(app) as client:
+            response = client.delete("/api/threads/thread-computer-fail")
+
+    assert response.status_code == 200
+    assert response.json() == {"success": True, "message": "Deleted local thread data for thread-computer-fail"}
+    manager.close_thread.assert_awaited_once()
 
 
 def test_delete_thread_route_closes_mcp_sessions(tmp_path):
@@ -6046,10 +6190,12 @@ def _unread_app(tmp_path, *, owner_check_passes: bool = True):
     return app, store, RunRepository(sf), str(user.id), engine
 
 
-def test_search_items_carry_unread_until_the_thread_is_read(tmp_path) -> None:
+def test_search_items_carry_unread_until_the_thread_is_read(tmp_path, monkeypatch) -> None:
     from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY
 
     app, store, runs, user_id, engine = _unread_app(tmp_path)
+    app.state.run_store = runs
+    monkeypatch.setattr(threads, "get_config", lambda: SimpleNamespace(sidebar_run_status=False))
 
     async def _seed():
         for thread_id, metadata in (("sched-thread", {DEERFLOW_ORIGIN_KEY: {"kind": "schedule"}}), ("chat-thread", {})):
@@ -6059,16 +6205,78 @@ def test_search_items_carry_unread_until_the_thread_is_read(tmp_path) -> None:
 
     asyncio.run(_seed())
     try:
-        with TestClient(app) as client:
+        with TestClient(app) as client, patch.object(runs, "latest_statuses", wraps=runs.latest_statuses) as lookup:
             items = {item["thread_id"]: item for item in client.post("/api/threads/search", json={"limit": 10}).json()}
             assert items["sched-thread"]["unread"] is True
             assert items["chat-thread"]["unread"] is False
+            assert items["chat-thread"]["execution_status"] is None
+            assert items["chat-thread"]["execution_created_at"] is None
+            opened = client.get("/api/threads/chat-thread")
+            assert opened.status_code == 200, opened.text
+            assert opened.json()["execution_status"] is None
+            assert opened.json()["execution_run_id"] is None
+            lookup.assert_not_awaited()
 
             read = client.post("/api/threads/sched-thread/read")
             assert read.status_code == 200, read.text
             assert read.json() == {"unread": False, "read_version": 1}
             items = {item["thread_id"]: item for item in client.post("/api/threads/search", json={"limit": 10}).json()}
             assert items["sched-thread"]["unread"] is False
+    finally:
+        asyncio.run(engine.dispose())
+
+
+@pytest.mark.parametrize("storage", ["sqlite", "memory"])
+def test_search_projects_latest_owned_execution_status(tmp_path, monkeypatch, storage):
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    monkeypatch.setattr(threads, "get_config", lambda: SimpleNamespace(sidebar_run_status=True))
+    app, thread_store, runs, user_id, engine = _unread_app(tmp_path)
+    runs = MemoryRunStore() if storage == "memory" else runs
+    app.state.run_store = runs
+    statuses = {"pending": "queued", "running": "running", "error": "failed", "timeout": "failed", "interrupted": "stopped", "success": "completed", "waiting_for_input": "waiting"}
+
+    async def seed():
+        for tid in [*statuses, "question", "answered", "empty", "private", "capped"]:
+            await thread_store.aput(THREADS_NS, tid, {"thread_id": tid, "status": "idle", "metadata": {}})
+        for raw in statuses:
+            await runs.put(f"run-{raw}", thread_id=raw, user_id=user_id, status=raw)
+        await runs.put("asked", thread_id="question", user_id=user_id, status="success", metadata={"deerflow_pending_input_run": "asked"})
+        await runs.put("answer", thread_id="answered", user_id=user_id, status="success", metadata={"deerflow_pending_input_run": "stale"}, created_at="2026-10-06T01:02:03+00:00")
+        await runs.put("cap", thread_id="capped", user_id=user_id, status="success", stop_reason="token_capped")
+        # A later internal operation or foreign run must never become the badge.
+        await runs.put("op", thread_id="success", user_id=user_id, status="error", operation_kind="checkpoint_write")
+        await runs.put("foreign", thread_id="private", user_id="other", status="running")
+        await runs.put("foreign-2", thread_id="success", user_id="other", status="error")
+
+    try:
+        asyncio.run(seed())
+        with TestClient(app) as client:
+            result = client.post("/api/threads/search", json={})
+            assert result.status_code == 200, result.text
+            assert {row["thread_id"]: row.get("execution_status") for row in result.json()} == {
+                **statuses,
+                "empty": None,
+                "private": None,
+                "question": "waiting",
+                "answered": "completed",
+                "capped": "stopped",
+            }
+            # A new run deterministically supersedes the question on this thread.
+            asyncio.run(runs.put("new-turn", thread_id="question", user_id=user_id, status="running"))
+            items = {row["thread_id"]: row for row in client.post("/api/threads/search", json={}).json()}
+            assert items["question"]["execution_status"] == "running"
+            # Comparison with schedule configuration uses the admitted run,
+            # not a thread update, a foreign run, or an internal write.
+            assert items["answered"].get("execution_created_at") == "2026-10-06T01:02:03Z"
+            assert items["empty"]["execution_created_at"] is None
+            assert items["private"]["execution_created_at"] is None
+            for thread_id in ("answered", "private"):
+                opened = client.get(f"/api/threads/{thread_id}")
+                assert opened.status_code == 200, opened.text
+                for field in ("execution_status", "execution_created_at"):
+                    assert opened.json()[field] == items[thread_id][field]
+                assert opened.json()["execution_run_id"] == ("answer" if thread_id == "answered" else None)
     finally:
         asyncio.run(engine.dispose())
 

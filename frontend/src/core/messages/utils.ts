@@ -1,5 +1,6 @@
 import type { AIMessage, Message } from "@langchain/langgraph-sdk";
 
+import { getToolCalls, readToolCallList } from "@/core/messages/tool-calls";
 import {
   parseScheduleToolResult,
   SCHEDULE_TASK_TOOL_NAME,
@@ -675,6 +676,54 @@ export function getAssistantTurnCopyData(
   return copyData;
 }
 
+function promptBlockText(block: string | { type?: string; text?: unknown }) {
+  if (typeof block === "string") return block;
+  if (
+    block.type == null ||
+    block.type === "text" ||
+    block.type === "input_text"
+  ) {
+    return typeof block.text === "string" ? block.text : "";
+  }
+  return "";
+}
+
+export function getMessageEditText(message: Message): string {
+  const displayText = modelControlDisplayText(message);
+  if (displayText !== null) return displayText;
+
+  const content = message.content;
+  const original = message.additional_kwargs?.original_user_content;
+  if (!Array.isArray(content)) {
+    return typeof original === "string" ? original : (content ?? "");
+  }
+
+  // Mirror the Gateway for checkpoint copies that still carry upload metadata.
+  // Journal history already contains the restored blocks and has no marker.
+  const preamble = /^<(current_uploads|uploaded_files)>[\s\S]*?<\/\1>\s*/;
+  const first = content[0] === undefined ? "" : promptBlockText(content[0]);
+  const prompt = content.map(promptBlockText).filter(Boolean).join("\n");
+  if (typeof original !== "string") return prompt;
+
+  const allText = (blocks: typeof content) =>
+    blocks
+      .map((block) =>
+        typeof block === "string"
+          ? block
+          : "text" in block
+            ? block.text
+            : undefined,
+      )
+      .filter((text): text is string => typeof text === "string" && text !== "")
+      .join("\n");
+  if (preamble.exec(first)?.[0] === first && first !== "") {
+    const remaining = content.slice(1);
+    const caption = remaining.map(promptBlockText).filter(Boolean).join("\n");
+    if (original === caption || original === allText(remaining)) return caption;
+  }
+  return original === allText(content) ? prompt : original;
+}
+
 export function getMessageCopyData(message: Message) {
   const content = extractContentFromMessage(message);
   if (message.type === "human") {
@@ -1055,15 +1104,17 @@ export function hasReasoning(message: Message) {
 }
 
 export function hasToolCalls(message: Message) {
+  // Only a confirmed empty list lets narration end a turn. Steps may hide
+  // malformed calls, but that does not make the message a final answer.
   return (
-    message.type === "ai" && message.tool_calls && message.tool_calls.length > 0
+    message.type === "ai" && readToolCallList(message.tool_calls)?.length !== 0
   );
 }
 
 export function hasPresentFiles(message: Message) {
   return (
     message.type === "ai" &&
-    message.tool_calls?.some((toolCall) => toolCall.name === "present_files")
+    getToolCalls(message).some((toolCall) => toolCall.name === "present_files")
   );
 }
 
@@ -1107,7 +1158,7 @@ export function extractPresentFilesFromMessage(
     return [];
   }
   const files: string[] = [];
-  for (const toolCall of message.tool_calls ?? []) {
+  for (const toolCall of getToolCalls(message)) {
     if (
       toolCall.name !== "present_files" ||
       isRejectedToolCall(toolCall.id, results)
@@ -1151,7 +1202,7 @@ function isRejectedToolCall(
 }
 
 export function hasSubagent(message: AIMessage) {
-  for (const toolCall of message.tool_calls ?? []) {
+  for (const toolCall of getToolCalls(message)) {
     if (toolCall.name === "task") {
       return true;
     }

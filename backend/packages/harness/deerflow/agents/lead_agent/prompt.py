@@ -21,6 +21,7 @@ from deerflow.config.subagents_config import (
     effective_total_subagents_per_run,
 )
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
+from deerflow.skills.describe import format_skills_readonly_guidance
 from deerflow.skills.storage import get_or_new_skill_storage, get_or_new_user_skill_storage
 from deerflow.skills.types import Skill, SkillCategory
 from deerflow.subagents import get_available_subagent_names
@@ -49,6 +50,15 @@ _enabled_skills_by_config_cache: "OrderedDict[tuple[int, str], tuple[object, lis
 _enabled_skills_refresh_active = False
 _enabled_skills_refresh_version = 0
 _enabled_skills_refresh_event = threading.Event()
+
+
+@dataclass(eq=False)
+class _EnabledSkillsLoad:
+    pending: int = 0
+
+
+# A record's identity is the user's current generation while loads are in flight.
+_enabled_skills_in_flight: dict[str, _EnabledSkillsLoad] = {}
 
 
 @dataclass
@@ -119,14 +129,16 @@ class SkillCacheResetPublishError(RuntimeError):
     """
 
 
-def publish_skills_cache_reset(*, user_id: str | None = None) -> str | None:
+def publish_skills_cache_reset(*, user_id: str | None = None, local_cache_invalidated: bool = True) -> str | None:
     """Publish a skills cache reset to every Gateway process sharing the config directory.
 
-    Call after the skill change is durable on disk and this process has
-    refreshed its own caches: peers retire their prompt-layer caches on their
-    next lookup (within one poll interval), while this process remembers the
-    generation so it does not retire the caches it just rebuilt. ``user_id``
-    scopes the reset to one user's custom-skill entries, mirroring
+    Call after the skill change is durable on disk. Peers retire their caches
+    on the next lookup after the poll interval. By default the publisher
+    ignores its own reset because it has already refreshed its caches. Pass
+    ``local_cache_invalidated=False`` if that refresh failed so the publisher
+    also applies the reset on its next poll.
+
+    ``user_id`` scopes the reset to one user's custom-skill entries, mirroring
     :func:`invalidate_user_skill_cache`; omit it for public-skill and
     whole-catalog changes.
 
@@ -152,7 +164,8 @@ def publish_skills_cache_reset(*, user_id: str | None = None) -> str | None:
         generation = SKILLS_CACHE_RESET_MARKER.publish(config_path, user_id=user_id)
     except (OSError, ValueError) as exc:
         raise SkillCacheResetPublishError(f"Could not publish the shared skills cache reset marker ({type(exc).__name__})") from exc
-    _skills_cache_reset_tracker.note_own_publication(generation)
+    if local_cache_invalidated:
+        _skills_cache_reset_tracker.note_own_publication(generation)
     return generation
 
 
@@ -307,7 +320,8 @@ def get_enabled_skills_for_config(
         return _get_enabled_skills()
 
     _check_shared_skills_cache_reset()
-    cache_key = (id(app_config), user_id or "default")
+    cache_scope = user_id or "default"
+    cache_key = (id(app_config), cache_scope)
     with _enabled_skills_lock:
         cached = _enabled_skills_by_config_cache.get(cache_key)
         if cached is not None:
@@ -318,19 +332,26 @@ def get_enabled_skills_for_config(
                 _enabled_skills_by_config_cache.move_to_end(cache_key)
                 return list(cached_skills)
         load_version = _enabled_skills_refresh_version
+        load = _enabled_skills_in_flight.setdefault(cache_scope, _EnabledSkillsLoad())
+        load.pending += 1
 
-    if user_id:
-        skills = list(get_or_new_user_skill_storage(user_id, app_config=app_config).load_skills(enabled_only=True))
-    else:
-        skills = list(get_or_new_skill_storage(app_config=app_config).load_skills(enabled_only=True))
-    with _enabled_skills_lock:
-        if _enabled_skills_refresh_version == load_version:
-            _enabled_skills_by_config_cache[cache_key] = (app_config, skills)
-            # Evict the least-recently-used entries when we exceed the cap.
-            # The cap is intentionally small (256) so a long-running process
-            # cannot leak one entry per distinct (config, user) pair seen.
-            while len(_enabled_skills_by_config_cache) > _ENABLED_SKILLS_BY_CONFIG_CACHE_MAXSIZE:
-                _enabled_skills_by_config_cache.popitem(last=False)
+    skills = None
+    try:
+        if user_id:
+            skills = list(get_or_new_user_skill_storage(user_id, app_config=app_config).load_skills(enabled_only=True))
+        else:
+            skills = list(get_or_new_skill_storage(app_config=app_config).load_skills(enabled_only=True))
+    finally:
+        with _enabled_skills_lock:
+            load.pending -= 1
+            if _enabled_skills_in_flight.get(cache_scope) is load:
+                if load.pending == 0:
+                    del _enabled_skills_in_flight[cache_scope]
+                if skills is not None and _enabled_skills_refresh_version == load_version:
+                    _enabled_skills_by_config_cache[cache_key] = (app_config, skills)
+                    # Evict the least-recently-used entries when we exceed the cap.
+                    while len(_enabled_skills_by_config_cache) > _ENABLED_SKILLS_BY_CONFIG_CACHE_MAXSIZE:
+                        _enabled_skills_by_config_cache.popitem(last=False)
     return list(skills)
 
 
@@ -369,12 +390,13 @@ async def refresh_skills_system_prompt_cache_async() -> None:
 def invalidate_user_skill_cache(user_id: str) -> None:
     """Invalidate the skill cache for a specific user only.
 
-    Removes all entries in ``_enabled_skills_by_config_cache`` that
-    match the given ``user_id``, without affecting other users' caches.
+    Removes all catalog entries for the given ``user_id`` and prevents
+    in-flight loads for that user from refilling them.
     The prompt-section LRU cache is also cleared so stale skill
     signatures are not served on the next prompt construction.
     """
     with _enabled_skills_lock:
+        _enabled_skills_in_flight.pop(user_id, None)
         keys_to_remove = [key for key in _enabled_skills_by_config_cache if key[1] == user_id]
         for key in keys_to_remove:
             _enabled_skills_by_config_cache.pop(key, None)
@@ -597,6 +619,9 @@ count and never emulate it by repeatedly calling `task`.
 - Keep simultaneously runnable items independent. Declare prerequisite item keys
   in `depends_on` and name the result paths needed by dependent items.
 - Give every item a stable unique key; retries reuse that key as idempotency identity.
+- When items differ only by a number (chunk files 1..M), pass `item_template`
+  with `{n}` and `count` instead of listing every item in `items`. Its prompt
+  stays self-contained and short, and its items have no `depends_on`.
 - Set total, live-window, and running concurrency separately. A high total never
   implies that all items become live or run at once.
 - Use `batch_status` for compact progress and `cancel_batch` for cancellation.
@@ -910,6 +935,7 @@ You have access to skills that provide optimized workflows for specific tasks. E
 **Allowed tools:** A skill's `allowed-tools` frontmatter is compatibility metadata carried for other agent frameworks. It never restricts or grants tools here; your tools are controlled by DeerFlow's Agent configuration and authorization.
 
 **Skills are located at:** {container_base_path}
+{format_skills_readonly_guidance(container_base_path)}
 {skill_evolution_section}
 {skills_list}
 {disabled_section}
@@ -1031,19 +1057,9 @@ Rules:
 """
 
 
-def _build_acp_section(*, app_config: AppConfig | None = None, bash_available: bool = True) -> str:
+def _build_acp_section(*, app_config: AppConfig, bash_available: bool = True) -> str:
     """Build the ACP agent prompt section, only if ACP agents are configured."""
-    if app_config is None:
-        try:
-            from deerflow.config.acp_config import get_acp_agents
-
-            agents = get_acp_agents()
-        except Exception:
-            return ""
-    else:
-        agents = getattr(app_config, "acp_agents", {}) or {}
-
-    if not agents:
+    if not getattr(app_config, "acp_agents", None):
         return ""
 
     return (
@@ -1209,7 +1225,13 @@ def apply_prompt_template(
     # Get deferred tools section (tool_search)
     deferred_tools_section = get_deferred_tools_prompt_section(deferred_names=deferred_names)
 
-    # Build ACP agent section only if ACP agents are configured
+    memory_tool_section = _build_memory_tool_section(app_config=app_config, memory_enabled=memory_enabled)
+
+    if app_config is None:
+        from deerflow.config import get_app_config
+
+        app_config = get_app_config()
+
     acp_section = _build_acp_section(app_config=app_config, bash_available=bash_available)
     custom_mounts_section = _build_custom_mounts_section(app_config=app_config)
     acp_and_mounts_section = "\n".join(section for section in (acp_section, custom_mounts_section) if section)
@@ -1221,8 +1243,6 @@ def apply_prompt_template(
         if skill_names is not None
         else "- Skill First: Always load the relevant skill before starting **complex** tasks.\n"
     )
-
-    memory_tool_section = _build_memory_tool_section(app_config=app_config, memory_enabled=memory_enabled)
 
     # Script guidance only helps when a tool can run the script. Without `bash` (the default
     # LocalSandboxProvider has host bash off) models wrote helper scripts nothing could run.
@@ -1255,9 +1275,5 @@ def apply_prompt_template(
         acp_section=acp_and_mounts_section,
         workspace_scripts_guidance=workspace_scripts_guidance,
     )
-    if app_config is None:
-        from deerflow.config import get_app_config
-
-        app_config = get_app_config()
     overlay = getattr(app_config, "lead_prompt_overlay", None)
     return overlay.apply(rendered_prompt) if overlay is not None else rendered_prompt

@@ -86,6 +86,12 @@ internal retry loops so middleware retries pass through request admission again.
 Middleware retries also cover HTTP 529 overload responses.
 A warning identifies `retry_max_attempts` values overridden by admission.
 
+In `make setup`, **Google Gemini** uses the native Gemini SDK. Press Enter at
+the model prompt to use `gemini-3.8-flash` or enter a different Gemini model ID.
+The generated model profile uses `api_key: $GEMINI_API_KEY`. For Gemini 3.8
+Flash, DeerFlow omits sampling parameters and candidate count, and echoes
+Gemini's call ID with each tool result.
+
 For Google's official Gemini OpenAI-compatible endpoint, use the
 [Gemini reasoning profile](../../backend/docs/CONFIGURATION.md#gemini-via-googles-openai-compatible-endpoint).
 
@@ -219,6 +225,9 @@ fences, including unclosed fences, in complete and streamed replies.
    Optional per-model pricing must use one currency across all priced models.
    DeerFlow disables Console cost estimates when currencies are mixed rather
    than presenting an invalid aggregate.
+   When a provider reports a dated snapshot ID such as `gpt-4o-2024-08-06`,
+   Console prices it at the configured `gpt-4o` entry unless that snapshot has
+   its own pricing.
    For older runs without a per-model usage breakdown, Console attributes the
    recorded total and input token counts to the run's model.
 
@@ -385,6 +394,8 @@ fences, including unclosed fences, in complete and streamed replies.
    `deerflow.models.claude_provider:ClaudeChatModel`, DeerFlow preserves thinking
    and redacted-thinking history without placing cache breakpoints directly on
    those blocks. Extended-thinking tool follow-ups can keep using prompt caching.
+   The setup wizard's Anthropic preset, the Anthropic example in `config.example.yaml`,
+   and managed Anthropic models use this class, so a standard API key gets those cache marks.
 
    CLI-backed provider examples:
 

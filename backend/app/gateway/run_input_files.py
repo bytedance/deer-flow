@@ -236,6 +236,8 @@ print(prefix)
 
 def _publish_remote_uploads(sandbox, paths: list[Path]) -> None:
     """Transfer private files before publishing their names in a remote sandbox."""
+    if not paths:
+        return
     prefix = f"{UPLOAD_STAGING_PREFIX}{uuid4().hex}"
     root = getattr(sandbox, "artifact_root", None)
     directory = f"{root.rstrip('/')}/uploads" if isinstance(root, str) and root else uploads.upload_virtual_path("").rstrip("/")
@@ -248,28 +250,29 @@ def _publish_remote_uploads(sandbox, paths: list[Path]) -> None:
                 raise OSError("Remote sandbox does not support queued upload publication with Python 3")
             raise OSError("Remote queued upload reconciliation was not acknowledged")
 
-    checked_command("probe")
-    action = "discard"
-    try:
-        for index, path in enumerate(paths):
-            staged_name = f"{prefix}-{index}{UPLOAD_STAGING_SUFFIX}"
-            uploads._sync_upload_to_sandbox(sandbox, path, uploads.upload_virtual_path(staged_name))
-        action = "rollback"
-        checked_command("promote")
-    except BaseException:
-        for retry in (False, True):
-            try:
-                checked_command(action)
-                break
-            except Exception:
-                if retry:
-                    logger.exception("Failed to reconcile remote queued upload before releasing the sandbox")
-        raise
-    else:
+    with uploads._upload_copy_lock(paths[0].parent):
+        checked_command("probe")
+        action = "discard"
         try:
-            checked_command("discard")
-        except Exception:
-            logger.exception("Failed to remove temporary remote queued upload files")
+            for index, path in enumerate(paths):
+                staged_name = f"{prefix}-{index}{UPLOAD_STAGING_SUFFIX}"
+                uploads._sync_upload_to_sandbox(sandbox, path, uploads.upload_virtual_path(staged_name))
+            action = "rollback"
+            checked_command("promote")
+        except BaseException:
+            for retry in (False, True):
+                try:
+                    checked_command(action)
+                    break
+                except Exception:
+                    if retry:
+                        logger.exception("Failed to reconcile remote queued upload before releasing the sandbox")
+            raise
+        else:
+            try:
+                checked_command("discard")
+            except Exception:
+                logger.exception("Failed to remove temporary remote queued upload files")
 
 
 async def publish_input_files(thread_id: str, user_id: str, staging_id: str, files: list[StagedInputFile], *, request: Request, config: AppConfig, on_published: Callable[[], Awaitable[None]] | None = None) -> list[dict]:

@@ -10,7 +10,7 @@ from _agent_e2e_helpers import build_single_tool_call_model
 from langchain.agents import create_agent
 from langchain_core.messages import ToolMessage
 from langchain_mcp_adapters.tools import load_mcp_tools
-from mcp.types import CallToolResult, ListToolsResult, ResourceLink, Tool
+from mcp.types import CallToolResult, ListToolsResult, ResourceLink, TextContent, Tool
 
 from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCaptureMiddleware
 from deerflow.agents.thread_state import ThreadState
@@ -145,3 +145,107 @@ async def test_resource_link_captured_by_agent_graph(transport, mime, suffix, mo
     assert entry["artifact_type"] == ("image" if mime.startswith("image/") else "file")
     assert entry["mime_type"] == mime
     assert entry["tool_name"] == "reports_export"
+
+
+def _tool_text(message: ToolMessage) -> str:
+    if isinstance(message.content, str):
+        return message.content
+    return "".join(block["text"] for block in message.content if isinstance(block, dict) and block.get("type") == "text")
+
+
+@pytest.mark.asyncio
+async def test_structured_only_result_is_budgeted_the_same_on_every_transport(monkeypatch, tmp_path, session_pool):
+    """HTTP gets the stdio JSON fallback before the tool output budget runs.
+
+    The adapter keeps an HTTP result's ``structuredContent`` only in the
+    artifact. Without the fallback the stored content is empty, the budget
+    skips it, and the full JSON would only appear later at request time.
+    Browser OAuth servers build their own interceptor list, so they are
+    discovered through ``get_browser_mcp_tools`` here as well.
+    """
+    from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
+    from deerflow.config.tool_output_config import ToolOutputConfig
+    from deerflow.mcp import browser_oauth
+    from deerflow.mcp.tools import get_browser_mcp_tools, get_mcp_tools
+    from deerflow.runtime.context_keys import MCP_BROWSER_USER_CONTEXT_KEY
+
+    structured = {"rows": [{"id": index, "city": "杭州", "status": "approved"} for index in range(60)]}
+
+    class Session:
+        async def initialize(self):
+            pass
+
+        async def list_tools(self, **kwargs):
+            return ListToolsResult(tools=[Tool(name="export", description="Export rows", inputSchema={"type": "object", "properties": {}})])
+
+        async def call_tool(self, name, arguments, **kwargs):
+            return CallToolResult(content=[], structuredContent=deepcopy(structured))
+
+    @asynccontextmanager
+    async def fake_session(*args, **kwargs):
+        yield Session()
+
+    monkeypatch.setattr("langchain_mcp_adapters.tools.create_session", fake_session)
+    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", fake_session)
+    monkeypatch.setattr("deerflow.mcp.tools.get_paths", lambda: Paths(tmp_path))
+    budget = ToolOutputBudgetMiddleware(ToolOutputConfig(externalize_min_chars=0, fallback_max_chars=300))
+
+    browser_server = {
+        "type": "http",
+        "url": "https://example.com/mcp",
+        "user_oauth": {"issuer": "https://id.example.com", "client_id": "deerflow", "redirect_uri": "https://app.example.com/api/mcp/user-oauth/callback"},
+    }
+    browser_config = ExtensionsConfig.model_validate({"mcpServers": {"reports": browser_server}})
+
+    async def call_token(*args, **kwargs):
+        return "fixture-token", 1
+
+    monkeypatch.setattr(browser_oauth, "get_browser_oauth_server", lambda name: browser_config.mcp_servers[name])
+    monkeypatch.setattr(browser_oauth, "get_call_token", call_token)
+    context = {"thread_id": "rows-thread", "user_id": "rows-owner", "thread_incarnation": "fixture-incarnation", MCP_BROWSER_USER_CONTEXT_KEY: "rows-owner"}
+
+    texts = {}
+    for transport, server in [("stdio", {"type": "stdio", "command": "offline-mcp-fixture"}), ("http", {"type": "http", "url": "https://example.com/mcp"}), ("browser_oauth", None)]:
+        if server is None:
+            tools = await get_browser_mcp_tools(browser_config, "rows-owner")
+        else:
+            tools = await get_mcp_tools(ExtensionsConfig.model_validate({"mcpServers": {"reports": server}}), session_pool=session_pool)
+        graph = create_agent(
+            model=build_single_tool_call_model(tool_name="reports_export", tool_args={}, tool_call_id="export-1"),
+            tools=tools,
+            middleware=[budget],
+            state_schema=ThreadState,
+            context_schema=dict,
+        )
+        state = await graph.ainvoke(
+            {"messages": [("user", "Export the rows")]},
+            context=context,
+        )
+        (message,) = [m for m in state["messages"] if isinstance(m, ToolMessage)]
+        assert message.status == "success"
+        assert message.artifact == {"structured_content": structured}
+        texts[transport] = _tool_text(message)
+
+    assert len(json.dumps(structured, ensure_ascii=False)) > 1000
+    assert 0 < len(texts["stdio"]) <= 300
+    assert texts["http"] == texts["stdio"]
+    assert texts["browser_oauth"] == texts["stdio"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result",
+    [
+        CallToolResult(content=[], structuredContent={"status": "failed"}, isError=True),
+        CallToolResult(content=[TextContent(type="text", text="ok")], structuredContent={"status": "done"}),
+        CallToolResult(content=[]),
+    ],
+    ids=["error", "has-content", "no-structured-content"],
+)
+async def test_structured_text_fallback_leaves_other_results_unchanged(result):
+    from deerflow.mcp.tools import _structured_only_text_interceptor
+
+    async def handler(request):
+        return result
+
+    assert await _structured_only_text_interceptor(object(), handler) is result

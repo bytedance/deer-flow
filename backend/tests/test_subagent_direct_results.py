@@ -80,6 +80,11 @@ def load_tool_extension(monkeypatch, tools):
 async def test_subagent_returns_terminal_output(executor_module, monkeypatch, source, preamble, outputs, direct, expected):
     executed = []
 
+    def unexpected_sandbox():
+        pytest.fail("A report tool should not load the sandbox provider")
+
+    monkeypatch.setattr("deerflow.sandbox.middleware.get_sandbox_provider", unexpected_sandbox)
+
     def make_tool(index):
         def report() -> str | list:
             """Return one deterministic report."""

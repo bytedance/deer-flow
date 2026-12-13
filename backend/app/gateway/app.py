@@ -17,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.gateway.auth_disabled import AUTH_SOURCE_INTERNAL, AUTH_SOURCE_PAT, warn_if_auth_disabled_enabled
 from app.gateway.auth_middleware import AuthMiddleware
 from app.gateway.browser_capability import ensure_browser_runtime_available
+from app.gateway.computer_capability import warn_if_computer_use_unavailable, warn_raw_cua_driver_mcp
 from app.gateway.config import get_gateway_config
 from app.gateway.csrf_middleware import CORS_EXPOSED_HEADERS, CSRFMiddleware, get_configured_cors_origins
 from app.gateway.deps import langgraph_runtime, multi_process_deployment
@@ -30,6 +31,7 @@ from app.gateway.routers import (
     capabilities,
     channel_connections,
     channels,
+    computer,
     console,
     coordination,
     features,
@@ -611,6 +613,17 @@ async def _start_scheduled_task_notification_delivery(app: FastAPI, startup_conf
     app.state.notification_delivery_worker = worker
 
 
+async def _close_computer_sessions() -> None:
+    try:
+        from deerflow.computer import get_computer_session_manager
+
+        closed = await get_computer_session_manager().close_all()
+        if closed:
+            logger.info("Closed %d computer session(s)", closed)
+    except Exception:
+        logger.exception("Failed to close computer sessions")
+
+
 @asynccontextmanager
 async def _runtime_with_mcp_pool_shutdown(app: FastAPI, startup_config: AppConfig) -> AsyncGenerator[None, None]:
     """Close MCP transports and initialized sandboxes after runtime shutdown."""
@@ -632,13 +645,23 @@ async def _runtime_with_mcp_pool_shutdown(app: FastAPI, startup_config: AppConfi
             try:
                 from deerflow.mcp.session_pool import get_session_pool
 
+                async def _close_mcp_sessions() -> None:
+                    try:
+                        await get_session_pool().close_all()
+                    except Exception:
+                        logger.error("Failed to close MCP sessions", exc_info=True)
+
                 await asyncio.wait_for(
-                    get_session_pool().close_all(),
+                    asyncio.gather(
+                        _close_mcp_sessions(),
+                        _close_computer_sessions(),
+                        return_exceptions=True,
+                    ),
                     timeout=_SHUTDOWN_HOOK_TIMEOUT_SECONDS,
                 )
             except TimeoutError:
                 logger.warning(
-                    "MCP session pool shutdown exceeded %.1fs; proceeding with worker exit.",
+                    "MCP and computer session shutdown exceeded %.1fs; proceeding with worker exit.",
                     _SHUTDOWN_HOOK_TIMEOUT_SECONDS,
                 )
             except Exception:
@@ -698,6 +721,10 @@ async def _gateway_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         hitl_approval = getattr(startup_config, "hitl_approval", None)
         if getattr(hitl_approval, "enabled", False) is not True:
             logger.warning("hitl_approval is not enabled. Tool calls can execute without runtime human review. Set hitl_approval.enabled to true in config.yaml to enable tool approvals. See docs/guide/skills-and-tools.md.")
+        warn_if_computer_use_unavailable(startup_config)
+        extensions = getattr(startup_config, "extensions", None)
+        if extensions is not None:
+            warn_raw_cua_driver_mcp(extensions.get_enabled_mcp_servers(), source="config")
     except Exception as e:
         error_msg = f"Failed to load configuration during gateway startup: {e}"
         logger.exception(error_msg)
@@ -1423,6 +1450,9 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
 
     # Browser API is mounted at /api/threads/{thread_id}/browser
     app.include_router(browser.router)
+
+    # Computer Use API is mounted at /api/threads/{thread_id}/computer
+    app.include_router(computer.router)
 
     # Uploads API is mounted at /api/threads/{thread_id}/uploads
     app.include_router(uploads.router)
