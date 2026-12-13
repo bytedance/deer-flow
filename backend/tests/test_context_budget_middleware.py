@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
+from langchain_core.tools import StructuredTool
 
 from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
 
@@ -185,3 +186,76 @@ def test_exact_fit_keeps_active_turn_and_drops_older_history() -> None:
     assert seen[0].messages == [current]
     assert seen[0].system_message == system
     assert [m.model_dump() for m in request.messages] == original
+
+
+def _wide_tool(name: str, description_chars: int) -> StructuredTool:
+    def run(query: str) -> str:
+        return query
+
+    return StructuredTool.from_function(run, name=name, description="d" * description_chars)
+
+
+def test_bound_tool_schemas_count_against_the_budget() -> None:
+    # Providers count tool definitions with the prompt. A request whose messages
+    # fit but whose messages plus tool schemas do not must still be trimmed.
+    messages = _history()
+    tools = [_wide_tool(f"tool_{index}", 2000) for index in range(4)]
+    tool_tokens = count_tokens_approximately([], tools=tools)
+    message_tokens = count_tokens_approximately(messages)
+    budget = message_tokens + tool_tokens // 2
+    middleware = ContextBudgetMiddleware(max_input_tokens=budget + 1024, output_reserve_tokens=1024)
+    seen: list[list] = []
+
+    async def handler(request) -> AIMessage:
+        seen.append(list(request.messages))
+        return AIMessage(content="ok")
+
+    request = SimpleNamespace(messages=messages, system_message=None, model=None, tools=tools)
+    asyncio.run(middleware.awrap_model_call(request, handler))
+
+    assert len(seen[0]) < len(messages)
+    assert count_tokens_approximately(seen[0]) + tool_tokens <= budget
+    assert seen[0][-1].content == "latest question"
+
+
+def test_tool_schema_count_is_reused_for_the_same_bound_tools(monkeypatch) -> None:
+    from deerflow.agents.middlewares import context_budget_middleware as module
+
+    calls = 0
+    real = module.tool_schema_tokens
+
+    def counting(tools):
+        nonlocal calls
+        calls += 1
+        return real(tools)
+
+    monkeypatch.setattr(module, "tool_schema_tokens", counting)
+    tools = [_wide_tool("tool_a", 200), _wide_tool("tool_b", 200)]
+    middleware = ContextBudgetMiddleware(max_input_tokens=100_000, output_reserve_tokens=1024)
+
+    async def handler(request) -> AIMessage:
+        return AIMessage(content="ok")
+
+    for _ in range(3):
+        request = SimpleNamespace(messages=[HumanMessage(content="hi")], system_message=None, model=None, tools=list(tools))
+        asyncio.run(middleware.awrap_model_call(request, handler))
+    assert calls == 1
+
+    request = SimpleNamespace(messages=[HumanMessage(content="hi")], system_message=None, model=None, tools=[tools[0]])
+    asyncio.run(middleware.awrap_model_call(request, handler))
+    assert calls == 2
+
+
+def test_unserializable_tool_schema_does_not_fail_the_model_call() -> None:
+    messages = _history()
+    middleware = ContextBudgetMiddleware(max_input_tokens=100_000, output_reserve_tokens=1024)
+    seen: list[list] = []
+
+    async def handler(request) -> AIMessage:
+        seen.append(list(request.messages))
+        return AIMessage(content="ok")
+
+    request = SimpleNamespace(messages=messages, system_message=None, model=None, tools=[object()])
+    asyncio.run(middleware.awrap_model_call(request, handler))
+
+    assert seen[0] == messages

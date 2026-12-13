@@ -54,6 +54,28 @@ def overflow_target_tokens(exc: BaseException, detail: str, current_tokens: int,
     return max(1, int(current_tokens * _OVERFLOW_KEEP_RATIO))
 
 
+def system_prompt_tokens(request: Any) -> int:
+    """Approximate the static system prompt carried beside the request messages."""
+    system_message = getattr(request, "system_message", None)
+    return count_tokens_approximately([system_message]) if isinstance(system_message, SystemMessage) else 0
+
+
+def tool_schema_tokens(tools: Any) -> int:
+    """Approximate the bound tool schemas a provider counts against the window.
+
+    Tool definitions travel with every model call and providers count them with
+    the prompt, but they are not messages, so trimming history cannot shrink
+    them. Returns 0 when there are no tools or a schema cannot be serialized: a
+    budget estimate must never fail the model call it protects.
+    """
+    if not isinstance(tools, list) or not tools:
+        return 0
+    try:
+        return count_tokens_approximately([], tools=tools)
+    except Exception:
+        return 0
+
+
 def message_units(messages: list[Any]) -> list[list[Any]]:
     """Group an assistant tool-call message with the tool results answering it.
 
