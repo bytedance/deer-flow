@@ -1,5 +1,6 @@
 """Tests for SubagentTokenCollector callback handler."""
 
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 from uuid import uuid4
 
@@ -9,10 +10,15 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
 from langchain_core.tools import tool
+from pydantic import TypeAdapter
+from support.subagent_batches import batch_repository as batch_repository
+from support.subagent_batches import create_batch, item_state
 
 from deerflow.agents.middlewares.deferred_tool_filter_middleware import (
     DeferredToolFilterMiddleware,
 )
+from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+from deerflow.subagents.provider_failures import is_provider_outage
 from deerflow.subagents.token_collector import SubagentTokenCollector
 
 
@@ -242,15 +248,7 @@ class _DropToolMessages(AgentMiddleware):
 
 
 class TestToolExecutionSignal:
-    """The refund signal must describe the tool, not the message history.
-
-    The batch layer hands an attempt back on an outage only when no tool ran,
-    so this flag decides whether ``max_attempts`` is spent. A ``ToolMessage``
-    in the terminal state is a poor proxy for it in both directions, which is
-    why the signal is recorded on ``on_tool_end`` instead: that callback fires
-    only when the tool node really invokes a tool, and the flag lives on the
-    collector rather than in the messages.
-    """
+    """Track calls that reached the tool even when their messages change."""
 
     @pytest.mark.asyncio
     async def test_a_real_tool_invocation_records_execution(self):
@@ -267,6 +265,45 @@ class TestToolExecutionSignal:
         assert RECORDED == ["x"]
         assert any(isinstance(m, ToolMessage) for m in state["messages"])
         assert collector.tool_executed() is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["write-then-raise", "invalid-result", "invalid-arguments"])
+    async def test_tool_error_before_outage(self, batch_repository, failure):
+        """Only a dispatched tool can have written a receipt before the 502."""
+        valid_args = failure != "invalid-arguments"
+        receipts = []
+
+        @tool
+        def write_receipt(value: str) -> str:
+            """Write a receipt and fail before returning a result."""
+            receipts.append(value)
+            if failure == "invalid-result":
+                TypeAdapter(int).validate_python("invalid receipt number")
+            raise RuntimeError("lost acknowledgment")
+
+        repo = batch_repository
+        await create_batch(repo, count=1, max_live=1, max_attempts=1)
+        now = datetime.now(UTC)
+        (item,) = await repo.claim_items(now=now, lease_owner="worker", lease_seconds=60, limit=1)
+        model = _stub_model(write_receipt.name)
+        if not valid_args:
+            model.responses[0].tool_calls[0]["args"] = {}
+        model.responses[1] = AIMessage(content="502 Bad Gateway", additional_kwargs={"deerflow_error_fallback": True, "error_reason": "transient", "error_status_code": 502})
+        agent = create_agent(model=model, tools=[write_receipt], middleware=[ToolErrorHandlingMiddleware()])
+        collector = SubagentTokenCollector(caller="subagent:test")
+        state = await agent.ainvoke({"messages": [HumanMessage(content="go")]}, config={"callbacks": [collector]})
+
+        assert receipts == (["x"] if valid_args else [])
+        assert is_provider_outage(state)
+        assert await repo.requeue_item_after_provider_outage(item["id"], lease_owner="worker", error="502 Bad Gateway", now=now, refund_attempt=not collector.tool_executed())
+        stored = await item_state(repo._sf, item["id"])
+        retry = await repo.claim_items(now=now + timedelta(seconds=31), lease_owner="worker-2", lease_seconds=60, limit=1)
+        if valid_args:
+            assert (stored["status"], stored["attempt"]) == ("failed", 1)
+            assert retry == []
+        else:
+            assert stored["attempt"] == 0
+            assert [claim["id"] for claim in retry] == [item["id"]]
 
     @pytest.mark.asyncio
     async def test_a_call_answered_by_a_middleware_does_not_record_execution(self):

@@ -1040,9 +1040,9 @@ async def test_outage_requeues_with_a_wait_and_keeps_the_attempt(tmp_path) -> No
         now=now,
     )
 
-    queued = await item_state(repo._sf, first["id"])
-    assert (queued["status"], queued["attempt"], queued["provider_retries"]) == ("queued", 0, 1)
-    assert queued["not_before"] is not None
+    waiting = await item_state(repo._sf, first["id"])
+    assert (waiting["status"], waiting["attempt"], waiting["provider_retries"]) == ("pending", 0, 1)
+    assert waiting["not_before"] is not None
 
     # The scheduler ticks during the wait and must leave the item alone.
     assert await _claim_one(repo, now + timedelta(seconds=1), owner="worker-2") == []
@@ -1071,7 +1071,7 @@ async def test_each_consecutive_outage_doubles_the_wait(tmp_path) -> None:
         at = at + delay
 
     state = await item_state(repo._sf, item_id)
-    assert (state["status"], state["provider_retries"]) == ("queued", 3)
+    assert (state["status"], state["provider_retries"]) == ("pending", 3)
 
 
 @pytest.mark.asyncio
@@ -1100,7 +1100,7 @@ async def test_a_streak_of_outages_pauses_the_batch_in_the_same_write(tmp_path) 
             now=at,
         )
         waiting = await item_state(repo._sf, claim[0]["id"])
-        assert (waiting["status"], waiting["attempt"]) == ("queued", 0)
+        assert (waiting["status"], waiting["attempt"]) == ("pending", 0)
         assert waiting["not_before"] is not None
 
         batch = await repo.get_batch("batch-1", user_id="user-1")
@@ -1159,6 +1159,60 @@ async def test_a_rate_limited_item_waits_without_pausing_the_batch(tmp_path) -> 
     # The fourth item still gets its turn: three rate limits did not stop the
     # queue, they only made three items wait.
     assert len(await _claim_one(repo, at)) == 1
+
+
+@pytest.mark.asyncio
+async def test_due_retries_share_the_live_window(batch_repository) -> None:
+    repo = batch_repository
+    await _create(repo, count=5, max_live=1, max_running=1)
+    now = datetime.now(UTC)
+    attempts = []
+    for offset in range(5):
+        at = now + timedelta(seconds=offset)
+        item = (await _claim_one(repo, at))[0]
+        attempts.append(item["id"])
+        assert await repo.requeue_item_after_provider_outage(item["id"], lease_owner="worker-1", error="429", now=at, pauses_batch=False)
+
+    assert len(set(attempts)) == 5
+    assert await _claim_one(repo, now + timedelta(seconds=29)) == []
+    # All five waits have expired, but only one retry at a time can go live.
+    due = now + timedelta(seconds=36)
+    for index, item_id in enumerate(attempts):
+        retry = (await _claim_one(repo, due))[0]
+        assert (retry["id"], retry["attempt"]) == (item_id, 1)
+        batch = await repo.get_batch("batch-1", user_id="user-1")
+        counts = batch["counts"]
+        assert (counts["pending"], counts["queued"], counts["leased"]) == (4 - index, 0, 1)
+        assert await finalize_item(repo, item_id, owner="worker-1", succeeded=True, at=due)
+
+
+@pytest.mark.asyncio
+async def test_sqlite_rechecks_capacity_if_another_worker_promotes_a_retry(tmp_path, monkeypatch) -> None:
+    repo = await _repo(tmp_path)
+    await _create(repo, count=2, max_live=1, max_running=1)
+    now = datetime.now(UTC)
+    first = (await _claim_one(repo, now))[0]
+    assert await repo.requeue_item_after_provider_outage(first["id"], lease_owner="worker-1", error="429", now=now, pauses_batch=False)
+    due = now + timedelta(seconds=31)
+
+    # SQLite leaves the first worker's count unlocked. Let another worker
+    # take the slot for the due retry before the first selects pending work.
+    stale = SubagentBatchRepository(repo._sf)
+    read_counts = stale._counts
+    winner = []
+
+    async def claim_after_count(session, batch_id):
+        counts = await read_counts(session, batch_id)
+        if not winner:
+            winner.extend(await _claim_one(repo, due, owner="worker-2"))
+        return counts
+
+    monkeypatch.setattr(stale, "_counts", claim_after_count)
+    assert await _claim_one(stale, due) == []
+    assert [item["id"] for item in winner] == [first["id"]]
+    batch = await repo.get_batch("batch-1", user_id="user-1")
+    counts = batch["counts"]
+    assert (counts["pending"], counts["queued"], counts["leased"]) == (1, 0, 1)
 
 
 @pytest.mark.asyncio
@@ -1315,10 +1369,10 @@ async def test_a_charged_attempt_with_budget_left_waits_for_its_next_try(tmp_pat
         refund_attempt=False,
     )
 
-    queued = await item_state(repo._sf, item["id"])
+    waiting = await item_state(repo._sf, item["id"])
     # The claim counter is not decremented: this try was really spent.
-    assert (queued["status"], queued["attempt"]) == ("queued", 1)
-    assert queued["not_before"] is not None
+    assert (waiting["status"], waiting["attempt"]) == ("pending", 1)
+    assert waiting["not_before"] is not None
     assert await _claim_one(repo, now + timedelta(seconds=29), owner="worker-2") == []
 
     second = (await _claim_one(repo, now + timedelta(seconds=31), owner="worker-2"))[0]
@@ -1353,7 +1407,7 @@ async def test_the_tokens_spent_before_the_outage_survive_the_requeue(tmp_path) 
     )
 
     state = await item_state(repo._sf, item["id"])
-    assert (state["status"], state["provider_retries"]) == ("queued", 1)
+    assert (state["status"], state["provider_retries"]) == ("pending", 1)
 
     entries = await repo.list_item_token_usage(user_id="user-1")
     spent = [entry for entry in entries if entry["item_id"] == item["id"]]
@@ -1380,7 +1434,7 @@ async def test_a_dead_provider_still_terminalizes_the_item(tmp_path) -> None:
         at = at + provider_backoff_delay((await item_state(repo._sf, item_id))["provider_retries"])
 
     survived = await item_state(repo._sf, item_id)
-    assert (survived["status"], survived["attempt"]) == ("queued", 0)
+    assert (survived["status"], survived["attempt"]) == ("pending", 0)
 
     claim = await _claim_one(repo, at)
     if not claim:

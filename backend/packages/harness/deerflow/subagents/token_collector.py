@@ -4,13 +4,9 @@ Each subagent execution creates its own collector. After the subagent
 finishes, the collected records are transferred to the parent RunJournal
 via :meth:`RunJournal.record_external_llm_usage_records`.
 
-The same collector also records whether a tool actually executed, which the
-batch layer uses to decide whether an outage may hand the attempt back. That
-signal lives on a callback rather than on the terminal message stream on
-purpose: ``on_tool_end`` only fires when the tool node really invokes a tool —
-a middleware that answers a call itself (e.g. a deferred tool rejected before
-promotion) short-circuits without any tool callback — and a live flag cannot
-be erased by summarization compacting older messages out of the state.
+The batch refunds an outage only if no tool ran. Both successful and failed
+invocations may have side effects. Recording callbacks keeps that decision
+independent of middleware-generated messages and history compaction.
 """
 
 from __future__ import annotations
@@ -19,6 +15,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.tools import BaseTool
 
 
 class SubagentTokenCollector(BaseCallbackHandler):
@@ -95,10 +92,15 @@ class SubagentTokenCollector(BaseCallbackHandler):
         parent_run_id: Any = None,
         **kwargs: Any,
     ) -> None:
-        # A real invocation is the only thing that reaches on_tool_end: a
-        # middleware that short-circuits a call (deferred rejection, guardrail,
-        # sandbox audit) returns its own message without running the handler,
-        # so LangChain never emits this callback. See RunJournal.on_tool_end.
+        self._tool_executed = True
+
+    def on_tool_error(self, error: BaseException, *, run_id: Any, **kwargs: Any) -> None:
+        # BaseTool reports argument rejection and execution failure through
+        # the same callback. Only skip failures in its argument preparation.
+        # The tool itself can raise even a ValidationError after a write.
+        tb = error.__traceback__
+        if tb and tb.tb_next and tb.tb_next.tb_frame.f_code is BaseTool._to_args_and_kwargs.__code__:
+            return
         self._tool_executed = True
 
     def snapshot_records(self) -> list[dict[str, int | str | None]]:
@@ -106,5 +108,5 @@ class SubagentTokenCollector(BaseCallbackHandler):
         return list(self._records)
 
     def tool_executed(self) -> bool:
-        """Whether at least one tool invocation reached ``on_tool_end``."""
+        """Whether a tool ran, including one that raised after dispatch."""
         return self._tool_executed

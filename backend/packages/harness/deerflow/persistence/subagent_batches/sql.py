@@ -68,12 +68,10 @@ _ITEM_TIMESTAMP_FIELDS = ("started_at", "completed_at", "created_at", "updated_a
 
 # A provider outage is a property of the shared endpoint, not of the item that
 # happened to be running: charging it against ``max_attempts`` is what lost 66
-# items in 11 minutes (#8972). Such an attempt gives its attempt back, like an
-# admission refusal does, and the item waits before the scheduler may claim it
-# again. The delay doubles per consecutive outage so a short blip costs one
-# short wait, and ``_MAX_ITEM_PROVIDER_RETRIES`` keeps a dead endpoint from
-# parking the batch forever (the cap is reached after roughly three hours of
-# waiting, well past an outage a restart does not fix).
+# items in 11 minutes (#8972). Refund the attempt if no tool ran and wait
+# before promoting the item again. The delay doubles per consecutive outage
+# so a short blip costs one short wait, and ``MAX_ITEM_PROVIDER_RETRIES``
+# keeps a dead endpoint from parking the batch forever.
 _PROVIDER_BACKOFF_BASE_SECONDS = 30
 _PROVIDER_BACKOFF_MAX_SECONDS = 1800
 MAX_ITEM_PROVIDER_RETRIES = 12
@@ -95,7 +93,7 @@ def provider_backoff_delay(retries: int) -> timedelta:
 
 
 def _due(now: datetime) -> ColumnElement[bool]:
-    """Restrict a claim to items whose provider backoff has elapsed.
+    """Only promote or claim items whose provider backoff has elapsed.
 
     The same predicate guards the select and the conditional update: SQLite
     does not lock readers, so the write is what actually decides ownership and
@@ -329,34 +327,6 @@ class SubagentBatchRepository:
     async def _counts(self, session: AsyncSession, batch_id: str) -> Counter[str]:
         rows = await session.execute(select(SubagentBatchItemRow.status, func.count()).where(SubagentBatchItemRow.batch_id == batch_id).group_by(SubagentBatchItemRow.status))
         return Counter({status: int(count) for status, count in rows})
-
-    async def _due_live_count(self, session: AsyncSession, batch_id: str, *, now: datetime) -> int:
-        """Count items that currently hold a live slot.
-
-        A ``queued`` item still inside its provider backoff (``not_before`` in
-        the future) cannot be claimed this tick, so it must not count against
-        ``max_live_items``: a delayed item parked in the live window would
-        otherwise starve a ready ``pending`` item of the slot the delay is
-        supposed to free. ``leased``/``running`` are always live.
-        """
-        queued_due = (
-            await session.execute(
-                select(func.count()).where(
-                    SubagentBatchItemRow.batch_id == batch_id,
-                    SubagentBatchItemRow.status == "queued",
-                    _due(now),
-                )
-            )
-        ).scalar_one()
-        active = (
-            await session.execute(
-                select(func.count()).where(
-                    SubagentBatchItemRow.batch_id == batch_id,
-                    SubagentBatchItemRow.status.in_(("leased", "running")),
-                )
-            )
-        ).scalar_one()
-        return int(queued_due or 0) + int(active or 0)
 
     async def _with_counts(self, session: AsyncSession, batch: SubagentBatchRow) -> dict[str, Any]:
         counts = await self._counts(session, batch.id)
@@ -730,11 +700,10 @@ class SubagentBatchRepository:
 
                 await self._fail_blocked_dependencies(session, batch, now=now)
 
-                # The live window counts only items that can actually run this
-                # tick: a queued item still backing off (not_before in the
-                # future) is parked, so it must not stop a ready pending item
-                # from taking the slot it has temporarily vacated.
-                live = await self._due_live_count(session, batch.id, now=now)
+                # Delayed retries stay pending. A deadline makes them eligible
+                # for promotion, so they share the same window as new work.
+                counts = await self._counts(session, batch.id)
+                live = sum(counts[status] for status in ITEM_ACTIVE_STATUSES)
                 promote_count = max(0, batch.max_live_items - live)
                 if promote_count:
                     pending = list(
@@ -744,6 +713,7 @@ class SubagentBatchRepository:
                                 .where(
                                     SubagentBatchItemRow.batch_id == batch.id,
                                     SubagentBatchItemRow.status == "pending",
+                                    _due(now),
                                     self._dependencies_ready(),
                                 )
                                 .order_by(SubagentBatchItemRow.position)
@@ -752,17 +722,24 @@ class SubagentBatchRepository:
                             )
                         ).scalars()
                     )
+                    promotable_batch = runnable_batch
+                    if session.get_bind().dialect.name == "sqlite":
+                        # SQLite leaves the batch read unlocked. A peer may
+                        # have taken the last slot since we counted live items.
+                        live_count = select(func.count()).where(SubagentBatchItemRow.batch_id == batch.id, SubagentBatchItemRow.status.in_(ITEM_ACTIVE_STATUSES))
+                        promotable_batch = runnable_batch.where(live_count.scalar_subquery() < batch.max_live_items)
                     for item in pending:
                         promoted = await session.execute(
                             update(SubagentBatchItemRow)
                             .where(
                                 SubagentBatchItemRow.id == item.id,
                                 SubagentBatchItemRow.status == "pending",
+                                _due(now),
                                 self._dependencies_ready(),
                                 SubagentBatchItemRow.cancel_requested_at.is_(None),
-                                SubagentBatchItemRow.batch_id.in_(runnable_batch),
+                                SubagentBatchItemRow.batch_id.in_(promotable_batch),
                             )
-                            .values(status="queued", updated_at=now)
+                            .values(status="queued", not_before=None, updated_at=now)
                             .execution_options(synchronize_session=False)
                         )
                         if promoted.rowcount == 1:
@@ -1021,10 +998,8 @@ class SubagentBatchRepository:
 
         A failing provider is not evidence about the item: the same endpoint
         fails for every item in the batch, so retrying immediately only spends
-        the remaining attempts against a dead service (#8972). The attempt is
-        given back the way an admission refusal gives it back, and the item
-        carries a ``not_before`` the claim query honours, so the scheduler
-        cannot pick it up again until the wait has passed.
+        the remaining attempts against a dead service (#8972). A retry waits in
+        ``pending`` until its deadline passes and a live slot is available.
 
         The wait doubles per consecutive outage. Once
         ``MAX_ITEM_PROVIDER_RETRIES`` consecutive outages land on the same
@@ -1074,7 +1049,7 @@ class SubagentBatchRepository:
                     values.update(status="failed", error=error, completed_at=now, not_before=None, provider_retries=retries)
                 else:
                     values.update(
-                        status="queued",
+                        status="pending",
                         attempt=attempt,
                         started_at=None,
                         error=error,

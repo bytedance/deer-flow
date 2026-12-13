@@ -419,6 +419,12 @@ If an item's final lease expires after exhausting the retry budget, the batch re
 
 Paused batches also reconcile expired attempts after a worker exits. Retryable items remain queued without starting new work until you explicitly resume the batch; exhausted attempts become failed and can be retried individually.
 
+When a provider outage or rate limit delays a retry, the item returns to
+`pending` so another ready item can run. After the delay, it still needs a
+free slot in `max_live_items`. An attempt counts toward `max_attempts` if a
+tool ran, even if the tool raised an error after writing data. A call rejected
+before execution leaves the attempt refundable.
+
 Durable batches also pause automatically after three consecutive item attempts
 end with a framework-classified provider-unavailable error (transient, busy, or
 circuit-open). Quota and burst-rate failures do not trigger this pause, and a
