@@ -16,6 +16,8 @@ from typing import Any
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 
+from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
+
 # Tool results younger than this stay readable; older ones are digested before
 # whole turns are dropped, because a synopsis keeps more signal than removing
 # the call/result pair outright.
@@ -187,7 +189,8 @@ def trim_messages_to_budget(messages: list[Any], *, target_tokens: int, digest_t
     trimmed = head + [message for unit in units[drop:] for message in unit] + protected
     if len(trimmed) >= len(messages) and not any(isinstance(a, ToolMessage) and a.content != b.content for a, b in zip(trimmed, messages)):
         return None
-    return trimmed
+    # A Responses API continuation would restore the untrimmed history on the server.
+    return [without_response_chain_id(message) for message in trimmed]
 
 
 def replace_request_messages(request: Any, messages: list[Any]) -> Any | None:
