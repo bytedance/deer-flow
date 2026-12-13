@@ -38,13 +38,14 @@ needs `run --live`.
 
 Credentials are environment references such as `$OPENAI_API_KEY`, because the
 config and the run context of every trial are written to the output directory.
-`plan` refuses a literal string anywhere below a key that names a credential,
+`plan` refuses a literal value anywhere below a key that names a credential,
 every literal value in a mapping of headers, a `Bearer ...` value and a URL
 with user info, in the model block, every config patch and every run context.
-The check prefers a wrong refusal to a leaked secret: a refused value that is
-not a secret goes into a variable all the same. DeerFlow resolves a `$NAME`
-only when it is the whole value, so the variable holds the whole header or the
-whole URL.
+A number or a boolean under a credential key is refused like a string. A key
+that counts tokens, such as `max_tokens`, takes a number. The check prefers a
+wrong refusal to a leaked secret: a refused value that is not a secret goes
+into a variable all the same. DeerFlow resolves a `$NAME` only when it is the
+whole value, so the variable holds the whole header or the whole URL.
 
 The Gateway resolves a reference before it builds the agent, so the value
 reaches the description of the assembled agent and can reach a log line. The
@@ -52,11 +53,18 @@ runner replaces every referenced value by its `$NAME` in each file it leaves
 under the output directory, and the assembly fingerprint is computed after that
 replacement. A file that is not text and holds a value, such as the trial's
 database after a provider error, is deleted and named in `gateway.log`. The
-credentials in an inherited proxy variable are replaced the same way. `plan`
-refuses a referenced variable whose value is shorter than eight characters,
-because replacing it would rewrite unrelated text: write a value that is not a
-secret into the config as it is. The replacement finds a value as it is written
-and as JSON escapes it. It does not find another encoding, such as base64.
+credentials in an inherited proxy variable, and the user info and password of
+a referenced URL, are replaced the same way. `plan` refuses a referenced
+variable whose value is shorter than eight characters, because replacing it
+would rewrite unrelated text: write a value that is not a secret into the
+config as it is. The replacement finds a value as it is written and as JSON
+escapes it. It does not find another encoding, such as base64.
+
+The staged tasks and scripts are never rewritten. `plan` refuses an experiment
+when the value of a referenced variable occurs in one of them. A trial record
+lists in `redacted_files` every file of its directory that the replacement
+changed. A file under `user-data/` in that list is no longer what the agent
+wrote, and `grade` leaves that trial out.
 
 A trial process does not inherit the shell environment. It gets the variables
 listed in `config.INHERITED_ENV` (path, locale, proxy) and the `$NAME`
@@ -71,6 +79,19 @@ together cannot share it. A relative path names a place below the directory the
 command runs in. Keep the output out of Git: it holds prompts, model output and
 the files the agent wrote.
 
+An output directory belongs to one execution. `plan` gives the execution an id
+and copies each task and script into `staged/`. `run` and `grade` read those
+copies, after checking them against the digests in the plan, so a change to
+`tasks/` during or after a run reaches neither arm and neither grade. `run`
+writes `seal.json` as the last file of every trial directory, over the files a
+grader reads. `grade` reads a trial only while its seal holds, and `report`
+counts a grade only while it names the plan and the seal that are there. A
+trial directory from another run of the same experiment, a file edited, added
+or lost after the run, a changed plan and a symbolic link in `user-data/` each
+leave the trial out as an `eval_error` with the flag `seal_broken`. This guards
+against accidents. It is not a signature: whoever rewrites the evidence, its
+seal and the plan together is not detected.
+
 Ctrl-C during `run` ends the running trial's whole process group, records that
 trial as a harness error and stops; the command exits with 130. The trials that
 never started have no record, and the report lists their pairs as planned and
@@ -80,28 +101,40 @@ not run.
 
 | Stage | What it does | Calls a model |
 | --- | --- | --- |
-| `validate-tasks` | Runs each task's checks over its `reference/` tree, which must pass, and its `negative/` trees, which must fail the checks they name; every check must be named by at least one negative tree | no |
-| `plan` | Refuses a patch that sets a setting the runner owns; assembles both arms as a run would, records what each arm built, and refuses when the arms differ outside the declared lever or assemble to the same agent | no |
-| `run` | Plans, then runs the trials one at a time, each in its own process with its own home, config and database; checks that each trial ran the agent `plan` assembled; collects the evidence | yes |
-| `grade` | Triage, checks and metrics for every trial, from the evidence alone; a trial whose evidence cannot be read or names another trial is left out, and the others are graded | no |
-| `report` | Pairs the arms by task and repetition, as the plan lists them, and compares them | no |
+| `validate-tasks` | Runs each task's checks over its `reference/` and `positive/` trees, which must pass, and its `negative/` trees, which must fail the checks they name; every check must be named by at least one negative tree; reports a seed file the Gateway would not store | no |
+| `plan` | Refuses a patch that sets a setting the runner owns, a seed file the Gateway would not store and a script that cannot be played; assembles both arms as a run would, records what each arm built, and refuses when the arms differ outside the declared lever or assemble to the same agent; with `--out`, stages the tasks and scripts | no |
+| `run` | Plans, then runs the trials one at a time, each in its own process with its own home, config and database; checks that the Gateway stored each seed file as it was staged and that each trial ran the agent `plan` assembled; collects the evidence and seals it | yes |
+| `grade` | Checks each trial's seal, then triage, checks and metrics from the evidence alone, with the staged copy of the task; a trial whose seal does not hold or whose evidence cannot be read is left out, and the others are graded | no |
+| `report` | Pairs the arms by task and repetition, as the plan lists them, counts the grades that still name the plan and the seal, and compares them | no |
 
 `run` and `grade` share only the files in the output directory (`bundle.py`
-describes them), so a finished run can be graded again after a check changes.
+describes them), so a finished run can be graded again without a model call.
 `plan` records two digests per task. One covers what the agent was given: the
-turns, the scenario and the uploaded seed files. `run` computes it again before
-each trial and stops when it changed, so both arms get the same inputs. When it
-differs at grading time the evidence answers another question, and the task's
-trials become `eval_error`. The other covers the checks, `probe.py` and
-`hidden/`. When it differs the trials are graded with the current checks, each
-grade carries the flag `grader_changed`, and the report names the task in a
-caveat. The probe that runs is compiled from the bytes that were hashed, never
-from a cached `.pyc`. The scripts of the scripted model are in neither digest;
-`run` copies them to `scripts/` in the output directory and plays the copies.
+turns, the scenario, the budget and the uploaded seed files. The other covers
+the checks, `probe.py` and `hidden/`. Before each trial `run` checks the staged
+copy of the task against both and stops when it changed. `grade` checks it
+again, and a copy that no longer has the planned digests makes the task's
+trials `eval_error` with the flag `task_changed`. `grade` grades every trial of
+a task with one private copy of it, so a file that changes while it runs cannot
+give the two arms of a pair different answers. The probe that runs is compiled
+from that copy, never from a cached `.pyc`.
+
+To grade a finished run with checks that were fixed afterwards, name the fixed
+tasks: `grade <dir> --tasks <tasks-dir>`. What the agent was given must still
+be the planned input. Each grade then carries the flag `grader_changed`, and
+the report names the task in a caveat.
+
+The scripts of the scripted model are in neither task digest. `plan` loads
+every script and refuses one that cannot be played, stages them in
+`staged/scripts/` and records a digest of each; a trial plays the staged copy.
 
 The two arms of a pair run back to back, and the arm that goes first alternates
 between repetitions, so provider drift over time does not line up with one arm.
-A trial has one deadline for all its turns, and no turn starts after it.
+A trial has one deadline for all its turns, and no turn starts after it. Every
+run is started with the step limit `budget.max_steps`, 1000 unless the task or
+the experiment sets less, as the web UI sends it. A run without that value
+gets the Gateway's default of 100 graph steps, which a real model spends in
+about six calls.
 
 ## Reading a report
 
@@ -121,7 +154,20 @@ responses in that run's events. When the record is missing, has no usage or
 reports less than the events show, it keeps the larger figure as a lower bound
 and the grade carries the flag `usage_incomplete`. The report leaves such a
 pair out of every cost column, counts the pairs each cost is computed over, and
-says so in a caveat.
+says so in a caveat. A grade row without metrics is left out the same way.
+
+The cost columns say "no detected usage gap", and that is all the grader can
+say. A subagent or middleware call whose provider returned no usage adds
+nothing to the totals. The Gateway counts such calls, and the run record it
+serves over HTTP does not carry the count. When a counted trial has subagent or
+middleware tokens, the report states this limit.
+
+With a provider that caches prompts, the arm that runs first in a pair meets a
+cold cache. When any counted trial reports cache reads, the report gives each
+arm's cache hit ratio by position in the pair, says how many pairs each arm
+led, and asks the reader to compare the arms within one position only. A trial
+whose cache reads exceed its input gets no ratio and the flag
+`invalid_cache_read`.
 
 Before a trial is scored it is triaged:
 
@@ -129,8 +175,8 @@ Before a trial is scored it is triaged:
 | --- | --- | --- |
 | `behavior` | The agent had a fair attempt | yes |
 | `budget` | The run was stopped at the wall budget or on a turn, token or loop limit, or it used more than `budget.max_tokens` | yes |
-| `blocked` | The provider or the harness prevented a fair attempt: a provider failure, a retry that was still pending when the wall budget ran out, a harness error, an interrupted or killed trial process, an interrupted model stream, or evidence that is incomplete or unreadable | no |
-| `eval_error` | A check failed to run, the task no longer loads, what the agent was given changed after the run, the trial's record names another trial than its directory or the plan does, or the script of the scripted model was at fault | no |
+| `blocked` | The provider or the harness prevented a fair attempt: a provider failure, an account or model the provider refuses (HTTP 402 or 404), a retry that was still pending when the wall budget ran out, a run that stopped to wait for a person, a harness error, an interrupted or killed trial process, an interrupted model stream, or evidence that is incomplete | no |
+| `eval_error` | The trial's seal does not hold, its evidence cannot be read, a check failed to run, the staged task changed or no longer loads, the trial's record names another trial or another execution than its directory and the plan do, it ran another agent than the plan assembled, redaction rewrote a file the agent delivered, or the script of the scripted model was at fault | no |
 
 A `budget` trial is graded by its checks like any other, on the state it left
 behind. A trial with several turns stops after a turn that hit a limit or was
@@ -147,23 +193,39 @@ classified it as a provider failure: authentication, quota, rate limit, a
 transient or transport error, an empty response, admission, or an open circuit
 breaker. That classification is the marker on the last message of the thread
 state, which the trial collects, and the state counts only when it names the
-trial's own thread. A failure that a retry recovered excludes nothing. A trial
-that ran out of wall time while such a retry was pending is `blocked`, not
-`budget`. When the state of a failed run was not collected, the events decide
+trial's own thread and still holds its messages. A failure that a retry
+recovered excludes nothing. A trial that ran out of wall time while a retry
+was pending is `blocked`, not `budget`: the Gateway logs a warning when it
+decides to retry, whatever the cause, and the grader reads it from the trial's
+log. Without that line a failure of a known provider or transport class still
+counts. When the state of a failed run was not collected, the events decide
 only for a known provider or transport error; otherwise the trial is `blocked`
 as incomplete evidence, because the failure cannot be attributed. The wording
 of an error message never makes a failure the agent's.
 
+A run that ends `waiting_for_input` is `blocked` with the flag
+`waiting_for_input`: it stopped for an answer no trial gives. `plan` refuses
+the setting that causes it, tool approval, so this is a second guard. An agent
+that asks its own clarifying question ends its run normally and is graded.
+
 A context overflow stays a failed attempt. So does an error that DeerFlow could
-not classify, such as a request the provider rejects with a 400: a harness
-lever can itself cause such a request, and excluding it would hide exactly the
-effect under test. These trials carry the flag `model_error_unclassified`. The
-report counts them per arm and asks the reader to look at `gateway.log`,
-because a broken model setup produces the same error in both arms.
+not classify, such as a request the provider rejects with a 400, 413 or 422: a
+harness lever can itself cause such a request, and excluding it would hide
+exactly the effect under test. A 402 and a 404 are the exception. They say
+that the account or the model name is at fault, and the trial is `blocked`.
+The trials that stay carry the flag `model_error_unclassified`. Nobody can
+tell from the evidence whose failure such an error is, so the report shows
+both readings: the main tables count these trials, a second set of the same
+tables leaves out every pair that holds one, and a list names each trial with
+its status code and error type. Look at `gateway.log` when the two sets
+differ, because a broken model setup produces the same error in both arms.
 
 The report takes its pairs from the plan in `experiment.json`: the planned
-tasks, the two arms and the planned repetitions. A grade row that the plan does
-not list is shown under `unexpected_rows` and takes no part. A pair is excluded
+tasks, the two arms and the planned repetitions. A grade row takes no part and
+is shown under `unexpected_rows` with its reason when the plan does not list
+it, when it was graded under another execution (`foreign_grade`), when its
+trial directory is gone or was sealed again since (`stale_grade`), or when
+another row names the same trial (`duplicate_grade`). A pair is excluded
 when either side is `blocked` or `eval_error`, was not run or was not graded,
 when one trial has two grade rows, when the two arms were graded with different
 checks, or when both arms ran the same assembled agent. Every number that
@@ -174,7 +236,13 @@ planned trials that have a grade and compares nothing. A run that stopped early
 does not read as a complete one: its missing pairs are excluded pairs and a
 caveat counts them. The report also shows how many trials each arm lost and
 why, and says so when the two numbers differ, because uneven exclusion selects
-the sample.
+the sample. A trial whose process exited with a code other than zero beside an
+acceptable record is graded and carries the flag `nonzero_exit`.
+
+Evidence without a plan can still be graded, which is how the tests build
+theirs. Its report says first that the evidence has no plan and was not
+verified. A sealed trial whose plan is gone is left out like any other trial
+whose seal does not hold.
 
 Each task carries labels: `no-lift`, `negative-delta`, `control-saturated`
 (control passed every repetition, so the task cannot show an improvement),
@@ -194,19 +262,26 @@ tasks/<id>/
   hidden/            expected values; a trial never sees this directory
   probe.py           functions for `python` checks
   reference/         a user-data tree every check accepts
+  positive/<case>/   more trees every check accepts: right answers in another form
   negative/<case>/   a tree with an expect.json naming the checks that reject it
 ```
 
 State the output path and shape exactly in the prompt, so a correct agent
 cannot fail on a guess, and make a probe as strict as the prompt and no
-stricter. A probe treats a duplicate key, `NaN`, a number out of range and a
-malformed row as a wrong answer, and returns a result for any file an agent can
-write instead of raising. Give every task at least a wrong value, a malformed
-file and a missing file among its negative cases, name every check in at least
-one of them, and run `validate-tasks`, which also reports a file under `seed/`
-that is not uploaded. Label synthetic data as synthetic. To run a task with the
-scripted model, add `scripted/<id>.yaml`. A script step can also fail the way a
-provider does; `scripted_model.py` lists the forms.
+stricter. A probe treats a duplicate key, `NaN`, a number out of range, a
+malformed row and a file that is too large or nested too deep as a wrong
+answer, and returns a result for any file an agent can write instead of
+raising. It compares an identifier as it is written, without trimming, and a
+number in plain decimal digits: `1_0` and a padded value are wrong. A value
+that the seed data gives exactly is compared exactly, so `1400` and `1400.0`
+pass and `1400.0000000005` does not. A byte order mark is encoding and not
+content. Give every task at least a wrong value, a malformed file and a missing
+file among its negative cases, name every check in at least one of them, and
+put a right answer in an unusual form under `positive/`. Run `validate-tasks`,
+which also reports a file under `seed/` that is not uploaded and a seed file
+whose name the Gateway would not store. Label synthetic data as synthetic. To
+run a task with the scripted model, add `scripted/<id>.yaml`. A script step can
+also fail the way a provider does; `scripted_model.py` lists the forms.
 
 ## Add an experiment
 
@@ -220,10 +295,18 @@ A patch cannot set a setting the runner owns, because the comparison or its
 evidence depends on it. `config.RUNNER_OWNED` lists them with the reason for
 each: the stores, the run events, the sandbox, the skills path, memory, title
 generation, extensions, guardrails and the other places that reach a model
-outside `models:`. Memory and title generation are therefore not levers in this
-version. `plan` also refuses a lever that leaves the description of the
-assembled agent unchanged, such as a retry delay: nothing would then show that
-the lever took effect.
+outside `models:`; tool approval, which waits for a person; computer use,
+which acts on the machine that runs the trial; the step limit; the
+authorization provider; and the log level and format, because the grader
+reads the trial's log. Memory and title generation are therefore not levers in
+this version. Outside `models:`, a patch may name no class other than the file
+tools (`config.ALLOWED_USE`): a tool class is imported with Gateway
+privileges, and a search or browser tool reaches the network. A patch may
+still drop or configure the file tools. `plan` also refuses a lever that
+leaves the description of the assembled agent unchanged, such as a retry
+delay: nothing would then show that the lever took effect. It decides whether
+the arms differ on the values their `$NAME` references resolve to, so two
+variable names for one value are no lever.
 
 ## Limits of this version
 
@@ -238,23 +321,38 @@ the lever took effect.
   run is covered by a test on a real Gateway. The scripted model plays the lead
   agent only, so subagent usage is covered with DeerFlow's own collector and
   journal classes and not with a subagent run on a real Gateway.
-- No experiment can add an MCP server or an extension, because the runner owns
-  both settings. A lever whose effect depends on MCP tools, such as tool search,
-  changes only a policy entry of the assembled agent in this version.
+- No experiment can add an MCP server, an extension or a tool class other than
+  the file tools, because the runner owns those settings. A lever whose effect
+  depends on MCP tools, such as tool search, changes only a policy entry of the
+  assembled agent in this version.
+- No experiment can set a literal header value, however harmless: every value
+  in a mapping of headers is a `$NAME` reference.
 - With one repetition the control arm always runs first; the order alternates
-  only between repetitions.
+  only between repetitions. With a provider that caches prompts the arm that
+  runs first pays for the cold cache, so an odd number of repetitions leaves
+  the arms' costs slightly uneven.
 - The system prompt carries the current date, so the two arms of a pair that
   runs across midnight differ in it.
 - The runner owns the settings that build a model outside `models:`. Any other
   setting that names a class to load runs that class's code, and the runner
   does not check what it does.
-- The `llm.error` event carries the class and the message of an error and no
-  status code. A trial that runs out of wall time during a retry is recognised
-  as a provider failure by the error's class or by an HTTP status in its
-  message, and stays `budget` otherwise.
-- A live run has not been exercised. The provider-failure triage is tested on
-  failures the scripted model raises through the real Gateway, not on a real
-  provider's errors.
+- A trial that runs out of wall time during a retry is recognised by the
+  warning the Gateway logs when it decides to retry. That line is no public
+  contract. If its wording changes, only an error of a known provider or
+  transport class is still recognised, and a test on a real Gateway fails.
+- A trial counts as finished in time when the status request that reports its
+  end comes back after the deadline. Telling a late finish from a slow answer
+  needs the time of completion from the Gateway.
+- The output directory is protected against accidents, not against a person
+  who edits the evidence, its seal and the plan together.
+- A token total cannot be shown to be complete: a subagent or middleware call
+  without usage is invisible in the run record the Gateway serves over HTTP.
+- The provider-failure triage is tested on failures the scripted model raises
+  through the real Gateway. The live runs so far, 20 trials on one provider,
+  met no provider failure, so no real provider's error has passed through it.
+- A config must not reference a variable named like one of the runner's own
+  control variables (`AGENT_TASKS_*`): the trial process would read the host's
+  value as an instruction to the runner.
 - `--live` gates model calls. A tool or MCP server that reaches the network is
   not gated.
 - A killed or interrupted trial takes its whole process group with it on POSIX.
