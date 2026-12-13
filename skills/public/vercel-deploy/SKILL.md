@@ -97,6 +97,8 @@ View your site at the Preview URL.
 To transfer this deployment to your Vercel account, visit the Claim URL.
 ```
 
+If the script listed environment files it left out, name them too: the deployment does not have their values, which the user can set as Vercel environment variables after claiming it.
+
 ## Troubleshooting
 
 ### Network Restriction Error

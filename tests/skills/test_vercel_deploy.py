@@ -28,7 +28,7 @@ echo '{"previewUrl":"https://preview.invalid","claimUrl":"https://claim.invalid"
 """
 
 
-def _run(tmp_path: Path, target: Path) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+def _run(tmp_path: Path, target: Path, **extra_env: str) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     curl = bin_dir / "curl"
@@ -44,6 +44,9 @@ def _run(tmp_path: Path, target: Path) -> tuple[subprocess.CompletedProcess[str]
         # macOS bsdtar otherwise adds AppleDouble "._*" entries for extended
         # attributes, with or without this change.
         "COPYFILE_DISABLE": "1",
+        # GNU tar reads extra options from here; keep a developer's setting out.
+        "TAR_OPTIONS": "",
+        **extra_env,
     }
     result = subprocess.run(
         ["bash", str(DEPLOY), str(target)],
@@ -91,6 +94,21 @@ def test_directory_deploy_leaves_environment_files_out_of_the_upload(tmp_path: P
     assert result.returncode == 0, result.stderr
     assert _members(upload) == {"index.html", "assets", "assets/app.js", "assets/x.env", "api", "tools"}
     assert (project / ".env").read_text(encoding="utf-8") == "OPENAI_API_KEY=sk-canary"
+    listed = result.stderr.split("Leaving environment files out of the deployment:\n", 1)[1]
+    listed = {line.strip() for line in listed.splitlines() if line.startswith("  ")}
+    assert listed == {".env", ".env.local", ".env.production", ".env.example", "api/.env.development", "tools/.env"}
+
+
+def test_tar_options_from_the_environment_cannot_disable_the_excludes(tmp_path: Path) -> None:
+    # GNU tar applies TAR_OPTIONS to every call, and --anchored makes the
+    # excludes match nothing. bsdtar and busybox tar ignore the variable.
+    project = tmp_path / "project"
+    _write(project, {"index.html": "<h1>site</h1>", ".env": "KEY=canary", "api/.env.local": "KEY=canary"})
+
+    result, upload, _log = _run(tmp_path, project, TAR_OPTIONS="--anchored")
+
+    assert result.returncode == 0, result.stderr
+    assert _members(upload) == {"index.html", "api"}
 
 
 def test_static_rename_changes_only_the_deployment_copy(tmp_path: Path) -> None:
@@ -102,6 +120,7 @@ def test_static_rename_changes_only_the_deployment_copy(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert _members(upload) == {"index.html"}
     assert sorted(path.name for path in project.iterdir()) == ["report.html"]
+    assert "environment files" not in result.stderr
 
 
 def test_static_project_without_html_counts_zero_files(tmp_path: Path) -> None:

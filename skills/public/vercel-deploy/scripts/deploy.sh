@@ -6,6 +6,10 @@
 
 set -e
 
+# GNU tar prepends TAR_OPTIONS to every call. An option such as --anchored
+# there would make the .env excludes below match nothing.
+unset TAR_OPTIONS
+
 DEPLOY_ENDPOINT="https://claude-skills-deploy.vercel.com/api/deploy"
 
 # Detect framework from package.json
@@ -217,6 +221,15 @@ elif [ -d "$INPUT_PATH" ]; then
         .
     tar -xf "$TEMP_DIR/staging.tar" -C "$STAGING_DIR"
     rm -f "$TEMP_DIR/staging.tar"
+
+    # Name the environment files left out, so a deployment that needs their
+    # values does not fail without a hint.
+    ENV_FILES=$(cd "$PROJECT_PATH" && find . \( -name node_modules -o -name .git \) -prune -o \( -name '.env' -o -name '.env.*' \) -print -prune)
+    if [ -n "$ENV_FILES" ]; then
+        echo "Leaving environment files out of the deployment:" >&2
+        printf '%s\n' "$ENV_FILES" | sed 's|^\./|  |' >&2
+        echo "Set the values the deployment needs as Vercel environment variables after claiming it." >&2
+    fi
 
     # Check if this is a static HTML project (no package.json)
     if [ ! -f "$PROJECT_PATH/package.json" ]; then
