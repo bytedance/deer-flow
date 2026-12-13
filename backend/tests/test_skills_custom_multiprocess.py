@@ -45,7 +45,9 @@ def _observe_peer_lock(patch, progress):
         api.flock(handle, operation)
 
     # Only observe the mutation lock. Projection has its own file lock.
-    patch.setattr(mutation_lock, "fcntl", SimpleNamespace(flock=observed_flock, LOCK_EX=api.LOCK_EX, LOCK_UN=api.LOCK_UN))
+    observed_api = SimpleNamespace(**vars(api))
+    observed_api.flock = observed_flock
+    patch.setattr(mutation_lock, "fcntl", observed_api)
 
 
 def _mutate_in_process(base_dir, action, content, gate_phase, ready, start, progress, parked, release, done):
