@@ -504,7 +504,8 @@ an extensions config is available. Other processes sharing the config and skill
 files pick up the reset on a subsequent catalog lookup. Existing graphs in
 other clients keep their current tools until rebuilt. If local cache invalidation
 or publication fails, the client logs a warning and returns the successful
-install result. The skill is already on disk.
+install result. If local invalidation fails but publication succeeds, the
+installing process retries invalidation when it next observes the reset.
 
 Agent assembly already in progress may use the catalog snapshot its scan read.
 After a Gateway applies a user-scoped cache reset, either locally or after

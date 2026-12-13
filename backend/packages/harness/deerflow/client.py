@@ -1767,10 +1767,12 @@ class DeerFlowClient:
 
         # The archive is already installed. A local cache failure must not
         # prevent the graph reset or the notification to other processes.
+        local_cache_invalidated = False
         try:
             from deerflow.agents.lead_agent.prompt import invalidate_user_skill_cache
 
             invalidate_user_skill_cache(user_id)
+            local_cache_invalidated = True
         except Exception:
             logger.warning("Skill installed, but local skill cache invalidation failed", exc_info=True)
         self.reset_agent()
@@ -1778,7 +1780,7 @@ class DeerFlowClient:
         try:
             from deerflow.agents.lead_agent.prompt import publish_skills_cache_reset
 
-            publish_skills_cache_reset(user_id=user_id)
+            publish_skills_cache_reset(user_id=user_id, local_cache_invalidated=local_cache_invalidated)
         except Exception:
             logger.warning("Skill installed, but the shared skill cache reset could not be published", exc_info=True)
         return result

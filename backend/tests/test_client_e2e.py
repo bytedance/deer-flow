@@ -572,10 +572,8 @@ class TestSkillInstallation:
             "deerflow.skills.storage._default_skill_storage",
             local_storage,
         )
-        monkeypatch.setattr(
-            "deerflow.client.get_or_new_user_skill_storage",
-            lambda user_id, **kwargs: local_storage,
-        )
+        for module in ("deerflow.client", "deerflow.agents.lead_agent.prompt"):
+            monkeypatch.setattr(f"{module}.get_or_new_user_skill_storage", lambda user_id, **kwargs: local_storage)
         self._skills_root = skills_root
 
     @staticmethod
@@ -619,18 +617,29 @@ class TestSkillInstallation:
         assert peer.poll() is None
 
     def test_install_skill_notifies_peers_despite_local_cache_failure(self, client, tmp_path, monkeypatch, caplog):
+        from collections import OrderedDict
+
         from deerflow.agents.lead_agent import prompt
+        from deerflow.config.shared_reset_marker import SharedResetMarkerTracker
         from deerflow.runtime.user_context import get_effective_user_id
 
-        failure = RuntimeError("local cache unavailable")
-        monkeypatch.setattr(prompt, "invalidate_user_skill_cache", MagicMock(side_effect=failure))
+        user_id = get_effective_user_id()
+        tracker = SharedResetMarkerTracker(prompt.SKILLS_CACHE_RESET_MARKER, poll_interval_seconds=0)
+        monkeypatch.setattr(prompt, "_skills_cache_reset_tracker", tracker)
+        monkeypatch.setattr(prompt, "_enabled_skills_by_config_cache", OrderedDict())
+        assert prompt.get_enabled_skills_for_config(client._app_config, user_id=user_id) == []
 
-        result = client.install_skill(self._make_skill_zip(tmp_path))
+        failure = RuntimeError("local cache unavailable")
+        with monkeypatch.context() as patch:
+            patch.setattr(prompt, "invalidate_user_skill_cache", MagicMock(side_effect=failure))
+            result = client.install_skill(self._make_skill_zip(tmp_path))
 
         assert result["success"] and result["skill_name"] == "test-e2e-skill"
         assert any(record.exc_info and record.exc_info[1] is failure for record in caplog.records)
         marker, _ = prompt.SKILLS_CACHE_RESET_MARKER.read(self._extensions)
-        assert marker is not None and marker.user_id == get_effective_user_id()
+        assert marker is not None and marker.user_id == user_id
+        skills = prompt.get_enabled_skills_for_config(client._app_config, user_id=user_id)
+        assert [skill.name for skill in skills] == [result["skill_name"]]
 
     def test_install_skill_preserves_success_when_marker_cannot_be_written(self, client, tmp_path, caplog):
         from deerflow.agents.lead_agent.prompt import SKILLS_CACHE_RESET_MARKER, SkillCacheResetPublishError
