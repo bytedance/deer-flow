@@ -732,3 +732,69 @@ def test_viewer_labels_only_the_declared_delta_method(metadata, delta, heading):
     )
     assert f"<th>{heading}</th>" in html
     assert f">{delta}</td>" in html
+
+
+def test_load_run_results_ignores_non_directory_and_non_numeric_entries(
+    tmp_path, benchmark_script
+):
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    (runs_dir / "eval-notes.md").write_text("stray file", encoding="utf-8")
+    (tmp_path / "eval-summary.md").write_text("stray file", encoding="utf-8")
+
+    for run_number in (10, 2, 1):
+        write_run(tmp_path, run_number=run_number)
+
+    config_dir = tmp_path / "eval-1" / "with_skill"
+    (config_dir / "run-notes.md").write_text("stray file", encoding="utf-8")
+    (config_dir / "run-debug").mkdir()
+    backup_dir = config_dir / "run-1-backup"
+    backup_dir.mkdir()
+    (backup_dir / "grading.json").write_text(
+        json.dumps({"summary": {"pass_rate": 0.0}}), encoding="utf-8"
+    )
+
+    flat_config = tmp_path / "eval-2" / "with_skill"
+    flat_config.mkdir(parents=True)
+    (flat_config / "run-notes.md").write_text("stray file", encoding="utf-8")
+    (flat_config / "run-debug").mkdir()
+    (flat_config / "grading.json").write_text(
+        json.dumps({"summary": {"pass_rate": 1.0}}), encoding="utf-8"
+    )
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    eval1_runs = [r for r in benchmark["runs"] if r["eval_id"] == 1]
+    assert [r["run_number"] for r in eval1_runs] == [1, 2, 10]
+    eval2_runs = [r for r in benchmark["runs"] if r["eval_id"] == 2]
+    assert [r["run_number"] for r in eval2_runs] == [1]
+
+
+@pytest.mark.parametrize(
+    "raw_metadata,expected_first_eval_id",
+    [
+        (None, 2),
+        (b"[]", 0),
+        (b"null", 0),
+        (b"\xff\xfe", 0),
+        (b'{"eval_id": null}', 0),
+        (b'{"eval_id": true}', 0),
+    ],
+    ids=["absent", "array", "null", "invalid-utf8", "null-id", "bool-id"],
+)
+def test_load_run_results_tolerates_malformed_eval_metadata_and_orders_evals_numerically(
+    tmp_path, benchmark_script, raw_metadata, expected_first_eval_id
+):
+    for eval_num in (10, 2):
+        run_dir = tmp_path / f"eval-{eval_num}" / "with_skill" / "run-1"
+        run_dir.mkdir(parents=True)
+        (run_dir / "grading.json").write_text(
+            json.dumps({"summary": {"pass_rate": 1.0}}), encoding="utf-8"
+        )
+    if raw_metadata is not None:
+        (tmp_path / "eval-2" / "eval_metadata.json").write_bytes(raw_metadata)
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    assert [r["eval_id"] for r in benchmark["runs"]] == [expected_first_eval_id, 10]
+
