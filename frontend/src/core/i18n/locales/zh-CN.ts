@@ -662,6 +662,7 @@ export const zhCN: Translations = {
     reasoningEffortMaxDescription: "使用提供商允许的最大推理预算",
     surpriseMe: "小惊喜",
     surpriseMePrompt: "给我一个小惊喜吧",
+    acceptSuggestion: "采纳",
     followupLoading: "正在生成可能的后续问题...",
     followupConfirmTitle: "发送建议问题？",
     followupConfirmDescription: "当前输入框已有内容，选择发送方式。",

@@ -142,6 +142,23 @@ Run `make config-upgrade` to merge new fields into your config.
 
 ## Configuration Sections
 
+### Follow-up suggestions
+
+```yaml
+suggestions:
+  enabled: true
+  mode: chips
+  max_suggestions: 3
+```
+
+The default `chips` mode offers up to `max_suggestions` questions (1–5).
+Set `mode: inline` to predict at most one editable user message instead.
+The web client sends the last six nonempty visible user and assistant texts
+to the selected chat model after a successful reply, never the unsent draft.
+No suitable continuation means no suggestion. Older clients that omit the
+mode still receive questions. Set `enabled: false` to disable both modes.
+Reload open chat pages after changing these settings.
+
 ### Extensions
 
 MCP servers and skill enabled states live in `extensions_config.json`, separate

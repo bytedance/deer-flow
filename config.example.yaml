@@ -1577,6 +1577,7 @@ tool_artifacts:
 
 suggestions:
   enabled: true
+  mode: chips  # chips (follow-up questions) or inline (one editable draft suggestion)
   max_suggestions: 3
 
 

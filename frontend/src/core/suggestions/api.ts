@@ -4,6 +4,7 @@ import { getBackendBaseURL } from "@/core/config";
 export const DEFAULT_MAX_SUGGESTIONS = 3;
 
 export interface SuggestionsConfigResponse {
+  mode?: "chips" | "inline";
   enabled: boolean;
   max_suggestions: number;
 }
