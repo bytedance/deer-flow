@@ -1,5 +1,18 @@
 # Skills & Tools
 
+The chat Steps panel also accepts saved tool-call lists and argument objects
+encoded as complete JSON strings. Each valid named call remains one step, and
+its ID links it to the corresponding result. Malformed JSON lists, non-list
+values, and entries without a valid tool name are hidden from Steps. An ID
+on a hidden call still counts when checking whether a result or shared
+artifact receipt is ambiguous. Only an absent call list or a list that decodes
+to an empty array allows assistant text to end a turn or replace an artifact.
+This keeps intermediate text with its tool result on reconnect and prevents
+Branch and Edit from appearing on an interrupted step. If a named call's
+arguments are missing or cannot be read as a JSON object, its step uses the
+normal fallback label and empty arguments while retaining the result. This
+compatibility handling is for display; it does not repair or execute calls.
+
 **Runtime tool approvals.** HITL approval is **disabled by default**. When it is
 disabled, tool calls can execute without runtime human review, and the Gateway
 logs a warning at startup. Enable `hitl_approval.enabled` to offer Ask and Auto
