@@ -8,6 +8,8 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from langchain_core.messages import ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
+from support.str_replace import WORKSPACE, edit_agent
+from support.str_replace import batch_file as batch_file
 
 from deerflow.agents.middlewares.harness_guard_middleware import (
     HARNESS_GUARD_KEY,
@@ -789,6 +791,28 @@ def _last_tool_message(state):
     return [message for message in state["messages"] if isinstance(message, ToolMessage)][-1]
 
 
+def _check_guarded_edit(batch_file, suffix, source, args, expected, *, blocking=True):
+    from _agent_e2e_helpers import build_single_tool_call_model
+
+    target, _, writes, state = batch_file
+    target = target.with_suffix(suffix)
+    target.write_bytes(source)
+    path = f"{WORKSPACE}/{target.name}"
+    model = build_single_tool_call_model(tool_name="str_replace", tool_args={"path": path, **args})
+    guard = HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=blocking))
+    result = edit_agent(model, guard).invoke(state, context={"thread_id": "guard-test"})
+    message = _last_tool_message(result)
+    # Every accepted example changes the file, including the single edit to empty JSON.
+    if expected == source:
+        assert message.status == "error"
+        assert message.additional_kwargs[HARNESS_GUARD_KEY]["reason"] == "syntax_error"
+        writes.assert_not_called()
+    else:
+        assert message.content == "OK"
+        writes.assert_called_once()
+    assert target.read_bytes() == expected
+
+
 @pytest.mark.parametrize(
     ("source", "closing_replacement", "blocking", "expected"),
     [
@@ -798,103 +822,33 @@ def _last_tool_message(state):
         (b"value := (1)\n", "}", True, b"value := [1}\n"),
     ],
 )
-def test_batch_syntax_guard_checks_only_the_complete_edit(tmp_path, monkeypatch, source, closing_replacement, blocking, expected):
-    from _agent_e2e_helpers import build_single_tool_call_model
-    from langchain.agents import create_agent
-
+def test_batch_syntax_guard_checks_only_the_complete_edit(batch_file, monkeypatch, source, closing_replacement, blocking, expected):
     from deerflow.agents.middlewares import harness_guard_middleware as guard
-    from deerflow.agents.thread_state import ThreadState
-    from deerflow.sandbox import tools
-    from deerflow.sandbox.local.local_sandbox import LocalSandbox
 
-    target = tmp_path / "test.py"
-    target.write_bytes(source)
-    sandbox = LocalSandbox("local:guard-test")
-    writes = MagicMock(wraps=sandbox.write_file)
     syntax = MagicMock(wraps=guard.verify_content_syntax)
-    monkeypatch.setattr(sandbox, "write_file", writes)
     monkeypatch.setattr(guard, "verify_content_syntax", syntax)
-    monkeypatch.setattr(tools, "ensure_sandbox_initialized", lambda _: sandbox)
-    path = "/mnt/user-data/workspace/test.py"
     edits = [{"old_str": "(", "new_str": "["}, {"old_str": ")", "new_str": closing_replacement}]
-    graph = create_agent(
-        build_single_tool_call_model(tool_name="str_replace", tool_args={"path": path, "edits": edits}),
-        tools=[tools.str_replace_tool],
-        middleware=[HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=blocking))],
-        state_schema=ThreadState,
-    )
-
-    result = graph.invoke(
-        {
-            "messages": [("user", "Edit both brackets")],
-            "sandbox": {"sandbox_id": sandbox.id},
-            "thread_data": {"workspace_path": str(tmp_path)},
-        },
-        context={"thread_id": "guard-test"},
-    )
-    message = _last_tool_message(result)
-    candidate = source.decode().replace("(", "[").replace(")", closing_replacement)
-    expected_checks = [source.decode()]
-    if source == b"value = (1)\n":
-        expected_checks.append(candidate)
-    assert [call.args for call in syntax.call_args_list] == ([(path, content) for content in expected_checks] if blocking else [])
-    if source == expected:
-        assert message.status == "error"
-        assert message.additional_kwargs[HARNESS_GUARD_KEY]["reason"] == "syntax_error"
-        writes.assert_not_called()
-    else:
-        assert message.content == "OK"
-        assert writes.call_count == 1
-    assert target.read_bytes() == expected
+    _check_guarded_edit(batch_file, ".py", source, {"edits": edits}, expected, blocking=blocking)
+    checks = [source.decode()] if blocking else []
+    if blocking and source == b"value = (1)\n":
+        checks.append(f"value = [1{closing_replacement}\n")
+    assert [call.args for call in syntax.call_args_list] == [(f"{WORKSPACE}/test.py", text) for text in checks]
 
 
 @pytest.mark.parametrize("edit_mode", ["empty-batch", "valid-batch", "empty-single"])
-def test_str_replace_syntax_guard_checks_empty_json_only_for_batches(tmp_path, monkeypatch, edit_mode):
-    from _agent_e2e_helpers import build_single_tool_call_model
-    from langchain.agents import create_agent
-
-    from deerflow.agents.thread_state import ThreadState
-    from deerflow.sandbox import tools
-    from deerflow.sandbox.local.local_sandbox import LocalSandbox
-
-    target = tmp_path / "test.json"
-    source = b'{\r\n  "first": 1,\r\n  "second": 2\r\n}\r\n'
-    target.write_bytes(source)
+def test_str_replace_syntax_guard_checks_empty_json_only_for_batches(batch_file, edit_mode):
+    first, second = '{\r\n  "first": 1,\r\n', '  "second": 2\r\n}\r\n'
+    source = first + second
     if edit_mode == "empty-single":
-        args = {"old_str": source.decode(), "new_str": "", "replace_all": True}
+        args = {"old_str": source, "new_str": "", "replace_all": True}
+        expected = b""
     elif edit_mode == "empty-batch":
-        args = {"edits": [{"old_str": '{\r\n  "first": 1,\r\n', "new_str": ""}, {"old_str": '  "second": 2\r\n}\r\n', "new_str": ""}]}
+        args = {"edits": [{"old_str": first, "new_str": ""}, {"old_str": second, "new_str": ""}]}
+        expected = source.encode()
     else:
         args = {"edits": [{"old_str": '"first": 1', "new_str": '"first": 3'}, {"old_str": '"second": 2', "new_str": '"second": 4'}]}
-    sandbox = LocalSandbox("local:guard-json-test")
-    writes = MagicMock(wraps=sandbox.write_file)
-    monkeypatch.setattr(sandbox, "write_file", writes)
-    monkeypatch.setattr(tools, "ensure_sandbox_initialized", lambda _: sandbox)
-    graph = create_agent(
-        build_single_tool_call_model(tool_name="str_replace", tool_args={"path": "/mnt/user-data/workspace/test.json", **args}),
-        tools=[tools.str_replace_tool],
-        middleware=[HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True))],
-        state_schema=ThreadState,
-    )
-    result = graph.invoke(
-        {
-            "messages": [("user", "Apply both edits")],
-            "sandbox": {"sandbox_id": sandbox.id},
-            "thread_data": {"workspace_path": str(tmp_path)},
-        },
-        context={"thread_id": "guard-json-test"},
-    )
-    message = _last_tool_message(result)
-    if edit_mode == "empty-batch":
-        assert message.status == "error"
-        assert message.additional_kwargs[HARNESS_GUARD_KEY]["reason"] == "syntax_error"
-        writes.assert_not_called()
-        assert target.read_bytes() == source
-    else:
-        assert message.content == "OK"
-        assert writes.call_count == 1
-        expected = b"" if edit_mode == "empty-single" else b'{\r\n  "first": 3,\r\n  "second": 4\r\n}\r\n'
-        assert target.read_bytes() == expected
+        expected = b'{\r\n  "first": 3,\r\n  "second": 4\r\n}\r\n'
+    _check_guarded_edit(batch_file, ".json", source.encode(), args, expected)
 
 
 class TestAlternatingLoopGraph:

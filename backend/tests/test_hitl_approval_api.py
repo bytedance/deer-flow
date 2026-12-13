@@ -11,11 +11,11 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from _agent_e2e_helpers import FakeToolCallingModel
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from starlette.testclient import TestClient
+from support.str_replace import read_then_replace
 from test_runtime_lifecycle_e2e import (  # noqa: F401
     _create_thread,
     _preserve_process_config_singletons,
@@ -462,13 +462,7 @@ def test_invalid_str_replace_edit_keeps_the_original_approval(isolated_app, tmp_
     ]
     path = "/mnt/user-data/workspace/approval.txt"
     source = b"old first\r\nold second\n"
-    model = FakeToolCallingModel(
-        responses=[
-            AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"path": path}, "id": "read"}]),
-            AIMessage(content="", tool_calls=[{"name": "str_replace", "args": {"path": path, "old_str": "old first", "new_str": "proposed"}, "id": "replace"}]),
-            AIMessage(content="done"),
-        ]
-    )
+    model = read_then_replace(path, old_str="old first", new_str="proposed")
     with patch(_MODEL_PATCH, return_value=model), TestClient(isolated_app) as client:
         csrf = _register_user(client)
         tid = _create_thread(client, csrf)

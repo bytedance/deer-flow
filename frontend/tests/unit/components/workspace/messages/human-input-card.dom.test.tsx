@@ -360,30 +360,30 @@ describe("ToolApprovalCard", () => {
     expect(diff.textContent).toContain("+ second new line");
   });
 
-  it("shows batch replacements in submitted order and approves one action", async () => {
+  function openBatchDetails(edits: unknown[]) {
     const onSubmit = rs.fn().mockResolvedValue(true);
+    const action = {
+      ...approvalRequest.actions[0]!,
+      tool_name: "str_replace",
+      args: { path: "/tmp/a.txt", edits },
+    };
     renderApprovalCard({
       onSubmit,
       request: {
         ...approvalRequest,
-        actions: [
-          {
-            ...approvalRequest.actions[0]!,
-            tool_name: "str_replace",
-            args: {
-              path: "/tmp/a.txt",
-              edits: [
-                { old_str: "second line", new_str: "changed second" },
-                { old_str: "first line", new_str: "" },
-              ],
-            },
-          },
-        ],
-        pending_tool_call_ids: ["call-1"],
+        actions: [action],
+        pending_tool_call_ids: [action.tool_call_id],
       },
     });
-
     fireEvent.click(screen.getByRole("button", { name: /Tool details/ }));
+    return onSubmit;
+  }
+
+  it("shows batch replacements in submitted order and approves one action", async () => {
+    const onSubmit = openBatchDetails([
+      { old_str: "second line", new_str: "changed second" },
+      { old_str: "first line", new_str: "" },
+    ]);
     const diffs = screen.getAllByTestId("approval-diff");
     expect(diffs).toHaveLength(2);
     expect(diffs[0]?.textContent).toContain("- second line");
@@ -399,27 +399,10 @@ describe("ToolApprovalCard", () => {
   });
 
   it("shows generic arguments when any batch edit is malformed", () => {
-    renderApprovalCard({
-      request: {
-        ...approvalRequest,
-        actions: [
-          {
-            ...approvalRequest.actions[0]!,
-            tool_name: "str_replace",
-            args: {
-              path: "/tmp/a.txt",
-              edits: [
-                { old_str: "first line", new_str: "valid" },
-                { old_str: "second line", new_str: 42 },
-              ],
-            },
-          },
-        ],
-        pending_tool_call_ids: ["call-1"],
-      },
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: /Tool details/ }));
+    openBatchDetails([
+      { old_str: "first line", new_str: "valid" },
+      { old_str: "second line", new_str: 42 },
+    ]);
     expect(screen.queryAllByTestId("approval-diff")).toHaveLength(0);
     const input = screen.getByLabelText(enUS.toolCalls.input);
     expect(input.textContent).toContain("/tmp/a.txt");

@@ -20,6 +20,8 @@ from langchain_core.tools import StructuredTool, tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from support.str_replace import TEST_PATH, edit_agent, read_then_replace
+from support.str_replace import batch_file as batch_file
 from test_hitl_approval_api import (  # noqa: F401
     _MODEL_PATCH,
     _create_thread,
@@ -533,53 +535,23 @@ async def test_ask_really_stops_then_executes_exact_call_once():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("decision", "changed"), [("approve", False), ("reject", False), ("approve", True)])
-async def test_batch_str_replace_approval_applies_to_one_file_version(tmp_path, monkeypatch, decision, changed):
+async def test_batch_str_replace_approval_applies_to_one_file_version(batch_file, decision, changed):
     from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
-    from deerflow.agents.thread_state import ThreadState
-    from deerflow.sandbox import tools
-    from deerflow.sandbox.local.local_sandbox import LocalSandbox
 
-    target = tmp_path / "sample.txt"
+    target, _, writes, state = batch_file
     source = b"old first\r\nold second\n"
     target.write_bytes(source)
-    sandbox = LocalSandbox("local:approval-test")
-    writes = Mock(wraps=sandbox.write_file)
-    monkeypatch.setattr(sandbox, "write_file", writes)
-    monkeypatch.setattr(tools, "ensure_sandbox_initialized", lambda _: sandbox)
-    monkeypatch.setattr(tools, "ensure_sandbox_initialized_async", AsyncMock(return_value=sandbox))
-    path = "/mnt/user-data/workspace/sample.txt"
-    args = {"path": path, "edits": [{"old_str": "old first", "new_str": "new first"}, {"old_str": "old second", "new_str": "new second"}]}
-    model = FakeToolCallingModel(
-        responses=[
-            AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"path": path}, "id": "read"}]),
-            AIMessage(content="", tool_calls=[{"name": "str_replace", "args": args, "id": "replace"}]),
-            AIMessage(content="done"),
-        ]
-    )
+    edits = [{"old_str": "old first", "new_str": "new first"}, {"old_str": "old second", "new_str": "new second"}]
     policy = HitlApprovalConfig(enabled=True, tools=["str_replace"], default_mode="ask")
     approval = ToolApprovalMiddleware(policy, app_config=AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, hitl_approval=policy))
-    graph = create_agent(
-        model,
-        tools=[tools.read_file_tool, tools.str_replace_tool],
-        middleware=[approval, ReadBeforeWriteMiddleware()],
-        state_schema=ThreadState,
-        checkpointer=InMemorySaver(),
-    )
-    config = {"configurable": {"thread_id": "approval-test"}}
+    graph = edit_agent(read_then_replace(TEST_PATH, edits=edits), approval, ReadBeforeWriteMiddleware(), checkpointer=InMemorySaver())
     context = {"thread_id": "approval-test"}
-    paused = await graph.ainvoke(
-        {
-            "messages": [("user", "Apply the two replacements")],
-            "sandbox": {"sandbox_id": sandbox.id},
-            "thread_data": {"workspace_path": str(tmp_path)},
-        },
-        config,
-        context=context,
-    )
+    config = {"configurable": context.copy()}
+    paused = await graph.ainvoke(state, config, context=context)
     actions = paused["__interrupt__"][0].value["actions"]
     assert len(actions) == 1
     assert actions[0]["tool_call_id"] == "replace"
-    assert actions[0]["args_summary"] == args
+    assert actions[0]["args_summary"] == {"path": TEST_PATH, "edits": edits}
     writes.assert_not_called()
     assert target.read_bytes() == source
 

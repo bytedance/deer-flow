@@ -6,11 +6,13 @@ import logging
 import posixpath
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
+from support.str_replace import TEST_PATH, edit_agent
+from support.str_replace import batch_file as batch_file
 
 
 def _sha(text: str) -> str:
@@ -49,50 +51,18 @@ def _middleware(files: dict[str, str]):
     return ReadBeforeWriteMiddleware(content_reader=reader)
 
 
-@pytest.fixture
-def batch_file(tmp_path, monkeypatch):
-    from deerflow.sandbox import tools
-    from deerflow.sandbox.local.local_sandbox import LocalSandbox
-
-    dirs = {}
-    for name in ("workspace", "uploads", "outputs"):
-        directory = tmp_path / name
-        directory.mkdir()
-        dirs[f"{name}_path"] = str(directory)
-    sandbox = LocalSandbox("local:batch-test")
-    reads = MagicMock(wraps=sandbox.read_file)
-    writes = MagicMock(wraps=sandbox.write_file)
-    monkeypatch.setattr(sandbox, "read_file", reads)
-    monkeypatch.setattr(sandbox, "write_file", writes)
-    monkeypatch.setattr(tools, "ensure_sandbox_initialized", lambda _: sandbox)
-    monkeypatch.setattr(tools, "ensure_sandbox_initialized_async", AsyncMock(return_value=sandbox))
-    target = tmp_path / "workspace" / "test.txt"
-    state = {"sandbox": {"sandbox_id": sandbox.id}, "thread_data": dirs, "messages": [HumanMessage(content="Edit the file")]}
-    return target, reads, writes, state
-
-
-def _batch_test_graph(*turns, gate=True, replacement_tool=None, inner_middleware=()):
+def _batch_test_graph(*turns, gate=True, replacement_tool=None):
     from _agent_e2e_helpers import FakeToolCallingModel
-    from langchain.agents import create_agent
 
     from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
-    from deerflow.agents.thread_state import ThreadState
-    from deerflow.sandbox.tools import read_file_tool, str_replace_tool
 
-    calls = [
-        AIMessage(
-            content="",
-            tool_calls=[{"name": name, "args": {"path": "/mnt/user-data/workspace/test.txt", **args}, "id": f"{index}-{position}", "type": "tool_call"} for position, (name, args) in enumerate(turn)],
-        )
-        for index, turn in enumerate(turns)
-    ]
+    responses = []
+    for index, turn in enumerate(turns):
+        calls = [{"name": name, "args": {"path": TEST_PATH, **args}, "id": f"{index}-{position}"} for position, (name, args) in enumerate(turn)]
+        responses.append(AIMessage(content="", tool_calls=calls))
+    model = FakeToolCallingModel(responses=[*responses, AIMessage(content="done")])
     middleware = [ReadBeforeWriteMiddleware()] if gate else []
-    return create_agent(
-        FakeToolCallingModel(responses=[*calls, AIMessage(content="done")]),
-        tools=[read_file_tool, replacement_tool or str_replace_tool],
-        middleware=[*middleware, *inner_middleware],
-        state_schema=ThreadState,
-    )
+    return edit_agent(model, *middleware, replacement=replacement_tool)
 
 
 @pytest.mark.asyncio
@@ -103,20 +73,16 @@ async def test_serial_and_batch_tool_counts_and_file_bytes(batch_file, size, mis
     target, reads, writes, state = batch_file
     source = "".join(f"key_{index:02d} = 'before'\r\n" for index in range(size)).encode()
     target.write_bytes(source)
-    edits = [{"old_str": f"key_{index:02d} = 'before'", "new_str": f"key_{index:02d} = 'after'"} for index in range(size)]
+    edits = [{"old_str": line, "new_str": line.replace("before", "after")} for line in source.decode().splitlines()]
     if missing_last:
         edits[-1]["old_str"] = "absent anchor"
-    if batch:
-        turns = [[("read_file", {})], [("str_replace", {"edits": edits})]]
-    else:
-        turns = [turn for edit in edits for turn in ([("read_file", {})], [("str_replace", edit)])]
+    replacements = [{"edits": edits}] if batch else edits
+    turns = [turn for args in replacements for turn in ([("read_file", {})], [("str_replace", args)])]
 
     result = await _batch_test_graph(*turns).ainvoke(state, {"recursion_limit": 50}, context={"thread_id": "batch-test"})
     calls = [m for m in result["messages"] if isinstance(m, ToolMessage)]
-    committed = size - int(missing_last)
-    if batch and missing_last:
-        committed = 0
-    expected = "".join(f"key_{index:02d} = '{'after' if index < committed else 'before'}'\r\n" for index in range(size)).encode()
+    committed = 0 if batch and missing_last else size - int(missing_last)
+    expected = source.replace(b"'before'", b"'after'", committed)
     assert len(calls) == (2 if batch else 2 * size)
     if batch:
         # One read result, one mark read, and one locked snapshot for the edit.
@@ -135,8 +101,8 @@ async def test_batch_without_read_mark_and_model_side_elision(batch_file, gate):
     from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, elide_blocked_write_payloads
 
     target, _, writes, state = batch_file
-    original = "current anchor"
-    target.write_bytes(original.encode())
+    original = b"current anchor"
+    target.write_bytes(original)
     edits = [{"old_str": "current", "new_str": "replacement"}, {"old_str": "anchor", "new_str": ""}]
     graph = _batch_test_graph([("str_replace", {"edits": edits})], gate=gate)
     result = await graph.ainvoke(state, context={"thread_id": "batch-test"})
@@ -151,13 +117,15 @@ async def test_batch_without_read_mark_and_model_side_elision(batch_file, gate):
     assert WRITE_BLOCK_KEY in tool_message.additional_kwargs
     assert "read its current version" in tool_message.content
     writes.assert_not_called()
-    assert target.read_bytes() == original.encode()
+    assert target.read_bytes() == original
     projected = elide_blocked_write_payloads(messages, min_chars=7)
     assert projected is not None
-    original_call = next(m for m in messages if isinstance(m, AIMessage) and m.tool_calls)
-    projected_call = next(m for m in projected if isinstance(m, AIMessage) and m.tool_calls)
-    assert original_call.tool_calls[0]["args"]["edits"] == edits
-    projected_edits = projected_call.tool_calls[0]["args"]["edits"]
+
+    def call_edits(history):
+        return next(m for m in history if isinstance(m, AIMessage) and m.tool_calls).tool_calls[0]["args"]["edits"]
+
+    assert call_edits(messages) == edits
+    projected_edits = call_edits(projected)
     assert projected_edits[0]["old_str"] != edits[0]["old_str"]
     assert projected_edits[0]["new_str"] != edits[0]["new_str"]
     assert projected_edits[1] == edits[1]
@@ -166,9 +134,11 @@ async def test_batch_without_read_mark_and_model_side_elision(batch_file, gate):
 @pytest.mark.parametrize("check", ["read-before-write", "syntax"])
 @pytest.mark.parametrize("mismatch", ["call_id", "path"])
 def test_batch_with_mismatched_guard_stops_before_writing(batch_file, caplog, check, mismatch):
+    from _agent_e2e_helpers import build_single_tool_call_model
     from langchain.agents.middleware import AgentMiddleware
 
     from deerflow.agents.middlewares.harness_guard_middleware import HarnessGuardMiddleware
+    from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
     from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
     from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
     from deerflow.config.harness_guard_config import HarnessGuardConfig
@@ -181,20 +151,21 @@ def test_batch_with_mismatched_guard_stops_before_writing(batch_file, caplog, ch
             args = {**call["args"], "path": call["args"]["path"].replace("/test.py", "/./test.py")}
             return handler(request.override(tool_call={**call, "args": args}))
 
-    target, _, writes, state = batch_file
+    target, reads, writes, state = batch_file
     target = target.with_suffix(".py")
     source = b"value = 1\n"
     target.write_bytes(source)
-    edits = [{"old_str": "1", "new_str": ")"}]
-    guard = HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True))
-    middleware = [guard] if check == "syntax" else []
-    graph = _batch_test_graph(
-        [("str_replace", {"path": "/mnt/user-data/workspace/test.py", "edits": edits})],
-        gate=check == "read-before-write",
-        inner_middleware=[*middleware, ToolErrorHandlingMiddleware(), ChangeToolRequest()],
-    )
+    # A syntax error could block the edit even if the guard identity check were missing.
+    args = {"path": "/mnt/user-data/workspace/test.py", "edits": [{"old_str": "1", "new_str": "2"}]}
+    model = build_single_tool_call_model(tool_name="str_replace", tool_args=args)
+    if check == "syntax":
+        guard = HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True))
+    else:
+        guard = ReadBeforeWriteMiddleware()
+    graph = edit_agent(model, guard, ToolErrorHandlingMiddleware(), ChangeToolRequest())
     result = graph.invoke(state, context={"thread_id": "batch-test"})
     message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
+    reads.assert_not_called()
     writes.assert_not_called()
     assert target.read_bytes() == source
     assert message.additional_kwargs[TOOL_META_KEY]["status"] == "error"
@@ -212,15 +183,14 @@ async def test_batch_classifies_unreadable_locked_snapshot(batch_file, read_errn
     target.write_bytes(source)
     if read_errno is not None:
         reads.side_effect = OSError(read_errno, "provider refused read")
-    path = "/mnt/user-data/workspace/test.txt"
-    graph = _batch_test_graph([("str_replace", {"path": path, "edits": [{"old_str": "anchor", "new_str": "edited"}]})])
+    graph = _batch_test_graph([("str_replace", {"edits": [{"old_str": "anchor", "new_str": "edited"}]})])
     result = await graph.ainvoke(state, context={"thread_id": "batch-test"})
     message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
     reads.assert_called_once()
     writes.assert_not_called()
     assert target.read_bytes() == source
     assert message.status == "error"
-    assert message.additional_kwargs[WRITE_BLOCK_KEY] == {"path": path, "tool": "str_replace"}
+    assert message.additional_kwargs[WRITE_BLOCK_KEY] == {"path": TEST_PATH, "tool": "str_replace"}
     assert message.additional_kwargs[TOOL_META_KEY]["recommended_next_action"] == "try_alternative"
 
 
@@ -230,13 +200,8 @@ async def test_two_same_turn_batches_cannot_both_use_the_same_read_mark(batch_fi
 
     target, _, writes, state = batch_file
     target.write_bytes(b"a b")
-    graph = _batch_test_graph(
-        [("read_file", {})],
-        [
-            ("str_replace", {"edits": [{"old_str": "a", "new_str": "A"}]}),
-            ("str_replace", {"edits": [{"old_str": "b", "new_str": "B"}]}),
-        ],
-    )
+    calls = [("str_replace", {"edits": [{"old_str": letter, "new_str": letter.upper()}]}) for letter in ("a", "b")]
+    graph = _batch_test_graph([("read_file", {})], calls)
     result = await graph.ainvoke(state, context={"thread_id": "batch-test"})
     replacements = [m for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "str_replace"]
     assert len(replacements) == 2
