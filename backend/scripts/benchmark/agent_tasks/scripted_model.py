@@ -96,8 +96,23 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _is_tool_call(call: Any) -> bool:
+    if not isinstance(call, dict) or not isinstance(call.get("name"), str) or not call["name"]:
+        return False
+    return isinstance(call.get("args", {}), dict) and isinstance(call.get("id", ""), str)
+
+
 def load_script(path: Path) -> list[list[dict[str, Any]]]:
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    """Read a script, or raise ``ScriptFault`` for one that cannot be played as written.
+
+    ``plan`` loads every script before a trial runs. A script that fails only
+    when its step is reached would end the run with a fault of the test double,
+    and a grader would have to tell that from a failure of the agent.
+    """
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as error:
+        raise ScriptFault(f"{path}: the script cannot be read: {type(error).__name__}: {error}") from error
     turns = data.get("turns") if isinstance(data, dict) else None
     if not isinstance(turns, list) or not turns or not all(isinstance(turn, list) and turn for turn in turns):
         raise ScriptFault(f"{path}: a script needs 'turns', a non-empty list of non-empty step lists")
@@ -105,6 +120,11 @@ def load_script(path: Path) -> list[list[dict[str, Any]]]:
         for step in turn:
             if not isinstance(step, dict) or not ({"text", "tool_calls", "block", "raise"} & set(step)):
                 raise ScriptFault(f"{path}: every step needs text, tool_calls, block or raise: {step!r}")
+            if not isinstance(step.get("text", ""), str):
+                raise ScriptFault(f"{path}: 'text' is a string: {step!r}")
+            calls = step.get("tool_calls", [])
+            if not isinstance(calls, list) or ("tool_calls" in step and not calls) or not all(_is_tool_call(call) for call in calls):
+                raise ScriptFault(f"{path}: 'tool_calls' is a non-empty list of calls, each with a 'name', and with 'args' as a mapping when given: {step!r}")
             failure = step.get("raise")
             if isinstance(failure, dict) and not (_is_int(failure.get("status")) or failure.get("error") in _TRANSPORT_ERRORS):
                 raise ScriptFault(f"{path}: a raise mapping needs an integer 'status' or 'error' in {sorted(_TRANSPORT_ERRORS)}: {step!r}")

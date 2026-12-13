@@ -631,6 +631,40 @@ def test_a_script_that_is_wrong_is_told_apart_from_an_error_it_asks_for(tmp_path
     assert load_script(script) == [[{"raise": "boom"}]]
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "turns: [",
+        "turns:\n- - tool_calls: [{args: {}}]\n",
+        "turns:\n- - tool_calls: [{name: '', args: {}}]\n",
+        "turns:\n- - tool_calls: [{name: write_file, args: [1]}]\n",
+        "turns:\n- - tool_calls: []\n",
+        "turns:\n- - tool_calls: write_file\n",
+        "turns:\n- - text: {a: 1}\n",
+    ],
+)
+def test_a_script_that_cannot_be_played_is_refused_when_it_is_loaded(tmp_path: Path, text: str):
+    # Each of these used to load. The first raised a YAML error; the others
+    # failed inside the run, at the step, and the trial was graded as a failure of the agent.
+    script = tmp_path / "script.yaml"
+    script.write_text(text, encoding="utf-8")
+
+    with pytest.raises(ScriptFault, match="script.yaml"):
+        load_script(script)
+    with pytest.raises(ScriptFault, match="cannot be read"):
+        load_script(tmp_path / "missing.yaml")
+
+
+def test_every_committed_script_loads():
+    from scripts.benchmark.agent_tasks.trial import SCRIPTS_DIR
+
+    scripts = sorted(SCRIPTS_DIR.glob("*.yaml"))
+
+    # A script is named for its task.
+    assert scripts and {path.stem for path in scripts} <= {task.id for task in load_tasks()}
+    assert all(load_script(path) for path in scripts)
+
+
 def test_run_exits_nonzero_when_no_trial_got_past_the_harness(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     # A caller that reads only the exit code must not take a run in which nothing ran for a result.
     outcomes = iter([["harness_error", "harness_error"], ["harness_error", "completed"], []])
