@@ -1465,12 +1465,11 @@ async def test_coordinator_recovers_its_decision_and_runs_dependent_workers(work
     assert (await client.post(url, json={**body, "coordinator": False})).status_code == 409
     assert (await client.post(url, json={**body, "run": {"recursion_limit": 401}})).status_code == 409
     async with asyncio.timeout(8):
-        # Leave a second for the driver to settle the decision after the run finishes.
-        assert (await runs.wait(thread_id=first["assignment"]["thread_id"], run_id=planner_run, timeout=7)).status == "success"
         if (driver := state.coordination_workers._drivers.get((owner, task_id))) is not None:
             # Shield the driver so the outer timeout cannot cancel its SQLite
             # query mid-transaction and leave the writer lock held.
             await asyncio.shield(driver)
+        assert (await runs.get(thread_id=first["assignment"]["thread_id"], run_id=planner_run)).status == "success"
     planned = (await client.get(f"{url}/{task_id}")).raise_for_status().json()
     research = next(child for child in planned["children"] if child["objective"] == "wait")
     report = next(child for child in planned["children"] if child["id"] != research["id"])
