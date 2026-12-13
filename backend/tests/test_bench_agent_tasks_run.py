@@ -41,6 +41,7 @@ from scripts.benchmark.agent_tasks.bundle import (
     iter_trials,
     read_experiment,
     read_json,
+    seal_trial,
     staged_scripts_dir,
     staged_tasks_dir,
     trial_dir,
@@ -89,7 +90,8 @@ def _planned(out: Path, task, *, spec: ExperimentSpec | None = None):
     ``run_trial`` runs a trial only under a plan: the record repeats its
     execution id and the seal names it.
     """
-    plan = synthetic.write_plan(out, [task], experiment=(spec or _spec()).name)
+    # No fingerprints: this plan assembled nothing, and the trial under it assembles a real agent.
+    plan = synthetic.write_plan(out, [task], experiment=(spec or _spec()).name, fingerprints=False)
     return load_task(staged_tasks_dir(out) / task.id), plan
 
 
@@ -1579,6 +1581,12 @@ def test_scripted_experiment_runs_both_arms_through_the_gateway_and_writes_the_c
     events_file = trial_dir(damaged, "deliver-csv-summary", "control", 1) / EVENTS_FILE
     kept = [line for line in events_file.read_text(encoding="utf-8").splitlines() if json.loads(line)["event_type"] != "run.delivery"]
     events_file.write_text("\n".join(kept) + "\n", encoding="utf-8", newline="\n")
+    # Evidence that changed after the run is not read at all: the seal no longer holds.
+    edited = {(grade.task_id, grade.arm): grade for grade in grade_output(damaged, tasks_dir=tmp_path / "tasks")}
+    assert (edited["deliver-csv-summary", "control"].triage, edited["deliver-csv-summary", "control"].flags) == ("eval_error", ["seal_broken"])
+    assert "events.jsonl was changed after the trial was sealed" in edited["deliver-csv-summary", "control"].triage_reason
+    # Sealed again, it stands for a trial whose runner collected no receipt.
+    seal_trial(damaged, events_file.parent)
     regraded = {(grade.task_id, grade.arm): grade for grade in grade_output(damaged, tasks_dir=tmp_path / "tasks")}
     assert regraded["deliver-csv-summary", "control"].triage == "blocked" and {"incomplete_evidence", "missing_delivery_receipt"} <= set(regraded["deliver-csv-summary", "control"].flags)
     assert {key: grade.triage for key, grade in regraded.items() if key != ("deliver-csv-summary", "control")} == {key: "behavior" for key in grades if key != ("deliver-csv-summary", "control")}
@@ -1662,11 +1670,14 @@ def test_a_provider_failure_on_a_real_gateway_ends_the_run_in_error_with_the_fal
     assert all(f"/threads/{record.thread_id}/user-data/" in path for path in state["values"]["thread_data"].values())
     foreign = json.loads(json.dumps(state).replace(record.thread_id, "00000000-0000-4000-8000-000000000000"))
     (bundle.directory / STATE_FILE).write_text(json.dumps(foreign), encoding="utf-8", newline="\n")
+    # Sealed again each time: the case is a trial that collected this state, not evidence edited after the run.
+    seal_trial(tmp_path / "out", bundle.directory)
     (grade,) = grade_output(tmp_path / "out", tasks_dir=tmp_path / "tasks")
     assert (grade.triage, grade.passed) == ("blocked", None) and {"incomplete_evidence", "state_thread_mismatch"} <= set(grade.flags)
     # The events alone carry no status. Without the collected state the failure
     # cannot be attributed, so it is still kept out of the pass rate.
     (bundle.directory / STATE_FILE).unlink()
+    seal_trial(tmp_path / "out", bundle.directory)
     (grade,) = grade_output(tmp_path / "out", tasks_dir=tmp_path / "tasks")
     assert (grade.triage, grade.passed) == ("blocked", None) and {"incomplete_evidence", "state_missing"} <= set(grade.flags)
 

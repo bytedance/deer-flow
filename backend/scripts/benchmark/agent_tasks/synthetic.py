@@ -411,7 +411,11 @@ def fallback_state(
 
 
 def retry_warning(detail: str, *, attempts: int = 3) -> str:
-    """A gateway.log line from an interrupted retry (round 5 r11.py, including the empty response)."""
+    """The line the Gateway logs when it decides to retry a failed model call, as a real trial's ``gateway.log`` holds it.
+
+    ``detail`` is the error as the Gateway words it, for example ``HTTP 503``
+    or its sentence for a response without content.
+    """
     return f"2026-12-13 05:59:19 - deerflow.agents.middlewares.llm_error_handling_middleware - WARNING - Transient LLM error on attempt 1/{attempts}; retrying in 30000ms: {detail}\n"
 
 
@@ -457,13 +461,17 @@ def arm_fingerprint(arm: str) -> str:
     return hashlib.sha256(arm.encode("utf-8")).hexdigest()
 
 
-def write_plan(out: Path, tasks: list[TaskSpec], *, experiment: str = "synthetic", trials: int = 1, lever: str = "tool_search.enabled") -> ExperimentRecord:
+def write_plan(out: Path, tasks: list[TaskSpec], *, experiment: str = "synthetic", trials: int = 1, lever: str = "tool_search.enabled", fingerprints: bool = True) -> ExperimentRecord:
     """Write the plan of a synthetic run: ``experiment.json`` and the staged tasks.
 
     It is what ``plan`` leaves, without an assembly: the tasks are staged with
     ``stage_task``, the record has a new execution id, the digests of the staged
     tasks and one fingerprint per arm. Write it before the trials, so that
     ``write_trial`` gives them its execution id and seals them.
+
+    ``fingerprints=False`` leaves the planned fingerprints out, for a test that
+    runs a real trial under this plan: nothing assembled the agent here, so the
+    plan cannot say what the trial will assemble.
     """
     staged = [stage_task(task, staged_tasks_dir(out)) for task in tasks]
     spec = {"name": experiment, "declared_lever": lever, "trials": trials, "tasks": [task.id for task in tasks]}
@@ -474,7 +482,7 @@ def write_plan(out: Path, tasks: list[TaskSpec], *, experiment: str = "synthetic
         spec=spec,
         spec_sha256=hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest(),
         tasks={task.id: TaskDigests(input=task_input_digest(task), grader=task_grader_digest(task)) for task in staged},
-        fingerprints={arm: {task.id: arm_fingerprint(arm) for task in staged} for arm in ("control", "treatment")},
+        fingerprints={arm: {task.id: arm_fingerprint(arm) for task in staged} for arm in ("control", "treatment")} if fingerprints else {},
         trials=trials,
         model={"name": MODEL_NAME},
         descriptor_diff=[lever],
