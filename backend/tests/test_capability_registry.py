@@ -478,3 +478,40 @@ def test_custom_sync_entry_survives_native_coroutine_reuse(name, runtime_bound):
     assert bound.func is host_sync
     assert bound.func() == "host:" + name
     assert bind_selected_task_model([custom], "child")[0] is custom
+
+
+@pytest.mark.parametrize("name", ["task", "batch_task"])
+@pytest.mark.parametrize("entry", ["func", "coroutine"])
+@pytest.mark.parametrize("derive_first", [False, True])
+def test_host_can_replace_bound_delegation_entry_in_place(name, entry, derive_first):
+    from langchain_core.tools import StructuredTool
+
+    from deerflow.models.selection import bind_selected_task_model
+    from deerflow.tools.builtins.batch_task_tool import bind_batch_tools, restrict_batch_continuation
+    from deerflow.tools.builtins.task_tool import bind_task_tool
+    from deerflow.tools.mcp_metadata import tag_mcp_tool
+    from deerflow.tools.tools import bind_inherited_deployment_mcp
+
+    def derive(tool):
+        if name == "task":
+            return bind_selected_task_model([tool], "child")[0]
+        return restrict_batch_continuation([tool], available=False)[0]
+
+    def host_sync(**kwargs):
+        return "host:" + name
+
+    async def host_async(**kwargs):
+        return "async:" + name
+
+    custom = bind_task_tool(object()) if name == "task" else bind_batch_tools(submitter_provider=lambda: None)[0]
+    if derive_first:
+        custom = derive(custom)
+    setattr(custom, entry, host_sync if entry == "func" else host_async)
+    expected = (custom.func, custom.coroutine)
+    if not derive_first:
+        custom = derive(custom)
+    source = tag_mcp_tool(StructuredTool.from_function(lambda: "ok", name="query", description="Query"), server_name="shared", transport="stdio")
+    bound, _ = bind_inherited_deployment_mcp([custom, source], "alice", {"reports": "shared"})
+    assert (bound.func, bound.coroutine) == expected
+    if entry == "func":
+        assert bound.func() == "host:" + name

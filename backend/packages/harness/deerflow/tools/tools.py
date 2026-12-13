@@ -3,7 +3,7 @@ import itertools
 import logging
 import threading
 from functools import wraps
-from weakref import WeakValueDictionary
+from weakref import ReferenceType, ref
 
 from langchain.tools import BaseTool
 from langchain_core.language_models import BaseChatModel
@@ -162,16 +162,23 @@ def _write_file_budget_note(max_tokens: int | None) -> str | None:
     )
 
 
-# Only framework-created copies are delegation slots. Hosts may reuse any
-# combination of name, schema and entry points. Do not infer provenance from
-# those fields or keep a graph (and its runtime) alive after disposal.
-_delegation_copies: WeakValueDictionary[tuple[int, int], BaseTool] = WeakValueDictionary()
-_delegation_lock = threading.Lock()
+# A host can copy a tool or edit either entry point on an SDK-bound tool.
+# Track the exact slot and its original callables without retaining the graph.
+_delegation_copies: dict[tuple[int, int], tuple[ReferenceType, ReferenceType | None, ReferenceType]] = {}
+_delegation_lock = threading.RLock()
 
 
 def _register_delegation_copy(original: BaseTool, bound: BaseTool) -> BaseTool:
+    key = (id(original), id(bound))
+
+    def discard(dead):
+        with _delegation_lock:
+            slot = _delegation_copies.get(key)
+            if slot is not None and slot[0] is dead:
+                del _delegation_copies[key]
+
     with _delegation_lock:
-        _delegation_copies[id(original), id(bound)] = bound
+        _delegation_copies[key] = (ref(bound, discard), ref(bound.func) if bound.func is not None else None, ref(bound.coroutine))
     return bound
 
 
@@ -179,7 +186,13 @@ def _matches_builtin(tool: BaseTool, original: BaseTool) -> bool:
     if tool is original:
         return True
     with _delegation_lock:
-        return _delegation_copies.get((id(original), id(tool))) is tool
+        slot = _delegation_copies.get((id(original), id(tool)))
+        if slot is None:
+            return False
+        instance, sync, coroutine = slot
+        if instance() is not tool or tool.coroutine is None or coroutine() is not tool.coroutine:
+            return False
+        return tool.func is None if sync is None else tool.func is not None and sync() is tool.func
 
 
 def bind_inherited_deployment_mcp(tools: list[BaseTool], owner: str, eligible: dict[str, str]) -> list[BaseTool]:
