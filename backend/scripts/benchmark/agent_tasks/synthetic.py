@@ -285,6 +285,45 @@ def recovered_events(
     return log.events
 
 
+def _approval_request(tool_call_id: str, path: str) -> dict[str, Any]:
+    request_id = "tool_approval:00000000000040008000000000000003"
+    action = {
+        "request_id": request_id,
+        "tool_call_id": tool_call_id,
+        "tool_name": "write_file",
+        "args": {"path": f"{VIRTUAL_USER_DATA}/{path}"},
+        "reason": "Human approval is required for this operation.",
+    }
+    return {"version": 2, "kind": "hitl_approval", "request_id": request_id, "actions": [action]}
+
+
+def approval_pause_events(prompt: str, path: str = "outputs/summary.json", *, model: str = MODEL_NAME) -> list[dict[str, Any]]:
+    """A run that stops at a tool approval which nobody answers.
+
+    The shape is that of a real trial with ``hitl_approval`` on. The write waits
+    for a person, the graph is interrupted, and the run ends
+    ``waiting_for_input``: a ``run.error`` of type ``GraphInterrupt``, then
+    ``run.end`` and an empty ``run.delivery``. The agent did nothing wrong, and
+    nothing was written. Pair it with ``run_record(events,
+    status="waiting_for_input")`` and ``approval_pause_state``.
+
+    An agent that asks its own clarifying question is another case: that run
+    ends ``success``.
+    """
+    log = EventLog(model=model)
+    log.start(prompt)
+    (call_id,) = log.ai(tool_calls=[{"name": "write_file", "args": {"path": f"{VIRTUAL_USER_DATA}/{path}"}}])
+    log.run_error(f"(Interrupt(value={_approval_request(call_id, path)!r}, id='00000000000040008000000000000004'),)", error_type="GraphInterrupt")
+    log.finish(status="waiting_for_input")
+    return log.events
+
+
+def approval_pause_state(prompt: str = "go", path: str = "outputs/summary.json", *, tool_call_id: str = "call_1") -> dict[str, Any]:
+    """``state.json`` of the run in ``approval_pause_events``: the ``tools`` node is next and holds the pending approval."""
+    task = {"id": "00000000-0000-4000-8000-000000000005", "name": "tools", "interrupts": [{"value": _approval_request(tool_call_id, path)}]}
+    return thread_state(prompt) | {"next": ["tools"], "tasks": [task]}
+
+
 def thread_data_paths(thread_id: str = THREAD_ID, *, user_id: str = USER_ID) -> dict[str, str]:
     """``values.thread_data`` matching the path layout ``ThreadDataMiddleware`` writes."""
     base = f"/tmp/synthetic/.deer-flow/users/{user_id}/threads/{thread_id}/user-data"

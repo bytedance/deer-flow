@@ -503,6 +503,16 @@ def test_synthetic_failures_have_the_shape_of_real_failed_runs():
     assert [event["event_type"] for event in cancelled] == ["run.start", "llm.human.input", "run.error", "run.error", "run.delivery", "run.terminal"]
     assert cancelled[2]["metadata"] == {"error_type": "CancelledError"} and cancelled[-1]["content"] == {"status": "interrupted"}
 
+    # A tool approval that nobody answers, as a real trial with ``hitl_approval`` on left it.
+    paused = synthetic.approval_pause_events("p")
+    assert [event["event_type"] for event in paused] == ["run.start", "llm.human.input", "llm.ai.response", "run.error", "run.end", "run.delivery", "run.terminal"]
+    assert paused[3]["metadata"] == {"error_type": "GraphInterrupt"} and "'kind': 'hitl_approval'" in paused[3]["content"]
+    assert paused[-2]["content"]["presented"] == 0 and paused[-1]["content"] == {"status": "waiting_for_input"}
+    assert synthetic.run_record(paused, status="waiting_for_input")["status"] == "waiting_for_input"
+    state = synthetic.approval_pause_state("p")
+    assert state["next"] == ["tools"] and state["tasks"][0]["interrupts"][0]["value"]["kind"] == "hitl_approval"
+    assert state["tasks"][0]["interrupts"][0]["value"]["actions"][0]["tool_call_id"] == paused[2]["content"]["tool_calls"][0]["id"]
+
 
 def test_grades_round_trip_and_keep_excluded_trials_without_a_verdict(tmp_path: Path):
     graded = GradeRecord(
