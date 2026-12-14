@@ -15,7 +15,7 @@ from app.gateway.deps import is_admin_user, require_admin_user
 from app.gateway.persistent_writes import run_drained_write
 from deerflow.capabilities.runtime import McpCatalog
 from deerflow.config.app_config import get_app_config
-from deerflow.config.subagents_config import McpSelection
+from deerflow.config.subagents_config import INDEPENDENT_MCP_DISABLED, McpSelection, independent_mcp_enabled
 from deerflow.persistence.managed_subagents import (
     ManagedSubagentDefinition,
     ManagedSubagentExistsError,
@@ -117,7 +117,9 @@ async def _request_owner(request: Request) -> str | None:
     return str(user_id) if user_id else None
 
 
-def _binding_owners(selection: list[str] | None, owner: str | None) -> dict[str, str]:
+def _binding_owners(selection: list[str] | None, owner: str | None, app_config) -> dict[str, str]:
+    if selection is not None and not independent_mcp_enabled(app_config):
+        raise HTTPException(422, [{"loc": ["mcp_plugins"], "type": "value_error", "msg": INDEPENDENT_MCP_DISABLED}])
     if not selection:
         return {}
     try:
@@ -147,8 +149,11 @@ def _validate_model(model: str, app_config) -> None:
 def _validate_path_name(name: str, *, for_creation: bool = False) -> str:
     try:
         return normalize_managed_subagent_name(name, for_creation=for_creation)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValueError:
+        reason = "Invalid subagent name. Use letters, digits and hyphens."
+        if for_creation and MANAGED_SUBAGENT_NAME_PATTERN.fullmatch(name):
+            reason = "The subagent name is a reserved Windows device name."
+        raise HTTPException(422, [{"loc": ["name"], "type": "value_error", "msg": reason}]) from None
 
 
 def _explicit_overrides(name: str, app_config) -> dict[str, Any]:
@@ -241,12 +246,12 @@ async def create_managed_subagent(request: Request, body: ManagedSubagentCreateR
     await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL, pat_scope="subagents:write")
     _validate_path_name(body.name, for_creation=True)
     owner = await _request_owner(request)
+    app_config = await asyncio.to_thread(get_app_config)
     try:
-        owners = await asyncio.to_thread(_binding_owners, body.mcp_plugins, owner)
+        owners = await asyncio.to_thread(_binding_owners, body.mcp_plugins, owner, app_config)
         definition = ManagedSubagentDefinition(**body.model_dump(exclude_none=True), mcp_personal_owners=owners)
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=_validation_detail(exc)) from None
-    app_config = await asyncio.to_thread(get_app_config)
     _validate_model(definition.model, app_config)
     if definition.name in BUILTIN_SUBAGENTS or definition.name in app_config.subagents.custom_agents:
         raise HTTPException(status_code=409, detail=f"Subagent name '{definition.name}' is reserved by a built-in or config.yaml definition.")
@@ -272,12 +277,21 @@ async def update_managed_subagent(name: str, request: Request, body: ManagedSuba
     store = await asyncio.to_thread(get_managed_subagent_store, app_config)
     owner = await _request_owner(request)
     changes = body.model_dump(exclude_unset=True)
+    # Catalog I/O must not hold SQLite's database-wide writer lock. Defer
+    # validation errors until the locked row establishes existence and visibility.
+    binding_error = None
+    if "mcp_plugins" in changes:
+        try:
+            changes["mcp_personal_owners"] = await asyncio.to_thread(_binding_owners, body.mcp_plugins, owner, app_config)
+        except HTTPException as exc:
+            binding_error = exc
 
     def apply_changes(existing: ManagedSubagentDefinition) -> ManagedSubagentDefinition:
         if "mcp_plugins" in changes:
             if any(bound != owner for bound in existing.mcp_personal_owners.values()):
                 raise HTTPException(409, "The MCP selection contains hidden bindings. Omit mcp_plugins to edit other fields.")
-            changes["mcp_personal_owners"] = _binding_owners(body.mcp_plugins, owner)
+            if binding_error is not None:
+                raise binding_error
         try:
             updated = ManagedSubagentDefinition.model_validate({**existing.model_dump(), **changes})
         except ValidationError as exc:

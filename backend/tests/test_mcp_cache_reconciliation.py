@@ -3042,21 +3042,26 @@ async def test_readded_oauth_grant_retires_peer_discovery_state(reconciler, monk
 @pytest.mark.parametrize("transport", ["http", "sse"])
 async def test_dispatch_reuses_parsing_but_checks_each_request(tmp_path, monkeypatch, transport):
     import os
+    import sys
     from unittest.mock import Mock
 
     import httpx
     from langchain_core.tools import ToolException
 
     from deerflow.config import app_config
+    from deerflow.config.extensions_config import get_extensions_config
     from deerflow.mcp import client, lifecycle
 
     cfg = tmp_path / "extensions_config.json"
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
     monkeypatch.setattr(app_config, "peek_loaded_app_config", lambda **kwargs: None)
     server = _http(type=transport, oauth={"grant_type": "refresh_token", "token_url": "https://issuer.test/token", "refresh_token": "fixture"})
+    monkeypatch.setenv("DF_TEST_POLICY", "first")
+    server["headers"] = {"X-Fixture": "$DF_TEST_POLICY"}
     ledger = {"version": 1, "servers": {"reports": "a" * 32}}
     raw = {"mcpServers": {"reports": server}, lifecycle.LIFECYCLE_KEY: ledger}
     cfg.write_text(json.dumps(raw), encoding="utf-8")
+    shared = get_extensions_config()
     admitted = ExtensionsConfig.from_file().mcp_servers["reports"]
     verify = client.deployment_transport_verifier("reports", admitted, refresh_generation="a" * 32)
     parse = Mock(wraps=ExtensionsConfig.model_validate)
@@ -3082,15 +3087,24 @@ async def test_dispatch_reuses_parsing_but_checks_each_request(tmp_path, monkeyp
         assert len(sent) == compare.call_count == 4
         assert 4 <= len(reads) <= 5 and threading.get_ident() not in reads
         assert parse.call_count == tokens.call_count == 1
+        # A consumer of the public config singleton cannot change the disk policy.
+        monkeypatch.setattr(shared.mcp_servers["reports"], "enabled", False)
+        await http.post(server["url"])
+        monkeypatch.setenv("DF_TEST_POLICY", "changed")
+        with pytest.raises(ToolException, match="connection changed"):
+            await http.post(server["url"])
+        monkeypatch.setenv("DF_TEST_POLICY", "first")
         stat = cfg.stat()
         ledger["servers"]["reports"] = "b" * 32
         replacement = tmp_path / "next"
         replacement.write_text(json.dumps(raw), encoding="utf-8")
         os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-        replacement.replace(cfg)
+        writer = await asyncio.create_subprocess_exec(sys.executable, "-c", "import os, sys; os.replace(*sys.argv[1:])", str(replacement), str(cfg))
+        assert await writer.wait() == 0
+        assert cfg.stat().st_mtime_ns == stat.st_mtime_ns and cfg.stat().st_size == stat.st_size
         with pytest.raises(ToolException, match="connection changed"):
             await http.post(server["url"])
-        assert parse.call_count == tokens.call_count == 2
+        assert parse.call_count == tokens.call_count == 3
         for broken in ("{", '{"mcpServers": 42}'):
             cfg.write_text(broken, encoding="utf-8")
             with pytest.raises(ToolException, match="could not be verified"):
@@ -3098,7 +3112,7 @@ async def test_dispatch_reuses_parsing_but_checks_each_request(tmp_path, monkeyp
         cfg.unlink()
         with pytest.raises(ToolException):
             await http.post(server["url"])
-        assert len(sent) == 4
+        assert len(sent) == 5
 
 
 @pytest.mark.asyncio

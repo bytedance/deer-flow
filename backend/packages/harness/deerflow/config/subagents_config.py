@@ -220,6 +220,8 @@ class CustomSubagentConfig(BaseModel):
 class SubagentsAppConfig(BaseModel):
     """Configuration for the subagent system."""
 
+    independent_mcp_enabled: bool = Field(default=False, description="Allow subagents to select MCP installations independently of the lead.")
+
     timeout_seconds: int = Field(
         default=1800,
         ge=1,
@@ -371,6 +373,15 @@ _subagents_config: SubagentsAppConfig = SubagentsAppConfig()
 def get_subagents_app_config() -> SubagentsAppConfig:
     """Get the current subagents configuration."""
     return _subagents_config
+
+
+INDEPENDENT_MCP_DISABLED = "Independent MCP selection requires subagents.independent_mcp_enabled in config.yaml"
+
+
+def independent_mcp_enabled(app_config: object | None) -> bool:
+    """Use the host snapshot, falling back to the same settings as the registry."""
+    settings = get_subagents_app_config() if app_config is None else getattr(app_config, "subagents", app_config)
+    return getattr(settings, "independent_mcp_enabled", False) is True
 
 
 def load_subagents_config_from_dict(config_dict: dict) -> None:

@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, c
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.authz.principal import normalize_authz_attributes
 from deerflow.config.subagent_batches_config import MAX_ITEMS_PER_BATCH_CEILING
+from deerflow.config.subagents_config import INDEPENDENT_MCP_DISABLED, independent_mcp_enabled
 from deerflow.config.tool_output_config import ToolOutputConfig
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
 from deerflow.mcp_scope import (
@@ -356,6 +357,10 @@ async def batch_task(
     interaction_policy = resolve_run_interaction_policy({"configurable": runtime.config.get("configurable", {}) if runtime is not None else {}, "context": context})
     config = interaction_policy.apply_to_subagent(config)
 
+    independent = independent_mcp_enabled(app_config)
+    if config.mcp_plugins is not None and not independent:
+        return _result(tool_call_id, content=INDEPENDENT_MCP_DISABLED, error=True)
+
     resolved_skills = resolve_subagent_skills(config, metadata.get("available_skills"))
     if resolved_skills != config.skills:
         config = replace(config, skills=resolved_skills)
@@ -400,7 +405,7 @@ async def batch_task(
     snapshot.pop("mcp_plugins")
     owners = snapshot.pop("mcp_personal_owners")
     snapshot["prompt_overlay"] = config.prompt_overlay.model_dump()
-    selected = config.effective_mcp_plugins(metadata)
+    selected = config.effective_mcp_plugins(metadata) if independent else metadata.get("mcp_plugins")
     if owners is not None and selected is not None:
         selected = [key for key in selected if key not in owners or owners[key] == user_id]
     execution_spec = {
@@ -408,7 +413,6 @@ async def batch_task(
         "parent_model": metadata.get("model_name"),
         "tool_groups": metadata.get("tool_groups"),
         "mcp_plugins": selected,
-        "mcp_owner_verified": resolve_runtime_owner(runtime) is not None,
         "user_role": context.get("user_role"),
         "oauth_provider": context.get("oauth_provider"),
         "oauth_id": context.get("oauth_id"),
@@ -416,7 +420,9 @@ async def batch_task(
         "is_internal": context.get("is_internal") is True,
         "authz_attributes": normalize_authz_attributes(context.get("authz_attributes")),
     }
-    if selected and config.mcp_plugins is None:
+    if independent:
+        execution_spec["mcp_owner_verified"] = resolve_runtime_owner(runtime) is not None
+    if independent and selected and config.mcp_plugins is None:
         execution_spec["mcp_legacy_ids"] = True
     if config.mcp_plugins is not None:
         execution_spec["mcp_explicit_selection"] = True

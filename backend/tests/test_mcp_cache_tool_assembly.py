@@ -159,7 +159,7 @@ def test_selected_discovery_uses_current_groups(tmp_path, monkeypatch, scenario)
     from deerflow.mcp.cache import reset_mcp_tools_cache
     from deerflow.tools.mcp_metadata import get_mcp_source
 
-    config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+    config = AppConfig.model_validate({"subagents": {"independent_mcp_enabled": True}, "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
     monkeypatch.setattr("deerflow.config.paths._paths", None)
     path = tmp_path / "extensions.json"
@@ -325,7 +325,7 @@ def test_inherited_tool_precedence_keeps_only_eligible_name_winners(tmp_path, mo
         return results, cache._cache_generation
 
     monkeypatch.setattr(cache, "discover_selected_servers", discover)
-    app = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+    app = AppConfig.model_validate({"subagents": {"independent_mcp_enabled": True}, "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
     tools = get_available_tools(
         app_config=app,
         mcp_user_id=owner or "",
@@ -349,7 +349,7 @@ def test_selected_discovery_rejects_results_after_a_reset(tmp_path, monkeypatch,
     from deerflow.mcp.user_config import user_mcp_config_path
     from deerflow.tools.mcp_metadata import get_mcp_source
 
-    config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+    config = AppConfig.model_validate({"subagents": {"independent_mcp_enabled": True}, "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
     monkeypatch.setattr("deerflow.config.paths._paths", None)
     path = tmp_path / "extensions.json"
@@ -441,7 +441,7 @@ def test_full_discovery_cannot_replace_a_newer_selected_revision(tmp_path, monke
     )
     extension_file = tmp_path / "extensions.json"
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extension_file))
-    config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+    config = AppConfig.model_validate({"subagents": {"independent_mcp_enabled": True}, "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
 
     def write_revision(label):
         raw = {"mcpServers": {"linked": {"command": sys.executable, "args": [str(server), str(events), label], "capability": {"id": "chosen"}}}}
@@ -502,7 +502,7 @@ def test_selected_discovery_rechecks_the_catalog_before_starting_services(tmp_pa
     )
     extension_file = tmp_path / "extensions.json"
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extension_file))
-    config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+    config = AppConfig.model_validate({"subagents": {"independent_mcp_enabled": True}, "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
 
     first, second = "first-source", "second-source"
     if change == "literal-id":
@@ -585,7 +585,7 @@ def test_legacy_personal_selection_checks_deployment_catalog_before_discovery(tm
 
     monkeypatch.setattr(McpCatalog, "load", classmethod(change_after_first_resolution))
     monkeypatch.setattr("deerflow.mcp.tools.get_mcp_tools_by_server", discover)
-    config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+    config = AppConfig.model_validate({"subagents": {"independent_mcp_enabled": True}, "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
     reset_mcp_tools_cache()
     try:
         tools = get_available_tools(app_config=config, mcp_plugins=["reports"], subagent_mcp_legacy_ids=True, mcp_user_id="alice")
@@ -623,7 +623,7 @@ def test_selected_discovery_recovers_deployment_tools_when_personal_catalog_chan
         return {"public": ServerDiscoveryResult((tool,))}, cache._cache_generation
 
     monkeypatch.setattr(cache, "discover_selected_servers", discover)
-    app = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+    app = AppConfig.model_validate({"subagents": {"independent_mcp_enabled": True}, "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
     cache.reset_mcp_tools_cache()
     try:
         tools = get_available_tools(app_config=app, mcp_user_id="alice", mcp_plugins=["deployment:reports", "personal:mine"], subagent_mcp_legacy_ids=False)
@@ -698,7 +698,7 @@ def test_personal_discovery_rechecks_catalog_after_host_authorization(tmp_path, 
 
     monkeypatch.setattr(personal_access, "authorized_personal_config", authorize)
     monkeypatch.setattr("deerflow.mcp.tools._prepare_server_discovery", prepare)
-    app = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+    app = AppConfig.model_validate({"subagents": {"independent_mcp_enabled": True}, "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
     cache.reset_mcp_tools_cache()
     try:
         get_available_tools(app_config=app, mcp_user_id="alice", mcp_plugins=["reports"], subagent_mcp_legacy_ids=True)
@@ -744,7 +744,7 @@ def test_selected_deployment_rechecks_catalog_after_oauth_preparation(tmp_path, 
 
     monkeypatch.setattr("deerflow.mcp.tools.get_initial_oauth_headers", initial_headers)
     monkeypatch.setattr("deerflow.mcp.tools._prepare_server_client", lambda *args, **kwargs: pytest.fail("SDK client built from an expired selection"))
-    app = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+    app = AppConfig.model_validate({"subagents": {"independent_mcp_enabled": True}, "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
     cache.reset_mcp_tools_cache()
     try:
         scoped_alias = change == "scoped-alias-deployment-outage"
@@ -839,7 +839,7 @@ async def test_cancelled_assembly_abandons_discovery_and_releases_its_claim(tmp_
 
     monkeypatch.setattr("deerflow.mcp.tools.get_initial_oauth_headers", prepare_headers)
     monkeypatch.setattr("deerflow.mcp.tools._prepare_server_client", lambda *args, **kwargs: pytest.fail("Cancelled assembly reached SDK construction"))
-    app = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+    app = AppConfig.model_validate({"subagents": {"independent_mcp_enabled": True}, "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
     cache.reset_mcp_tools_cache()
     assembly = asyncio.create_task(run_assembly(assemble))
     try:
@@ -895,7 +895,7 @@ def test_inherited_submit_winner_keeps_its_name(tmp_path, monkeypatch, runtime, 
     def sources(ids, inherit):
         selected = [f"deployment:{key}" for key in ids] if scoped else ids
         tools = get_available_tools(
-            app_config=AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}}),
+            app_config=AppConfig.model_validate({"subagents": {"independent_mcp_enabled": True}, "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}}),
             mcp_user_id="alice" if split else "",
             mcp_plugins=selected,
             subagent_mcp_legacy_ids=not scoped,

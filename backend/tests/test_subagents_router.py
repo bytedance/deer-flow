@@ -217,6 +217,7 @@ async def test_ordinary_user_can_list_but_cannot_read_prompts_or_write():
 
 
 async def test_read_redaction_and_write_authorization_share_admin_fallback(monkeypatch, tmp_path):
+    router.get_app_config().subagents.independent_mcp_enabled = True
     from deerflow.capabilities.runtime import installation_id
     from deerflow.mcp.user_config import user_mcp_config_path
 
@@ -333,6 +334,8 @@ async def test_invalid_path_name_returns_422(operation: str):
         else:
             await router.delete_managed_subagent("../planner", _request("admin"))
     assert excinfo.value.status_code == 422
+    assert excinfo.value.detail[0]["loc"] == ["name"]
+    assert "../planner" not in str(excinfo.value.detail)
 
 
 @pytest.mark.parametrize("name", ["nul", "NUL", "Nul", "con", "prn", "aux", "com1", "lpt9"])
@@ -357,7 +360,31 @@ async def test_delete_managed_subagent_allows_windows_reserved_names(name: str):
     assert excinfo.value.status_code == 404
 
 
+async def test_independent_mcp_is_opt_in_and_rollback_keeps_stored_selection():
+    app = router.get_app_config()
+    assert app.subagents.independent_mcp_enabled is False
+    admin = _request("admin")
+    create = router.ManagedSubagentCreateRequest(name="reader", description="Read", system_prompt="Read", mcp_plugins=[])
+    with pytest.raises(HTTPException) as disabled:
+        await router.create_managed_subagent(admin, create)
+    assert disabled.value.status_code == 422
+    assert "independent_mcp_enabled" in str(disabled.value.detail)
+    await router.create_managed_subagent(admin, create.model_copy(update={"mcp_plugins": None}))
+    update = router.ManagedSubagentUpdateRequest
+    with pytest.raises(HTTPException) as disabled:
+        await router.update_managed_subagent("reader", admin, update(mcp_plugins=["private-input"]))
+    assert disabled.value.status_code == 422
+    assert "private-input" not in str(disabled.value.detail)
+    app.subagents.independent_mcp_enabled = True
+    saved = await router.update_managed_subagent("reader", admin, update(mcp_plugins=[]))
+    assert saved.mcp_plugins == [] and not saved.mcp_plugins_hidden
+    app.subagents.independent_mcp_enabled = False
+    assert (await router.update_managed_subagent("reader", admin, update(description="Edited"))).mcp_plugins == []
+    assert (await router.update_managed_subagent("reader", admin, update(mcp_plugins=None))).mcp_plugins is None
+
+
 async def test_managed_mcp_crud_and_validation(tmp_path, monkeypatch):
+    router.get_app_config().subagents.independent_mcp_enabled = True
     import json
 
     from fastapi import FastAPI
@@ -426,6 +453,7 @@ async def test_managed_mcp_crud_and_validation(tmp_path, monkeypatch):
 
 
 async def test_managed_personal_installation_is_owner_bound_and_redacted(tmp_path, monkeypatch):
+    router.get_app_config().subagents.independent_mcp_enabled = True
     import json
 
     from deerflow.capabilities.runtime import installation_id
@@ -467,6 +495,15 @@ async def test_managed_personal_installation_is_owner_bound_and_redacted(tmp_pat
         assert conflict.value.status_code == 409
         assert key not in str(conflict.value.detail)
     assert FileManagedSubagentStore().get("reader").description == "Read"
+    path.write_text(json.dumps({"mcpServers": {"shared": {"command": "unused", "capability": {"id": "public"}}}}), encoding="utf-8")
+    await router.update_managed_subagent("reader", alice, update(mcp_plugins=["public", key]))
+    mixed = next(item for item in (await router.list_subagents(bob)).subagents if item.name == "reader")
+    assert mixed.mcp_plugins == ["public"] and mixed.mcp_plugins_hidden
+    with pytest.raises(HTTPException) as conflict:
+        await router.update_managed_subagent("reader", bob, update(mcp_plugins=mixed.mcp_plugins))
+    assert conflict.value.status_code == 409
+    assert FileManagedSubagentStore().get("reader").mcp_plugins == ["public", key]
+    await router.update_managed_subagent("reader", alice, update(mcp_plugins=[key]))
     personal.unlink()
     await asyncio.gather(
         router.update_managed_subagent("reader", bob, update(description="Bob")),
@@ -501,6 +538,7 @@ async def test_managed_get_resolves_sqlite_off_the_event_loop(tmp_path, monkeypa
             "database": DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)),
         }
     )
+    config.subagents.independent_mcp_enabled = True
     store = make_managed_subagent_store(config)
     engine = store._Session.kw["bind"]
     Base.metadata.create_all(engine, tables=[ManagedSubagentRow.__table__])
@@ -522,5 +560,29 @@ async def test_managed_get_resolves_sqlite_off_the_event_loop(tmp_path, monkeypa
         definition = next(item for item in catalog.subagents if item.name == "reader")
         assert definition.mcp_plugins == []
         assert resolutions and main not in resolutions
+
+        # Loading a catalog may block on another filesystem. A concurrent
+        # writer must still be able to commit before the PUT checks ownership.
+        loading, release = threading.Event(), threading.Event()
+
+        def load(owner):
+            loading.set()
+            assert release.wait(timeout=10)
+            return SimpleNamespace(installations={"shared": ("deployment", "reports")})
+
+        monkeypatch.setattr(router.McpCatalog, "load", load)
+        bob = _request("admin")
+        bob.state.user.id = "bob"
+        update = asyncio.create_task(router.update_managed_subagent("reader", bob, router.ManagedSubagentUpdateRequest(mcp_plugins=["shared"])))
+        try:
+            assert await asyncio.to_thread(loading.wait, 5)
+            alice = router.ManagedSubagentDefinition(name="reader", description="Alice", system_prompt="Read", mcp_plugins=["private"], mcp_personal_owners={"private": "alice"})
+            await asyncio.to_thread(store.update, alice)
+        finally:
+            release.set()
+            with pytest.raises(HTTPException) as conflict:
+                await update
+        assert conflict.value.status_code == 409
+        assert store.get("reader") == alice
     finally:
         engine.dispose()

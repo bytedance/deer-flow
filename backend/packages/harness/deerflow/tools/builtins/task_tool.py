@@ -23,6 +23,7 @@ from deerflow.agents.middlewares.receipt_verification import verify_receipt_cita
 from deerflow.authz.principal import normalize_authz_attributes
 from deerflow.community.ragflow.sources import cited_source_artifact
 from deerflow.config import get_app_config
+from deerflow.config.subagents_config import INDEPENDENT_MCP_DISABLED, independent_mcp_enabled
 from deerflow.extensions import resolve_run_extensions
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
 from deerflow.mcp_scope import (
@@ -1085,6 +1086,9 @@ async def task_tool(
         )
     assert preflight_config is not None
     config = preflight_config
+    independent = independent_mcp_enabled(runtime_app_config)
+    if config.mcp_plugins is not None and not independent:
+        return result_command(tool_call_id=tool_call_id, status="failed", error=INDEPENDENT_MCP_DISABLED)
     # Rejected delegations must not serialize the retained history. Capture
     # after delegation validation, before child setup (including tool loading).
     context_snapshot = ParentContextSnapshot.from_state(runtime.state) if context_mode == "snapshot" and runtime is not None else None
@@ -1217,12 +1221,13 @@ async def task_tool(
         "include_upload_tool": upload_state_available,
         "mcp_user_id": mcp_owner or "",
     }
-    selected = config.effective_mcp_plugins(metadata)
-    if selected is not None:
+    selected = config.effective_mcp_plugins(metadata) if independent else metadata.get("mcp_plugins")
+    if selected is not None and independent:
         available_tools_kwargs["subagent_mcp_legacy_ids"] = config.mcp_plugins is None
         available_tools_kwargs["subagent_mcp_explicit"] = config.mcp_plugins is not None
         if selected and config.mcp_plugins is None:
             available_tools_kwargs["mcp_preserve_inherited_names"] = True
+    if selected is not None:
         available_tools_kwargs["mcp_plugins"] = selected
     if config.mcp_personal_owners is not None:
         available_tools_kwargs["mcp_personal_owners"] = config.mcp_personal_owners

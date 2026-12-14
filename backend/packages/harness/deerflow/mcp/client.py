@@ -3,17 +3,19 @@
 import hashlib
 import json
 import logging
+import os
 import threading
-import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from pathlib import Path
 from typing import Any
 
 from anyio import CancelScope
 from anyio.lowlevel import checkpoint
 
-from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, get_extensions_config
+from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
+from deerflow.config.file_signature import ConfigSignature, read_config_with_signature
 from deerflow.mcp.headers import illegal_header_value_reason
 from deerflow.utils.assembly_io import check_assembly_cancelled
 
@@ -127,37 +129,50 @@ def _deployment_transport_policy(server: McpServerConfig) -> dict[str, Any]:
     return policy
 
 
-def _current_deployment_mcp_configs() -> tuple[ExtensionsConfig, ExtensionsConfig]:
-    """Read the disk catalog and effective policy beyond a run's snapshot."""
+# Keep one private revision. The public config singleton is mutable and
+# intentionally serves last-known-good data on parse errors. Neither property
+# is appropriate at the network boundary. Never cache an authorization result.
+_policy_lock = threading.Lock()
+_policy_revision: tuple[Path, ConfigSignature] | None = None
+_policy_config = ExtensionsConfig()
+_policy_env: dict[str, str | None] = {}
+_policy_generations: dict[str, str] | None = None
+
+
+def _disk_policy(server_name: str, *, with_generation: bool) -> tuple[McpServerConfig | None, str | None]:
+    from deerflow.mcp.lifecycle import refresh_grant_tokens
+
+    global _policy_revision, _policy_config, _policy_env, _policy_generations
+    with _policy_lock:
+        path = ExtensionsConfig.resolve_config_path()
+        if path is None:
+            return None, None
+        data, signature = read_config_with_signature(path)
+        if _policy_revision != (path, signature) or any(os.getenv(key) != value for key, value in _policy_env.items()):
+            env: dict[str, str | None] = {}
+            raw = json.loads(data.decode("utf-8-sig"))
+            _policy_config = ExtensionsConfig.model_validate(ExtensionsConfig.resolve_env_variables(raw, resolved_env=env))
+            _policy_env = env
+            _policy_revision = (path, signature)
+            _policy_generations = None
+        if with_generation and _policy_generations is None:
+            _policy_generations = refresh_grant_tokens(_policy_config)
+        server = _policy_config.mcp_servers.get(server_name)
+        return server.model_copy(deep=True) if server is not None else None, (_policy_generations or {}).get(server_name)
+
+
+def _current_policy(server_name: str, *, with_generation: bool = False) -> tuple[McpServerConfig | None, str | None]:
     from deerflow.config.app_config import get_app_config, peek_loaded_app_config
 
-    # Validate the disk revision before using the operator's merged policy.
-    disk = get_extensions_config(require_current_disk=True)
+    server, generation = _disk_policy(server_name, with_generation=with_generation)
     app = peek_loaded_app_config(use_runtime_override=False)
-    effective = get_app_config(use_runtime_override=False).extensions if app is not None and "extensions" in app.model_fields_set else disk
-    return disk, effective
+    if app is not None and "extensions" in app.model_fields_set:
+        server = get_app_config(use_runtime_override=False).extensions.mcp_servers.get(server_name)
+    return server, generation
 
 
 def current_deployment_mcp_server(server_name: str) -> McpServerConfig | None:
-    _, effective = _current_deployment_mcp_configs()
-    return effective.mcp_servers.get(server_name)
-
-
-_generation_lock = threading.Lock()
-_generation_source: weakref.ReferenceType[ExtensionsConfig] | None = None
-_generations: dict[str, str] = {}
-
-
-def _current_generation(disk: ExtensionsConfig, server_name: str) -> str | None:
-    """The lifecycle ledger lives in the same signed document as the servers."""
-    from deerflow.mcp.lifecycle import refresh_grant_tokens
-
-    global _generation_source, _generations
-    with _generation_lock:
-        if _generation_source is None or _generation_source() is not disk:
-            _generations = refresh_grant_tokens(disk)
-            _generation_source = weakref.ref(disk)
-        return _generations.get(server_name)
+    return _current_policy(server_name)[0]
 
 
 def deployment_transport_verifier(server_name: str, admitted: McpServerConfig, *, refresh_generation: str | None = None) -> _RequestVerifier:
@@ -174,9 +189,8 @@ def deployment_transport_verifier(server_name: str, admitted: McpServerConfig, *
             if refresh_generation is None:
                 current = current_deployment_mcp_server(server_name)
             else:
-                disk, effective = _current_deployment_mcp_configs()
-                current = effective.mcp_servers.get(server_name)
-                generation_matches = _current_generation(disk, server_name) == refresh_generation
+                current, generation = _current_policy(server_name, with_generation=True)
+                generation_matches = generation == refresh_generation
         except Exception:
             raise ToolException("The deployment MCP credential policy could not be verified") from None
         if not generation_matches or current is None or _deployment_transport_policy(current) != admitted_policy:

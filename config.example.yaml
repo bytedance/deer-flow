@@ -2227,6 +2227,8 @@ subagent_runtime:
   queue_timeout_seconds: 300
 
 # subagents:
+#   # Opt in after upgrading every batch worker. See docs/guide/subagents.md.
+#   independent_mcp_enabled: false
 #   # Default timeout (seconds) for built-in subagents (default: 1800 = 30 min).
 #   # Custom agents use their own timeout_seconds (default 900) unless overridden.
 #   timeout_seconds: 1800

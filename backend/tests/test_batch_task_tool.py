@@ -463,6 +463,7 @@ async def test_batch_task_is_explicit_idempotent_submission(
     request = submitter.submit.await_args.args[0]
     assert request.run_id == "run-1"
     assert request.execution_spec["mcp_plugins"] == ["stable-plugin"]
+    assert not {"mcp_scope_version", "mcp_legacy_ids", "mcp_owner_verified"} & request.execution_spec.keys()
     assert "ask_clarification" in request.execution_spec["subagent_config"]["disallowed_tools"]
     assert request.user_id == "user-1"
     assert [item["key"] for item in request.items] == ["record-1", "record-2"]
@@ -562,7 +563,8 @@ async def test_bound_batch_tools_use_the_explicit_submitter(monkeypatch) -> None
 
 
 @pytest.mark.asyncio
-async def test_bound_batch_task_uses_the_explicit_app_config(monkeypatch) -> None:
+@pytest.mark.parametrize("selection", [None, [], ["private"]])
+async def test_bound_batch_task_uses_the_explicit_app_config(monkeypatch, selection) -> None:
     app_config = object()
     captured = {}
     submitter = AsyncMock()
@@ -579,6 +581,7 @@ async def test_bound_batch_task_uses_the_explicit_app_config(monkeypatch) -> Non
     def subagent_config(name, *, app_config):
         captured["config"] = (name, app_config)
         return SubagentConfig(
+            mcp_plugins=selection,
             name="general-purpose",
             description="General purpose",
         )
@@ -593,7 +596,7 @@ async def test_bound_batch_task_uses_the_explicit_app_config(monkeypatch) -> Non
             app_config=app_config,
         )
     }
-    await tools["batch_task"].coroutine(
+    output = await tools["batch_task"].coroutine(
         runtime=_runtime(call_id="call-explicit"),
         title="Explicit config",
         items=[BatchTaskItem(key="record-1", prompt="Process one")],
@@ -605,6 +608,10 @@ async def test_bound_batch_task_uses_the_explicit_app_config(monkeypatch) -> Non
 
     assert captured["names"] == (app_config, ["general-purpose"])
     assert captured["config"] == ("general-purpose", app_config)
+    if selection is not None:
+        assert "independent_mcp_enabled" in _message(output).content
+        submitter.submit.assert_not_awaited()
+        return
     submitter.submit.assert_awaited_once()
 
 
@@ -870,11 +877,70 @@ def delegated_executor(tmp_path, monkeypatch, real_subagents):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("enabled", "outer", "inner", "expected"),
+    [
+        (False, None, None, [["lead"], ["lead"]]),
+        (True, None, None, [["lead"], ["lead"]]),
+        (True, [], None, [[], ["lead"]]),
+        (True, ["outer"], [], [["outer"], []]),
+        (True, [], ["inner"], [[], ["inner"]]),
+        (False, None, [], [["lead"]]),
+    ],
+)
+async def test_nested_task_keeps_lead_selection_and_host_config(tmp_path, monkeypatch, delegated_executor, enabled, outer, inner, expected):
+    from deerflow.tools import get_available_tools
+
+    executor, task = delegated_executor
+    path = tmp_path / "extensions.json"
+    path.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    # Only the explicitly configured coordinator can delegate. Ordinary
+    # children still have the native task tool disabled.
+    app = AppConfig.model_validate(
+        {
+            "models": [{"name": "offline", "use": "langchain_openai:ChatOpenAI", "model": "offline", "api_key": "unused-test-key"}],
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "summarization": {"enabled": False},
+            "tools": [{"name": "task", "group": "delegate", "use": "deerflow.tools.builtins.task_tool:task_tool"}],
+            "subagents": {
+                "independent_mcp_enabled": enabled,
+                "custom_agents": {
+                    "outer": {"description": "Delegate", "system_prompt": "Delegate", "tools": ["task"], "disallowed_tools": [], "mcp_plugins": outer},
+                    "inner": {"description": "Read", "system_prompt": "Read", "tools": [], "mcp_plugins": inner},
+                },
+            },
+        }
+    )
+    seen = []
+
+    def assemble(**kwargs):
+        seen.append((kwargs.get("mcp_plugins"), kwargs.get("mcp_user_id"), kwargs.get("app_config") is app))
+        return get_available_tools(**kwargs)
+
+    def delegate(name):
+        return AIMessage(content="", tool_calls=[{"name": "task", "id": name, "args": {"description": "Read", "prompt": "Read", "subagent_type": name}}])
+
+    models = iter([_ScriptedModel(messages=iter([delegate("inner"), AIMessage(content="outer finished")])), _ScriptedModel(messages=iter([AIMessage(content="inner finished")]))])
+    monkeypatch.setattr(executor, "create_chat_model", lambda **kwargs: next(models))
+    monkeypatch.setattr("deerflow.tools.get_available_tools", assemble)
+    lead = create_agent(model=_ScriptedModel(messages=iter([delegate("outer"), AIMessage(content="Done")])), tools=[task])
+    metadata = {"model_name": "offline", "allowed_subagents": ["outer", "inner"], "mcp_plugins": ["lead"]}
+    result = await lead.ainvoke({"messages": [HumanMessage("Read")]}, {"metadata": metadata}, context={"app_config": app, "thread_id": "nested", "user_id": "user-1"})
+    assert "outer finished" in str(result["messages"][-2].content)
+    assert seen == [(selection, "user-1", True) for selection in expected]
+    assert metadata["mcp_plugins"] == ["lead"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("personal", [False, True], ids=["deployment", "personal"])
 @pytest.mark.parametrize(
     "definition",
     [
         "managed",
+        "managed-capacity-stop",
+        "inherited-off",
+        "managed-rollback",
         "managed-with-unavailable",
         "yaml",
         "inherited",
@@ -1064,6 +1130,11 @@ async def test_task_and_recovered_batch_invoke_selected_installation(tmp_path, m
         monkeypatch.setattr(task_runtime, "_task_oauth_token_manager", None)
         task_runtime.set_mcp_task_config_snapshot(ExtensionsConfig.model_validate({"mcpServers": deployment}))
         deployment["first"]["args"][-1] = "changed-before-discovery"
+    legacy_off = definition == "inherited-off"
+    if legacy_off:
+        deployment.pop("first")
+        if personal:
+            personal_path.write_text(json.dumps({"mcpServers": {"private": selected}}), encoding="utf-8")
     path = tmp_path / "extensions.json"
     path.write_text("{" if definition == "unreadable-deployment" else json.dumps({"mcpServers": deployment}), encoding="utf-8", newline="\n")
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
@@ -1075,6 +1146,7 @@ async def test_task_and_recovered_batch_invoke_selected_installation(tmp_path, m
             "hitl_approval": {"enabled": definition.startswith("ask") or approval_changed, "default_mode": "ask" if definition == "ask-default" else "full", "allowed_modes": ["ask", "full"], "tools": [tool_name]},
         }
     )
+    app.subagents.independent_mcp_enabled = True
     worker_name = "general-purpose" if definition == "builtin" else "reader"
     selected_id = selected.get("capability", {}).get("id", "chosen")
     yaml_reference = selected_id
@@ -1143,9 +1215,14 @@ async def test_task_and_recovered_batch_invoke_selected_installation(tmp_path, m
         async def resolve_principal(batch):
             return await identity.resolve_batch_principal(batch, load_user=None)
 
+    from deerflow.subagents.capacity import SubagentExecutionCapacity
+
+    stop_waiting = definition == "managed-capacity-stop"
+    capacity = SubagentExecutionCapacity(SubagentRuntimeConfig(max_running=1)) if stop_waiting else None
     worker = SubagentBatchService(
         repository=batch_repository,
-        config=SubagentBatchesConfig(max_attempts=2),
+        execution_capacity=capacity,
+        config=SubagentBatchesConfig(max_attempts=1 if stop_waiting else 2),
         runtime_config=SubagentRuntimeConfig(),
         app_config=app,
         resolve_principal=resolve_principal,
@@ -1198,9 +1275,11 @@ async def test_task_and_recovered_batch_invoke_selected_installation(tmp_path, m
             assert "task" in offered
             assert "query" not in offered
             assert not calls.exists()
+        if legacy_off:
+            app.subagents.independent_mcp_enabled = False
         dispatch = AIMessage(content="", tool_calls=[{"name": "task", "id": "delegate", "args": {"description": "Read", "prompt": "Read", "subagent_type": worker_name}}])
         lead = create_agent(model=_ScriptedModel(messages=iter([dispatch, AIMessage(content="Done")])), tools=[task])
-        parent_selection = None if definition == "anonymous-all" else ["chosen", "chosen"] if definition == "inherited" else []
+        parent_selection = None if definition == "anonymous-all" else ["chosen", "chosen"] if definition.startswith("inherited") else []
         if legacy_public_collision:
             parent_selection = [legacy_id]
         metadata = {"model_name": "offline", "allowed_subagents": [worker_name], "mcp_plugins": parent_selection}
@@ -1250,6 +1329,53 @@ async def test_task_and_recovered_batch_invoke_selected_installation(tmp_path, m
         assert receipt.status != "error", receipt.content
         batch_id = receipt.additional_kwargs["subagent_batch_id"]
         now = datetime.now(UTC)
+        if legacy_off:
+            from deerflow.persistence.subagent_batches.model import SubagentBatchRow
+
+            async with get_session_factory()() as session:
+                stored = await session.get(SubagentBatchRow, batch_id)
+                snapshot = stored.execution_spec
+            assert snapshot["mcp_plugins"] == parent_selection
+            assert not {"mcp_scope_version", "mcp_scoped_plugins", "mcp_owner_verified", "mcp_explicit_selection"}.intersection(snapshot)
+            assert "mcp_scope_version" not in snapshot["subagent_config"]
+            await worker.stop()
+            worker = SubagentBatchService(repository=batch_repository, config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig(), app_config=app)
+            await worker.run_once(now=now)
+            await asyncio.wait_for(asyncio.gather(*worker._executions.values()), timeout=90)
+            (done,) = await batch_repository.list_items(batch_id, user_id=owner, include_result=True)
+            assert done["status"] == "succeeded" and "answer-from-chosen" in done["result"], done
+            assert recorded_events().count("called chosen") == 2
+            return
+        if capacity is not None:
+            async with capacity.slot():
+                await worker.run_once(now=now)
+                async with asyncio.timeout(60):
+                    while not capacity.snapshot().queued:
+                        await asyncio.sleep(0.01)
+                await worker.stop()
+                (waiting,) = await batch_repository.list_items(batch_id, user_id=owner)
+                assert (waiting["status"], waiting["attempt"]) == ("queued", 0)
+                assert recorded_events().count("called chosen") == 1  # Only the ordinary Task.
+            worker = SubagentBatchService(repository=batch_repository, config=SubagentBatchesConfig(max_attempts=1), runtime_config=SubagentRuntimeConfig(), app_config=app)
+            await worker.run_once(now=datetime.now(UTC))
+            await asyncio.wait_for(asyncio.gather(*worker._executions.values()), timeout=90)
+            (done,) = await batch_repository.list_items(batch_id, user_id=owner, include_result=True)
+            assert (done["status"], done["attempt"]) == ("succeeded", 1), done
+            assert "answer-from-chosen" in done["result"]
+            assert recorded_events().count("called chosen") == 2
+            return
+        if definition == "managed-rollback":
+            app.subagents.independent_mcp_enabled = False
+            await worker.run_once(now=now)
+            await asyncio.wait_for(asyncio.gather(*worker._executions.values()), timeout=10)
+            (rejected,) = await batch_repository.list_items(batch_id, user_id=owner, include_result=True)
+            assert rejected["status"] == "queued" and "independent_mcp_enabled" in rejected["error"]
+            await worker.run_once(now=datetime.now(UTC))
+            await asyncio.wait_for(asyncio.gather(*worker._executions.values()), timeout=10)
+            (rejected,) = await batch_repository.list_items(batch_id, user_id=owner, include_result=True)
+            assert rejected["status"] == "failed" and "independent_mcp_enabled" in rejected["error"]
+            assert recorded_events().count("called chosen") == 1
+            return
         (first,) = await batch_repository.claim_items(now=now, lease_owner="interrupted", lease_seconds=1, limit=1)
         snapshot = first["batch"]["execution_spec"]
         if definition == "inherited":
@@ -1463,7 +1589,8 @@ async def test_batch_snapshot_preserves_two_explicit_catalogs_for_one_id(tmp_pat
     personal = user_mcp_config_path("user-1")
     personal.parent.mkdir(parents=True)
     personal.write_text('{"mcpServers":{"mine":{"command":"unused","capability":{"id":"shared"}}}}', encoding="utf-8")
-    service = SubagentBatchService(repository=batch_repository, config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig())
+    app = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}, "subagents": {"independent_mcp_enabled": True}})
+    service = SubagentBatchService(repository=batch_repository, config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig(), app_config=app)
     selection = ["deployment:shared", "personal:shared"]
     request = BatchSubmitRequest(
         user_id="user-1",

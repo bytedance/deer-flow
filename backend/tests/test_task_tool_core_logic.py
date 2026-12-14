@@ -1497,9 +1497,13 @@ def test_task_tool_context_mode_schema_rejects_unknown_mode():
 
 @pytest.mark.parametrize("mcp_plugins", [None, [], ["stable-plugin"]])
 @pytest.mark.parametrize("child", [None, [], ["worker-plugin"]])
-def test_task_tool_propagates_tool_groups_to_subagent(monkeypatch, mcp_plugins, child):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_task_tool_propagates_tool_groups_to_subagent(monkeypatch, mcp_plugins, child, enabled):
     """Verify tool_groups from parent metadata are passed to get_available_tools(groups=...)."""
     config = _make_subagent_config()
+    from deerflow.config.subagents_config import get_subagents_app_config
+
+    monkeypatch.setattr(get_subagents_app_config(), "independent_mcp_enabled", enabled)
     config.mcp_plugins = child
     parent_tool_groups = ["file:read", "file:write", "bash"]
     runtime = SimpleNamespace(
@@ -1544,11 +1548,17 @@ def test_task_tool_propagates_tool_groups_to_subagent(monkeypatch, mcp_plugins, 
         tool_call_id="tc-groups",
     )
 
+    if child is not None and not enabled:
+        assert "independent_mcp_enabled" in str(_task_tool_message(output).content)
+        get_available_tools.assert_not_called()
+        return
     assert _task_tool_message(output).content == "Task Succeeded. Result: done"
     assert captured["uploaded_files"] == []
     selected = child if child is not None else mcp_plugins
     selection_kwargs = {}
-    if selected is not None:
+    if selected is not None and not enabled:
+        selection_kwargs = {"mcp_plugins": selected}
+    elif selected is not None:
         selection_kwargs = {"mcp_plugins": selected, "subagent_mcp_legacy_ids": child is None, "subagent_mcp_explicit": child is not None}
         if selected and child is None:
             selection_kwargs["mcp_preserve_inherited_names"] = True

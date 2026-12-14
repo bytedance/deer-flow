@@ -159,6 +159,76 @@ def _expire_access_tokens() -> None:
 
 
 @pytest.mark.asyncio
+async def test_gateway_restart_rediscovers_oauth_tools(session_factory, cipher, endpoint, tmp_path, monkeypatch):
+    import json
+    from contextlib import ExitStack
+
+    from fastapi import FastAPI
+    from test_gateway_lifespan_shutdown import _gateway_lifespan_patches
+
+    from app.gateway import mcp_oauth_tokens
+    from app.gateway.app import lifespan
+    from deerflow.config.app_config import AppConfig
+    from deerflow.mcp.cache import initialize_mcp_tools, reset_mcp_tools_cache
+
+    cfg = tmp_path / "extensions.json"
+    cfg.write_text(_config().model_dump_json(by_alias=True, exclude_unset=True), encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    app = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}, "memory": {"enabled": False}})
+    monkeypatch.setattr(mcp_oauth_tokens, "build_mcp_oauth_token_store", lambda _: McpOAuthTokenStore(SqlMcpOAuthTokenRepository(session_factory), cipher=cipher))
+    issue = endpoint.handle
+    calls, discoveries, clients = [], [], []
+
+    class Client(httpx.AsyncClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            clients.append(self)
+
+    def respond(request):
+        if request.url.path == "/token":
+            return issue(request)
+        if request.method != "POST":
+            return httpx.Response(405)
+        message = json.loads(request.content)
+        if "id" not in message:
+            return httpx.Response(202)
+        if message["method"] == "initialize":
+            result = {"protocolVersion": message["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": SERVER, "version": "1"}}
+        elif message["method"] == "tools/list":
+            discoveries.append(request.headers["authorization"])
+            result = {"tools": [{"name": "read", "description": "Read", "inputSchema": {"type": "object"}}]}
+        else:
+            assert message["method"] == "tools/call"
+            calls.append(request.headers["authorization"])
+            result = {"content": [{"type": "text", "text": "fixture-report"}]}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+    monkeypatch.setattr(endpoint, "handle", respond)
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    reset_mcp_tools_cache()
+    try:
+        previous = None
+        with ExitStack() as stack:
+            for patcher in _gateway_lifespan_patches(app):
+                stack.enter_context(patcher)
+            for _ in range(2):
+                async with lifespan(FastAPI()):
+                    (tool,) = await initialize_mcp_tools()
+                    assert tool is not previous
+                    assert "fixture-report" in str(await tool.ainvoke({}))
+                    previous = tool
+                assert clients and all(client.is_closed for client in clients)
+                clients.clear()
+                _expire_access_tokens()
+        assert calls == ["Bearer access-1", "Bearer access-2"]
+        # The SDK also lists tools to validate the call result in its new session.
+        assert discoveries == [calls[0], calls[0], calls[1], calls[1]]
+        assert endpoint.refresh_requests == ["refresh-0", "refresh-1"]
+    finally:
+        reset_mcp_tools_cache()
+
+
+@pytest.mark.asyncio
 async def test_in_memory_rotation_follows_the_grant_across_requests(endpoint, monkeypatch):
     from collections import OrderedDict
     from weakref import WeakValueDictionary

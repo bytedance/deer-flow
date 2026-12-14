@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from deerflow.config import get_app_config
 from deerflow.config.app_config import AppConfig
+from deerflow.config.subagents_config import INDEPENDENT_MCP_DISABLED, independent_mcp_enabled
 from deerflow.config.tool_config import ToolConfig
 from deerflow.constants import CONVERSATION_TOOL_USE
 from deerflow.mcp.tasks.runtime import is_mcp_task_runtime_available
@@ -283,6 +284,10 @@ def get_available_tools(
     """
     config = app_config or get_app_config()
 
+    independent = independent_mcp_enabled(config)
+    if not independent and (subagent_mcp_explicit or subagent_mcp_legacy_ids is False or mcp_scoped_snapshot or mcp_personal_owners is not None):
+        raise ValueError(INDEPENDENT_MCP_DISABLED)
+
     # If no model_name specified, use the first model (default)
     if model_name is None and config.models:
         model_name = config.models[0].name
@@ -367,7 +372,7 @@ def get_available_tools(
     # made through the Gateway API (which runs in a separate process) are immediately
     # reflected when loading MCP tools.
     mcp_tools = []
-    if include_mcp and (mcp_user_id == "" or (mcp_plugins is not None and (not mcp_plugins or subagent_mcp_legacy_ids is not None))):
+    if include_mcp and independent and (mcp_user_id == "" or (mcp_plugins is not None and (not mcp_plugins or subagent_mcp_legacy_ids is not None))):
         from deerflow.mcp.cache import McpDiscoveryChanged
         from deerflow.mcp.user_tools import get_selected_mcp_tools
         from deerflow.runtime.user_context import resolve_runtime_owner
@@ -393,7 +398,7 @@ def get_available_tools(
             except Exception as exc:
                 logger.warning("Could not assemble selected subagent MCP tools (%s)", type(exc).__name__)
                 break
-    elif include_mcp:
+    elif include_mcp and mcp_plugins != []:
         try:
             from deerflow.config.extensions_config import ExtensionsConfig
             from deerflow.mcp.cache import get_cached_mcp_tools, refresh_mcp_cache_if_active
@@ -443,7 +448,7 @@ def get_available_tools(
                 from deerflow.mcp.user_tools import get_user_mcp_tools
 
                 try:
-                    personal_tools, personal_config = get_user_mcp_tools(mcp_user_id)
+                    personal_tools, personal_config = get_user_mcp_tools(mcp_user_id) if mcp_user_id != "" else ([], ExtensionsConfig())
                 except Exception as exc:
                     # Invalid personal credentials must neither be logged nor
                     # bypass explicit selection of the platform tools.

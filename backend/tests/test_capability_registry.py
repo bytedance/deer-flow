@@ -75,6 +75,9 @@ async def test_selected_mcp_executes_real_stdio_tool_without_mutating_shared_cat
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
     monkeypatch.setattr("deerflow.config.paths._paths", None)
     app_config = AppConfig(models=[], sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+    with pytest.raises(ValueError, match="independent_mcp_enabled"):
+        get_available_tools(app_config=app_config, mcp_plugins=["fixture"], subagent_mcp_legacy_ids=False)
+    app_config.subagents.independent_mcp_enabled = True
     monkeypatch.setattr("deerflow.tools.tools.is_mcp_task_runtime_available", lambda: True)
     management_tools = {"list_background_tasks", "cancel_background_task"}
     binding_attempts = []

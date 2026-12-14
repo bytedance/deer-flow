@@ -16,7 +16,7 @@ from deerflow.community.ragflow.sources import durable_source_artifact
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
-from deerflow.config.subagents_config import normalize_inherited_mcp_selection, validate_mcp_selection
+from deerflow.config.subagents_config import INDEPENDENT_MCP_DISABLED, independent_mcp_enabled, normalize_inherited_mcp_selection, validate_mcp_selection
 from deerflow.extensions import LoadedExtensions, get_loaded_extensions
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.runtime.user_context import DEFAULT_USER_ID
@@ -865,7 +865,15 @@ class SubagentBatchService:
             raise ValueError(f"max_running_items must be between 1 and {self._config.max_running_items_per_batch}")
         if max_running > max_live:
             raise ValueError("max_running_items must not exceed max_live_items")
-        if any(key in execution_spec for key in ("mcp_plugins", "mcp_personal_ids", "mcp_legacy_ids", "mcp_owner_verified")):
+        # A legacy submitter forwards only the lead's flat selection. Preserve
+        # that format without requiring a config file from an embedded host.
+        if "mcp_scope_version" in execution_spec or "mcp_scoped_plugins" in execution_spec:
+            raise ValueError("Cannot submit a pre-resolved batch MCP scope")
+        versioned = any(key in execution_spec for key in ("mcp_personal_ids", "mcp_legacy_ids", "mcp_owner_verified", "mcp_explicit_selection"))
+        if versioned or ("mcp_plugins" in execution_spec and independent_mcp_enabled(self._app_config)):
+            app_config = self._app_config or await run_assembly(get_app_config)
+            if not independent_mcp_enabled(app_config):
+                raise ValueError(INDEPENDENT_MCP_DISABLED)
             execution_spec = await run_assembly(_freeze_batch_mcp_scope, execution_spec, request.user_id)
         return await self._repository.create_batch(
             batch_id=f"subagent-batch-{uuid.uuid4().hex}",
@@ -1089,6 +1097,8 @@ class SubagentBatchService:
             config = SubagentConfig(**config_data)
             approval_mode = spec.get("tool_approval_mode")
             app_config = self._app_config or await run_assembly(get_app_config)
+            if not legacy_ids and not independent_mcp_enabled(app_config):
+                raise ValueError(INDEPENDENT_MCP_DISABLED)
             reload_approval_policy = self._app_config is None
             if "tool_approval_mode" in spec:
                 from deerflow.approvals.policy import resolve_mode

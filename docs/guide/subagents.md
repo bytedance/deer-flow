@@ -548,11 +548,20 @@ For example, independent read-only research can run concurrently when the wall-c
 
 ## MCP installations for delegated work
 
-Set `mcp_plugins` on a custom or managed subagent to select MCP installations
+Independent selection is **off by default**. Enable it in the deployment's
+`config.yaml` after upgrading all Batch workers. With the switch off,
+subagents that inherit keep the lead's original selection. A saved or YAML
+selection (including `[]`) stays intact and blocks Task and Batch delegation
+until you enable the feature or explicitly restore inheritance with `null`.
+The managed API rejects new lists with HTTP 422. You can still edit other
+fields by omitting `mcp_plugins`.
+
+With the switch on, set `mcp_plugins` on a custom or managed subagent to select MCP installations
 independently of the lead. For built-ins use `subagents.agents.<name>`.
 
 ```yaml
 subagents:
+  independent_mcp_enabled: true
   agents:
     general-purpose:
       mcp_plugins: []
@@ -589,6 +598,13 @@ name. If the winning tool submits durable work and the task runtime is
 unavailable, an inheriting child omits the name. An explicit child selection
 can still use a same-named ordinary tool from a selected installation.
 Custom tools named `task` or `batch_task` retain their own calling conventions.
+Ordinary children do not receive the native `task` tool by default. When a
+host explicitly exposes it to a coordinator and permits delegation, a nested
+Task uses the same run configuration, user and lead authorization. Each
+level resolves its own definition. An omitted selection inherits the lead's
+selection, even if the coordinator selected different tools. An explicit
+empty list disables MCP for that level. The switch grants no delegation
+permission and does not change the lead's tool surface.
 Unavailable installations contribute no tools. A toolset with missing task tools does not hide tools from other
 selected installations. Finite children omit durable submit tools if the
 task runtime is unavailable. If a manual deployment edit conflicts with
@@ -657,7 +673,19 @@ and messages. The response omits the submitted values.
 
 ### Rolling upgrades
 
-Batch submission records the catalog-resolved installations for a finite selection and
+Upgrade the Gateway with the feature off. Drain and replace older workers
+before enabling the switch everywhere. Older workers cannot decode the
+versioned snapshots. Verify a Task and a Batch before enabling personal
+bindings. Running Tasks retain their run configuration. Workers check
+their own configuration when assembling each claimed item.
+
+For rollback, stop new submissions and drain queued and running versioned
+batches **before** disabling the switch. A disabled worker fails versioned
+items before tool discovery, even if the selection was inherited. Clear
+explicit managed lists before downgrading to a reader that rejects new
+fields. Disabled deployments submit inherited selections in the old format.
+
+With independent selection enabled, Batch submission records the catalog-resolved installations for a finite selection and
 whether each one belongs to the deployment or the submitter. Unknown, disabled
 and ambiguous IDs are omitted from the snapshot. An unreadable personal
 catalog can be omitted when the deployment selection already identifies its

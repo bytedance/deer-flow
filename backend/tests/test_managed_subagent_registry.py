@@ -215,6 +215,7 @@ def test_mcp_bindings_round_trip_through_app_reload_without_mutating_builtins(tm
         config_file.write_text(
             "sandbox: {use: 'deerflow.sandbox.local:LocalSandboxProvider'}\n"
             "subagents:\n"
+            f"  independent_mcp_enabled: {'true' if override else 'false'}\n"
             "  custom_agents:\n"
             "    writer: {description: Write, system_prompt: Write, mcp_plugins: [custom-id]}\n"
             "  agents:\n"
@@ -224,8 +225,11 @@ def test_mcp_bindings_round_trip_through_app_reload_without_mutating_builtins(tm
             newline="\n",
         )
         app = reload_app_config(str(config_file)) if pinned is None else get_app_config()
+        assert app.subagents.independent_mcp_enabled is bool(override)
+        assert get_subagents_app_config().independent_mcp_enabled is bool(override)
         if pinned is None:
             pinned = app
+        assert not pinned.subagents.independent_mcp_enabled
         assert registry.get_subagent_config("writer", app_config=pinned).mcp_plugins == ["custom-id"]
         for source in (app, get_subagents_app_config()):
             assert registry.get_subagent_config("general-purpose", app_config=source).mcp_plugins == ["$TEST_MCP_LITERAL_ID"]
