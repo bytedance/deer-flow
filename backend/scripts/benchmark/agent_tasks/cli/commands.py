@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 import time
 
 from .. import core
 from ..core.bundle import REPORT_MD_FILE, stray_trial_directories
+from .presentation.console import diagnostic
 
 
 def _load(experiment: str) -> tuple[core.ExperimentSpec, list[core.TaskSpec]]:
@@ -25,7 +25,7 @@ def plan(args: argparse.Namespace) -> int:
             spec, tasks = _load(args.experiment)
             record = core.plan_experiment(spec, tasks, out=args.out, progress=None if args.json else lambda event: display.show(plan_stage(event)))
     except (OSError, RuntimeError) as error:
-        print(f"error: plan failed: {error}", file=sys.stderr)
+        diagnostic(f"error: plan failed: {error}")
         return 1
     print(record.model_dump_json(indent=2) if args.json else plan_summary(record, spec, tasks, args.experiment, args.out))
     return 0
@@ -49,7 +49,7 @@ def run(args: argparse.Namespace) -> int:
         interrupted = True
         records = None
     except (OSError, RuntimeError) as error:
-        print(f"error: run failed: {error}", file=sys.stderr)
+        diagnostic(f"error: run failed: {error}")
         return 1
 
     elapsed = time.monotonic() - display.started
@@ -61,11 +61,11 @@ def run(args: argparse.Namespace) -> int:
 
         print(render_summary(summary, elapsed, interrupted))
     if interrupted:
-        print("Run interrupted. Trials that did not start have no record.", file=sys.stderr)
+        diagnostic("Run interrupted. Trials that did not start have no record.")
         return 130
     if records and all(record.status == "harness_error" for record in records):
         # Nothing ran. A caller that only reads the exit code must not take this for a result.
-        print("error: every trial failed in the harness; see gateway.log in a trial directory", file=sys.stderr)
+        diagnostic("error: every trial failed in the harness; see gateway.log in a trial directory")
         return 1
     return 0
 
@@ -74,7 +74,7 @@ def grade(args: argparse.Namespace) -> int:
     # Without ``--tasks`` a trial is graded with the copy of its task that ``plan`` staged.
     grades = core.grade_experiment(args.out, tasks_dir=args.tasks)
     for stray in stray_trial_directories(args.out):
-        print(f"ignored {stray}: not a trial directory (trials/<task>/<arm>/<repetition>)", file=sys.stderr)
+        diagnostic(f"ignored {stray}: not a trial directory (trials/<task>/<arm>/<repetition>)")
     counts: dict[str, int] = {}
     for grade in grades:
         counts[grade.triage] = counts.get(grade.triage, 0) + 1

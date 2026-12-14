@@ -5,8 +5,20 @@ import sys
 from typing import TextIO
 
 
-def interactive(stream: TextIO) -> bool:
-    return stream.isatty() and os.environ.get("TERM") != "dumb" and os.name != "nt"
+def diagnostic(message: str) -> None:
+    # print(file=None) falls back to stdout, which belongs to the result.
+    if sys.stderr is not None:
+        try:
+            print(message, file=sys.stderr)
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+def interactive(stream: TextIO | None) -> bool:
+    try:
+        return stream is not None and stream.isatty() and os.environ.get("TERM") != "dumb" and os.name != "nt"
+    except (AttributeError, OSError, ValueError):
+        return False
 
 
 def terminal_size(stream: TextIO) -> tuple[int, int]:

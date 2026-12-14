@@ -1330,6 +1330,36 @@ def test_interrupt_during_finalization_seals_before_stopping(tmp_path: Path, mon
     assert not [path for path in out.rglob("*") if path.is_file() and canary.encode() in path.read_bytes()]
 
 
+@pytest.mark.parametrize("command", ["plan", "run"])
+@pytest.mark.parametrize("missing", [True, False], ids=["closed", "no-isatty"])
+def test_cli_summary_without_progress_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], command: str, missing: bool):
+    _fake_assembly(monkeypatch)
+    _child(monkeypatch, _COMPLETED_CHILD)
+    out = tmp_path / "out"
+    writes = []
+    monkeypatch.setattr(sys, "stderr", None if missing else SimpleNamespace(write=writes.append, flush=lambda: None))
+
+    args = ["plan", "smoke"] if command == "plan" else ["run", "smoke", "--out", str(out)]
+    assert cli_main(args) == 0
+    summary = capsys.readouterr().out
+    assert not writes and "Loading experiment" not in summary
+    if command == "plan":
+        assert "Plan ready" in summary and "2 trials" in summary
+    else:
+        assert "2/2 trials recorded" in summary
+        assert [bundle.record.status for bundle in iter_trials(out)] == ["completed", "completed"]
+
+
+@pytest.mark.parametrize("stream", [None, object()], ids=["closed", "no-write"])
+def test_unavailable_stderr_preserves_run_failure_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stream):
+    _fake_assembly(monkeypatch)
+    _child(monkeypatch, "raise SystemExit(3)")
+    monkeypatch.setattr(sys, "stderr", stream)
+    assert cli_main(["run", "smoke", "--out", str(tmp_path / "out")]) == 1
+    summary = capsys.readouterr().out
+    assert "2/2 trials recorded" in summary and "error: every trial" not in summary
+
+
 def test_run_cli_reports_only_execution_outcomes_and_next_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     _fake_assembly(monkeypatch)
     _child(monkeypatch, 'print("private log message")\nraise SystemExit(3)')

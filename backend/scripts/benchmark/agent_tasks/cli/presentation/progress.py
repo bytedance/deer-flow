@@ -15,9 +15,9 @@ Panel = Callable[[float, int, str], list[str]]
 
 class Progress:
     def __init__(self, *, enabled: bool):
-        self.enabled = enabled
         self.stream = sys.stderr
-        self.tty = enabled and interactive(self.stream)
+        self.enabled = enabled and callable(getattr(self.stream, "isatty", None))
+        self.tty = self.enabled and interactive(self.stream)
         self.started = time.monotonic()
         self._frames = cycle("|/-\\")
         self._stopped = threading.Event()

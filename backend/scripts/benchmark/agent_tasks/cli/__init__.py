@@ -1,8 +1,7 @@
 """Command line for the agent task evals."""
 
-import sys
-
 from .parser import build_parser
+from .presentation.console import diagnostic
 
 __all__ = ["build_parser", "main"]
 
@@ -12,12 +11,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.handler(args)
     except ValueError as error:
-        print(f"error: {error}", file=sys.stderr)
+        diagnostic(f"error: {error}")
         return 2
     except KeyboardInterrupt:
         if args.command == "plan":
-            print("Plan interrupted.", file=sys.stderr)
+            diagnostic("Plan interrupted.")
             return 130
         # ``run`` has already ended the running trial and recorded it as interrupted.
-        print("interrupted; the trials that did not run have no record", file=sys.stderr)
+        diagnostic("interrupted; the trials that did not run have no record")
         return 130
