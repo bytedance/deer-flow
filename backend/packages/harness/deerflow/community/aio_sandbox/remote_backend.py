@@ -477,7 +477,20 @@ class RemoteSandboxBackend(SandboxBackend):
         if probe_endpoint(info) != "ready":
             raise SandboxRecoveryDeferredError(info.sandbox_id, "the sandbox endpoint is not ready")
         current = self.discover(info.sandbox_id)
-        if current is None or current.requires_replacement or current.generation != info.generation or current.sandbox_url != info.sandbox_url or current.lark_cli_broker is not info.lark_cli_broker:
+        if current is None:
+            changed_fields = ["presence"]
+        else:
+            changed_fields = []
+            if current.requires_replacement:
+                changed_fields.append("requires_replacement")
+            if current.generation != info.generation:
+                changed_fields.append("generation")
+            if current.sandbox_url != info.sandbox_url:
+                changed_fields.append("sandbox_url")
+            if current.lark_cli_broker is not info.lark_cli_broker:
+                changed_fields.append("lark_cli_broker")
+        if changed_fields:
+            logger.debug("Cold adoption recheck deferred for sandbox %s after changes to %s", info.sandbox_id, tuple(changed_fields))
             raise SandboxRecoveryDeferredError(info.sandbox_id, "the Pod or its Service changed during the readiness probe")
 
     def list_running(self) -> list[SandboxInfo]:
@@ -725,15 +738,15 @@ class RemoteSandboxBackend(SandboxBackend):
             logger.debug("Provisioner discovery failed for %s: %s", sandbox_id, self._safe_error_text(exc))
             raise SandboxRecoveryDeferredError(sandbox_id, "could not verify Pod status or presence") from None
 
+        missing = [field for field in ("pod_ready", "service_pod_uid") if field not in data]
+        if missing:
+            raise SandboxRecoveryDeferredError(sandbox_id, f"provisioner is missing cold-adoption fields ({', '.join(missing)}); upgrade the provisioner before the Gateway")
         phase = data.get("status")
         if phase not in ("Running", "Failed", "Succeeded"):
             raise SandboxRecoveryDeferredError(sandbox_id, "the Pod is not running")
         uid = data.get("container_id")
         if data.get("sandbox_id") != sandbox_id or not isinstance(uid, str) or not uid.strip():
             raise SandboxRecoveryDeferredError(sandbox_id, "Pod identity is unverified; check the provisioner response for this sandbox")
-        missing = [field for field in ("pod_ready", "service_pod_uid") if field not in data]
-        if missing:
-            raise SandboxRecoveryDeferredError(sandbox_id, f"provisioner is missing cold-adoption fields ({', '.join(missing)}); upgrade the provisioner before the Gateway")
         if data.get("service_pod_uid") != uid:
             raise SandboxRecoveryDeferredError(sandbox_id, "Service binding is unverified. Check its creation-time Pod UID, deletion state, managed labels and selector. Missing or stale proof requires operator-coordinated replacement")
         url = data.get("sandbox_url")

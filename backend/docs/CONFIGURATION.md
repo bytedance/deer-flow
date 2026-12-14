@@ -1739,6 +1739,11 @@ a false readiness value reports the Pod's readiness wait. Missing evidence
 still defers cold adoption when automatic restart is disabled. Retrying never
 turns an uncertain observation into permission to create or delete a Pod.
 
+The schema check precedes phase-specific deferrals, so older provisioners also
+report the upgrade hint for Pending or Terminating Pods. Debug logs for the
+check after probing identify changes to presence, generation, URL, broker mode
+or replacement state using field names only, with snapshot values omitted.
+
 Set `sandbox.auto_restart` to `false` to skip proactive liveness checks on cached clients.
 Docker network restrictions still apply, and failures reported by an existing
 client still go through recovery. Restart the Gateway to apply this setting.
