@@ -46,10 +46,19 @@ test-blocking-io:
 SPLITS ?= 1
 GROUP ?= 1
 DURATIONS_FILE ?= .test_durations
+TEST_SPLIT ?= cases
+ifeq ($(TEST_SPLIT),files)
+SHARD_ARGS = -p scripts.pytest_file_shards --file-shard $(GROUP) $(SPLITS)
+else ifeq ($(TEST_SPLIT),cases)
+SHARD_ARGS = --splits $(SPLITS) --group $(GROUP) --splitting-algorithm least_duration
+else
+SHARD_ARGS = $(error TEST_SPLIT must be cases or files)
+endif
+
 test-shard:
 	@test -f "$(DURATIONS_FILE)" || \
 		(echo "error: $(DURATIONS_FILE) is missing; run 'make test-shard-durations' to regenerate the duration baseline" >&2; exit 1)
-	PYTHONPATH=. PYTHONIOENCODING=utf-8 PYTHONUTF8=1 uv run pytest -m "not live and not bundled_extension and not benchmark" --ignore=tests/blocking_io --splits $(SPLITS) --group $(GROUP) --splitting-algorithm least_duration --durations-path=$(DURATIONS_FILE) tests/ -q
+	PYTHONPATH=. PYTHONIOENCODING=utf-8 PYTHONUTF8=1 uv run pytest -m "not live and not bundled_extension and not benchmark" --ignore=tests/blocking_io $(SHARD_ARGS) --durations-path=$(DURATIONS_FILE) tests/ -q
 
 # Regenerate .test_durations from the offline core suite (non-live,
 # non-blocking-I/O, non-bundled-extension, non-benchmark) so duration-aware
