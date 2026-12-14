@@ -82,7 +82,10 @@ function renderComposer({
   const messages = latestReply
     ? [{ id: "reply-1", type: "ai", content: latestReply }]
     : [];
-  const tree = (status: "ready" | "streaming"): ReactNode => (
+  const tree = (
+    status: "ready" | "streaming" | "error",
+    threadId = "thread-1",
+  ): ReactNode => (
     <I18nProvider initialLocale={locale}>
       <QueryClientProvider client={queryClient}>
         <AuthProvider
@@ -99,7 +102,7 @@ function renderComposer({
           >
             <PromptInputProvider>
               <InputBox
-                threadId="thread-1"
+                threadId={threadId}
                 status={status}
                 context={{ mode: "flash" } as never}
                 onSubmit={onSubmit}
@@ -118,6 +121,8 @@ function renderComposer({
   return {
     ...rendered,
     queryClient,
+    switchTo: (id: string, status: "ready" | "streaming" | "error") =>
+      rendered.rerender(tree(status, id)),
     finishStreaming: () => rendered.rerender(tree("ready")),
   };
 }
@@ -141,7 +146,11 @@ function submitForm(container: HTMLElement, text: string) {
   fireEvent.submit(form);
 }
 
-function mockCommandRequests(events: string[] = [], followup?: string) {
+function mockCommandRequests(
+  events: string[] = [],
+  followup?: string | Promise<string>,
+  mode?: "inline",
+) {
   const fetchMock = rs.fn(
     async (input: RequestInfo | URL, init?: RequestInit) => {
       const url =
@@ -157,10 +166,10 @@ function mockCommandRequests(events: string[] = [], followup?: string) {
       }
       if (url.endsWith("/skills")) return Response.json({ skills: [] });
       if (followup && url.endsWith("/suggestions/config")) {
-        return Response.json({ enabled: true, max_suggestions: 3 });
+        return Response.json({ enabled: true, max_suggestions: 3, mode });
       }
       if (followup && url.endsWith("/suggestions")) {
-        return Response.json({ suggestions: [followup] });
+        return Response.json({ suggestions: [await followup] });
       }
       return Response.json({});
     },
@@ -173,6 +182,181 @@ const UNFINISHED_TEMPLATE_MESSAGE =
   "Replace the suggestion placeholder before sending.";
 
 describe("InputBox send gating (runs:create)", () => {
+  it.each(["Tab", "click", "Escape", "type"])(
+    "keeps inline suggestions out of the draft: %s",
+    async (action) => {
+      const text = "Show another example";
+      const fetchMock = mockCommandRequests([], text, "inline");
+      const onSubmit = rs.fn();
+      const { finishStreaming } = renderComposer({
+        onSubmit,
+        latestReply: "Answer",
+      });
+      finishStreaming();
+      const input = screen.getByRole<HTMLTextAreaElement>("textbox");
+      const button = await screen.findByRole("button", { name: "Accept" });
+      expect(input.placeholder).toBe(text);
+      expect(input.value).toBe("");
+      expect(
+        screen.queryByText("Generating follow-up questions..."),
+      ).toBeNull();
+      fireEvent.keyDown(input, { key: "Tab", shiftKey: true });
+      fireEvent.keyDown(input, { key: "Tab", keyCode: 229 });
+      fireEvent.compositionStart(input);
+      fireEvent.keyDown(input, { key: "Tab" });
+      fireEvent.compositionEnd(input);
+      expect(input.value).toBe("");
+      if (action === "click") fireEvent.click(button);
+      else if (action === "type")
+        fireEvent.change(input, { target: { value: "Other" } });
+      else fireEvent.keyDown(input, { key: action });
+      const accepted = action === "Tab" || action === "click";
+      expect(input.value).toBe(
+        accepted ? text : action === "type" ? "Other" : "",
+      );
+      if (accepted) expect(input.selectionStart).toBe(text.length);
+      expect(onSubmit).not.toHaveBeenCalled();
+      fireEvent.change(input, { target: { value: "" } });
+      expect(input.placeholder).not.toBe(text);
+      const calls = fetchMock.mock.calls.filter(
+        ([url]) => typeof url === "string" && url.endsWith("/suggestions"),
+      );
+      expect(calls).toHaveLength(1);
+      expect(JSON.parse(calls[0]?.[1]?.body as string)).toMatchObject({
+        mode: "inline",
+        n: 1,
+      });
+    },
+  );
+
+  it.each(["typing", "attachment"])(
+    "discards a pending suggestion after %s",
+    async (action) => {
+      let release!: (value: string) => void;
+      const pending = new Promise<string>((resolve) => {
+        release = resolve;
+      });
+      const fetchMock = mockCommandRequests([], pending, "inline");
+      const { finishStreaming } = renderComposer({
+        onSubmit: rs.fn(),
+        latestReply: "Answer",
+      });
+      finishStreaming();
+      const input = screen.getByRole<HTMLTextAreaElement>("textbox");
+      await waitFor(() =>
+        expect(
+          fetchMock.mock.calls.some(
+            ([url]) => typeof url === "string" && url.endsWith("/suggestions"),
+          ),
+        ).toBe(true),
+      );
+      if (action === "typing") {
+        fireEvent.change(input, { target: { value: " " } });
+        fireEvent.change(input, { target: { value: "" } });
+      } else {
+        rs.spyOn(URL, "createObjectURL").mockReturnValue("blob:notes");
+        rs.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+        fireEvent.change(screen.getByLabelText("Upload files"), {
+          target: { files: [new File(["hi"], "notes.txt")] },
+        });
+        fireEvent.click(
+          screen.getByRole("button", { name: "Remove attachment: notes.txt" }),
+        );
+      }
+      await act(async () => {
+        release("Too late");
+        await pending;
+      });
+      expect(input.placeholder).not.toBe("Too late");
+    },
+  );
+
+  it("resets suggestion deduplication when leaving a thread", async () => {
+    const requests = mockCommandRequests([], "Follow up", "inline");
+    const { finishStreaming, switchTo } = renderComposer({
+      onSubmit: rs.fn(),
+      latestReply: "Answer",
+    });
+    finishStreaming();
+    await screen.findByPlaceholderText("Follow up");
+
+    switchTo("thread-2", "ready");
+    expect(screen.queryByPlaceholderText("Follow up")).toBeNull();
+
+    // Re-enter during a fresh stream that reuses the fixture's reply ID.
+    switchTo("thread-1", "streaming");
+    finishStreaming();
+    await screen.findByPlaceholderText("Follow up");
+    const calls = requests.mock.calls.filter(
+      ([url]) => typeof url === "string" && url.endsWith("/suggestions"),
+    );
+    expect(calls).toHaveLength(2);
+  });
+
+  it("ignores a late result from a different thread with the same message id", async () => {
+    let release!: (value: string) => void;
+    const pending = new Promise<string>((resolve) => {
+      release = resolve;
+    });
+    const fetchMock = mockCommandRequests([], pending, "inline");
+    const { finishStreaming, switchTo } = renderComposer({
+      onSubmit: rs.fn(),
+      latestReply: "Answer",
+    });
+    finishStreaming();
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(
+          ([url]) => typeof url === "string" && url.endsWith("/suggestions"),
+        ),
+      ).toBe(true),
+    );
+    mockCommandRequests([], "Second thread", "inline");
+    switchTo("thread-2", "streaming");
+    switchTo("thread-2", "ready");
+    const input = await screen.findByPlaceholderText("Second thread");
+    await act(async () => {
+      release("First thread");
+      await pending;
+    });
+    expect(input.getAttribute("placeholder")).toBe("Second thread");
+  });
+
+  it.each(["error", "draft", "history"])(
+    "skips inline generation for %s",
+    async (scenario) => {
+      const fetchMock = mockCommandRequests([], "Ignored", "inline");
+      if (scenario === "draft")
+        writeComposerDraft(
+          window.sessionStorage,
+          buildComposerDraftKey({ userId: "user-1", threadId: "thread-1" }),
+          { text: "Restored", skillName: null },
+        );
+      const { queryClient, switchTo } = renderComposer({
+        onSubmit: rs.fn(),
+        latestReply: "Answer",
+      });
+      await waitFor(() =>
+        expect(queryClient.getQueryData(["suggestionsConfig"])).toMatchObject({
+          mode: "inline",
+        }),
+      );
+      switchTo(
+        scenario === "history" ? "history" : "thread-1",
+        scenario === "error" ? "error" : "ready",
+      );
+      if (scenario === "draft")
+        expect(screen.getByRole<HTMLTextAreaElement>("textbox").value).toBe(
+          "Restored",
+        );
+      expect(
+        fetchMock.mock.calls.some(
+          ([url]) => typeof url === "string" && url.endsWith("/suggestions"),
+        ),
+      ).toBe(false);
+    },
+  );
+
   it("still blocks an unfinished field after trimming and appending a follow-up", async () => {
     const field = "[topic]";
     const text = `  Research ${field}  `;

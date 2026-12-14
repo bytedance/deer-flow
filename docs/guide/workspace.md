@@ -1,5 +1,16 @@
 # Workspace UI
 
+## Next-message suggestions
+
+In regular and custom-agent chats, an operator can set
+[`suggestions.mode`](../../backend/docs/CONFIGURATION.md#follow-up-suggestions)
+to `inline` instead of the default `chips`. Reload the page and complete a new
+turn. A possible next message appears in gray only when the composer is empty.
+Press **Tab** or tap **Accept** to copy it into the draft. Edit it and press
+**Enter** to send. Clicking the text only focuses the editor. Press **Esc**
+or start typing to dismiss the suggestion for this turn, even if you later
+clear the draft. Setting `suggestions.enabled: false` disables both modes.
+
 ## Token usage dashboard
 
 Open **Token usage** in the workspace sidebar (`/workspace/usage`) to review

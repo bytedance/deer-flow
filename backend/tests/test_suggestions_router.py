@@ -386,3 +386,29 @@ def test_get_suggestions_config():
     result_false = asyncio.run(suggestions.get_suggestions_config(config=mock_config_false))
     assert result_false.enabled is False
     assert result_false.max_suggestions == 4
+
+
+@pytest.mark.parametrize("raw,expected", [('[" A ", "B"]', ["A"]), ("oops", []), ("[]", []), ('[" /run"]', []), ('["use @[x](ref:skill:x)"]', [])])
+def test_inline_suggestion(monkeypatch, raw, expected):
+    model = AsyncMock(return_value=raw)
+    monkeypatch.setattr(suggestions, "run_oneshot_llm", model)
+    config = SimpleNamespace(suggestions=SimpleNamespace(enabled=True, mode="inline"))
+    assert asyncio.run(suggestions.get_suggestions_config(config)).mode == "inline"
+    req = suggestions.SuggestionsRequest(messages=[suggestions.SuggestionMessage(role="user", content="Hi")], mode="inline")
+    result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=config))
+    assert result.suggestions == expected
+    model.assert_awaited_once()
+    assert "follow-up questions" not in model.await_args.kwargs["user_content"]
+
+
+def test_mode_compatibility(monkeypatch):
+    model = AsyncMock(return_value='["A","B"]')
+    monkeypatch.setattr(suggestions, "run_oneshot_llm", model)
+    config = SimpleNamespace(suggestions=SimpleNamespace(enabled=True, mode="inline"))
+    req = suggestions.SuggestionsRequest(messages=[suggestions.SuggestionMessage(role="user", content="Hi")], n=1)
+    assert asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=config)).suggestions == ["A"]
+    assert "Generate 1 follow-up questions" in model.await_args.kwargs["user_content"]
+    config.suggestions.mode = "chips"
+    req.mode = "inline"
+    assert not asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=config)).suggestions
+    model.assert_awaited_once()

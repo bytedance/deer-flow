@@ -605,6 +605,7 @@ export interface Translations {
     reasoningEffortMaxDescription: string;
     surpriseMe: string;
     surpriseMePrompt: string;
+    acceptSuggestion: string;
     followupLoading: string;
     followupConfirmTitle: string;
     followupConfirmDescription: string;
