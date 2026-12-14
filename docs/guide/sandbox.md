@@ -6,7 +6,7 @@ DeerFlow supports multiple sandbox execution modes:
 - **Local Workspace** (files through workspace tools and configured mounts)
 - **Docker Execution** (runs sandbox code in isolated Docker containers)
 - **Docker Execution with Kubernetes** (runs sandbox code in Kubernetes pods via provisioner service)
-- **Cloud Sandboxes** (serverless remote providers including [BytePlus veFaaS](../../backend/packages/harness/deerflow/community/vefaas_sandbox/README.md), E2B, OpenSandbox, boxd, and Tenki)
+- **Cloud Sandboxes** (serverless remote providers including [BytePlus veFaaS](../../backend/packages/harness/deerflow/community/vefaas_sandbox/README.md), E2B, OpenSandbox, boxd, Tenki, and [Render](../../backend/packages/harness/deerflow/community/render_sandbox/README.md))
 
 When a provider returns a structured exit code, Bash tool status follows that
 code, including timeout failures. Providers that return plain text, including
@@ -177,6 +177,11 @@ uses Tenki SDK 1.4.0 or newer. Timed-out commands preserve partial output and
 report `Exit Code: 124`; unsuccessful health checks cannot reclaim a warm sandbox.
 Health probes tolerate login-shell output around the `ok` line, and failures log
 the sandbox ID and probe output before replacing the sandbox.
+
+The optional [Render sandbox provider](../../backend/packages/harness/deerflow/community/render_sandbox/README.md)
+uses Render SDK 1.14.0 or newer. Timed-out commands preserve partial output and
+report `Exit Code: 124`, and unsuccessful health checks cannot reclaim a warm
+sandbox. It does not yet sync uploads or mirror outputs to thread storage.
 
 The optional OpenSandbox provider mirrors generated output files to local thread
 storage at turn completion for Gateway previews and downloads; see its

@@ -11,6 +11,12 @@ This section accumulates work toward the **2.3.0** milestone
 ([2.3.0](https://github.com/bytedance/deer-flow/milestone/4)).
 
 ### Added
+- **sandbox:** Add an optional Render sandbox provider
+  (`deerflow.community.render_sandbox:RenderSandboxProvider`, extra `render`). It runs each
+  sandbox as a Render sandbox VM with a per-process warm pool, health-checked reclaim, and
+  eviction on terminal errors. Commands take environment variables and timeouts, downloads
+  stage a capped copy inside the sandbox before transfer, and search uses the shared remote
+  wrappers. Upload sync and output mirroring are not included yet.
 - **video-generation:** The bundled skill gains a commercial short-form ad and multi-shot
   stitching workflow. A stdlib-only `scripts/preflight.py` deterministically validates 6-section
   beat-synced plain-text prompts before rendering: contiguous timecodes, `@Image` mapping against

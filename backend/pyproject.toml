@@ -56,6 +56,7 @@ memory-zh = ["deerflow-harness[memory-zh]"]
 opensandbox = ["deerflow-harness[opensandbox]"]
 boxd = ["deerflow-harness[boxd]"]
 tenki = ["deerflow-harness[tenki]"]
+render = ["deerflow-harness[render]"]
 
 [dependency-groups]
 # Managed extension packages are added here by `deerflow extensions install`.

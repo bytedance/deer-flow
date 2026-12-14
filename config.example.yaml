@@ -2207,6 +2207,24 @@ sandbox:
 #   # environment:
 #   #   PYTHONUNBUFFERED: "1"
 
+# Option 9: Render Sandbox
+# Runs each sandbox as an isolated Render sandbox VM. Released sandboxes stay in
+# an in-process warm pool and are reclaimed by the same user/thread without a
+# cold start. Requires the optional SDK: pip install "deerflow-harness[render]",
+# or add `render` to UV_EXTRAS (.env or Docker build arg; list every extra you need).
+# sandbox:
+#   use: deerflow.community.render_sandbox:RenderSandboxProvider
+#   # api_key: $RENDER_API_KEY        # falls back to the RENDER_API_KEY env var
+#   # workspace_id: tea-...           # falls back to the RENDER_WORKSPACE_ID env var
+#   # plan: 1c-2g                     # optional; Render default when omitted
+#   # image: my-image                 # optional; an image imported into the sandbox group
+#   # sandbox_group_id: sbg-...       # optional; workspace default group when omitted
+#   # replicas: 3                     # active + warm sandbox cap per gateway process
+#   # idle_timeout: 600               # warm sandbox idle seconds before terminate; 0 disables
+#   # max_duration: 14400             # Render sandbox lifetime in seconds (default 4h); 0 uses Render's default
+#   # environment:                    # exported before every command
+#   #   PYTHONUNBUFFERED: "1"
+
 # ============================================================================
 # Subagents Configuration
 # ============================================================================

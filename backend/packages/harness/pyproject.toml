@@ -104,6 +104,9 @@ opensandbox = ["opensandbox>=1.1.0,<2.0.0"]
 # boxd machine sandbox provider (deerflow.community.boxd_sandbox). The SDK is
 # loaded only when this provider is selected.
 boxd = ["boxd>=0.3.2"]
+# Render sandbox provider (deerflow.community.render_sandbox). Optional so a
+# default install does not pull the Render SDK.
+render = ["render>=1.14.0"]
 # Agent observability (Monocle). Optional so a default install stays free of the
 # OpenTelemetry stack; only pulled in when MONOCLE_TRACING is used.
 monocle = ["monocle_apptrace>=0.8.8"]
