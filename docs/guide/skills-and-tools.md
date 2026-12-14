@@ -85,7 +85,8 @@ analysis fails if no tables can be loaded.
 
 The data-analysis console preview displays carriage returns and line feeds in
 column names and values as `\r` and `\n` so each result row fits on one line.
-Export to CSV or JSON to preserve the original line breaks.
+The preview shows the first 40 characters of each column name and value.
+Export to CSV or JSON to preserve full names, values and original line breaks.
 
 Administrators can see **Could not load** warnings in Capability Center > Skills
 when their own custom skill's `SKILL.md` contains invalid YAML. Warnings show the

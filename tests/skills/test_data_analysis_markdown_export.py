@@ -119,6 +119,16 @@ def test_console_table_keeps_multiline_headers_and_values_on_one_line():
     ]
 
 
+def test_console_clips_long_headers_to_the_same_width_as_values():
+    analysis = runpy.run_path(str(SCRIPT))
+    name = "a" * 52
+    with duckdb.connect() as con:
+        result = analysis["action_query"](con, f'SELECT 1 AS "{name}", 2 AS id', {})
+    header, separator, row = result.splitlines()[:3]
+    assert header == f"{name[:40]} | id"
+    assert header.index("|") == separator.index("+") == row.index("|")
+
+
 def test_console_table_writes_nested_values_as_text(capsys):
     analysis = runpy.run_path(str(SCRIPT))
     with duckdb.connect() as con:
