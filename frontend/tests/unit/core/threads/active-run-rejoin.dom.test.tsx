@@ -1,6 +1,10 @@
 import type { Run } from "@langchain/langgraph-sdk";
 import { afterEach, beforeEach, expect, rs, test } from "@rstest/core";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  focusManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 
@@ -25,7 +29,10 @@ type StreamOptions = {
 };
 
 const apiMockState = rs.hoisted(() => ({
-  listRuns: rs.fn(async () => [] as Run[]),
+  listRuns: rs.fn(
+    async (_threadId: string, _options?: { signal?: AbortSignal }) =>
+      [] as Run[],
+  ),
   // GET /api/threads/thread-1/inputs reports this as the active run.
   inputsActiveRunId: null as string | null,
 }));
@@ -734,6 +741,182 @@ test("polls runs only while no stream follows the active run", async () => {
   });
   expect(apiMockState.listRuns.mock.calls.length).toBe(runsReads + 1);
   expect(historyReads()).toBe(historyBefore);
+  unmount();
+});
+
+async function advance(ms: number) {
+  await act(async () => {
+    await rs.advanceTimersByTimeAsync(ms);
+  });
+  await flushFrames();
+}
+
+test.each(["success", "interrupted", "error"] as const)(
+  "recovers after repeated status failures and empty lists until %s without Run Inputs",
+  async (status) => {
+    streamMockState.isLoading = true;
+    apiMockState.listRuns.mockResolvedValue([]);
+    const client = new QueryClient();
+    const original = fetch;
+    const reads: boolean[] = [];
+    let total = 120;
+    rs.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestURL(input);
+        if (!url.pathname.endsWith("/token-usage"))
+          return original(input, init);
+        reads.push(url.searchParams.has("include_active"));
+        return Response.json({ thread_id: "thread-1", total_tokens: total });
+      },
+    );
+    const { result, unmount } = renderHook(
+      () => {
+        const stream = useThreadStream({
+          context: DEFAULT_LOCAL_SETTINGS.context,
+          threadId: "thread-1",
+        });
+        const usage = useThreadTokenUsage("thread-1", stream.tokenUsageRun);
+        return { stream, usage };
+      },
+      { wrapper: createWrapper(client) },
+    );
+    try {
+      await flushFrames();
+      expect(apiMockState.listRuns).toHaveBeenCalledTimes(1);
+      apiMockState.listRuns
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockRejectedValueOnce(new Error("still offline"));
+      streamMockState.isLoading = false;
+      act(failActiveRecoveredStream);
+      await flushFrames();
+      expect(apiMockState.listRuns).toHaveBeenCalledTimes(2);
+      await advance(2001);
+      expect(apiMockState.listRuns).toHaveBeenCalledTimes(3);
+      await advance(4001);
+      expect(apiMockState.listRuns.mock.calls.length).toBeGreaterThanOrEqual(4);
+      expect(result.current.stream.tokenUsageRun.settledRunId).toBeUndefined();
+      expect(reads).toEqual([true]);
+
+      apiMockState.listRuns.mockResolvedValue([ACTIVE_RUN]);
+      await advance(8001);
+      expect(result.current.stream.activeRunId).toBe("run-active");
+      expect(result.current.stream.tokenUsageRun.active).toBe(true);
+      expect(streamMockState.joinStream).toHaveBeenCalledTimes(1);
+      expect(reads).toEqual([true, true]);
+      reads.length = 0;
+      apiMockState.listRuns.mockResolvedValue([{ ...ACTIVE_RUN, status }]);
+      await advance(2001);
+      expect(result.current.stream.tokenUsageRun.settledRunId).toBe(
+        "run-active",
+      );
+      expect(reads).toEqual([false]);
+      const stopped = apiMockState.listRuns.mock.calls.length;
+      total = 160;
+      await advance(20000);
+      expect(reads).toEqual([false, false]);
+      expect(result.current.usage.data?.total_tokens).toBe(160);
+      expect(apiMockState.listRuns).toHaveBeenCalledTimes(stopped);
+      expect(streamMockState.joinStream).toHaveBeenCalledTimes(1);
+    } finally {
+      unmount();
+      client.clear();
+    }
+  },
+);
+
+test("empty status reads never replenish exhausted SSE retries", async () => {
+  const { result, unmount } = renderThread();
+  await exhaustActiveRunRecovery();
+  apiMockState.listRuns.mockResolvedValue([]);
+  await advance(2001);
+  expect(result.current.tokenUsageRun.settledRunId).toBeUndefined();
+  apiMockState.listRuns.mockResolvedValue([ACTIVE_RUN]);
+  await advance(2001);
+  expect(result.current.tokenUsageRun.active).toBe(true);
+  expect(streamMockState.joinStream).toHaveBeenCalledTimes(3);
+  unmount();
+});
+
+test("remembers a direct terminal observation despite a stale running response", async () => {
+  apiMockState.listRuns.mockResolvedValue([]);
+  const { result, unmount } = renderThread();
+  await flushFrames();
+  apiMockState.listRuns
+    .mockResolvedValueOnce([{ ...ACTIVE_RUN, status: "success" }])
+    .mockResolvedValue([ACTIVE_RUN]);
+  act(failActiveRecoveredStream);
+  await advance(1);
+  await advance(10000);
+  expect(result.current.tokenUsageRun).toEqual({
+    active: false,
+    settledRunId: "run-active",
+  });
+  expect(streamMockState.joinStream).not.toHaveBeenCalled();
+  unmount();
+});
+
+test.each(["navigate", "unmount"])(
+  "pauses hidden probes, shares slow reads and cancels on %s",
+  async (exit) => {
+    apiMockState.listRuns.mockResolvedValue([]);
+    const { result, rerender, unmount } = renderThread();
+    try {
+      await flushFrames();
+      act(failActiveRecoveredStream);
+      await flushFrames();
+      focusManager.setFocused(false);
+      await advance(8000);
+      expect(apiMockState.listRuns).toHaveBeenCalledTimes(2);
+      let release!: (runs: Run[]) => void;
+      apiMockState.listRuns.mockReturnValueOnce(
+        new Promise<Run[]>((resolve) => {
+          release = resolve;
+        }),
+      );
+      focusManager.setFocused(true);
+      await advance(30000);
+      expect(apiMockState.listRuns).toHaveBeenCalledTimes(3);
+      const signal = apiMockState.listRuns.mock.calls[2]?.[1]?.signal;
+      expect(signal?.aborted).toBe(false);
+      if (exit === "navigate") rerender({ activeThreadId: "thread-2" });
+      else unmount();
+      await flushFrames();
+      expect(signal?.aborted).toBe(true);
+      release([ACTIVE_RUN]);
+      const reads = apiMockState.listRuns.mock.calls.length;
+      await advance(60000);
+      expect(apiMockState.listRuns).toHaveBeenCalledTimes(reads);
+      expect(streamMockState.joinStream).not.toHaveBeenCalled();
+      expect(result.current.tokenUsageRun.settledRunId).toBeUndefined();
+    } finally {
+      focusManager.setFocused(undefined);
+      if (exit === "navigate") unmount();
+    }
+  },
+);
+
+test("a new submission supersedes a missing run and ignores late callbacks", async () => {
+  apiMockState.listRuns.mockResolvedValue([]);
+  const { result, unmount } = renderThread();
+  await flushFrames();
+  act(failActiveRecoveredStream);
+  await flushFrames();
+  const next = { ...ACTIVE_RUN_META, run_id: "next" };
+  act(() => streamMockState.options?.onCreated?.(next));
+  act(() => {
+    streamMockState.options?.onFinish?.(
+      { values: { artifacts: [], messages: [], title: "Old" } },
+      ACTIVE_RUN_META,
+    );
+    failActiveRecoveredStream();
+  });
+  expect(result.current.tokenUsageRun.settledRunId).toBeUndefined();
+  apiMockState.listRuns.mockResolvedValue([
+    { ...ACTIVE_RUN, run_id: "next", status: "interrupted" },
+  ]);
+  await advance(2001);
+  expect(result.current.tokenUsageRun.settledRunId).toBe("next");
   unmount();
 });
 

@@ -5,6 +5,10 @@
 With token tracking enabled, the chat header refreshes every five seconds
 while a run is active in the foreground. It includes subagent and middleware
 usage as the Gateway saves progress. The count can lag behind streamed text.
+If the stream disconnects before the run appears in the status list, the
+foreground chat keeps checking its status with delays from two to sixteen
+seconds. Empty results and network errors do not count as completion.
+These checks continue after stream retries run out, even with Run Inputs off.
 When the stream reports completion or the Gateway confirms that a run has
 ended, the header reads the recorded total immediately and checks once more
 three seconds later for delayed writes. Starting another run or leaving the

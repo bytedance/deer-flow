@@ -2,6 +2,7 @@ import type { AIMessage, Message, Run } from "@langchain/langgraph-sdk";
 import type { ThreadsClient } from "@langchain/langgraph-sdk/client";
 import { useStream } from "@langchain/langgraph-sdk/react";
 import {
+  focusManager,
   type QueryClient,
   type InfiniteData,
   type QueryFilters,
@@ -482,6 +483,14 @@ const EMPTY_RUN_MESSAGES: RunMessage[] = [];
 const EMPTY_MESSAGE_IDENTITIES: readonly string[] = [];
 const EMPTY_MESSAGE_IDENTITIES_SET: ReadonlySet<string> = new Set<string>();
 const ACTIVE_RUN_STATUSES = new Set(["pending", "running"]);
+// waiting_for_input ends this execution. Resuming creates a different run.
+const ENDED_RUN_STATUSES = new Set([
+  "success",
+  "error",
+  "timeout",
+  "interrupted",
+  "waiting_for_input",
+]);
 const ACTIVE_RUN_REJOIN_RETRY_DELAYS_MS = [1_000, 2_000] as const;
 const MAX_ACTIVE_RUN_REJOIN_ATTEMPTS =
   ACTIVE_RUN_REJOIN_RETRY_DELAYS_MS.length + 1;
@@ -2217,11 +2226,21 @@ export function useThreadStream({
       ? UNFOLLOWED_ACTIVE_RUN_POLL_MS
       : false,
   });
-  const activeRunId = useMemo(
+  const completedRunIdsRef = useRef(new Set<string>());
+  const runs = runsQuery.data;
+  const activeRunId = runs?.find(
+    (run) =>
+      ACTIVE_RUN_STATUSES.has(run.status) &&
+      !completedRunIdsRef.current.has(run.run_id),
+  )?.run_id;
+  const endedRunIds = useMemo(
     () =>
-      runsQuery.data?.find((run) => ACTIVE_RUN_STATUSES.has(String(run.status)))
-        ?.run_id,
-    [runsQuery.data],
+      new Set(
+        runs
+          ?.filter((run) => ENDED_RUN_STATUSES.has(run.status))
+          .map((run) => run.run_id),
+      ),
+    [runs],
   );
   const waitingForInputRunIds = useMemo(
     () =>
@@ -2236,19 +2255,23 @@ export function useThreadStream({
     createActiveRunRejoinState(),
   );
   const [activeRunRejoinRetry, setActiveRunRejoinRetry] = useState(0);
-  // Runs reads can lag behind SDK completion, including the initial read.
-  // Keep completed IDs across recovery-state resets so stale "running" data
-  // cannot restart a submitted or natively reconnected stream.
-  const completedRunIdsRef = useRef(new Set<string>());
-  // onCreated fires only for runs this hook submitted. A failed submit stays
-  // with the submit flow; only SDK reconnects are handed to recovery.
+  // Runs reads can lag behind SDK completion or the start of the next turn.
+  // Keep the current identity available to callbacks captured by the SDK.
+  type UsageRun = { thread_id: string; run_id: string | null };
+  const [usageRun, setUsageRun] = useState<UsageRun>();
+  const observedRunRef = useRef<UsageRun | undefined>(undefined);
+  const observeRun = useCallback((run: UsageRun, finished = false) => {
+    const previous = observedRunRef.current;
+    if (previous?.thread_id === run.thread_id && previous.run_id) {
+      if (previous.run_id === run.run_id && !finished) return;
+      // The Gateway admits only one run at a time per thread. A replacement
+      // supersedes the old observer, including late callbacks and stale reads.
+      completedRunIdsRef.current.add(previous.run_id);
+    }
+    observedRunRef.current = run;
+    setUsageRun({ ...run });
+  }, []);
   const submittedRunIdRef = useRef<string | null>(null);
-  // A disconnect or SDK stop can precede a durable terminal status. Remember
-  // which run to check even if the runs list never showed it as active.
-  const [usageRun, setUsageRun] = useState<{
-    thread_id: string;
-    run_id: string | null;
-  }>();
 
   // Keep listeners ref updated with latest callbacks
   useEffect(() => {
@@ -2264,6 +2287,11 @@ export function useThreadStream({
       setOnStreamThreadId(normalizedThreadId);
     } else {
       setOnStreamThreadId(normalizedThreadId);
+    }
+    if (threadIdRef.current !== normalizedThreadId) {
+      submittedRunIdRef.current = null;
+      observedRunRef.current = undefined;
+      setUsageRun(undefined);
     }
     threadIdRef.current = normalizedThreadId;
   }, [threadId]);
@@ -2434,6 +2462,13 @@ export function useThreadStream({
         });
       }
       submittedRunIdRef.current = meta.run_id;
+      observeRun(meta);
+      // A list request started before admission can still name the last turn.
+      if (!isMock)
+        void queryClient.cancelQueries({
+          queryKey: ["thread", meta.thread_id],
+          exact: true,
+        });
       handleStreamStart(meta.thread_id, meta.run_id);
       if (!hiddenFromThreadLists) {
         const now = new Date().toISOString();
@@ -2574,6 +2609,20 @@ export function useThreadStream({
       }
     },
     onError(error, run) {
+      const recovery = activeRunRejoinRef.current;
+      if (
+        run &&
+        recovery.inFlight &&
+        recovery.runId !== run.run_id &&
+        submittedRunIdRef.current !== run.run_id
+      )
+        return;
+      if (
+        run &&
+        (run.thread_id !== threadIdRef.current ||
+          completedRunIdsRef.current.has(run.run_id))
+      )
+        return;
       timedOutApprovalSubmissionRef.current = null;
       if (pendingApprovalSubmissionRef.current) {
         settlePendingApproval(false);
@@ -2616,7 +2665,7 @@ export function useThreadStream({
           queryKey: threadHistoryQueryKey(threadIdRef.current),
         });
         if (run?.thread_id === threadIdRef.current) {
-          setUsageRun(run);
+          observeRun(run);
           // A known unfollowed run already has a status poll. Resetting it
           // on every failed rejoin postpones detection of the actual end.
           if (run.run_id !== knownActiveRunId) {
@@ -2631,13 +2680,19 @@ export function useThreadStream({
       }
     },
     onFinish(state, run) {
+      if (
+        run &&
+        (run.thread_id !== threadIdRef.current ||
+          (completedRunIdsRef.current.has(run.run_id) &&
+            observedRunRef.current?.run_id !== run.run_id))
+      )
+        return;
       settlePendingApproval(false);
       if (run) {
+        observeRun(run, true);
         completedRunIdsRef.current.add(run.run_id);
-        if (run.thread_id === threadIdRef.current) setUsageRun(run);
       } else if (threadIdRef.current) {
-        // The SDK has no run metadata without the Content-Location header.
-        setUsageRun({ thread_id: threadIdRef.current, run_id: null });
+        observeRun({ thread_id: threadIdRef.current, run_id: null });
       }
       settleActiveRunRejoin();
       // The SDK calls this inside its stream `try`: a throw from the page's
@@ -2804,7 +2859,9 @@ export function useThreadStream({
 
   const inputActiveRunId = inputQuery.data?.active_run_id;
   const knownActiveRunId =
-    inputActiveRunId && !completedRunIdsRef.current.has(inputActiveRunId)
+    inputActiveRunId &&
+    !endedRunIds.has(inputActiveRunId) &&
+    !completedRunIdsRef.current.has(inputActiveRunId)
       ? inputActiveRunId
       : activeRunId;
   // A run observed mid-flight (remount, chat switch, rejoin) started before
@@ -2826,6 +2883,16 @@ export function useThreadStream({
     const resolvedThreadId = onStreamThreadId ?? null;
     const resolvedRunId = knownActiveRunId ?? null;
     let rejoin = activeRunRejoinRef.current;
+    // A temporarily empty list must neither start a stream nor replenish the
+    // retry budget when the same run reappears.
+    if (
+      !resolvedRunId &&
+      rejoin.threadId === resolvedThreadId &&
+      rejoin.runId &&
+      !endedRunIds.has(rejoin.runId) &&
+      !completedRunIdsRef.current.has(rejoin.runId)
+    )
+      return;
 
     if (
       rejoin.threadId !== resolvedThreadId ||
@@ -2866,7 +2933,7 @@ export function useThreadStream({
     rememberReconnectRun(resolvedThreadId, resolvedRunId);
     void joinStream(resolvedRunId);
   }, [
-    activeRunId,
+    endedRunIds,
     knownActiveRunId,
     activeRunRejoinRetry,
     isThreadLoading,
@@ -2891,75 +2958,83 @@ export function useThreadStream({
     [onStreamThreadId],
   );
 
-  // A run that no stream follows gets no onFinish: recovery gave up on it, or
-  // the Gateway cannot stream it. Either source may be the one that knows the
-  // run (the inputs read covers a failed runs read), so watch the known run:
-  // poll the runs read, and refresh the thread as a finish would once the run
-  // leaves the active set or the runs read reports it ended.
-  const unfollowedActiveRunId =
-    !isThreadLoading &&
-    knownActiveRunId &&
-    !completedRunIdsRef.current.has(knownActiveRunId)
-      ? knownActiveRunId
-      : null;
-  const runs = runsQuery.data;
-  const unfollowedActiveRunRef = useRef<{
-    threadId: string;
-    runId: string;
-  } | null>(null);
+  const unfollowedActiveRunId = !isThreadLoading ? knownActiveRunId : undefined;
+  const observedId =
+    usageRun?.thread_id === onStreamThreadId ? usageRun?.run_id : undefined;
+  const usageRunEnded =
+    observedId === null ||
+    (observedId !== undefined &&
+      (completedRunIdsRef.current.has(observedId) ||
+        endedRunIds.has(observedId)));
+
+  // Remember confirmed ends before refreshing history: a lagging status or
+  // inputs response must never reopen the run, even if it was never listed live.
   useEffect(() => {
-    const previous = unfollowedActiveRunRef.current;
-    const previousRunId =
-      previous && previous.threadId === onStreamThreadId
-        ? previous.runId
-        : null;
-    // A later runs read can lag and report an ended run as running again, and
-    // the inputs read can still name it. Remember an end the runs read
-    // confirms, so neither can rejoin the run or make the chat busy again.
-    const endedRunIds = [previousRunId, unfollowedActiveRunId].filter(
-      (runId): runId is string =>
-        !!runId &&
-        !!runs?.some(
-          (run) =>
-            run.run_id === runId &&
-            !ACTIVE_RUN_STATUSES.has(String(run.status)),
-        ),
-    );
-    for (const runId of endedRunIds) {
-      completedRunIdsRef.current.add(runId);
-    }
-    unfollowedActiveRunRef.current =
-      onStreamThreadId &&
-      unfollowedActiveRunId &&
-      !endedRunIds.includes(unfollowedActiveRunId)
-        ? { threadId: onStreamThreadId, runId: unfollowedActiveRunId }
-        : null;
-    setPollUnfollowedActiveRun(unfollowedActiveRunRef.current !== null);
-    if (
-      onStreamThreadId &&
-      unfollowedActiveRunId &&
-      unfollowedActiveRunId !== previousRunId
-    ) {
-      setUsageRun({
+    if (!onStreamThreadId || onStreamThreadId !== threadId || isMock) return;
+    const newlyEnded =
+      observedId &&
+      endedRunIds.has(observedId) &&
+      !completedRunIdsRef.current.has(observedId);
+    if (observedId && newlyEnded) completedRunIdsRef.current.add(observedId);
+    if (inputActiveRunId && endedRunIds.has(inputActiveRunId))
+      completedRunIdsRef.current.add(inputActiveRunId);
+    setPollUnfollowedActiveRun(!!unfollowedActiveRunId);
+    if (unfollowedActiveRunId) {
+      observeRun({
         thread_id: onStreamThreadId,
         run_id: unfollowedActiveRunId,
       });
     }
-    if (
-      onStreamThreadId &&
-      (endedRunIds.length > 0 ||
-        (previousRunId !== null && previousRunId !== knownActiveRunId))
-    ) {
-      invalidateStoppedThreadCaches(queryClient, onStreamThreadId, isMock);
-    }
+    if (newlyEnded)
+      invalidateStoppedThreadCaches(queryClient, onStreamThreadId);
   }, [
+    endedRunIds,
+    inputActiveRunId,
     isMock,
-    knownActiveRunId,
+    observedId,
+    observeRun,
     onStreamThreadId,
     queryClient,
-    runs,
+    threadId,
     unfollowedActiveRunId,
   ]);
+
+  // A disconnect can precede the first durable run record. While neither
+  // source confirms activity, probe only status, independently of SSE retries.
+  const missingRunId =
+    !isThreadLoading && !knownActiveRunId && !usageRunEnded
+      ? observedId
+      : undefined;
+  useEffect(() => {
+    if (!threadId || onStreamThreadId !== threadId || !missingRunId || isMock)
+      return;
+    let cancelled = false;
+    let delay = UNFOLLOWED_ACTIVE_RUN_POLL_MS;
+    let timer: ReturnType<typeof setTimeout>;
+    const schedule = () => {
+      timer = setTimeout(() => {
+        if (!focusManager.isFocused()) {
+          schedule();
+          return;
+        }
+        void queryClient
+          .refetchQueries(
+            { queryKey: ["thread", threadId], exact: true, type: "active" },
+            { cancelRefetch: false },
+          )
+          .then(() => {
+            if (cancelled) return;
+            delay = Math.min(delay * 2, 16_000);
+            schedule();
+          });
+      }, delay);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isMock, missingRunId, onStreamThreadId, queryClient, threadId]);
 
   const stopThread = useCallback(async () => {
     settlePendingApproval(false);
@@ -2971,7 +3046,8 @@ export function useThreadStream({
         readReconnectRun(stoppedThreadId) ??
         knownActiveRunId ??
         submittedRunIdRef.current;
-      if (runId) setUsageRun({ thread_id: stoppedThreadId, run_id: runId });
+      if (runId && !completedRunIdsRef.current.has(runId))
+        observeRun({ thread_id: stoppedThreadId, run_id: runId });
     }
     await stopThreadAndInvalidateCaches(
       queryClient,
@@ -2991,6 +3067,7 @@ export function useThreadStream({
     clearPreparedReplayMasks,
     displayThreadId,
     knownActiveRunId,
+    observeRun,
     isMock,
     queryClient,
     settlePendingApproval,
@@ -4015,36 +4092,6 @@ export function useThreadStream({
     messages: mergedMessages,
   } as typeof thread;
 
-  const usageRunEnded =
-    usageRun &&
-    usageRun.thread_id === threadId &&
-    (usageRun.run_id === null ||
-      completedRunIdsRef.current.has(usageRun.run_id) ||
-      runs?.some(
-        (run) =>
-          run.run_id === usageRun.run_id &&
-          !ACTIVE_RUN_STATUSES.has(String(run.status)),
-      ));
-  // An initial status read can fail before the run has ever appeared in
-  // the list. Give it one more chance to enter normal recovery or settle.
-  const missingRunId =
-    usageRun?.thread_id === threadId &&
-    !usageRunEnded &&
-    !knownActiveRunId &&
-    !isThreadLoading
-      ? usageRun?.run_id
-      : undefined;
-  useEffect(() => {
-    if (!threadId || !missingRunId || isMock) return;
-    const timer = setTimeout(() => {
-      void queryClient.refetchQueries(
-        { queryKey: ["thread", threadId], exact: true },
-        { cancelRefetch: false },
-      );
-    }, UNFOLLOWED_ACTIVE_RUN_POLL_MS);
-    return () => clearTimeout(timer);
-  }, [isMock, missingRunId, queryClient, threadId]);
-
   return {
     thread: mergedThread,
     tokenUsageRun: {
@@ -4052,7 +4099,8 @@ export function useThreadStream({
       active:
         onStreamThreadId === threadId &&
         (isThreadLoading || !!unfollowedActiveRunId),
-      settledRunId: usageRunEnded ? usageRun.run_id : undefined,
+      settledRunId:
+        onStreamThreadId === threadId && usageRunEnded ? observedId : undefined,
     },
     sendMessage,
     regenerateMessage,
@@ -4495,11 +4543,11 @@ export function useThreadRuns(
   const apiClient = getAPIClient();
   return useQuery<AppRun[]>({
     queryKey: ["thread", threadId],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!threadId) {
         return [];
       }
-      const response = await apiClient.runs.list(threadId);
+      const response = await apiClient.runs.list(threadId, { signal });
       return response as AppRun[];
     },
     enabled: enabled && Boolean(threadId),
