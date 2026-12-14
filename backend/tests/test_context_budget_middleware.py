@@ -123,6 +123,26 @@ def test_static_system_message_counts_toward_the_budget() -> None:
     assert all(a is b for a, b in zip(messages, original))
 
 
+def test_trimmed_request_replays_history_instead_of_resuming_the_untrimmed_response_chain() -> None:
+    from langchain_openai import ChatOpenAI
+
+    model = ChatOpenAI(model="gpt-4.1", api_key="test-key", use_responses_api=True, use_previous_response_id=True)
+    messages = [
+        HumanMessage(content="x" * 8_000),
+        AIMessage(content="old reply", response_metadata={"id": "resp_a"}),
+        HumanMessage(content="retained question"),
+        AIMessage(content="retained reply", response_metadata={"id": "resp_b"}),
+        HumanMessage(content="latest question"),
+    ]
+    seen, _ = _run(ContextBudgetMiddleware(1_200, output_reserve_tokens=200), messages)
+
+    assert len(seen[0]) < len(messages)
+    payload = model._get_request_payload(seen[0])
+    assert "previous_response_id" not in payload
+    assert [item["content"] for item in payload["input"] if item.get("role") == "user"] == ["retained question", "latest question"]
+    assert model._get_request_payload(messages)["previous_response_id"] == "resp_b"
+
+
 def test_sync_and_async_agree_on_the_trimmed_request() -> None:
     middleware = ContextBudgetMiddleware(900, output_reserve_tokens=100)
     messages = _history()
@@ -165,3 +185,23 @@ def test_synopsis_alone_keeps_every_message_when_it_fits_the_budget() -> None:
     assert request.messages is messages
     assert all(a is b for a, b in zip(messages, original))
     assert messages[-2].content == original_tool_content
+
+
+def test_exact_fit_keeps_active_turn_and_drops_older_history() -> None:
+    system = SystemMessage(content="answer briefly")
+    current = HumanMessage(content="current request " * 256)
+    messages = [HumanMessage(content="previous question " * 120), AIMessage(content="previous answer " * 120), current]
+    original = [m.model_dump() for m in messages]
+    budget = count_tokens_approximately([system]) + count_tokens_approximately([current])
+    middleware = ContextBudgetMiddleware(budget + 128, output_reserve_tokens=128)
+    request = SimpleNamespace(messages=messages, system_message=system, model=None)
+    seen = []
+
+    def handler(outbound):
+        seen.append(outbound)
+        return AIMessage(content="ok")
+
+    middleware.wrap_model_call(request, handler)
+    assert seen[0].messages == [current]
+    assert seen[0].system_message == system
+    assert [m.model_dump() for m in request.messages] == original
