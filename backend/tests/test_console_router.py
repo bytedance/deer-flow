@@ -250,6 +250,13 @@ class TestConsoleUsage:
     def test_invalid_timezone(self, client):
         assert client.get("/api/console/usage", params={"timezone": "Invalid/Zone"}).status_code == 422
 
+    def test_timezone_length_limit(self, client):
+        response = client.get("/api/console/usage", params={"timezone": "x" * 129})
+        assert response.status_code == 422
+        error = response.json()["detail"][0]
+        assert error["loc"] == ["query", "timezone"]
+        assert error["ctx"]["max_length"] == 128
+
     def test_daily_buckets_and_model_breakdown(self, client):
         resp = client.get("/api/console/usage", params={"days": 14})
         assert resp.status_code == 200

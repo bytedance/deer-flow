@@ -38,6 +38,43 @@ test.each([undefined, "", "+05:00", "-03:30"])(
   },
 );
 
+test("retries an unrecognized time zone with the same offset and signal", async () => {
+  const { signal } = new AbortController();
+  mocks.fetch
+    .mockResolvedValueOnce(
+      Response.json({ detail: "Invalid time zone" }, { status: 422 }),
+    )
+    .mockResolvedValueOnce(Response.json({ days: [] }));
+  const zone = { name: "GMT+05:30", offsetMinutes: 330 };
+  await expect(fetchUsage(7, zone, signal)).resolves.toEqual({ days: [] });
+  expect(mocks.fetch).toHaveBeenCalledTimes(2);
+  const first = new URL(mocks.fetch.mock.calls[0]![0] as string);
+  expect(first.searchParams.get("timezone")).toBe(zone.name);
+  const [address, options] = mocks.fetch.mock.calls[1]!;
+  const url = new URL(address as string);
+  expect(Object.fromEntries(url.searchParams)).toEqual({
+    days: "7",
+    tz_offset_minutes: "330",
+  });
+  expect((options as RequestInit).signal).toBe(signal);
+});
+
+test.each([
+  { name: "GMT+05:30", calls: 2 },
+  { name: undefined, calls: 1 },
+])(
+  "propagates a persistent 422 after $calls request(s)",
+  async ({ name, calls }) => {
+    mocks.fetch.mockImplementation(
+      async () => new Response(null, { status: 422 }),
+    );
+    await expect(
+      fetchUsage(7, { name, offsetMinutes: 330 }),
+    ).rejects.toMatchObject({ status: 422 });
+    expect(mocks.fetch).toHaveBeenCalledTimes(calls);
+  },
+);
+
 test("all-status pages omit the status filter; failures send the real backend status", async () => {
   mocks.fetch.mockImplementation(async () =>
     Response.json({ runs: [], has_more: false }),
@@ -61,6 +98,7 @@ test.each([403, 404, 503])(
     await expect(fetchUsage(7, timezone)).rejects.toBeInstanceOf(
       GatewayApiError,
     );
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
     mocks.fetch.mockResolvedValue(
       Response.json({ detail: "Unavailable" }, { status }),
     );

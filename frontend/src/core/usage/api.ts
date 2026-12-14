@@ -1,4 +1,4 @@
-import { throwGatewayApiError } from "@/core/api/errors";
+import { GatewayApiError, throwGatewayApiError } from "@/core/api/errors";
 import { fetch } from "@/core/api/fetcher";
 import { getBackendBaseURL } from "@/core/config";
 
@@ -19,7 +19,7 @@ export interface UsageTimezone {
   offsetMinutes: number;
 }
 
-export function fetchUsage(
+export async function fetchUsage(
   days: number,
   timezone: UsageTimezone,
   signal?: AbortSignal,
@@ -30,6 +30,16 @@ export function fetchUsage(
   });
   if (timezone.name && !/^[+-]/.test(timezone.name)) {
     query.set("timezone", timezone.name);
+    try {
+      return await readConsole<UsageSummary>(
+        `usage?${query.toString()}`,
+        signal,
+      );
+    } catch (error) {
+      if (!(error instanceof GatewayApiError) || error.status !== 422)
+        throw error;
+      query.delete("timezone");
+    }
   }
   return readConsole(`usage?${query.toString()}`, signal);
 }

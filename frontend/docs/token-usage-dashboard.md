@@ -33,8 +33,9 @@ accounting or the first dashboard implementation.
 - `GET /api/console/usage` supplies 7/30-day totals, daily buckets and per-model
   counts. The browser always sends `tz_offset_minutes` and adds `timezone` when
   Intl provides a named time zone. The zone determines the window start and
-  each record's local date. An invalid zone returns 422. Without a name, the
-  API uses the fixed offset (UTC by default).
+  each record's local date. An unknown zone or a name longer than 128 characters
+  returns 422. If a request with a name returns 422, the dashboard retries once
+  without `timezone`. Without a name, the API uses the fixed offset (UTC by default).
 - The API attributes all recorded tokens in a run to its creation date, rather
   than the wall-clock date of each individual model call. Active runs may still
   have partial persisted counters; providers that omit usage can leave gaps.

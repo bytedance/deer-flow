@@ -17,7 +17,7 @@ import math
 import re
 from datetime import UTC, datetime, time, timedelta
 from datetime import timezone as fixed_timezone
-from typing import NamedTuple
+from typing import Annotated, NamedTuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -510,8 +510,8 @@ async def console_runs(
 async def console_usage(
     request: Request,
     days: int = Query(default=14, ge=1, le=90),
-    tz_offset_minutes: int = Query(default=0, ge=-840, le=840, description="Local-time offset from UTC for day bucketing"),
-    timezone: str | None = None,
+    tz_offset_minutes: int = Query(default=0, ge=-840, le=840, description="UTC offset in minutes for day bucketing when timezone is omitted"),
+    timezone: Annotated[str | None, Query(max_length=128, description="IANA time zone that overrides tz_offset_minutes for day bucketing")] = None,
 ) -> ConsoleUsageResponse:
     """Aggregate token usage by local day and by model."""
     sf = _session_factory_or_503()
