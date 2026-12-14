@@ -37,6 +37,7 @@ from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE, is_h
 from deerflow.sandbox.skill_view import SharedThreadSkillViewSnapshot, resolve_shared_thread_skill_view_snapshot
 from deerflow.subagents import SubagentExecutor, get_available_subagent_names, get_subagent_config
 from deerflow.subagents.acceptance_checks import check_acceptance_criteria_async, render_acceptance_section
+from deerflow.subagents.batch_lease import batch_delegation_scope
 from deerflow.subagents.capacity import SubagentExecutionCapacity, configured_subagent_queue_timeout_seconds
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name, resolve_subagent_skills
 from deerflow.subagents.context_snapshot import ParentContextSnapshot
@@ -1058,6 +1059,9 @@ async def task_tool(
     result_command = partial(_task_result_command, message_id=input_gate.result_id) if input_gate is not None else _task_result_command
     runtime_app_config = _get_runtime_app_config(runtime)
     metadata: dict = runtime.config.get("metadata", {}) if runtime is not None else {}
+    batch_scope = batch_delegation_scope.get()
+    if batch_scope is not None:
+        metadata = {**metadata, "allowed_subagents": batch_scope.allowed_subagents, "tool_groups": batch_scope.tool_groups, "mcp_plugins": batch_scope.mcp_plugins}
     allowed_subagents = metadata.get("allowed_subagents")
 
     # Preflight: read-only checks with zero side effects. Complete every
@@ -1214,7 +1218,7 @@ async def task_tool(
     # that state channel is present. Non-standard callers without the channel
     # remain fail-closed instead of misclassifying current uploads as history.
     mcp_owner = resolve_runtime_owner(runtime)
-    available_tools_kwargs = {
+    available_tools_kwargs: dict[str, Any] = {
         "model_name": effective_model,
         "groups": parent_tool_groups,
         "subagent_enabled": False,
@@ -1223,7 +1227,10 @@ async def task_tool(
     }
     selected = config.effective_mcp_plugins(metadata) if independent else metadata.get("mcp_plugins")
     if selected is not None and independent:
-        available_tools_kwargs["subagent_mcp_legacy_ids"] = config.mcp_plugins is None
+        scoped = config.mcp_plugins is None and batch_scope is not None and batch_scope.scoped
+        if scoped:
+            available_tools_kwargs["mcp_scoped_snapshot"] = True
+        available_tools_kwargs["subagent_mcp_legacy_ids"] = config.mcp_plugins is None and not scoped
         available_tools_kwargs["subagent_mcp_explicit"] = config.mcp_plugins is not None
         if selected and config.mcp_plugins is None:
             available_tools_kwargs["mcp_preserve_inherited_names"] = True

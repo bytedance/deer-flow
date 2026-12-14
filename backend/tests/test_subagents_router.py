@@ -334,7 +334,7 @@ async def test_invalid_path_name_returns_422(operation: str):
         else:
             await router.delete_managed_subagent("../planner", _request("admin"))
     assert excinfo.value.status_code == 422
-    assert excinfo.value.detail[0]["loc"] == ["name"]
+    assert isinstance(excinfo.value.detail, list) and excinfo.value.detail[0]["loc"] == ["name"]
     assert "../planner" not in str(excinfo.value.detail)
 
 

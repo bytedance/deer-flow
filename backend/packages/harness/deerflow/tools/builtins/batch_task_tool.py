@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, c
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.authz.principal import normalize_authz_attributes
 from deerflow.config.subagent_batches_config import MAX_ITEMS_PER_BATCH_CEILING
-from deerflow.config.subagents_config import INDEPENDENT_MCP_DISABLED, independent_mcp_enabled
+from deerflow.config.subagents_config import INDEPENDENT_MCP_DISABLED, independent_mcp_enabled, normalize_inherited_mcp_selection
 from deerflow.config.tool_output_config import ToolOutputConfig
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
 from deerflow.mcp_scope import (
@@ -420,6 +420,12 @@ async def batch_task(
         "is_internal": context.get("is_internal") is True,
         "authz_attributes": normalize_authz_attributes(context.get("authz_attributes")),
     }
+    # Ordinary workers cannot delegate. Preserve the Lead restrictions when
+    # a host has opted a coordinator into the task tool.
+    if "task" not in (config.disallowed_tools or ()) and (config.tools is None or "task" in config.tools):
+        execution_spec["allowed_subagents"] = available
+        if config.mcp_plugins is not None:
+            execution_spec["lead_mcp_plugins"] = normalize_inherited_mcp_selection(metadata.get("mcp_plugins"))
     if independent:
         execution_spec["mcp_owner_verified"] = resolve_runtime_owner(runtime) is not None
     if independent and selected and config.mcp_plugins is None:

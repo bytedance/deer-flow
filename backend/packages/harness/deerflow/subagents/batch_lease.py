@@ -7,11 +7,25 @@ import logging
 import threading
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 logger = logging.getLogger(__name__)
 
 batch_item_admission: ContextVar[Callable[[], Awaitable[bool]] | None] = ContextVar("batch_item_admission", default=None)
+
+
+@dataclass(frozen=True)
+class BatchDelegationScope:
+    """Lead restrictions for an explicitly exposed task tool in a durable item."""
+
+    allowed_subagents: list[str]
+    tool_groups: list[str] | None
+    mcp_plugins: list[str] | None
+    scoped: bool
+
+
+batch_delegation_scope: ContextVar[BatchDelegationScope | None] = ContextVar("batch_delegation_scope", default=None)
 
 
 def batch_item_time(repository, now: datetime | None = None) -> datetime | None:

@@ -22,7 +22,7 @@ from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.runtime.user_context import DEFAULT_USER_ID
 from deerflow.skills.projection import ThreadSkillViewPin, ThreadSkillViewRevision, pin_thread_skill_view
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
-from deerflow.subagents.batch_lease import BatchItemLease, batch_item_admission, batch_item_time
+from deerflow.subagents.batch_lease import BatchDelegationScope, BatchItemLease, batch_delegation_scope, batch_item_admission, batch_item_time
 from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchSubmitRequest
 from deerflow.subagents.capacity import SubagentExecutionCapacity
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name
@@ -110,6 +110,11 @@ def _freeze_batch_mcp_scope(spec: dict[str, Any], owner: str) -> dict[str, Any]:
     result = dict(spec)
     mcp_owner = _batch_mcp_owner(result, owner)
     result["mcp_owner_verified"] = mcp_owner is not None
+    if "lead_mcp_plugins" in result:
+        # The coordinator can have its own selection. Freeze the original
+        # Lead independently for descendants that inherit it.
+        lead = {"mcp_plugins": result.pop("lead_mcp_plugins"), "mcp_legacy_ids": True, "mcp_owner_verified": mcp_owner is not None}
+        result["lead_mcp_scope"] = _freeze_batch_mcp_scope(lead, owner)
     legacy_ids = result.pop("mcp_legacy_ids", False)
     if type(legacy_ids) is not bool:
         raise ValueError("Invalid batch MCP identity scheme")
@@ -168,6 +173,20 @@ def _restore_batch_mcp_scope(spec: dict[str, Any]) -> tuple[list[str] | None, bo
     if projected_ids != set(selected):
         raise ValueError("Invalid batch MCP scope")
     return scoped, False
+
+
+def _batch_delegation_scope(spec: dict[str, Any], selected: list[str] | None, legacy_ids: bool) -> BatchDelegationScope:
+    # Pre-upgrade rows did not persist the Lead allowlist. They can run
+    # their own item but cannot authorize additional descendants.
+    allowed = spec.get("allowed_subagents", [])
+    if not isinstance(allowed, list) or not all(isinstance(name, str) for name in allowed):
+        raise ValueError("Invalid batch subagent allowlist")
+    if allowed and spec.get("mcp_explicit_selection") is True:
+        lead = spec.get("lead_mcp_scope")
+        if not isinstance(lead, dict) or lead.get("mcp_scope_version") != 1:
+            raise ValueError("Missing batch Lead MCP scope")
+        selected, legacy_ids = _restore_batch_mcp_scope(lead)
+    return BatchDelegationScope(allowed, spec.get("tool_groups"), selected, not legacy_ids)
 
 
 def _browser_evidence_snapshot(artifact: object) -> dict[str, Any] | None:
@@ -867,7 +886,7 @@ class SubagentBatchService:
             raise ValueError("max_running_items must not exceed max_live_items")
         # A legacy submitter forwards only the lead's flat selection. Preserve
         # that format without requiring a config file from an embedded host.
-        if "mcp_scope_version" in execution_spec or "mcp_scoped_plugins" in execution_spec:
+        if any(key in execution_spec for key in ("mcp_scope_version", "mcp_scoped_plugins", "lead_mcp_scope")):
             raise ValueError("Cannot submit a pre-resolved batch MCP scope")
         versioned = any(key in execution_spec for key in ("mcp_personal_ids", "mcp_legacy_ids", "mcp_owner_verified", "mcp_explicit_selection"))
         if versioned or ("mcp_plugins" in execution_spec and independent_mcp_enabled(self._app_config)):
@@ -1075,7 +1094,7 @@ class SubagentBatchService:
             spec = batch["execution_spec"]
             principal_resolver = self._bind_principal_resolver(batch)
             principal = await principal_resolver() if principal_resolver is not None else None
-            config_data = spec["subagent_config"]
+            config_data: dict[str, Any] = spec["subagent_config"]
             if "mcp_scope_version" in config_data:
                 config_data = dict(config_data)
                 required_scope = config_data.pop("mcp_scope_version")
@@ -1087,6 +1106,7 @@ class SubagentBatchService:
             if not isinstance(owner, str) or not owner or owner != owner.strip():
                 raise ValueError("Invalid batch owner")
             selected, legacy_ids = _restore_batch_mcp_scope(spec)
+            delegation = _batch_delegation_scope(spec, selected, legacy_ids)
             mcp_owner = _batch_mcp_owner(spec, owner, principal=principal)
             if mcp_owner is None and not legacy_ids and any(key.startswith(("personal:", "legacy-personal:")) for key in selected or []):
                 raise ValueError("Personal MCP bindings require a batch owner")
@@ -1169,7 +1189,7 @@ class SubagentBatchService:
                 logger.info("Skill view pin of durable batch item %s lapsed before launch; the item keeps its own view", item_id)
                 _release_pin_in_background(view_pin)
                 view_pin = None
-            executor_kwargs = {}
+            executor_kwargs: dict[str, Any] = {}
             if mcp_owner is None:
                 executor_kwargs["mcp_owner_verified"] = False
             if approval_mode is not None:
@@ -1225,12 +1245,14 @@ class SubagentBatchService:
                     return await mark_running()
                 return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(mark_running(), loop))
 
+            scope_token = batch_delegation_scope.set(delegation)
             token = batch_item_admission.set(admit_on_owner_loop)
             try:
                 with cancel_assembly_when(lease.invalidated):
                     execution_id = executor.execute_async(prompt, task_id=item_id)
             finally:
                 batch_item_admission.reset(token)
+                batch_delegation_scope.reset(scope_token)
             self._execution_ids[item_id] = execution_id
             lease.on_invalidated(lambda: request_cancel_background_task(execution_id))
             status_poll_every = _lifecycle_poll_seconds(self._config)

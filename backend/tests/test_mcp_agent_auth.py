@@ -577,6 +577,7 @@ async def test_delegation_inherits_parent_identity_including_durable_recovery(ag
     from deerflow.capabilities.runtime import installation_id
     from deerflow.config.subagents_config import SubagentOverrideConfig
 
+    env.config.subagents.independent_mcp_enabled = independent
     if independent:
         env.config.subagents.agents["general-purpose"] = SubagentOverrideConfig(mcp_plugins=[installation_id("tickets", {})])
     # A child with its own admin binding must still use its caller's identity.

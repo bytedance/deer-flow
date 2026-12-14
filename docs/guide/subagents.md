@@ -605,6 +605,14 @@ level resolves its own definition. An omitted selection inherits the lead's
 selection, even if the coordinator selected different tools. An explicit
 empty list disables MCP for that level. The switch grants no delegation
 permission and does not change the lead's tool surface.
+
+A Batch coordinator that permits `task` records the lead's available
+subagents and tool groups. When independent selection is enabled, a
+coordinator with its own selection also records the lead's installation
+scope separately for inheriting descendants. After recovery, nested Tasks
+use the recorded restrictions and current authorization. A legacy row
+without the delegation allowlist may finish its item but cannot delegate
+again. Leave capacity for both levels during nested execution.
 Unavailable installations contribute no tools. A toolset with missing task tools does not hide tools from other
 selected installations. Finite children omit durable submit tools if the
 task runtime is unavailable. If a manual deployment edit conflicts with

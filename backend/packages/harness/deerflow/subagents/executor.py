@@ -1905,7 +1905,13 @@ class SubagentExecutor:
                             return result
                         result.status = SubagentStatus.RUNNING
                         result.started_at = _utcnow()
-                    return await self._aexecute_admitted(task, result)
+                    # Only this executor owns the leased -> running transition.
+                    # Nested Tasks inherit cancellation, never the admission hook.
+                    token = batch_item_admission.set(None)
+                    try:
+                        return await self._aexecute_admitted(task, result)
+                    finally:
+                        batch_item_admission.reset(token)
             except SubagentCheckpointError as exc:
                 result.try_set_terminal(SubagentStatus.FAILED, error=str(exc), admission_failure=True)
                 return result
