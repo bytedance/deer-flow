@@ -147,8 +147,10 @@ seal and the plan together is not detected.
 Ctrl-C during `run` ends the running trial's process group and records the
 trial as a harness error (`Interrupted`). If the process already exited, its
 result stands. Even if you press Ctrl-C again, the runner finishes redacting
-and sealing the trial before exiting with 130. Trials that never started have
-no record, and the report lists their pairs as planned and not run.
+and sealing the trial before exiting with 130. This guarantee applies with
+Python's default SIGINT handler, and callers that ignore SIGINT or install
+their own handler keep that behavior. Trials that never started have no
+record, and the report lists their pairs as planned and not run.
 
 ## Python API
 

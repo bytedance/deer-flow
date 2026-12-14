@@ -61,20 +61,21 @@ class _TrialInterrupts:
     def __init__(self, progress: ProgressCallback | None):
         self.progress = progress
         self.pending = False
-        self.previous = None
+        self.installed = False
 
     def _remember(self, signum, frame):
         self.pending = True
 
     def __enter__(self):
-        # Python delivers signals only on the main thread.
-        if threading.current_thread() is threading.main_thread():
-            self.previous = signal.signal(signal.SIGINT, self._remember)
+        # Defer only the KeyboardInterrupt Python would raise by default.
+        if threading.current_thread() is threading.main_thread() and signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+            signal.signal(signal.SIGINT, self._remember)
+            self.installed = True
         return self
 
     def __exit__(self, exc_type, exc, traceback):
-        if self.previous is not None:
-            signal.signal(signal.SIGINT, self.previous)
+        if self.installed:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
         if exc_type is None and self.pending:
             raise KeyboardInterrupt
 

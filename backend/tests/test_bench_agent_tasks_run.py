@@ -1253,6 +1253,42 @@ Path("../trial.json").write_bytes(json.dumps(record).encode())
 """
 
 
+@pytest.mark.parametrize("ignored", [True, False], ids=["ignored", "custom"])
+def test_trial_respects_caller_sigint_handler(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ignored: bool):
+    task = load_tasks(["deliver-csv-summary"])[0]
+    _child(monkeypatch, _COMPLETED_CHILD)
+    events = []
+    wait = subprocess.Popen.wait
+
+    def handle(signum, frame):
+        events.append(signum)
+
+    def signal_during_wait(process, timeout=None):
+        if timeout is not None and not events:
+            events.append("before")
+            signal.raise_signal(signal.SIGINT)
+            signal.raise_signal(signal.SIGINT)
+            events.append("after")
+        return wait(process, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", signal_during_wait)
+    handler = signal.SIG_IGN if ignored else handle
+    previous = signal.signal(signal.SIGINT, handler)
+    try:
+        record = _run_trial(_spec(), task, "control", 1, order=0, out=tmp_path, planned_fingerprint=None, script=None)
+        assert signal.getsignal(signal.SIGINT) is handler
+    except KeyboardInterrupt:
+        pytest.fail("the runner interrupted a trial despite the caller's SIGINT handler")
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+    assert events == (["before", "after"] if ignored else ["before", signal.SIGINT, signal.SIGINT, "after"])
+    directory = trial_dir(tmp_path, task.id, "control", 1)
+    assert record.status == "completed" and record.exit_code == 0
+    assert TrialBundle(directory).record == record
+    _sealed(directory)
+
+
 @pytest.mark.parametrize("step", ["launch", "wait", "failed_launch"])
 def test_sigint_before_or_during_wait_cannot_leave_a_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str):
     task = load_tasks(["deliver-csv-summary"])[0]
