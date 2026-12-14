@@ -3143,6 +3143,7 @@ export function InputBox({
     stoppedByUserRef.current = false;
     previousAnswer.current = null;
     pendingTurn.current = null;
+    generatedTurns.current.clear();
     setCandidate(undefined);
     setFollowups([]);
     setFollowupsLoading(false);

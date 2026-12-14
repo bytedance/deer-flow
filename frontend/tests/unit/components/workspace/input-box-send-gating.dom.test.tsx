@@ -271,6 +271,28 @@ describe("InputBox send gating (runs:create)", () => {
     },
   );
 
+  it("resets suggestion deduplication when leaving a thread", async () => {
+    const requests = mockCommandRequests([], "Follow up", "inline");
+    const { finishStreaming, switchTo } = renderComposer({
+      onSubmit: rs.fn(),
+      latestReply: "Answer",
+    });
+    finishStreaming();
+    await screen.findByPlaceholderText("Follow up");
+
+    switchTo("thread-2", "ready");
+    expect(screen.queryByPlaceholderText("Follow up")).toBeNull();
+
+    // Re-enter during a fresh stream that reuses the fixture's reply ID.
+    switchTo("thread-1", "streaming");
+    finishStreaming();
+    await screen.findByPlaceholderText("Follow up");
+    const calls = requests.mock.calls.filter(
+      ([url]) => typeof url === "string" && url.endsWith("/suggestions"),
+    );
+    expect(calls).toHaveLength(2);
+  });
+
   it("ignores a late result from a different thread with the same message id", async () => {
     let release!: (value: string) => void;
     const pending = new Promise<string>((resolve) => {
