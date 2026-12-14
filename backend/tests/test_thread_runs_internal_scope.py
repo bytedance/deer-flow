@@ -996,10 +996,22 @@ def test_stopped_edit_prepare_keeps_run_visibility_and_journal_in_scope(db_event
 
     expected_scope = None if caller == "established_internal" else run_owner
     # Successful journal resolution reaches both terminal validation and the
-    # run-input check in addition to the interrupted source lookup.
-    assert store.get_user_ids == [expected_scope] * (3 if internal else 1)
+    # run-input check. All run reads use the actual execution owner, even when
+    # an established owner's history can display more than one journal stamp.
+    assert store.get_user_ids == [run_owner] * (3 if internal else 1)
     assert store.successful_regenerate_user_ids == [expected_scope]
     assert store.edit_visibility_user_ids == [expected_scope]
+
+    if caller == "established_internal":
+        from app.gateway.services import _matches_interrupted_answer
+
+        _seed_owner_stamped_message(db_event_store, RUN_BROWSER, "ai-from-another-run", owner=str(BROWSER_USER_ID))
+
+        async def check_submission():
+            assert await _matches_interrupted_answer(request, THREAD_ID, RUN_OWNER, expected_message_id, user_id=run_owner)
+            assert not await _matches_interrupted_answer(request, THREAD_ID, RUN_OWNER, "ai-from-another-run", user_id=run_owner)
+
+        anyio.run(check_submission)
 
 
 @pytest.mark.parametrize("ownership", ["established", "null_owner"])

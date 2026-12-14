@@ -5,6 +5,7 @@ import { getToolCallIds, getToolCalls } from "@/core/messages/tool-calls";
 import { getBackendBaseURL } from "../config";
 import { indexToolResults } from "../messages/tool-result";
 import {
+  chatTurnMessages,
   extractPresentFilesFromMessage,
   hasPresentFiles,
 } from "../messages/utils";
@@ -202,10 +203,12 @@ export function collectThreadArtifactPaths(
   messages: readonly Message[],
 ): readonly string[] {
   let toolResults: ReturnType<typeof indexToolResults<Message>> | undefined;
+  const chatMessages = chatTurnMessages(messages);
   const resultsAt = (index: number) =>
     (toolResults ??= indexToolResults(messages)).get(index);
   const presented = messages
     .flatMap((message, index) => {
+      if (chatMessages.has(message)) return [];
       const paths = hasPresentFiles(message)
         ? extractPresentFilesFromMessage(message, resultsAt(index) ?? [])
         : [];

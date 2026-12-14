@@ -1270,6 +1270,35 @@ class TestSkillContextInjection:
 
 
 class TestDurableContextInjection:
+    def test_chat_preserves_the_summary_without_reactivating_prior_task_context(self):
+        work_model = RecordingFakeModel(responses=[AIMessage(content="work", response_metadata={"id": "resp_work"}), AIMessage(content="work update")])
+        work = create_agent(model=work_model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState)
+        previous = work.invoke(
+            {
+                "messages": [HumanMessage(content="Investigate the results.")],
+                "summary_text": "Prior task notes.",
+                "skill_context": [{"path": "/mnt/skills/public/research/SKILL.md", "name": "research", "description": "Inspect files."}],
+                "tool_artifacts": [TestArtifactRegistryProjection()._artifact_entry()],
+            }
+        )
+        previous = work.invoke({**previous, "summary_text": "We previously chose French."})
+        snapshot = previous["durable_context_snapshot"]
+        history = previous["messages"]
+        assert "report.html" in snapshot["content"]
+        assert any(message.additional_kwargs.get("durable_context_data") for message in history)
+
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware(chat_mode=True)], state_schema=ThreadState)
+        result = agent.invoke({**previous, "messages": [*history, HumanMessage(content="Discuss the findings.")]})
+
+        data = [message.content for message in model.received[-1] if isinstance(message, HumanMessage) and message.additional_kwargs.get("durable_context_data")]
+        assert len(data) == 1 and "We previously chose French." in data[0]
+        assert "/mnt/skills" not in data[0] and "report.html" not in data[0]
+        assert not any(message.response_metadata.get("id") == "resp_work" for message in model.received[-1])
+        assert result["durable_context_snapshot"] == snapshot
+        assert result["messages"][: len(history)] == history
+        assert result["tool_artifacts"][0]["display_name"] == "report.html"
+
     def test_injects_summary_and_ledger_together(self):
         model = RecordingFakeModel(responses=[AIMessage(content="ok")])
         agent = create_agent(

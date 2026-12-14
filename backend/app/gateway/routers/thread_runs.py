@@ -64,13 +64,21 @@ from app.gateway.conversation_reader import (
     scan_visible_thread_messages as _scan_visible_thread_messages,
 )
 from app.gateway.deps import get_current_user, get_feedback_repo, get_run_event_store, get_run_manager, get_run_store, get_stream_bridge
-from app.gateway.internal_auth import INTERNAL_SYSTEM_ROLE, get_trusted_internal_owner_user_id
+from app.gateway.internal_auth import INTERNAL_SYSTEM_ROLE, get_trusted_internal_owner_user_id, thread_ownership_established
 from app.gateway.pagination import trim_run_message_page
 from app.gateway.run_inputs import RunInputRequest, change_run_input, list_thread_inputs, submit_http_run_input
 from app.gateway.run_models import RunCreateRequest
 from app.gateway.services import (
+    EDIT_REPLAY_SOURCE_STATUSES,
+    REGENERATE_RUN_FALLBACK_LIMIT,
     build_thread_checkpoint_state_accessor,
+    find_legacy_replay_run,
+    is_history_seed_run,
     read_wait_run_result,
+    replay_hidden_run_ids,
+    replay_owner_user_id,
+    replay_runs_matching_answer,
+    replay_source_read_errors,
     serialize_wait_run_status,
     sse_consumer,
     start_run,
@@ -86,14 +94,13 @@ from deerflow.authz.sandbox_authz import safe_app_config_async
 from deerflow.config.paths import get_paths, make_safe_user_id
 from deerflow.constants import DELIVERY_PRESENTATION_TOOL_NAMES
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY
-from deerflow.runtime import CancelOutcome, ConflictError, RunManager, RunRecord, RunStatus, ThreadOperationKind
+from deerflow.runtime import CancelOutcome, ConflictError, RunRecord, RunStatus, ThreadOperationKind
 from deerflow.runtime.goal import is_active_goal
 from deerflow.runtime.runs import RollbackRejection
 from deerflow.runtime.runs.store.base import format_run_cursor_created_at, normalize_run_created_at_iso
 from deerflow.runtime.secret_context import redact_config_secrets, redact_metadata_secrets
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
-from deerflow.utils.llm_text import strip_leading_think_blocks
 from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, get_original_user_content_text, message_to_text, prompt_block_text, replace_content_blocks_text, resolve_original_user_content
 from deerflow.utils.thread_id import ThreadId
 from deerflow.workspace_changes import get_workspace_changes_response
@@ -166,7 +173,6 @@ async def retry_run_input(thread_id: ThreadId, run_id: str, input_id: str, reque
 
 REGENERATE_HISTORY_SCAN_LIMIT = 200
 STOPPED_EDIT_JOURNAL_PAGE_LIMIT = 20
-REGENERATE_RUN_FALLBACK_LIMIT = 50
 # Doubled to keep ~200 effective checkpoints when duration-only checkpoints
 # (one per successful run in steady state) consume roughly half of history.
 REGENERATE_HISTORY_RAW_SCAN_LIMIT = REGENERATE_HISTORY_SCAN_LIMIT * 2
@@ -826,82 +832,32 @@ def _event_message_id(row: dict[str, Any]) -> str | None:
     return None
 
 
-def _run_last_ai_matches_message(record: RunRecord, message: Any) -> bool:
-    last_ai_message = (record.last_ai_message or "").strip()
-    if not last_ai_message:
-        return False
-    target_text = _message_text(message)
-    if not target_text:
-        return False
-    # Match both historical raw summaries and newer visible-answer summaries.
-    return any(last_ai_message == text[: len(last_ai_message)] for text in (target_text.strip(), strip_leading_think_blocks(target_text)))
-
-
-_TERMINAL_REPLAY_SOURCE_RUN_STATUSES = frozenset(
-    {
-        RunStatus.success.value,
-        RunStatus.error.value,
-        RunStatus.timeout.value,
-        RunStatus.interrupted.value,
-    }
-)
-
-
-async def _replay_hidden_run_ids(run_mgr: RunManager, thread_id: str, *, user_id: str | None) -> set[str]:
-    if callable(getattr(run_mgr, "list_successful_regenerate_sources", None)) and callable(getattr(run_mgr, "list_edit_replay_visibility", None)):
-        return await _default_history_hidden_run_ids(run_mgr, thread_id, user_id=user_id)
-
-    # Minimal run-manager test doubles may expose only the recent run list.
-    records = await run_mgr.list_by_thread(thread_id, user_id=user_id, limit=REGENERATE_RUN_FALLBACK_LIMIT)
-    latest_replays: dict[str, str | None] = {}
-    latest_edits: dict[str, str | None] = {}
-    failed_attempt_ids: set[str] = set()
-
-    def _created_at_sort_key(item: Any) -> str:
-        created_at = getattr(item, "created_at", None)
-        if hasattr(created_at, "isoformat"):
-            return created_at.isoformat()
-        return str(created_at or "")
-
-    for record in sorted(reversed(records), key=_created_at_sort_key):
-        metadata = getattr(record, "metadata", None) or {}
-        source = metadata.get("regenerate_from_run_id")
-        status = _run_status_value(record)
-        if isinstance(source, str) and source:
-            latest_replays[source] = status
-        if metadata.get("replay_kind") == "edit":
-            if isinstance(source, str) and source:
-                latest_edits[source] = status
-            if status in {RunStatus.error.value, RunStatus.timeout.value, RunStatus.interrupted.value}:
-                failed_attempt_ids.add(record.run_id)
-    superseded_ids = {source for source, status in latest_replays.items() if status == RunStatus.success.value}
-    hidden_source_ids = {source for source, status in latest_edits.items() if status in {RunStatus.pending.value, RunStatus.running.value, RunStatus.waiting_for_input.value, RunStatus.success.value}}
-    return superseded_ids | hidden_source_ids | failed_attempt_ids
-
-
 async def _find_target_run_id(
     thread_id: str,
     message_id: str,
     target_message: Any,
     source_human: Any,
     request: Request,
+    *,
+    editing: bool = False,
 ) -> str:
-    user_id = await _run_scope_user_id(request, thread_id)
+    user_id = _require_replay_owner(request)
     run_mgr = get_run_manager(request)
-    hidden_run_ids = await _replay_hidden_run_ids(run_mgr, thread_id, user_id=user_id)
     event_store = get_run_event_store(request)
-    rows, _ = await _scan_visible_thread_messages(
-        thread_id,
-        limit=REGENERATE_HISTORY_SCAN_LIMIT,
-        before_seq=None,
-        after_seq=None,
-        event_store=event_store,
-        user_id=user_id,
-        hidden_run_ids=hidden_run_ids,
-        include_middleware=False,
-        include_extra=False,
-        batch_size=REGENERATE_HISTORY_SCAN_LIMIT,
-    )
+    with replay_source_read_errors(thread_id):
+        hidden_run_ids = await replay_hidden_run_ids(run_mgr, thread_id, user_id=user_id)
+        rows, _ = await _scan_visible_thread_messages(
+            thread_id,
+            limit=REGENERATE_HISTORY_SCAN_LIMIT,
+            before_seq=None,
+            after_seq=None,
+            event_store=event_store,
+            user_id=user_id,
+            hidden_run_ids=hidden_run_ids,
+            include_middleware=False,
+            include_extra=False,
+            batch_size=REGENERATE_HISTORY_SCAN_LIMIT,
+        )
     for row in reversed(rows):
         if row.get("event_type") not in {"ai_message", "llm.ai.response"}:
             continue
@@ -914,13 +870,13 @@ async def _find_target_run_id(
     if isinstance(source_run_id, str) and source_run_id and source_run_id not in hidden_run_ids:
         return source_run_id
 
-    records = await run_mgr.list_by_thread(thread_id, user_id=user_id, limit=REGENERATE_RUN_FALLBACK_LIMIT)
-    fallback_record = next(
-        (record for record in records if record.run_id not in hidden_run_ids and _run_status_value(record) in _TERMINAL_REPLAY_SOURCE_RUN_STATUSES and _run_last_ai_matches_message(record, target_message)),
-        None,
-    )
-    if fallback_record is not None:
-        return fallback_record.run_id
+    with replay_source_read_errors(thread_id):
+        records = await run_mgr.list_by_thread(thread_id, user_id=user_id, limit=REGENERATE_RUN_FALLBACK_LIMIT, raise_on_store_error=True)
+    matches = replay_runs_matching_answer([record for record in records if record.run_id not in hidden_run_ids], target_message, editing=editing)
+    if len(matches) == 1:
+        return matches[0].run_id
+    if matches:
+        raise HTTPException(status_code=409, detail="Multiple runs match this assistant message")
     if len(rows) >= REGENERATE_HISTORY_SCAN_LIMIT:
         logger.warning(
             "Could not find source run for regenerate message %s in recent run events for thread %s (limit=%s)",
@@ -1007,23 +963,48 @@ def _run_status_value(record: Any) -> str | None:
     return str(status) if status is not None else None
 
 
-async def _require_terminal_source_run(thread_id: str, run_id: str, request: Request) -> RunRecord:
-    run_mgr = get_run_manager(request)
-    user_id = await _run_scope_user_id(request, thread_id)
-    record = await run_mgr.get(run_id, user_id=user_id)
-    if record is None:
-        # The run-event journal is the authoritative lookup above. This fallback
-        # only covers recent in-memory/store hydration gaps for the latest turn.
-        records = await run_mgr.list_by_thread(thread_id, user_id=user_id, limit=20)
-        record = next((candidate for candidate in records if getattr(candidate, "run_id", None) == run_id), None)
+async def _seeded_replay_source(thread_id: str, run_id: str, request: Request, human: Any, answer: Any) -> RunRecord | None:
+    if answer_id := _message_id(answer):
+        # A history group can hide superseded messages, but only an actual
+        # source run can prove terminal completion or record steering inputs.
+        with replay_source_read_errors(thread_id):
+            return await find_legacy_replay_run(request, thread_id, answer_id, _message_additional_kwargs(human), run_id, answer, editing=True)
+    return None
+
+
+def _require_replay_owner(request: Request) -> str:
+    # An internal caller may browse an established thread across historical
+    # row stamps. Re-executing a turn needs the owner that admission records.
+    owner = replay_owner_user_id(request)
+    if owner is None:
+        raise HTTPException(409, "Could not verify the source run for assistant message")
+    return owner
+
+
+async def _prepare_source_run_by_id(thread_id: str, run_id: str, request: Request, user_id: str) -> RunRecord | None:
+    manager = get_run_manager(request)
+    with replay_source_read_errors(thread_id):
+        record = await manager.get(run_id, user_id=user_id, raise_on_store_error=True)
+        if record is None:
+            records = await manager.list_by_thread(thread_id, user_id=user_id, limit=20, raise_on_store_error=True)
+            record = next((row for row in records if row.run_id == run_id), None)
+    if record is None or record.thread_id != thread_id or record.user_id != user_id:
+        return None
+    return record
+
+
+async def _require_terminal_source_run(thread_id: str, run_id: str, request: Request, *, source_human: Any = None, source_ai: Any = None) -> RunRecord:
+    user_id = _require_replay_owner(request)
+    if is_history_seed_run(thread_id, run_id):
+        record = await _seeded_replay_source(thread_id, run_id, request, source_human, source_ai)
+    else:
+        record = await _prepare_source_run_by_id(thread_id, run_id, request, user_id)
     if record is None:
         raise HTTPException(status_code=409, detail="Could not find source run for assistant message")
-    record_thread_id = getattr(record, "thread_id", None)
-    if isinstance(record_thread_id, str) and record_thread_id and record_thread_id != thread_id:
-        raise HTTPException(status_code=409, detail="Could not find source run for assistant message")
-    if _run_status_value(record) not in _TERMINAL_REPLAY_SOURCE_RUN_STATUSES:
+    if _run_status_value(record) not in EDIT_REPLAY_SOURCE_STATUSES:
         raise HTTPException(status_code=409, detail="Only finished assistant runs can be edited and rerun")
-    await _reject_multi_input_replay(run_id, request, user_id=user_id)
+    with replay_source_read_errors(thread_id):
+        await _reject_multi_input_replay(record.run_id, request, user_id=user_id)
     return record
 
 
@@ -1032,7 +1013,9 @@ async def _reject_multi_input_replay(run_id: str, request: Request, *, user_id=N
     if getattr(store, "supports_run_inputs", False) is not True:
         return
     row = await store.get(run_id, user_id=user_id)
-    if row is not None and any(entry.get("mode") == "steer" and entry.get("status") != "cancelled" for entry in (row.get("run_inputs") or {}).get("items", [])):
+    if row is None or (user_id is not None and row.get("user_id", user_id) != user_id):
+        return
+    if any(entry.get("mode") == "steer" and entry.get("status") != "cancelled" for entry in (row.get("run_inputs") or {}).get("items", [])):
         raise HTTPException(409, "This Run was adjusted while working; send a new message instead of replaying part of it")
 
 
@@ -1045,23 +1028,14 @@ async def _find_interrupted_target_run_id(
     if not isinstance(source_run_id, str) or not source_run_id:
         return None
 
-    run_mgr = get_run_manager(request)
-    user_id = await _run_scope_user_id(request, thread_id)
-    record = await run_mgr.get(source_run_id, user_id=user_id)
-    if record is None:
-        records = await run_mgr.list_by_thread(thread_id, user_id=user_id, limit=20)
-        record = next(
-            (candidate for candidate in records if getattr(candidate, "run_id", None) == source_run_id),
-            None,
-        )
-    if record is None:
+    user_id = _require_replay_owner(request)
+    record = await _prepare_source_run_by_id(thread_id, source_run_id, request, user_id)
+    if record is None or _run_status_value(record) != RunStatus.interrupted.value:
         return None
-    if getattr(record, "thread_id", None) != thread_id:
-        return None
-    if _run_status_value(record) != RunStatus.interrupted.value:
-        return None
-    if source_run_id in await _replay_hidden_run_ids(run_mgr, thread_id, user_id=user_id):
-        return None
+    with replay_source_read_errors(thread_id):
+        journal_user_id = await _run_scope_user_id(request, thread_id)
+        if source_run_id in await replay_hidden_run_ids(get_run_manager(request), thread_id, user_id=journal_user_id):
+            return None
     return source_run_id
 
 
@@ -1070,13 +1044,15 @@ async def _find_interrupted_edit_response(thread_id: str, source_human: Any, req
     if run_id is None:
         return None
 
-    user_id = await _run_scope_user_id(request, thread_id)
+    with replay_source_read_errors(thread_id):
+        user_id = await _run_scope_user_id(request, thread_id)
     event_store = get_run_event_store(request)
     before_seq = None
     messages_newest_first = []
     latest_visible_ai = None
     for _ in range(STOPPED_EDIT_JOURNAL_PAGE_LIMIT):
-        rows = await event_store.list_messages_by_run(thread_id, run_id, limit=REGENERATE_HISTORY_SCAN_LIMIT, before_seq=before_seq, user_id=user_id)
+        with replay_source_read_errors(thread_id):
+            rows = await event_store.list_messages_by_run(thread_id, run_id, limit=REGENERATE_HISTORY_SCAN_LIMIT, before_seq=before_seq, user_id=user_id)
         for row in reversed(rows):
             if _is_thread_history_hidden_message_row(row, thread_id=thread_id):
                 continue
@@ -1157,7 +1133,18 @@ async def _prepare_regenerate_payload(thread_id: str, message_id: str, request: 
         raise HTTPException(status_code=409, detail="Could not find the user message for this assistant response")
     if target_run_id is None:
         raise HTTPException(status_code=409, detail="Could not find source run for assistant message")
-    await _reject_multi_input_replay(target_run_id, request, user_id=await _run_scope_user_id(request, thread_id))
+    steering_run_id = target_run_id
+    steering_owner = _require_replay_owner(request)
+    if is_history_seed_run(thread_id, target_run_id):
+        source = await _seeded_replay_source(thread_id, target_run_id, request, previous_human, messages[target_index] if target_index is not None else None)
+        if source is not None:
+            steering_run_id = source.run_id
+        elif isinstance(stamp := _message_additional_kwargs(previous_human).get("run_id"), str) and stamp:
+            # Branches copy the original prompt's run stamp across threads.
+            # Check only this caller's steering; the seed still owns the replay.
+            steering_run_id = stamp
+    with replay_source_read_errors(thread_id):
+        await _reject_multi_input_replay(steering_run_id, request, user_id=steering_owner)
     previous_human_id = _message_id(previous_human)
     if not previous_human_id:
         raise HTTPException(status_code=409, detail="The source user message is missing an id")
@@ -1248,8 +1235,8 @@ async def _prepare_edit_regenerate_payload(
         head_checkpoint=latest_checkpoint,
     )
     if target_run_id is None:
-        target_run_id = await _find_target_run_id(thread_id, source_ai_id, source_ai, source_human, request)
-    source_record = await _require_terminal_source_run(thread_id, target_run_id, request)
+        target_run_id = await _find_target_run_id(thread_id, source_ai_id, source_ai, source_human, request, editing=True)
+    source_record = await _require_terminal_source_run(thread_id, target_run_id, request, source_human=source_human, source_ai=source_ai)
     checkpoint = _checkpoint_response(base_checkpoint_tuple)
     replacement_human_message_id = str(uuid.uuid4())
     source_metadata = getattr(source_record, "metadata", None) or {}
@@ -1456,21 +1443,6 @@ def _parse_run_page_created_at(value: str) -> str:
     return normalized
 
 
-async def _thread_ownership_established(request: Request, thread_id: str) -> bool:
-    """Whether an existing meta row with a concrete owner covers ``thread_id``.
-
-    Missing rows (legacy compatibility) and NULL-owner rows (shared/pre-auth
-    data) do **not** establish ownership, even though ``owner_check=True``
-    still authorizes access to them.
-    """
-    thread_store = getattr(request.app.state, "thread_store", None)
-    if thread_store is None:
-        return False
-    meta = await thread_store.get(thread_id, user_id=None)
-    meta_owner = meta.get("user_id") if isinstance(meta, dict) else getattr(meta, "user_id", None)
-    return meta is not None and bool(meta_owner)
-
-
 async def _run_scope_user_id(request: Request, thread_id: str) -> str | None:
     """Resolve the data-filter id for run and message reads, not for authorization.
 
@@ -1503,7 +1475,7 @@ async def _run_scope_user_id(request: Request, thread_id: str) -> str | None:
     user = getattr(state, "user", None)
     if getattr(user, "system_role", None) != INTERNAL_SYSTEM_ROLE:
         return await get_current_user(request)
-    if await _thread_ownership_established(request, thread_id):
+    if await thread_ownership_established(request, thread_id):
         return None
     # Missing or NULL-owner meta row: ownership was never established, so the
     # isolation boundary is the acting owner's raw stamp (the exact value
@@ -1533,7 +1505,7 @@ async def _require_run_visible_to_scope(run_id: str, thread_id: str, request: Re
     user = getattr(state, "user", None)
     if getattr(user, "system_role", None) != INTERNAL_SYSTEM_ROLE:
         return
-    if await _thread_ownership_established(request, thread_id):
+    if await thread_ownership_established(request, thread_id):
         return
     scope = get_trusted_internal_owner_user_id(request) or "default"
     record = await get_run_manager(request).get(run_id)

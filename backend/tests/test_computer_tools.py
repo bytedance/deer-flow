@@ -174,10 +174,11 @@ def test_build_computer_tools_four_tiers_and_install_gating(monkeypatch: pytest.
     assert "computer_install" in local_tools
 
 
-def test_get_available_tools_default_omits_computer_tools():
+@pytest.mark.parametrize(("include_computer_tools", "chat_mode", "expected"), [(False, False, False), (True, False, True), (True, True, False)])
+def test_get_available_tools_gates_computer_tools(include_computer_tools, chat_mode, expected):
     cfg = _make_config()
-    tools = get_available_tools(app_config=cfg, include_mcp=False, subagent_enabled=False)
-    assert not any(t.name.startswith("computer_") for t in tools)
+    tools = get_available_tools(app_config=cfg, include_mcp=False, subagent_enabled=False, include_computer_tools=include_computer_tools, chat_mode=chat_mode)
+    assert any(t.name.startswith("computer_") for t in tools) is expected
 
 
 @pytest.mark.parametrize(

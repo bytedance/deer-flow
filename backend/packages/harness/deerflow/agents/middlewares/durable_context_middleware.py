@@ -645,19 +645,22 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         pii_redaction_config: PiiRedactionConfig | None = None,
         skill_authorization=None,
         entry_decisions_owner_token: str | None = None,
+        chat_mode: bool = False,
     ) -> None:
         super().__init__()
-        self._task_continuity_enabled = task_continuity_enabled
+        self._chat_mode = chat_mode
+        self._task_continuity_enabled = task_continuity_enabled and not chat_mode
         self._pii_redaction_config = pii_redaction_config
         self._skills_root = _normalize_skills_root(skills_container_path)
         self._skill_read_tool_names = frozenset(DEFAULT_SKILL_FILE_READ_TOOL_NAMES if skill_file_read_tool_names is None else skill_file_read_tool_names)
-        self._inject_tool_artifacts = inject_tool_artifacts
+        self._inject_tool_artifacts = inject_tool_artifacts and not chat_mode
         self._skill_authorization = skill_authorization
         self._entry_decisions_owner_token = entry_decisions_owner_token
 
     def release_policy_parameters(self) -> dict[str, object]:
         """Describe the normalized inputs that govern capture and injection."""
         return {
+            **({"conversation_summary_only": True} if self._chat_mode else {}),
             "skills_container_path": self._skills_root,
             "skill_file_read_tool_names": sorted(self._skill_read_tool_names),
             "task_continuity_enabled": self._task_continuity_enabled,
@@ -711,6 +714,8 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         return self._capture_delegations(state, runtime)
 
     def _capture_delegations(self, state: AgentState, runtime: Runtime | None) -> dict | None:
+        if self._chat_mode:
+            return None
         run_id = _runtime_run_id(runtime)
         pre_existing_message_ids = _runtime_pre_existing_message_ids(runtime)
         opening_index = _run_opening_human_index(state["messages"], run_id, pre_existing_message_ids) if run_id is not None else None
@@ -729,6 +734,8 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         return None
 
     def _capture(self, state: AgentState, runtime: Runtime | None) -> dict | None:
+        if self._chat_mode:
+            return None
         messages = state["messages"]
         updates: dict = {}
         delegation_update = self._capture_delegations(state, runtime)
@@ -856,6 +863,27 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             return True
         return any("goal" in _recorded_section_digests(message) for message in messages if is_durable_context_data(message))
 
+    def _prepare_chat_request(self, request: ModelRequest) -> ModelRequest:
+        # Keep the work snapshot and its updates intact for a later work turn.
+        history = [without_response_chain_id(message) for message in request.messages if not is_durable_context_data(message)]
+        summary = redact_text((request.state or {}).get("summary_text"), self._pii_redaction_config)
+        sections = _render_durable_sections(summary, [], [])
+        if sections:
+            contract = SystemMessage(
+                content=self._contract_text(goal_present=False),
+                additional_kwargs=provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "durable_context"),
+            )
+            data = HumanMessage(
+                content=_render_data_block(sections, replace=True),
+                additional_kwargs={
+                    "hide_from_ui": True,
+                    _DURABLE_CONTEXT_DATA_KEY: True,
+                    **provenance_kwargs(ContentKind.DURABLE_CONTEXT, "durable_context_data"),
+                },
+            )
+            history = insert_after_leading_system_messages(history, [contract, data])
+        return request.override(messages=history)
+
     def _prepare_request(self, request: ModelRequest) -> tuple[ModelRequest, list[AnyMessage], dict | None]:
         """Build this call's request, returning what has to be written back to state.
 
@@ -866,6 +894,8 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         prepended to the model's own state write so the persisted history keeps
         the same order the request showed — the update, then the model turn.
         """
+        if self._chat_mode:
+            return self._prepare_chat_request(request), [], None
         state = request.state or {}
         history = list(request.messages)
         anchor, anchor_write, pending = self._plan_emission(state, history, request.runtime)

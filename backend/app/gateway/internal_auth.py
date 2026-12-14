@@ -84,3 +84,13 @@ def get_trusted_internal_owner_user_id(request: Any) -> str | None:
         return None
     owner_user_id = owner_user_id.strip()
     return owner_user_id or None
+
+
+async def thread_ownership_established(request: Any, thread_id: str) -> bool:
+    """Whether the thread has a concrete owner after the route's access check."""
+    thread_store = getattr(request.app.state, "thread_store", None)
+    if thread_store is None:
+        return False
+    meta = await thread_store.get(thread_id, user_id=None)
+    meta_owner = meta.get("user_id") if isinstance(meta, dict) else getattr(meta, "user_id", None)
+    return meta is not None and bool(meta_owner)
