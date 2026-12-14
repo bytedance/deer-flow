@@ -32,6 +32,23 @@ PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks report /tmp/agent-ta
 make test-benchmark
 ```
 
+### Preview an experiment
+
+`plan smoke` shows which task and arm the Gateway is assembling. In a terminal
+the progress line updates with elapsed time. In a log each stage gets its own
+line on stderr. The final summary on stdout compares the requested setting
+with the changes in the assembled agents. For example, the smoke experiment
+changes the deferred-tools policy but leaves the tool list unchanged.
+
+The progress counter covers one assembly per task and arm. The trial count
+also includes repetitions and describes a future `run`. No trial runs during
+`plan`. Replace `NEW_DIR` in the suggested command with a new or empty directory
+outside the repository. `run` builds its own plan.
+
+Scripts that previously parsed the default JSON output should use
+`plan smoke --json`. This prints the full record without progress messages.
+Either format accepts `--out` to save the same plan files.
+
 `smoke` uses the scripted model and calls no provider. It checks the pipeline
 and measures nothing. An experiment in which any trial would call a provider
 needs `run --live`.

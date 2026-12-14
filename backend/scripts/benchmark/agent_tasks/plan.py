@@ -44,8 +44,9 @@ import shutil
 import subprocess
 import tempfile
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from itertools import product
 from pathlib import Path
 from typing import Any
 
@@ -329,7 +330,7 @@ def check_scripts(spec: ExperimentSpec, tasks: list[TaskSpec], scripts_dir: Path
             raise PlanRefused(str(fault)) from fault
 
 
-def _patch_differences(spec: ExperimentSpec) -> list[tuple[str, tuple[str, ...]]]:
+def changed_paths(spec: ExperimentSpec) -> list[tuple[str, tuple[str, ...]]]:
     """``(section, path)`` at which the two arms' patches differ, paths as tuples of keys."""
     control, treatment = spec.arms["control"], spec.arms["treatment"]
     differing = []
@@ -351,7 +352,7 @@ def patch_difference(spec: ExperimentSpec) -> list[str]:
     ``context.`` prefix (``context.subagent_enabled``). A key that holds a dot
     is one key and is shown as ``["a.b"]``.
     """
-    return [_shown(section, path) for section, path in _patch_differences(spec)]
+    return [_shown(section, path) for section, path in changed_paths(spec)]
 
 
 _MISSING = object()
@@ -388,7 +389,7 @@ def check_lever(spec: ExperimentSpec) -> None:
             return False
         return path[: len(lever_path)] == lever_path
 
-    differing = _patch_differences(spec)
+    differing = changed_paths(spec)
     stray = [_shown(section, path) for section, path in differing if not under_lever(section, path)]
     if stray:
         raise PlanRefused(f"the arms differ outside the declared lever {lever!r}: {', '.join(stray)}")
@@ -481,7 +482,7 @@ def check_experiment(spec: ExperimentSpec, tasks: list[TaskSpec]) -> dict[str, s
     return values
 
 
-def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None = None, scripts_dir: Path | None = None) -> ExperimentRecord:
+def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None = None, scripts_dir: Path | None = None, progress: Callable[[str], None] | None = None) -> ExperimentRecord:
     """Stage the inputs, assemble each arm for each task in its own process, and compare the arms.
 
     Writes ``experiment.json``, ``staged/`` and one ``arms/<arm>/arm.json``
@@ -493,6 +494,8 @@ def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | 
     """
     from .trial import SCRIPTS_DIR
 
+    if progress:
+        progress(f"Checking {spec.name} settings, tasks and scripts")
     scripts_dir = Path(scripts_dir or SCRIPTS_DIR).absolute()
     if out is not None:
         out = Path(out).absolute()
@@ -501,7 +504,7 @@ def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | 
     check_scripts(spec, tasks, scripts_dir)
     if out is not None:
         claim_output(out)
-    return plan_claimed(spec, tasks, out=out, scripts_dir=scripts_dir)
+    return plan_claimed(spec, tasks, out=out, scripts_dir=scripts_dir, progress=progress)
 
 
 def stage_inputs(spec: ExperimentSpec, tasks: list[TaskSpec], root: Path, scripts_dir: Path, values: Mapping[str, str]) -> tuple[list[TaskSpec], dict[str, str]]:
@@ -535,7 +538,7 @@ def stage_inputs(spec: ExperimentSpec, tasks: list[TaskSpec], root: Path, script
     return staged, scripts
 
 
-def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None, scripts_dir: Path | None = None) -> ExperimentRecord:
+def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None, scripts_dir: Path | None = None, progress: Callable[[str], None] | None = None) -> ExperimentRecord:
     """``plan_experiment`` for a caller that has run ``check_experiment`` and ``check_scripts`` and holds ``out``."""
     started_at = datetime.now(UTC).isoformat()
     from .trial import SCRIPTS_DIR, assemble_in_subprocess
@@ -548,6 +551,8 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
     assemblies: dict[str, dict[str, dict[str, Any]]] = {arm: {} for arm in ("control", "treatment")}
     with tempfile.TemporaryDirectory(prefix="agent-tasks-plan-") as scratch:
         root = out if out is not None else Path(scratch) / "plan"
+        if progress:
+            progress("Staging inputs and hashing task files")
         try:
             staged, scripts = stage_inputs(spec, tasks, root, scripts_dir, values)
         except BaseException:
@@ -556,20 +561,24 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
             raise
         # Read while the copies exist: without ``out`` they go with the scratch directory.
         digests = {task.id: TaskDigests(input=task_input_digest(task), grader=task_grader_digest(task)) for task in staged}
-        for task in staged:
-            for arm in assemblies:
-                work = Path(scratch) / "assembly" / task.id / arm
-                home = work / "home"
-                assemblies[arm][task.id] = assemble_in_subprocess(
-                    work,
-                    trial_config(spec, task, spec.arms[arm], home),
-                    trial_context(task, spec.arms[arm]),
-                    text=task.turns[0],
-                    redact_names=sorted(references),
-                    recursion_limit=trial_budget(spec, task).max_steps,
-                    salt=salt,
-                )
+        total = len(staged) * len(assemblies)
+        for index, (task, arm) in enumerate(product(staged, assemblies), start=1):
+            if progress:
+                progress(f"[{index}/{total}] Assembling {arm} agent for {task.id}")
+            work = Path(scratch) / "assembly" / task.id / arm
+            home = work / "home"
+            assemblies[arm][task.id] = assemble_in_subprocess(
+                work,
+                trial_config(spec, task, spec.arms[arm], home),
+                trial_context(task, spec.arms[arm]),
+                text=task.turns[0],
+                redact_names=sorted(references),
+                recursion_limit=trial_budget(spec, task).max_steps,
+                salt=salt,
+            )
 
+    if progress:
+        progress("Comparing agent settings, tools and middleware")
     diff: list[str] = []
     identical = []
     aliased = []
@@ -609,6 +618,8 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
         started_at=started_at,
     )
     if out is not None:
+        if progress:
+            progress("Saving the plan and agent descriptions")
         write_json(out / EXPERIMENT_FILE, record)
         first = staged[0].id
         for arm, by_task in assemblies.items():

@@ -806,6 +806,84 @@ def _fake_assembly(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(trial_module, "assemble_in_subprocess", assemble)
 
 
+def test_plan_cli_previews_the_run_and_reports_each_assembly_before_it_starts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    def assemble(directory, config, context, **kwargs):
+        arm = directory.name
+        progress = capsys.readouterr()
+        assert not progress.out
+        assert f"[{1 if arm == 'control' else 2}/2]" in progress.err
+        assert arm in progress.err and "deliver-csv-summary" in progress.err
+        assert "\r" not in progress.err and "\x1b" not in progress.err
+        return {"fingerprint": arm, "descriptor": {"effective_policies": {"deferred_tools": config["tool_search"]}}, "resolved": arm}
+
+    monkeypatch.setattr(trial_module, "assemble_in_subprocess", assemble)
+    path = tmp_path / "example.yaml"
+    path.write_text(yaml.safe_dump(_spec(tasks=["deliver-csv-summary"], trials=3).model_dump()), encoding="utf-8")
+    out = tmp_path / "preview"
+    assert cli_main(["plan", str(path), "--out", str(out)]) == 0
+    summary = capsys.readouterr().out
+    assert "tool_search.enabled" in summary and "false" in summary and "true" in summary
+    assert "effective_policies.deferred_tools" in summary and "deliver-csv-summary" in summary
+    assert "6 trials" in summary and "3 repetitions" in summary
+    assert str(out / EXPERIMENT_FILE) in summary and "--live" not in summary
+    assert "spec_sha256" not in summary and "\x1b" not in summary
+    assert read_experiment(out).trials == 3
+
+
+def test_plan_cli_json_is_the_full_record_without_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    _fake_assembly(monkeypatch)
+    out = tmp_path / "preview"
+    assert cli_main(["plan", "smoke", "--json", "--out", str(out)]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert json.loads(captured.out) == read_json(out / EXPERIMENT_FILE)
+
+
+def test_plan_cli_live_requirement_uses_arm_overrides_and_keeps_model_config_private(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    _fake_assembly(monkeypatch)
+    monkeypatch.setenv("PLAN_PROVIDER_KEY", "PRIVATE-PROVIDER-VALUE")
+    live_model = {"name": "external", "use": "langchain_openai:ChatOpenAI", "api_key": "$PLAN_PROVIDER_KEY"}
+    spec = _spec(tasks=["deliver-csv-summary"], declared_lever="models", arms={"control": {}, "treatment": {"config": {"models": [live_model]}}})
+    path = tmp_path / "override.yaml"
+    path.write_text(yaml.safe_dump(spec.model_dump()), encoding="utf-8")
+    assert cli_main(["plan", str(path)]) == 0
+    result = capsys.readouterr()
+    assert "--live" in result.out and "models" in result.out
+    assert "PRIVATE-PROVIDER-VALUE" not in result.out + result.err and "api_key" not in result.out
+
+
+def test_plan_cli_clears_terminal_progress_on_interrupt(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    monkeypatch.setenv("TERM", "xterm")
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(trial_module, "assemble_in_subprocess", interrupt)
+    assert cli_main(["plan", "smoke"]) == 130
+    output = capsys.readouterr()
+    assert not output.out
+    assert "\r" in output.err and "control" in output.err
+    assert "interrupted" in output.err.rsplit("\r", 1)[-1]
+    assert "trials that did not run" not in output.err
+
+
+def test_plan_cli_terminal_frames_fit_stderr_and_leave_a_clean_summary(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    _fake_assembly(monkeypatch)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stderr, "fileno", lambda: 2)
+    original_size = os.get_terminal_size
+    monkeypatch.setattr(os, "get_terminal_size", lambda fd=1: os.terminal_size((35, 20)) if fd == 2 else original_size(fd))
+    assert cli_main(["plan", "smoke"]) == 0
+    output = capsys.readouterr()
+    assert "\r" in output.err and "[2/2]" in output.err and output.err.endswith("\r")
+    assert max(map(len, output.err.split("\r"))) < 35
+    assert "\x1b" not in output.out and "2 trials" in output.out
+
+
 @pytest.mark.parametrize("change", ["seed", "script"])
 def test_a_staged_copy_that_changed_during_the_run_stops_it_and_names_the_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str):
     root = tmp_path / "tasks" / "copy"

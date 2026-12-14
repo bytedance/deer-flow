@@ -1,12 +1,12 @@
 """Command line for the agent task evals. Run from ``backend/``:
 
-    python -m scripts.benchmark.agent_tasks plan <experiment>
+    python -m scripts.benchmark.agent_tasks plan <experiment> [--json] [--out <dir>]
     python -m scripts.benchmark.agent_tasks run <experiment> --out <dir>
     python -m scripts.benchmark.agent_tasks grade <dir> [--tasks <dir>]
     python -m scripts.benchmark.agent_tasks report <dir>
     python -m scripts.benchmark.agent_tasks validate-tasks
 
-Only ``run`` starts a Gateway, and only ``run --live`` may call a provider.
+``plan`` stops the Gateway at assembly. Only ``run --live`` may call a provider.
 """
 
 from __future__ import annotations
@@ -25,11 +25,18 @@ def _load(experiment: str) -> tuple[ExperimentSpec, list[TaskSpec]]:
 
 
 def _plan(args: argparse.Namespace) -> int:
-    from .plan import plan_experiment
+    from .plan_output import plan_progress, plan_summary
 
-    spec, tasks = _load(args.experiment)
-    record = plan_experiment(spec, tasks, out=args.out)
-    print(record.model_dump_json(indent=2))
+    try:
+        with plan_progress(enabled=not args.json) as progress:
+            from .plan import plan_experiment
+
+            spec, tasks = _load(args.experiment)
+            record = plan_experiment(spec, tasks, out=args.out, progress=progress)
+    except (OSError, RuntimeError) as error:
+        print(f"error: plan failed: {error}", file=sys.stderr)
+        return 1
+    print(record.model_dump_json(indent=2) if args.json else plan_summary(record, spec, tasks, args.experiment, args.out))
     return 0
 
 
@@ -91,8 +98,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m scripts.benchmark.agent_tasks", description="End-to-end lead-agent task evals with paired arms.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    plan = sub.add_parser("plan", help="Assemble both arms offline and compare them; no model call")
+    plan = sub.add_parser("plan", help="Preview the experiment without calling a model", description="Compare the assembled agents and preview the trial count without calling a model. Progress goes to stderr.")
     plan.add_argument("experiment", help="A file, or a name in experiments/")
+    plan.add_argument("--json", action="store_true", help="Print the full plan as JSON without progress messages")
     plan.add_argument("--out", type=_output_directory, default=None, help="Also write experiment.json and the arm records here")
     plan.set_defaults(handler=_plan)
 
@@ -131,6 +139,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {error}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
+        if args.command == "plan":
+            print("Plan interrupted.", file=sys.stderr)
+            return 130
         # ``run`` has already ended the running trial and recorded it as interrupted.
         print("interrupted; the trials that did not run have no record", file=sys.stderr)
         return 130
