@@ -94,19 +94,27 @@ async def test_youcom_search_request_runs_on_the_event_loop(monkeypatch) -> None
 
 
 async def test_youcom_config_lookup_does_not_block_loop(monkeypatch) -> None:
-    """The tool body runs on the loop, so the config file read must not."""
+    """Both config access and the first IDNA mapping can read files."""
     config_threads: list[int] = []
+    filter_threads: list[int] = []
     loop_thread = threading.get_ident()
+    parse_domains = youcom_tools.domain_list
+
+    def track_domains(extra, name):
+        filter_threads.append(threading.get_ident())
+        return parse_domains(extra, name)
 
     def load_config():
         # Keep a real file read in the lookup so the strict blocking-I/O gate
         # fails if the tool resolves config on the event loop.
         Path(__file__).read_text(encoding="utf-8")
         config_threads.append(threading.get_ident())
-        return SimpleNamespace(get_tool_config=lambda _name: SimpleNamespace(model_extra={"api_key": "synthetic-key"}))
+        extra = {"api_key": "synthetic-key", "include_domains": ["bücher.de"]}
+        return SimpleNamespace(get_tool_config=lambda _name: SimpleNamespace(model_extra=extra))
 
     request_threads: list[int] = []
     clients: list[str] = []
+    monkeypatch.setattr(youcom_tools, "domain_list", track_domains)
     _patch_transport(monkeypatch, request_threads, clients)
     _patch_config(monkeypatch, load_config)
 
@@ -115,6 +123,7 @@ async def test_youcom_config_lookup_does_not_block_loop(monkeypatch) -> None:
     assert '"error": "No results found"' in result
     assert config_threads, "config lookup must run"
     assert all(thread != loop_thread for thread in config_threads)
+    assert filter_threads and loop_thread not in filter_threads
     assert clients == ["AsyncClient"], "the request must go out through the async client"
 
 
