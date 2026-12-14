@@ -2908,14 +2908,15 @@ class TestChatModelStartHumanMessage:
         assert human_events[0]["content"]["content"] == "What is AI?"
 
     @pytest.mark.anyio
-    async def test_steer_inputs_are_recorded_once_in_their_own_run(self, journal_setup):
+    @pytest.mark.parametrize(("prior_input_id", "current_input_id"), [("a1", "b1"), ("revision", "revision")], ids=["distinct-ids", "reused-id"])
+    async def test_steer_inputs_are_recorded_once_in_their_own_run(self, journal_setup, prior_input_id, current_input_id):
         j, store = journal_setup
         history = [
-            HumanMessage(content="Include totals", additional_kwargs={"run_id": "r0", "run_input_id": "revision"}),
+            HumanMessage(content="Include totals", additional_kwargs={"run_id": "r0", "run_input_id": prior_input_id}),
             AIMessage(content="Done"),
             HumanMessage(content="Draft the report"),
         ]
-        update = HumanMessage(content="Add an appendix", additional_kwargs={"run_id": "r1", "run_input_id": "revision"})
+        update = HumanMessage(content="Add an appendix", additional_kwargs={"run_id": "r1", "run_input_id": current_input_id})
         steered = [*history, update]
         for batch in (history, steered, steered):
             j.on_chat_model_start({}, [batch], run_id=uuid4(), tags=["lead_agent"])
