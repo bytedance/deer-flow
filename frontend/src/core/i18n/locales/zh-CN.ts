@@ -76,7 +76,7 @@ export const zhCN: Translations = {
     models: "模型用量分布",
     noUsage: "此周期内暂无用量记录。",
     unknown: "未知",
-    timezoneNote: "每日统计使用浏览器当前的 UTC 时区偏移。",
+    timezoneNote: "每日统计按浏览器所在时区的本地日期计算。",
     date: "日期",
     model: "模型",
     noModels: "此周期内暂无模型用量记录。",
