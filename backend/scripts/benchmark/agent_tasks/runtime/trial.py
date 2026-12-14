@@ -1,0 +1,196 @@
+"""Run one isolated Gateway worker.
+
+The parent launches this module through the agent_tasks.trial entry point.
+A trial drives a real Gateway via Starlette's TestClient, collects the
+evidence and exits. An assembly worker stops before any model invocation.
+The Gateway and harness keep process-wide state, so each worker runs once.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import sys
+import time
+import traceback
+from pathlib import Path
+
+from ..core.bundle import (
+    EVENTS_FILE,
+    RUNS_FILE,
+    STATE_FILE,
+    TRIAL_FILE,
+    USER_DATA_DIR,
+    USER_DATA_MANIFEST_FILE,
+    TrialError,
+    TrialRecord,
+    TrialStatus,
+    read_json,
+    user_data_manifest,
+    write_json,
+    write_jsonl,
+)
+from ..core.config import BACKEND_DIR, redact, redaction_values
+from ..core.spec import Budget
+from .assembly import Captured, assemble_main, assembly_fingerprint, assembly_verdict, capture_descriptors, check_pins, descriptor_dict, write_assembly
+from .gateway import Gateway, TrialProgress, run_turns, upload_seeds
+from .worker import BUDGET_FROM_RUN_ENV, INPUT_FILE, inject_fault, now_utc
+
+USER_DATA_PARTS = ("uploads", "workspace", "outputs")
+
+
+def _copy_user_data(source: Path, target: Path) -> None:
+    """Copy the thread's user data without following symbolic links.
+
+    A link is never copied, and the trial log names each one: following it
+    could copy a host file into the evidence. A link whose target lies inside
+    the user data is skipped too, because the grader reads the files the agent
+    wrote, and a link is not one.
+    """
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True)
+
+    def skip_links(directory: str, names: list[str]) -> set[str]:
+        links = {name for name in names if os.path.islink(os.path.join(directory, name))}
+        for name in sorted(links):
+            print(f"agent-tasks: skipped symbolic link {os.path.join(directory, name)}", file=sys.stderr, flush=True)
+        return links
+
+    for part in USER_DATA_PARTS:
+        if (source / part).is_symlink():
+            skip_links(str(source), [part])
+            (target / part).mkdir()
+        elif (source / part).is_dir():
+            shutil.copytree(source / part, target / part, ignore=skip_links)
+        else:
+            (target / part).mkdir()
+
+
+def _trial_main(directory: Path) -> int:
+    inputs = read_json(directory / INPUT_FILE)
+    budget = Budget.model_validate(inputs["budget"])
+    started = float(inputs["started_monotonic"])
+    deadline = time.monotonic() + max(0.0, budget.wall_seconds - max(0.0, time.monotonic() - started))
+    values = redaction_values(inputs.get("redact_names") or [])
+    progress = TrialProgress(directory)
+    status: TrialStatus = "completed"
+    error: TrialError | None = None
+    captured = Captured()
+
+    def fail(exc: BaseException) -> None:
+        """Record a harness failure.
+
+        The first harness error stands. A failure after a timeout replaces the
+        timeout, because a budget verdict needs the evidence the failure may
+        have cost; the message keeps the timeout.
+        """
+        nonlocal status, error
+        traceback.print_exc()
+        if status == "harness_error":
+            return
+        message = str(exc)[:2000]
+        if status == "timeout" and error is not None:
+            message = f"{message} (after the wall budget was exceeded: {error.message})"
+        status = "harness_error"
+        error = TrialError(phase=progress.phase, type=type(exc).__name__, message=message)
+
+    try:
+        inject_fault("setup")
+        captured = capture_descriptors()
+        from starlette.testclient import TestClient
+
+        from app.gateway.app import create_app
+
+        with TestClient(create_app()) as client:
+            gateway = Gateway(client)
+            try:
+                check_pins()
+                gateway.login()
+                progress.thread_id = gateway.create_thread()
+                progress.enter("seed")
+                upload_seeds(gateway, progress.thread_id, [Path(path) for path in inputs["seed_uploads"]])
+                progress.enter("run")
+                if os.environ.get(BUDGET_FROM_RUN_ENV) == "1":
+                    print(f"agent-tasks: {BUDGET_FROM_RUN_ENV} is set; the wall budget starts now", file=sys.stderr, flush=True)
+                    deadline = time.monotonic() + budget.wall_seconds
+                status, error = run_turns(gateway, progress, inputs, deadline, budget.wall_seconds)
+            except Exception as exc:
+                fail(exc)
+            try:
+                progress.enter("collect")
+                if progress.thread_id is not None:
+                    _collect(gateway, directory, progress)
+            except Exception as exc:
+                fail(exc)
+    except Exception as exc:
+        fail(exc)
+
+    planned = inputs.get("planned_fingerprint")
+    lead = [redact(descriptor_dict(descriptor), values) for descriptor in captured.lead]
+    write_assembly(directory, lead, [redact(descriptor_dict(descriptor), values) for descriptor in captured.subagents], planned)
+    lead_fingerprints = sorted({assembly_fingerprint(descriptor) for descriptor in lead})
+    status, error = assembly_verdict(status, error, planned, lead_fingerprints, bool(progress.run_ids))
+    # The model the assembly shows, in its redacted form; the input's name is the runner's own reading of the config.
+    models = sorted({str(descriptor.get("effective_model")) for descriptor in lead if descriptor.get("effective_model")})
+    record = TrialRecord(
+        experiment=inputs["experiment"],
+        execution_id=inputs["execution_id"],
+        task_id=inputs["task_id"],
+        arm=inputs["arm"],
+        rep=inputs["rep"],
+        order=inputs["order"],
+        status=status,
+        error=error,
+        thread_id=progress.thread_id,
+        run_ids=progress.run_ids,
+        interaction=inputs["interaction"],
+        model_name=models[0] if len(models) == 1 else inputs["model_name"],
+        assembly_fingerprint=lead_fingerprints[0] if len(lead_fingerprints) == 1 else None,
+        budget=budget,
+        started_at=inputs["started_at"],
+        finished_at=now_utc(),
+        wall_seconds=round(max(0.0, time.monotonic() - started), 3),
+    )
+    write_json(directory / TRIAL_FILE, record)
+    return 0
+
+
+def _collect(gateway: Gateway, directory: Path, progress: TrialProgress) -> None:
+    """Write the evidence, the files first: they are what the grader needs most.
+
+    ``state.json`` is optional in the bundle, so a failing state read is logged
+    and does not fail the trial.
+    """
+    from deerflow.config.paths import get_paths
+
+    thread_id = progress.thread_id
+    assert thread_id is not None
+    source = get_paths().sandbox_user_data_dir(thread_id, user_id=gateway.user_id)
+    _copy_user_data(source, directory / USER_DATA_DIR)
+    write_json(directory / USER_DATA_MANIFEST_FILE, user_data_manifest(directory / USER_DATA_DIR))
+    runs = [gateway.run(thread_id, run_id) for run_id in progress.run_ids]
+    write_json(directory / RUNS_FILE, runs)
+    events = [event for run_id in progress.run_ids for event in gateway.events(thread_id, run_id)]
+    write_jsonl(directory / EVENTS_FILE, events)
+    try:
+        state = gateway.state(thread_id)
+    except Exception as exc:
+        print(f"agent-tasks: thread state not collected: {exc}", file=sys.stderr, flush=True)
+    else:
+        write_json(directory / STATE_FILE, state)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="One trial or one offline assembly; started by run_experiment and plan_experiment.")
+    parser.add_argument("mode", choices=["trial", "assemble"])
+    parser.add_argument("directory", type=Path)
+    args = parser.parse_args(argv)
+    if Path.cwd() == BACKEND_DIR:
+        raise SystemExit("run from the trial home, not from backend/")
+    return _trial_main(args.directory) if args.mode == "trial" else assemble_main(args.directory)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

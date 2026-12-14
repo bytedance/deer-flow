@@ -17,8 +17,10 @@ from support.symlinks import symlink_or_skip
 
 from deerflow.runtime.journal import RunJournal
 from deerflow.subagents.token_collector import SubagentTokenCollector
-from scripts.benchmark.agent_tasks import checks, cli, synthetic
-from scripts.benchmark.agent_tasks.bundle import (
+from scripts.benchmark.agent_tasks import cli
+from scripts.benchmark.agent_tasks.core import grade as grade_module
+from scripts.benchmark.agent_tasks.core import grade_experiment, synthetic
+from scripts.benchmark.agent_tasks.core.bundle import (
     EVENTS_FILE,
     EXPERIMENT_FILE,
     GRADES_FILE,
@@ -43,10 +45,11 @@ from scripts.benchmark.agent_tasks.bundle import (
     write_json,
     write_jsonl,
 )
-from scripts.benchmark.agent_tasks.checks import grade_output, grade_trial, run_check, validate_check_spec, validate_task
-from scripts.benchmark.agent_tasks.metrics import extract_metrics, extract_metrics_from_data
-from scripts.benchmark.agent_tasks.report import build_report
-from scripts.benchmark.agent_tasks.spec import Budget, CheckSpec, TaskSpec, load_task, load_tasks, task_grader_digest, task_input_digest
+from scripts.benchmark.agent_tasks.core.checks import run_check, validate_check_spec, validate_task
+from scripts.benchmark.agent_tasks.core.grade import grade_output, grade_trial
+from scripts.benchmark.agent_tasks.core.metrics import extract_metrics, extract_metrics_from_data
+from scripts.benchmark.agent_tasks.core.report import build_report
+from scripts.benchmark.agent_tasks.core.spec import Budget, CheckSpec, TaskSpec, load_task, load_tasks, task_grader_digest, task_input_digest
 
 pytestmark = pytest.mark.benchmark
 
@@ -211,7 +214,7 @@ def check_value(ctx):
         files={"outputs/data.json": '{"value": 7}'},
     )
 
-    grades_pass = grade_output(pass_out, tasks_dir=tmp_path / "tasks")
+    grades_pass = grade_experiment(pass_out, tasks_dir=tmp_path / "tasks")
     assert len(grades_pass) == 1
     g_pass = grades_pass[0]
     assert g_pass.triage == "behavior"
@@ -2700,7 +2703,7 @@ def test_one_private_grader_snapshot_per_task(tmp_path: Path, monkeypatch: pytes
     if override:
         root = shutil.copytree(root, tmp_path / "fixed")
     hidden = root / SALES / "hidden" / "expected.json"
-    grade_one = checks.grade_trial
+    grade_one = grade_module.grade_trial
 
     def change_after_control(bundle, task, **kwargs):
         result = grade_one(bundle, task, **kwargs)
@@ -2708,7 +2711,7 @@ def test_one_private_grader_snapshot_per_task(tmp_path: Path, monkeypatch: pytes
             write_json(hidden, read_json(hidden) | {"grand_total": 1401})
         return result
 
-    monkeypatch.setattr(checks, "grade_trial", change_after_control)
+    monkeypatch.setattr(grade_module, "grade_trial", change_after_control)
     control, treatment = grade_output(out, tasks_dir=root) if override else grade_output(out)
     assert read_json(hidden)["grand_total"] == 1401
     assert control.grader_digest == treatment.grader_digest and control.passed is treatment.passed is True

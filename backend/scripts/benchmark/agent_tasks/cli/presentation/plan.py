@@ -3,9 +3,9 @@
 import shlex
 from pathlib import Path
 
-from ...bundle import EXPERIMENT_FILE, ExperimentRecord
-from ...progress import ProgressEvent
-from ...spec import ExperimentSpec, TaskSpec
+from ...core.bundle import EXPERIMENT_FILE, ExperimentRecord
+from ...core.progress import ProgressEvent
+from ...core.spec import ExperimentSpec, TaskSpec
 from .console import title
 from .experiment import agent_diff, model_info, planned_size, preview, setting
 from .formatting import fields, next_command, plain

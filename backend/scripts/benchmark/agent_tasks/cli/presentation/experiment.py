@@ -2,14 +2,15 @@
 
 import json
 
-from ...bundle import ExperimentRecord
-from ...config import is_scripted, leaf_paths, merged_models
-from ...spec import ExperimentSpec, TaskSpec
+from ...core.bundle import ExperimentRecord
+from ...core.config import leaf_paths
+from ...core.config import model_info as model_details
+from ...core.spec import ExperimentSpec, TaskSpec
 
 
 def setting(spec: ExperimentSpec) -> str:
     """Show simple arm overrides, never expand a model, headers or other config trees."""
-    from ...plan import changed_paths, format_path
+    from ...core.plan import changed_paths, format_path
 
     paths = changed_paths(spec)
     if len(paths) != 1:
@@ -39,10 +40,7 @@ def planned_size(count: int, repeats: int) -> str:
 
 
 def model_info(spec: ExperimentSpec, tasks: list[TaskSpec]) -> tuple[str, str]:
-    models = [model for _, _, _, model in merged_models(spec, tasks)]
-    scripted = [is_scripted(model) for model in models]
-    mode = "scripted" if all(scripted) else "mixed" if any(scripted) else "live"
-    names = list(dict.fromkeys(str(model.get("name") or "unnamed") for model in models))
+    names, mode = model_details(spec, tasks)
     return preview(names), mode
 
 

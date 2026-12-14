@@ -48,7 +48,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from itertools import product
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .bundle import ARM_FILE, EXPERIMENT_FILE, STAGED_DIR, ArmRecord, ExperimentRecord, TaskDigests, arm_dir, file_sha256, new_execution_id, staged_scripts_dir, staged_tasks_dir, write_json
 from .config import (
@@ -70,8 +70,7 @@ from .config import (
     values_in_files,
 )
 from .progress import ProgressCallback, emit
-from .scripted_model import ScriptFault, load_script
-from .spec import ExperimentSpec, TaskSpec, require_unique_tasks, seed_name_problems, stage_task, task_grader_digest, task_input_digest
+from .spec import SCRIPTS_DIR, ExperimentSpec, TaskSpec, require_unique_tasks, script_path, seed_name_problems, stage_task, task_grader_digest, task_input_digest
 
 # Words in a key name that mark a credential. A string under such a key, or
 # anywhere below it, must be a ``$NAME`` reference.
@@ -312,23 +311,28 @@ def scripted_tasks(spec: ExperimentSpec, tasks: list[TaskSpec]) -> list[TaskSpec
     return [task for task in tasks if task.id in ids]
 
 
+def _validate_script(path: Path) -> None:
+    # Load LangChain only for scripted plans, after the observer has started.
+    from ..runtime.scripted_model import ScriptFault, load_script
+
+    try:
+        load_script(path)
+    except ScriptFault as fault:
+        raise PlanRefused(str(fault)) from fault
+
+
 def check_scripts(spec: ExperimentSpec, tasks: list[TaskSpec], scripts_dir: Path) -> None:
     """Refuse a scripted task without a script, or with one that cannot be played (``load_script``).
 
     This reads the scripts where they are; ``plan_claimed`` loads the staged
     copies again, because those are what the trials play.
     """
-    from .trial import script_path
-
     needed = scripted_tasks(spec, tasks)
     missing = [task.id for task in needed if not script_path(task, scripts_dir).is_file()]
     if missing:
         raise PlanRefused(f"the scripted model has no script for: {', '.join(missing)} (looked in {scripts_dir})")
     for task in needed:
-        try:
-            load_script(script_path(task, scripts_dir))
-        except ScriptFault as fault:
-            raise PlanRefused(str(fault)) from fault
+        _validate_script(script_path(task, scripts_dir))
 
 
 def changed_paths(spec: ExperimentSpec) -> list[tuple[str, tuple[str, ...]]]:
@@ -468,12 +472,18 @@ def trial_references(spec: ExperimentSpec, tasks: list[TaskSpec]) -> set[str]:
     return set().union(*(env_references(trial_config(spec, task, spec.arms[arm], Path("home"))) for task in tasks for arm in spec.arms))
 
 
-def check_experiment(spec: ExperimentSpec, tasks: list[TaskSpec]) -> dict[str, str]:
+def check_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, require_scripted: bool = False) -> dict[str, str]:
     """Every refusal that needs no process. Returns the referenced values a run must redact."""
     if not tasks:
         raise PlanRefused("the experiment selects no tasks")
     require_unique_tasks(tasks)
     check_patches(spec, tasks)
+    if require_scripted:
+        # Check every model after applying the task and arm overrides.
+        models = merged_models(spec, tasks)
+        providers = sorted({f"{model.get('name')!r} ({model.get('use')}) in {task_id}/{arm}" for task_id, arm, _, model in models if not is_scripted(model)})
+        if providers:
+            raise ValueError(f"these models call a provider; pass live=True (--live) to allow that: {', '.join(providers)}")
     check_credentials(spec, tasks)
     check_supported(tasks)
     check_seed_names(tasks)
@@ -493,17 +503,30 @@ def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | 
     fingerprint of every planned trial, and each trial is checked against the
     fingerprint of its own task. ``scripts_dir`` defaults to ``scripted/``.
     """
-    from .trial import SCRIPTS_DIR
+    return prepare_plan(spec, tasks, out=out, scripts_dir=scripts_dir, purpose="preview", progress=progress)
 
+
+def prepare_plan(
+    spec: ExperimentSpec,
+    tasks: list[TaskSpec],
+    *,
+    out: Path | None,
+    scripts_dir: Path | None,
+    purpose: Literal["preview", "offline", "live"],
+    progress: ProgressCallback | None,
+) -> ExperimentRecord:
+    """Validate and claim the output exactly once before starting any Gateway."""
     emit(progress, "checking", name=spec.name)
     scripts_dir = Path(scripts_dir or SCRIPTS_DIR).absolute()
     if out is not None:
         out = Path(out).absolute()
         require_new_output(out)
-    check_experiment(spec, tasks)
+    check_experiment(spec, tasks, require_scripted=purpose == "offline")
     check_scripts(spec, tasks, scripts_dir)
     if out is not None:
         claim_output(out)
+    if purpose != "preview":
+        emit(progress, "planning")
     return plan_claimed(spec, tasks, out=out, scripts_dir=scripts_dir, progress=progress)
 
 
@@ -515,18 +538,13 @@ def stage_inputs(spec: ExperimentSpec, tasks: list[TaskSpec], root: Path, script
     rewrites ``staged/``, so the trial would either play the value or keep it
     in the output directory.
     """
-    from .trial import script_path
-
     staged = [stage_task(task, staged_tasks_dir(root)) for task in tasks]
     scripts: dict[str, str] = {}
     for task in scripted_tasks(spec, staged):
         target = script_path(task, staged_scripts_dir(root))
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(script_path(task, scripts_dir), target)
-        try:
-            load_script(target)
-        except ScriptFault as fault:
-            raise PlanRefused(str(fault)) from fault
+        _validate_script(target)
         scripts[task.id] = file_sha256(target)
     found = values_in_files(root / STAGED_DIR, values, relative_to=root)
     if found:
@@ -541,7 +559,7 @@ def stage_inputs(spec: ExperimentSpec, tasks: list[TaskSpec], root: Path, script
 def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None, scripts_dir: Path | None = None, progress: ProgressCallback | None = None) -> ExperimentRecord:
     """``plan_experiment`` for a caller that has run ``check_experiment`` and ``check_scripts`` and holds ``out``."""
     started_at = datetime.now(UTC).isoformat()
-    from .trial import SCRIPTS_DIR, assemble_in_subprocess
+    from ..runtime import assembly
 
     scripts_dir = Path(scripts_dir or SCRIPTS_DIR).absolute()
     references = trial_references(spec, tasks)
@@ -565,7 +583,7 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
             emit(progress, "assembling", current=index, total=total, arm=arm, task_id=task.id)
             work = Path(scratch) / "assembly" / task.id / arm
             home = work / "home"
-            assemblies[arm][task.id] = assemble_in_subprocess(
+            assemblies[arm][task.id] = assembly.assemble_in_subprocess(
                 work,
                 trial_config(spec, task, spec.arms[arm], home),
                 trial_context(task, spec.arms[arm]),

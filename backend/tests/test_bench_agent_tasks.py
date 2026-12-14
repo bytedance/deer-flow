@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
 import shutil
+import subprocess
+import sys
+from graphlib import TopologicalSorter
+from importlib.util import resolve_name
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 from support.symlinks import symlink_or_skip
 
-from scripts.benchmark.agent_tasks import cli, synthetic, trial
-from scripts.benchmark.agent_tasks.bundle import (
+from scripts.benchmark.agent_tasks import cli, core
+from scripts.benchmark.agent_tasks.cli import build_parser
+from scripts.benchmark.agent_tasks.core import synthetic
+from scripts.benchmark.agent_tasks.core.bundle import (
     EVENTS_FILE,
     EXPERIMENT_FILE,
     GRADES_FILE,
@@ -45,9 +52,7 @@ from scripts.benchmark.agent_tasks.bundle import (
     write_json,
     write_jsonl,
 )
-from scripts.benchmark.agent_tasks.cli import build_parser
-from scripts.benchmark.agent_tasks.scripted_model import ScriptError, ScriptFault, load_script
-from scripts.benchmark.agent_tasks.spec import (
+from scripts.benchmark.agent_tasks.core.spec import (
     Budget,
     ExperimentSpec,
     TaskSpec,
@@ -61,6 +66,7 @@ from scripts.benchmark.agent_tasks.spec import (
     task_grader_digest,
     task_input_digest,
 )
+from scripts.benchmark.agent_tasks.runtime.scripted_model import ScriptError, ScriptFault, load_script
 
 pytestmark = pytest.mark.benchmark
 
@@ -71,6 +77,87 @@ EXPERIMENT = {
     "tasks": ["*"],
     "arms": {"control": {"config": {"tool_search": {"enabled": False}}}, "treatment": {"config": {"tool_search": {"enabled": True}}}},
 }
+
+
+def test_imports_follow_the_execution_layers_even_inside_functions():
+    root = Path(core.__file__).parents[1]
+    package = "scripts.benchmark.agent_tasks"
+    contracts = {"core.spec", "core.config", "core.bundle", "core.progress"}
+    modules = {}
+    for layer in ("cli", "core", "runtime"):
+        for path in (root / layer).rglob("*.py"):
+            name = ".".join(path.relative_to(root).with_suffix("").parts).removesuffix(".__init__")
+            modules[name] = path
+
+    def dependencies(name, path):
+        parent = name if path.stem == "__init__" else name.rpartition(".")[0]
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                yield from (item.name for item in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                target = resolve_name("." * node.level + (node.module or ""), f"{package}.{parent}")
+                for item in node.names:
+                    child = f"{target}.{item.name}"
+                    yield child if target == package or child.removeprefix(package + ".") in modules else target
+
+    graph = {}
+    for name, path in modules.items():
+        graph[name] = set()
+        for target in dependencies(name, path):
+            if target.startswith("app.gateway"):
+                assert name.startswith("runtime."), (name, target)
+            if not target.startswith(package + "."):
+                continue
+            dep = target.removeprefix(package + ".")
+            assert dep in modules, f"{name} imports compatibility module {dep}"
+            if name in contracts:
+                assert dep in contracts, (name, dep)
+            elif name.startswith("runtime"):
+                assert dep.startswith("runtime") or dep in contracts, (name, dep)
+            elif name.startswith("core"):
+                assert dep.startswith("core") or (name in {"core.run", "core.plan"} and dep.startswith("runtime.")), (name, dep)
+            else:
+                assert dep.startswith(("cli", "core")), (name, dep)
+            graph[name].add(dep)
+    # A function-local import can defer a cycle, but cannot make it safe.
+    TopologicalSorter(graph).prepare()
+
+
+@pytest.mark.parametrize("entry", ["core", "runtime.trial"])
+def test_entry_points_load_only_their_own_dependencies(tmp_path: Path, entry: str):
+    backend = Path(__file__).resolve().parents[1]
+    code = """
+import sys
+sys.path.insert(0, sys.argv[1])
+if sys.argv[2] == "core":
+    from scripts.benchmark.agent_tasks.core import plan_experiment, run_experiment, grade_experiment, build_report, load_experiment, resolve_experiment
+    assert load_experiment(resolve_experiment('smoke')).trials == 1
+    assert 'scripts.benchmark.agent_tasks.runtime' not in sys.modules
+else:
+    from scripts.benchmark.agent_tasks.runtime.trial import main
+    for module in ('plan', 'run', 'grade', 'report', 'summary'):
+        assert 'scripts.benchmark.agent_tasks.core.' + module not in sys.modules
+assert not any(name.startswith(('scripts.benchmark.agent_tasks.cli', 'app.gateway')) for name in sys.modules)
+"""
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(backend), entry], capture_output=True, cwd=tmp_path, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == result.stderr == ""
+
+
+def test_original_worker_probe_and_model_addresses_reach_the_new_implementations():
+    from scripts.benchmark.agent_tasks import bundle, checks, scripted_model, trial
+    from scripts.benchmark.agent_tasks.core import bundle as contracts
+    from scripts.benchmark.agent_tasks.core import checks as graders
+    from scripts.benchmark.agent_tasks.core.config import is_scripted
+    from scripts.benchmark.agent_tasks.runtime import scripted_model as model
+    from scripts.benchmark.agent_tasks.runtime import trial as worker
+
+    assert trial.main is worker.main
+    assert bundle.ProbeContext is contracts.ProbeContext
+    assert (checks.read_output, checks.parse_strict_json) == (graders.read_output, graders.parse_strict_json)
+    assert scripted_model.ScriptedChatModel is model.ScriptedChatModel
+    for module in (scripted_model, model):
+        assert is_scripted({"use": f"{module.__name__}:ScriptedChatModel"})
 
 
 def test_every_committed_task_loads_with_its_directory_name_as_id():
@@ -344,6 +431,18 @@ def _sealed_pair(tmp_path: Path, name: str = "out") -> tuple[Path, ExperimentRec
     events = synthetic.delivery_events("summarize", ["outputs/summary.json"])
     control, treatment = (synthetic.write_trial(out, task_id=task.id, arm=arm, events=events, files={"outputs/summary.json": "{}"}) for arm in ("control", "treatment"))
     return out, plan, control, treatment
+
+
+def test_execution_summary_uses_the_plan_in_the_evidence_directory(tmp_path: Path):
+    out, _, control, treatment = _sealed_pair(tmp_path, "first")
+    other, _, _, _ = _sealed_pair(tmp_path, "second")
+    records = [TrialBundle(directory).record for directory in (control, treatment)]
+
+    assert core.summarize_run(out, records).fingerprints["matched"] == 2
+    with pytest.raises(ValueError, match="different execution"):
+        core.summarize_run(other, records)
+    with pytest.raises(ValueError, match="No experiment plan"):
+        core.summarize_run(tmp_path, records)
 
 
 def test_a_synthetic_trial_of_a_planned_run_carries_the_execution_id_and_a_seal(tmp_path: Path):
@@ -667,7 +766,7 @@ def test_a_script_that_cannot_be_played_is_refused_when_it_is_loaded(tmp_path: P
 
 
 def test_every_committed_script_loads():
-    from scripts.benchmark.agent_tasks.trial import SCRIPTS_DIR
+    from scripts.benchmark.agent_tasks.core.spec import SCRIPTS_DIR
 
     scripts = sorted(SCRIPTS_DIR.glob("*.yaml"))
 
@@ -683,7 +782,7 @@ def test_run_exits_nonzero_when_no_trial_got_past_the_harness(tmp_path: Path, mo
     def run(spec, tasks, *, out, live, progress):
         return [TrialBundle(synthetic.write_trial(out, task_id=tasks[0].id, rep=index, status=status)).record for index, status in enumerate(next(outcomes), 1)]
 
-    monkeypatch.setattr(trial, "run_experiment", run)
+    monkeypatch.setattr(core, "run_experiment", run)
 
     assert cli.main(["run", "smoke", "--out", str(tmp_path / "all")]) == 1
     assert "every trial failed in the harness" in capsys.readouterr().err

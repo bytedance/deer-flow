@@ -4,15 +4,15 @@ import time
 from collections import deque
 from pathlib import Path
 
-from ...bundle import ExperimentRecord, TrialRecord, trial_dir
-from ...progress import ProgressEvent
-from ...spec import ExperimentSpec, TaskSpec
-from ...trial import trial_progress
+from ...core.bundle import ExperimentRecord, TrialRecord, trial_dir
+from ...core.progress import ProgressEvent
+from ...core.run import trial_progress
+from ...core.spec import ExperimentSpec, TaskSpec
+from ...core.summary import RunSummary
 from .experiment import agent_diff, model_info, planned_size, setting
 from .formatting import duration, fields, plain, tokens
 from .plan import plan_stage
 from .progress import Progress
-from .run_summary import RunSummary
 
 
 def trial_stage(phase: str, turn: int, turns: int) -> str:
@@ -48,7 +48,8 @@ class RunView:
             case "trial_finished" if event.record:
                 self.trial_seconds += time.monotonic() - self.trial_started
                 record = event.record
-                result = self.summary.add(record, self.plan)
+                count, complete = self.summary.add(record, self.plan)
+                result = f"{record.status}  {duration(record.wall_seconds)}  {tokens(count, complete)} tokens"
                 label = f"{record.task_id}  {record.arm}  rep {record.rep}"
                 self.recent.appendleft(f"  {record.arm:<9}  {result}  {record.task_id}  rep {record.rep}")
                 done = self.summary.overall.count
@@ -58,14 +59,7 @@ class RunView:
                     self.display.show(plan_stage(event))
 
     def result(self, records: list[TrialRecord] | None) -> RunSummary:
-        # On interrupt the runner re-raises after sealing the active trial.
-        # Otherwise its returned records are authoritative even if an observer failed.
-        summary = self.summary
-        if records is not None and summary.overall.count != len(records):
-            summary = RunSummary(self.spec.name, summary.out, summary.planned, started=len(records), mode=summary.mode, plan_seconds=summary.plan_seconds)
-            for record in records:
-                summary.add(record, self.plan)
-        return summary
+        return self.summary.reconcile(records, self.plan)
 
     def _header(self) -> None:
         models, self.summary.mode = model_info(self.spec, self.tasks)

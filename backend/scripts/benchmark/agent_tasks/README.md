@@ -149,6 +149,59 @@ trial as a harness error and stops; the command exits with 130. The trials that
 never started have no record, and the report lists their pairs as planned and
 not run.
 
+## Python API
+
+From `backend/`, use the same stages without starting the CLI. The following
+example runs offline with the scripted model in a new output directory.
+
+```python
+from pathlib import Path
+from tempfile import mkdtemp
+
+from scripts.benchmark.agent_tasks import core
+
+spec = core.load_experiment(core.resolve_experiment("smoke"))
+tasks = core.load_tasks(spec.tasks)
+out = Path(mkdtemp(prefix="agent-tasks-"))
+
+preview = core.plan_experiment(spec, tasks)  # Optional, makes no model calls.
+events = []
+records = core.run_experiment(spec, tasks, out=out, progress=events.append)
+summary = core.summarize_run(out, records)
+grades = core.grade_experiment(out)
+report = core.build_report(out)
+```
+
+The preview and the run have different execution IDs. The run creates its own
+plan and returns `TrialRecord` objects in execution order. `summarize_run` uses
+the run's saved plan and computes execution counts and token totals. A model
+that calls a provider requires `live=True` on `run_experiment`.
+
+Both planning and execution accept an optional `progress` callback receiving
+`ProgressEvent` objects. A `planned` event carries the run's plan. Each
+`trial_finished` event carries the record after the parent has sealed the
+evidence. The callback runs synchronously, so keep it short. When a trial is
+interrupted, the runner delivers its record before re-raising `KeyboardInterrupt`.
+
+## Code layout
+
+| Package | Responsibility |
+| --- | --- |
+| `cli/` | Parse commands, call the Python API, render progress and format results. |
+| `core/` | Define the experiment and evidence contracts, plan and schedule trials, aggregate usage, grade and compare results. |
+| `runtime/` | Assemble agents, launch and end workers, drive the Gateway, run the scripted model and seal evidence. |
+
+Only `core.plan` and `core.run` start runtime work. Workers share the
+`spec`, `config`, `bundle` and `progress` modules with the orchestrators.
+The workers never import orchestration or terminal code directly. The CLI
+reads progress through core and owns the terminal refresh timer.
+
+Use `core` for new Python callers. The top-level `trial.py` keeps the
+worker command stable. `scripted_model.py` retains the model address used
+in YAML, and `bundle.py` and `checks.py` keep the probe imports in previously
+staged tasks working. Changing those staged files would invalidate their
+digests.
+
 ## Stages
 
 | Stage | What it does | Calls a model |
@@ -159,7 +212,7 @@ not run.
 | `grade` | Checks each trial's seal, then triage, checks and metrics from the evidence alone, with the staged copy of the task; a trial whose seal does not hold or whose evidence cannot be read is left out, and the others are graded | no |
 | `report` | Pairs the arms by task and repetition, as the plan lists them, counts the grades that still name the plan and the seal, and compares them | no |
 
-`run` and `grade` share only the files in the output directory (`bundle.py`
+`run` and `grade` share only the files in the output directory (`core/bundle.py`
 describes them), so a finished run can be graded again without a model call.
 `plan` records two digests per task. One covers what the agent was given: the
 turns, the scenario, the budget and the uploaded seed files. The other covers
@@ -333,7 +386,7 @@ put a right answer in an unusual form under `positive/`. Run `validate-tasks`,
 which also reports a file under `seed/` that is not uploaded and a seed file
 whose name the Gateway would not store. Label synthetic data as synthetic. To
 run a task with the scripted model, add `scripted/<id>.yaml`. A script step can
-also fail the way a provider does; `scripted_model.py` lists the forms.
+also fail the way a provider does; `runtime/scripted_model.py` lists the forms.
 
 ## Add an experiment
 
@@ -341,7 +394,7 @@ Name the lever, patch it in both arms and nowhere else. A lever is a path of
 keys, so write a nested setting as nested keys; `plan` refuses a top-level key
 that `config.yaml` does not have. `plan` shows the resulting difference between
 the assembled agents in `descriptor_diff`; read it before a paid run. The
-baseline config keeps the product defaults except for the pins in `config.py`.
+baseline config keeps the product defaults except for the pins in `core/config.py`.
 
 A patch cannot set a setting the runner owns, because the comparison or its
 evidence depends on it. `config.RUNNER_OWNED` lists them with the reason for

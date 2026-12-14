@@ -21,7 +21,8 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = ROOT / "scripted"
 TASKS_DIR = ROOT / "tasks"
 EXPERIMENTS_DIR = ROOT / "experiments"
 
@@ -385,6 +386,10 @@ def stage_task(task: TaskSpec, tasks_root: Path) -> TaskSpec:
         shutil.rmtree(target, ignore_errors=True)
         raise ValueError(f"task {task.id} changed while it was being staged: the copy does not have the digests the task had; plan the experiment again")
     return staged
+
+
+def script_path(task: TaskSpec, scripts_dir: Path) -> Path:
+    return scripts_dir / f"{task.id}.yaml"
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:

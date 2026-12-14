@@ -28,12 +28,15 @@ from typing import Any
 
 import yaml
 
-from .spec import MAX_STEPS, ArmSpec, Budget, ExperimentSpec, TaskSpec
+from .spec import MAX_STEPS, ROOT, ArmSpec, Budget, ExperimentSpec, TaskSpec
 
-BACKEND_DIR = Path(__file__).resolve().parents[3]
+BACKEND_DIR = ROOT.parents[2]
 
-# The ``use`` path of the offline model double. Any other model block calls a
-# provider and needs ``live=True``.
+# The parent kills a trial process this long after its wall budget, which
+# leaves the process time to cancel its run and collect the evidence.
+KILL_GRACE_SECONDS = 60.0
+
+# The original path is part of experiment files and previously staged inputs.
 SCRIPTED_MODEL_USE = "scripts.benchmark.agent_tasks.scripted_model:ScriptedChatModel"
 
 # The file tools of ``config.example.yaml``. The machine running this batch has
@@ -298,7 +301,7 @@ def trial_budget(spec: ExperimentSpec, task: TaskSpec) -> Budget:
 
 
 def is_scripted(model: Mapping[str, Any]) -> bool:
-    return model.get("use") == SCRIPTED_MODEL_USE
+    return model.get("use") in (SCRIPTED_MODEL_USE, "scripts.benchmark.agent_tasks.runtime.scripted_model:ScriptedChatModel")
 
 
 def merged_models(spec: ExperimentSpec, tasks: list[TaskSpec]) -> list[tuple[str, str, int, dict[str, Any]]]:
@@ -313,6 +316,15 @@ def merged_models(spec: ExperimentSpec, tasks: list[TaskSpec]) -> list[tuple[str
             for index, model in enumerate(trial_config(spec, task, arm_spec, Path("home")).get("models") or []):
                 found.append((task.id, arm, index, dict(model) if isinstance(model, Mapping) else {"use": model}))
     return found
+
+
+def model_info(spec: ExperimentSpec, tasks: list[TaskSpec]) -> tuple[list[str], str]:
+    """Configured model names and mode after applying all task and arm overrides."""
+    models = [model for _, _, _, model in merged_models(spec, tasks)]
+    scripted = [is_scripted(model) for model in models]
+    mode = "scripted" if all(scripted) else "mixed" if any(scripted) else "live"
+    names = list(dict.fromkeys(str(model.get("name") or "unnamed") for model in models))
+    return names, mode
 
 
 def env_references(value: Any) -> set[str]:
