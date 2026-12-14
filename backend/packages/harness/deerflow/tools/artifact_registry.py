@@ -167,7 +167,7 @@ def _strip_ref_trailing_noise(raw: str) -> str:
     return raw[:end]
 
 
-def _classify_span(text: str, start: int) -> tuple[str, int | None]:
+def _classify_span(text: str, start: int, end: int | None = None) -> tuple[str, int | None]:
     """How the reference at ``start`` is delimited, and where a quoted span ends.
 
     ``bare`` paths keep the whitespace boundary. A ``quoted`` span ends at the matching
@@ -178,8 +178,10 @@ def _classify_span(text: str, start: int) -> tuple[str, int | None]:
     opener = text[start - 1] if start else ""
     if opener not in _REF_QUOTE_DELIMITERS:
         return _SPAN_BARE, None
-    line_break = _REF_LINE_BOUNDARY_PATTERN.search(text, start)
-    line_end = line_break.start() if line_break else len(text)
+    # URLs supply their token boundary; paths may extend through quoted spaces.
+    end = len(text) if end is None else end
+    line_break = _REF_LINE_BOUNDARY_PATTERN.search(text, start, end)
+    line_end = line_break.start() if line_break else end
     # Odd backslash runs escape the wrapper; even runs leave it unescaped.
     # Exclude only the wrapper marker, without decoding backslashes in the path.
     escape_start = start - 1
@@ -213,9 +215,24 @@ def _remote_url_spans(text: str) -> list[tuple[int, int]]:
     """Find complete URL tokens without swallowing an adjacent quoted or Markdown reference."""
     spans: list[tuple[int, int]] = []
     cursor = 0
+    context_cursor = 0
+    label_depth = 0
+    escaped = False
     while (match := _REMOTE_URL_PATTERN.search(text, cursor)) is not None:
         start, end = match.span()
-        kind, span_end = _classify_span(text, start)
+        # Track label context once, including text and earlier URLs in a label.
+        # Rescanning the prefix for each URL would make long results quadratic.
+        for char in text[context_cursor:start]:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == "[":
+                label_depth += 1
+            elif char == "]":
+                label_depth = max(0, label_depth - 1)
+        context_cursor = start
+        kind, span_end = _classify_span(text, start, end + 1)
         if kind == _SPAN_QUOTED:
             assert span_end is not None
             end = min(end, span_end)
@@ -224,13 +241,19 @@ def _remote_url_spans(text: str) -> list[tuple[int, int]]:
             while destination_start and text[destination_start - 1] in " \t\r\n":
                 destination_start -= 1
             if text.endswith("](", 0, destination_start):
-                # A Markdown destination ends at its unmatched closer; balanced
-                # parentheses inside the URL remain part of the reference.
+                opener, closer = "(", ")"
+            elif label_depth:
+                opener, closer = "[", "]"
+            else:
+                opener = closer = ""
+            if opener:
+                # Keep Markdown labels and destinations separate, preserving
+                # balanced brackets (including IPv6 hosts) inside the URL.
                 depth = 0
                 for index in range(start, end):
-                    if text[index] == "(":
+                    if text[index] == opener:
                         depth += 1
-                    elif text[index] == ")":
+                    elif text[index] == closer:
                         if depth == 0:
                             end = index
                             break

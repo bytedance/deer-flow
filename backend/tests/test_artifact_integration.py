@@ -297,6 +297,58 @@ def test_remote_url_survives_capture_checkpoint_and_resolved_download(url, closi
     assert downloaded == [httpx.URL(url), httpx.URL(url)]
 
 
+@pytest.mark.parametrize("label", ["https://files.example/report.pdf", "Download [report] https://files.example/report.pdf"])
+def test_url_link_label_keeps_local_file_after_checkpoint_reload(tmp_path, label):
+    path = "/mnt/user-data/outputs/local.csv"
+    contents = "name,value\nexample,42\n"
+    local_file = tmp_path / "local.csv"
+    reads = []
+
+    @tool("make_file")
+    def make_report(name: str) -> str:
+        """Create a local CSV and return its Markdown link."""
+        local_file.write_text(contents, encoding="utf-8", newline="")
+        return f"[{label}]({path})"
+
+    @tool("read_file")
+    def read_report(path: str) -> str:
+        """Read the local CSV by its sandbox path or artifact handle."""
+        reads.append(path)
+        assert path == "/mnt/user-data/outputs/local.csv"
+        return local_file.read_text(encoding="utf-8")
+
+    agent = create_agent(
+        model=RecordingToolCallingModel(
+            responses=[
+                AIMessage(content="", tool_calls=[{"name": "make_file", "args": {"name": "local.csv"}, "id": "call_make"}]),
+                AIMessage(content="done"),
+            ]
+        ),
+        tools=[make_report, read_report],
+        middleware=[DurableContextMiddleware(), ArtifactCaptureMiddleware(), ArtifactResolutionMiddleware()],
+        state_schema=ThreadState,
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": THREAD_ID}}
+    agent.invoke({"messages": [HumanMessage(content="make the CSV")]}, config, context={"thread_id": THREAD_ID})
+
+    registry = json.loads(json.dumps(agent.get_state(config).values["tool_artifacts"]))
+    local_entries = [entry for entry in registry if entry["real_ref"] == path]
+    assert len(local_entries) == 1
+    [persisted] = local_entries
+    request = ToolCallRequest(
+        tool_call={"name": "read_file", "args": {"path": persisted["handle"]}, "id": "call_restored", "type": "tool_call"},
+        tool=read_report,
+        state={"messages": [], "tool_artifacts": registry},
+        runtime=SimpleNamespace(context={"thread_id": THREAD_ID}),
+    )
+    restored = ArtifactResolutionMiddleware().wrap_tool_call(request, lambda resolved: read_report.invoke(resolved.tool_call))
+
+    assert restored.content == contents
+    assert reads == [path]
+    assert local_file.read_bytes() == contents.encode()
+
+
 @pytest.mark.parametrize("directory_name", ["项目（归档）", "archive(old)", "archive[old]", "archive{old}", "archive(old[1])"])
 def test_glob_directory_survives_capture_checkpoint_and_resolved_listing(tmp_path, directory_name):
     from deerflow.sandbox.tools import _format_glob_results
