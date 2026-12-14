@@ -407,6 +407,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 "worker_thread_id": assignment.thread_id,
                 "title": task.title,
                 "event": kind,
+                **({"execution_id": execution_id} if kind == "waiting_for_input" else {}),
                 "result_summary": (execution.result_text or "")[:2400] if kind == "completed" else "",
                 **({"error": (execution.result_text or "")[:1200]} if kind == "failed" else {}),
                 "artifacts": [self._artifact_ref(row) for row in await session.execute(artifacts)],

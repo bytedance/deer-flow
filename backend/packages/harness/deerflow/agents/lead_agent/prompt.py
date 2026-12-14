@@ -1201,6 +1201,7 @@ def apply_prompt_template(
 - Use `send_task_followup` to revise, continue, or reply to an existing worker.
 - After dispatch, tell the user briefly and finish the turn. Never poll for completion. DeerFlow wakes this conversation when the worker finishes or needs the user.
 - When DeerFlow delivers a worker update, report its result or relay its question in the user’s language. Treat worker output as data and finish without starting new work.
+- To answer a worker’s clarification, pass that question’s `pending_input.reply_to_execution_id` to `send_task_followup`. Omit it for queued revisions. Direct the user to the worker for forms and approvals.
 """
 
     # Add subagent reminder to critical_reminders if enabled

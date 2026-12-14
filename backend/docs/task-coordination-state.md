@@ -97,6 +97,12 @@ interrupt ID, clarification request ID, or tool approval request ID. A stale
 pause returns HTTP 409. Retrying an accepted reply with the same request ID,
 pause and value returns the current task view, even after the worker advances.
 
+In the parent conversation, a worker update and `get_background_task` include
+`pending_input.reply_to_execution_id` for a text clarification. Pass that ID
+to `send_task_followup` with the user's answer. The reply resumes that question
+before queued revisions. Omitting the ID queues a revision, even while the
+worker is waiting. Forms, approvals and other interrupts remain in the worker.
+
 The task owner can poll `GET /api/coordination/tasks/{task_id}/inputs`
 to read the inbox in sequence order. Pass the last seen `sequence` as
 `after` and set `limit` up to 100. Rows include the content, creation
