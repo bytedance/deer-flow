@@ -51,7 +51,7 @@ from deerflow.runtime.events.catalog import (
 from deerflow.runtime.events.store.base import RunEventStore, RunEventStoreNotCommittedError
 from deerflow.runtime.user_context import AUTO, _AutoSentinel
 from deerflow.utils.llm_text import strip_leading_think_blocks
-from deerflow.utils.messages import message_to_text, restore_original_human_message
+from deerflow.utils.messages import message_to_text, restore_original_human_message, strip_injected_user_message_id_suffix
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +153,25 @@ def _should_persist_human_input_message(message: BaseMessage) -> bool:
         return True
     response = read_human_input_response(message.additional_kwargs)
     return response is not None and response["source"] in _PERSISTED_HIDDEN_HUMAN_INPUT_RESPONSE_SOURCES
+
+
+def _is_prompt_candidate(message: BaseMessage) -> bool:
+    return _should_persist_human_input_message(message) and not message.additional_kwargs.get("run_input_id")
+
+
+def _admitted_prompt_ids(messages: Sequence[Any] | None) -> frozenset[str] | None:
+    """Keep only IDs. An empty set means a run with no prompt, e.g. a resume."""
+    if messages is None:
+        return None
+    ids: set[str] = set()
+    for message in messages:
+        if not isinstance(message, BaseMessage):
+            return None  # Direct harness callers can pass unnormalized input.
+        if _is_prompt_candidate(message):
+            if not message.id:
+                return None  # LangGraph will assign the ID later.
+            ids.add(message.id)
+    return frozenset(ids)
 
 
 def _coerce_seed_message(message: Any) -> Any:
@@ -317,6 +336,7 @@ class RunJournal(BaseCallbackHandler):
         thread_id: str,
         event_store: RunEventStore,
         *,
+        admitted_messages: Sequence[Any] | None = None,
         track_token_usage: bool = True,
         flush_threshold: int = 20,
         progress_reporter: Callable[[dict], Awaitable[None]] | None = None,
@@ -412,6 +432,7 @@ class RunJournal(BaseCallbackHandler):
         # Convenience fields
         self._last_ai_msg: str | None = None
         self._first_human_msg: str | None = None
+        self._admitted_human_ids = _admitted_prompt_ids(admitted_messages)
         self._first_human_message_captured = False
         self._captured_run_inputs: set[str] = set()
         self._terminal_task_results: set[str] = set()
@@ -538,6 +559,20 @@ class RunJournal(BaseCallbackHandler):
 
     # -- LLM callbacks --
 
+    def _is_initial_input(self, message: BaseMessage) -> bool:
+        if not _is_prompt_candidate(message):
+            return False
+        # The prompt includes checkpoint history. DynamicContextMiddleware may
+        # have moved the admitted user turn from X to X__user.
+        ids = self._admitted_human_ids
+        if ids is None:
+            return True
+        if not message.id:
+            # A custom graph can rebuild the prompt without its ID. Only fall
+            # back to prompt discovery if the run admitted a real input.
+            return bool(ids)
+        return message.id in ids or strip_injected_user_message_id_suffix(message.id) in ids
+
     def on_chat_model_start(
         self,
         serialized: dict,
@@ -575,7 +610,7 @@ class RunJournal(BaseCallbackHandler):
         if caller == "lead_agent" and not self._first_human_message_captured and messages:
             for batch in reversed(messages):
                 for m in reversed(batch):
-                    if _should_persist_human_input_message(m) and not m.additional_kwargs.get("run_input_id"):
+                    if self._is_initial_input(m):
                         persisted_message = restore_original_human_message(m)
                         self.set_first_human_message(self._message_text(persisted_message))
                         self._put(

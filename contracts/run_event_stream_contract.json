@@ -143,7 +143,7 @@
     {
       "event_type": "llm.human.input",
       "category": "message",
-      "producer": "RunJournal.on_chat_model_start() for the first persisted lead-agent HumanMessage and each Steer input belonging to this run",
+      "producer": "RunJournal.on_chat_model_start() for the first eligible lead-agent HumanMessage admitted to this run and each Steer input belonging to this run",
       "content_schema": {
         "type": "object",
         "required": ["type", "content"],
