@@ -48,6 +48,15 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+class _HeadlessMessage(argparse.Action):
+    """Reject a second occurrence before argparse overwrites the first prompt."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not _UNSET:
+            raise argparse.ArgumentError(self, "may only be specified once")
+        setattr(namespace, self.dest, values)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="deerflow",
@@ -62,6 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--print",
         dest="print",
         nargs="*",
+        action=_HeadlessMessage,
         default=_UNSET,
         metavar="MESSAGE",
         help="headless one-shot: print the final answer and exit (reads stdin if no MESSAGE)",
@@ -70,6 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--json",
         dest="json",
         nargs="*",
+        action=_HeadlessMessage,
         default=_UNSET,
         metavar="MESSAGE",
         help="headless streaming: emit newline-delimited JSON StreamEvents and exit",
