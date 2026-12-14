@@ -9,6 +9,7 @@ import {
   RunStreamEnded,
   RunStreamUnavailable,
 } from "@/core/api/api-client";
+import { AuthQueryScopeContext } from "@/core/auth/query-scope";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
@@ -59,7 +60,7 @@ const ACTIVE_RUN = {
   status: "running",
 } as Run;
 
-function createWrapper(queryClient: QueryClient) {
+function createWrapper(queryClient: QueryClient, account?: string) {
   return function NativeReconnectTestWrapper({
     children,
   }: {
@@ -77,7 +78,13 @@ function createWrapper(queryClient: QueryClient) {
             t: enUS,
           },
         },
-        children,
+        account
+          ? createElement(
+              AuthQueryScopeContext.Provider,
+              { value: account },
+              children,
+            )
+          : children,
       ),
     );
   };
@@ -94,6 +101,7 @@ async function flushFrames() {
 function renderThread(
   onFinish?: Parameters<typeof useThreadStream>[0]["onFinish"],
   cachedRuns?: Run[],
+  account?: string,
 ) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -109,7 +117,7 @@ function renderThread(
       const usage = useThreadTokenUsage("thread-1", stream.tokenUsageRun);
       return { ...stream, usage };
     },
-    { wrapper: createWrapper(queryClient) },
+    { wrapper: createWrapper(queryClient, account) },
   );
   return { queryClient, ...rendered };
 }
@@ -378,28 +386,109 @@ test("Stop cancels the server run during replay-gap hydration without a pointer"
   }
 });
 
-test("keeps watching a silent SDK rejoin without opening another stream", async () => {
-  clientMockState.joinStream.mockImplementationOnce(async function* () {
-    await new Promise<void>(() => undefined);
-    yield { event: "values", data: { messages: [] } };
-  });
-  const { result, unmount } = renderThread();
-  try {
-    await flushFrames();
-    expect(result.current.thread.isLoading).toBe(true);
-    clientMockState.listRuns.mockResolvedValue([
-      { ...ACTIVE_RUN, status: "success" },
-    ]);
-    await act(async () => {
-      await rs.advanceTimersByTimeAsync(46100);
+test.each(["manual join", "submitted", "SDK reconnect"])(
+  "keeps watching a silent %s without opening another stream",
+  async (mode) => {
+    const original = fetch;
+    const reads: boolean[] = [];
+    let total = 120;
+    rs.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (!url.includes("/token-usage")) return original(input, init);
+        reads.push(url.includes("include_active=true"));
+        return Response.json({ thread_id: "thread-1", total_tokens: total });
+      },
+    );
+    let drop!: () => void;
+    if (mode !== "manual join") {
+      clientMockState.listRuns.mockResolvedValue([]);
+      clientMockState.stream.mockImplementationOnce(async function* (
+        _thread,
+        _agent,
+        options: {
+          onRunCreated: (meta: { thread_id: string; run_id: string }) => void;
+        },
+      ) {
+        options.onRunCreated({ thread_id: "thread-1", run_id: "run-active" });
+        yield { event: "values", data: { messages: [] } };
+        await new Promise<void>((resolve) => {
+          drop = resolve;
+        });
+        throw new Error("lost submitted stream");
+      });
+    }
+    clientMockState.joinStream.mockImplementationOnce(async function* () {
+      await new Promise<void>(() => undefined);
+      yield { event: "values", data: { messages: [] } };
     });
-    await flushFrames();
-    expect(result.current.tokenUsageRun.settledRunId).toBe("run-active");
-    expect(clientMockState.joinStream).toHaveBeenCalledTimes(1);
-  } finally {
-    unmount();
-  }
-});
+    const { result, unmount } = renderThread();
+    try {
+      await flushFrames();
+      if (mode !== "manual join") {
+        await act(async () =>
+          result.current.sendMessage("thread-1", { text: "start", files: [] }),
+        );
+        await flushFrames();
+        expect(result.current.thread.isLoading).toBe(true);
+        if (mode === "SDK reconnect") {
+          clientMockState.listRuns.mockRejectedValueOnce(new Error("offline"));
+          act(() => drop());
+          await flushFrames();
+          expect(clientMockState.joinStream).toHaveBeenCalledTimes(1);
+        }
+      }
+      expect(result.current.thread.isLoading).toBe(true);
+      reads.length = 0;
+      if (mode === "SDK reconnect") {
+        clientMockState.listRuns.mockResolvedValueOnce([]);
+        await act(async () => {
+          await rs.advanceTimersByTimeAsync(30100);
+        });
+        await flushFrames();
+        expect(result.current.tokenUsageRun.active).toBe(true);
+        expect(reads).toContain(true);
+      }
+      const status =
+        mode === "submitted"
+          ? "error"
+          : mode === "SDK reconnect"
+            ? "interrupted"
+            : "success";
+      clientMockState.listRuns.mockResolvedValue([{ ...ACTIVE_RUN, status }]);
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(30100);
+      });
+      await flushFrames();
+      expect(result.current.tokenUsageRun.settledRunId).toBe("run-active");
+      expect(result.current.tokenUsageRun.active).toBe(false);
+      expect(reads.filter((live) => !live)).toHaveLength(1);
+      total = 100;
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(3100);
+      });
+      await flushFrames();
+      expect(result.current.usage.data?.total_tokens).toBe(100);
+      expect(reads.filter((live) => !live)).toHaveLength(2);
+      const count = reads.length;
+      const lists = clientMockState.listRuns.mock.calls.length;
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(61000);
+      });
+      expect(reads).toHaveLength(count);
+      expect(clientMockState.listRuns.mock.calls).toHaveLength(lists);
+      expect(clientMockState.stream).toHaveBeenCalledTimes(
+        mode === "manual join" ? 0 : 1,
+      );
+      expect(clientMockState.joinStream).toHaveBeenCalledTimes(
+        mode === "submitted" ? 0 : 1,
+      );
+    } finally {
+      unmount();
+    }
+  },
+);
 
 test.each(["success", "error", "stale"])(
   "a bootstrap save reconciles %s history after early EOF",
@@ -493,48 +582,104 @@ test.each(["success", "error", "stale"])(
   },
 );
 
-test("Stop aborts the new POST while an earlier unavailable run is unconfirmed", async () => {
-  window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
-  clientMockState.listRuns.mockResolvedValue([]);
-  clientMockState.joinStream.mockImplementationOnce(async function* () {
-    yield {
-      event: "custom",
-      data: new RunStreamUnavailable("thread-1", "run-active"),
-    };
-  });
-  let signal!: AbortSignal;
-  clientMockState.stream.mockImplementationOnce(async function* (
-    _thread,
-    _agent,
-    options: { signal: AbortSignal },
-  ) {
-    signal = options.signal;
-    await new Promise<void>((resolve) =>
-      signal.addEventListener("abort", () => resolve()),
-    );
-    yield { event: "values", data: { messages: [] } };
-  });
-  const { result, unmount } = renderThread();
-  try {
-    await flushFrames();
-    expect(result.current.thread.isLoading).toBe(false);
-    await act(async () =>
-      result.current.sendMessage("thread-1", { text: "new turn", files: [] }),
-    );
-    await flushFrames();
-    expect(signal.aborted).toBe(false);
-    await act(async () => result.current.thread.stop());
-    expect(signal.aborted).toBe(true);
-    expect(clientMockState.cancel).not.toHaveBeenCalled();
-    const before = clientMockState.listRuns.mock.calls.length;
-    await act(async () => {
-      await rs.advanceTimersByTimeAsync(4100);
+test.each(["unconfirmed", "ended", "successor", "successor with inputs"])(
+  "Stop aborts the new POST while an earlier unavailable run is %s",
+  async (mode) => {
+    window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
+    clientMockState.listRuns.mockResolvedValue([]);
+    clientMockState.joinStream.mockImplementationOnce(async function* () {
+      yield {
+        event: "custom",
+        data: new RunStreamUnavailable("thread-1", "run-active"),
+      };
     });
-    expect(clientMockState.listRuns.mock.calls.length).toBeGreaterThan(before);
-  } finally {
-    unmount();
-  }
-});
+    let signal!: AbortSignal;
+    clientMockState.stream.mockImplementationOnce(async function* (
+      _thread,
+      _agent,
+      options: { signal: AbortSignal },
+    ) {
+      signal = options.signal;
+      await new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve()),
+      );
+      yield { event: "values", data: { messages: [] } };
+    });
+    const withInputs = mode === "successor with inputs";
+    let activeInput: string | undefined;
+    let confirmed = false;
+    if (withInputs) {
+      const original = fetch;
+      rs.stubGlobal(
+        "fetch",
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = input instanceof Request ? input.url : String(input);
+          if (url.endsWith("/api/features"))
+            return Response.json({ run_inputs: true });
+          if (url.endsWith("/thread-1/inputs")) {
+            confirmed = !!activeInput;
+            return Response.json({ items: [], active_run_id: activeInput });
+          }
+          return original(input, init);
+        },
+      );
+    }
+    const { result, unmount } = renderThread(
+      undefined,
+      undefined,
+      withInputs ? "test-account" : undefined,
+    );
+    try {
+      await flushFrames();
+      expect(result.current.thread.isLoading).toBe(false);
+      let complete!: (runs: Run[]) => void;
+      if (mode !== "unconfirmed") {
+        clientMockState.listRuns.mockImplementationOnce(
+          () =>
+            new Promise<Run[]>((resolve) => {
+              complete = resolve;
+            }),
+        );
+        await act(async () => {
+          await rs.advanceTimersByTimeAsync(2100);
+        });
+      }
+      await act(async () =>
+        result.current.sendMessage("thread-1", { text: "new turn", files: [] }),
+      );
+      await flushFrames();
+      expect(signal.aborted).toBe(false);
+      if (mode !== "unconfirmed") {
+        const ended = { ...ACTIVE_RUN, status: "success" } as Run;
+        clientMockState.listRuns.mockResolvedValue(
+          mode === "ended"
+            ? [ended]
+            : [{ ...ACTIVE_RUN, run_id: "other" }, ended],
+        );
+        activeInput = "other";
+        act(() => complete([ended]));
+        await flushFrames();
+        if (withInputs) expect(confirmed).toBe(true);
+        expect(result.current.tokenUsageRun.settledRunId).toBeUndefined();
+        expect(result.current.canSendInput).toBe(false);
+        expect(result.current.tokenUsageRun.active).toBe(true);
+      }
+      await act(async () => result.current.thread.stop());
+      expect(signal.aborted).toBe(true);
+      expect(clientMockState.cancel).not.toHaveBeenCalled();
+      if (mode !== "unconfirmed") return;
+      const before = clientMockState.listRuns.mock.calls.length;
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(4100);
+      });
+      expect(clientMockState.listRuns.mock.calls.length).toBeGreaterThan(
+        before,
+      );
+    } finally {
+      unmount();
+    }
+  },
+);
 
 test("restores an initial usage read after a rejected POST without metadata", async () => {
   clientMockState.listRuns.mockResolvedValue([]);

@@ -2292,7 +2292,8 @@ export function useThreadStream({
     thread_id: string;
     run_id?: string | null;
     messageId?: string;
-    uncertain?: boolean;
+    // Admission of a new POST is independent of progress on the prior run.
+    submission?: { phase: "posting" | "uncertain"; messageId?: string };
     deferredHead?: AgentThreadState;
     unavailable?: boolean;
     source:
@@ -2303,7 +2304,6 @@ export function useThreadStream({
       | "unavailable"
       | "missing"
       | "finished";
-    posting?: boolean;
     priorRuns?: number;
     priorInputs?: Awaited<ReturnType<typeof fetchRunInputState>>;
   };
@@ -2338,8 +2338,14 @@ export function useThreadStream({
         thread_id: run.thread_id,
         run_id: run.run_id,
         source,
+        submission:
+          same && source !== "submitted" ? previous.submission : undefined,
         messageId:
-          same || source === "submitted" ? previous?.messageId : undefined,
+          source === "submitted"
+            ? previous?.submission?.messageId
+            : same
+              ? previous.messageId
+              : undefined,
         unavailable: source === "unavailable" || (same && previous.unavailable),
       };
       if (same && source === "finished" && previous.deferredHead)
@@ -2385,9 +2391,7 @@ export function useThreadStream({
         thread_id: id,
         source: "status",
         ...previous,
-        posting: true,
-        messageId,
-        uncertain: false,
+        submission: { phase: "posting", messageId },
       });
     },
     [currentViewThreadId, publish, t.inputBox.runInputUnavailable, watch],
@@ -2845,10 +2849,16 @@ export function useThreadStream({
       toast.error(getStreamErrorToastMessage(error, t, true));
       if (threadIdRef.current && !isMock) {
         const submitted = watchRef.current;
-        if (!run && submitted?.posting) {
+        if (!run && submitted?.submission?.phase === "posting") {
           const status = getHttpStatus(error);
-          const uncertain = !!submitted.messageId && (!status || status >= 500);
-          publish({ ...submitted, posting: false, uncertain });
+          const { messageId } = submitted.submission;
+          const uncertain = !!messageId && (!status || status >= 500);
+          publish({
+            ...submitted,
+            submission: uncertain
+              ? { phase: "uncertain", messageId }
+              : undefined,
+          });
           if (uncertain) {
             // A lost POST response can hide an admitted run. Discover it by
             // its exact human message ID without repeating the POST.
@@ -2899,7 +2909,7 @@ export function useThreadStream({
       let values = state.values;
       if (
         current?.unavailable &&
-        !current.posting &&
+        current.submission?.phase !== "posting" &&
         current.run_id === run?.run_id
       ) {
         // A disconnected SDK can return a previous history head. Only
@@ -2986,7 +2996,7 @@ export function useThreadStream({
         endedRunIds.has(observedId)));
   // Loading covers both the actual stream and its subsequent history read.
   // Neither the old history nor a detached observation owns a successor.
-  const posting = isThreadLoading && !!watch?.posting;
+  const posting = isThreadLoading && watch?.submission?.phase === "posting";
   const streamLoading =
     isThreadLoading &&
     (posting ||
@@ -3176,7 +3186,10 @@ export function useThreadStream({
   // Bootstrap clients may leave the prop unset after the SDK creates the
   // thread. Use the admitted ID until navigation changes the bound view.
   const statusThreadId = threadId ?? onStreamThreadId;
-  const uncertainId = watch?.uncertain ? watch.messageId : undefined;
+  const uncertainId =
+    watch?.submission?.phase === "uncertain"
+      ? watch.submission.messageId
+      : undefined;
   // Record terminal IDs even if a later list drops them. Fence a pending
   // Inputs read before it can claim a previous turn after this transition.
   useEffect(() => {
@@ -3207,13 +3220,12 @@ export function useThreadStream({
       );
       invalidateStoppedThreadCaches(queryClient, onStreamThreadId);
     }
-    // A join can block before its first event. Check it infrequently
-    // without starting a second consumer or spending another retry.
+    // Any stream can stall, including the SDK's implicit reconnect after
+    // a failed POST stream. Check an admitted ID without another consumer.
     setStatusInterval(
       unfollowedActiveRunId
         ? UNFOLLOWED_ACTIVE_RUN_POLL_MS
-        : streamLoading &&
-            (watch?.source === "joined" || watch?.source === "native")
+        : streamLoading && observedId && !posting
           ? 30_000
           : false,
     );
@@ -3233,6 +3245,7 @@ export function useThreadStream({
     observedId,
     observeRun,
     onStreamThreadId,
+    posting,
     queryClient,
     runs,
     statusThreadId,
@@ -3410,7 +3423,7 @@ export function useThreadStream({
     const pointer = stoppedThreadId ? readReconnectRun(stoppedThreadId) : null;
     const ownedId =
       current?.thread_id === stoppedThreadId &&
-      !current.posting &&
+      current.submission?.phase !== "posting" &&
       current.run_id &&
       !completedRunIdsRef.current.has(current.run_id)
         ? current.run_id
@@ -4503,7 +4516,9 @@ export function useThreadStream({
         onStreamThreadId === threadId &&
         (streamLoading || !!unfollowedActiveRunId),
       settledRunId:
-        onStreamThreadId === threadId && usageRunEnded ? observedId : undefined,
+        onStreamThreadId === threadId && !posting && usageRunEnded
+          ? observedId
+          : undefined,
     },
     sendMessage,
     regenerateMessage,
