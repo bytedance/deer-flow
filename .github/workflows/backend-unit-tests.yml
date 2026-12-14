@@ -1,13 +1,19 @@
 name: Unit Tests
 
 on:
+  workflow_dispatch:
+    inputs:
+      file_shards:
+        description: Assign whole files before pytest collection
+        type: boolean
+        default: false
   push:
     branches: [ 'main', '*-dev' ]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
-  group: unit-tests-${{ github.event.pull_request.number || github.ref }}
+  group: unit-tests-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -140,4 +146,5 @@ jobs:
           DEDUPE_TEST_POSTGRES_URL: ${{ env.TEST_POSTGRES_URI }}
           # Exercise the bundled chart with its own PostgreSQL image and disposable volumes.
           DEERFLOW_TEST_HELM_POSTGRES: "1"
+          TEST_SPLIT: ${{ inputs.file_shards && 'files' || 'cases' }}
         run: make test-shard SPLITS=${{ strategy.job-total }} GROUP=${{ matrix.shard }}

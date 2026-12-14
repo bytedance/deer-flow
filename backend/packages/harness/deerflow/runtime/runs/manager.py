@@ -24,7 +24,7 @@ from deerflow.runtime.user_context import AUTO, _AutoSentinel, get_current_user,
 from deerflow.utils.time import is_lease_expired
 from deerflow.utils.time import now_iso as _now_iso
 
-from .schemas import EVIDENCE_ORIGINS, DisconnectMode, RunStatus, ThreadOperationKind
+from .schemas import EVIDENCE_ORIGINS, PENDING_INPUT_RUN, DisconnectMode, RunStatus, ThreadOperationKind
 from .store.base import (
     EditReplayVisibility,
     RunIdempotencyConflict,
@@ -1158,7 +1158,7 @@ class RunManager:
             status=RunStatus.pending,
             on_disconnect=on_disconnect,
             multitask_strategy=multitask_strategy,
-            metadata={key: value for key, value in (metadata or {}).items() if key != EVIDENCE_KEY},
+            metadata={key: value for key, value in (metadata or {}).items() if key not in (EVIDENCE_KEY, PENDING_INPUT_RUN)},
             kwargs=kwargs or {},
             user_id=user_id,
             created_at=now,
@@ -1973,6 +1973,21 @@ class RunManager:
                 record.metadata.pop(EVIDENCE_KEY, None)
                 raise RuntimeError("Unable to persist assembly evidence")
 
+    async def index_input_request(self, run_id: str) -> None:
+        """Persist the structured-question marker before publishing terminal success."""
+        async with self._run_scope(run_id), self._snapshot_locks.hold(run_id):
+            async with self._lock:
+                record = self._runs.get(run_id)
+                if record is None or record.ownership_lost or record.status != RunStatus.running:
+                    return
+                marker = {PENDING_INPUT_RUN: run_id}
+                record.metadata = {**record.metadata, **marker}
+            # Never overwrite a peer's terminal state with a whole-row snapshot
+            # in a multi-worker deployment: the metadata merge checks the lease.
+            persisted = await self._merge_owned_metadata(record, marker) if self.heartbeat_enabled and self._store is not None else await self._persist_to_store(record)
+            if not persisted:
+                logger.warning("Could not index pending input for run %s", run_id)
+
     async def _merge_owned_metadata(self, record: RunRecord, metadata: dict[str, Any]) -> bool:
         """Write metadata keys only under this worker's live lease; fence on rejection."""
         try:
@@ -2524,7 +2539,7 @@ class RunManager:
             on_disconnect=on_disconnect,
             operation_kind=operation_kind,
             multitask_strategy=multitask_strategy,
-            metadata={key: value for key, value in (metadata or {}).items() if key != EVIDENCE_KEY},
+            metadata={key: value for key, value in (metadata or {}).items() if key not in (EVIDENCE_KEY, PENDING_INPUT_RUN)},
             kwargs=kwargs or {},
             user_id=user_id,
             created_at=now,

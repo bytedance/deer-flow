@@ -378,6 +378,9 @@ make test-blocking-io
 # Behavior suites of the bundled extension examples
 make test-bundled-extensions
 
+# Offline tests for benchmark scripts
+make test-benchmark
+
 # Live DeerFlowClient integration tests (explicit opt-in)
 # Requires a valid root config.yaml and API credentials.
 make test-live
@@ -400,6 +403,63 @@ changing the host's uv settings or the normal config upgrade command.
 local sandboxes, artifacts, and files. It is never run by the default backend
 test command or CI. Direct pytest invocations of `tests/test_client_live.py`
 must also set `DEER_FLOW_RUN_LIVE_TESTS=1`.
+
+### Auditing backend tests
+
+Review one behavior across all the suites that exercise it. Start from
+the base commit, record the selected pytest IDs, failures, skips and timings,
+and keep the same environment for the comparison. Count setup and teardown
+when looking for savings. Record existing failures separately.
+
+Read the assertions and fixtures for each test or parameter row. Use these
+decisions in the [PR test footprint](.github/pull_request_template.md#test-footprint).
+
+| Decision | When to use it | Evidence to include |
+| --- | --- | --- |
+| **R** Retain | A distinct input, boundary, side effect or past bug is protected. | Name the check and the regression it catches. |
+| **F** Fix | A weak assertion can pass with the wrong result. | Show a faulty result that now fails and a passing control. |
+| **C** Consolidate | Several tests exercise the same behavior. | Move each distinct check first. Map the old IDs to the surviving IDs. |
+| **D** Delete | An exact duplicate remains covered elsewhere or the behavior was retired. | Identify the surviving assertion and its failure proof, or link the change that removed the contract. |
+
+For example, a helper returning an empty string for an empty list and an HTTP
+handler returning that string can protect different boundaries. Keep both when
+breaking the handler alone would leave the helper test green.
+
+1. Run the affected suites on both revisions, including the destination of
+   moved cases. Compare the actual executed production lines and branch exits
+   by file. Investigate every loss, even if the total percentage improved.
+2. In a disposable checkout, introduce a targeted fault such as returning
+   `"[]"` for an empty list. Check the old and surviving tests fail on the
+   intended assertion, then pass with the correct behavior. Keep the case if
+   the evidence is inconclusive. A skipped test cannot prove equivalence.
+3. Run all non-live backend suites on both revisions. In addition to
+   `make test`, run `make test-blocking-io`, `make test-bundled-extensions`
+   and `make test-benchmark`. Account for every changed ID and skip, including
+   cases added upstream. Update affected `backend/.test_durations` keys and
+   preserve unrelated timings.
+4. In the PR, report test and support line changes, timing conditions and
+   remaining gaps. Have a reviewer verify the mapping before merging.
+
+For the focused comparison in step 1, set `--source` to the module or package
+under review. The example below covers message serialization in `deerflow.client`.
+Run it from `backend/` on both revisions with the same source and test paths.
+Keep both JSON reports outside the checkout.
+
+```bash
+report_dir=$(mktemp -d)
+PYTHONPATH=. uv run --with coverage python -m coverage run --branch \
+  --data-file="$report_dir/.coverage" \
+  --source=deerflow.client \
+  -m pytest -q tests/test_serialize_message_content.py
+uv run --with coverage python -m coverage json --data-file="$report_dir/.coverage" -o "$report_dir/coverage.json"
+```
+
+Compare `executed_lines` and `executed_branches` for each file in the reports.
+If the behavior crosses package boundaries, repeat the comparison on both
+revisions with a broader scope such as
+`--source=app,packages/harness/deerflow,packages/extension-api/deerflow_extension_api`.
+Run the full suites in step 3 without tracing so instrumentation does not
+affect timing assertions.
 
 ### PR Regression Checks
 
@@ -433,6 +493,14 @@ setup also verifies SSL and SQLite imports before launching fixture gateways.
 Backend `make test` runs eight duration-balanced shards concurrently (matching CI) and reports
 failure if any shard fails. Use `make test TEST_JOBS=1` to run the shards sequentially.
 It excludes live external-API, blocking-I/O and bundled-extension coverage.
+
+To try assigning whole files before collection, run `make test TEST_SPLIT=files`
+from `backend/` or enable **Assign whole files before pytest collection** in a manual
+**Unit Tests** workflow run. Each worker uses the same read-only `.test_durations`
+baseline and estimates new files at the median measured file duration. Compare
+the slowest shard and the full set of outcomes on the same commit. Push and PR
+runs continue to balance individual cases.
+
 Run `cd backend && make test-blocking-io` for strict blocking-I/O checks.
 Maintainers can run the real `DeerFlowClient` suite with `cd backend && make test-live`.
 This command requires a valid root `config.yaml` and API credentials.

@@ -122,6 +122,7 @@ Each guide is the full reference for its topic. Open the one you need.
 | Published extensions and installation | [Extension directory](examples/README.md#published-extensions) |
 | Agent teams, SQLite/PostgreSQL persistence and shutdown behavior | [Agent teams extension](https://github.com/deer-flow/deerflow-extension-agent-teams#readme) |
 | Long-term memory | [Long-Term Memory](docs/guide/memory.md) |
+| OpenViking memory backend and OpenViking SuperAgent runtime | [OpenViking Integration](docs/OPENVIKING.md) |
 | Session goals, context compaction, todo counters, task notes, evidence-based decisions | [Context, Goals and Agent Decisions](docs/guide/context.md) |
 | Private knowledge retrieval (RAGFlow) | [Private Knowledge Retrieval](docs/guide/knowledge-retrieval.md) |
 | Agentic browser control | [Agentic Browser Control](docs/guide/browser-control.md) |

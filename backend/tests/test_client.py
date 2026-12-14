@@ -80,7 +80,12 @@ def client(mock_app_config, tmp_path):
 
 
 @pytest.fixture
-def allow_skill_security_scan():
+def allow_skill_security_scan(tmp_path, monkeypatch):
+    # Successful installs publish a reset beside the extensions config.
+    extensions = tmp_path / "extensions_config.json"
+    extensions.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
+
     async def _scan(*args, **kwargs):
         from deerflow.skills.security_scanner import ScanResult
 
@@ -1423,33 +1428,6 @@ class TestChat:
 
 
 # ---------------------------------------------------------------------------
-# _extract_text
-# ---------------------------------------------------------------------------
-
-
-class TestExtractText:
-    def test_string(self):
-        assert DeerFlowClient._extract_text("hello") == "hello"
-
-    def test_list_text_blocks(self):
-        content = [
-            {"type": "text", "text": "first"},
-            {"type": "thinking", "thinking": "skip"},
-            {"type": "text", "text": "second"},
-        ]
-        assert DeerFlowClient._extract_text(content) == "first\nsecond"
-
-    def test_list_plain_strings(self):
-        assert DeerFlowClient._extract_text(["a", "b"]) == "a\nb"
-
-    def test_empty_list(self):
-        assert DeerFlowClient._extract_text([]) == ""
-
-    def test_other_type(self):
-        assert DeerFlowClient._extract_text(42) == "42"
-
-
-# ---------------------------------------------------------------------------
 # _ensure_agent
 # ---------------------------------------------------------------------------
 
@@ -1475,8 +1453,6 @@ class TestClientMcpSelection:
             patch("deerflow.client.apply_prompt_template", return_value="prompt"),
             patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
             patch("deerflow.client.load_agent_config") as load_config,
-            patch("deerflow.tools.tools.get_app_config", return_value=app_config),
-            patch("deerflow.config.acp_config.get_acp_agents", return_value={}),
             patch.object(ExtensionsConfig, "from_file", return_value=extensions),
             patch("deerflow.mcp.cache.get_cached_mcp_tools", return_value=cached_tools),
             patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
@@ -3142,34 +3118,77 @@ class TestSkillsManagement:
             with pytest.raises(ValueError, match="not found"):
                 client.update_skill("nonexistent", enabled=True)
 
-    def test_install_skill(self, client, allow_skill_security_scan):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
+    @pytest.mark.parametrize("deferred", [False, True])
+    def test_install_skill(self, tmp_path, monkeypatch, deferred):
+        """The next turn on the same thread discovers a newly installed skill."""
+        import httpx
+        from langgraph.checkpoint.memory import InMemorySaver
 
-            # Create a valid .skill archive
-            skill_dir = tmp_path / "my-skill"
-            skill_dir.mkdir()
-            (skill_dir / "SKILL.md").write_text("---\nname: my-skill\ndescription: A skill\n---\nContent")
+        from deerflow.config.app_config import AppConfig
+        from deerflow.runtime.user_context import get_effective_user_id
 
-            archive_path = tmp_path / "my-skill.skill"
-            with zipfile.ZipFile(archive_path, "w") as zf:
-                zf.write(skill_dir / "SKILL.md", "my-skill/SKILL.md")
+        paths = Paths(tmp_path)
+        monkeypatch.setattr("deerflow.config.paths._paths", paths)
+        extensions = tmp_path / "extensions_config.json"
+        extensions.write_text("{}", encoding="utf-8", newline="\n")
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
+        archive_path = tmp_path / "fresh-skill.skill"
+        with zipfile.ZipFile(archive_path, "w") as zf:
+            zf.writestr("fresh-skill/SKILL.md", "---\nname: fresh-skill\ndescription: Inspect fresh produce\n---\nContent")
 
-            skills_root = tmp_path / "skills"
-            (skills_root / "custom").mkdir(parents=True)
+        requests = []
 
-            from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
+        def offers_describe_skill(payload):
+            return any(tool["function"]["name"] == "describe_skill" for tool in payload.get("tools", []))
 
-            local_storage = LocalSkillStorage(host_path=str(skills_root))
-            with (
-                patch("deerflow.skills.storage._default_skill_storage", local_storage),
-                patch("deerflow.client.get_or_new_user_skill_storage", lambda user_id, **kwargs: local_storage),
-            ):
-                result = client.install_skill(archive_path)
+        def respond(request):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            delta = {"content": "Ready" if len(requests) == 1 else "Done"}
+            if len(requests) == 2 and offers_describe_skill(payload):
+                function = {"name": "describe_skill", "arguments": json.dumps({"name": "select:fresh-skill"})}
+                delta = {"tool_calls": [{"index": 0, "id": "call-skill", "type": "function", "function": function}]}
+            choice = {"index": 0, "delta": delta, "finish_reason": "tool_calls" if "tool_calls" in delta else "stop"}
+            chunk = {"id": f"chatcmpl-{len(requests)}", "choices": [choice]}
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
 
+        with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+            config = AppConfig(
+                models=[
+                    {"name": "offline", "use": "langchain_openai:ChatOpenAI", "model": "offline", "api_key": "test", "http_client": transport, "use_responses_api": False},
+                    {"name": "scanner", "use": "langchain_core.language_models.fake_chat_models:FakeListChatModel", "model": "scanner", "responses": ['{"decision":"allow","reason":"ok"}']},
+                ],
+                sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+                skills={"path": str(tmp_path / "skills"), "deferred_discovery": deferred},
+                skill_evolution={"moderation_model_name": "scanner"},
+                memory={"enabled": False},
+                title={"enabled": False},
+            )
+            monkeypatch.setattr("deerflow.config.app_config._app_config", config)
+            monkeypatch.setattr("deerflow.config.app_config._app_config_is_custom", True)
+            client = DeerFlowClient(checkpointer=InMemorySaver(), thinking_enabled=False)
+            assert client.chat("Hello", thread_id="t1") == "Ready"
+            assert "fresh-skill" not in requests[0]["messages"][0]["content"]
+            assert not offers_describe_skill(requests[0])
+
+            result = client.install_skill(archive_path)
             assert result["success"] is True
-            assert result["skill_name"] == "my-skill"
-            assert (skills_root / "custom" / "my-skill").exists()
+            assert result["skill_name"] == "fresh-skill"
+            assert (paths.user_custom_skills_dir(get_effective_user_id()) / "fresh-skill" / "SKILL.md").is_file()
+            assert client.chat("What skills are available?", thread_id="t1") == "Done"
+
+        messages = requests[1]["messages"]
+        assert any(m["role"] == "assistant" and m["content"] == "Ready" for m in messages)
+        assert messages[0]["role"] == "system"
+        prompt = messages[0]["content"]
+        assert "fresh-skill" in prompt
+        assert offers_describe_skill(requests[1]) is deferred
+        if deferred:
+            assert "Inspect fresh produce" not in prompt
+            assert len(requests) == 3
+            assert any(m["role"] == "tool" and m["tool_call_id"] == "call-skill" and "Inspect fresh produce" in m["content"] for m in requests[2]["messages"])
+        else:
+            assert "Inspect fresh produce" in prompt
 
     def test_install_skill_not_found(self, client):
         with pytest.raises(FileNotFoundError):
