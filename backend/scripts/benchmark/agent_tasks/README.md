@@ -144,10 +144,11 @@ leave the trial out as an `eval_error` with the flag `seal_broken`. This guards
 against accidents. It is not a signature: whoever rewrites the evidence, its
 seal and the plan together is not detected.
 
-Ctrl-C during `run` ends the running trial's whole process group, records that
-trial as a harness error and stops; the command exits with 130. The trials that
-never started have no record, and the report lists their pairs as planned and
-not run.
+Ctrl-C during `run` ends the running trial's process group and records the
+trial as a harness error (`Interrupted`). If the process already exited, its
+result stands. Even if you press Ctrl-C again, the runner finishes redacting
+and sealing the trial before exiting with 130. Trials that never started have
+no record, and the report lists their pairs as planned and not run.
 
 ## Python API
 

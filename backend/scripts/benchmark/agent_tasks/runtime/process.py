@@ -21,7 +21,9 @@ import shutil
 import signal
 import stat
 import subprocess
+import threading
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -44,13 +46,43 @@ from ..core.bundle import (
     write_json,
 )
 from ..core.config import KILL_GRACE_SECONDS, env_references, isolated_env, prepare_home, redact, redact_text, redact_tree, redaction_values, trial_budget, trial_config, trial_context, trial_model_name
-from ..core.progress import ProgressCallback, emit
+from ..core.progress import Phase, ProgressCallback, emit
 from ..core.spec import ExperimentSpec, TaskSpec
 from . import worker
 from .scripted_model import SCRIPT_ENV
 from .worker import HOME_DIR, INPUT_FILE, PROGRESS_FILE, now_utc
 
 _PHASES: frozenset[str] = frozenset({"setup", "seed", "run", "collect"})
+
+
+@contextmanager
+def _defer_interrupts(progress: ProgressCallback | None):
+    """Finish evidence in one pass, even across repeated Ctrl-C or an interrupt from an observer."""
+    pending = False
+
+    def remember(signum, frame):
+        nonlocal pending
+        pending = True
+
+    def notify(phase: Phase, **fields: Any) -> None:
+        nonlocal pending
+        try:
+            emit(progress, phase, **fields)
+        except KeyboardInterrupt:
+            pending = True
+
+    # Python delivers signals only on the main thread. Other callers can
+    # still be interrupted explicitly by their progress callback.
+    main = threading.current_thread() is threading.main_thread()
+    if main:
+        previous = signal.signal(signal.SIGINT, remember)
+    try:
+        yield notify
+    finally:
+        if main:
+            signal.signal(signal.SIGINT, previous)
+    if pending:
+        raise KeyboardInterrupt
 
 
 def run_trial(
@@ -128,84 +160,88 @@ def run_trial(
     returncode: int | None = None
     not_started: OSError | None = None
     log_path = directory / GATEWAY_LOG_FILE
-    with log_path.open("wb") as log:
-        try:
-            process = subprocess.Popen(worker.module_command("trial", str(directory)), cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT, **_new_process_group())
-        except OSError as exc:
-            not_started = exc
-        else:
+    # Enter the guard as soon as waiting ends and keep it across closing
+    # the log, sealing the trial and delivering its record.
+    with ExitStack() as cleanup:
+        with log_path.open("wb") as log:
+            process = None
             try:
                 try:
-                    returncode = process.wait(timeout=budget.wall_seconds + kill_grace_seconds)
-                except subprocess.TimeoutExpired:
-                    killed = True
-            except KeyboardInterrupt as exc:
-                interrupted = exc
+                    process = subprocess.Popen(worker.module_command("trial", str(directory)), cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT, **_new_process_group())
+                except OSError as exc:
+                    not_started = exc
+                else:
+                    try:
+                        returncode = process.wait(timeout=budget.wall_seconds + kill_grace_seconds)
+                    except subprocess.TimeoutExpired:
+                        killed = True
+                    except KeyboardInterrupt as exc:
+                        interrupted = exc
             finally:
-                # Every exit path ends the whole group, so no Gateway, MCP server
-                # or other grandchild outlives its trial.
-                _end_process_group(process)
-                if returncode is None:
-                    returncode = process.wait()
+                notify = cleanup.enter_context(_defer_interrupts(progress))
+                if process is not None:
+                    _end_process_group(process)
+                    if returncode is None:
+                        returncode = process.wait()
 
-    # Observers can stop polling before the parent redacts and seals the files.
-    emit(progress, "finalizing")
-    # The code the process exited with on its own; ``None`` when it never ran or the parent killed it.
-    exit_code = returncode if not_started is None and not killed and interrupted is None else None
-    notes = _clear_foreign_files(directory)
-    identity = {"experiment": spec.name, "execution_id": experiment.execution_id, "task_id": task.id, "arm": arm, "rep": rep}
-    record: TrialRecord | None = None
-    if exit_code is not None:
-        accepted, note = _child_record(directory / TRIAL_FILE, identity)
-        if accepted is not None:
-            record = accepted
-            if exit_code != 0:
-                # The evidence was collected before the record was written, so the record stands.
-                _append_log(log_path, f"agent-tasks: the trial process exited with code {exit_code} after writing {TRIAL_FILE}; the record stands")
-        elif note:
-            notes.append(note)
-    if record is None:
-        snapshot, progress_note = _read_progress(directory / PROGRESS_FILE)
-        if progress_note:
-            notes.append(progress_note)
-        phase: TrialPhase = snapshot["phase"] or "setup"
-        if not_started is not None:
-            status: TrialStatus = "harness_error"
-            error = TrialError(phase="setup", type="TrialNotStarted", message=f"the trial process could not be started: {type(not_started).__name__}: {not_started}")
-        elif interrupted is not None:
-            status = "harness_error"
-            error = TrialError(phase=snapshot["phase"] or "run", type="Interrupted", message="the experiment was interrupted while this trial ran; its process group was ended")
-        elif killed:
-            status = "timeout"
-            error = TrialError(phase=phase, type="TrialKilled", message=f"the trial process outlived its wall budget of {budget.wall_seconds}s by {kill_grace_seconds}s and was killed")
-        else:
-            status = "harness_error"
-            error = TrialError(phase=phase, type="TrialProcessExited", message=f"the trial process exited with code {returncode} without writing an acceptable {TRIAL_FILE}; see gateway.log")
-        if notes:
-            error = error.model_copy(update={"message": f"{error.message} ({'; '.join(notes)})"})
-        record = TrialRecord(
-            experiment=spec.name,
-            task_id=task.id,
-            arm=arm,
-            rep=rep,
-            order=order,
-            status=status,
-            error=error,
-            thread_id=snapshot["thread_id"],
-            run_ids=snapshot["run_ids"],
-            interaction=task.interaction,
-            model_name=model_name,
-            assembly_fingerprint=None,
-            budget=budget,
-            started_at=started_at,
-            finished_at=now_utc(),
-            wall_seconds=round(max(0.0, time.monotonic() - started), 3),
-        )
-    elif notes:
-        _append_log(log_path, f"agent-tasks: {'; '.join(notes)}")
-    record = record.model_copy(update={"execution_id": experiment.execution_id, "exit_code": exit_code})
-    record = _finish(out, directory, values, record)
-    emit(progress, "trial_finished", record=record)
+        # Observers can stop polling before the parent redacts and seals the files.
+        notify("finalizing")
+        # The code the process exited with on its own; ``None`` when it never ran or the parent killed it.
+        exit_code = returncode if not_started is None and not killed and interrupted is None else None
+        notes = _clear_foreign_files(directory)
+        identity = {"experiment": spec.name, "execution_id": experiment.execution_id, "task_id": task.id, "arm": arm, "rep": rep}
+        record: TrialRecord | None = None
+        if exit_code is not None:
+            accepted, note = _child_record(directory / TRIAL_FILE, identity)
+            if accepted is not None:
+                record = accepted
+                if exit_code != 0:
+                    # The evidence was collected before the record was written, so the record stands.
+                    _append_log(log_path, f"agent-tasks: the trial process exited with code {exit_code} after writing {TRIAL_FILE}; the record stands")
+            elif note:
+                notes.append(note)
+        if record is None:
+            snapshot, progress_note = _read_progress(directory / PROGRESS_FILE)
+            if progress_note:
+                notes.append(progress_note)
+            phase: TrialPhase = snapshot["phase"] or "setup"
+            if not_started is not None:
+                status: TrialStatus = "harness_error"
+                error = TrialError(phase="setup", type="TrialNotStarted", message=f"the trial process could not be started: {type(not_started).__name__}: {not_started}")
+            elif interrupted is not None:
+                status = "harness_error"
+                error = TrialError(phase=snapshot["phase"] or "run", type="Interrupted", message="the experiment was interrupted while this trial ran; its process group was ended")
+            elif killed:
+                status = "timeout"
+                error = TrialError(phase=phase, type="TrialKilled", message=f"the trial process outlived its wall budget of {budget.wall_seconds}s by {kill_grace_seconds}s and was killed")
+            else:
+                status = "harness_error"
+                error = TrialError(phase=phase, type="TrialProcessExited", message=f"the trial process exited with code {returncode} without writing an acceptable {TRIAL_FILE}; see gateway.log")
+            if notes:
+                error = error.model_copy(update={"message": f"{error.message} ({'; '.join(notes)})"})
+            record = TrialRecord(
+                experiment=spec.name,
+                task_id=task.id,
+                arm=arm,
+                rep=rep,
+                order=order,
+                status=status,
+                error=error,
+                thread_id=snapshot["thread_id"],
+                run_ids=snapshot["run_ids"],
+                interaction=task.interaction,
+                model_name=model_name,
+                assembly_fingerprint=None,
+                budget=budget,
+                started_at=started_at,
+                finished_at=now_utc(),
+                wall_seconds=round(max(0.0, time.monotonic() - started), 3),
+            )
+        elif notes:
+            _append_log(log_path, f"agent-tasks: {'; '.join(notes)}")
+        record = record.model_copy(update={"execution_id": experiment.execution_id, "exit_code": exit_code})
+        record = _finish(out, directory, values, record)
+        notify("trial_finished", record=record)
     if interrupted is not None:
         raise interrupted
     return record

@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -1238,6 +1239,95 @@ def test_the_trial_records_the_model_a_task_patch_selects(tmp_path: Path, monkey
 def _child(monkeypatch: pytest.MonkeyPatch, code: str) -> None:
     """Make the trial process a real Python process that runs ``code`` in the trial home."""
     monkeypatch.setattr(worker, "module_command", lambda *args: [sys.executable, "-c", code])
+
+
+# A small worker that finishes normally with a record matching its input.
+_COMPLETED_CHILD = """
+import json
+from pathlib import Path
+
+inputs = json.loads(Path("../trial-input.json").read_bytes())
+record = {key: inputs[key] for key in ("experiment", "execution_id", "task_id", "arm", "rep", "order", "interaction", "model_name", "budget", "started_at")}
+record.update(status="completed", finished_at=inputs["started_at"], wall_seconds=0)
+Path("../trial.json").write_bytes(json.dumps(record).encode())
+"""
+
+
+@pytest.mark.parametrize("step", ["_end_process_group", "finalizing", "redact_tree", "write_json", "seal_trial", "trial_finished", "reap", "thread"])
+def test_interrupt_during_finalization_seals_before_stopping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str):
+    from concurrent.futures import ThreadPoolExecutor
+
+    _fake_assembly(monkeypatch)
+    monkeypatch.setattr(plan_module, "git_provenance", lambda: (None, None))
+    task = load_tasks(["deliver-csv-summary"])[0]
+    spec = _spec(model={**SCRIPTED, "base_url": "$TRIAL_CANARY"})
+    out = tmp_path / "out"
+    directory = trial_dir(out, task.id, "control", 1)
+    canary = "private-trial-value"
+    monkeypatch.setenv("TRIAL_CANARY", canary)
+    child = 'import os\nprint(os.environ["TRIAL_CANARY"], flush=True)\n'
+    injected = []
+    events = []
+
+    def interrupt():
+        injected.append(step)
+        signal.raise_signal(signal.SIGINT)
+        signal.raise_signal(signal.SIGINT)
+
+    if step == "reap":
+        # The first interrupt hits a running process. Interrupt its final wait again.
+        _child(monkeypatch, child + "import threading; threading.Event().wait()")
+        _wait_for_log_then(monkeypatch, directory / "gateway.log", canary, interrupt=True)
+        wait = subprocess.Popen.wait
+
+        def interrupt_wait(process, timeout=None):
+            if timeout is None:
+                interrupt()
+            return wait(process, timeout)
+
+        monkeypatch.setattr(subprocess.Popen, "wait", interrupt_wait)
+    else:
+        _child(monkeypatch, child + _COMPLETED_CHILD)
+
+    if step in {"_end_process_group", "redact_tree", "write_json", "seal_trial"}:
+        original = getattr(process_module, step)
+
+        def interrupt_step(*args, **kwargs):
+            if step != "write_json" or args[0].name == "trial.json":
+                interrupt()
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(process_module, step, interrupt_step)
+
+    def observe(event):
+        if event.phase == "finalizing" and step in {"finalizing", "thread"}:
+            injected.append(step)
+            raise KeyboardInterrupt
+        if event.phase == "trial_finished":
+            if step == "trial_finished":
+                interrupt()
+            events.append(event.record)
+
+    previous = signal.getsignal(signal.SIGINT)
+    with pytest.raises(KeyboardInterrupt):
+        if step == "thread":
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(run_experiment, spec, [task], out=out, progress=observe).result()
+        else:
+            run_experiment(spec, [task], out=out, progress=observe)
+
+    assert injected == [step]
+    assert signal.getsignal(signal.SIGINT) is previous
+    assert not trial_dir(out, task.id, "treatment", 1).exists()
+    _sealed(directory)
+    record = TrialBundle(directory).record
+    assert events == [record]
+    if step == "reap":
+        assert record.status == "harness_error" and record.error.type == "Interrupted" and record.exit_code is None
+    else:
+        assert record.status == "completed" and record.exit_code == 0
+    assert "$TRIAL_CANARY" in _log(directory)
+    assert not [path for path in out.rglob("*") if path.is_file() and canary.encode() in path.read_bytes()]
 
 
 def test_run_cli_reports_only_execution_outcomes_and_next_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
