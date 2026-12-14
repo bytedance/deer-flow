@@ -26,6 +26,7 @@ import { getToolCalls } from "@/core/messages/tool-calls";
 
 import { getAPIClient } from "../api";
 import {
+  clearReconnectRun,
   RunStreamEnded,
   RunStreamUnavailable,
   TERMINAL_RUN_STATUSES,
@@ -590,17 +591,6 @@ function rememberReconnectRun(threadId: string, runId: string): void {
   } catch {
     // The stream can still be joined, but SDK stop cannot cancel it without
     // the tab-local run pointer.
-  }
-}
-
-function clearReconnectRun(threadId: string, runId: string): void {
-  try {
-    const key = `lg:stream:${threadId}`;
-    if (window.sessionStorage.getItem(key) === runId) {
-      window.sessionStorage.removeItem(key);
-    }
-  } catch {
-    // Storage access is best-effort and must never block stream cleanup.
   }
 }
 
@@ -2322,6 +2312,13 @@ export function useThreadStream({
       console.error("Thread onFinish listener failed:", error);
     }
   }, []);
+  // SDK failure and abort paths do not reliably release the tab's pointer.
+  // Retire the ID and its reconnect permission together, whichever source
+  // establishes completion or hands off to a successor first.
+  const retireRun = useCallback((threadId: string, runId: string) => {
+    completedRunIdsRef.current.add(runId);
+    clearReconnectRun(threadId, runId);
+  }, []);
   const observeRun = useCallback(
     (run: RunIdentity, source: RunWatch["source"] = "status") => {
       const previous = watchRef.current;
@@ -2331,15 +2328,22 @@ export function useThreadStream({
       // Only one turn is admitted per thread. Its predecessor cannot reclaim
       // ownership via late SDK callbacks, stale Inputs or an older runs list.
       if (!same && previous?.thread_id === run.thread_id && previous.run_id)
-        completedRunIdsRef.current.add(previous.run_id);
-      if (source === "finished" && run.run_id)
-        completedRunIdsRef.current.add(run.run_id);
+        retireRun(previous.thread_id, previous.run_id);
+      // A list can include a terminal run before the SDK receives the
+      // creation headers and writes its pointer for the first time.
+      if (
+        run.run_id &&
+        (source === "finished" || completedRunIdsRef.current.has(run.run_id))
+      )
+        retireRun(run.thread_id, run.run_id);
       const next: RunWatch = {
         thread_id: run.thread_id,
         run_id: run.run_id,
         source,
         submission:
-          same && source !== "submitted" ? previous.submission : undefined,
+          same && source !== "submitted" && source !== "joined"
+            ? previous.submission
+            : undefined,
         messageId:
           source === "submitted"
             ? previous?.submission?.messageId
@@ -2369,7 +2373,7 @@ export function useThreadStream({
       }
       publish(next);
     },
-    [deliverFinish, isMock, publish, queryClient, runInputAccount],
+    [deliverFinish, isMock, publish, queryClient, retireRun, runInputAccount],
   );
   const beginSubmission = useCallback(
     (id: string, messageId?: string) => {
@@ -2587,8 +2591,12 @@ export function useThreadStream({
     [],
   );
 
+  const streamClient = useMemo(
+    () => getAPIClient(isMock, completedRunIdsRef.current),
+    [isMock],
+  );
   const thread = useStream<AgentThreadState>({
-    client: getAPIClient(isMock),
+    client: streamClient,
     assistantId,
     threadId: onStreamThreadId,
     reconnectOnMount: true,
@@ -2600,6 +2608,13 @@ export function useThreadStream({
     // starves UI updates while chunks keep arriving faster than the window.
     // Keep explicit: SDK types claim @default true, but runtime uses throttle ?? false.
     throttle: true,
+    onStop() {
+      // StreamManager swallows AbortError without calling onError. Stop is
+      // synchronous, so release only the request that has not acquired an ID.
+      const current = watchRef.current;
+      if (current?.submission?.phase === "posting")
+        publish({ ...current, submission: undefined });
+    },
     onCreated(meta) {
       if (
         currentViewThreadIdRef.current !== currentViewThreadId &&
@@ -2716,7 +2731,6 @@ export function useThreadStream({
           !completedRunIdsRef.current.has(event.run_id)
         ) {
           observeRun(event, "finished");
-          clearReconnectRun(event.thread_id, event.run_id);
           settleActiveRunRejoin();
           invalidateStoppedThreadCaches(queryClient, event.thread_id);
         }
@@ -3210,8 +3224,9 @@ export function useThreadStream({
     }
     const newlyEnded =
       observedId &&
-      endedRunIds.has(observedId) &&
-      !completedRunIdsRef.current.has(observedId);
+      watch?.source !== "finished" &&
+      (endedRunIds.has(observedId) ||
+        completedRunIdsRef.current.has(observedId));
     for (const id of endedRunIds) completedRunIdsRef.current.add(id);
     if (newlyEnded) {
       observeRun(

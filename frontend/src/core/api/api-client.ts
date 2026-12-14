@@ -353,6 +353,7 @@ function rememberReconnectRun(
 
 async function* recoverStreamReplayGaps({
   client,
+  completed,
   threadId,
   expectedRunId,
   initialStream,
@@ -365,6 +366,7 @@ async function* recoverStreamReplayGaps({
   threadId: string | null | undefined;
   expectedRunId: () => string | undefined;
   initialStream: AsyncIterable<StreamPart>;
+  completed?: ReadonlySet<string>;
   resume: (runId: string, lastEventId?: string) => AsyncIterable<StreamPart>;
   signal?: AbortSignal;
   reconnectRun?: Awaited<ReturnType<LangGraphClient["runs"]["get"]>>;
@@ -438,6 +440,10 @@ async function* recoverStreamReplayGaps({
       };
     }
 
+    // A status read may have completed this run while its pointer was
+    // absent. Neither a cancelled nor a completed stream may reclaim it.
+    signal?.throwIfAborted();
+    if (completed?.has(runId)) return;
     rememberReconnectRun(threadId, runId);
     stream = resume(runId, gap.latest_available_event_id ?? undefined);
   }
@@ -503,7 +509,10 @@ class StreamRecoveryClient extends RunsClient {
   }
 }
 
-function createCompatibleClient(isMock?: boolean): LangGraphClient {
+function createCompatibleClient(
+  isMock?: boolean,
+  completed?: ReadonlySet<string>,
+): LangGraphClient {
   if (isStaticWebsiteOnly()) {
     return createStaticClient();
   }
@@ -551,6 +560,7 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
 
     const recoveredStream = recoverStreamReplayGaps({
       client,
+      completed,
       threadId,
       expectedRunId: () => runId,
       initialStream,
@@ -600,10 +610,17 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
     // drained condition variable, pinning ``isLoading`` true so the first
     // post-reload message is routed to ``stop`` instead of ``submit``.
     const reconnectSignal = streamOptionSignal(options);
+    if (completed?.has(runId)) return;
     const reconnectRun = threadId
       ? await getReconnectRun(client, threadId, runId, reconnectSignal)
       : undefined;
-    if (reconnectRun && TERMINAL_RUN_STATUSES.has(reconnectRun.status)) {
+    // The preflight and optional input snapshot can both finish after a
+    // newer status read has already retired this stream.
+    reconnectSignal?.throwIfAborted();
+    if (
+      completed?.has(runId) ||
+      (reconnectRun && TERMINAL_RUN_STATUSES.has(reconnectRun.status))
+    ) {
       clearReconnectRun(threadId, runId);
       if (threadId)
         yield { event: "custom", data: new RunStreamEnded(threadId, runId) };
@@ -618,6 +635,8 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
         undefined,
         reconnectSignal,
       );
+      reconnectSignal?.throwIfAborted();
+      if (completed?.has(runId)) return;
       if (reconnectSnapshot) {
         // This is an internal hydration frame. The requested network stream
         // remains incremental; the SDK receives the current input before any
@@ -626,12 +645,14 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
         yield { event: "values", data: reconnectSnapshot };
       }
     }
+    if (completed?.has(runId)) return;
     const sanitizedOptions = forceChatRunStreamOptions(options);
     yield* handleInactiveRunStream({
       threadId,
       expectedRunId: () => runId,
       stream: recoverStreamReplayGaps({
         client,
+        completed,
         threadId,
         expectedRunId: () => runId,
         initialStream: originalJoinStream(threadId, runId, sanitizedOptions),
@@ -689,7 +710,13 @@ function createStaticClient(): LangGraphClient {
 }
 
 const _clients = new Map<string, LangGraphClient>();
-export function getAPIClient(isMock?: boolean): LangGraphClient {
+export function getAPIClient(
+  isMock?: boolean,
+  completed?: ReadonlySet<string>,
+): LangGraphClient {
+  // An SDK stream belongs to one mounted observer. Never retain its
+  // completed run IDs on the shared REST client.
+  if (completed) return createCompatibleClient(isMock, completed);
   const cacheKey = isStaticWebsiteOnly()
     ? "static"
     : isMock
