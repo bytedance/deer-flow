@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 
-import { getAPIClient } from "@/core/api/api-client";
+import { getAPIClient, RunStreamEnded } from "@/core/api/api-client";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
@@ -80,10 +80,12 @@ async function flushFrames() {
 
 function renderThread(
   onFinish?: Parameters<typeof useThreadStream>[0]["onFinish"],
+  cachedRuns?: Run[],
 ) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
+  if (cachedRuns) queryClient.setQueryData(["thread", "thread-1"], cachedRuns);
   const rendered = renderHook(
     () =>
       useThreadStream({
@@ -126,7 +128,37 @@ afterEach(() => {
   rs.restoreAllMocks();
 });
 
-test.each(["terminal preflight", "end frame"])(
+test("keeps a native reconnect ahead of a cached older active run on mount", async () => {
+  window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
+  const previous = { ...ACTIVE_RUN, run_id: "previous" };
+  clientMockState.listRuns.mockResolvedValue([]);
+  let finish!: () => void;
+  clientMockState.joinStream.mockImplementation(async function* () {
+    yield { event: "values", data: { messages: [] } };
+    await new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    yield {
+      event: "custom",
+      data: new RunStreamEnded("thread-1", "run-active"),
+    };
+  });
+  const { result, unmount } = renderThread(undefined, [previous]);
+  try {
+    await flushFrames();
+    expect(window.sessionStorage.getItem("lg:stream:thread-1")).toBe(
+      "run-active",
+    );
+    act(() => finish());
+    await flushFrames();
+    expect(clientMockState.joinStream).toHaveBeenCalledTimes(1);
+    expect(result.current.tokenUsageRun.settledRunId).toBe("run-active");
+  } finally {
+    unmount();
+  }
+});
+
+test.each(["terminal preflight", "end frame", "error frame"])(
   "settles on %s even without a history head or runs list",
   async (reason) => {
     const original = fetch;
@@ -145,9 +177,14 @@ test.each(["terminal preflight", "end frame"])(
             status: reason === "terminal preflight" ? "success" : "running",
           });
         if (path.includes("/runs/run-active/stream"))
-          return new Response("event: end\ndata: null\n\n", {
-            headers: { "Content-Type": "text/event-stream" },
-          });
+          return new Response(
+            (reason === "error frame"
+              ? 'event: error\ndata: {"error":"RunError","message":"run failed"}\n\n'
+              : "") + "event: end\ndata: null\n\n",
+            {
+              headers: { "Content-Type": "text/event-stream" },
+            },
+          );
         return original(input, init);
       },
     );
@@ -162,6 +199,8 @@ test.each(["terminal preflight", "end frame"])(
         await rs.advanceTimersByTimeAsync(5000);
       });
       expect(clientMockState.joinStream).toHaveBeenCalledTimes(1);
+      if (reason === "error frame")
+        expect(toastMockState.error).toHaveBeenCalledTimes(1);
       expect(result.current.tokenUsageRun).toEqual({
         active: false,
         settledRunId: "run-active",

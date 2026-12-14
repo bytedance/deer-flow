@@ -918,6 +918,37 @@ test("a stale active list cannot displace a submitted run before its first statu
   unmount();
 });
 
+test("keeps a joined stream and its terminal status ahead of late inputs", async () => {
+  apiMockState.inputsActiveRunId = "old";
+  const { result, queryClient, rerender, unmount } = renderThread(
+    "thread-1",
+    "account",
+  );
+  await flushFrames();
+  expect(streamMockState.joinStream).toHaveBeenCalledWith("run-active");
+  streamMockState.isLoading = true;
+  rerender({ activeThreadId: "thread-1" });
+  await advance(100);
+  expect(result.current.activeRunId).toBe("run-active");
+  expect(result.current.canSendInput).toBe(false);
+  const ended = [{ ...ACTIVE_RUN, status: "success" }] as Run[];
+  apiMockState.listRuns.mockResolvedValue(ended);
+  act(() => {
+    queryClient.setQueryData(["thread", "thread-1"], ended);
+  });
+  await advance(50);
+  expect(result.current.tokenUsageRun).toEqual({
+    active: false,
+    settledRunId: "run-active",
+  });
+  streamMockState.isLoading = false;
+  rerender({ activeThreadId: "thread-1" });
+  await advance(3001);
+  expect(streamMockState.joinStream).toHaveBeenCalledTimes(1);
+  expect(result.current.tokenUsageRun.active).toBe(false);
+  unmount();
+});
+
 test("lagging Run Inputs cannot replace the submitted run reported by the list", async () => {
   streamMockState.isLoading = true;
   apiMockState.inputsActiveRunId = "old";

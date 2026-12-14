@@ -2275,6 +2275,9 @@ export function useThreadStream({
   // The SDK owns both submissions and same-tab reconnects. Its stream
   // identity takes precedence over a lagging inputs or runs response.
   const sdkRunIdRef = useRef<string | null>(null);
+  // A conflicting inputs ID needs corroboration from the runs list before
+  // it can take over, even after the stream ends.
+  const conflictingInputRef = useRef<string | null>(null);
 
   // Keep listeners ref updated with latest callbacks
   useEffect(() => {
@@ -2294,6 +2297,7 @@ export function useThreadStream({
     if (threadIdRef.current !== normalizedThreadId) {
       submittedRunIdRef.current = null;
       sdkRunIdRef.current = null;
+      conflictingInputRef.current = null;
       observedRunRef.current = undefined;
       statusOnlyRunRef.current = null;
       setUsageRun(undefined);
@@ -2576,6 +2580,7 @@ export function useThreadStream({
           sdkRunIdRef.current = event.run_id;
           observeRun(event, true);
           completedRunIdsRef.current.add(event.run_id);
+          clearReconnectRun(event.thread_id, event.run_id);
           settleActiveRunRejoin();
           invalidateStoppedThreadCaches(queryClient, event.thread_id);
         }
@@ -2667,10 +2672,11 @@ export function useThreadStream({
         submittedRunIdRef.current !== run.run_id
       )
         return;
+      const confirmed = run && completedRunIdsRef.current.has(run.run_id);
       if (
         run &&
         (run.thread_id !== threadIdRef.current ||
-          completedRunIdsRef.current.has(run.run_id))
+          (confirmed && observedRunRef.current?.run_id !== run.run_id))
       )
         return;
       timedOutApprovalSubmissionRef.current = null;
@@ -2699,7 +2705,7 @@ export function useThreadStream({
           ? current
           : { threadId: current.threadId, requestIds };
       });
-      scheduleActiveRunRejoinRetry(run);
+      if (!confirmed) scheduleActiveRunRejoinRetry(run);
       setOptimisticMessages([]);
       setOptimisticThreadId(null);
       setLiveMessagesThreadId(null);
@@ -2714,7 +2720,7 @@ export function useThreadStream({
         void queryClient.invalidateQueries({
           queryKey: threadHistoryQueryKey(threadIdRef.current),
         });
-        if (run?.thread_id === threadIdRef.current) {
+        if (!confirmed && run?.thread_id === threadIdRef.current) {
           observeRun(run);
           // A known unfollowed run already has a status poll. Resetting it
           // on every failed rejoin postpones detection of the actual end.
@@ -2826,16 +2832,25 @@ export function useThreadStream({
   const inputActiveRunId = inputQuery.data?.active_run_id;
   const activeFromInputs =
     inputActiveRunId &&
+    (inputActiveRunId !== conflictingInputRef.current ||
+      activeRunId === inputActiveRunId) &&
     !endedRunIds.has(inputActiveRunId) &&
     !completedRunIdsRef.current.has(inputActiveRunId)
       ? inputActiveRunId
       : undefined;
-  const knownActiveRunId =
-    sdkRun && !usageRunEnded
-      ? activeFromInputs === sdkRun || activeRunId === sdkRun
-        ? sdkRun
-        : undefined
-      : (activeFromInputs ?? activeRunId);
+  const following =
+    sdkRun &&
+    !usageRunEnded &&
+    (activeRunRejoinRef.current.runId !== sdkRun ||
+      activeRunRejoinRef.current.inFlight ||
+      isThreadLoading ||
+      !activeRunId ||
+      activeRunId === sdkRun);
+  const knownActiveRunId = following
+    ? activeFromInputs === sdkRun || activeRunId === sdkRun
+      ? sdkRun
+      : undefined
+    : (activeFromInputs ?? activeRunId);
   const inputTarget =
     inputCapability && activeFromInputs === knownActiveRunId
       ? activeFromInputs
@@ -2968,6 +2983,13 @@ export function useThreadStream({
   // sessionStorage. A reopened browser or a new tab has no pointer, so recover
   // the newest active run from the server and join its resumable SSE stream.
   useEffect(() => {
+    // A mount effect can discover the SDK's reconnect pointer after this
+    // render read the previous active run from the query cache.
+    if (
+      threadIdRef.current !== (onStreamThreadId ?? null) ||
+      observedRunRef.current?.run_id !== observedId
+    )
+      return;
     const resolvedThreadId = onStreamThreadId ?? null;
     const resolvedRunId = knownActiveRunId ?? null;
     let rejoin = activeRunRejoinRef.current;
@@ -3019,11 +3041,13 @@ export function useThreadStream({
 
     rejoin.attempts += 1;
     rejoin.inFlight = true;
+    sdkRunIdRef.current = resolvedRunId;
     rememberReconnectRun(resolvedThreadId, resolvedRunId);
     void joinStream(resolvedRunId);
   }, [
     endedRunIds,
     knownActiveRunId,
+    observedId,
     activeRunRejoinRetry,
     isThreadLoading,
     joinStream,
@@ -3053,6 +3077,15 @@ export function useThreadStream({
   // inputs response must never reopen the run, even if it was never listed live.
   useEffect(() => {
     if (!onStreamThreadId || onStreamThreadId !== threadId || isMock) return;
+    if (observedRunRef.current?.run_id !== observedId) return;
+    if (
+      sdkRun &&
+      inputActiveRunId &&
+      sdkRun !== inputActiveRunId &&
+      !usageRunEnded
+    ) {
+      conflictingInputRef.current = inputActiveRunId;
+    }
     if (!isThreadLoading && usageRunEnded) sdkRunIdRef.current = null;
     const newlyEnded =
       observedId &&
@@ -3072,6 +3105,8 @@ export function useThreadStream({
       invalidateStoppedThreadCaches(queryClient, onStreamThreadId);
   }, [
     endedRunIds,
+    inputActiveRunId,
+    sdkRun,
     isThreadLoading,
     isMock,
     observedId,

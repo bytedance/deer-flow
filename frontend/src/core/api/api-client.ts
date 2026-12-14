@@ -473,8 +473,9 @@ async function* handleInactiveRunStream({
   let ended = false;
   try {
     for await (const entry of stream) {
-      if (entry.event === "error") ended = true;
-      if (entry.event === "end" && !ended) {
+      // Gateway publishes an error frame only after persisting terminal
+      // status. The SDK breaks at that frame, before reading the final end.
+      if ((entry.event === "end" || entry.event === "error") && !ended) {
         ended = true;
         const runId = expectedRunId();
         if (threadId && runId) {
