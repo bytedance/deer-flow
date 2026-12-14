@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 
 from deerflow.config.app_config import AppConfig
 from deerflow.config.extensions_config import ExtensionsConfig
+from deerflow.mcp.cache import invalidate_mcp_tool_wrappers
 from deerflow.mcp.oauth import drain_mcp_oauth_rotations, forget_retained_mcp_oauth_rotations
 from deerflow.mcp.oauth_store import McpOAuthTokenStore, McpOAuthTokenStoreUnavailable, get_mcp_oauth_token_store, set_mcp_oauth_token_store
 from deerflow.utils.file_io import await_drained
@@ -43,11 +44,17 @@ async def mcp_oauth_token_persistence(app_config: AppConfig):
     store = await asyncio.to_thread(build_mcp_oauth_token_store, app_config)
     previous = set_mcp_oauth_token_store(store)
     try:
+        if previous is not store:
+            await await_drained(asyncio.to_thread(invalidate_mcp_tool_wrappers))
         yield
     finally:
         set_mcp_oauth_token_store(previous)
-        if store is not None:
-            await await_drained(drain_mcp_oauth_rotations(store))
+        try:
+            if previous is not store:
+                await await_drained(asyncio.to_thread(invalidate_mcp_tool_wrappers))
+        finally:
+            if store is not None:
+                await await_drained(drain_mcp_oauth_rotations(store))
 
 
 def forget_unconfigured_mcp_oauth_tokens(owner_user_id: str | None, configured_server_keys: Collection[str], *, deployment: ExtensionsConfig | None = None) -> None:

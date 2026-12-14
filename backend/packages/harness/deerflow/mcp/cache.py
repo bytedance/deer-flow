@@ -718,6 +718,13 @@ def _plan_mcp_reconciliation_locked(*, preserve_frozen: bool = False) -> _McpRec
     )
 
 
+def invalidate_mcp_tool_wrappers() -> None:
+    """Drop interceptors bound to an outgoing OAuth store, preserving stdio sessions."""
+    with _init_condition:
+        _server_tool_cache.clear()
+        _invalidate_published_tools_locked()
+
+
 def _invalidate_published_tools_locked() -> None:
     """Drop the published tool cache and supersede in-flight discovery.
 

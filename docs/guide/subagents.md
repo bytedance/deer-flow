@@ -645,8 +645,15 @@ Administrators can set `mcp_plugins` on `POST /api/subagents` and
 `PUT /api/subagents/{name}`. Omit the field on update to keep the saved
 selection. Invalid, duplicate, ambiguous, unknown, disabled and browser-only
 IDs return 422. Managed personal bindings are pinned to the saving user.
+The Gateway verifies an active account for personal connections during
+discovery and dispatch. Losing the admin role leaves only connections
+saved under the ordinary public-network policy available.
 Other users see only the deployment portion in the list response. A list containing only another user's bindings appears empty.
-A full replacement replaces the entire saved list, including hidden entries.
+When `mcp_plugins_hidden` is true, the list is incomplete. Any PUT that
+includes `mcp_plugins` (even `null` or `[]`) returns 409. Omit it to edit
+other fields. Only a viewer with the complete selection can replace it.
+Validation errors return a 422 detail array with field locations, types
+and messages. The response omits the submitted values.
 
 ### Rolling upgrades
 

@@ -1,4 +1,4 @@
-"""Current host authority for personal connections saved with admin privileges."""
+"""Current host account and role checks for personal connections."""
 
 import asyncio
 from collections.abc import Awaitable, Callable
@@ -8,7 +8,7 @@ from langchain_core.tools import ToolException
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
 from deerflow.utils.assembly_io import check_assembly_cancelled
 
-PersonalMcpAdminChecker = Callable[[str], Awaitable[bool]]
+PersonalMcpAdminChecker = Callable[[str], Awaitable[bool | None]]
 _admin_checker: PersonalMcpAdminChecker | None = None
 
 
@@ -25,20 +25,28 @@ def requires_admin(server: McpServerConfig) -> bool:
     return (server.model_extra or {}).get("personal_public_network") is not True
 
 
-async def _is_current_admin(owner: str) -> bool:
+async def _active_admin_flag(owner: str) -> bool | None:
+    """Embedded hosts without an account provider retain ordinary access."""
     checker = _admin_checker
     if checker is None:
         return False
     try:
-        return await checker(owner) is True
+        flag = await checker(owner)
+        return flag if isinstance(flag, bool) else None
     except Exception:
-        # Authority lookup failures must not reuse a previous admin decision.
-        return False
+        return None
+
+
+async def _is_current_admin(owner: str) -> bool:
+    return await _active_admin_flag(owner) is True
 
 
 async def require_personal_mcp_access(owner: str, server: McpServerConfig) -> None:
-    if requires_admin(server) and not await _is_current_admin(owner):
+    admin = await _active_admin_flag(owner)
+    if requires_admin(server) and not admin:
         raise ToolException("Current administrator access is required for this personal MCP connection; save it again under your current permissions")
+    if admin is None:
+        raise ToolException("Personal MCP access requires a verified active account")
 
 
 async def require_current_personal_connection(owner: str, server_name: str, *, verify_selection: Callable[[], None] | None = None) -> None:
@@ -74,6 +82,9 @@ async def require_current_personal_connection(owner: str, server_name: str, *, v
 
 async def authorized_personal_config(owner: str, config: ExtensionsConfig) -> ExtensionsConfig:
     """Omit privileged connections before discovery can launch or contact them."""
-    if not any(server.enabled and requires_admin(server) for server in config.mcp_servers.values()) or await _is_current_admin(owner):
+    admin = await _active_admin_flag(owner)
+    if admin is None:
+        return config.model_copy(update={"mcp_servers": {}})
+    if admin:
         return config
     return config.model_copy(update={"mcp_servers": {name: server for name, server in config.mcp_servers.items() if not requires_admin(server)}})

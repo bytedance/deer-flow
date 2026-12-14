@@ -2202,6 +2202,38 @@ def recorded_launches(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("batch_repository", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("native_status", [FakeStatus.PENDING, FakeStatus.CANCELLED])
+async def test_shutdown_before_capacity_admission_refunds_claim(batch_repository, monkeypatch, native_status):
+    from deerflow.subagents.batch_lease import batch_item_admission
+
+    repo = batch_repository
+    await create_batch(repo, count=1, max_live=1, max_running=1, max_attempts=1)
+    now = datetime.now(UTC)
+    (item,) = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=30, limit=1)
+    registry = _Registry()
+    service, _ = _running_item_service(monkeypatch, registry, mark_item_running=None)
+    service._repository = repo
+    pending = registry.results["execution-1"]
+    pending.status = native_status
+    pending.execution_done_event = asyncio.Event()
+    callbacks = []
+
+    def wait_for_capacity(self, prompt, task_id):
+        callbacks.append(batch_item_admission.get())
+        service._stop.set()
+        return "execution-1"
+
+    monkeypatch.setattr(service_module.SubagentExecutor, "execute_async", wait_for_capacity)
+    async with service_module.BatchItemLease(repo, item_id=item["id"], owner="worker-1", seconds=30) as lease:
+        with pytest.raises(asyncio.CancelledError):
+            await service._execute_leased_item(item, lease)
+        await _assert_unstarted_item_requeued(repo, now=now)
+        assert not await callbacks[0]()
+    await _wait_until(lambda: not registry.results)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_repository", ["sqlite"], indirect=True)
 async def test_execute_leased_item_shutdown_fence_requeues_unstarted_sqlite_claim(batch_repository, recorded_launches, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = batch_repository
     await create_batch(repo, count=1, max_live=1, max_running=1, max_attempts=1)

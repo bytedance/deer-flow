@@ -3,6 +3,8 @@
 import hashlib
 import json
 import logging
+import threading
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -11,7 +13,7 @@ from typing import Any
 from anyio import CancelScope
 from anyio.lowlevel import checkpoint
 
-from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
+from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, get_extensions_config
 from deerflow.mcp.headers import illegal_header_value_reason
 from deerflow.utils.assembly_io import check_assembly_cancelled
 
@@ -130,7 +132,7 @@ def _current_deployment_mcp_configs() -> tuple[ExtensionsConfig, ExtensionsConfi
     from deerflow.config.app_config import get_app_config, peek_loaded_app_config
 
     # Validate the disk revision before using the operator's merged policy.
-    disk = ExtensionsConfig.from_file()
+    disk = get_extensions_config(require_current_disk=True)
     app = peek_loaded_app_config(use_runtime_override=False)
     effective = get_app_config(use_runtime_override=False).extensions if app is not None and "extensions" in app.model_fields_set else disk
     return disk, effective
@@ -141,13 +143,28 @@ def current_deployment_mcp_server(server_name: str) -> McpServerConfig | None:
     return effective.mcp_servers.get(server_name)
 
 
+_generation_lock = threading.Lock()
+_generation_source: weakref.ReferenceType[ExtensionsConfig] | None = None
+_generations: dict[str, str] = {}
+
+
+def _current_generation(disk: ExtensionsConfig, server_name: str) -> str | None:
+    """The lifecycle ledger lives in the same signed document as the servers."""
+    from deerflow.mcp.lifecycle import refresh_grant_tokens
+
+    global _generation_source, _generations
+    with _generation_lock:
+        if _generation_source is None or _generation_source() is not disk:
+            _generations = refresh_grant_tokens(disk)
+            _generation_source = weakref.ref(disk)
+        return _generations.get(server_name)
+
+
 def deployment_transport_verifier(server_name: str, admitted: McpServerConfig, *, refresh_generation: str | None = None) -> _RequestVerifier:
     """Verify against the current policy of the host that owns the catalog."""
     import asyncio
 
     from langchain_core.tools import ToolException
-
-    from deerflow.mcp.lifecycle import refresh_grant_tokens
 
     admitted_policy = _deployment_transport_policy(admitted)
 
@@ -159,7 +176,7 @@ def deployment_transport_verifier(server_name: str, admitted: McpServerConfig, *
             else:
                 disk, effective = _current_deployment_mcp_configs()
                 current = effective.mcp_servers.get(server_name)
-                generation_matches = refresh_grant_tokens(disk).get(server_name) == refresh_generation
+                generation_matches = _current_generation(disk, server_name) == refresh_generation
         except Exception:
             raise ToolException("The deployment MCP credential policy could not be verified") from None
         if not generation_matches or current is None or _deployment_transport_policy(current) != admitted_policy:

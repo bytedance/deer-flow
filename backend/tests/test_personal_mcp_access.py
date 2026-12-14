@@ -131,9 +131,13 @@ async def test_revocation_blocks_discovery_existing_tools_and_cached_durable_cal
                 monkeypatch.setattr(repository, "get_user_by_id", AsyncMock(side_effect=RuntimeError("database unavailable")))
 
             tools = await _load(owner, config)
-            assert len(tools) == 1
-            assert observed == [public]
-            assert set(oauth.call_args.args[0].mcp_servers) == {public}
+            if revocation == "demote":
+                assert len(tools) == 1
+                assert observed == [public]
+                assert set(oauth.call_args.args[0].mcp_servers) == {public}
+            else:
+                assert not tools and not observed
+                oauth.assert_not_awaited()
             with pytest.raises(ToolException, match="Current administrator"):
                 await guarded.ainvoke({})
             for operation in ("submit", "status", "cancel"):
@@ -142,7 +146,11 @@ async def test_revocation_blocks_discovery_existing_tools_and_cached_durable_cal
             assert caller._personal_callers[owner][1] is cached_caller
             invoke.assert_not_awaited()
             assert path.read_bytes() == before
-            assert await public_tool.ainvoke({}) == "ok"
+            if revocation == "demote":
+                assert await public_tool.ainvoke({}) == "ok"
+            else:
+                with pytest.raises(ToolException, match="active account"):
+                    await public_tool.ainvoke({})
             # Deployment calls retain their existing policy and never query
             # personal ownership or the owner's current role.
             assert await caller.call_tool(**(call | {"connection_scope": "deployment"})) == "ok"
@@ -152,7 +160,8 @@ async def test_revocation_blocks_discovery_existing_tools_and_cached_durable_cal
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["oauth-preparation", "tool-discovery"])
-async def test_finite_personal_discovery_filters_groups_with_current_authority(accounts, monkeypatch, boundary):
+@pytest.mark.parametrize("disable", [True, False])
+async def test_finite_personal_discovery_filters_groups_with_current_authority(accounts, monkeypatch, boundary, disable):
     repository, user, _ = accounts
     owner = str(user.id)
     private = privileged_definition("oauth") | {"url": "https://restricted.example.invalid/mcp"}
@@ -163,6 +172,7 @@ async def test_finite_personal_discovery_filters_groups_with_current_authority(a
     reached = asyncio.Event()
     resume = asyncio.Event()
     contacted = set()
+    public_contacted = asyncio.Event()
 
     async def pause():
         reached.set()
@@ -180,6 +190,8 @@ async def test_finite_personal_discovery_filters_groups_with_current_authority(a
         if "id" not in message:
             return httpx.Response(202)
         contacted.add(request.url.host)
+        if request.url.host == "public.example.invalid":
+            public_contacted.set()
         if message["method"] == "initialize":
             result = {"protocolVersion": message["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "fixture", "version": "1"}}
         else:
@@ -199,13 +211,21 @@ async def test_finite_personal_discovery_filters_groups_with_current_authority(a
         discovery = asyncio.create_task(get_mcp_tools_by_server(config, server_names=set(config.mcp_servers), personal_user_id=owner, finite_selection=True))
         try:
             await asyncio.wait_for(reached.wait(), timeout=10)
-            await repository.set_disabled(owner, True)
+            if boundary == "tool-discovery":
+                await asyncio.wait_for(public_contacted.wait(), timeout=10)
+            if disable:
+                await repository.set_disabled(owner, True)
+            else:
+                await repository.update_system_role(owner, "user")
         finally:
             resume.set()
             groups = await asyncio.wait_for(discovery, timeout=10)
-    assert list(groups) == [public_name]
-    assert len(groups[public_name].tools) == 1
-    expected_contacts = {"public.example.invalid"}
+    if disable:
+        assert not groups
+    else:
+        assert list(groups) == [public_name]
+        assert len(groups[public_name].tools) == 1
+    expected_contacts = set() if disable and boundary == "oauth-preparation" else {"public.example.invalid"}
     if boundary == "tool-discovery":
         expected_contacts.add("restricted.example.invalid")
     assert contacted == expected_contacts

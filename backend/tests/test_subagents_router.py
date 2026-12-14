@@ -395,6 +395,21 @@ async def test_managed_mcp_crud_and_validation(tmp_path, monkeypatch):
         assert response.json()["mcp_plugins"] == ["A"]
         assert (await client.put("reader", json={"mcp_plugins": ["missing"]})).status_code == 422
         assert (await client.get("reader")).status_code == 405
+        for changes in (
+            {"max_turns": 0, "timeout_seconds": 0},
+            {"max_turns": None, "timeout_seconds": None, "system_prompt": " "},
+            {"model": "private-input"},
+            {"mcp_plugins": ["private-input"]},
+            {"mcp_plugins": ["private-input", "private-input"]},
+            {"skills": [" "]},
+        ):
+            response = await client.put("reader", json=changes)
+            assert response.status_code == 422
+            detail = response.json()["detail"]
+            assert "private-input" not in response.text
+            assert {error["loc"][-1] for error in detail} == set(changes)
+            assert all(set(error) == {"loc", "type", "msg"} for error in detail)
+        assert FileManagedSubagentStore().get("reader").mcp_plugins == ["A"]
         for changes, expected in [
             ({"description": "New"}, ["A"]),
             ({"mcp_plugins": ["$EXAMPLE_INSTALLATION"]}, ["$EXAMPLE_INSTALLATION"]),
@@ -437,8 +452,29 @@ async def test_managed_personal_installation_is_owner_bound_and_redacted(tmp_pat
     assert (await router.create_managed_subagent(alice, body)).mcp_plugins == [key]
     listed = await router.list_subagents(peer)
     assert next(item for item in listed.subagents if item.name == "reader").mcp_plugins == []
+    assert not any(item.mcp_plugins_hidden for item in listed.subagents)
     assert key not in listed.model_dump_json()
     assert "alice" not in listed.model_dump_json()
+    bob = _request("admin")
+    bob.state.user.id = "bob"
+    update = router.ManagedSubagentUpdateRequest
+    visible = next(item for item in (await router.list_subagents(bob)).subagents if item.name == "reader")
+    assert visible.mcp_plugins == [] and visible.mcp_plugins_hidden
+    assert key not in visible.model_dump_json()
+    for selection in (visible.mcp_plugins, None, [key]):
+        with pytest.raises(HTTPException) as conflict:
+            await router.update_managed_subagent("reader", bob, update(mcp_plugins=selection, description="Rejected"))
+        assert conflict.value.status_code == 409
+        assert key not in str(conflict.value.detail)
+    assert FileManagedSubagentStore().get("reader").description == "Read"
+    personal.unlink()
+    await asyncio.gather(
+        router.update_managed_subagent("reader", bob, update(description="Bob")),
+        router.update_managed_subagent("reader", alice, update(max_turns=17)),
+    )
+    saved = FileManagedSubagentStore().get("reader")
+    assert (saved.description, saved.max_turns, saved.mcp_personal_owners) == ("Bob", 17, {key: "alice"})
+    personal.write_text(json.dumps({"mcpServers": {"my-service": {"command": "unused"}}}), encoding="utf-8")
     assert (await router.update_managed_subagent("reader", alice, router.ManagedSubagentUpdateRequest(description="Updated"))).mcp_plugins == [key]
     stored = FileManagedSubagentStore().get("reader")
     assert "private-value" not in stored.model_dump_json()

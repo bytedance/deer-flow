@@ -1021,7 +1021,7 @@ def _keep_last_known_good(current_path: Path | None, current_signature: ConfigSi
     logger.warning(message + "; keeping the previously loaded configuration", *args)
 
 
-def get_extensions_config() -> ExtensionsConfig:
+def get_extensions_config(*, require_current_disk: bool = False) -> ExtensionsConfig:
     """Get the extensions config instance.
 
     Returns a cached singleton instance and reloads it when the resolved
@@ -1038,6 +1038,10 @@ def get_extensions_config() -> ExtensionsConfig:
     configuration and is logged once. The first load still raises, so a
     broken configuration at startup stays loud.
 
+    For dispatch checks, require_current_disk reads the default deployment
+    source even if a different singleton was injected or explicitly pinned.
+    An unreadable revision raises instead of serving last-known-good data.
+
     Returns:
         The cached ExtensionsConfig instance.
     """
@@ -1046,10 +1050,17 @@ def get_extensions_config() -> ExtensionsConfig:
     with _extensions_config_lock:
         if _extensions_config is None:
             return _load_and_cache_extensions_config()
+        if require_current_disk and (_extensions_config_is_custom or _extensions_config_source):
+            return ExtensionsConfig.from_file()
         if _extensions_config_is_custom:
             return _extensions_config
 
         current_path, current_signature = _probe_extensions_config_state()
+        if require_current_disk and current_path is None:
+            if _extensions_config_path is not None:
+                raise FileNotFoundError("Deployment extensions configuration disappeared")
+            # The ordinary probe folds a missing explicit path into None.
+            return ExtensionsConfig.from_file()
         if current_path == _extensions_config_path and current_signature == _extensions_config_signature:
             return _extensions_config
 
@@ -1062,6 +1073,8 @@ def get_extensions_config() -> ExtensionsConfig:
             # config if that file disappeared before parsing.
             loaded, loaded_signature = ExtensionsConfig._from_path_with_signature(current_path)
         except Exception as exc:
+            if require_current_disk:
+                raise
             _keep_last_known_good(current_path, current_signature, "Extensions config at %s changed but could not be loaded (%s)", current_path, _describe_load_failure(exc))
             return _extensions_config
 

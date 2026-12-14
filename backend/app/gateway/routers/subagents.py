@@ -6,6 +6,8 @@ import asyncio
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, ValidationError
 
 from app.gateway import deps
@@ -25,7 +27,26 @@ from deerflow.persistence.managed_subagents.base import (
 )
 from deerflow.subagents.builtins import BUILTIN_SUBAGENTS
 
-router = APIRouter(prefix="/api/subagents", tags=["subagents"])
+
+def _validation_detail(exc: ValidationError | RequestValidationError) -> list[dict[str, Any]]:
+    # The merged definition can include prompts and another user's bindings.
+    return [{key: error[key] for key in ("loc", "type", "msg")} for error in exc.errors()]
+
+
+class _SubagentRoute(APIRoute):
+    def get_route_handler(self):
+        original = super().get_route_handler()
+
+        async def handler(request: Request):
+            try:
+                return await original(request)
+            except RequestValidationError as exc:
+                raise HTTPException(422, _validation_detail(exc)) from None
+
+        return handler
+
+
+router = APIRouter(prefix="/api/subagents", tags=["subagents"], route_class=_SubagentRoute)
 _ADMIN_REQUIRED_DETAIL = "Admin privileges are required to manage subagents."
 
 
@@ -46,6 +67,7 @@ class SubagentResponse(BaseModel):
     enabled: bool = True
     source: Literal["builtin", "config", "managed"]
     editable: bool = False
+    mcp_plugins_hidden: bool = False
     conflict: bool = False
     config_overrides: dict[str, Any] = Field(default_factory=dict)
 
@@ -103,14 +125,15 @@ def _binding_owners(selection: list[str] | None, owner: str | None) -> dict[str,
     except Exception:
         raise HTTPException(503, "MCP catalog unavailable") from None
     if any(key not in catalog.installations for key in selection):
-        raise HTTPException(422, "Select unique, enabled MCP installations available to subagents")
+        raise HTTPException(422, [{"loc": ["mcp_plugins"], "type": "value_error", "msg": "Select unique, enabled MCP installations available to subagents"}])
     return {key: owner for key in selection if owner and catalog.installations[key][0] == "personal"}
 
 
-def _managed_fields(definition: ManagedSubagentDefinition, owner: str | None) -> dict[str, Any]:
+def _managed_fields(definition: ManagedSubagentDefinition, owner: str | None, *, admin: bool = True) -> dict[str, Any]:
     fields = definition.model_dump(exclude={"system_prompt", "mcp_personal_owners"})
     if definition.mcp_plugins is not None:
         fields["mcp_plugins"] = [key for key in definition.mcp_plugins if key not in definition.mcp_personal_owners or definition.mcp_personal_owners[key] == owner]
+    fields["mcp_plugins_hidden"] = admin and any(bound != owner for bound in definition.mcp_personal_owners.values())
     return fields
 
 
@@ -118,7 +141,7 @@ def _validate_model(model: str, app_config) -> None:
     if model == "inherit":
         return
     if app_config.get_model_config(model) is None:
-        raise HTTPException(status_code=422, detail=f"Unknown model '{model}'. Use 'inherit' or a configured model name.")
+        raise HTTPException(422, [{"loc": ["model"], "type": "value_error", "msg": "Unknown model. Use 'inherit' or a configured model name."}])
 
 
 def _validate_path_name(name: str, *, for_creation: bool = False) -> str:
@@ -193,7 +216,7 @@ def _catalog(include_system_prompt: bool, owner: str | None = None) -> Subagents
     for definition in store.list():
         items.append(
             SubagentResponse(
-                **_managed_fields(definition, owner),
+                **_managed_fields(definition, owner, admin=include_system_prompt),
                 system_prompt=definition.system_prompt if include_system_prompt else None,
                 source="managed",
                 editable=True,
@@ -222,7 +245,7 @@ async def create_managed_subagent(request: Request, body: ManagedSubagentCreateR
         owners = await asyncio.to_thread(_binding_owners, body.mcp_plugins, owner)
         definition = ManagedSubagentDefinition(**body.model_dump(exclude_none=True), mcp_personal_owners=owners)
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        raise HTTPException(status_code=422, detail=_validation_detail(exc)) from None
     app_config = await asyncio.to_thread(get_app_config)
     _validate_model(definition.model, app_config)
     if definition.name in BUILTIN_SUBAGENTS or definition.name in app_config.subagents.custom_agents:
@@ -251,21 +274,18 @@ async def update_managed_subagent(name: str, request: Request, body: ManagedSuba
     changes = body.model_dump(exclude_unset=True)
 
     def apply_changes(existing: ManagedSubagentDefinition) -> ManagedSubagentDefinition:
+        if "mcp_plugins" in changes:
+            if any(bound != owner for bound in existing.mcp_personal_owners.values()):
+                raise HTTPException(409, "The MCP selection contains hidden bindings. Omit mcp_plugins to edit other fields.")
+            changes["mcp_personal_owners"] = _binding_owners(body.mcp_plugins, owner)
         try:
             updated = ManagedSubagentDefinition.model_validate({**existing.model_dump(), **changes})
-        except ValidationError:
-            raise HTTPException(422, "Invalid managed subagent definition") from None
+        except ValidationError as exc:
+            raise HTTPException(422, _validation_detail(exc)) from None
         _validate_model(updated.model, app_config)
         return updated
 
     try:
-        if "mcp_plugins" in changes:
-            try:
-                changes["mcp_personal_owners"] = await asyncio.to_thread(_binding_owners, body.mcp_plugins, owner)
-            except HTTPException:
-                # Preserve 404 if the definition disappeared before validation.
-                await asyncio.to_thread(store.get, name)
-                raise
         updated = await run_drained_write("Update managed subagent", store.update_with, (FileNotFoundError, HTTPException), name, apply_changes)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"Managed subagent '{name}' not found") from None

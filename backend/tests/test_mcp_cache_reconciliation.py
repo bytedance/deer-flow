@@ -3039,6 +3039,88 @@ async def test_readded_oauth_grant_retires_peer_discovery_state(reconciler, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["http", "sse"])
+async def test_dispatch_reuses_parsing_but_checks_each_request(tmp_path, monkeypatch, transport):
+    import os
+    from unittest.mock import Mock
+
+    import httpx
+    from langchain_core.tools import ToolException
+
+    from deerflow.config import app_config
+    from deerflow.mcp import client, lifecycle
+
+    cfg = tmp_path / "extensions_config.json"
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    monkeypatch.setattr(app_config, "peek_loaded_app_config", lambda **kwargs: None)
+    server = _http(type=transport, oauth={"grant_type": "refresh_token", "token_url": "https://issuer.test/token", "refresh_token": "fixture"})
+    ledger = {"version": 1, "servers": {"reports": "a" * 32}}
+    raw = {"mcpServers": {"reports": server}, lifecycle.LIFECYCLE_KEY: ledger}
+    cfg.write_text(json.dumps(raw), encoding="utf-8")
+    admitted = ExtensionsConfig.from_file().mcp_servers["reports"]
+    verify = client.deployment_transport_verifier("reports", admitted, refresh_generation="a" * 32)
+    parse = Mock(wraps=ExtensionsConfig.model_validate)
+    tokens = Mock(wraps=lifecycle.parse_mcp_lifecycle)
+    compare = Mock(wraps=client._deployment_transport_policy)
+    monkeypatch.setattr(ExtensionsConfig, "model_validate", parse)
+    monkeypatch.setattr(lifecycle, "parse_mcp_lifecycle", tokens)
+    monkeypatch.setattr(client, "_deployment_transport_policy", compare)
+    reads = []
+    original_open = Path.open
+
+    def track_open(path, *args, **kwargs):
+        if path == cfg:
+            reads.append(threading.get_ident())
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", track_open)
+    sent = []
+    connection = {"httpx_client_factory": lambda: httpx.AsyncClient(transport=httpx.MockTransport(lambda req: sent.append(req) or httpx.Response(200)))}
+    client.guard_mcp_http_connection(connection, verify)
+    async with connection["httpx_client_factory"]() as http:
+        await asyncio.gather(*(http.post(server["url"]) for _ in range(4)))
+        assert len(sent) == compare.call_count == 4
+        assert 4 <= len(reads) <= 5 and threading.get_ident() not in reads
+        assert parse.call_count == tokens.call_count == 1
+        stat = cfg.stat()
+        ledger["servers"]["reports"] = "b" * 32
+        replacement = tmp_path / "next"
+        replacement.write_text(json.dumps(raw), encoding="utf-8")
+        os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        replacement.replace(cfg)
+        with pytest.raises(ToolException, match="connection changed"):
+            await http.post(server["url"])
+        assert parse.call_count == tokens.call_count == 2
+        for broken in ("{", '{"mcpServers": 42}'):
+            cfg.write_text(broken, encoding="utf-8")
+            with pytest.raises(ToolException, match="could not be verified"):
+                await http.post(server["url"])
+        cfg.unlink()
+        with pytest.raises(ToolException):
+            await http.post(server["url"])
+        assert len(sent) == 4
+
+
+@pytest.mark.asyncio
+async def test_gateway_store_change_rebuilds_cached_tools(reconciler, monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    from app.gateway import mcp_oauth_tokens
+
+    cfg = tmp_path / "extensions_config.json"
+    _write_config(cfg, {"reports": _http(oauth={"grant_type": "refresh_token", "token_url": "https://issuer.test/token", "refresh_token": "fixture"})})
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    monkeypatch.setattr(mcp_oauth_tokens, "build_mcp_oauth_token_store", lambda _: Mock())
+    hooks = {}
+    _install_discovery(monkeypatch, hooks=hooks)
+    for _ in range(2):
+        async with mcp_oauth_tokens.mcp_oauth_token_persistence(Mock()):
+            await cache_module.initialize_mcp_tools()
+            assert "reports" in cache_module._server_tool_cache
+    assert hooks["selected"] == [("reports",), ("reports",)]
+
+
+@pytest.mark.asyncio
 async def test_async_initialization_reads_config_off_loop(reconciler, monkeypatch, tmp_path):
     cfg = tmp_path / "extensions_config.json"
     _write_config(cfg, {"reports": _http()})

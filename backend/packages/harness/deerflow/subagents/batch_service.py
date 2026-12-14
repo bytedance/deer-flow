@@ -1056,6 +1056,7 @@ class SubagentBatchService:
     async def _execute_leased_item(self, item: dict[str, Any], lease: BatchItemLease) -> None:
         item_id = item["id"]
         execution_id: str | None = None
+        admission_started = admission_closed = False
         view_pin: ThreadSkillViewPin | None = None
         pin_heartbeat: asyncio.Future[None] | None = None
         result = None
@@ -1200,9 +1201,12 @@ class SubagentBatchService:
             loop = asyncio.get_running_loop()
 
             async def mark_running() -> bool:
-                nonlocal marked_running
-                if not lease.valid:
+                nonlocal marked_running, admission_started
+                if admission_closed or self._stop.is_set() or not lease.valid:
                     return False
+                # This callback and cancellation run on the owner loop. Once
+                # the SQL write starts it may commit even after cancellation.
+                admission_started = True
                 marked_running = await self._repository.mark_item_running(item_id, lease_owner=lease.owner, now=batch_item_time(self._repository))
                 return marked_running and lease.valid
 
@@ -1343,7 +1347,11 @@ class SubagentBatchService:
                 provider_unavailable=(result.status is not SubagentStatus.COMPLETED and _has_provider_unavailable_fallback(result)),
             )
         except asyncio.CancelledError:
-            if execution_id is None and lease.valid:
+            admission_closed = True
+            # stop() can cancel the native waiter before this task observes
+            # cancellation. Neither state proves that capacity was acquired.
+            waiting = result is not None and result.status in (SubagentStatus.PENDING, SubagentStatus.CANCELLED) and getattr(result, "started_at", None) is None
+            if lease.valid and (execution_id is None or (not admission_started and waiting)):
                 await self._release_unstarted_claims([(item_id, lease.owner)])
             # Do not finalize on process shutdown. The durable lease expires and
             # another worker reclaims the same stable item key.
