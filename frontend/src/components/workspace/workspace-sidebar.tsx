@@ -55,7 +55,11 @@ function WorkspaceSidebarContents({
       <SidebarHeader className="py-0">
         <WorkspaceHeader />
       </SidebarHeader>
-      <SidebarContent>
+      {/* Allow vertical scrolling when the collapsed icon rail overflows on
+          short viewports (e.g. landscape phones), while keeping horizontal
+          overflow clipped and hiding the scrollbar track so icons keep their
+          full width inside the narrow rail. */}
+      <SidebarContent className="group-data-[collapsible=icon]:overflow-auto group-data-[collapsible=icon]:overflow-x-hidden group-data-[collapsible=icon]:overscroll-y-contain group-data-[collapsible=icon]:[scrollbar-width:none] group-data-[collapsible=icon]:[&::-webkit-scrollbar]:hidden">
         <WorkspaceNavChatList initialNavLayout={initialNavLayout} />
         <PluginNavigation />
         <WorkspaceChannelsList />

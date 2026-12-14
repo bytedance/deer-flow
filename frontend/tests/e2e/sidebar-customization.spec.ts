@@ -809,4 +809,300 @@ test.describe("sidebar customization", () => {
     await expect(dialog).toBeVisible();
     await expect(dialog.getByText("Chats", { exact: true })).toBeVisible();
   });
+
+  test("applies another tab's layout change after cancelling a keyboard drag", async ({
+    page,
+    context,
+  }) => {
+    mockLangGraphAPI(page, { threads: [] });
+    await page.goto("/workspace/chats/new");
+    await expect(navButtons(page).first()).toContainText("Search");
+
+    const tabB = await context.newPage();
+    try {
+      mockLangGraphAPI(tabB, { threads: [] });
+      await tabB.goto("/workspace/chats/new");
+      await expect(navButtons(tabB).first()).toContainText("Search");
+
+      const dialogA = await openCustomizeDialog(page);
+      const dialogB = await openCustomizeDialog(tabB);
+
+      const announcement = (text: string) =>
+        page.locator('[aria-live], [role="status"]').filter({ hasText: text });
+      const searchGrip = dialogA.getByRole("button", {
+        name: "Reorder Search",
+      });
+      await searchGrip.focus();
+      await page.keyboard.press("Space");
+      await expect(announcement("Picked up Search.").first()).toBeAttached();
+      await page.evaluate(
+        () => new Promise((resolve) => setTimeout(resolve, 0)),
+      );
+      await page.keyboard.press("ArrowDown");
+      await expect(
+        announcement("Moved Search over Chats.").first(),
+      ).toBeAttached();
+
+      // Another tab updates the layout while Tab A's same-group drag is active.
+      await dialogB
+        .getByRole("button", { name: "Move Token usage to More" })
+        .click();
+      await expect(
+        dialogB.locator('[data-group="more"]').getByRole("listitem"),
+      ).toHaveText(["Token usage"]);
+      await expect.poll(() => navLabels(page)).not.toContain("Token usage");
+      // The dialog must hold Tab B's change while the drag is still active.
+      await expect(dialogA.locator('[data-group="more"]')).not.toContainText(
+        "Token usage",
+      );
+
+      // Cancelling the drag in Tab A must reconcile Tab B's pending layout
+      // immediately even though `dropTarget` was already null.
+      await page.keyboard.press("Escape");
+      await expect(
+        announcement("Dragging Search was cancelled.").first(),
+      ).toBeAttached();
+      await expect(customizeDialog(page)).toHaveCount(1);
+      await expect(
+        dialogA.locator('[data-group="more"]').getByRole("listitem"),
+      ).toHaveText(["Token usage"]);
+
+      // A follow-up edit in Tab A builds on Tab B's change instead of erasing it.
+      await dialogA.getByRole("button", { name: "Move Chats to More" }).click();
+      await expect(
+        dialogA.locator('[data-group="more"]').getByRole("listitem"),
+      ).toHaveText(["Token usage", "Chats"]);
+
+      await dialogA.getByRole("button", { name: "Close" }).click();
+      await expect(customizeDialog(page)).toHaveCount(0);
+      await page.reload();
+      await expect(navButtons(page).last()).toContainText("More");
+
+      await sidebar(page)
+        .getByRole("button", { name: "More", exact: true })
+        .click();
+      await expect(page.getByRole("menuitem").nth(0)).toContainText(
+        "Token usage",
+      );
+      await expect(page.getByRole("menuitem").nth(1)).toContainText("Chats");
+    } finally {
+      await tabB.close();
+    }
+  });
+
+  test("applies another tab's layout change after releasing a pointer drag outside the groups", async ({
+    page,
+    context,
+  }) => {
+    mockLangGraphAPI(page, { threads: [] });
+    await page.goto("/workspace/chats/new");
+    await expect(navButtons(page).first()).toContainText("Search");
+
+    const tabB = await context.newPage();
+    try {
+      mockLangGraphAPI(tabB, { threads: [] });
+      await tabB.goto("/workspace/chats/new");
+      await expect(navButtons(tabB).first()).toContainText("Search");
+
+      const dialogA = await openCustomizeDialog(page);
+      const dialogB = await openCustomizeDialog(tabB);
+
+      const announcement = (text: string) =>
+        page.locator('[aria-live], [role="status"]').filter({ hasText: text });
+      const handle = dialogA.getByRole("button", { name: "Reorder Search" });
+      const handleBox = await handle.boundingBox();
+      const dialogBox = await dialogA.boundingBox();
+      const moreBox = await dialogA
+        .locator('[data-group="more"]')
+        .boundingBox();
+      if (!handleBox || !dialogBox || !moreBox) {
+        throw new Error("drag source, dialog or More group is not visible");
+      }
+
+      await page.mouse.move(
+        handleBox.x + handleBox.width / 2,
+        handleBox.y + handleBox.height / 2,
+      );
+      await page.mouse.down();
+      await page.mouse.move(
+        handleBox.x + handleBox.width / 2 + 12,
+        handleBox.y + handleBox.height / 2 + 12,
+        { steps: 4 },
+      );
+      await expect(announcement("Picked up Search.").first()).toBeAttached();
+      // Move outside both groups so `over` and `dropTarget` are null on release.
+      await page.mouse.move(
+        dialogBox.x + dialogBox.width - 6,
+        moreBox.y + moreBox.height / 2,
+        { steps: 12 },
+      );
+
+      await dialogB
+        .getByRole("button", { name: "Move Token usage to More" })
+        .click();
+      await expect(
+        dialogB.locator('[data-group="more"]').getByRole("listitem"),
+      ).toHaveText(["Token usage"]);
+      await expect.poll(() => navLabels(page)).not.toContain("Token usage");
+      // Confirm the active pointer drag is holding Tab B's layout before the
+      // outside-group (`!over`) release reconciles it.
+      await expect(dialogA.locator('[data-group="more"]')).not.toContainText(
+        "Token usage",
+      );
+
+      await page.mouse.up();
+
+      await expect(
+        dialogA.locator('[data-group="more"]').getByRole("listitem"),
+      ).toHaveText(["Token usage"]);
+
+      await dialogA.getByRole("button", { name: "Move Chats to More" }).click();
+      await expect(
+        dialogA.locator('[data-group="more"]').getByRole("listitem"),
+      ).toHaveText(["Token usage", "Chats"]);
+
+      await dialogA.getByRole("button", { name: "Close" }).click();
+      await expect(customizeDialog(page)).toHaveCount(0);
+      await page.reload();
+      await expect(navButtons(page).last()).toContainText("More");
+
+      await sidebar(page)
+        .getByRole("button", { name: "More", exact: true })
+        .click();
+      await expect(page.getByRole("menuitem").nth(0)).toContainText(
+        "Token usage",
+      );
+      await expect(page.getByRole("menuitem").nth(1)).toContainText("Chats");
+    } finally {
+      await tabB.close();
+    }
+  });
+
+  test.describe("collapsed rail on short touch screens", () => {
+    test.use({ hasTouch: true });
+
+    test("scrolls the collapsed rail so More is visible and opens Customize menu", async ({
+      page,
+      context,
+      baseURL,
+    }) => {
+      await context.addCookies([
+        { name: "sidebar_state", value: "false", url: baseURL! },
+      ]);
+      await page.setViewportSize({ width: 740, height: 360 });
+      mockLangGraphAPI(page, { threads: [] });
+      await page.goto("/workspace/chats/new");
+
+      const rail = page.locator(
+        "[data-sidebar='sidebar'][data-collapsible='icon']:visible",
+      );
+      await expect(page.getByRole("textbox").first()).toBeVisible();
+      await expect(rail).toBeVisible();
+      const railContent = rail.locator("[data-sidebar='content']");
+      const moreButton = rail.getByRole("button", {
+        name: "More",
+        exact: true,
+      });
+      await expect(
+        rail.locator(
+          '[data-workspace-nav="true"] [data-sidebar="menu-button"]',
+        ),
+      ).toHaveCount(7);
+      await expect(moreButton).toBeAttached();
+
+      // At 740x360 with the default menu, the icon rail overflows vertically
+      // and must allow vertical scrolling without horizontal overflow.
+      const overflowState = await railContent.evaluate((el) => {
+        const style = getComputedStyle(el);
+        return {
+          overflowX: style.overflowX,
+          overflowY: style.overflowY,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+        };
+      });
+      expect(overflowState.overflowY).toBe("auto");
+      expect(overflowState.overflowX).toBe("hidden");
+      expect(overflowState.scrollHeight).toBeGreaterThan(
+        overflowState.clientHeight,
+      );
+
+      // Swipe upward on the collapsed rail to bring More into the visible clip.
+      const contentBox = await railContent.boundingBox();
+      if (!contentBox) throw new Error("collapsed rail content is not visible");
+      const cdp = await context.newCDPSession(page);
+      try {
+        const swipeX = contentBox.x + contentBox.width / 2;
+        const startY = contentBox.y + contentBox.height - 20;
+        const endY = contentBox.y + 40;
+        await cdp.send("Input.dispatchTouchEvent", {
+          type: "touchStart",
+          touchPoints: [{ x: swipeX, y: startY }],
+        });
+        for (let step = 1; step <= 8; step += 1) {
+          const y = startY + ((endY - startY) * step) / 8;
+          await cdp.send("Input.dispatchTouchEvent", {
+            type: "touchMove",
+            touchPoints: [{ x: swipeX, y }],
+          });
+        }
+        await cdp.send("Input.dispatchTouchEvent", {
+          type: "touchEnd",
+          touchPoints: [],
+        });
+      } finally {
+        await cdp.detach();
+      }
+
+      // Wait for the compositor scroll/fling to settle so More and its icon
+      // sit completely inside the visible rail clip, then verify hit-testing
+      // the icon center lands on More rather than the footer.
+      await expect
+        .poll(async () => {
+          const scrollTop = await railContent.evaluate((el) => el.scrollTop);
+          const moreBox = await moreButton.boundingBox();
+          const iconBox = await moreButton.locator("svg").boundingBox();
+          if (!moreBox || !iconBox || scrollTop <= 0) return false;
+          return (
+            moreBox.y >= contentBox.y - 1 &&
+            moreBox.y + moreBox.height <=
+              contentBox.y + contentBox.height + 1 &&
+            iconBox.y >= contentBox.y &&
+            iconBox.y + iconBox.height <= contentBox.y + contentBox.height &&
+            iconBox.x >= contentBox.x &&
+            iconBox.x + iconBox.width <= contentBox.x + contentBox.width
+          );
+        })
+        .toBe(true);
+
+      const iconBox = await moreButton.locator("svg").boundingBox();
+      if (!iconBox) {
+        throw new Error("More icon is not visible");
+      }
+
+      const hitsMore = await page.evaluate(
+        ({ x, y }) => {
+          const hit = document.elementFromPoint(x, y);
+          const button = hit?.closest("button");
+          return button?.textContent?.trim() === "More";
+        },
+        {
+          x: iconBox.x + iconBox.width / 2,
+          y: iconBox.y + iconBox.height / 2,
+        },
+      );
+      expect(hitsMore).toBe(true);
+
+      await moreButton.tap();
+      const customizeItem = page.getByRole("menuitem", {
+        name: "Customize menu",
+      });
+      await expect(customizeItem).toBeVisible();
+      await customizeItem.tap();
+
+      const dialog = customizeDialog(page);
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByText("Chats", { exact: true })).toBeVisible();
+    });
+  });
 });

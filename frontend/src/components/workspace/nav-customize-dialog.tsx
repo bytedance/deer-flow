@@ -626,6 +626,21 @@ function CustomizeDialogBody({
     applyDropTarget(null);
   };
 
+  const applyPendingBase = (): boolean => {
+    const pending = reconcileCommittedOrder({
+      committed: { key: lastBaseKeyRef.current, ...listsRef.current },
+      saved: latestBaseRef.current,
+      holding: false,
+    });
+    if (!pending.applied) return false;
+    lastBaseKeyRef.current = pending.state.key;
+    applyLists({
+      primary: pending.state.primary,
+      more: pending.state.more,
+    });
+    return true;
+  };
+
   const handleDragStart = ({ active }: DragStartEvent) => {
     const activeId = String(active.id);
     const current = listsRef.current;
@@ -677,6 +692,10 @@ function CustomizeDialogBody({
 
   const handleDragCancel = () => {
     clearDrag();
+    // For a same-group drag `dropTarget` is already null, so clearing it can
+    // skip the render whose effect would reconcile a layout change that landed
+    // mid-drag. Apply any pending base explicitly.
+    applyPendingBase();
   };
 
   const handleDragEnd = ({ over, collisions }: DragEndEvent) => {
@@ -684,24 +703,15 @@ function CustomizeDialogBody({
     const target = dropTargetRef.current;
     const current = listsRef.current;
     clearDrag();
-    if (!start || !over) return;
-
-    const pending = reconcileCommittedOrder({
-      committed: { key: lastBaseKeyRef.current, ...current },
-      saved: latestBaseRef.current,
-      holding: false,
-    });
-    if (pending.applied) {
+    // Run before the `!over` exit too: releasing outside both groups leaves
+    // `dropTarget` null as well, so the effect may not run to reconcile.
+    if (applyPendingBase()) {
       // The saved layout changed while the drag was active (another tab or a
       // gate change). Apply it and drop this move instead of writing the
       // pre-drag order over it.
-      lastBaseKeyRef.current = pending.state.key;
-      applyLists({
-        primary: pending.state.primary,
-        more: pending.state.more,
-      });
       return;
     }
+    if (!start || !over) return;
 
     if (target) {
       // The indicator showed this slot, so this is exactly the order to save.
