@@ -421,6 +421,7 @@ export interface Translations {
       observe: string;
       click: string;
       type: string;
+      typeSecret: string;
       key: (key: string) => string;
       keyGeneric: string;
       scroll: string;

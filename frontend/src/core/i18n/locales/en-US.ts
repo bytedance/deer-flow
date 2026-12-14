@@ -496,6 +496,7 @@ export const enUS: Translations = {
       observe: "Look at the desktop",
       click: "Click on the desktop",
       type: "Type on the desktop",
+      typeSecret: "Type a stored secret on the desktop",
       key: (key: string) => `Press ${key} on the desktop`,
       keyGeneric: "Press a key on the desktop",
       scroll: "Scroll on the desktop",

@@ -470,6 +470,7 @@ export const zhCN: Translations = {
       observe: "查看桌面",
       click: "在桌面上点击",
       type: "在桌面上输入文字",
+      typeSecret: "在桌面上输入已保存的密钥",
       key: (key: string) => `在桌面上按下 ${key}`,
       keyGeneric: "在桌面上按键",
       scroll: "在桌面上滚动",

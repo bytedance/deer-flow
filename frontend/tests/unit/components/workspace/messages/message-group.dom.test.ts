@@ -125,6 +125,18 @@ describe("MessageGroup computer steps", () => {
     ).toBeNull();
   });
 
+  it("labels a stored-secret typing step on its own", () => {
+    render(
+      computerGroup("computer_type_secret", {
+        snapshot_id: "snap-1",
+        secret_ref: "SECRET_REF_SENTINEL",
+      }),
+    );
+    expect(screen.getByText(enUS.computerUse.tools.typeSecret)).toBeTruthy();
+    expect(screen.queryByText(enUS.computerUse.tools.generic)).toBeNull();
+    expect(screen.queryByText(/SECRET_REF_SENTINEL/)).toBeNull();
+  });
+
   it("names the pressed key and labels unknown desktop tools generically", () => {
     render(computerGroup("computer_key", { snapshot_id: "s", key: "return" }));
     expect(screen.getByText(enUS.computerUse.tools.key("return"))).toBeTruthy();

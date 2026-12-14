@@ -777,6 +777,10 @@ function computerToolLabel(
     case "computer_type":
       // The typed text stays in the details view, not in the step label.
       return copy.type;
+    case "computer_type_secret":
+      // The consent-gated secret step gets its own label; only the reference
+      // name is in its arguments, and it stays in the details view.
+      return copy.typeSecret;
     case "computer_key": {
       const key = stringArg(args, "key");
       return key ? copy.key(key) : copy.keyGeneric;
