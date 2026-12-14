@@ -41,6 +41,10 @@ If a chat cannot reconnect to a running task's live output, it keeps checking
 the task's status. When the task ends, the chat stops showing it as running and
 loads its final messages without a page reload.
 
+When follow-up suggestions are enabled, they can appear after a successful
+reply even if the settings finish loading later. Stopped or failed replies
+do not trigger suggestions. Switching chats discards pending suggestions.
+
 Fill in selected template fields before sending, appending a follow-up, or
 using **Send update**. You can send bracketed text you type yourself, including
 a replacement of an entire field with the same spelling. An edit that covers
