@@ -809,12 +809,16 @@ This section accumulates work toward the **2.3.0** milestone
   call that issued it, marks an unanswered call as interrupted, and leaves out
   results whose call is not in the slice. When a provider reuses an id, a result
   whose name selects exactly one earlier call is paired first and the remaining
-  results of a complete group fall back to storage order, so an unnamed sibling
-  cannot displace an unambiguous match and a later turn cannot change an earlier
-  pair. A partition left with only orphan results compacts without a model call;
-  every producer spelling of an absent call id is treated as the same blank id;
-  and a call in `invalid_tool_calls` is labeled in the summary with its name and
-  id while its malformed arguments stay out. A stored result that arrives after a later turn no longer
+  results of a complete group fall back to storage order when their count matches
+  the declarations before the last unresolved result, so an unnamed sibling cannot
+  displace an unambiguous match and an interrupted later turn cannot reopen an
+  earlier pair. A partition left with only orphan results compacts without a model
+  call; every producer spelling of an absent call id is treated as the same blank
+  id; and a call in `invalid_tool_calls` is labeled in the summary with its name and
+  id while its malformed arguments and parser payload stay out, though the request
+  path keeps the fuller diagnostic. Legacy calls stored only in
+  `additional_kwargs["tool_calls"]` are projected into the summary so their results
+  have a visible issuer. A stored result that arrives after a later turn no longer
   falls on the other side of the compaction cutoff from the call it answers,
   including when that id is reused, so the summary does not mark a completed
   call interrupted while its output waits in the retained tail. State and checkpoints still keep the raw messages; the repair

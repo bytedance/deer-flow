@@ -195,11 +195,13 @@ def _normalize_tool_arguments(arguments: object) -> str:
     return arguments if _parse_json_object(arguments) is not None else "{}"
 
 
-def _synthetic_tool_message_content(tool_call: dict) -> str:
+def _synthetic_tool_message_content(tool_call: dict, *, include_invalid_tool_details: bool = True) -> str:
     """Return the model-facing explanation for a call that has no stored result."""
     if tool_call.get("invalid_tool_name"):
         return f"[{_EMPTY_TOOL_NAME_ERROR} Use one of the available tool names when retrying.]"
     if tool_call.get("invalid"):
+        if not include_invalid_tool_details:
+            return "[Tool call could not be executed because its arguments were invalid.]"
         name = tool_call.get("name")
         error = tool_call.get("error")
         error_text = error[:_MAX_RECOVERY_ERROR_DETAIL_LEN] if isinstance(error, str) and error else ""
@@ -536,8 +538,14 @@ def _assign_result_owners(
             pending.append(position)
 
     remaining_declarations = [declaration for declaration_position, declaration in enumerate(declarations) if declaration_position not in claimed]
-    if pending and len(pending) == len(remaining_declarations):
-        fifo = list(zip(remaining_declarations, pending, strict=True))
+    # Only declarations before the last unresolved result can own one of them.
+    # A later declaration must not make an earlier completed group look short;
+    # otherwise two finished calls followed by an interrupted third call fall
+    # through to the latest-owner rule and both outputs move onto the second call.
+    last_pending_result = max(results[position][0] for position in pending) if pending else None
+    eligible_declarations = [declaration for declaration in remaining_declarations if last_pending_result is not None and declaration[0] < last_pending_result]
+    if pending and len(pending) == len(eligible_declarations):
+        fifo = list(zip(eligible_declarations, pending, strict=True))
         if all(declaration_index < results[position][0] and _names_can_pair(call_name, results[position][1].name) for (declaration_index, call_name), position in fifo):
             for (declaration_index, _), position in fifo:
                 owners[position] = declaration_index
@@ -582,7 +590,7 @@ def tool_call_result_spans(messages: list) -> list[tuple[int, int]]:
     return spans
 
 
-def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True) -> tuple[list, int, int]:
+def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True, include_invalid_tool_details: bool = True) -> tuple[list, int, int]:
     """Return messages repaired into one request-shaped AI/tool transcript.
 
     Results are emitted directly after the AIMessage that issued their call, in
@@ -692,7 +700,7 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True) -> 
             else:
                 patched.append(
                     ToolMessage(
-                        content=_synthetic_tool_message_content(tc),
+                        content=_synthetic_tool_message_content(tc, include_invalid_tool_details=include_invalid_tool_details),
                         tool_call_id=tc_id,
                         name=tc.get("name", "unknown"),
                         status="error",

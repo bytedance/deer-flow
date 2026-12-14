@@ -31,7 +31,7 @@ from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.model_length_termination_detectors import OllamaLengthDetector, default_detectors
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.middlewares.todo_middleware import TODO_REMINDER_MESSAGE_NAME
-from deerflow.agents.middlewares.tool_call_pairing import pair_tool_call_history, tool_call_result_spans
+from deerflow.agents.middlewares.tool_call_pairing import message_tool_calls, pair_tool_call_history, tool_call_result_spans
 from deerflow.config.app_config import get_app_config
 from deerflow.config.summarization_config import DEFAULT_KEEP
 from deerflow.config.task_continuity_config import TaskContinuityConfig
@@ -111,15 +111,15 @@ def _invalid_tool_call_label(tool_call: dict) -> str:
 def _summary_message(message: AnyMessage) -> AnyMessage:
     """Use request-local text blocks; keep checkpoint content and call metadata."""
     content = message.content
-    changed = False
+    update: dict = {}
     if isinstance(content, list):
         content = []
         for block in message.content:
             text = _document_summary_text(block)
             content.append({"type": "text", "text": text} if text is not None else block)
-            changed = changed or text is not None
+        update["content"] = content
 
-    invalid_calls = getattr(message, "invalid_tool_calls", None)
+    invalid_calls = getattr(message, "invalid_tool_calls", None) or []
     if getattr(message, "type", None) == "ai" and invalid_calls:
         labels = "\n".join(_invalid_tool_call_label(tool_call) for tool_call in invalid_calls if isinstance(tool_call, dict))
         if labels:
@@ -127,9 +127,17 @@ def _summary_message(message: AnyMessage) -> AnyMessage:
                 content = [*content, {"type": "text", "text": labels}]
             else:
                 content = f"{content}\n{labels}" if content else labels
-            changed = True
+            update["content"] = content
 
-    return message.model_copy(update={"content": content}) if changed else message
+    # Older providers can leave the only call representation in
+    # additional_kwargs. get_buffer_string reads structured tool_calls, so the
+    # summary projection carries the normalized fallback without mutating state.
+    if getattr(message, "type", None) == "ai" and not (getattr(message, "tool_calls", None) or []) and not invalid_calls:
+        legacy_calls = message_tool_calls(message)
+        if legacy_calls:
+            update["tool_calls"] = legacy_calls
+
+    return message.model_copy(update=update) if update else message
 
 
 class _ReusedSummary(str):
@@ -429,7 +437,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         # a provider reuses ids across turns, the result stays with the turn that
         # produced it; the request path's FIFO repair would move it to the
         # earlier call and describe a file read that never happened.
-        paired, _, _ = pair_tool_call_history(messages, cross_turn_reuse=False)
+        paired, _, _ = pair_tool_call_history(messages, cross_turn_reuse=False, include_invalid_tool_details=False)
         # Redact the complete source before splitting: an identifier spanning a
         # chunk boundary must not bypass PII screening. Input remains plain text,
         # so the chat-message human-anchor filter is neither needed nor safe.
