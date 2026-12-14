@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -60,16 +60,19 @@ class RunOwnedSaver(BaseCheckpointSaver):
 
         source = self._postgres
         connection_source = source.conn
+        pooled = isinstance(connection_source, AsyncConnectionPool)
 
         @asynccontextmanager
         async def connection():
-            if isinstance(connection_source, AsyncConnectionPool):
+            if pooled:
                 async with drained_async_context(connection_source.connection()) as conn:
                     yield conn
             else:
                 yield connection_source
 
-        async with source.lock, connection() as conn, drained_async_context(conn.transaction()):
+        connection_lock = nullcontext() if pooled else source.lock
+        async with connection_lock, connection() as conn, drained_async_context(conn.transaction()):
+            await conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             await conn.execute("SELECT run_id FROM runs WHERE run_id = %s FOR UPDATE", (self._record.run_id,))
             cursor = await conn.execute(
                 """
@@ -97,7 +100,7 @@ class RunOwnedSaver(BaseCheckpointSaver):
             )
             if await cursor.fetchone() is None:
                 raise CheckpointOwnershipLostError("Run lost checkpoint write ownership")
-            yield AsyncPostgresSaver(conn=conn, serde=source.serde)
+            yield AsyncPostgresSaver(conn=conn, pipe=None if pooled else source.pipe, serde=source.serde)
 
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         return self._inner.get_tuple(config)

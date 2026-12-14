@@ -1334,12 +1334,22 @@ async def run_agent(
                     run_id,
                     pre_run_checkpoint_id,
                 )
-            except Exception:
-                logger.warning(
-                    "Run %s cancellation rollback failed",
-                    run_id,
-                    exc_info=True,
-                )
+            except Exception as exc:
+                from deerflow.runtime.checkpointer.run_owned_saver import CheckpointOwnershipLostError
+
+                if isinstance(exc, CheckpointOwnershipLostError):
+                    await run_manager._mark_ownership_lost(
+                        record,
+                        reason="Checkpoint write lost its active run lease.",
+                        require_active=False,
+                    )
+                    logger.warning("Run %s rollback lost checkpoint ownership: %s", run_id, exc)
+                else:
+                    logger.warning(
+                        "Run %s cancellation rollback failed",
+                        run_id,
+                        exc_info=True,
+                    )
         else:
             from deerflow.persistence.coordination.workers import WORKER_SHUTDOWN
 
@@ -1759,7 +1769,7 @@ async def run_agent(
                 # snapshot belongs to its original writer, never this run.
                 scheduled_goal = None
                 record.scheduled_goal_cleanup_pending = False
-                if event_store is None:
+                if not stage_terminal:
                     terminal_status_kwargs.pop("persist", None)
                 raise
 
@@ -2220,6 +2230,22 @@ async def run_agent(
         await _finish_cancellation(record.abort_action)
 
     except Exception as exc:
+        from deerflow.runtime.checkpointer.run_owned_saver import CheckpointOwnershipLostError
+
+        if isinstance(exc, CheckpointOwnershipLostError):
+            await run_manager._mark_ownership_lost(
+                record,
+                reason="Checkpoint write lost its active run lease.",
+                require_active=False,
+            )
+            logger.warning("Run %s lost checkpoint ownership: %s", run_id, exc)
+            try:
+                from deerflow.sandbox.lease import cancel_sandbox_execution_lease_async
+
+                await cancel_sandbox_execution_lease_async(runtime_ctx)
+            except Exception:
+                logger.warning("Failed to stop commands after checkpoint ownership loss", exc_info=True)
+            return
         stop_reason = runtime_ctx.get("stop_reason") if evidence_execution_started and runtime_ctx is not None else None
         hard_stop_reason = stop_reason if stop_reason in GOAL_RUN_HARD_STOP_REASONS else None
         try:

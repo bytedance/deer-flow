@@ -571,3 +571,124 @@ async def test_interrupted_checkpoint_write_requires_rollback_authority(saver, l
     after = await saver.checkpointer.aget_tuple(config)
     assert after is not None
     assert after.checkpoint["id"] == before.checkpoint["id"]
+
+
+@pytest.mark.anyio
+async def test_postgres_checkpoint_ownership_loss_fences_finalization(saver) -> None:
+    if saver.schema is None:
+        pytest.skip("This test needs PostgreSQL")
+    from deerflow.runtime.events.store.memory import MemoryRunEventStore
+
+    manager = RunManager(
+        store=saver.store,
+        worker_id="fenced-finalization-owner",
+        run_ownership_config=RunOwnershipConfig(lease_seconds=30, grace_seconds=1, heartbeat_enabled=True),
+    )
+    run = await manager.create_or_reject("checkpoint-fence-finalize-" + uuid4().hex, user_id="alice")
+    event_store = MemoryRunEventStore()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocked(state: _State) -> _State:
+        entered.set()
+        await release.wait()
+        return {"value": "stale"}
+
+    bridge = SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock())
+    run.task = asyncio.create_task(
+        run_agent(
+            bridge,
+            manager,
+            run,
+            ctx=RunContext(checkpointer=saver.checkpointer, event_store=event_store),
+            agent_factory=lambda **kwargs: _graph(saver.checkpointer, blocked),
+            graph_input={"value": "start"},
+            config={"configurable": {"thread_id": run.thread_id}},
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        async with saver.session_factory() as session:
+            await session.execute(update(RunRow).where(RunRow.run_id == run.run_id).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=40)))
+            await session.commit()
+        assert not run.ownership_lost
+        release.set()
+        await asyncio.wait_for(asyncio.shield(run.task), 5)
+        assert run.ownership_lost
+        assert run.error == "Checkpoint write lost its active run lease."
+        bridge.publish_end.assert_not_awaited()
+        events = await event_store.list_events(run.thread_id, run_id=run.run_id, user_id="alice")
+        assert not any(event.get("event_type") == "run.delivery" for event in events)
+        assert (await saver.store.get(run.run_id, user_id="alice"))["status"] == "running"
+    finally:
+        release.set()
+        if not run.task.done():
+            run.task.cancel()
+        await asyncio.gather(run.task, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_pooled_checkpoint_lock_wait_does_not_block_other_thread(saver) -> None:
+    if saver.kind != "postgres-pool":
+        pytest.skip("This test needs a PostgreSQL connection pool")
+    checkpointer = saver.checkpointer
+    manager = RunManager(
+        store=saver.store,
+        worker_id="pooled-lock-owner",
+        run_ownership_config=RunOwnershipConfig(lease_seconds=30, grace_seconds=1, heartbeat_enabled=True),
+    )
+    run_a = await manager.create_or_reject("checkpoint-pool-a-" + uuid4().hex, user_id="alice")
+    run_b = await manager.create_or_reject("checkpoint-pool-b-" + uuid4().hex, user_id="alice")
+    await manager.set_status(run_a.run_id, RunStatus.running)
+    await manager.set_status(run_b.run_id, RunStatus.running)
+    config_a = {"configurable": {"thread_id": run_a.thread_id}}
+    config_b = {"configurable": {"thread_id": run_b.thread_id}}
+
+    async def node(state: _State) -> _State:
+        return state
+
+    graph = _graph(checkpointer, node)
+    await graph.ainvoke({"value": "a0"}, config=config_a)
+    await graph.ainvoke({"value": "b0"}, config=config_b)
+    before_a = await checkpointer.aget_tuple(config_a)
+    before_b = await checkpointer.aget_tuple(config_b)
+    assert before_a is not None and before_b is not None
+    next_a = dict(before_a.checkpoint, id=str(uuid4()))
+    next_b = dict(before_b.checkpoint, id=str(uuid4()))
+
+    writer_a = None
+    async with saver.session_factory() as session:
+        async with session.begin():
+            holder_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            await session.execute(text("SELECT run_id FROM runs WHERE run_id = :run_id FOR UPDATE"), {"run_id": run_a.run_id})
+            try:
+                writer_a = asyncio.create_task(RunOwnedSaver(checkpointer, manager, run_a).aput(before_a.config, next_a, before_a.metadata, {}))
+
+                async def writer_a_blocked() -> None:
+                    while True:
+                        async with saver.session_factory() as observer:
+                            blocked = await observer.scalar(
+                                text("SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND array_position(pg_blocking_pids(pid), :holder_pid) IS NOT NULL LIMIT 1"),
+                                {"holder_pid": holder_pid},
+                            )
+                        if blocked:
+                            return
+                        await asyncio.sleep(0.01)
+
+                await asyncio.wait_for(writer_a_blocked(), 5)
+                # Another thread's read and pooled RunOwnedSaver write proceed without
+                # waiting for thread A's row lock.
+                read_b = await asyncio.wait_for(checkpointer.aget_tuple(config_b), 2)
+                assert read_b is not None
+                await asyncio.wait_for(RunOwnedSaver(checkpointer, manager, run_b).aput(before_b.config, next_b, before_b.metadata, {}), 2)
+            except BaseException:
+                if writer_a is not None:
+                    writer_a.cancel()
+                    await asyncio.gather(writer_a, return_exceptions=True)
+                raise
+    assert writer_a is not None
+    await asyncio.wait_for(writer_a, 5)
+    after_a = await checkpointer.aget_tuple({"configurable": {"thread_id": run_a.thread_id, "checkpoint_ns": "", "checkpoint_id": next_a["id"]}})
+    after_b = await checkpointer.aget_tuple({"configurable": {"thread_id": run_b.thread_id, "checkpoint_ns": "", "checkpoint_id": next_b["id"]}})
+    assert after_a is not None and after_a.checkpoint["id"] == next_a["id"]
+    assert after_b is not None and after_b.checkpoint["id"] == next_b["id"]
