@@ -68,6 +68,10 @@ window there.
 
 ## Structured tool results
 
+When detecting structured output, the preview parser ignores one leading
+UTF-8 byte order mark. The saved file, character count and raw sample retain
+the original content.
+
 `type=json` payloads count toward the configured text budget, including results
 that also carry media or other non-text blocks. Externalization saves the full
 text/JSON rendering and replaces that portion with a synopsis; other blocks stay
