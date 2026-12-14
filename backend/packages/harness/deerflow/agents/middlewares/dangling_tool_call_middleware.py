@@ -22,6 +22,7 @@ import json
 import logging
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import override
 
 from langchain.agents import AgentState
@@ -199,6 +200,17 @@ def _normalize_tool_arguments(arguments: object) -> str:
         except (TypeError, ValueError, RecursionError):
             return "{}"
     return arguments if _parse_json_object(arguments) is not None else "{}"
+
+
+@dataclass
+class _IssuedCall:
+    """One tool call while results are assigned: where it was issued and the tool it names."""
+
+    index: int
+    position: int
+    # None when the call named no usable tool, until it accepts a named result.
+    name: str | None
+    answered: bool = False
 
 
 class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
@@ -477,55 +489,79 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         return name.strip() if _valid_tool_name(name) else None
 
     @staticmethod
-    def _names_can_pair(call_name: str | None, result_name: str | None) -> bool:
-        """Whether a result can answer a call: a missing name on either side cannot contradict."""
-        return call_name is None or result_name is None or call_name == result_name
+    def _assign_reused_id_results(calls: list[_IssuedCall], stored: list[tuple[int, str | None]]) -> list[tuple[int, _IssuedCall]]:
+        """Return (result index, call) pairs for the calls and stored results that share one id.
 
-    @staticmethod
-    def _claim_call(
-        pending: list[tuple[int, int, str | None]],
-        latest_issuer: tuple[int, set[str | None]],
-        result_name: str | None,
-    ) -> tuple[int, int, str | None] | None:
-        """Remove and return the unanswered call a result answers, or None.
-
-        The latest turn that issued the id is preferred. The result's tool name
-        moves it to an earlier turn's unanswered call only when no call the latest
-        turn gave that id has the name and an earlier call does: different tools
-        that reuse one id can deliver their results out of order. Among earlier
-        calls the most recent wins. A name the latest turn used keeps the result
-        there, so a duplicate result never answers an earlier call.
+        A result answers a call issued before it. A result that names its tool
+        goes to the most recent turn that issued the id under that name; when that
+        turn's calls with the name are all answered, it is a duplicate and answers
+        nothing, so it can never fill an interrupted call from an earlier turn. A
+        call that named no tool takes the name of the result it accepts, so a
+        duplicate of that result is recognized too. A named result that no earlier
+        call can own answers the most recent earlier call that named no tool, and
+        otherwise waits for the first later call with its name, or one that named
+        no tool. Named results are placed first, so a result without a name cannot
+        take a slot a named one needs; each then fills the most recent turn that
+        still has an unanswered call. Calls of one turn are answered in the order
+        they were issued.
         """
-        latest_index, latest_names = latest_issuer
-        latest = [call for call in pending if call[0] == latest_index]
-        chosen = None
-        if result_name is not None:
-            chosen = next((call for call in latest if call[2] == result_name), None)
-            if chosen is None and result_name not in latest_names:
-                chosen = next((call for call in reversed(pending) if call[0] != latest_index and call[2] == result_name), None)
-        if chosen is None and latest:
-            chosen = latest[0]
-        if chosen is not None:
-            pending.remove(chosen)
-        return chosen
+        owners: list[tuple[int, _IssuedCall]] = []
+
+        def claim(result_index: int, call: _IssuedCall, result_name: str | None) -> None:
+            call.answered = True
+            if call.name is None:
+                call.name = result_name
+            owners.append((result_index, call))
+
+        def first_in_latest_turn(candidates: list[_IssuedCall]) -> _IssuedCall | None:
+            if not candidates:
+                return None
+            turn = max(call.index for call in candidates)
+            return next(call for call in candidates if call.index == turn)
+
+        waiting: list[tuple[int, str]] = []
+        for result_index, result_name in stored:
+            if result_name is None:
+                continue
+            earlier = [call for call in calls if call.index < result_index]
+            named = [call for call in earlier if call.name == result_name]
+            if named:
+                turn = max(call.index for call in named)
+                call = next((call for call in named if call.index == turn and not call.answered), None)
+                if call is not None:
+                    claim(result_index, call, result_name)
+                continue  # Otherwise a duplicate of that turn's answered call.
+            call = first_in_latest_turn([call for call in earlier if call.name is None and not call.answered])
+            if call is not None:
+                claim(result_index, call, result_name)
+            else:
+                waiting.append((result_index, result_name))
+
+        for result_index, result_name in waiting:
+            later = [call for call in calls if call.index > result_index and not call.answered]
+            call = next((call for call in later if call.name == result_name), None) or next((call for call in later if call.name is None), None)
+            if call is not None:
+                claim(result_index, call, result_name)
+
+        for result_index, result_name in stored:
+            if result_name is not None:
+                continue
+            call = first_in_latest_turn([call for call in calls if call.index < result_index and not call.answered])
+            if call is None:
+                call = next((call for call in calls if call.index > result_index and not call.answered), None)
+            if call is not None:
+                claim(result_index, call, None)
+        return owners
 
     def _pair_tool_results(self, messages: list) -> tuple[dict[tuple[int, int], ToolMessage], set[int]]:
         """Map each tool call, as (message index, call position), to the result that answers it.
 
         A tool-call id is unique only within one response: some providers number
-        every response's calls from ``call_0``. So a result answers the most recent
-        preceding AIMessage that issued its id. An interrupted call whose id a later
-        turn reused stays unanswered instead of taking that turn's result, and a
-        result that the latest call with its id already received is not handed to an
-        earlier one.
-
-        Tool names break the remaining ties, because different tools that reuse one
-        id can deliver their results out of order. A result whose name matches no
-        call of the latest turn but matches an earlier unanswered call answers that
-        call. A result whose name conflicts with every call the latest turn gave its
-        id, after that turn was answered, waits for a later call, like a result
-        stored before any call with its id. Such a result answers the first later
-        call whose name it does not contradict. Without names, the latest turn wins.
+        every response's calls from ``call_0``. So results are assigned per id,
+        preferring the most recent turn that issued it, and tool names decide
+        between turns when different tools reuse the id (see
+        ``_assign_reused_id_results``). An interrupted call whose id a later turn
+        reused stays unanswered instead of taking that turn's result.
 
         Ownership is tracked per id, so a result delayed past a later turn that did
         not reuse its id still answers its own call. ``pair_tool_call_results``
@@ -535,48 +571,23 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
 
         Returns the pairs and the indexes of the results they use.
         """
-        results: dict[tuple[int, int], ToolMessage] = {}
-        paired: set[int] = set()
-        # Every unanswered call per id, in document order: (message index, call
-        # position, tool name or None when the call named no usable tool).
-        pending: dict[object, list[tuple[int, int, str | None]]] = defaultdict(list)
-        # The most recent AIMessage that issued each id, and the names it gave the id.
-        latest_issuer: dict[object, tuple[int, set[str | None]]] = {}
-        # Results waiting for a later call with their id.
-        waiting: dict[object, list[int]] = defaultdict(list)
-
+        calls_by_id: dict[object, list[_IssuedCall]] = defaultdict(list)
+        stored_by_id: dict[object, list[tuple[int, str | None]]] = defaultdict(list)
         for index, msg in enumerate(messages):
             if getattr(msg, "type", None) == "ai":
-                names_by_id: dict[object, set[str | None]] = defaultdict(set)
                 for position, tc in enumerate(self._message_tool_calls(msg)):
                     tc_id = tc.get("id")
-                    if not tc_id:
-                        continue
-                    call_name = None if tc.get("invalid_tool_name") else tc.get("name")
-                    names_by_id[tc_id].add(call_name)
-                    queue = waiting.get(tc_id) or []
-                    early = next((result_index for result_index in queue if self._names_can_pair(call_name, self._result_tool_name(messages[result_index]))), None)
-                    if early is not None:
-                        queue.remove(early)
-                        results[(index, position)] = messages[early]
-                        paired.add(early)
-                    else:
-                        pending[tc_id].append((index, position, call_name))
-                for tc_id, names in names_by_id.items():
-                    latest_issuer[tc_id] = (index, names)
+                    if tc_id:
+                        calls_by_id[tc_id].append(_IssuedCall(index, position, None if tc.get("invalid_tool_name") else tc.get("name")))
             elif isinstance(msg, ToolMessage):
-                issuer = latest_issuer.get(msg.tool_call_id)
-                if issuer is None:
-                    waiting[msg.tool_call_id].append(index)
-                    continue
-                result_name = self._result_tool_name(msg)
-                call = self._claim_call(pending[msg.tool_call_id], issuer, result_name)
-                if call is not None:
-                    results[(call[0], call[1])] = msg
-                    paired.add(index)
-                elif result_name is not None and not any(self._names_can_pair(name, result_name) for name in issuer[1]):
-                    # Not a duplicate of the answered latest call: a later call can own it.
-                    waiting[msg.tool_call_id].append(index)
+                stored_by_id[msg.tool_call_id].append((index, self._result_tool_name(msg)))
+
+        results: dict[tuple[int, int], ToolMessage] = {}
+        paired: set[int] = set()
+        for call_id, stored in stored_by_id.items():
+            for result_index, call in self._assign_reused_id_results(calls_by_id.get(call_id, []), stored):
+                results[(call.index, call.position)] = messages[result_index]
+                paired.add(result_index)
         return results, paired
 
     def _build_patched_messages(self, messages: list) -> list | None:
