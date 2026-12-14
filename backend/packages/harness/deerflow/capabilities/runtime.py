@@ -59,6 +59,7 @@ def filter_mcp_plugins(tools: list[Any], selected: list[str] | None, config: Ext
 class McpCatalog:
     deployment: ExtensionsConfig = field(repr=False)
     deployment_source: tuple[Path | None, ConfigSignature | None] | None = field(repr=False)
+    deployment_env: tuple[tuple[str, str | None], ...] = field(repr=False)
     personal: ExtensionsConfig = field(repr=False)
     personal_revision: "PersonalMcpConfigRevision | None" = field(repr=False)
     personal_available: bool
@@ -78,6 +79,7 @@ class McpCatalog:
         # Config values may expand $ENV, but installation identity matches the
         # literal Capability Center reference. Derive both from the same read.
         deployment_source = None
+        env: dict[str, str | None] = {}
         deployment_available = personal_available = True
         try:
             path = ExtensionsConfig.resolve_config_path()
@@ -90,7 +92,7 @@ class McpCatalog:
                 raw = json.loads(data.decode("utf-8-sig"))
                 if not isinstance(raw, dict):
                     raise ValueError("Extensions configuration must be a JSON object")
-            deployment = validate_raw_extensions_config(raw)
+            deployment = validate_raw_extensions_config(raw, resolved_env=env)
         except (OSError, ValueError):
             if not allow_unavailable_deployment:
                 raise
@@ -130,6 +132,7 @@ class McpCatalog:
         return cls(
             deployment,
             deployment_source,
+            tuple(env.items()),
             personal,
             personal_revision,
             personal_available,

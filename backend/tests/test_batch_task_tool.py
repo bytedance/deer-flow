@@ -1734,7 +1734,7 @@ async def test_batch_snapshot_preserves_two_explicit_catalogs_for_one_id(tmp_pat
         await service.submit(replace(request, submission_key="plain", execution_spec={"mcp_plugins": selection}))
         (plain,) = await batch_repository.claim_items(now=datetime.now(UTC), lease_owner="worker", lease_seconds=60, limit=1)
         restored, legacy = _restore_batch_mcp_scope(plain["batch"]["execution_spec"])
-        assert restored == selection and legacy
+        assert restored is not None and restored == selection and legacy
         assert resolve_batch_mcp_selection(restored, "user-1", None, legacy_ids=legacy) == []
 
         coordinator = _freeze_batch_mcp_scope({"mcp_plugins": [], "mcp_explicit_selection": True, "allowed_subagents": ["inner"], "lead_mcp_plugins": ["lead-only"]}, "user-1")

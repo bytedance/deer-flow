@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import os
 import threading
 
 from langchain_core.tools import ToolException
@@ -141,12 +142,34 @@ def get_selected_mcp_tools(
         if catalog.personal_revision is not None and not catalog.personal_revision.is_current():
             raise McpDiscoveryChanged("Personal MCP catalog changed during discovery")
 
+    def verify_deployment_discovery() -> None:
+        # discover_selected_servers has just verified the deployment path
+        # and content digest. Check the other inputs to ID resolution here.
+        # Keep the full comparison before publishing the assembled tools.
+        if catalog.deployment_source is None or not catalog.personal_available:
+            verify_catalog()
+            return
+        if any(os.getenv(key) != value for key, value in catalog.deployment_env):
+            raise McpDiscoveryChanged("Deployment MCP environment changed during discovery")
+        if owner is not None and catalog.personal_revision is not None:
+            from deerflow.mcp.user_config import load_user_mcp_catalog, user_mcp_config_path
+
+            revision = catalog.personal_revision
+            if revision.path != user_mcp_config_path(owner) or not revision.is_current():
+                raise McpDiscoveryChanged("Personal MCP catalog changed during discovery")
+            if revision.signature is not None:
+                # An in-place edit can preserve file metadata. Personal
+                # runtime names include the owner, name and raw definition.
+                current, _, current_revision = load_user_mcp_catalog(owner)
+                if current_revision != revision or tuple(current.mcp_servers) != tuple(catalog.personal.mcp_servers):
+                    raise McpDiscoveryChanged("Personal MCP catalog changed during discovery")
+
     groups, generation = discover_selected_servers(
         catalog.deployment,
         names,
         owner,
         source=catalog.deployment_source,
-        verify_catalog=verify_catalog if historical_deployment.intersection(names) else None,
+        verify_catalog=verify_deployment_discovery if historical_deployment.intersection(names) else None,
     )
     include_durable_submit = is_mcp_task_runtime_available()
     if preserve_inherited_names:

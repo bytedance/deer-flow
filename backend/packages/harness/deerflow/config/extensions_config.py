@@ -933,13 +933,13 @@ def read_raw_extensions_config(path: Path) -> dict[str, Any]:
     return raw_data
 
 
-def validate_raw_extensions_config(raw_data: dict[str, Any]) -> ExtensionsConfig:
+def validate_raw_extensions_config(raw_data: dict[str, Any], *, resolved_env: dict[str, str | None] | None = None) -> ExtensionsConfig:
     """Validate a raw write candidate exactly as the runtime will load it.
 
     Resolution works on a copy, so *raw_data* keeps its placeholders and can be
     written as-is once this returns.
     """
-    return ExtensionsConfig.model_validate(ExtensionsConfig.resolve_env_variables(raw_data))
+    return ExtensionsConfig.model_validate(ExtensionsConfig.resolve_env_variables(raw_data, resolved_env=resolved_env))
 
 
 def set_raw_skill_enabled(raw_data: dict[str, Any], skill_name: str, enabled: bool) -> None:

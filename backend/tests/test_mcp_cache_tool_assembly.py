@@ -289,6 +289,51 @@ def test_selected_discovery_uses_current_groups(tmp_path, monkeypatch, scenario)
         reset_mcp_tools_cache()
 
 
+def test_selected_discovery_reuses_signed_catalog_across_servers(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from deerflow.capabilities import runtime
+    from deerflow.config.app_config import AppConfig
+    from deerflow.mcp import cache, tools
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    path = tmp_path / "extensions.json"
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    monkeypatch.setenv("TEST_SELECTION", "first")
+    servers = {name: {"type": "http", "url": f"https://{name}.invalid/mcp", "headers": {"X-Fixture": "$TEST_SELECTION"}, "capability": {"id": name}} for name in ("first", "second", "third")}
+    path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+    config = AppConfig.model_validate({"subagents": {"independent_mcp_enabled": True}, "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+    parse = Mock(wraps=runtime.validate_raw_extensions_config)
+    monkeypatch.setattr(runtime, "validate_raw_extensions_config", parse)
+    observed = []
+
+    async def discover(config, *, server_names, verify_selection, **kwargs):
+        for name in server_names:
+            verify_selection()
+            observed.append(config.mcp_servers[name].headers["X-Fixture"])
+            if observed == ["first"]:
+                monkeypatch.setenv("TEST_SELECTION", "second")
+            verify_selection()
+        return {}
+
+    monkeypatch.setattr(tools, "get_mcp_tools_by_server", discover)
+    cache.reset_mcp_tools_cache()
+    try:
+        # A changed environment without a file revision conflicts with the
+        # applied cache snapshot. The old discovery must stop before server two.
+        with pytest.raises(cache.McpDiscoveryChanged):
+            get_available_tools(app_config=config, mcp_user_id="alice", mcp_plugins=list(servers), subagent_mcp_legacy_ids=False)
+        assert observed == ["first"]
+        cache.reset_mcp_tools_cache()
+        parse.reset_mock()
+        get_available_tools(app_config=config, mcp_user_id="alice", mcp_plugins=list(servers), subagent_mcp_legacy_ids=False)
+        assert observed == ["first", "second", "second", "second"]
+        assert parse.call_count == 2  # initial read and final comparison
+    finally:
+        cache.reset_mcp_tools_cache()
+
+
 @pytest.mark.parametrize("owner", ["alice", None], ids=["user-scoped-winner", "ownerless"])
 def test_inherited_tool_precedence_keeps_only_eligible_name_winners(tmp_path, monkeypatch, owner):
     from langchain_core.tools import StructuredTool
