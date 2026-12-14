@@ -39,6 +39,8 @@ def store(tmp_path, monkeypatch):
         ("moonshot-cn", "https://api.moonshot.cn/v1", "deerflow.models.patched_deepseek:PatchedChatDeepSeek"),
         ("zai", "https://api.z.ai/api/paas/v4", "deerflow.models.patched_deepseek:PatchedChatDeepSeek"),
         ("minimax", "https://api.minimax.io/v1", "deerflow.models.patched_minimax:PatchedChatMiniMax"),
+        ("minimax-token-plan", "https://api.minimax.io/v1", "deerflow.models.patched_minimax:PatchedChatMiniMax"),
+        ("minimax-cn-token-plan", "https://api.minimax.cn/v1", "deerflow.models.patched_minimax:PatchedChatMiniMax"),
         ("stepfun", "https://api.stepfun.com/v1", "deerflow.models.patched_stepfun:PatchedChatStepFun"),
     ],
 )
@@ -356,8 +358,8 @@ def test_anthropic_preset_keeps_explicit_thinking_budget_and_marks_cache():
         ("deepseek", "deepseek-v4-flash"),
         ("anthropic", "claude-sonnet-4-5-20250929"),
         ("minimax", "MiniMax-M3"),
-        ("minimax", "DeepSeek-Flash"),
-        ("minimax-cn", "DeepSeek-Flash"),
+        ("minimax-token-plan", "DeepSeek-Flash"),
+        ("minimax-cn-token-plan", "DeepSeek-Flash"),
         ("moonshot-cn", "kimi-k2.5"),
         ("byteplus-agent-plan", "dola-seed-2.1-turbo"),
     ],
@@ -375,7 +377,7 @@ async def test_known_optional_thinking_disabled_only_for_probe(store, wire, prov
     assert not store.path.exists()
 
 
-@pytest.mark.parametrize("provider", ["minimax", "minimax-cn"])
+@pytest.mark.parametrize("provider", ["minimax-token-plan", "minimax-cn-token-plan"])
 def test_minimax_deepseek_flash_vision_and_optional_thinking(provider):
     config = ManagedModel(provider=provider, model="DeepSeek-Flash", api_key="secret-test-key").runtime_config()
     assert config.supports_vision is True
