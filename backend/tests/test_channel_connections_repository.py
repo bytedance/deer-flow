@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 from _repository_race_helpers import miss_select_factory
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.schema import DropSchema
 from support.postgres import asyncpg_test_url
@@ -411,6 +411,149 @@ class TestChannelConnectionRepository:
             await repo.upsert_connection(owner_user_id="alice", provider="slack", external_account_id="U1", binding_attempt_id=state["attempt_id"])
         assert await repo.list_connections("alice") == []
         assert await repo.get_binding_connection_id(owner_user_id="alice", provider="slack", attempt_id=state["attempt_id"]) is None
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+    @pytest.mark.parametrize(("provider", "workspace_id"), [("slack", "T1"), ("feishu", "oc_group")])
+    async def test_failed_confirmation_rolls_back_the_code_and_ownership_transfer(self, repo, provider, workspace_id):
+        from deerflow.persistence.engine import get_engine
+
+        now = datetime.now(UTC)
+        expires_at = now + timedelta(minutes=5)
+        identity = {"provider": provider, "external_account_id": "U1", "workspace_id": workspace_id}
+        await repo.create_oauth_state(owner_user_id="alice", provider=provider, state="first", expires_at=expires_at)
+        alice = await repo.confirm_binding(**identity, state="first", platform_event_id="message-1")
+        assert alice is not None
+        await repo.store_credentials(alice.connection_id, access_token="previous-credential")
+        display_metadata = {"notification_group_name": "Release team"} if provider == "feishu" else {}
+        await repo.create_oauth_state(owner_user_id="bob", provider=provider, state="transfer", expires_at=expires_at, metadata=display_metadata)
+        assert await repo.get_pending_binding_metadata(provider=provider, state="transfer") == display_metadata
+        assert await repo.get_pending_binding_metadata(provider="discord", state="transfer") is None
+        failure_count = 0
+
+        def fail_connection_insert(_conn, _cursor, statement, _parameters, _context, _many):
+            nonlocal failure_count
+            if statement.startswith("INSERT INTO channel_connections "):
+                failure_count += 1
+                raise RuntimeError("test connection write failed")
+
+        engine = get_engine().sync_engine
+        event.listen(engine, "before_cursor_execute", fail_connection_insert)
+        try:
+            with pytest.raises(RuntimeError, match="test connection write failed"):
+                await repo.confirm_binding(**identity, state="transfer", platform_event_id="message-2")
+        finally:
+            event.remove(engine, "before_cursor_execute", fail_connection_insert)
+        assert failure_count == 1
+        assert await repo.get_pending_binding_metadata(provider=provider, state="transfer") == display_metadata
+        assert await repo.count_oauth_states(owner_user_id="bob", provider=provider, active_only=True) == 1
+        assert await repo.list_connections("bob") == []
+        assert (await repo.list_connections("alice"))[0]["status"] == "connected"
+        assert (await repo.get_credentials(alice.connection_id))["access_token"] == "previous-credential"
+        assert await repo.get_binding_connection_id(owner_user_id="alice", provider=provider, attempt_id=repo.hash_state("first")) == alice.connection_id
+        assert await repo.get_binding_connection_id(owner_user_id="bob", provider=provider, attempt_id=repo.hash_state("transfer")) is None
+
+        bob = await repo.confirm_binding(**identity, state="transfer", platform_event_id="message-2")
+        assert bob is not None and bob.owner_user_id == "bob" and not bob.replayed
+        assert await repo.get_pending_binding_metadata(provider=provider, state="transfer") is None
+        assert await repo.count_oauth_states(owner_user_id="bob", provider=provider, active_only=True) == 0
+        assert (await repo.list_connections("alice"))[0]["status"] == "revoked"
+        assert await repo.get_credentials(alice.connection_id) is None
+        assert await repo.get_binding_connection_id(owner_user_id="bob", provider=provider, attempt_id=repo.hash_state("transfer")) == bob.connection_id
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+    @pytest.mark.parametrize("revoke", ["unlink", "transfer"])
+    async def test_binding_replay_never_reactivates_a_revoked_connection(self, repo, revoke):
+        now = datetime.now(UTC)
+        expires_at = now + timedelta(minutes=5)
+        identity = {"provider": "slack", "external_account_id": "U1", "workspace_id": "T1"}
+        await repo.create_oauth_state(owner_user_id="alice", provider="slack", state="first", expires_at=expires_at)
+
+        barrier = asyncio.Barrier(2)
+
+        async def deliver(repository):
+            await barrier.wait()
+            return await repository.confirm_binding(**identity, state="first", platform_event_id="reply-1", now=now)
+
+        peer = ChannelConnectionRepository(repo.session_factory)
+        results = await asyncio.wait_for(asyncio.gather(deliver(repo), deliver(peer)), timeout=10)
+        assert all(result is not None and result.owner_user_id == "alice" for result in results)
+        assert sorted(result.replayed for result in results) == [False, True]
+        [connection_id] = {result.connection_id for result in results}
+        receipt = {"owner_user_id": "alice", "provider": "slack", "attempt_id": repo.hash_state("first")}
+        assert await repo.get_binding_connection_id(**receipt) == connection_id
+        # Another message, sender, or workspace cannot recover the replay receipt.
+        for delivery in [
+            {**identity, "platform_event_id": "other-message"},
+            {**identity, "external_account_id": "U2", "platform_event_id": "reply-1"},
+            {**identity, "workspace_id": "T2", "platform_event_id": "reply-1"},
+            {**identity, "provider": "telegram", "platform_event_id": "reply-1"},
+            identity,
+        ]:
+            assert await peer.confirm_binding(**delivery, state="first", now=now) is None
+
+        if revoke == "unlink":
+            await repo.disconnect_connection(owner_user_id="alice", connection_id=connection_id)
+        else:
+            await repo.create_oauth_state(owner_user_id="bob", provider="slack", state="second", expires_at=expires_at)
+            bob = await repo.confirm_binding(**identity, state="second", platform_event_id="reply-2", now=now)
+            assert bob is not None and bob.connection_id != connection_id
+        revoked = await repo.list_connections("alice")
+        assert len(revoked) == 1 and revoked[0]["status"] == "revoked"
+        replay = await peer.confirm_binding(**identity, state="first", platform_event_id="reply-1", now=now)
+        assert replay is not None and replay.replayed and replay.connection_id == connection_id
+        assert await repo.list_connections("alice") == revoked
+        if revoke == "transfer":
+            assert (await repo.list_connections("bob"))[0]["status"] == "connected"
+        assert await repo.get_binding_connection_id(**receipt) is None
+
+        await repo.create_oauth_state(owner_user_id="alice", provider="slack", state="fresh", expires_at=expires_at)
+        rebound = await peer.confirm_binding(**identity, state="fresh", platform_event_id="reply-3", now=now)
+        assert rebound is not None and not rebound.replayed and rebound.connection_id == connection_id
+        assert await repo.get_binding_connection_id(**receipt) is None
+        assert await repo.get_binding_connection_id(**{**receipt, "attempt_id": repo.hash_state("fresh")}) == connection_id
+        await repo.create_oauth_state(owner_user_id="bob", provider="slack", state="unused", expires_at=expires_at)
+        for code, event_id in [("first", "reply-1"), ("unused", "reply-4")]:
+            assert await peer.confirm_binding(**identity, state=code, platform_event_id=event_id, now=expires_at + timedelta(seconds=1)) is None
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+    async def test_confirmation_reuses_a_legacy_connection_without_workspace(self, repo):
+        identity = {"provider": "discord", "external_account_id": "user-1", "workspace_id": None}
+        existing = await repo.upsert_connection(owner_user_id="alice", **identity)
+        await repo.create_oauth_state(owner_user_id="alice", provider="discord", state="code", expires_at=datetime.now(UTC) + timedelta(minutes=5))
+
+        confirmed = await repo.confirm_binding(**identity, state="code", platform_event_id="message-1")
+        assert confirmed is not None and confirmed.connection_id == existing["id"] and not confirmed.replayed
+        replayed = await repo.confirm_binding(**{**identity, "workspace_id": ""}, state="code", platform_event_id="message-1")
+        assert replayed is not None and replayed.connection_id == existing["id"] and replayed.replayed
+        [row] = await repo.list_connections("alice")
+        assert row["workspace_id"] is None
+        assert await repo.get_binding_connection_id(owner_user_id="alice", provider="discord", attempt_id=repo.hash_state("code")) == existing["id"]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+    async def test_confirmation_retries_the_whole_transaction_on_a_unique_conflict(self, repo, monkeypatch):
+        expires_at = datetime.now(UTC) + timedelta(minutes=5)
+        identity = {"provider": "telegram", "external_account_id": "42", "workspace_id": "100"}
+        existing = await repo.upsert_connection(owner_user_id="alice", **identity)
+        await repo.create_oauth_state(owner_user_id="bob", provider="telegram", state="transfer", expires_at=expires_at)
+        allocations = []
+        new_id = repo._new_id
+
+        def collide_once():
+            value = existing["id"] if not allocations else new_id()
+            allocations.append(value)
+            return value
+
+        monkeypatch.setattr(repo, "_new_id", collide_once)
+        result = await repo.confirm_binding(**identity, state="transfer", platform_event_id="message-1")
+        # Each write allocates a connection ID and a receipt generation.
+        assert len(allocations) == 4
+        assert result is not None and result.connection_id == allocations[2]
+        assert (await repo.list_connections("alice"))[0]["status"] == "revoked"
+        assert await repo.get_binding_connection_id(owner_user_id="bob", provider="telegram", attempt_id=repo.hash_state("transfer")) == result.connection_id
 
     @pytest.mark.anyio
     async def test_consume_oauth_state_deletes_expired_states(self, repo):

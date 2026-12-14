@@ -738,25 +738,6 @@ class TestBrowserlessTools:
 
         assert mock_ctx.post.call_args.kwargs["params"] is None
 
-    @patch("deerflow.community.browserless.tools._get_browserless_client")
-    async def test_web_fetch_tool_success(self, mock_get_client):
-        """web_fetch_tool successfully fetches and extracts content."""
-        mock_client = MagicMock()
-        mock_client.fetch_html_with_status = AsyncMock(
-            return_value=BrowserlessFetchResult(
-                html="<html><body><article><h1>Title</h1><p>Content</p></article></body></html>",
-                target_status_code="200",
-                target_status="OK",
-            )
-        )
-        mock_get_client.return_value = mock_client
-
-        with patch("deerflow.community.browserless.tools._get_tool_config", return_value=None):
-            result = await tools.web_fetch_tool.ainvoke("https://example.com/article")
-
-        assert "Error:" not in result
-        assert "warning:" not in result
-
     async def _fetch_kwargs_with_config(self, cfg: dict) -> dict:
         """Invoke web_fetch_tool against ``cfg`` and return the kwargs it sent."""
         with (
@@ -936,6 +917,7 @@ class TestBrowserlessTools:
         with patch("deerflow.community.browserless.tools._get_tool_config", return_value=None):
             result = await tools.web_fetch_tool.ainvoke("https://example.com/article")
 
+        assert "Content" in result
         assert "Error:" not in result
         assert "warning:" not in result
 

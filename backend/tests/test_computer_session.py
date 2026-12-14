@@ -1327,3 +1327,265 @@ async def test_record_observation_rejects_detached_and_expired_sessions():
     assert exc_info.value.code is ComputerErrorCode.NO_SESSION
     assert session2.window_snapshot is None
     assert list(session2.frames) == []
+
+
+@pytest.mark.asyncio
+async def test_cancelled_start_during_failed_open_keeps_backend_close_tracked():
+    manager = ComputerSessionManager(close_wait_timeout_seconds=0.01)
+    key = _key(thread="t-failed-open-cancel")
+    target_id = "https://desktop-failed-open.internal:3211"
+    close_started = asyncio.Event()
+    close_gate = asyncio.Event()
+    close_cancelled = False
+
+    class _FailingOpenBlockingCloseBackend(FakeComputerBackend):
+        async def open(self) -> None:
+            raise RuntimeError("open boom")
+
+        async def close(self) -> None:
+            nonlocal close_cancelled
+            close_started.set()
+            try:
+                await close_gate.wait()
+            except asyncio.CancelledError:
+                close_cancelled = True
+                raise
+            await super().close()
+
+    backend = _FailingOpenBlockingCloseBackend(name="remote_cua", target_id=target_id)
+    start_task = asyncio.create_task(
+        manager.start(
+            key,
+            backend_factory=lambda _lease: backend,
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=60,
+            idle_timeout_seconds=60,
+            target_id=target_id,
+        )
+    )
+    contender = FakeComputerBackend(name="remote_cua", target_id=target_id)
+    try:
+        await asyncio.wait_for(close_started.wait(), timeout=2.0)
+        start_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start_task
+
+        assert close_cancelled is False
+        assert backend.closed is False
+        assert len(manager._cleanup_tasks) == 1
+
+        with pytest.raises(ComputerError) as exc_info:
+            await manager.start(
+                _key(thread="t-failed-open-contender"),
+                backend_factory=lambda _lease: contender,
+                backend_name="remote_cua",
+                scope=ComputerScope.FULL,
+                ttl_seconds=60,
+                idle_timeout_seconds=60,
+                target_id=target_id,
+            )
+        assert exc_info.value.code is ComputerErrorCode.CAPACITY_EXHAUSTED
+        assert contender.opened is False
+    finally:
+        close_gate.set()
+        if not start_task.done():
+            start_task.cancel()
+        await asyncio.wait_for(
+            asyncio.gather(start_task, *list(manager._cleanup_tasks), return_exceptions=True),
+            timeout=2.0,
+        )
+
+    assert close_cancelled is False
+    assert backend.closed is True
+    assert manager._closing_targets == {}
+    await manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_start_during_expired_open_keeps_backend_close_tracked():
+    clock = _ManualClock(100.0)
+    manager = ComputerSessionManager(clock=clock, close_wait_timeout_seconds=0.01)
+    key = _key(thread="t-expired-open-cancel")
+    target_id = "https://desktop-expired-open.internal:3211"
+    close_started = asyncio.Event()
+    close_gate = asyncio.Event()
+    close_cancelled = False
+
+    class _ExpiredOpenBlockingCloseBackend(FakeComputerBackend):
+        async def open(self) -> None:
+            clock.advance(61.0)
+            await super().open()
+
+        async def close(self) -> None:
+            nonlocal close_cancelled
+            close_started.set()
+            try:
+                await close_gate.wait()
+            except asyncio.CancelledError:
+                close_cancelled = True
+                raise
+            await super().close()
+
+    backend = _ExpiredOpenBlockingCloseBackend(name="remote_cua", target_id=target_id)
+    start_task = asyncio.create_task(
+        manager.start(
+            key,
+            backend_factory=lambda _lease: backend,
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=60,
+            idle_timeout_seconds=60,
+            target_id=target_id,
+        )
+    )
+    contender = FakeComputerBackend(name="remote_cua", target_id=target_id)
+    try:
+        await asyncio.wait_for(close_started.wait(), timeout=2.0)
+        start_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start_task
+
+        assert close_cancelled is False
+        assert backend.closed is False
+        assert len(manager._cleanup_tasks) == 1
+
+        with pytest.raises(ComputerError) as exc_info:
+            await manager.start(
+                _key(thread="t-expired-open-contender"),
+                backend_factory=lambda _lease: contender,
+                backend_name="remote_cua",
+                scope=ComputerScope.FULL,
+                ttl_seconds=60,
+                idle_timeout_seconds=60,
+                target_id=target_id,
+            )
+        assert exc_info.value.code is ComputerErrorCode.CAPACITY_EXHAUSTED
+        assert contender.opened is False
+    finally:
+        close_gate.set()
+        if not start_task.done():
+            start_task.cancel()
+        await asyncio.wait_for(
+            asyncio.gather(start_task, *list(manager._cleanup_tasks), return_exceptions=True),
+            timeout=2.0,
+        )
+
+    assert close_cancelled is False
+    assert backend.closed is True
+    assert manager._closing_targets == {}
+    await manager.close_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_mode", ["close", "close_thread"])
+async def test_close_waits_for_shielded_revoked_open_teardown_after_start_cancel(close_mode: str, monkeypatch: pytest.MonkeyPatch):
+    manager = ComputerSessionManager(close_wait_timeout_seconds=0.01, shutdown_wait_timeout_seconds=2.0)
+    key = _key(user="u1", thread=f"t-revoked-open-cancel-{close_mode}")
+    target_id = f"https://desktop-revoked-open-{close_mode}.internal:3211"
+    open_started = asyncio.Event()
+    open_gate = asyncio.Event()
+    close_started = asyncio.Event()
+    close_gate = asyncio.Event()
+    shutdown_waiting_on_op = asyncio.Event()
+    follow_up_collected = asyncio.Event()
+    close_cancelled = False
+
+    class _GatedOpenAndCloseBackend(FakeComputerBackend):
+        async def open(self) -> None:
+            open_started.set()
+            await open_gate.wait()
+            await super().open()
+
+        async def close(self) -> None:
+            nonlocal close_cancelled
+            close_started.set()
+            try:
+                await close_gate.wait()
+            except asyncio.CancelledError:
+                close_cancelled = True
+                raise
+            await super().close()
+
+    backend = _GatedOpenAndCloseBackend(name="remote_cua", target_id=target_id)
+    start_task = asyncio.create_task(
+        manager.start(
+            key,
+            backend_factory=lambda _lease: backend,
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=60,
+            idle_timeout_seconds=60,
+            target_id=target_id,
+        )
+    )
+    close_task: asyncio.Task[object] | None = None
+    try:
+        await asyncio.wait_for(open_started.wait(), timeout=2.0)
+        op = manager._opening[target_id]
+        orig_wait_done = op.wait_done
+
+        async def _observed_wait_done() -> None:
+            shutdown_waiting_on_op.set()
+            await orig_wait_done()
+
+        monkeypatch.setattr(op, "wait_done", _observed_wait_done)
+
+        collect_attr = "_collect_key_closing_tasks_locked" if close_mode == "close" else "_collect_thread_closing_tasks_locked"
+        orig_collect = getattr(manager, collect_attr)
+
+        def _observed_collect(*args, **kwargs):
+            tasks = orig_collect(*args, **kwargs)
+            if op.is_done:
+                follow_up_collected.set()
+            return tasks
+
+        monkeypatch.setattr(manager, collect_attr, _observed_collect)
+
+        if close_mode == "close":
+            close_task = asyncio.create_task(manager.close(key))
+        else:
+            close_task = asyncio.create_task(manager.close_thread(user_id=key.user_id, thread_id=key.thread_id))
+
+        await asyncio.wait_for(shutdown_waiting_on_op.wait(), timeout=2.0)
+        assert op.revoked is True
+
+        open_gate.set()
+        await asyncio.wait_for(close_started.wait(), timeout=2.0)
+
+        # Cancel start() while it is closing the revoked backend.
+        start_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start_task
+
+        # Wait for shutdown to observe op.mark_done() and collect the follow-up close task;
+        # close/close_thread must still remain blocked while close_gate holds backend.close().
+        await asyncio.wait_for(follow_up_collected.wait(), timeout=2.0)
+        assert close_cancelled is False
+        assert backend.closed is False
+        assert close_task.done() is False
+
+        close_gate.set()
+        closed = await asyncio.wait_for(close_task, timeout=2.0)
+        assert closed == (True if close_mode == "close" else 1)
+    finally:
+        open_gate.set()
+        close_gate.set()
+        if not start_task.done():
+            start_task.cancel()
+        if close_task is not None and not close_task.done():
+            close_task.cancel()
+        await asyncio.wait_for(
+            asyncio.gather(
+                start_task,
+                *([close_task] if close_task is not None else []),
+                *list(manager._cleanup_tasks),
+                return_exceptions=True,
+            ),
+            timeout=2.0,
+        )
+
+    assert close_cancelled is False
+    assert backend.closed is True
+    assert manager._closing_targets == {}
+    await manager.close_all()

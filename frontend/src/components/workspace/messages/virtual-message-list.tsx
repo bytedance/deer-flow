@@ -55,6 +55,12 @@ type VirtualMessageListProps = {
    * `null` clears it.
    */
   pinGroupKey?: string | null;
+  /**
+   * Reports the computed pin end-spacer height so the caller can render it
+   * after trailing content (such as `RunActivity` or approval cards) instead
+   * of pushing that content below the spacer.
+   */
+  onPinSpacerHeightChange?: (height: number) => void;
 };
 
 export type VirtualMessageListHandle = {
@@ -87,14 +93,30 @@ export const VirtualMessageList = forwardRef<
     renderAfterGroup,
     onActiveGroupChange,
     pinGroupKey,
+    onPinSpacerHeightChange,
   },
   ref,
 ) {
-  const { isAtBottom, scrollRef, scrollToBottom, stopScroll } =
+  const { contentRef, isAtBottom, scrollRef, scrollToBottom, stopScroll } =
     useStickToBottomContext();
   const listRef = useRef<HTMLDivElement | null>(null);
   const [pinSpacerHeight, setPinSpacerHeight] = useState(0);
   const pinSpacerHeightRef = useRef(0);
+  const onPinSpacerHeightChangeRef = useRef(onPinSpacerHeightChange);
+  useLayoutEffect(() => {
+    onPinSpacerHeightChangeRef.current = onPinSpacerHeightChange;
+  }, [onPinSpacerHeightChange]);
+  const reportPinSpacerHeight = useCallback((height: number) => {
+    pinSpacerHeightRef.current = height;
+    const callback = onPinSpacerHeightChangeRef.current;
+    if (callback) {
+      callback(height);
+    } else {
+      setPinSpacerHeight((previous) =>
+        previous === height ? previous : height,
+      );
+    }
+  }, []);
   const activeIndex = isLoading ? groups.length - 1 : -1;
   const getItemKey = useCallback(
     (index: number) => groupKey(groups[index], index),
@@ -182,15 +204,27 @@ export const VirtualMessageList = forwardRef<
       return;
     }
     const rowRect = row.getBoundingClientRect();
-    // Everything after the pinned row, excluding this spacer itself and the
-    // row's own height: the spacer must make up whatever is missing so the
-    // row can still reach the top of the viewport.
-    const afterContent = Math.max(
-      0,
-      viewport.scrollHeight -
-        pinSpacerHeightRef.current -
-        (rowRect.bottom + viewport.scrollTop),
-    );
+    const content = contentRef?.current;
+    // Measure trailing content against the rendered content wrapper when
+    // available; scrollHeight is clamped to at least clientHeight, which would
+    // count empty viewport space below a short thread as trailing content.
+    let afterContent: number;
+    if (content) {
+      afterContent = Math.max(
+        0,
+        content.getBoundingClientRect().bottom -
+          pinSpacerHeightRef.current -
+          rowRect.bottom,
+      );
+    } else {
+      const viewportRect = viewport.getBoundingClientRect();
+      const rowBottomInContent =
+        viewport.scrollTop + rowRect.bottom - viewportRect.top;
+      afterContent = Math.max(
+        0,
+        viewport.scrollHeight - pinSpacerHeightRef.current - rowBottomInContent,
+      );
+    }
     const needed = Math.max(
       0,
       viewport.clientHeight -
@@ -198,9 +232,8 @@ export const VirtualMessageList = forwardRef<
         GROUP_START_OFFSET -
         afterContent,
     );
-    pinSpacerHeightRef.current = needed;
-    setPinSpacerHeight((previous) => (previous === needed ? previous : needed));
-  }, [pinnedIndex, scrollRef]);
+    reportPinSpacerHeight(needed);
+  }, [contentRef, pinnedIndex, reportPinSpacerHeight, scrollRef]);
 
   // Runs the pin chain once per pin key: frame one sizes the spacer, frame
   // two aligns, then a few settle frames re-align (the virtualized branch
@@ -269,8 +302,7 @@ export const VirtualMessageList = forwardRef<
       pinChainKeyRef.current = null;
       cancelPinChain();
       if (pinSpacerHeightRef.current !== 0) {
-        pinSpacerHeightRef.current = 0;
-        setPinSpacerHeight(0);
+        reportPinSpacerHeight(0);
       }
       return;
     }
@@ -348,10 +380,19 @@ export const VirtualMessageList = forwardRef<
     groups,
     pinGroupKey,
     pinnedIndex,
+    reportPinSpacerHeight,
     stopScroll,
     updatePinSpacer,
   ]);
-  useEffect(() => cancelPinChain, [cancelPinChain]);
+  useEffect(() => {
+    return () => {
+      cancelPinChain();
+      if (pinSpacerHeightRef.current !== 0) {
+        pinSpacerHeightRef.current = 0;
+        onPinSpacerHeightChangeRef.current?.(0);
+      }
+    };
+  }, [cancelPinChain]);
 
   useImperativeHandle(
     ref,
@@ -530,6 +571,8 @@ export const VirtualMessageList = forwardRef<
     }
   }, [getItemKey, groups, virtualItems, virtualizer]);
 
+  const inlinePinSpacerHeight = onPinSpacerHeightChange ? 0 : pinSpacerHeight;
+
   if (!shouldVirtualize) {
     return (
       <div ref={listRef} className="flex flex-col gap-8">
@@ -539,8 +582,8 @@ export const VirtualMessageList = forwardRef<
             {renderAfterGroup?.(index)}
           </div>
         ))}
-        {pinSpacerHeight > 0 && (
-          <div aria-hidden style={{ height: pinSpacerHeight }} />
+        {inlinePinSpacerHeight > 0 && (
+          <div aria-hidden style={{ height: inlinePinSpacerHeight }} />
         )}
       </div>
     );
@@ -569,12 +612,12 @@ export const VirtualMessageList = forwardRef<
           </div>
         );
       })}
-      {pinSpacerHeight > 0 && (
+      {inlinePinSpacerHeight > 0 && (
         <div
           aria-hidden
           className="absolute top-0 left-0 w-full"
           style={{
-            height: pinSpacerHeight,
+            height: inlinePinSpacerHeight,
             transform: `translateY(${virtualizer.getTotalSize()}px)`,
           }}
         />

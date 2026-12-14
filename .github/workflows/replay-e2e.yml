@@ -14,6 +14,8 @@ on:
     paths:
       - "frontend/**"
       - "backend/app/gateway/**"
+      - "backend/app/channels/**"
+      - "backend/tests/support/catalog_channel.py"
       - "backend/packages/harness/**"
       - "backend/tests/fixtures/replay/**"
       - "backend/tests/replay_provider.py"
@@ -27,6 +29,8 @@ on:
     paths:
       - "frontend/**"
       - "backend/app/gateway/**"
+      - "backend/app/channels/**"
+      - "backend/tests/support/catalog_channel.py"
       - "backend/packages/harness/**"
       - "backend/tests/fixtures/replay/**"
       - "backend/tests/replay_provider.py"
@@ -113,6 +117,12 @@ jobs:
       - name: Full-stack replay render (DOM assertions are the gate)
         working-directory: frontend
         run: pnpm exec playwright test -c playwright.real-backend.config.ts
+      - name: Channel catalog through authenticated Settings and Gateway
+        working-directory: frontend
+        env:
+          E2E_CHANNEL_CATALOG: "1"
+          E2E_FRONTEND_PREBUILT: "1"
+        run: pnpm exec playwright test -c playwright.real-backend.config.ts --output=test-results/channel-catalog
       - name: Upload report + render artifact
         uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}

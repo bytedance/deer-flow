@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import time
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
@@ -13,10 +14,9 @@ pytest.importorskip("coincurve")
 from app.channels import buzz_nostr
 from app.channels.base import Channel
 from app.channels.buzz import EDIT_MAX_BYTES, MAX_CACHED_CHANNELS, MAX_CHANNEL_SUBSCRIPTIONS, MAX_RESUBSCRIBE_ATTEMPTS, MEMBERSHIP_LOOKBACK_SECONDS, BuzzChannel, _chunk_text
-from app.channels.manager import CHANNEL_CAPABILITIES
+from app.channels.catalog import CHANNEL_DEFINITIONS
 from app.channels.message_bus import InboundMessage, InboundMessageType, InboundQueueFullError, MessageBus, OutboundMessage
-from app.channels.run_policy import CHANNEL_RUN_POLICY
-from app.channels.service import _CHANNEL_CREDENTIAL_KEYS, _CHANNEL_REGISTRY
+from deerflow.persistence.channel_connections.sql import BindingConfirmation
 
 SK3_HEX = "0000000000000000000000000000000000000000000000000000000000000003"
 PK3_HEX = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
@@ -44,9 +44,13 @@ def _channel(**overrides) -> BuzzChannel:
 
 
 def test_registered_in_framework_registries():
-    assert _CHANNEL_REGISTRY["buzz"] == "app.channels.buzz:BuzzChannel"
-    assert _CHANNEL_CREDENTIAL_KEYS["buzz"] == ["private_key"]
-    assert CHANNEL_CAPABILITIES["buzz"] == {"supports_streaming": True, "proactive_notifications": False, "proactive_group_notifications": False}
+    from app.channels.manager import CHANNEL_RUN_POLICY
+
+    definition = CHANNEL_DEFINITIONS["buzz"]
+    assert definition.adapter == "app.channels.buzz:BuzzChannel"
+    assert definition.supports_streaming is True
+    assert definition.proactive_notifications is False
+    assert definition.proactive_group_notifications is False
     policy = CHANNEL_RUN_POLICY["buzz"]
     assert policy.serialize_thread_runs is True and policy.requires_bound_identity is False
 
@@ -363,35 +367,26 @@ def test_auth_frame_records_challenge_and_meta_defaults_fail_closed():
 
 
 class FakeConnectionRepo:
-    """Minimal test double for ChannelConnectionRepository: consume, upsert, and lookup.
+    """Track confirmed connections and their workspace-scoped identity."""
 
-    The lookup half was added for the review finding that the `/connect` bind was
-    write-only, so it stores what `upsert_connection` wrote under the same
-    (provider, external_account_id, workspace_id) identity the real repository keys
-    on -- a lookup with the wrong workspace therefore misses, exactly as it would
-    against SQL.
-    """
-
-    def __init__(self, *, states=None, raise_on_consume=False):
+    def __init__(self, *, states=None, raise_on_confirm=False):
         self._states = dict(states or {})
-        self._raise_on_consume = raise_on_consume
+        self._raise_on_confirm = raise_on_confirm
         self._connections: dict[tuple, dict] = {}
         self.upserts = []
         self.lookups = []
 
-    async def consume_oauth_state(self, *, provider, state, now=None):
-        if self._raise_on_consume:
+    async def confirm_binding(self, *, state, **kwargs):
+        if self._raise_on_confirm:
             raise RuntimeError("boom")
         owner_user_id = self._states.pop(state, None)
         if owner_user_id is None:
             return None
-        return {"owner_user_id": owner_user_id, "provider": provider, "requested_scopes": [], "metadata": {}, "redirect_after": None}
-
-    async def upsert_connection(self, **kwargs):
-        self.upserts.append(kwargs)
-        connection = {"id": f"conn-{len(self.upserts)}", **kwargs}
+        values = {"owner_user_id": owner_user_id, "status": "connected", **kwargs}
+        self.upserts.append(values)
+        connection = {"id": f"conn-{len(self.upserts)}", **values}
         self._connections[(kwargs["provider"], kwargs["external_account_id"], kwargs.get("workspace_id"))] = connection
-        return connection
+        return BindingConfirmation(owner_user_id, connection["id"])
 
     async def find_connection_by_external_identity(self, *, provider, external_account_id, workspace_id=None):
         self.lookups.append({"provider": provider, "external_account_id": external_account_id, "workspace_id": workspace_id})
@@ -406,12 +401,14 @@ def test_connect_code_binds_and_never_publishes_even_for_unauthorized_author():
     must bind via the connection repo and never reach _publish as a chat message."""
     repo = FakeConnectionRepo(states={"tok-1": "owner-xyz"})
     ch, captured = _started(connection_repo=repo)
-    _dispatch(ch, _event(sk=SK_OUTSIDER, content="/connect tok-1", mentions=()))
+    event = _event(sk=SK_OUTSIDER, content="/connect tok-1", mentions=())
+    _dispatch(ch, event)
     assert captured == []
     assert len(repo.upserts) == 1
     assert repo.upserts[0]["owner_user_id"] == "owner-xyz"
     assert repo.upserts[0]["external_account_id"] == OUTSIDER
     assert repo.upserts[0]["provider"] == "buzz"
+    assert repo.upserts[0]["platform_event_id"] == event["id"]
 
 
 def test_connect_code_invalid_never_publishes_and_does_not_bind():
@@ -426,7 +423,7 @@ def test_connect_code_invalid_never_publishes_and_does_not_bind():
 def test_connect_code_repo_error_never_publishes_and_does_not_crash():
     """A connection-repo failure while binding must be swallowed, not crash the read loop,
     and must still never fall through to publish."""
-    repo = FakeConnectionRepo(raise_on_consume=True)
+    repo = FakeConnectionRepo(raise_on_confirm=True)
     ch, captured = _started(connection_repo=repo)
     _dispatch(ch, _event(sk=SK_OUTSIDER, content="/connect tok-1", mentions=()))
     assert captured == []
@@ -658,18 +655,26 @@ def test_stream_target_cleared_when_overflow_chunk_send_fails(monkeypatch):
 # -- never be reported as a failed bind -------------------------------------------
 
 
-def test_connect_success_sends_confirmation_reply():
-    repo = FakeConnectionRepo(states={"tok-conf": "owner-conf"})
-    ch, captured = _started(connection_repo=repo)
-    transport = FakeTransport()
-    ch._transport = transport
-    _dispatch(ch, _event(sk=SK_NEWCOMER, content="/connect tok-conf", mentions=()))
-    events = _events_of(transport)
-    assert len(events) == 1
-    assert events[0]["kind"] == 9
-    assert events[0]["content"] == "Buzz connected to DeerFlow."
-    assert ["p", NEWCOMER] in events[0]["tags"]
-    assert captured == []  # still never published as a chat message
+@pytest.mark.anyio
+async def test_connect_redelivery_uses_the_receipt_with_an_empty_seen_cache(sql_connection_repo):
+    await sql_connection_repo.create_oauth_state(owner_user_id="owner-conf", provider="buzz", state="tok-conf", expires_at=datetime.now(UTC) + timedelta(minutes=5))
+    event = _event(sk=SK_NEWCOMER, content="/connect tok-conf", mentions=())
+    frame = json.dumps(["EVENT", "sub1", event])
+
+    # Each delivery starts with an empty relay-event cache. Both adapters share the SQL receipt.
+    for expected in ("Buzz connected to DeerFlow.", "Buzz connection request was already processed."):
+        ch, captured = _started(connection_repo=sql_connection_repo)
+        transport = FakeTransport()
+        ch._transport = transport
+        await ch.handle_relay_frame(frame)
+        (reply,) = _events_of(transport)
+        assert reply["kind"] == 9
+        assert reply["content"] == expected
+        assert ["p", NEWCOMER] in reply["tags"]
+        assert captured == []
+
+    (connection,) = await sql_connection_repo.list_connections("owner-conf")
+    assert connection["external_account_id"] == NEWCOMER
 
 
 def test_connect_invalid_code_sends_error_reply():
@@ -683,7 +688,7 @@ def test_connect_invalid_code_sends_error_reply():
 
 
 def test_connect_repo_error_sends_error_reply_and_does_not_crash():
-    repo = FakeConnectionRepo(raise_on_consume=True)
+    repo = FakeConnectionRepo(raise_on_confirm=True)
     ch, captured = _started(connection_repo=repo)
     transport = FakeTransport()
     ch._transport = transport
@@ -697,7 +702,7 @@ def test_connect_repo_error_sends_error_reply_and_does_not_crash():
     [
         ({"states": {"tok-1": "owner-zh"}}, "Buzz 已连接到 DeerFlow。"),
         ({}, "Buzz 绑定码无效或已过期。"),
-        ({"raise_on_consume": True}, "无法通过这条消息完成 Buzz 绑定。"),
+        ({"raise_on_confirm": True}, "无法通过这条消息完成 Buzz 绑定。"),
     ],
 )
 def test_connect_replies_use_the_configured_language(repo_kwargs, expected):
@@ -716,7 +721,7 @@ def test_connect_success_survives_a_failed_confirmation_send(caplog):
     """CRITICAL (Task 4 review carry-forward pitfall): a failure to SEND the
     confirmation for an otherwise-successful bind must never be reported or
     logged as a bind failure. ch._transport is left unset (None) so the reply
-    attempt raises, but the bind itself (consume_oauth_state + upsert_connection)
+    attempt raises, but the binding confirmation
     must still go through, and only a distinctly-worded send-failure warning may
     be logged -- never "failed to bind"."""
     repo = FakeConnectionRepo(states={"tok-fail-send": "owner-fail-send"})
@@ -923,9 +928,10 @@ def test_channel_connections_config_knows_buzz():
 def test_browser_provider_wiring_for_buzz():
     from app.gateway.routers import channel_connections as cc
 
-    assert cc._PROVIDER_META["buzz"] == {"display_name": "Buzz", "auth_mode": "binding_code"}
-    assert {f["name"] for f in cc._CREDENTIAL_FIELDS["buzz"]} == {"relay_url", "private_key"}
-    assert cc._RUNTIME_REQUIREMENTS["buzz"] == ("relay_url", "private_key")
+    fields = cc._credential_fields("buzz")
+    assert {field.name: field.type for field in fields} == {"relay_url": "text", "private_key": "password"}
+    assert cc._runtime_channel_configured("buzz", {"buzz": {"enabled": True, "private_key": "fixture", "relay_url": "wss://buzz.example.com"}})
+    assert not cc._runtime_channel_configured("buzz", {"buzz": {"enabled": True, "private_key": "fixture"}})
 
 
 # -- FINAL REVIEW FINDING 1 (Critical): the resubscribe cursor is peer-controlled --
@@ -1048,8 +1054,6 @@ async def test_bound_pubkey_unmentioned_reply_follows_a_thread_the_manager_mappe
     bound authors and their unmentioned follow-ups were silently dropped. Driven
     through the real manager, JSON store, and SQL repository (bound via a real
     ``/connect``) so the write and read sides cannot drift apart."""
-    from datetime import UTC, datetime, timedelta
-
     from app.channels.manager import ChannelManager
     from app.channels.store import JsonChannelStore
 

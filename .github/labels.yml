@@ -118,6 +118,9 @@ labels:
   - name: keep-open
     color: 0e8a16
     description: Exempt from automatic inactivity closure
+  - name: active-pr
+    color: 0e8a16
+    description: Linked open PR updated within 30 days; exempt from stale cleanup
 
   # ── Contributor ───────────────────────────────────────────────────────────
   - name: first-time-contributor

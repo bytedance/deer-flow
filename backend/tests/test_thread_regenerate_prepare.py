@@ -278,6 +278,9 @@ def test_run_wait_readers_return_materialized_final_values() -> None:
         thread_id="thread-1",
         task=None,
         status=RunStatus.success,
+        assistant_id="lead-agent",
+        final_checkpoint_id="ckpt-2",
+        ownership_lost=False,
         error=None,
     )
     request = SimpleNamespace()
@@ -424,6 +427,113 @@ def test_run_wait_readers_preserve_terminal_error_when_accessor_builder_fails(ro
         "__error__": {"error": "RunError", "message": "run failed before checkpoint"},
     }
     assert result == expected
+
+
+@pytest.mark.parametrize(
+    ("original_text", "edit", "image_only"),
+    [
+        (None, None, False),
+        ("original", None, False),
+        (None, None, True),
+        (None, "first\nsecond", False),
+        (" original\n", "original", False),
+        (None, "edited", False),
+    ],
+    ids=["raw", "wrapped", "image-only", "unchanged-edit", "unchanged-wrapped-edit", "changed-edit"],
+)
+def test_prepare_replay_preserves_inline_images(original_text, edit, image_only):
+    from app.gateway.routers import thread_runs
+    from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
+    from deerflow.utils.messages import restore_original_human_message
+
+    first_image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ==", "detail": "low"}}
+    last_image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,Yg=="}}
+    first_text = {"type": "input_text", "text": " first"}
+    if original_text is not None:
+        first_text["text"] = "--- BEGIN USER INPUT ---\noriginal\n--- END USER INPUT ---"
+    second_text = {"type": "text", "text": "second\n"}
+    document = {"type": "text-plain", "mime_type": "text/plain", "text": "<system-reminder>attachment body</system-reminder>"}
+    blocks = [first_image, last_image] if image_only else [first_image, first_text, document, last_image, second_text]
+    human = HumanMessage(id="human-1", content=blocks, additional_kwargs={ORIGINAL_USER_CONTENT_KEY: original_text} if original_text else {})
+    head = _checkpoint("ckpt-head", [human, AIMessage(id="ai-1", content="answer v1")])
+    checkpointer = FakeCheckpointer([head, _checkpoint("ckpt-human", [human]), _checkpoint("ckpt-base", [])])
+    event_store, run_manager = _answer_run_fixtures()
+    request = _request(checkpointer, event_store, run_manager=run_manager)
+
+    if edit is None:
+        response = asyncio.run(thread_runs._prepare_regenerate_payload("thread-1", "ai-1", request))
+    else:
+        response = asyncio.run(thread_runs._prepare_edit_regenerate_payload("thread-1", "human-1", edit, request))
+
+    expected = [first_image, last_image] if image_only else [first_image, {"type": "text", "text": " first"}, document, last_image, second_text]
+    prompt = " first\nsecond\n"
+    if original_text or edit == "edited":
+        prompt = original_text or edit
+        expected = [first_image, {"type": "text", "text": prompt}, document, last_image]
+    replay = HumanMessage(**response.input["messages"][0])
+    assert replay.content == expected
+    if not image_only:
+        sanitized = InputSanitizationMiddleware()._sanitize_message(replay)
+        assert sanitized is not None
+        assert [block["type"] for block in sanitized.content] == [block["type"] for block in expected]
+        for raw, framed in zip(expected, sanitized.content, strict=True):
+            if raw["type"] == "image_url":
+                assert framed == raw
+            elif raw["type"] == "text-plain":
+                assert framed["text"].startswith("--- BEGIN USER INPUT ---")
+                assert "&lt;system-reminder&gt;attachment body&lt;/system-reminder&gt;" in framed["text"]
+                assert "<system-reminder>" not in framed["text"]
+            else:
+                assert framed["text"] == f"--- BEGIN USER INPUT ---\n{raw['text']}\n--- END USER INPUT ---"
+        assert sanitized.additional_kwargs[ORIGINAL_USER_CONTENT_KEY] == prompt
+        assert restore_original_human_message(sanitized).content == expected
+        assert replay.content == expected
+
+
+@pytest.mark.parametrize("edit", [None, "caption A\ncaption B", "updated"])
+@pytest.mark.parametrize("checkpoint_shape", ["upload", "legacy-upload", "legacy-raw", "legacy-preamble"])
+def test_prepare_replay_restores_uploaded_blocks(checkpoint_shape, edit, tmp_path):
+    from app.gateway.routers import thread_runs
+    from deerflow.agents.middlewares.uploads_middleware import UploadsMiddleware
+
+    image_a = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}}
+    image_b = {"type": "image_url", "image_url": {"url": "data:image/png;base64,Yg=="}}
+    document = {"type": "text-plain", "mime_type": "text/plain", "text": "body"}
+    original = [image_a, {"type": "text", "text": " caption A"}, document, image_b, {"type": "text", "text": "caption B\n"}]
+    human = HumanMessage(id="human-1", content=original, additional_kwargs={"files": [{"filename": "info.txt"}], "skill_references": ["research"]})
+    if checkpoint_shape != "legacy-raw":
+        update = UploadsMiddleware(base_dir=str(tmp_path)).before_agent({"messages": [human]}, SimpleNamespace(context={}))
+        human = update["messages"][-1]
+    if checkpoint_shape == "legacy-preamble":
+        human.content[0]["text"] = human.content[0]["text"].replace("current_uploads", "uploaded_files")
+    if checkpoint_shape in {"legacy-upload", "legacy-raw"}:
+        # Prior versions joined every block with a text field, including the document.
+        human.additional_kwargs[ORIGINAL_USER_CONTENT_KEY] = " caption A\nbody\ncaption B\n"
+    head = _checkpoint("head", [human, AIMessage(id="ai-1", content="answer v1")])
+    event_store, run_manager = _answer_run_fixtures()
+    request = _request(FakeCheckpointer([head, _checkpoint("human", [human]), _checkpoint("base", [])]), event_store, run_manager=run_manager)
+
+    if edit is None:
+        response = asyncio.run(thread_runs._prepare_regenerate_payload("thread-1", "ai-1", request))
+    else:
+        response = asyncio.run(thread_runs._prepare_edit_regenerate_payload("thread-1", "human-1", edit, request))
+    replay = response.input["messages"][0]
+    if edit == "updated":
+        assert replay["content"] == [image_a, {"type": "text", "text": edit}, document, image_b]
+        assert "skill_references" not in replay["additional_kwargs"]
+    else:
+        assert replay["content"] == original
+        assert replay["additional_kwargs"]["skill_references"] == ["research"]
+
+
+def test_regenerate_keeps_user_authored_upload_tag_and_caption_matching_document():
+    from app.gateway.routers import thread_runs
+
+    literal = "<current_uploads>example</current_uploads>\n\n"
+    blocks = [{"type": "text", "text": literal}, {"type": "text-plain", "text": "body"}, {"type": "text", "text": "body"}]
+    human = HumanMessage(content=blocks, additional_kwargs={ORIGINAL_USER_CONTENT_KEY: literal + "\nbody\nbody"})
+
+    assert thread_runs._clean_human_message_for_regenerate(human)["content"] == blocks
 
 
 def test_prepare_regenerate_payload_returns_clean_input_and_base_checkpoint():
@@ -940,6 +1050,76 @@ def test_prepare_edit_regenerate_payload_returns_new_human_and_edit_metadata():
             "referenced_message_contexts": [{"message_id": "ai-prev", "quote": "quoted"}],
         },
     }
+
+
+_ALICE = {"namespace": "example.team", "provider": "members", "id": "alice", "label": "Alice Chen"}
+
+
+@pytest.mark.parametrize(
+    ("replacement_text", "expected"),
+    [
+        (
+            "@skill-a @skill-b ask @Alice Chen to review the Globex contract",
+            {"skill_references": ["skill-a", "skill-b"], "extension_mentions": [_ALICE]},
+        ),
+        ("@skill-a review the Globex contract", {"skill_references": ["skill-a"]}),
+        ("review the Globex contract (@skill-b)", {"skill_references": ["skill-b"]}),
+        ("审核 Globex 合同，@skill-a", {"skill_references": ["skill-a"]}),
+        ("review the Globex contract", {}),
+        ("@skill-ab and @Alice Chenko review Globex", {}),
+        ("@skill-b send the report to reviewer@skill-a.example", {"skill_references": ["skill-b"]}),
+        ("see https://wiki.example/@skill-a for Globex", {}),
+        ("ask **@Alice Chen** and `@skill-b` to review Globex", {"skill_references": ["skill-b"], "extension_mentions": [_ALICE]}),
+        ("send the report to reviewer_@skill-a.example", {}),
+        ("ask _@Alice Chen_ and __@skill-a__ for a summary", {"skill_references": ["skill-a"], "extension_mentions": [_ALICE]}),
+        ("_@skill-a_extra and @skill-a_extra for Globex", {}),
+        ("@skill-a\u0301 review the Globex contract", {}),
+    ],
+)
+def test_prepare_edit_regenerate_payload_keeps_mentions_still_in_text(replacement_text: str, expected: dict):
+    """The edit box shows @ selections as "@label" text; deleting it drops the selection."""
+    source = "@skill-a @skill-b ask @Alice Chen to review the Acme contract"
+    kwargs = {"skill_references": ["skill-a", "skill-b"], "extension_mentions": [_ALICE]}
+    assert _edited_kwargs(source, kwargs, replacement_text) == expected
+
+
+_ALICE_LI = {"namespace": "example.team", "provider": "members", "id": "alice-li", "label": "Alice"}
+_ALICE_WU = {"namespace": "example.team", "provider": "members", "id": "alice-wu", "label": "Alice"}
+
+
+@pytest.mark.parametrize(
+    ("replacement_text", "expected"),
+    [
+        ("@Alice Chen review the Globex contract", [_ALICE]),
+        ("@Alice and @Alice Chen review the Globex contract", [_ALICE]),
+        ("@Alice, @Alice and @Alice Chen review the Globex contract", [_ALICE_LI, _ALICE_WU, _ALICE]),
+        ("@Alice, @Alice review the Globex contract", [_ALICE_LI, _ALICE_WU]),
+    ],
+)
+def test_prepare_edit_regenerate_payload_matches_longest_label_and_drops_ambiguous_ones(replacement_text: str, expected: list):
+    """The longest label wins; two picks shown as "@Alice" stay only while both "@Alice" do."""
+    source = "@Alice, @Alice and @Alice Chen review the Acme contract"
+    kwargs = {"extension_mentions": [_ALICE_LI, _ALICE_WU, _ALICE]}
+    assert _edited_kwargs(source, kwargs, replacement_text) == {"extension_mentions": expected}
+
+
+def _edited_kwargs(source: str, source_kwargs: dict, replacement_text: str) -> dict:
+    from app.gateway.routers import thread_runs
+
+    human = HumanMessage(id="human-1", content=source, additional_kwargs=source_kwargs)
+    ai = AIMessage(id="ai-1", content="answer v1")
+    checkpointer = FakeCheckpointer([_checkpoint("ckpt-ai", [human, ai]), _checkpoint("ckpt-base", [])])
+    event_store, run_manager = _answer_run_fixtures()
+
+    response = asyncio.run(
+        thread_runs._prepare_edit_regenerate_payload(
+            "thread-1",
+            "human-1",
+            replacement_text,
+            _request(checkpointer, event_store, run_manager=run_manager),
+        )
+    )
+    return response.input["messages"][0]["additional_kwargs"]
 
 
 @pytest.mark.parametrize(("replacement_text", "unchanged"), [("  original question\n", True), ("updated question", False)])
