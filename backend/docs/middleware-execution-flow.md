@@ -23,6 +23,10 @@
 
 主 agent **14 个** middleware（`make_lead_agent`），subagent **4 个**（ThreadData、Sandbox、Guardrail、ToolErrorHandling）。`create_deerflow_agent` Phase 1 实现 **13 个**（Guardrail 仅支持自定义实例，无内置默认）。
 
+## 工具结果配对
+
+发给模型的历史中，工具结果只匹配它之前最近一次声明同一 `tool_call_id` 的助手消息。其他 ID 的调用不改变这条归属；同一 ID 被重新声明后，结果不能再回填旧批次，也不能匹配尚未出现的调用。没有匹配结果的调用用错误占位补齐；无法匹配的结果从本次请求中省略。这个修补不会改写 checkpoint。
+
 ## 执行流程
 
 LangChain `create_agent` 的规则：

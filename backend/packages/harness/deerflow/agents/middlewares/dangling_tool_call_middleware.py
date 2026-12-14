@@ -473,54 +473,47 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
     def _build_patched_messages(self, messages: list) -> list | None:
         """Return messages with tool results grouped after their tool-call AIMessage.
 
+        A result can only fill a slot in the most recent preceding AIMessage
+        that declared its ID. Redeclaring an ID closes its earlier slots.
         This normalizes model-bound causal order before provider serialization while
         preserving already-valid transcripts unchanged.
         """
         normalized = self._normalize_tool_call_ids(messages)
 
-        tool_messages_by_id: dict[str, deque[ToolMessage]] = defaultdict(deque)
-        for msg in normalized:
-            if isinstance(msg, ToolMessage):
-                tool_messages_by_id[msg.tool_call_id].append(msg)
-
-        tool_call_ids: set[str] = set()
-        for msg in normalized:
-            if getattr(msg, "type", None) != "ai":
-                continue
-            for tc in self._message_tool_calls(msg):
-                tc_id = tc.get("id")
-                if tc_id:
-                    tool_call_ids.add(tc_id)
+        calls_by_batch: dict[int, list[dict]] = {}
+        open_slots: dict[str, deque[tuple[int, int]]] = {}
+        results_by_slot: dict[tuple[int, int], ToolMessage] = {}
+        drop_count = 0
+        for batch_index, msg in enumerate(normalized):
+            if getattr(msg, "type", None) == "ai":
+                calls = self._message_tool_calls(msg)
+                if calls:
+                    calls_by_batch[batch_index] = calls
+                batch_slots: dict[str, deque[tuple[int, int]]] = defaultdict(deque)
+                for call_index, tc in enumerate(calls):
+                    if tc_id := tc.get("id"):
+                        batch_slots[tc_id].append((batch_index, call_index))
+                open_slots.update(batch_slots)
+            elif isinstance(msg, ToolMessage):
+                slots = open_slots.get(msg.tool_call_id)
+                if slots:
+                    results_by_slot[slots.popleft()] = msg
+                else:
+                    drop_count += 1
 
         patched: list = []
         patch_count = 0
-        drop_count = 0
-        for msg in normalized:
+        for batch_index, msg in enumerate(normalized):
             if isinstance(msg, ToolMessage):
-                if msg.tool_call_id in tool_call_ids:
-                    continue  # Will be re-emitted after its AIMessage
-                # Orphan: ToolMessage whose originating AIMessage tool_call is
-                # no longer in the request (e.g. removed by summarization).
-                # Drop it silently from the model request so strict providers
-                # do not reject it with HTTP 400. Persisted state is untouched;
-                # this only affects the single model call.
-                drop_count += 1
                 continue
 
-            sanitized_msg = self._sanitize_ai_message_tool_calls(msg)
-            patched.append(sanitized_msg)
-            if getattr(msg, "type", None) != "ai":
-                continue
-
-            # Intentionally inspect the original message so empty names can be
-            # classified before the sanitized message replaces them.
-            for tc in self._message_tool_calls(msg):
+            patched.append(self._sanitize_ai_message_tool_calls(msg))
+            for call_index, tc in enumerate(calls_by_batch.get(batch_index, ())):
                 tc_id = tc.get("id")
                 if not tc_id:
                     continue
 
-                tool_msg_queue = tool_messages_by_id.get(tc_id)
-                existing_tool_msg = tool_msg_queue.popleft() if tool_msg_queue else None
+                existing_tool_msg = results_by_slot.get((batch_index, call_index))
                 if existing_tool_msg is not None:
                     if tc.get("invalid_tool_name") and _has_invalid_tool_name(existing_tool_msg.name):
                         existing_tool_msg = existing_tool_msg.model_copy(update={"name": tc["name"]})

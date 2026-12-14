@@ -579,9 +579,9 @@ class TestBuildPatchedMessagesPatching:
         assert patched[3].tool_call_id == "web_search:11"
         assert patched[3].status == "error"
 
-    def test_reused_tool_call_id_consumes_later_result_for_first_dangling_occurrence(self):
+    def test_reused_tool_call_id_keeps_later_result_with_its_own_call(self):
         mw = DanglingToolCallMiddleware()
-        result = _tool_msg("web_search:11", "web_search")
+        result = ToolMessage(content="second search failed", tool_call_id="web_search:11", name="web_search", status="error")
         msgs = [
             _ai_with_tool_calls([_tc("web_search", "web_search:11")]),
             _ai_with_tool_calls([_tc("web_search", "web_search:11")]),
@@ -591,11 +591,37 @@ class TestBuildPatchedMessagesPatching:
         patched = mw._build_patched_messages(msgs)
 
         assert patched is not None
-        assert patched[1] is result
-        assert patched[1].status == "success"
-        assert isinstance(patched[3], ToolMessage)
-        assert patched[3].tool_call_id == "web_search:11"
-        assert patched[3].status == "error"
+        assert isinstance(patched[1], ToolMessage)
+        assert patched[1].tool_call_id == "web_search:11"
+        assert patched[1].status == "error"
+        assert patched[1].content != result.content
+        assert patched[3] is result
+
+    def test_extra_result_cannot_fill_an_earlier_batch_with_the_same_id(self):
+        mw = DanglingToolCallMiddleware()
+        first = _ai_with_tool_calls([_tc("web_search", "web_search:11")])
+        second = _ai_with_tool_calls([_tc("web_search", "web_search:11")])
+        result = _tool_msg("web_search:11", "web_search")
+        duplicate = ToolMessage(content="duplicate result", tool_call_id="web_search:11", name="web_search")
+
+        patched = mw._build_patched_messages([first, second, result, duplicate])
+
+        assert patched is not None
+        assert len(patched) == 4
+        assert patched[1].status == "error"
+        assert patched[3] is result
+
+    def test_result_before_its_id_is_declared_is_not_adopted_by_a_later_call(self):
+        mw = DanglingToolCallMiddleware()
+        orphan = _tool_msg("web_search:11", "web_search")
+        later = _ai_with_tool_calls([_tc("web_search", "web_search:11")])
+
+        patched = mw._build_patched_messages([orphan, later])
+
+        assert patched is not None
+        assert len(patched) == 2
+        assert patched[0] is later
+        assert patched[1].status == "error"
 
     def test_tool_results_are_grouped_with_their_own_ai_turn_across_multiple_ai_messages(self):
         mw = DanglingToolCallMiddleware()
