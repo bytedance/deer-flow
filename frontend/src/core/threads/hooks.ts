@@ -3102,11 +3102,18 @@ export function useThreadStream({
     [onStreamThreadId],
   );
 
-  // The SDK still reports loading while it awaits history after a 409
-  // or truncated SSE. No stream follows this run during that wait.
+  // The SDK awaits history after the stream closes. That wait belongs
+  // to the old run even if the Gateway has already admitted a queued run.
+  // Leave SDK joins serialized, but keep status, usage and Stop independent.
+  const streamOwner = sdkRunIdRef.current;
   const streamLoading =
     isThreadLoading &&
-    !(observedId && statusOnlyRunRef.current?.run_id === observedId);
+    !(
+      streamOwner &&
+      (statusOnlyRunRef.current?.run_id === streamOwner ||
+        completedRunIdsRef.current.has(streamOwner) ||
+        endedRunIds.has(streamOwner))
+    );
   const unfollowedActiveRunId = !streamLoading ? knownActiveRunId : undefined;
 
   // Remember confirmed ends before refreshing history: a lagging status or
@@ -3120,7 +3127,13 @@ export function useThreadStream({
       if (activeRunId && sdkRun !== activeRunId)
         conflictingRunsRef.current = runs;
     }
-    if (!isThreadLoading && usageRunEnded) sdkRunIdRef.current = null;
+    if (
+      !isThreadLoading &&
+      streamOwner &&
+      completedRunIdsRef.current.has(streamOwner)
+    ) {
+      sdkRunIdRef.current = null;
+    }
     const newlyEnded =
       observedId &&
       endedRunIds.has(observedId) &&
@@ -3151,7 +3164,7 @@ export function useThreadStream({
     onStreamThreadId,
     queryClient,
     threadId,
-    usageRunEnded,
+    streamOwner,
     unfollowedActiveRunId,
   ]);
 
@@ -3202,7 +3215,7 @@ export function useThreadStream({
       unavailable?.thread_id === stoppedThreadId &&
       !completedRunIdsRef.current.has(unavailable.run_id)
         ? unavailable.run_id
-        : !thread.isLoading
+        : !streamLoading
           ? knownActiveRunId
           : undefined;
     if (stoppedThreadId && !isMock) {
@@ -3233,6 +3246,7 @@ export function useThreadStream({
     displayThreadId,
     knownActiveRunId,
     observeRun,
+    streamLoading,
     isMock,
     queryClient,
     settlePendingApproval,
@@ -4263,8 +4277,7 @@ export function useThreadStream({
       // Run Inputs gates the composer, not visibility of a server-side run.
       active:
         onStreamThreadId === threadId &&
-        ((streamLoading && !(sdkRun && usageRunEnded)) ||
-          !!unfollowedActiveRunId),
+        (streamLoading || !!unfollowedActiveRunId),
       settledRunId:
         onStreamThreadId === threadId && usageRunEnded ? observedId : undefined,
     },
