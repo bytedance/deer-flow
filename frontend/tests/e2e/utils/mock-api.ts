@@ -2107,7 +2107,7 @@ export function mockLangGraphAPI(
   // Token usage — the chat header polls this per thread. Without a mock the
   // request falls through to a gateway that is not running under Playwright,
   // and a 401 there redirects the whole page to /login mid-test.
-  void page.route("**/api/threads/*/token-usage", (route) => {
+  void page.route("**/api/threads/*/token-usage*", (route) => {
     if (route.request().method() === "GET") {
       const threadId = /\/api\/threads\/([^/]+)\/token-usage/.exec(
         route.request().url(),

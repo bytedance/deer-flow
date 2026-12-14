@@ -122,7 +122,7 @@ test("prefers backend thread usage for header totals", () => {
   });
 });
 
-test("adds current in-flight message usage to backend header totals", () => {
+test("does not add visible in-flight messages to an active snapshot", () => {
   const completedMessages = [
     {
       id: "ai-completed",
@@ -142,12 +142,11 @@ test("adds current in-flight message usage to backend header totals", () => {
     selectHeaderTokenUsage({
       backendUsage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
       messages: completedMessages,
-      pendingMessages: [completedMessages[1]!],
     }),
   ).toEqual({
-    inputTokens: 104,
-    outputTokens: 56,
-    totalTokens: 160,
+    inputTokens: 100,
+    outputTokens: 50,
+    totalTokens: 150,
   });
 });
 

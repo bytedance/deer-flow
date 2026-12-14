@@ -126,10 +126,6 @@ export default function ChatPage() {
   const [localSettings, setLocalSettings] = useLocalSettings();
   const { enabled: browserControlEnabled } = useBrowserControlEnabled();
   const { tokenUsageEnabled } = useModels();
-  const threadTokenUsage = useThreadTokenUsage(
-    isNewThread || isMock ? undefined : threadId,
-    { enabled: !isMock },
-  );
   const threadMetadata = useThreadMetadata(threadId, {
     enabled: !isNewThread && !isMock,
     isMock,
@@ -146,8 +142,6 @@ export default function ChatPage() {
     enabled: !isMock,
   });
   const branchThread = useBranchThread();
-  const backendTokenUsage = threadTokenUsageToTokenUsage(threadTokenUsage.data);
-  const contextUsage = selectContextUsage(threadTokenUsage.data);
   const mountedRef = useRef(false);
   useSpecificChatMode();
 
@@ -202,7 +196,6 @@ export default function ChatPage() {
 
   const {
     thread,
-    pendingUsageMessages,
     sendMessage,
     sendInput,
     runInputs,
@@ -253,6 +246,13 @@ export default function ChatPage() {
     restInterruptsLoading: threadMetadata.isLoading,
     restInterruptsError: threadMetadata.isError,
   });
+
+  const threadTokenUsage = useThreadTokenUsage(
+    isNewThread || isMock ? undefined : threadId,
+    { enabled: !isMock, active: tokenUsageEnabled && thread.isLoading },
+  );
+  const backendTokenUsage = threadTokenUsageToTokenUsage(threadTokenUsage.data);
+  const contextUsage = selectContextUsage(threadTokenUsage.data);
 
   useMarkOpenSidebarResult(
     isNewThread || isMock ? null : threadId,
@@ -673,7 +673,6 @@ export default function ChatPage() {
                     contextUsage={contextUsage}
                     enabled={tokenUsageEnabled}
                     messages={thread.messages}
-                    pendingMessages={pendingUsageMessages}
                     preferences={localSettings.tokenUsage}
                     onPreferencesChange={(preferences) =>
                       setLocalSettings("tokenUsage", preferences)
