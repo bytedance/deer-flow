@@ -88,6 +88,16 @@ test.describe("custom-agent knowledge scope", () => {
     await lastDocument.scrollIntoViewIfNeeded();
     await expect(lastDocument).toBeInViewport({ ratio: 1 });
     await lastDocument.check();
+    await expect(
+      dialog.getByPlaceholder("Search knowledge bases"),
+    ).toBeInViewport({
+      ratio: 1,
+    });
+    await expect(
+      dialog.getByText("1 selected", { exact: true }),
+    ).toBeInViewport({
+      ratio: 1,
+    });
     await expect(apply).toBeInViewport({ ratio: 1 });
     await apply.click();
     await expect(trigger).toHaveAttribute("aria-pressed", "true");

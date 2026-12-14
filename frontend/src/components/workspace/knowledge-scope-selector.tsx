@@ -424,7 +424,7 @@ export function KnowledgeScopeSelector({
           ))}
         </div>
         {draft.mode === "selected" && (
-          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-1">
+          <div className="flex min-h-0 flex-1 flex-col gap-3 p-1">
             <div className="relative">
               <SearchIcon className="text-muted-foreground absolute top-2.5 left-2.5 size-4" />
               <Input
@@ -452,7 +452,7 @@ export function KnowledgeScopeSelector({
                 {t.knowledge.scope.loadFailed}
               </p>
             ) : (
-              <div className="space-y-2">
+              <div className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain">
                 {query.data?.items.map((dataset) => {
                   const selected = selectedDatasets.get(dataset.id);
                   const expanded = expandedDatasetId === dataset.id;
