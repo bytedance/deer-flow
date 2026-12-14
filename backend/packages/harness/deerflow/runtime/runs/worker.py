@@ -2821,7 +2821,7 @@ def _on_bridge_cleanup_done(task: asyncio.Task[None], run_id: str) -> None:
 
 
 def _schedule_bridge_cleanup(bridge: StreamBridge, run_id: str, delay: float = 60) -> asyncio.Task[None]:
-    task = asyncio.create_task(bridge.cleanup(run_id, delay=delay))
+    task = _create_contextless_task(bridge.cleanup(run_id, delay=delay))
     _bridge_cleanup_tasks.add(task)
     task.add_done_callback(lambda t: _on_bridge_cleanup_done(t, run_id))
     return task
