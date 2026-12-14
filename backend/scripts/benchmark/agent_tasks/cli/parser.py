@@ -1,0 +1,48 @@
+"""Arguments and command routing for the agent task evals."""
+
+import argparse
+from pathlib import Path
+
+from . import commands
+
+
+def _output_directory(value: str) -> Path:
+    """An absolute path. A trial process runs in its own directory, where a relative path would name another place."""
+    return Path(value).resolve()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m scripts.benchmark.agent_tasks", description="End-to-end lead-agent task evals with paired arms.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    plan = sub.add_parser("plan", help="Preview the experiment without calling a model", description="Compare the assembled agents and preview the trial count without calling a model. Progress goes to stderr.")
+    plan.add_argument("experiment", help="A file, or a name in experiments/")
+    plan.add_argument("--json", action="store_true", help="Print the full plan as JSON without progress messages")
+    plan.add_argument("--out", type=_output_directory, default=None, help="Also write experiment.json and the arm records here")
+    plan.set_defaults(handler=commands.plan)
+
+    run = sub.add_parser("run", help="Run every trial through a real Gateway and collect evidence")
+    run.add_argument("experiment", help="A file, or a name in experiments/")
+    run.add_argument("--out", type=_output_directory, required=True)
+    run.add_argument("--live", action="store_true", help="Allow a model block that calls a provider")
+    run.set_defaults(handler=commands.run)
+
+    grade = sub.add_parser("grade", help="Grade collected evidence; no Gateway and no model call")
+    grade.add_argument("out", type=_output_directory)
+    grade.add_argument(
+        "--tasks",
+        type=_output_directory,
+        default=None,
+        metavar="DIR",
+        help="Grade with the tasks in DIR and not with the copies the plan staged, for a run whose checks were fixed afterwards; the report says so",
+    )
+    grade.set_defaults(handler=commands.grade)
+
+    report = sub.add_parser("report", help="Compare the arms from grades.jsonl")
+    report.add_argument("out", type=_output_directory)
+    report.set_defaults(handler=commands.report)
+
+    validate = sub.add_parser("validate-tasks", help="Run each task's checks over its reference and negative trees")
+    validate.add_argument("tasks", nargs="*", help="Task ids; every task when omitted")
+    validate.set_defaults(handler=commands.validate_tasks)
+    return parser

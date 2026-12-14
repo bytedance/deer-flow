@@ -679,7 +679,7 @@ def test_every_committed_script_loads():
 def test_run_exits_nonzero_when_no_trial_got_past_the_harness(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     # A caller that reads only the exit code must not take a run in which nothing ran for a result.
     outcomes = iter([["harness_error", "harness_error"], ["harness_error", "completed"], []])
-    monkeypatch.setattr(cli, "_load", lambda experiment: (None, []))
+    monkeypatch.setattr(cli.commands, "_load", lambda experiment: (None, []))
     monkeypatch.setattr(trial, "run_experiment", lambda spec, tasks, *, out, live: [SimpleNamespace(status=status) for status in next(outcomes)])
 
     assert cli.main(["run", "demo", "--out", "x"]) == 1

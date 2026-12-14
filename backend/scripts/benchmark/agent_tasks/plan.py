@@ -44,7 +44,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from itertools import product
 from pathlib import Path
@@ -69,6 +69,7 @@ from .config import (
     trial_context,
     values_in_files,
 )
+from .progress import ProgressCallback, emit
 from .scripted_model import ScriptFault, load_script
 from .spec import ExperimentSpec, TaskSpec, require_unique_tasks, seed_name_problems, stage_task, task_grader_digest, task_input_digest
 
@@ -482,7 +483,7 @@ def check_experiment(spec: ExperimentSpec, tasks: list[TaskSpec]) -> dict[str, s
     return values
 
 
-def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None = None, scripts_dir: Path | None = None, progress: Callable[[str], None] | None = None) -> ExperimentRecord:
+def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None = None, scripts_dir: Path | None = None, progress: ProgressCallback | None = None) -> ExperimentRecord:
     """Stage the inputs, assemble each arm for each task in its own process, and compare the arms.
 
     Writes ``experiment.json``, ``staged/`` and one ``arms/<arm>/arm.json``
@@ -494,8 +495,7 @@ def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | 
     """
     from .trial import SCRIPTS_DIR
 
-    if progress:
-        progress(f"Checking {spec.name} settings, tasks and scripts")
+    emit(progress, "checking", name=spec.name)
     scripts_dir = Path(scripts_dir or SCRIPTS_DIR).absolute()
     if out is not None:
         out = Path(out).absolute()
@@ -538,7 +538,7 @@ def stage_inputs(spec: ExperimentSpec, tasks: list[TaskSpec], root: Path, script
     return staged, scripts
 
 
-def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None, scripts_dir: Path | None = None, progress: Callable[[str], None] | None = None) -> ExperimentRecord:
+def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None, scripts_dir: Path | None = None, progress: ProgressCallback | None = None) -> ExperimentRecord:
     """``plan_experiment`` for a caller that has run ``check_experiment`` and ``check_scripts`` and holds ``out``."""
     started_at = datetime.now(UTC).isoformat()
     from .trial import SCRIPTS_DIR, assemble_in_subprocess
@@ -551,8 +551,7 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
     assemblies: dict[str, dict[str, dict[str, Any]]] = {arm: {} for arm in ("control", "treatment")}
     with tempfile.TemporaryDirectory(prefix="agent-tasks-plan-") as scratch:
         root = out if out is not None else Path(scratch) / "plan"
-        if progress:
-            progress("Staging inputs and hashing task files")
+        emit(progress, "staging")
         try:
             staged, scripts = stage_inputs(spec, tasks, root, scripts_dir, values)
         except BaseException:
@@ -563,8 +562,7 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
         digests = {task.id: TaskDigests(input=task_input_digest(task), grader=task_grader_digest(task)) for task in staged}
         total = len(staged) * len(assemblies)
         for index, (task, arm) in enumerate(product(staged, assemblies), start=1):
-            if progress:
-                progress(f"[{index}/{total}] Assembling {arm} agent for {task.id}")
+            emit(progress, "assembling", current=index, total=total, arm=arm, task_id=task.id)
             work = Path(scratch) / "assembly" / task.id / arm
             home = work / "home"
             assemblies[arm][task.id] = assemble_in_subprocess(
@@ -577,8 +575,7 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
                 salt=salt,
             )
 
-    if progress:
-        progress("Comparing agent settings, tools and middleware")
+    emit(progress, "comparing")
     diff: list[str] = []
     identical = []
     aliased = []
@@ -618,8 +615,7 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
         started_at=started_at,
     )
     if out is not None:
-        if progress:
-            progress("Saving the plan and agent descriptions")
+        emit(progress, "saving")
         write_json(out / EXPERIMENT_FILE, record)
         first = staged[0].id
         for arm, by_task in assemblies.items():
