@@ -209,11 +209,11 @@ async def web_search_tool(query: str, max_results: int | None = None) -> str:
     # `count` applies per section, so web + news together can exceed it. Web
     # results lead; the merged list is trimmed back to what the caller asked for.
     results = [r for section in ("web", "news") for r in (sections.get(section) or []) if isinstance(r, dict)]
-    if not results:
+    if not results and not (include or exclude):
         return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
 
     # Filter before the combined limit so matching news can replace excluded web hits.
-    if include or exclude:
+    if results and (include or exclude):
         results = await asyncio.to_thread(_filter_results, results, include, exclude)
 
     normalized_results = [

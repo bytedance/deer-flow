@@ -220,8 +220,14 @@ class TestWebSearchTool:
         assert [row["url"] for row in result] == ["" if host == "search.localhost" else f"https://{host}/" for host in expected]
         assert len(requests) == 1
 
-    async def test_domain_filters_preserve_empty_upstream_error(self, monkeypatch):
-        result, _ = await _search_offline(monkeypatch, {"include_domains": ["example.com"]}, {"results": {"web": []}})
+    @pytest.mark.parametrize("field", ["include_domains", "exclude_domains"])
+    async def test_empty_upstream_with_active_filter_returns_empty_list(self, monkeypatch: pytest.MonkeyPatch, field: str) -> None:
+        result, requests = await _search_offline(monkeypatch, {field: ["example.com"]}, {"results": {"web": [], "news": []}})
+        assert result == []
+        assert len(requests) == 1
+
+    async def test_empty_domain_lists_preserve_empty_upstream_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        result, _ = await _search_offline(monkeypatch, {"include_domains": [], "exclude_domains": []}, {"results": {"web": []}})
         assert result == {"error": "No results found", "query": "search terms"}
 
     @pytest.mark.parametrize("field", ["include_domains", "exclude_domains"])

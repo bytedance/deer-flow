@@ -1403,9 +1403,9 @@ With or without an API key, DeerFlow filters the original URLs locally,
 preserving the order within each section (web first, then news). It applies
 `max_results` to the remaining rows before the usual URL safety checks.
 The request stays unchanged and DeerFlow makes no extra requests to replace
-discarded results. If filtering removes every result, the tool returns `[]`.
-If You.com returned no results to begin with, the tool still reports
-`No results found`.
+discarded results. With either filter enabled, the tool returns `[]` when
+You.com finds no results or filtering removes every result. Without filters,
+an empty response keeps the existing `No results found` error.
 
 #### Serper source filters
 

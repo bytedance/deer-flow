@@ -122,7 +122,7 @@ async def test_youcom_config_lookup_does_not_block_loop(monkeypatch) -> None:
 
     result = await youcom_tools.web_search_tool.ainvoke({"query": "vector databases"})
 
-    assert '"error": "No results found"' in result
+    assert json.loads(result) == []
     assert config_threads, "config lookup must run"
     assert all(thread != loop_thread for thread in config_threads)
     assert filter_threads and loop_thread not in filter_threads
