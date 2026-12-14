@@ -1289,6 +1289,42 @@ def test_trial_respects_caller_sigint_handler(tmp_path: Path, monkeypatch: pytes
     _sealed(directory)
 
 
+@pytest.fixture
+def default_sigint():
+    # A background test runner may itself have inherited SIG_IGN.
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+@pytest.mark.usefixtures("default_sigint")
+def test_sigint_after_worker_exit_preserves_completed_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    task = load_tasks(["deliver-csv-summary"])[0]
+    _child(monkeypatch, _COMPLETED_CHILD)
+    popen = subprocess.Popen
+    exits = []
+
+    def launch(*args, **kwargs):
+        with popen(*args, **kwargs) as child:
+            exits.append(child.wait())
+            signal.raise_signal(signal.SIGINT)
+            signal.raise_signal(signal.SIGINT)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    with pytest.raises(KeyboardInterrupt):
+        _run_trial(_spec(), task, "control", 1, order=0, out=tmp_path, planned_fingerprint=None, script=None)
+
+    assert exits == [0]
+    directory = trial_dir(tmp_path, task.id, "control", 1)
+    record = TrialBundle(directory).record
+    assert record.status == "completed" and record.exit_code == 0 and record.error is None
+    _sealed(directory)
+
+
+@pytest.mark.usefixtures("default_sigint")
 @pytest.mark.parametrize("step", ["launch", "wait", "failed_launch"])
 def test_sigint_before_or_during_wait_cannot_leave_a_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str):
     task = load_tasks(["deliver-csv-summary"])[0]
@@ -1353,6 +1389,7 @@ def test_sigint_before_or_during_wait_cannot_leave_a_worker(tmp_path: Path, monk
         assert not [path for path in tmp_path.rglob("*") if path.is_file() and canary.encode() in path.read_bytes()]
 
 
+@pytest.mark.usefixtures("default_sigint")
 @pytest.mark.parametrize("step", ["_end_process_group", "finalizing", "redact_tree", "write_json", "seal_trial", "trial_finished", "reap", "thread"])
 def test_interrupt_during_finalization_seals_before_stopping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str):
     from concurrent.futures import ThreadPoolExecutor
