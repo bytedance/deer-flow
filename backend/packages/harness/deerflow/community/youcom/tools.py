@@ -29,14 +29,13 @@ You.com can attribute integration traffic; it is sent only to You.com hosts.
 The tool is a coroutine and sends its request through ``httpx.AsyncClient``. A
 sync client would run the whole tool on the default executor and hold one of
 that pool's threads for the network round-trip, so several providers queried in
-parallel queued behind each other. Two things in this module read from disk,
-and both are resolved off the event loop: the tool config (which stats the
-config file) always runs on an executor thread, and the ``User-Agent`` (which
-reads the installed package metadata) does so on its first, cold call only.
+parallel queued behind each other. Config reads and optional domain matching
+run off the event loop. The ``User-Agent`` reads installed package metadata
+on an executor thread on its first, cold call only.
 Later calls hit the in-memory cache and are read directly, so the hot path
 does not pay an executor round-trip for a string it already has.
 ``backend/tests/blocking_io/test_youcom_search_async.py`` pins the result — the
-request is awaited on the loop thread, and neither disk read runs there.
+request is awaited on the loop thread, and disk reads run off it.
 """
 
 import asyncio
@@ -142,6 +141,11 @@ async def _search(api_key: str | None, query: str, count: int) -> dict:
     return response.json()
 
 
+def _filter_results(results: list[dict], include: list[str], exclude: list[str]) -> list[dict]:
+    """Matching an internationalized host can load the Punycode codec from disk."""
+    return [r for r in results if matches_domain_scope(r.get("url"), include, exclude)]
+
+
 def _snippet(result: dict) -> str:
     """Prefer the extracted snippets; fall back to the meta description.
 
@@ -210,7 +214,7 @@ async def web_search_tool(query: str, max_results: int | None = None) -> str:
 
     # Filter before the combined limit so matching news can replace excluded web hits.
     if include or exclude:
-        results = [r for r in results if matches_domain_scope(r.get("url"), include, exclude)]
+        results = await asyncio.to_thread(_filter_results, results, include, exclude)
 
     normalized_results = [
         {

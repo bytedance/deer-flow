@@ -23,6 +23,7 @@ The probes below assert the whole fix:
 """
 
 import asyncio
+import json
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,7 +36,7 @@ from deerflow.community.youcom import tools as youcom_tools
 pytestmark = pytest.mark.asyncio
 
 
-def _patch_transport(monkeypatch, request_threads: list[int], clients: list[str]) -> None:
+def _patch_transport(monkeypatch, request_threads: list[int], clients: list[str], *, web: list[dict] | None = None) -> None:
     """Answer every request locally and record the thread that served it.
 
     The provider's module holds the shared ``httpx`` module, so the reference
@@ -47,7 +48,7 @@ def _patch_transport(monkeypatch, request_threads: list[int], clients: list[str]
 
     def respond(request: httpx.Request) -> httpx.Response:
         request_threads.append(threading.get_ident())
-        return httpx.Response(200, json={"results": {"web": []}})
+        return httpx.Response(200, json={"results": {"web": web or []}})
 
     transport = httpx.MockTransport(respond)
 
@@ -125,6 +126,31 @@ async def test_youcom_config_lookup_does_not_block_loop(monkeypatch) -> None:
     assert all(thread != loop_thread for thread in config_threads)
     assert filter_threads and loop_thread not in filter_threads
     assert clients == ["AsyncClient"], "the request must go out through the async client"
+
+
+async def test_youcom_result_domain_matching_runs_off_the_loop(monkeypatch) -> None:
+    """An ASCII filter leaves the first Punycode codec load to the result matcher."""
+    loop_thread = threading.get_ident()
+    match_threads: list[int] = []
+    match = youcom_tools.matches_domain_scope
+
+    def track_match(url: object, include: list[str], exclude: list[str]) -> bool:
+        match_threads.append(threading.get_ident())
+        return match(url, include, exclude)
+
+    def load_config() -> SimpleNamespace:
+        extra = {"api_key": "synthetic-key", "exclude_domains": ["example.com"]}
+        return SimpleNamespace(get_tool_config=lambda _name: SimpleNamespace(model_extra=extra))
+
+    url = "https://xn--bcher-kva.de/"
+    monkeypatch.setattr(youcom_tools, "matches_domain_scope", track_match)
+    _patch_config(monkeypatch, load_config)
+    _patch_transport(monkeypatch, [], [], web=[{"url": url}, {"url": "https://example.com/"}])
+
+    result = await youcom_tools.web_search_tool.ainvoke({"query": "books"})
+
+    assert [row["url"] for row in json.loads(result)] == [url]
+    assert match_threads and loop_thread not in match_threads
 
 
 async def test_youcom_user_agent_reads_metadata_off_the_loop_once(monkeypatch) -> None:
