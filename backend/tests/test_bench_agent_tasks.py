@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -676,16 +676,22 @@ def test_every_committed_script_loads():
     assert all(load_script(path) for path in scripts)
 
 
-def test_run_exits_nonzero_when_no_trial_got_past_the_harness(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+def test_run_exits_nonzero_when_no_trial_got_past_the_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     # A caller that reads only the exit code must not take a run in which nothing ran for a result.
     outcomes = iter([["harness_error", "harness_error"], ["harness_error", "completed"], []])
-    monkeypatch.setattr(cli.commands, "_load", lambda experiment: (None, []))
-    monkeypatch.setattr(trial, "run_experiment", lambda spec, tasks, *, out, live: [SimpleNamespace(status=status) for status in next(outcomes)])
 
-    assert cli.main(["run", "demo", "--out", "x"]) == 1
+    def run(spec, tasks, *, out, live, progress):
+        return [TrialBundle(synthetic.write_trial(out, task_id=tasks[0].id, rep=index, status=status)).record for index, status in enumerate(next(outcomes), 1)]
+
+    monkeypatch.setattr(trial, "run_experiment", run)
+
+    assert cli.main(["run", "smoke", "--out", str(tmp_path / "all")]) == 1
     assert "every trial failed in the harness" in capsys.readouterr().err
-    assert cli.main(["run", "demo", "--out", "x"]) == 0
-    assert cli.main(["run", "demo", "--out", "x"]) == 0
+    assert cli.main(["run", "smoke", "--out", str(tmp_path / "some"), "--json"]) == 0
+    result = capsys.readouterr()
+    summary = json.loads(result.out)
+    assert result.err == "" and summary["overall"]["completed"] == summary["overall"]["harness_error"] == 1
+    assert cli.main(["run", "smoke", "--out", str(tmp_path / "none")]) == 0
 
 
 def test_cli_exposes_the_pipeline_stages():

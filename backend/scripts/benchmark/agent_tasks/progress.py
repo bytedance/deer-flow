@@ -4,7 +4,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-Phase = Literal["checking", "staging", "assembling", "comparing", "saving"]
+from .bundle import ExperimentRecord, TrialRecord
+
+Phase = Literal["checking", "staging", "assembling", "comparing", "saving", "planning", "planned", "trial_started", "finalizing", "trial_finished"]
 
 
 @dataclass(frozen=True)
@@ -15,6 +17,10 @@ class ProgressEvent:
     arm: str = ""
     current: int = 0
     total: int = 0
+    turns: int = 0
+    rep: int = 0
+    plan: ExperimentRecord | None = None
+    record: TrialRecord | None = None
 
 
 ProgressCallback = Callable[[ProgressEvent], None]

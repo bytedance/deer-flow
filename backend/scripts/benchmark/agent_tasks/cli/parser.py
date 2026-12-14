@@ -21,10 +21,15 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--out", type=_output_directory, default=None, help="Also write experiment.json and the arm records here")
     plan.set_defaults(handler=commands.plan)
 
-    run = sub.add_parser("run", help="Run every trial through a real Gateway and collect evidence")
+    run = sub.add_parser(
+        "run",
+        help="Plan, run trials through the Gateway and collect evidence",
+        description="Build a fresh plan and run each trial through a real Gateway. Follow progress on stderr and read the execution summary on stdout. Use grade afterwards to check task outcomes.",
+    )
     run.add_argument("experiment", help="A file, or a name in experiments/")
-    run.add_argument("--out", type=_output_directory, required=True)
-    run.add_argument("--live", action="store_true", help="Allow a model block that calls a provider")
+    run.add_argument("--out", type=_output_directory, required=True, metavar="DIR", help="New or empty directory for the plan and trial evidence")
+    run.add_argument("--json", action="store_true", help="Print one JSON execution summary without progress messages")
+    run.add_argument("--live", action="store_true", help="Allow calls to a model provider (charges may apply)")
     run.set_defaults(handler=commands.run)
 
     grade = sub.add_parser("grade", help="Grade collected evidence; no Gateway and no model call")

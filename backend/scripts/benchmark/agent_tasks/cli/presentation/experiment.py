@@ -13,7 +13,7 @@ def setting(spec: ExperimentSpec) -> str:
 
     paths = changed_paths(spec)
     if len(paths) != 1:
-        return f"{spec.declared_lever} ({len(paths)} changes, see --json)"
+        return f"{spec.declared_lever} ({len(paths)} changes, see plan --json)"
     section, keys = paths[0]
     name = format_path(keys, "context" if section == "context" else "")
     values = []
@@ -24,13 +24,13 @@ def setting(spec: ExperimentSpec) -> str:
         elif isinstance(patch[keys], bool | float | int) or patch[keys] is None:
             values.append(json.dumps(patch[keys]))
         else:
-            return f"{name} (see --json for values)"
+            return f"{name} (see plan --json for values)"
     return f"{name}   control={values[0]}  treatment={values[1]}"
 
 
 def preview(items: list[str]) -> str:
     names = ", ".join(items[:3])
-    return names if len(items) <= 3 else f"{names} (+{len(items) - 3} more, see --json)"
+    return names if len(items) <= 3 else f"{names} (+{len(items) - 3} more, see plan --json)"
 
 
 def planned_size(count: int, repeats: int) -> str:
@@ -38,15 +38,16 @@ def planned_size(count: int, repeats: int) -> str:
     return f"{count * 2 * repeats} trials ({size})"
 
 
-def model_info(spec: ExperimentSpec, tasks: list[TaskSpec]) -> tuple[str, bool]:
+def model_info(spec: ExperimentSpec, tasks: list[TaskSpec]) -> tuple[str, str]:
     models = [model for _, _, _, model in merged_models(spec, tasks)]
-    live = any(not is_scripted(model) for model in models)
+    scripted = [is_scripted(model) for model in models]
+    mode = "scripted" if all(scripted) else "mixed" if any(scripted) else "live"
     names = list(dict.fromkeys(str(model.get("name") or "unnamed") for model in models))
-    return preview(names), live
+    return preview(names), mode
 
 
 def agent_diff(record: ExperimentRecord) -> str:
-    diff = preview(record.descriptor_diff)
+    diff = preview(record.descriptor_diff) or "No changed paths reported"
     if record.descriptor_diff == ["effective_policies.deferred_tools"]:
         diff += " (tool list unchanged)"
     return diff

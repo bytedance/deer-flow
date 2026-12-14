@@ -30,6 +30,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -66,6 +67,7 @@ from .bundle import (
     write_jsonl,
 )
 from .config import BACKEND_DIR, env_references, is_scripted, isolated_env, merged_models, prepare_home, redact, redact_text, redact_tree, redaction_values, trial_budget, trial_config, trial_context, trial_model_name
+from .progress import ProgressCallback, emit
 from .scripted_model import SCRIPT_ENV
 from .spec import MAX_STEPS, ROOT, Budget, ExperimentSpec, TaskSpec, require_unique_tasks
 
@@ -156,6 +158,7 @@ def run_experiment(
     live: bool = False,
     scripts_dir: Path | None = None,
     kill_grace_seconds: float = KILL_GRACE_SECONDS,
+    progress: ProgressCallback | None = None,
 ) -> list[TrialRecord]:
     """Plan, then run every trial one at a time. Returns the trial records in order.
 
@@ -168,6 +171,7 @@ def run_experiment(
     """
     from .plan import check_experiment, check_patches, check_scripts, claim_output, plan_claimed, require_new_output, trial_references
 
+    emit(progress, "checking", name=spec.name)
     out = Path(out).absolute()
     scripts_dir = Path(scripts_dir or SCRIPTS_DIR).absolute()
     require_new_output(out)
@@ -181,14 +185,17 @@ def run_experiment(
     check_experiment(spec, tasks)
     check_scripts(spec, tasks, scripts_dir)
     claim_output(out)
-    plan_claimed(spec, tasks, out=out, scripts_dir=scripts_dir)
+    emit(progress, "planning")
+    plan_claimed(spec, tasks, out=out, scripts_dir=scripts_dir, progress=progress)
     experiment = read_experiment(out)
     if experiment is None:
         raise ValueError(f"plan wrote no experiment record to {out}")
+    emit(progress, "planned", plan=experiment)
     names = sorted(trial_references(spec, tasks))
 
     records = []
-    for order, (task, arm, rep) in enumerate(schedule(spec, tasks)):
+    trials = schedule(spec, tasks)
+    for order, (task, arm, rep) in enumerate(trials):
         try:
             staged = load_staged_task(out, task.id, experiment)
         except ValueError as error:
@@ -198,7 +205,7 @@ def run_experiment(
             script = script_path(staged, staged_scripts_dir(out))
             if script.is_symlink() or not script.is_file() or file_sha256(script) != experiment.scripts[task.id]:
                 raise ValueError(f"the plan's copy of the script of task {task.id} was changed or lost after planning; the arms would not play the planned script, so the run stops here")
-        print(f"[{order + 1}] {task.id} {arm} rep {rep}", file=sys.stderr, flush=True)
+        emit(progress, "trial_started", task_id=task.id, arm=arm, rep=rep, current=order + 1, total=len(trials), turns=len(staged.turns))
         records.append(
             run_trial(
                 spec,
@@ -211,6 +218,7 @@ def run_experiment(
                 script=script,
                 kill_grace_seconds=kill_grace_seconds,
                 redact_names=names,
+                progress=progress,
             )
         )
     _refuse_identical_pairs(records)
@@ -245,6 +253,7 @@ def run_trial(
     kill_grace_seconds: float = KILL_GRACE_SECONDS,
     extra_env: dict[str, str] | None = None,
     redact_names: list[str] | None = None,
+    progress: ProgressCallback | None = None,
 ) -> TrialRecord:
     """Run one trial process and return its record, writing one if the process could not.
 
@@ -326,6 +335,8 @@ def run_trial(
                 if returncode is None:
                     returncode = process.wait()
 
+    # Observers can stop polling before the parent redacts and seals the files.
+    emit(progress, "finalizing")
     # The code the process exited with on its own; ``None`` when it never ran or the parent killed it.
     exit_code = returncode if not_started is None and not killed and interrupted is None else None
     notes = _clear_foreign_files(directory)
@@ -341,16 +352,16 @@ def run_trial(
         elif note:
             notes.append(note)
     if record is None:
-        progress, progress_note = _read_progress(directory / PROGRESS_FILE)
+        snapshot, progress_note = _read_progress(directory / PROGRESS_FILE)
         if progress_note:
             notes.append(progress_note)
-        phase: TrialPhase = progress["phase"] or "setup"
+        phase: TrialPhase = snapshot["phase"] or "setup"
         if not_started is not None:
             status: TrialStatus = "harness_error"
             error = TrialError(phase="setup", type="TrialNotStarted", message=f"the trial process could not be started: {type(not_started).__name__}: {not_started}")
         elif interrupted is not None:
             status = "harness_error"
-            error = TrialError(phase=progress["phase"] or "run", type="Interrupted", message="the experiment was interrupted while this trial ran; its process group was ended")
+            error = TrialError(phase=snapshot["phase"] or "run", type="Interrupted", message="the experiment was interrupted while this trial ran; its process group was ended")
         elif killed:
             status = "timeout"
             error = TrialError(phase=phase, type="TrialKilled", message=f"the trial process outlived its wall budget of {budget.wall_seconds}s by {kill_grace_seconds}s and was killed")
@@ -367,8 +378,8 @@ def run_trial(
             order=order,
             status=status,
             error=error,
-            thread_id=progress["thread_id"],
-            run_ids=progress["run_ids"],
+            thread_id=snapshot["thread_id"],
+            run_ids=snapshot["run_ids"],
             interaction=task.interaction,
             model_name=model_name,
             assembly_fingerprint=None,
@@ -381,6 +392,7 @@ def run_trial(
         _append_log(log_path, f"agent-tasks: {'; '.join(notes)}")
     record = record.model_copy(update={"execution_id": experiment.execution_id, "exit_code": exit_code})
     record = _finish(out, directory, values, record)
+    emit(progress, "trial_finished", record=record)
     if interrupted is not None:
         raise interrupted
     return record
@@ -420,11 +432,28 @@ def _child_record(path: Path, identity: dict[str, Any]) -> tuple[TrialRecord | N
     return record, None
 
 
-def _read_progress(path: Path) -> tuple[dict[str, Any], str | None]:
+def trial_progress(directory: Path) -> tuple[str | None, int]:
+    """Return only the last observed phase and number of started turns, never IDs."""
+    snapshot, note = _read_progress(directory / PROGRESS_FILE, polling=True)
+    return (None, 0) if note else (snapshot["phase"], len(snapshot["run_ids"]))
+
+
+def _poll_progress_file(path: Path) -> Any:
+    """Bound reads while a child could still replace the file with a link or FIFO."""
+    if not stat.S_ISREG(path.lstat().st_mode):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            return None
+        return json.loads(stream.read(1024 * 1024).decode("utf-8"))
+
+
+def _read_progress(path: Path, *, polling: bool = False) -> tuple[dict[str, Any], str | None]:
     """What the trial process reached, read defensively: a torn, foreign or ill-typed file reads as nothing."""
     empty: dict[str, Any] = {"phase": None, "thread_id": None, "run_ids": []}
     try:
-        data = read_json(path)
+        data = _poll_progress_file(path) if polling else read_json(path)
     except FileNotFoundError:
         return empty, None
     except (OSError, ValueError, RecursionError) as exc:

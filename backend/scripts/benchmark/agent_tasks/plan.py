@@ -262,8 +262,7 @@ def claim_output(out: Path) -> Path:
     directory taken. The file stays for the life of the output directory.
     """
     out = Path(out).absolute()
-    if out.exists() and (not out.is_dir() or any(out.iterdir())):
-        raise PlanRefused(f"{out} exists and is not empty; the output directory must be new or empty, so one experiment's files never mix with another's")
+    require_new_output(out)
     out.mkdir(parents=True, exist_ok=True)
     try:
         descriptor = os.open(out / OWNER_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
@@ -280,7 +279,8 @@ def claim_output(out: Path) -> Path:
 def require_new_output(out: Path) -> None:
     """Refuse an output directory that exists and is not empty, without writing anything."""
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
-        raise PlanRefused(f"{out} exists and is not empty; the output directory must be new or empty, so one experiment's files never mix with another's")
+        reason = "is not empty" if out.is_dir() else "is not a directory"
+        raise PlanRefused(f"{out} {reason}. The output directory must be new or empty. Choose another path with --out.")
 
 
 def check_supported(tasks: list[TaskSpec]) -> None:

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+import time
 
 from ..bundle import REPORT_MD_FILE, stray_trial_directories
 from ..spec import ExperimentSpec, TaskSpec, load_experiment, load_tasks, resolve_experiment
@@ -32,15 +34,37 @@ def plan(args: argparse.Namespace) -> int:
 
 
 def run(args: argparse.Namespace) -> int:
-    from ..trial import run_experiment
+    from .presentation.progress import Progress
 
-    spec, tasks = _load(args.experiment)
-    records = run_experiment(spec, tasks, out=args.out, live=args.live)
-    counts: dict[str, int] = {}
-    for record in records:
-        counts[record.status] = counts.get(record.status, 0) + 1
-    print(f"{len(records)} trials: " + ", ".join(f"{count} {status}" for status, count in sorted(counts.items())))
-    if records and counts.get("harness_error") == len(records):
+    interrupted = False
+    view = None
+    try:
+        with Progress(enabled=not args.json) as display:
+            from ..trial import run_experiment
+            from .presentation.run import RunView
+
+            spec, tasks = _load(args.experiment)
+            view = RunView(display, spec, tasks, args.out)
+            records = run_experiment(spec, tasks, out=args.out, live=args.live, progress=view)
+    except KeyboardInterrupt:
+        if view is None:
+            raise
+        interrupted = True
+        records = None
+    except (OSError, RuntimeError) as error:
+        print(f"error: run failed: {error}", file=sys.stderr)
+        return 1
+
+    elapsed = time.monotonic() - display.started
+    summary = view.result(records)
+    if args.json:
+        print(json.dumps(summary.data(elapsed, interrupted), indent=2))
+    else:
+        print(summary.render(elapsed, interrupted))
+    if interrupted:
+        print("Run interrupted. Trials that did not start have no record.", file=sys.stderr)
+        return 130
+    if records and all(record.status == "harness_error" for record in records):
         # Nothing ran. A caller that only reads the exit code must not take this for a result.
         print("error: every trial failed in the harness; see gateway.log in a trial directory", file=sys.stderr)
         return 1

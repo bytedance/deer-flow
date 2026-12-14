@@ -13,3 +13,16 @@ def fields(rows: list[tuple[str, str]]) -> str:
 
 def next_command(command: str) -> str:
     return f"Next  uv run python -m scripts.benchmark.agent_tasks {plain(command)}"
+
+
+def duration(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes, seconds = divmod(int(seconds), 60)
+    return f"{minutes}m{seconds:02d}s"
+
+
+def tokens(value: int | None, complete: bool) -> str:
+    if value is None:
+        return "N/A"
+    return f"{value:,}" if complete else f">={value:,}"

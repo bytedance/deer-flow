@@ -53,6 +53,41 @@ Either format accepts `--out` to save the same plan files.
 and measures nothing. An experiment in which any trial would call a provider
 needs `run --live`.
 
+### Follow a run
+
+`run` first checks the inputs, shows the model mode and requested setting,
+then stages the inputs and assembles each agent. The trial counter starts
+after the plan is ready. For example, one task with two repetitions needs
+two assemblies and four trials.
+
+In a terminal, stderr shows the active arm, repetition, task, Gateway phase,
+turn and elapsed time, plus up to four recent trials. The CLI samples
+`progress.json`, so a short phase may finish between updates. Progress
+counts every recorded trial, including timeouts and harness errors. ETA
+appears after two trials and uses their mean elapsed time, excluding planning.
+Redirected stderr and `TERM=dumb` get plain stage messages instead of animation.
+
+The stdout summary compares each arm's execution counts, mean trial wall time
+and token totals. **Completed** means the harness collected evidence. Use the
+suggested `grade` command to check task outcomes. The summary also compares
+lead agent fingerprints to the plan and shows up to five issues with paths
+to their Gateway logs.
+
+Tokens update when a trial finishes. Scripted counts are estimates. A
+`>=` prefix marks a lower bound and `N/A` means usage is unavailable.
+These raw totals include all recorded trials. Use `report` for the comparison
+over graded pairs.
+
+For automation, `run smoke --out NEW_DIR --json` suppresses progress and
+writes one summary to stdout. It includes `planned`, `started`, `recorded`,
+`not_started`, `interrupted`, `overall`, `arms`, `fingerprints` and the full
+`issues` list. Check `usage_complete` alongside `total_tokens`, which is
+`null` for unavailable usage. Diagnostics still go to stderr. A rejected
+experiment exits with 2 before producing a summary. A run with only harness
+errors exits with 1. For a partial failure, inspect the counts even on exit 0.
+
+### Credentials and isolation
+
 Credentials are environment references such as `$OPENAI_API_KEY`, because the
 config and the run context of every trial are written to the output directory.
 `plan` refuses a literal value anywhere below a key that names a credential,

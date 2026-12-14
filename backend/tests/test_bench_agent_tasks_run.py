@@ -1231,6 +1231,184 @@ def _child(monkeypatch: pytest.MonkeyPatch, code: str) -> None:
     monkeypatch.setattr(trial_module, "_module_command", lambda *args: [sys.executable, "-c", code])
 
 
+def test_run_cli_reports_only_execution_outcomes_and_next_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    _fake_assembly(monkeypatch)
+    _child(monkeypatch, 'print("private log message")\nraise SystemExit(3)')
+    monkeypatch.setenv("TERM", "dumb")
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    out = tmp_path / "out"
+    assert cli_main(["run", "smoke", "--out", str(out)]) == 1
+    result = capsys.readouterr()
+    assert "Loading experiment" in result.err and "Checking smoke" in result.err and "Scripted" in result.err
+    assert "[1/2] Assembling control" in result.err and "[2/2] Assembling treatment" in result.err
+    assert "control  rep 1/1" in result.err and "Sealing evidence" in result.err
+    assert "100%" in result.err and "every trial failed in the harness" in result.err
+    assert "\r" not in result.err and "\x1b" not in result.err + result.out
+    assert "2/2 trials recorded" in result.out and "harness_error" in result.out and "exit 3" in result.out
+    assert "gateway.log" in result.out and "N/A" in result.out and "private log message" not in result.out + result.err
+    assert "Next" not in result.out and "PASS" not in result.out and "FAIL" not in result.out
+
+
+def test_run_cli_json_keeps_summary_on_stdout_and_stays_silent_during_trials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    _fake_assembly(monkeypatch)
+    _child(monkeypatch, "raise SystemExit(3)")
+    out = tmp_path / "out"
+    assert cli_main(["run", "smoke", "--out", str(out), "--json"]) == 1
+    result = capsys.readouterr()
+    data = json.loads(result.out)
+    assert result.err.count("\n") == 1 and "every trial failed" in result.err
+    assert data["mode"] == "scripted" and data["planned"] == data["started"] == data["recorded"] == 2
+    assert data["overall"]["harness_error"] == 2 and data["overall"]["total_tokens"] is None
+    assert not data["interrupted"] and not data["overall"]["usage_complete"]
+    assert data["fingerprints"]["unavailable"] == 2
+    assert [issue["exit_code"] for issue in data["issues"]] == [3, 3]
+    assert all(Path(issue["log"]).is_file() for issue in data["issues"])
+
+
+def test_run_cli_checks_overridden_models_before_showing_the_header(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    _fake_assembly(monkeypatch)
+    _child(monkeypatch, "raise SystemExit(3)")
+    monkeypatch.setenv("TEST_RUN_KEY", "PRIVATE-PROVIDER-VALUE")
+    provider = {"name": "external", "use": "langchain_openai:ChatOpenAI", "api_key": "$TEST_RUN_KEY"}
+    spec = _spec(tasks=["deliver-csv-summary"], declared_lever="models", arms={"control": {}, "treatment": {"config": {"models": [provider]}}})
+    path = tmp_path / "mixed.yaml"
+    path.write_text(yaml.safe_dump(spec.model_dump()), encoding="utf-8", newline="\n")
+    out = tmp_path / "out"
+    args = ["run", str(path), "--out", str(out)]
+    assert cli_main(args) == 2
+    refusal = capsys.readouterr()
+    assert "--live" in refusal.err and not out.exists()
+    assert cli_main([*args, "--live"]) == 1
+    result = capsys.readouterr()
+    assert "LIVE" in result.err and "provider charges" in result.err and "external" in result.err
+    assert "estimates for scripted calls" in result.out
+    assert "PRIVATE-PROVIDER-VALUE" not in refusal.err + result.out + result.err
+
+
+def test_run_cli_interrupt_clears_the_panel_and_counts_the_sealed_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    import threading
+
+    _fake_assembly(monkeypatch)
+    monkeypatch.setattr(plan_module, "git_provenance", lambda: (None, None))
+    _child(monkeypatch, 'import time\nprint("ready", flush=True)\ntime.sleep(600)')
+    out = tmp_path / "out"
+    log = trial_dir(out, "deliver-csv-summary", "control", 1) / "gateway.log"
+    _wait_for_log_then(monkeypatch, log, "ready", interrupt=True)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stderr, "fileno", lambda: 2)
+    monkeypatch.setattr(os, "get_terminal_size", lambda fd=1: os.terminal_size((35, 8)))
+    assert cli_main(["run", "smoke", "--out", str(out)]) == 130
+    result = capsys.readouterr()
+    assert "control  rep 1/1" in result.err and "\r" in result.err
+    assert "interrupted" in result.err.rsplit("\r", 1)[-1]
+    assert "1/2 trials recorded" in result.out and "Interrupted" in result.out and "Not started  1" in result.out
+    assert "Next" not in result.out and "\x1b" not in result.out
+    assert not any(thread.name == "agent-tasks-progress" for thread in threading.enumerate())
+    assert verify_seal(out, log.parent, read_experiment(out)) is None
+
+
+def test_run_panel_uses_recorded_usage_and_observed_trial_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: _Clock, capsys: pytest.CaptureFixture[str]):
+    from scripts.benchmark.agent_tasks.cli.presentation import progress, run
+    from scripts.benchmark.agent_tasks.progress import ProgressEvent
+
+    monkeypatch.setattr(run, "time", clock)
+    monkeypatch.setattr(progress, "time", clock)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setattr(sys.stderr, "fileno", lambda: 2)
+    monkeypatch.setattr(os, "get_terminal_size", lambda fd=1: os.terminal_size((90, 20)))
+    spec = _spec(tasks=["deliver-csv-summary"], trials=2)
+    tasks = load_tasks(spec.tasks)
+    task = tasks[0]
+    with progress.Progress(enabled=True) as display:
+        view = run.RunView(display, spec, tasks, tmp_path)
+        clock.sleep(120)  # Loading and planning must not inflate the ETA.
+        for index, (_, arm, rep) in enumerate(schedule(spec, tasks), 1):
+            directory = trial_dir(tmp_path, task.id, arm, rep)
+            directory.mkdir(parents=True)
+            child = trial_module._Progress(directory)
+            child.run_ids.append("private-run-id")
+            child.enter("run")
+            view(ProgressEvent("trial_started", task_id=task.id, arm=arm, rep=rep, turns=2, current=index, total=4))
+            frames = capsys.readouterr().err
+            assert "Running turn 1/2" in frames and "private-run-id" not in frames
+            if index <= 2:
+                assert "ETA --" in frames
+            if index == 3:
+                assert "2/4" in frames and "50%" in frames and "Elapsed 2m20s" in frames and "ETA 20.0s" in frames
+                assert "Recent trials" in frames and "Tokens 2,400" in frames
+            clock.sleep(10)
+            events = synthetic.EventLog()
+            events.ai(input_tokens=1000, output_tokens=200)
+            runs = [] if index == 4 else None  # The last event total is only a floor.
+            directory = synthetic.write_trial(tmp_path, task_id=task.id, arm=arm, rep=rep, events=events.events, runs=runs, status="timeout" if index == 2 else "completed")
+            view(ProgressEvent("finalizing"))
+            view(ProgressEvent("trial_finished", record=TrialBundle(directory).record))
+    result = view.summary.data(160, False)
+    assert result["overall"]["completed"] == 3 and result["overall"]["timeout"] == 1
+    assert result["overall"]["total_tokens"] == 4800 and not result["overall"]["usage_complete"]
+    assert result["arms"]["control"]["total_tokens"] == 2400 and result["arms"]["treatment"]["usage_complete"]
+    output = view.summary.render(160, False)
+    assert ">=4,800" in output and f"grade {tmp_path}" in output
+
+
+def test_run_progress_tracks_the_plan_and_sealed_trials_even_if_an_observer_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _fake_assembly(monkeypatch)
+    _child(monkeypatch, "raise SystemExit(3)")
+    spec = load_experiment(resolve_experiment("smoke"))
+    tasks = load_tasks(spec.tasks)
+    out = tmp_path / "out"
+    events = []
+    seals = []
+
+    def observe(event):
+        events.append(event)
+        if event.phase == "trial_finished":
+            record = event.record
+            seals.append(verify_seal(out, trial_dir(out, record.task_id, record.arm, record.rep), read_experiment(out)))
+        if event.phase == "trial_started":
+            raise OSError("output stream closed")
+
+    records = run_experiment(spec, tasks, out=out, progress=observe)
+
+    phases = [event.phase for event in events]
+    assert phases[:2] == ["checking", "planning"]
+    assert phases.count("assembling") == 2
+    assert phases[-7:] == ["planned", *(["trial_started", "finalizing", "trial_finished"] * 2)]
+    assert events[-7].plan == read_experiment(out)
+    assert [(event.current, event.total, event.task_id, event.arm, event.rep, event.turns) for event in events if event.phase == "trial_started"] == [
+        (index, 2, task.id, arm, rep, len(task.turns)) for index, (task, arm, rep) in enumerate(schedule(spec, tasks), 1)
+    ]
+    assert [event.record for event in events if event.phase == "trial_finished"] == records
+    assert [record.exit_code for record in records] == [3, 3]
+    assert seals == [None, None]
+
+
+def test_trial_progress_exposes_only_phase_and_turn_count(tmp_path: Path):
+    assert trial_module.trial_progress(tmp_path) == (None, 0)
+    progress = trial_module._Progress(tmp_path)
+    assert trial_module.trial_progress(tmp_path) == ("setup", 0)
+    progress.thread_id = "private"
+    progress.run_ids = ["one", "two"]
+    progress.enter("run")
+    assert trial_module.trial_progress(tmp_path) == ("run", 2)
+    progress.path.write_text("{", encoding="utf-8", newline="\n")
+    assert trial_module.trial_progress(tmp_path) == (None, 0)
+
+
+def test_trial_progress_ignores_non_regular_files(tmp_path: Path):
+    progress = trial_module._Progress(tmp_path)
+    target = progress.path.rename(tmp_path / "target.json")
+    if os.name == "posix":
+        os.mkfifo(progress.path)
+        assert trial_module.trial_progress(tmp_path) == (None, 0)
+        progress.path.unlink()
+    symlink_or_skip(progress.path, target)
+    assert trial_module.trial_progress(tmp_path) == (None, 0)
+
+
 def test_the_parent_leaves_a_record_when_the_process_cannot_start_or_tears_its_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     task = load_tasks(["deliver-csv-summary"])[0]
 
@@ -1308,10 +1486,13 @@ def test_an_interrupt_while_the_progress_file_is_torn_still_leaves_a_record(tmp_
     log = trial_dir(tmp_path, task.id, "control", 1) / "gateway.log"
     _wait_for_log_then(monkeypatch, log, "torn", interrupt=True)
 
+    events = []
     with pytest.raises(KeyboardInterrupt):
-        _run_trial(_spec(), task, "control", 1, order=0, out=tmp_path, planned_fingerprint=None, script=None)
+        _run_trial(_spec(), task, "control", 1, order=0, out=tmp_path, planned_fingerprint=None, script=None, progress=events.append)
 
     record = TrialBundle(log.parent).record
+    assert [event.phase for event in events] == ["finalizing", "trial_finished"]
+    assert events[-1].record == record
     assert record.status == "harness_error" and record.error is not None and (record.error.phase, record.error.type) == ("run", "Interrupted")
     assert record.exit_code is None, "the parent ended the process; it exited with no code of its own"
     _sealed(log.parent)

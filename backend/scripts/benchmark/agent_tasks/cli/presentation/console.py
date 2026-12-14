@@ -22,3 +22,18 @@ def title(text: str) -> str:
     if interactive(sys.stdout) and "NO_COLOR" not in os.environ:
         return f"\033[1;32m{text}\033[0m"
     return text
+
+
+def fit(text: str, width: int) -> tuple[str, int]:
+    """Clip at a terminal cell boundary so wide labels cannot wrap a frame."""
+    if text.isascii():
+        return text[:width], min(len(text), width)
+    import unicodedata
+
+    used = 0
+    for index, char in enumerate(text):
+        cells = 0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        if used + cells > width:
+            return text[:index], used
+        used += cells
+    return text, used

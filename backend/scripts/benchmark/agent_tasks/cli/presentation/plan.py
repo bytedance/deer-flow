@@ -29,7 +29,8 @@ def plan_stage(event: ProgressEvent) -> str:
 
 def plan_summary(record: ExperimentRecord, spec: ExperimentSpec, tasks: list[TaskSpec], experiment: str, out: Path | None) -> str:
     """Summarize what changed and what a *future* run would execute."""
-    models, live = model_info(spec, tasks)
+    models, model_mode = model_info(spec, tasks)
+    live = model_mode != "scripted"
     mode = f"{models} (requires --live, provider charges may apply)" if live else "Scripted model. This checks the pipeline only."
     rows = [
         ("Setting", setting(spec)),
