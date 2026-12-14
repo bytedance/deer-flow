@@ -2872,7 +2872,8 @@ async def _clear_scheduled_goal(
             await _pin_run_checkpoint(record, checkpointer, invocation_id)
             if bridge is not None:
                 published_values = await _materialized_goal_checkpoint_values(accessor=accessor, thread_id=record.thread_id, fallback_values=values)
-                await bridge.publish(record.run_id, "values", serialize(published_values, mode="values"))
+                if published_values is not None:
+                    await bridge.publish(record.run_id, "values", serialize(published_values, mode="values"))
     except (GoalWriteConflict, ConflictError):
         return
 
@@ -2927,7 +2928,8 @@ async def _clear_stale_scheduled_goal(*, record: RunRecord, run_manager: RunMana
         try:
             values = await write_thread_goal(checkpointer, record.thread_id, None, as_node="scheduled_goal_recovery", expected_checkpoint_id=_checkpoint_id(checkpoint))
             published_values = await _materialized_goal_checkpoint_values(accessor=accessor, thread_id=record.thread_id, fallback_values=values)
-            await bridge.publish(record.run_id, "values", serialize(published_values, mode="values"))
+            if published_values is not None:
+                await bridge.publish(record.run_id, "values", serialize(published_values, mode="values"))
         except GoalWriteConflict:
             return
 
@@ -2990,7 +2992,8 @@ async def _clear_completed_goal(
             )
             await _pin_run_checkpoint(record, checkpointer, invocation_id)
             published_values = await _materialized_goal_checkpoint_values(accessor=accessor, thread_id=record.thread_id, fallback_values=values)
-            await bridge.publish(record.run_id, "values", serialize(published_values, mode="values"))
+            if published_values is not None:
+                await bridge.publish(record.run_id, "values", serialize(published_values, mode="values"))
     except GoalWriteConflict:
         logger.debug("Skipping goal completion for run %s: checkpoint changed before the goal write", record.run_id)
         return
@@ -3157,7 +3160,8 @@ async def _persist_goal_evaluation(
                 expected_checkpoint_id=expected_checkpoint_id,
             )
             published_values = await _materialized_goal_checkpoint_values(accessor=accessor, thread_id=thread_id, fallback_values=values)
-        await bridge.publish(run_id, "values", serialize(published_values, mode="values"))
+        if published_values is not None:
+            await bridge.publish(run_id, "values", serialize(published_values, mode="values"))
         return updated_goal
     except GoalWriteConflict:
         return None
@@ -3484,12 +3488,16 @@ async def _materialized_goal_checkpoint_values(
     accessor: CheckpointStateAccessor | None,
     thread_id: str,
     fallback_values: dict[str, Any],
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     if accessor is None:
         return fallback_values
-    snapshot = await accessor.aget({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})
+    try:
+        snapshot = await accessor.aget({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})
+    except Exception:
+        logger.warning("Could not materialize goal checkpoint values for thread %s; skipping values frame", thread_id, exc_info=True)
+        return None
     snapshot_values = getattr(snapshot, "values", None)
-    return snapshot_values if isinstance(snapshot_values, dict) else fallback_values
+    return snapshot_values if isinstance(snapshot_values, dict) else None
 
 
 async def _publish_restored_checkpoint_values(
