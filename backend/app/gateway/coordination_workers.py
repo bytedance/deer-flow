@@ -238,16 +238,24 @@ class CoordinationWorkers:
             except TimeoutError:
                 pass
 
-    async def _admit(self, runs, owner, task_id, turn, grant_id):
+    async def _admit(self, runs, owner, task_id, turn, grant_id, *, preserve_on_rotated_grant=False):
         worker, execution, project = turn
         thread = worker["thread_id"]
         if execution["run_id"] is None:
+            is_resume = execution["resume_key"] is not None and "command" in execution["frozen_input"]
             try:
                 await runs.create_thread(thread_id=thread, assistant_id=worker["assistant_id"], project_id=project)
                 admitted = await runs.start_coordination_worker(task_id=task_id, execution_id=execution["id"], grant_id=grant_id)
                 return admitted.run_id
             except AgentRunError as exc:
-                if exc.status_code in (400, 404, 422):
+                if is_resume:
+                    if exc.status_code in (400, 404, 422):
+                        await self.repo.abort_unadmitted_resume(owner, task_id, execution["id"])
+                    elif exc.status_code == 409:
+                        rotated = preserve_on_rotated_grant and await self._refresh_rotated_authority(owner, task_id, grant_id) is not None
+                        if not rotated:
+                            await self.repo.abort_unadmitted_resume(owner, task_id, execution["id"])
+                elif exc.status_code in (400, 404, 422):
                     await self.repo.settle(owner, task_id, execution["id"], None, "admission_failed", [])
                 raise
         return execution["run_id"]
@@ -300,7 +308,7 @@ class CoordinationWorkers:
             if execution["status"] in ("waiting_for_input", WAITING_FOR_CLARIFICATION):
                 return
             if execution["run_id"] is None:
-                await self._admit(runs, owner, task_id, turn, grant_id)
+                await self._admit(runs, owner, task_id, turn, grant_id, preserve_on_rotated_grant=True)
                 continue
             thread = worker["thread_id"]
             try:

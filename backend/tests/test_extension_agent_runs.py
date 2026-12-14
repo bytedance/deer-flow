@@ -2693,3 +2693,178 @@ async def test_coordinator_restarts_planning_after_grant_rotation_during_model_c
     finished = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
     assert calls == 2
     assert [(child["objective"], child["status"]) for child in finished["children"]] == [("Write a draft", "succeeded")]
+
+
+@pytest.mark.asyncio
+async def test_managed_worker_rejected_resume_preserves_pending_interrupt_for_retry(worker_gateway):
+    from langgraph.types import interrupt
+
+    from deerflow.config.app_config import get_app_config
+
+    client, _, state, _, _ = worker_gateway
+    payload = {
+        "version": 2,
+        "kind": "hitl_approval",
+        "request_id": "req-1",
+        "transport": "checkpoint",
+        "allowed_decisions": ["approve", "reject", "edit"],
+        "pending_tool_call_ids": ["call-1"],
+        "actions": [
+            {
+                "request_id": "req-1",
+                "tool_call_id": "call-1",
+                "tool_name": "write_file",
+                "args": {"path": "/tmp/a"},
+                "args_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            }
+        ],
+    }
+
+    async def hitl_interrupt(prompt, _runtime):
+        if prompt == "hitl-pause":
+            interrupt(payload)
+
+    state.present_worker_report = hitl_interrupt
+    get_app_config().hitl_approval.enabled = True
+    url = "/api/coordination/tasks"
+
+    # 422 validation rejection must leave the pending interrupt intact for retry.
+    first = (await client.post(url, json={"request_id": "hitl-422", "objective": "hitl-pause"})).raise_for_status().json()
+    task_id = first["task"]["id"]
+    paused = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input")
+    target = f"/api/threads/{first['assignment']['thread_id']}/runs"
+    bad = await client.post(
+        target,
+        json={"command": {"resume": {"responses": [{"request_id": "stale", "tool_call_id": "call-1", "option_id": "approve"}]}}},
+        headers={"Idempotency-Key": "bad-422"},
+    )
+    assert bad.status_code == 422
+    view = (await client.get(f"{url}/{task_id}")).raise_for_status().json()
+    assert view["task"]["status"] == "running"
+    assert view["execution"]["id"] == paused["execution"]["id"]
+    assert view["execution"]["status"] == "waiting_for_input"
+
+    good = await client.post(
+        target,
+        json={"command": {"resume": {"responses": [{"request_id": "req-1", "tool_call_id": "call-1", "option_id": "approve"}]}}},
+        headers={"Idempotency-Key": "good-after-422"},
+    )
+    assert good.status_code == 200, good.text
+    finished = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    assert finished["task"]["status"] == "succeeded"
+
+    # 409 hitl_approval_disabled must not leave an orphaned admitting row blocking all-reject.
+    second = (await client.post(url, json={"request_id": "hitl-409", "objective": "hitl-pause"})).raise_for_status().json()
+    task_id_2 = second["task"]["id"]
+    paused_2 = await _wait_for_worker(client, task_id_2, "execution", "status", "waiting_for_input")
+    get_app_config().hitl_approval.enabled = False
+    target_2 = f"/api/threads/{second['assignment']['thread_id']}/runs"
+    disabled = await client.post(
+        target_2,
+        json={"command": {"resume": {"responses": [{"request_id": "req-1", "tool_call_id": "call-1", "option_id": "approve"}]}}},
+        headers={"Idempotency-Key": "approve-while-disabled"},
+    )
+    assert disabled.status_code == 409
+    assert "hitl_approval_disabled" in str(disabled.json()["detail"])
+    view_2 = (await client.get(f"{url}/{task_id_2}")).raise_for_status().json()
+    assert view_2["task"]["status"] == "running"
+    assert view_2["execution"]["id"] == paused_2["execution"]["id"]
+    assert view_2["execution"]["status"] == "waiting_for_input"
+
+    escape = await client.post(
+        target_2,
+        json={"command": {"resume": {"responses": [{"request_id": "req-1", "tool_call_id": "call-1", "option_id": "reject"}]}}},
+        headers={"Idempotency-Key": "reject-after-409"},
+    )
+    assert escape.status_code == 200, escape.text
+    finished_2 = await _wait_for_worker(client, task_id_2, "task", "status", "succeeded")
+    assert finished_2["task"]["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_managed_worker_resume_409_in_recovery_preserves_rotated_grant_and_aborts_stale_conflict(worker_gateway, monkeypatch):
+    from langgraph.types import interrupt
+
+    from app.gateway import services as gateway_services
+    from deerflow.config.app_config import get_app_config
+
+    client, _, state, _, owner = worker_gateway
+    payload = {
+        "version": 2,
+        "kind": "hitl_approval",
+        "request_id": "req-1",
+        "transport": "checkpoint",
+        "allowed_decisions": ["approve", "reject"],
+        "pending_tool_call_ids": ["call-1"],
+        "actions": [{"request_id": "req-1", "tool_call_id": "call-1", "tool_name": "write_file", "args": {"path": "/tmp/a"}}],
+    }
+
+    async def hitl_interrupt(prompt, _runtime):
+        if prompt == "hitl-pause":
+            interrupt(payload)
+
+    state.present_worker_report = hitl_interrupt
+    url = "/api/coordination/tasks"
+    workers = state.coordination_workers
+
+    # Bound/non-admitting executions must never be deleted by abort_unadmitted_resume.
+    first = (await client.post(url, json={"request_id": "hitl-rec-rotate", "objective": "hitl-pause"})).raise_for_status().json()
+    task_id = first["task"]["id"]
+    paused = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input")
+    assert await workers.repo.abort_unadmitted_resume(owner, task_id, paused["execution"]["id"]) is False
+
+    # 409 caused by a grant rotation during recovery admission must preserve the admitting resume row.
+    get_app_config().hitl_approval.enabled = True
+    _, admitting_exec, _ = await workers.repo.resume(owner, task_id, key="rec-rotate", value={"responses": [{"request_id": "req-1", "tool_call_id": "call-1", "option_id": "approve"}]})
+    assert await workers.repo.abort_unadmitted_resume(owner, task_id, paused["execution"]["id"]) is False
+    original_start_run = gateway_services.start_run
+    rotated_once = False
+
+    async def rotate_on_resume_admit(body, thread_id, request, **kwargs):
+        nonlocal rotated_once
+        if not rotated_once:
+            rotated_once = True
+            assert (await client.put(f"{url}/{task_id}/authorization")).raise_for_status().json()["authorization_required"] is False
+        return await original_start_run(body, thread_id, request, **kwargs)
+
+    monkeypatch.setattr(gateway_services, "start_run", rotate_on_resume_admit)
+    await workers.repo.view(owner, task_id)
+    await workers.recover_once()
+    finished = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    assert rotated_once is True
+    assert finished["execution"]["id"] == admitting_exec["id"]
+    assert finished["task"]["status"] == "succeeded"
+
+    # Non-rotation 409 (hitl_approval_disabled) during recovery must abort the admitting resume row instead of looping.
+    monkeypatch.setattr(gateway_services, "start_run", original_start_run)
+    second = (await client.post(url, json={"request_id": "hitl-rec-disabled", "objective": "hitl-pause"})).raise_for_status().json()
+    task_id_2 = second["task"]["id"]
+    paused_2 = await _wait_for_worker(client, task_id_2, "execution", "status", "waiting_for_input")
+    get_app_config().hitl_approval.enabled = False
+    await workers.repo.resume(owner, task_id_2, key="rec-disabled", value={"responses": [{"request_id": "req-1", "tool_call_id": "call-1", "option_id": "approve"}]})
+
+    await workers.recover_once()
+    driver = workers._drivers.get((owner, task_id_2))
+    assert driver is not None
+    with pytest.raises(AgentRunError) as exc_info:
+        await driver
+    assert exc_info.value.status_code == 409
+
+    view_2 = (await client.get(f"{url}/{task_id_2}")).raise_for_status().json()
+    assert view_2["task"]["status"] == "running"
+    assert view_2["execution"]["id"] == paused_2["execution"]["id"]
+    assert view_2["execution"]["status"] == "waiting_for_input"
+
+    # Subsequent recovery pass sees waiting_for_input and completes cleanly without retrying _admit.
+    admit_calls = 0
+
+    async def fail_if_admitted(*_args, **_kwargs):
+        nonlocal admit_calls
+        admit_calls += 1
+        raise AssertionError("_admit should not run for waiting_for_input")
+
+    monkeypatch.setattr(gateway_services, "start_run", fail_if_admitted)
+    await workers.recover_once()
+    if (driver_2 := workers._drivers.get((owner, task_id_2))) is not None:
+        await driver_2
+    assert admit_calls == 0

@@ -399,6 +399,29 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 raise TaskConflict("Worker has no pending interrupt")
             return turn
 
+    async def abort_unadmitted_resume(self, owner, task_id, execution_id):
+        """Remove an interrupt-resume execution rejected before native run admission."""
+        async with self._write() as session:
+            task = await self._lock_tree(session, owner, task_id)
+            if task.status != TaskStatus.RUNNING:
+                return False
+            execution = await session.get(Execution, execution_id)
+            if (
+                execution is None
+                or execution.task_id != task_id
+                or execution.epoch != task.execution_epoch
+                or execution.status != "admitting"
+                or execution.run_id is not None
+                or execution.resume_key is None
+                or "command" not in execution.frozen_input
+            ):
+                return False
+            latest = await session.scalar(self._latest(task_id))
+            if latest is None or latest.id != execution.id:
+                return False
+            await session.delete(execution)
+            return True
+
     async def accept_chat(self, owner, task_id, *, key, content, question_execution):
         """Accept a chat once, either as an explicit reply or as an ordered inbox entry."""
         async with self._write() as session:
