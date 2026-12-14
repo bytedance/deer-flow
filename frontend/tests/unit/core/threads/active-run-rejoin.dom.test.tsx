@@ -865,6 +865,122 @@ test.each(["missing", "active"])(
   },
 );
 
+test.each(["same run", "new POST"])(
+  "retires a stalled live total during %s",
+  async (mode) => {
+    const client = new QueryClient();
+    let slowSignal: AbortSignal | null | undefined;
+    let release!: (response: Response) => void;
+    let count = 0;
+    rs.stubGlobal(
+      "fetch",
+      async (_input: RequestInfo | URL, init?: RequestInit) => {
+        count++;
+        if (count === 2) {
+          slowSignal = init?.signal;
+          return new Promise<Response>((resolve) => {
+            release = resolve;
+          });
+        }
+        return Response.json({
+          thread_id: "thread-1",
+          total_tokens: count === 1 ? 110 : 180,
+        });
+      },
+    );
+    const { result, rerender, unmount } = renderHook(
+      (id: string | undefined) =>
+        useThreadTokenUsage("thread-1", { active: true, activeRunId: id }),
+      {
+        initialProps: "a" as string | undefined,
+        wrapper: createWrapper(client),
+      },
+    );
+    try {
+      await advance(5100);
+      expect(slowSignal?.aborted).toBe(false);
+      if (mode === "new POST") {
+        rerender(undefined);
+        await advance(100);
+        rerender("b");
+        await advance(100);
+      } else {
+        await advance(30000);
+        expect(count).toBe(2);
+        await advance(22000);
+        await advance(5100);
+      }
+      expect(slowSignal?.aborted).toBe(true);
+      release(Response.json({ thread_id: "thread-1", total_tokens: 999 }));
+      await advance(100);
+      expect(result.current.data?.total_tokens).toBe(180);
+    } finally {
+      unmount();
+      client.clear();
+    }
+  },
+);
+
+test.each(["empty", "cached"])(
+  "an applied queue receipt supersedes an unavailable stream with %s runs",
+  async (mode) => {
+    if (mode === "empty") apiMockState.listRuns.mockResolvedValue([]);
+    window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
+    streamMockState.isLoading = true;
+    const original = fetch;
+    let applied = false;
+    rs.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (requestURL(input).pathname.endsWith("/inputs"))
+          return Response.json({
+            active_run_id: applied ? "next" : "run-active",
+            items: [
+              {
+                id: "queued",
+                target_run_id: "run-active",
+                run_id: applied ? "next" : undefined,
+                mode: "queue",
+                status: applied ? "applied" : "pending",
+                text: "next",
+                message_id: "queued",
+                created_at: "2026-12-14T00:00:00Z",
+              },
+            ],
+          });
+        return original(input, init);
+      },
+    );
+    const { result, rerender, unmount } = renderThread("thread-1", "account");
+    try {
+      await advance(100);
+      expect(result.current.activeRunId).toBe("run-active");
+      act(() => {
+        window.sessionStorage.removeItem("lg:stream:thread-1");
+        streamMockState.options?.onCustomEvent?.(
+          new RunStreamUnavailable("thread-1", "run-active"),
+        );
+        streamMockState.isLoading = false;
+      });
+      rerender({ activeThreadId: "thread-1" });
+      await advance(100);
+      if (mode === "cached")
+        apiMockState.listRuns.mockRejectedValue(new Error("offline"));
+      applied = true;
+      await advance(5200);
+      expect(result.current.activeRunId).toBe("next");
+      expect(result.current.canSendInput).toBe(true);
+      expect(streamMockState.joinStream).toHaveBeenCalledTimes(1);
+      expect(streamMockState.joinStream).toHaveBeenCalledWith("next");
+      act(failActiveRecoveredStream);
+      await advance(100);
+      expect(result.current.activeRunId).toBe("next");
+    } finally {
+      unmount();
+    }
+  },
+);
+
 test("empty status reads never replenish exhausted SSE retries", async () => {
   const { result, unmount } = renderThread();
   await exhaustActiveRunRecovery();

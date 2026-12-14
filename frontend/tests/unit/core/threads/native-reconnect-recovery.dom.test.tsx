@@ -1,4 +1,4 @@
-import type { Run } from "@langchain/langgraph-sdk";
+import type { Message, Run } from "@langchain/langgraph-sdk";
 import { afterEach, beforeEach, expect, rs, test } from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
@@ -12,7 +12,12 @@ import {
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
-import { useThreadStream, useThreadTokenUsage } from "@/core/threads/hooks";
+import {
+  getToolResultStatus,
+  useThreadStream,
+  useThreadTokenUsage,
+} from "@/core/threads/hooks";
+import { AttachmentUploadSession } from "@/core/uploads/attachment-upload-session";
 
 // Drives the real SDK useStream (not a mock) so the test pins the SDK
 // behavior the hook relies on: one same-tab reconnect from the lg:stream
@@ -205,6 +210,282 @@ test.each(["end", "error"])(
       await flushFrames();
       expect(result.current.usage.data?.total_tokens).toBe(160);
       expect(reads.filter((live) => !live)).toHaveLength(2);
+    } finally {
+      unmount();
+      client.clear();
+    }
+  },
+);
+
+test("reconciles an ambiguous submission by its message ID without resubmitting", async () => {
+  const original = fetch;
+  let id = "";
+  let posts = 0;
+  rs.stubGlobal(
+    "fetch",
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (!url.includes("/runs/stream")) return original(input, init);
+      posts++;
+      if (typeof init?.body !== "string")
+        throw new Error("Expected a JSON submission");
+      const body = JSON.parse(init.body) as {
+        input: { messages: { id: string }[] };
+      };
+      id = body.input.messages[0]!.id;
+      throw new TypeError("connection lost after admission");
+    },
+  );
+  const runs = getAPIClient(true).runs;
+  clientMockState.stream.mockImplementation(runs.stream.bind(runs));
+  clientMockState.joinStream.mockImplementationOnce(async function* () {
+    yield {
+      event: "custom",
+      data: new RunStreamUnavailable("thread-1", "run-active"),
+    };
+  });
+  clientMockState.listRuns.mockResolvedValue([]);
+  const { result, unmount } = renderThread();
+  try {
+    await flushFrames();
+    clientMockState.listRuns.mockRejectedValueOnce(new Error("offline"));
+    await act(async () =>
+      result.current.sendMessage("thread-1", { text: "hello", files: [] }),
+    );
+    await flushFrames();
+    expect(id).toBeTruthy();
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(6100);
+    });
+    const admitted = {
+      ...ACTIVE_RUN,
+      kwargs: { input: { messages: [{ id, type: "human" }] } },
+    };
+    clientMockState.listRuns.mockResolvedValue([admitted]);
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(16100);
+    });
+    await flushFrames();
+    expect(result.current.activeRunId).toBe("run-active");
+    expect(result.current.tokenUsageRun.active).toBe(true);
+    clientMockState.listRuns.mockResolvedValue([
+      { ...admitted, status: "success" },
+    ]);
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(2100);
+    });
+    await flushFrames();
+    expect(result.current.tokenUsageRun.settledRunId).toBe("run-active");
+    expect(posts).toBe(1);
+  } finally {
+    unmount();
+  }
+});
+
+test("Stop keeps the recovered stream owner when an attachment finishes uploading", async () => {
+  let release!: () => void;
+  const uploads = new AttachmentUploadSession();
+  rs.spyOn(uploads, "uploadAll").mockImplementation(async () => {
+    await new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return [];
+  });
+  let list!: (value: Run[]) => void;
+  clientMockState.listRuns.mockReturnValueOnce(
+    new Promise<Run[]>((resolve) => {
+      list = resolve;
+    }),
+  );
+  clientMockState.joinStream.mockImplementationOnce(async function* () {
+    yield { event: "values", data: { messages: [] } };
+    await new Promise<void>(() => undefined);
+  });
+  const { result, unmount } = renderThread();
+  const sent = rs.fn();
+  try {
+    await flushFrames();
+    let submitted!: Promise<unknown>;
+    act(() => {
+      submitted = result.current
+        .sendMessage(
+          "thread-1",
+          {
+            text: "other",
+            files: [
+              {
+                type: "file",
+                mediaType: "text/plain",
+                url: "data:text/plain,foo",
+                filename: "test.txt",
+              },
+            ],
+          },
+          undefined,
+          { attachmentUploads: uploads, onSent: sent },
+        )
+        .catch((error: unknown) => error);
+    });
+    act(() => list([ACTIVE_RUN]));
+    await flushFrames();
+    expect(result.current.thread.isLoading).toBe(true);
+    await act(async () => {
+      release();
+      await submitted;
+    });
+    await act(async () => result.current.thread.stop());
+    expect(clientMockState.cancel).toHaveBeenCalledWith(
+      "thread-1",
+      "run-active",
+    );
+    expect(sent).not.toHaveBeenCalled();
+    expect(clientMockState.stream).not.toHaveBeenCalled();
+  } finally {
+    unmount();
+  }
+});
+
+test("Stop cancels the server run during replay-gap hydration without a pointer", async () => {
+  window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
+  let signal!: AbortSignal;
+  clientMockState.joinStream.mockImplementationOnce(async function* (
+    _thread,
+    _run,
+    options: { signal: AbortSignal },
+  ) {
+    signal = options.signal;
+    // The adapter removes this key before reloading durable state.
+    window.sessionStorage.removeItem("lg:stream:thread-1");
+    yield { event: "values", data: { messages: [] } };
+    await new Promise<void>((resolve) =>
+      signal.addEventListener("abort", () => resolve()),
+    );
+  });
+  const { result, unmount } = renderThread();
+  try {
+    await flushFrames();
+    expect(result.current.thread.isLoading).toBe(true);
+    expect(clientMockState.cancel).not.toHaveBeenCalled();
+    await act(async () => result.current.thread.stop());
+    expect(signal.aborted).toBe(true);
+    expect(clientMockState.cancel).toHaveBeenCalledTimes(1);
+    expect(clientMockState.cancel).toHaveBeenCalledWith(
+      "thread-1",
+      "run-active",
+    );
+  } finally {
+    unmount();
+  }
+});
+
+test("keeps watching a silent SDK rejoin without opening another stream", async () => {
+  clientMockState.joinStream.mockImplementationOnce(async function* () {
+    await new Promise<void>(() => undefined);
+    yield { event: "values", data: { messages: [] } };
+  });
+  const { result, unmount } = renderThread();
+  try {
+    await flushFrames();
+    expect(result.current.thread.isLoading).toBe(true);
+    clientMockState.listRuns.mockResolvedValue([
+      { ...ACTIVE_RUN, status: "success" },
+    ]);
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(46100);
+    });
+    await flushFrames();
+    expect(result.current.tokenUsageRun.settledRunId).toBe("run-active");
+    expect(clientMockState.joinStream).toHaveBeenCalledTimes(1);
+  } finally {
+    unmount();
+  }
+});
+
+test.each(["success", "error", "stale"])(
+  "a bootstrap save reconciles %s history after early EOF",
+  async (mode) => {
+    clientMockState.listRuns.mockResolvedValue([]);
+    let currentId = "";
+    clientMockState.stream.mockImplementationOnce(async function* (
+      _thread,
+      _assistant,
+      options: {
+        input: { messages: { id: string }[] };
+        onRunCreated: (meta: { thread_id: string; run_id: string }) => void;
+      },
+    ) {
+      currentId = options.input.messages[0]!.id;
+      options.onRunCreated({ thread_id: "thread-1", run_id: "run-active" });
+      yield {
+        event: "custom",
+        data: new RunStreamUnavailable("thread-1", "run-active"),
+      };
+    });
+    clientMockState.getHistory.mockImplementation(async () => [
+      {
+        values: {
+          messages: [
+            {
+              type: "human",
+              id: mode === "stale" ? "old" : currentId,
+              content: "save",
+            },
+            {
+              type: "tool",
+              name: "setup_agent",
+              tool_call_id: "save",
+              content: mode,
+              status: mode === "error" ? "error" : "success",
+            },
+          ],
+        },
+        next: [],
+        tasks: [],
+        metadata: {},
+        created_at: "2026-11-27T00:00:00Z",
+        checkpoint: {
+          thread_id: "thread-1",
+          checkpoint_ns: "",
+          checkpoint_id: "c",
+        },
+        parent_checkpoint: null,
+      },
+    ]);
+    const client = new QueryClient();
+    const onFinish = rs.fn();
+    const { result, unmount } = renderHook(
+      () =>
+        useThreadStream({
+          threadId: undefined,
+          context: { mode: "flash", is_bootstrap: true },
+          onFinish,
+        }),
+      { wrapper: createWrapper(client) },
+    );
+    try {
+      await flushFrames();
+      await act(async () =>
+        result.current.sendMessage(
+          "thread-1",
+          { text: "save", files: [] },
+          undefined,
+          { additionalKwargs: { hide_from_ui: true } },
+        ),
+      );
+      await flushFrames();
+      expect(onFinish).not.toHaveBeenCalled();
+      clientMockState.listRuns.mockResolvedValue([
+        { ...ACTIVE_RUN, status: "success" },
+      ]);
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(4100);
+      });
+      await flushFrames();
+      expect(onFinish).toHaveBeenCalledTimes(1);
+      const head = onFinish.mock.calls[0]![0] as { messages: Message[] };
+      expect(getToolResultStatus(head.messages, "setup_agent")).toBe(
+        mode === "stale" ? "pending" : mode,
+      );
     } finally {
       unmount();
       client.clear();
