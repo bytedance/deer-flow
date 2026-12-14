@@ -613,6 +613,21 @@ describe("artifact URL helpers", () => {
       ]);
     });
 
+    test("rejects an ambiguous receipt even when the duplicate has no tool name", async () => {
+      const { collectThreadArtifactPaths } = await loadFreshArtifactUtils();
+      const calls = [handoff("same", `${outputs}/report.md`), { id: "same" }];
+      for (const tool_calls of [calls, JSON.stringify(calls)]) {
+        const assistant = {
+          type: "ai",
+          content: "",
+          tool_calls,
+        } as unknown as Message;
+        expect(
+          collectThreadArtifactPaths([], [assistant, result("same")]),
+        ).toEqual([]);
+      }
+    });
+
     test("restores a handoff once with identical success receipts", async () => {
       const { collectThreadArtifactPaths } = await loadFreshArtifactUtils();
       const delivered = `${outputs}/report.md`;
@@ -769,3 +784,29 @@ describe("artifact URL helpers", () => {
     expect(new URL(withoutIds).search).toBe("");
   });
 });
+
+test.each(["success", "error"])(
+  "restores serialized present_files only for a %s result",
+  async (status) => {
+    const { collectThreadArtifactPaths } = await loadFreshArtifactUtils();
+    const path = "/mnt/user-data/outputs/report.md";
+    const messages = [
+      {
+        type: "ai",
+        id: "ai",
+        content: "",
+        tool_calls: JSON.stringify([
+          {
+            id: "p1",
+            name: "present_files",
+            args: JSON.stringify({ filepaths: [path] }),
+          },
+        ]),
+      },
+      { type: "tool", tool_call_id: "p1", status, content: "receipt" },
+    ] as unknown as Parameters<typeof collectThreadArtifactPaths>[1];
+    expect(collectThreadArtifactPaths([], messages)).toEqual(
+      status === "success" ? [path] : [],
+    );
+  },
+);

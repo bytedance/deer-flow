@@ -21,8 +21,24 @@ MCP tools become text placeholders in the model request. This covers standard
 `image` blocks, legacy `image_url` blocks, and native OpenAI Responses
 `input_image` blocks. Other result text remains available, and the original
 images stay in tool messages and checkpoints. Models configured with
-`supports_vision: true` continue to receive images. Direct SDK factories without
-a model capability profile retain their existing image handling.
+`supports_vision: true` continue to receive images. OpenAI Chat Completions
+accepts only text in a tool message, so for an OpenAI-compatible model that uses
+it, the images go in a user message right after the tool results, marked as tool
+output, and the tool message refers to them by number. The stored tool message
+keeps the images, and a thread that already holds an image result recovers on
+its next turn. The Responses API, Anthropic and native Gemini receive the images
+in the tool result. An image stored only as a provider file ID cannot be sent
+through Chat Completions, so the tool message gets a text note in its place.
+The choice follows langchain-openai's routing for the call, so a built-in tool
+such as `{"type": "web_search"}` or a Responses-only setting such as `reasoning`
+in the model request keeps the images in the tool result. The middleware sees
+the request as it receives it, so a middleware that adds such a tool must run
+outside it, for example an SDK extra anchored with
+`@Prev(ModelContentCompatibilityMiddleware)`.
+Direct SDK factories have no model capability profile, so they get no
+placeholders. They move tool images to a user message only when
+`RuntimeFeatures(vision=True)` declares a model that accepts images; without
+it, tool images stay in the tool message.
 
 When the compatibility middleware rewrites history, the OpenAI Responses API
 request replays the projected messages. After a switch to a text-only model,
@@ -30,12 +46,15 @@ this lets the provider see the placeholders and surrounding tool text.
 
 ## Structured-only tool results
 
-When an MCP tool returns `structuredContent` with an empty `content` list,
+When an MCP tool returns `structuredContent` with an empty `content` list or
+only empty/whitespace text blocks (including embedded text resources),
 DeerFlow exposes the JSON result as model-visible text, over stdio, HTTP and
 SSE. For stdio servers, file references in its string values follow the same
 `/mnt/user-data/...` translation as text results. The text is stored with the
 tool result, so the tool output budget applies to it like any other result.
-The tool artifact retains the original JSON. Existing content blocks take
+The JSON block precedes the original blank blocks, so whitespace cannot crowd
+the structured data out of the budgeted preview.
+The tool artifact retains the original JSON. Existing nonblank text/media blocks take
 precedence over the fallback, and errors follow the usual error handling.
 
 ## Tool results without content

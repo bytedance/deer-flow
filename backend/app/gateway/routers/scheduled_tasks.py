@@ -251,7 +251,12 @@ async def list_scheduled_tasks(request: Request):
     user = await get_optional_user_from_request(request)
     if user is None:
         return []
-    return await _with_run_state(repo, await repo.list_by_user(str(user.id)))
+    try:
+        include_latest_occurrence = (await asyncio.to_thread(get_config)).sidebar_run_status
+    except Exception:
+        logger.warning("Could not load sidebar run status configuration", exc_info=True)
+        include_latest_occurrence = False
+    return await _with_run_state(repo, await repo.list_by_user(str(user.id), include_latest_occurrence=include_latest_occurrence))
 
 
 @router.post("/scheduled-tasks")

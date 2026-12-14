@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 
 import pytest
 
+import deerflow.workspace_changes.recorder as recorder
 import deerflow.workspace_changes.scanner as scanner
 from deerflow.config.paths import Paths
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
@@ -860,6 +862,41 @@ async def test_record_workspace_changes_uses_cached_baseline_for_modified_diff(t
     assert "-old" in diff
     assert "+new" in diff
     assert not text_cache_dir.exists()
+
+
+@pytest.mark.anyio
+async def test_record_workspace_changes_diffs_in_a_worker_thread(tmp_path, monkeypatch):
+    """difflib over every changed file is CPU work that must not stall the loop.
+
+    The blocking-IO gate only sees the cached-baseline reads, so a diff of new
+    files (inline text, no cache read) is pinned here by thread identity.
+    """
+    from deerflow.config import paths as paths_module
+
+    monkeypatch.setattr(paths_module, "_paths", Paths(tmp_path))
+    user_id = get_effective_user_id()
+    paths_module.get_paths().ensure_thread_dirs("thread-1", user_id=user_id)
+    workspace = paths_module.get_paths().sandbox_work_dir("thread-1", user_id=user_id)
+
+    before = await capture_workspace_snapshot("thread-1", user_id=user_id)
+    (workspace / "new.txt").write_text("fresh\n", encoding="utf-8")
+
+    loop_thread = threading.get_ident()
+    diff_threads: list[int] = []
+    real_compare = recorder.compare_snapshots
+
+    def _recording_compare(*args, **kwargs):
+        diff_threads.append(threading.get_ident())
+        return real_compare(*args, **kwargs)
+
+    monkeypatch.setattr(recorder, "compare_snapshots", _recording_compare)
+
+    store = MemoryRunEventStore()
+    await record_workspace_changes(store, "thread-1", "run-1", before, user_id=user_id)
+
+    assert diff_threads and loop_thread not in diff_threads
+    events = await store.list_events("thread-1", "run-1", event_types=["workspace_changes"])
+    assert events[0]["content"] == "1 file changed +1 -0"
 
 
 @pytest.mark.anyio

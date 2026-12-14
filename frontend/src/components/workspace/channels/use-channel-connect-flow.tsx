@@ -15,6 +15,7 @@ import {
 import {
   type ChannelBindingStatus,
   providerCanConnect,
+  providerUsesWechatQr,
   providerCanEditRuntimeConfig,
 } from "@/core/channels/provider-state";
 import type {
@@ -64,7 +65,7 @@ export function useChannelConnectFlow(isAdmin: boolean) {
       return;
     }
     if (
-      provider.provider === "wechat" &&
+      providerUsesWechatQr(provider) &&
       isAdmin &&
       bindingStatus !== "connected" &&
       provider.connection_status !== "connected"
@@ -123,7 +124,7 @@ export function useChannelConnectFlow(isAdmin: boolean) {
         closeConnectWindow(connectWindow);
         return;
       }
-      if (updated.provider === "wechat") return updated;
+      if (providerUsesWechatQr(updated)) return updated;
       changeSetup(null);
       if (setup.step === "setup" && providerCanConnect(updated)) {
         startConnect(updated, undefined, connectWindow);
