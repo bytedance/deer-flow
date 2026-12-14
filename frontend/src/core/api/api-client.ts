@@ -68,7 +68,7 @@ function withGatewaySession(_url: URL, init: RequestInit): RequestInit {
 // dropped. The persisted error state still loads from the checkpoint via
 // ``useThreadHistory``, so only the toast is lost; that is intentional, since
 // surfacing a stale error toast on every reload is noise rather than signal.
-const TERMINAL_RUN_STATUSES = new Set([
+export const TERMINAL_RUN_STATUSES = new Set([
   "success",
   "error",
   "timeout",
@@ -443,6 +443,17 @@ async function* recoverStreamReplayGaps({
   }
 }
 
+// Internal control event. The SDK treats any clean iterator return as a
+// finish when history is nonempty. A remote worker's 409 or a truncated
+// stream says nothing about run completion. Only this adapter can create
+// an instance, so a wire-level custom event cannot impersonate the signal.
+export class RunStreamUnavailable {
+  constructor(
+    readonly thread_id: string,
+    readonly run_id: string,
+  ) {}
+}
+
 async function* handleInactiveRunStream({
   threadId,
   expectedRunId,
@@ -452,15 +463,20 @@ async function* handleInactiveRunStream({
   expectedRunId: () => string | undefined;
   stream: AsyncIterable<StreamPart>;
 }): AsyncGenerator<StreamPart> {
+  let ended = false;
   try {
-    yield* stream;
-  } catch (error) {
-    const runId = expectedRunId();
-    if (runId && isInactiveRunStreamError(error)) {
-      clearReconnectRun(threadId, runId);
-      return;
+    for await (const entry of stream) {
+      if (entry.event === "end" || entry.event === "error") ended = true;
+      yield entry;
     }
-    throw error;
+    if (ended) return;
+  } catch (error) {
+    if (!expectedRunId() || !isInactiveRunStreamError(error)) throw error;
+  }
+  const runId = expectedRunId();
+  if (runId && threadId) {
+    clearReconnectRun(threadId, runId);
+    yield { event: "custom", data: new RunStreamUnavailable(threadId, runId) };
   }
 }
 

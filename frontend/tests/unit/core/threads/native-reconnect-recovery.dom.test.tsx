@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 
+import { getAPIClient } from "@/core/api/api-client";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
@@ -96,7 +97,9 @@ function renderThread(
 }
 
 beforeEach(() => {
-  rs.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  rs.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+  });
   window.sessionStorage.clear();
   clientMockState.listRuns.mockReset();
   clientMockState.listRuns.mockResolvedValue([ACTIVE_RUN]);
@@ -122,6 +125,81 @@ afterEach(() => {
   rs.unstubAllGlobals();
   rs.restoreAllMocks();
 });
+
+test.each(["remote worker", "early EOF"])(
+  "observes a running run after %s with existing history",
+  async (reason) => {
+    const original = fetch;
+    rs.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        if (path.endsWith("/runs/run-active")) return Response.json(ACTIVE_RUN);
+        if (path.includes("/runs/run-active/stream")) {
+          return reason === "remote worker"
+            ? Response.json(
+                {
+                  detail:
+                    "Run run-active is not active on this worker and cannot be streamed",
+                },
+                { status: 409 },
+              )
+            : new Response('event: values\ndata: {"messages":[]}\n\n', {
+                headers: { "Content-Type": "text/event-stream" },
+              });
+        }
+        return original(input, init);
+      },
+    );
+    const runs = getAPIClient(true).runs;
+    clientMockState.joinStream.mockImplementation(runs.joinStream.bind(runs));
+    clientMockState.getHistory.mockResolvedValue([
+      {
+        values: { messages: [], title: "Earlier turn" },
+        next: [],
+        tasks: [],
+        metadata: {},
+        created_at: "2026-11-27T00:00:00Z",
+        checkpoint: {
+          thread_id: "thread-1",
+          checkpoint_ns: "",
+          checkpoint_id: "checkpoint-1",
+        },
+        parent_checkpoint: null,
+      },
+    ]);
+    const onFinish = rs.fn();
+    const { result, unmount } = renderThread(onFinish);
+    try {
+      await flushFrames();
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(6000);
+      });
+      expect(clientMockState.joinStream).toHaveBeenCalledTimes(1);
+      expect(clientMockState.getHistory).toHaveBeenCalled();
+      expect(onFinish).not.toHaveBeenCalled();
+      expect(result.current.thread.isLoading).toBe(false);
+      expect(result.current.tokenUsageRun).toEqual({
+        active: true,
+        settledRunId: undefined,
+      });
+      clientMockState.listRuns.mockResolvedValue([
+        { ...ACTIVE_RUN, status: "success" },
+      ]);
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(2001);
+      });
+      await flushFrames();
+      expect(result.current.tokenUsageRun).toEqual({
+        active: false,
+        settledRunId: "run-active",
+      });
+      expect(clientMockState.joinStream).toHaveBeenCalledTimes(1);
+    } finally {
+      unmount();
+    }
+  },
+);
 
 test("rejoins when the SDK's reconnect fails before the runs read", async () => {
   let resolveRuns!: (runs: Run[]) => void;

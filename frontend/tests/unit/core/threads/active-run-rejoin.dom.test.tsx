@@ -896,6 +896,41 @@ test.each(["navigate", "unmount"])(
   },
 );
 
+test("a stale active list cannot displace a submitted run before its first status", async () => {
+  streamMockState.isLoading = true;
+  const { result, rerender, unmount } = renderThread();
+  await flushFrames();
+  const next = { ...ACTIVE_RUN_META, run_id: "next" };
+  act(() => streamMockState.options?.onCreated?.(next));
+  streamMockState.isLoading = false;
+  act(() => streamMockState.options?.onError?.(new Error("disconnect"), next));
+  rerender({ activeThreadId: "thread-1" });
+  await advance(2001);
+  expect(streamMockState.joinStream).not.toHaveBeenCalled();
+  expect(result.current.tokenUsageRun.settledRunId).toBeUndefined();
+  apiMockState.listRuns.mockResolvedValue([
+    { ...ACTIVE_RUN, run_id: "next", status: "success" },
+  ]);
+  await advance(4001);
+  expect(result.current.tokenUsageRun.settledRunId).toBe("next");
+  unmount();
+});
+
+test("lagging Run Inputs cannot replace the submitted run reported by the list", async () => {
+  streamMockState.isLoading = true;
+  apiMockState.inputsActiveRunId = "old";
+  const { result, rerender, unmount } = renderThread("thread-1", "account");
+  await advance(100);
+  act(() => streamMockState.options?.onCreated?.(ACTIVE_RUN_META));
+  streamMockState.isLoading = false;
+  act(failActiveRecoveredStream);
+  rerender({ activeThreadId: "thread-1" });
+  await advance(100);
+  expect(result.current.activeRunId).toBe("run-active");
+  expect(streamMockState.joinStream).not.toHaveBeenCalledWith("old");
+  unmount();
+});
+
 test("a new submission supersedes a missing run and ignores late callbacks", async () => {
   apiMockState.listRuns.mockResolvedValue([]);
   const { result, unmount } = renderThread();
@@ -1219,6 +1254,69 @@ test("aborts an initial idle read and discards pending rechecks on a new run, na
   expect(request).toHaveBeenCalledTimes(6);
   unmount();
   expect(request.mock.calls[5]?.[1].signal.aborted).toBe(true);
+  client.clear();
+});
+
+test("settles a native reconnect when status precedes SDK history and inputs lag", async () => {
+  window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
+  streamMockState.isLoading = true;
+  apiMockState.listRuns.mockResolvedValue([]);
+  apiMockState.inputsActiveRunId = "run-active";
+  const { result, queryClient, rerender, unmount } = renderThread(
+    "thread-1",
+    "account",
+  );
+  await advance(100);
+  expect(result.current.activeRunId).toBe("run-active");
+  const ended = [{ ...ACTIVE_RUN, status: "success" }] as Run[];
+  apiMockState.listRuns.mockResolvedValue(ended);
+  act(() => {
+    queryClient.setQueryData(["thread", "thread-1"], ended);
+  });
+  await advance(1);
+  act(() => {
+    window.sessionStorage.removeItem("lg:stream:thread-1");
+    streamMockState.options?.onFinish?.(
+      { values: { messages: [], artifacts: [], title: "Done" } },
+      ACTIVE_RUN_META,
+    );
+    streamMockState.isLoading = false;
+  });
+  rerender({ activeThreadId: "thread-1" });
+  await flushFrames();
+  expect(result.current.tokenUsageRun.settledRunId).toBe("run-active");
+  expect(streamMockState.joinStream).not.toHaveBeenCalled();
+  unmount();
+});
+
+test("rechecks a finished run when tracking configuration arrives late", async () => {
+  const client = new QueryClient();
+  let total = 120;
+  rs.stubGlobal("fetch", async () =>
+    Response.json({ thread_id: "a", total_tokens: total }),
+  );
+  const { result, rerender, unmount } = renderHook(
+    ({ active, tracking }) =>
+      useThreadTokenUsage("a", {
+        active,
+        tracking,
+        settledRunId: active ? undefined : "done",
+      }),
+    {
+      initialProps: { active: true, tracking: false },
+      wrapper: createWrapper(client),
+    },
+  );
+  await flushFrames();
+  rerender({ active: false, tracking: false });
+  await advance(1000);
+  rerender({ active: false, tracking: true });
+  await advance(1000);
+  expect(result.current.data?.total_tokens).toBe(120);
+  total = 160;
+  await advance(3001);
+  expect(result.current.data?.total_tokens).toBe(160);
+  unmount();
   client.clear();
 });
 

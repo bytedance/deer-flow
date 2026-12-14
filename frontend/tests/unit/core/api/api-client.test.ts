@@ -7,6 +7,7 @@ import {
   isInactiveRunStreamError,
   isRunNotCancellableError,
   StreamReplayGapError,
+  RunStreamUnavailable,
 } from "@/core/api/api-client";
 import { getMessageGroups } from "@/core/messages/utils";
 
@@ -284,7 +285,13 @@ test("clears stale reconnect metadata when join stream cannot be resumed", async
 
   await expect(
     getAPIClient(true).runs.joinStream("thread-1", "run-1").next(),
-  ).resolves.toMatchObject({ done: true });
+  ).resolves.toMatchObject({
+    done: false,
+    value: {
+      event: "custom",
+      data: new RunStreamUnavailable("thread-1", "run-1"),
+    },
+  });
 
   expect(sessionStorage.removeItem).toHaveBeenCalledWith("lg:stream:thread-1");
 });
@@ -639,7 +646,13 @@ test("falls back to join when preflight cannot resolve the run", async () => {
 
   await expect(
     getAPIClient(true).runs.joinStream("thread-1", "run-1").next(),
-  ).resolves.toMatchObject({ done: true });
+  ).resolves.toMatchObject({
+    done: false,
+    value: {
+      event: "custom",
+      data: new RunStreamUnavailable("thread-1", "run-1"),
+    },
+  });
 
   expect(sessionStorage.removeItem).toHaveBeenCalledWith("lg:stream:thread-1");
 });
@@ -675,7 +688,13 @@ test("proceeds to join when the run is still active", async () => {
 
   await expect(
     getAPIClient(true).runs.joinStream("thread-1", "run-1").next(),
-  ).resolves.toMatchObject({ done: true });
+  ).resolves.toMatchObject({
+    done: false,
+    value: {
+      event: "custom",
+      data: new RunStreamUnavailable("thread-1", "run-1"),
+    },
+  });
 
   // Two requests: preflight GET + the real join. A short-circuit would be one.
   expect(fetchFn).toHaveBeenCalledTimes(2);
@@ -1222,6 +1241,16 @@ test("clears reconnect metadata when an initial stream gap resume is inactive", 
     value: {
       event: "values",
       data: { messages: [{ type: "ai", content: "checkpoint" }] },
+    },
+  });
+  await expect(stream.next()).resolves.toMatchObject({
+    done: false,
+    value: {
+      event: "custom",
+      data: new RunStreamUnavailable(
+        "thread-inactive-resume",
+        "run-inactive-resume",
+      ),
     },
   });
   await expect(stream.next()).resolves.toMatchObject({ done: true });
