@@ -220,7 +220,7 @@ not gate SSE recovery.
 | `run.start` | `trace` | Root `on_chain_start()` |
 | `run.end` | `outputs` | Root `on_chain_end()` |
 | `run.error` | `error` | `on_chain_error()` |
-| `llm.human.input` | `message` | First persisted lead-agent human input |
+| `llm.human.input` | `message` | First persisted lead-agent human input, plus each Steer update once in the run that received it |
 | `llm.ai.response` | `message` | `on_llm_end()` |
 | `llm.tool.result` | `message` | `on_tool_end()` |
 | `llm.error` | `trace` | `on_llm_error()` |

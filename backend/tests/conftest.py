@@ -262,6 +262,28 @@ def _auto_user_context(request):
 
 
 @pytest.fixture(scope="session")
+def ci_pytest_markers() -> dict[str, str]:
+    """Check the expanded selectors, including targets that share Make variables."""
+    import shlex
+    import shutil
+    import subprocess
+
+    if not shutil.which("make"):
+        pytest.skip("checking expanded test targets requires make")
+    backend = Path(__file__).resolve().parents[1]
+    markers = {}
+    for target in ("test-shard", "test-shard-durations", "test-shard-manifest", "test-shard-sample", "test-benchmark", "test-bundled-extensions"):
+        output = subprocess.check_output(["make", "-n", target], cwd=backend, text=True)
+        (command,) = [line for line in output.splitlines() if "uv run pytest" in line]
+        args = shlex.split(command)
+        assert args.count("-m") == 1, target
+        markers[target] = args[args.index("-m") + 1]
+        if target.startswith("test-shard"):
+            assert markers[target] == markers["test-shard"], target
+    return markers
+
+
+@pytest.fixture(scope="session")
 def ci_marked_modules() -> dict[str, set[str]]:
     """Discover both CI selections in one pass per pytest session."""
     import ast
