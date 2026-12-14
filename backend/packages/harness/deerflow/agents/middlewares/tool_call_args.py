@@ -148,9 +148,9 @@ def pair_tool_call_results(messages: Sequence[Any]) -> list[ToolCallOccurrence]:
     interrupted call whose id a later turn reused stays unanswered instead of
     inheriting that turn's result (review on #5374), and stray or duplicate
     results are ignored. ``DanglingToolCallMiddleware`` gives a reused id to the
-    latest turn the same way, but it tracks ownership per id, so on the model
-    request a result delayed past a later turn that did not reuse its id still
-    answers its own call. Here that delayed result stays unanswered. ``index`` is
+    latest turn the same way, but on the model request it also pairs a result
+    delayed past a later turn that did not reuse its id, and a result stored
+    before its call. Here both stay unanswered. ``index`` is
     the AIMessage's position in ``messages``, so callers can order events
     across turns; the calls of one AIMessage share an index because they ran
     concurrently, in no fixed order.

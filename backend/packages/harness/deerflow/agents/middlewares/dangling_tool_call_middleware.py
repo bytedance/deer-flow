@@ -483,8 +483,9 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
 
         Ownership is tracked per id, so a result delayed past a later turn that did
         not reuse its id still answers its own call. ``pair_tool_call_results``
-        differs here: it pairs only within the most recent AIMessage and leaves such
-        a delayed result unanswered.
+        differs in two corners: it pairs only within the most recent AIMessage, so
+        it leaves such a delayed result unanswered, and it ignores a result stored
+        before its call.
 
         Returns the pairs and the indexes of the results they use.
         """
