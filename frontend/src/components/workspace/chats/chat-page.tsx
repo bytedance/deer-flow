@@ -201,6 +201,7 @@ export default function ChatPage() {
     runInputs,
     canSendInput,
     activeRunId,
+    tokenUsageRun,
     activeRunStartedAt,
     regenerateMessage,
     editAndRegenerateMessage,
@@ -249,7 +250,7 @@ export default function ChatPage() {
 
   const threadTokenUsage = useThreadTokenUsage(
     isNewThread || isMock ? undefined : threadId,
-    { enabled: !isMock, active: tokenUsageEnabled && thread.isLoading },
+    { ...tokenUsageRun, tracking: tokenUsageEnabled },
   );
   const backendTokenUsage = threadTokenUsageToTokenUsage(threadTokenUsage.data);
   const contextUsage = selectContextUsage(threadTokenUsage.data);

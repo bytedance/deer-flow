@@ -1998,9 +1998,8 @@ export function invalidateStoppedThreadCaches(
   void queryClient.invalidateQueries({
     queryKey: ["thread", "metadata", threadId, isMock],
   });
-  void queryClient.invalidateQueries({
-    queryKey: threadTokenUsageQueryKey(threadId),
-  });
+  // The chat's usage observer owns the terminal read and its bounded recheck.
+  // Stop also refreshes these caches later, possibly during the next run.
 }
 
 export const STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS = 1500;
@@ -2244,6 +2243,12 @@ export function useThreadStream({
   // onCreated fires only for runs this hook submitted. A failed submit stays
   // with the submit flow; only SDK reconnects are handed to recovery.
   const submittedRunIdRef = useRef<string | null>(null);
+  // A disconnect or SDK stop can precede a durable terminal status. Remember
+  // which run to check even if the runs list never showed it as active.
+  const [usageRun, setUsageRun] = useState<{
+    thread_id: string;
+    run_id: string | null;
+  }>();
 
   // Keep listeners ref updated with latest callbacks
   useEffect(() => {
@@ -2529,6 +2534,11 @@ export function useThreadStream({
         tasksRef.current = {};
         setTasks({});
         invalidateStoppedThreadCaches(queryClient, threadIdRef.current, isMock);
+        if (threadIdRef.current && !isMock) {
+          void queryClient.invalidateQueries({
+            queryKey: threadTokenUsageQueryKey(threadIdRef.current),
+          });
+        }
         toast.warning(t.conversation.streamReplayGap);
         return;
       }
@@ -2605,15 +2615,29 @@ export function useThreadStream({
         void queryClient.invalidateQueries({
           queryKey: threadHistoryQueryKey(threadIdRef.current),
         });
-        void queryClient.invalidateQueries({
-          queryKey: threadTokenUsageQueryKey(threadIdRef.current),
-        });
+        if (run?.thread_id === threadIdRef.current) {
+          setUsageRun(run);
+          // A known unfollowed run already has a status poll. Resetting it
+          // on every failed rejoin postpones detection of the actual end.
+          if (run.run_id !== knownActiveRunId) {
+            const filters = {
+              queryKey: ["thread", run.thread_id],
+              exact: true,
+            };
+            void queryClient.cancelQueries(filters);
+            void queryClient.invalidateQueries(filters);
+          }
+        }
       }
     },
     onFinish(state, run) {
       settlePendingApproval(false);
       if (run) {
         completedRunIdsRef.current.add(run.run_id);
+        if (run.thread_id === threadIdRef.current) setUsageRun(run);
+      } else if (threadIdRef.current) {
+        // The SDK has no run metadata without the Content-Location header.
+        setUsageRun({ thread_id: threadIdRef.current, run_id: null });
       }
       settleActiveRunRejoin();
       // The SDK calls this inside its stream `try`: a throw from the page's
@@ -2625,7 +2649,11 @@ export function useThreadStream({
         console.error("Thread onFinish listener failed:", error);
       }
       pendingPreparedReplayRef.current = null;
-      invalidateStoppedThreadCaches(queryClient, threadIdRef.current, isMock);
+      invalidateStoppedThreadCaches(
+        queryClient,
+        run?.thread_id ?? threadIdRef.current,
+        isMock,
+      );
     },
   });
   liveInterruptRef.current = thread.interrupt;
@@ -2909,6 +2937,16 @@ export function useThreadStream({
     setPollUnfollowedActiveRun(unfollowedActiveRunRef.current !== null);
     if (
       onStreamThreadId &&
+      unfollowedActiveRunId &&
+      unfollowedActiveRunId !== previousRunId
+    ) {
+      setUsageRun({
+        thread_id: onStreamThreadId,
+        run_id: unfollowedActiveRunId,
+      });
+    }
+    if (
+      onStreamThreadId &&
       (endedRunIds.length > 0 ||
         (previousRunId !== null && previousRunId !== knownActiveRunId))
     ) {
@@ -2928,6 +2966,13 @@ export function useThreadStream({
     const stoppedThreadId =
       threadIdRef.current ?? displayThreadId ?? threadId ?? null;
     const pendingReplay = pendingPreparedReplayRef.current;
+    if (stoppedThreadId && !isMock) {
+      const runId =
+        readReconnectRun(stoppedThreadId) ??
+        knownActiveRunId ??
+        submittedRunIdRef.current;
+      if (runId) setUsageRun({ thread_id: stoppedThreadId, run_id: runId });
+    }
     await stopThreadAndInvalidateCaches(
       queryClient,
       () =>
@@ -3618,9 +3663,6 @@ export function useThreadStream({
         void queryClient.invalidateQueries({
           queryKey: threadHistoryQueryKey(threadId),
         });
-        void queryClient.invalidateQueries({
-          queryKey: threadTokenUsageQueryKey(threadId),
-        });
         return true;
       } catch (error) {
         setOptimisticMessages([]);
@@ -3973,8 +4015,45 @@ export function useThreadStream({
     messages: mergedMessages,
   } as typeof thread;
 
+  const usageRunEnded =
+    usageRun &&
+    usageRun.thread_id === threadId &&
+    (usageRun.run_id === null ||
+      completedRunIdsRef.current.has(usageRun.run_id) ||
+      runs?.some(
+        (run) =>
+          run.run_id === usageRun.run_id &&
+          !ACTIVE_RUN_STATUSES.has(String(run.status)),
+      ));
+  // An initial status read can fail before the run has ever appeared in
+  // the list. Give it one more chance to enter normal recovery or settle.
+  const missingRunId =
+    usageRun?.thread_id === threadId &&
+    !usageRunEnded &&
+    !knownActiveRunId &&
+    !isThreadLoading
+      ? usageRun?.run_id
+      : undefined;
+  useEffect(() => {
+    if (!threadId || !missingRunId || isMock) return;
+    const timer = setTimeout(() => {
+      void queryClient.refetchQueries(
+        { queryKey: ["thread", threadId], exact: true },
+        { cancelRefetch: false },
+      );
+    }, UNFOLLOWED_ACTIVE_RUN_POLL_MS);
+    return () => clearTimeout(timer);
+  }, [isMock, missingRunId, queryClient, threadId]);
+
   return {
     thread: mergedThread,
+    tokenUsageRun: {
+      // Run Inputs gates the composer, not visibility of a server-side run.
+      active:
+        onStreamThreadId === threadId &&
+        (isThreadLoading || !!unfollowedActiveRunId),
+      settledRunId: usageRunEnded ? usageRun.run_id : undefined,
+    },
     sendMessage,
     regenerateMessage,
     approvalRequests: [
@@ -4460,67 +4539,96 @@ export function useThreadMetadata(
   });
 }
 
+const TOKEN_USAGE_RECHECK_MS = 3000;
+
 export function useThreadTokenUsage(
   threadId?: string | null,
   {
-    enabled = true,
+    tracking = true,
     active = false,
-  }: { enabled?: boolean; active?: boolean } = {},
+    settledRunId,
+  }: {
+    tracking?: boolean;
+    active?: boolean;
+    // null identifies an explicit finish without SDK metadata.
+    settledRunId?: string | null;
+  } = {},
 ) {
   const client = useQueryClient();
-  const previous = useRef({ threadId, active });
+  const live = tracking && active;
+  const previous = useRef({ threadId, active, live, settledRunId });
+  const settling = useRef(false);
   const query = useQuery<ThreadTokenUsageResponse | null>({
     queryKey: threadTokenUsageQueryKey(threadId),
     queryFn: async ({ signal }) => {
-      if (!threadId) {
-        return null;
-      }
+      if (!threadId) return null;
+      const usage = await fetchThreadTokenUsage(threadId, {
+        includeActive: live,
+        signal,
+      });
       const cached = client.getQueryData<ThreadTokenUsageResponse | null>(
         threadTokenUsageQueryKey(threadId),
       );
-      const usage = await fetchThreadTokenUsage(threadId, {
-        includeActive: active,
-        signal,
-      });
-      if (!cached || !usage || usage.total_tokens >= cached.total_tokens) {
-        return usage;
-      }
-      // A progress write can lag the stream. Keep the last complete snapshot
-      // until the next poll, or give the terminal write one chance to settle.
-      if (active) {
+      // Retain the whole snapshot, including its input/output breakdown.
+      // The final recheck may legitimately correct a provisional total down.
+      if (
+        (live || settling.current) &&
+        cached &&
+        usage &&
+        usage.total_tokens < cached.total_tokens
+      ) {
         return cached;
       }
-      await new Promise((resolve) =>
-        setTimeout(resolve, STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS),
-      );
-      signal.throwIfAborted();
-      // A stopped stream can still have a running row until the commit lands.
-      return fetchThreadTokenUsage(threadId, { includeActive: true, signal });
+      return usage;
     },
-    refetchInterval: active ? 5000 : false,
-    enabled: enabled && Boolean(threadId),
+    refetchInterval: live ? 5000 : false,
+    enabled: Boolean(threadId),
     retry: false,
     refetchOnWindowFocus: false,
-    // Keep same-thread data visible during refetches without carrying usage
-    // from the previous route into a newly selected thread.
     placeholderData: (previous) =>
       retainThreadTokenUsagePlaceholder(previous, threadId),
   });
   useEffect(() => {
     const last = previous.current;
-    previous.current = { threadId, active };
-    if (
-      enabled &&
-      threadId &&
-      last.threadId === threadId &&
-      last.active !== active
-    ) {
-      // Invalidation alone can reuse a pending first fetch from the old mode.
-      const filters = { queryKey: threadTokenUsageQueryKey(threadId) };
+    const sameThread = last.threadId === threadId;
+    // The SDK can call onFinish before clearing isLoading.
+    previous.current = {
+      threadId,
+      active,
+      live,
+      settledRunId: sameThread && active ? last.settledRunId : settledRunId,
+    };
+    if (!threadId || !sameThread) return;
+    const finished =
+      !active &&
+      settledRunId !== undefined &&
+      (settledRunId !== last.settledRunId ||
+        (settledRunId === null && last.active));
+    if (!finished && last.live === live) return;
+
+    const filters = { queryKey: threadTokenUsageQueryKey(threadId) };
+    // Invalidation alone can reuse a pending first fetch from the old mode.
+    void client.cancelQueries(filters);
+    // While a disconnected run is unconfirmed, wait for its status. A
+    // rejected submit can also return to the previous settled run: restore
+    // its ordinary read without scheduling a second completion.
+    if (!finished && !live && tracking && settledRunId === undefined) return;
+    settling.current = Boolean(finished && tracking);
+    void client.invalidateQueries(filters);
+    if (!settling.current) return;
+
+    // An equal or higher read can still omit the last model call. Give every
+    // confirmed end one later read, independent of the stop/sidebar timer.
+    const timer = setTimeout(() => {
+      settling.current = false;
       void client.cancelQueries(filters);
       void client.invalidateQueries(filters);
-    }
-  }, [active, client, enabled, threadId]);
+    }, TOKEN_USAGE_RECHECK_MS);
+    return () => {
+      clearTimeout(timer);
+      settling.current = false;
+    };
+  }, [active, client, live, settledRunId, threadId, tracking]);
   return query;
 }
 

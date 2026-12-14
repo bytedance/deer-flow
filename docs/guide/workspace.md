@@ -5,8 +5,12 @@
 With token tracking enabled, the chat header refreshes every five seconds
 while a run is active in the foreground. It includes subagent and middleware
 usage as the Gateway saves progress. The count can lag behind streamed text.
-When the run ends, the header refreshes the recorded total. If the Gateway
-has no usage yet, the header uses the visible messages.
+When the stream reports completion or the Gateway confirms that a run has
+ended, the header reads the recorded total immediately and checks once more
+three seconds later for delayed writes. Starting another run or leaving the
+chat cancels the recheck. The last read can correct a provisional count
+downward. If the Gateway has no usage yet, the header uses the visible
+messages without adding them to a server total.
 
 ## Token usage dashboard
 

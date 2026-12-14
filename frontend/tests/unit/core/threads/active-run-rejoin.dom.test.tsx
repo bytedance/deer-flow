@@ -127,14 +127,14 @@ function renderThread(threadId = "thread-1", account?: string) {
   return { queryClient, ...rendered };
 }
 
-function requestPath(input: RequestInfo | URL) {
+function requestURL(input: RequestInfo | URL) {
   const url =
     typeof input === "string"
       ? input
       : input instanceof URL
         ? input.href
         : input.url;
-  return new URL(url, "http://localhost").pathname;
+  return new URL(url, "http://localhost");
 }
 
 function failActiveRecoveredStream() {
@@ -159,7 +159,7 @@ beforeEach(() => {
   rs.stubGlobal(
     "fetch",
     rs.fn(async (input: RequestInfo | URL) => {
-      const path = requestPath(input);
+      const path = requestURL(input).pathname;
       const body =
         path === "/api/features"
           ? { run_inputs: true }
@@ -566,7 +566,7 @@ function historyReads() {
   return rs
     .mocked(fetch)
     .mock.calls.filter(([input]) =>
-      requestPath(input).startsWith("/api/threads/thread-1/messages"),
+      requestURL(input).pathname.startsWith("/api/threads/thread-1/messages"),
     ).length;
 }
 
@@ -755,7 +755,11 @@ test("polls active usage and cancels a slow snapshot when the run settles", asyn
     .mockResolvedValueOnce(snapshot(140));
   rs.stubGlobal("fetch", request);
   const { result, rerender, unmount } = renderHook(
-    (active) => useThreadTokenUsage("thread-1", { active }),
+    (active) =>
+      useThreadTokenUsage("thread-1", {
+        active,
+        settledRunId: active ? undefined : "run-active",
+      }),
     { initialProps: true, wrapper: createWrapper(client) },
   );
   try {
@@ -778,10 +782,15 @@ test("polls active usage and cancels a slow snapshot when the run settles", asyn
     expect(request).toHaveBeenCalledTimes(4);
     rerender(false);
     await flushFrames();
+    expect(request.mock.calls[3]?.[1].signal.aborted).toBe(true);
     expect(String(request.mock.calls[4]?.[0])).not.toContain("include_active");
     expect(result.current.data?.total_tokens).toBe(120);
     await act(async () => {
       await rs.advanceTimersByTimeAsync(2000);
+    });
+    expect(result.current.data?.total_tokens).toBe(120);
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(1001);
     });
     resolveSlow(snapshot(125));
     await flushFrames();
@@ -794,4 +803,272 @@ test("polls active usage and cancels a slow snapshot when the run settles", asyn
     unmount();
     client.clear();
   }
+});
+
+test.each([
+  "finish",
+  "finish without metadata",
+  "failed status read",
+  "stale initial runs",
+  "stop and finish",
+  "interrupt",
+  "disconnect",
+  "unfollowed",
+])("rechecks a delayed usage commit once after %s", async (path) => {
+  streamMockState.isLoading = path !== "unfollowed";
+  const beforeSubmit =
+    path === "failed status read" || path === "finish without metadata";
+  if (beforeSubmit) apiMockState.listRuns.mockResolvedValue([]);
+  let releaseInitial!: (runs: Run[]) => void;
+  if (path === "stale initial runs") {
+    apiMockState.listRuns.mockReturnValueOnce(
+      new Promise<Run[]>((resolve) => {
+        releaseInitial = resolve;
+      }),
+    );
+  }
+  const client = new QueryClient();
+  const original = fetch;
+  let commit!: (value: number) => void;
+  const persisted = new Promise<number>((resolve) => {
+    commit = resolve;
+  });
+  let total = 120;
+  void persisted.then((value) => {
+    total = value;
+  });
+  const reads: boolean[] = [];
+  rs.stubGlobal(
+    "fetch",
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = requestURL(input);
+      if (!url.pathname.endsWith("/token-usage")) return original(input, init);
+      reads.push(url.searchParams.get("include_active") === "true");
+      return Response.json({ thread_id: "thread-1", total_tokens: total });
+    },
+  );
+  const { result, rerender, unmount } = renderHook(
+    () => {
+      const stream = useThreadStream({
+        context: DEFAULT_LOCAL_SETTINGS.context,
+        threadId: "thread-1",
+      });
+      const usage = useThreadTokenUsage("thread-1", stream.tokenUsageRun);
+      return { stream, usage };
+    },
+    { wrapper: createWrapper(client) },
+  );
+  try {
+    await flushFrames();
+    expect(result.current.usage.data?.total_tokens).toBe(120);
+    expect(reads.at(-1)).toBe(true);
+    reads.length = 0;
+    apiMockState.listRuns.mockResolvedValue([
+      {
+        ...ACTIVE_RUN,
+        status: path === "interrupt" ? "interrupted" : "success",
+      },
+    ]);
+    if (path === "failed status read") {
+      apiMockState.listRuns.mockRejectedValueOnce(new Error("offline"));
+    }
+    const disconnected = [
+      "stale initial runs",
+      "failed status read",
+      "disconnect",
+    ].includes(path);
+    if (disconnected) {
+      streamMockState.isLoading = false;
+      act(() => failActiveRecoveredStream());
+      rerender();
+      await flushFrames();
+    }
+    if (path === "stale initial runs") {
+      expect(result.current.stream.tokenUsageRun.settledRunId).toBe(
+        "run-active",
+      );
+      releaseInitial([]);
+    } else if (disconnected || path === "unfollowed") {
+      if (path === "disconnect")
+        expect(result.current.stream.tokenUsageRun.active).toBe(true);
+      expect(result.current.stream.tokenUsageRun.settledRunId).toBeUndefined();
+      expect(reads).toEqual([]);
+      await act(async () => {
+        // Include React Query's notification tick after the two-second poll.
+        await rs.advanceTimersByTimeAsync(2001);
+      });
+    } else {
+      await act(async () => {
+        if (path === "stop and finish" || path === "interrupt") {
+          await result.current.stream.thread.stop();
+        }
+        streamMockState.isLoading = false;
+        if (path === "interrupt") return;
+        for (let i = 0; i < 2; i++) {
+          streamMockState.options?.onFinish?.(
+            { values: { artifacts: [], messages: [], title: "Done" } },
+            path === "finish without metadata" ? undefined : ACTIVE_RUN_META,
+          );
+        }
+      });
+      rerender();
+    }
+    await flushFrames();
+    expect(result.current.usage.data?.total_tokens).toBe(120);
+    expect(reads).toEqual([false]);
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(1600);
+    });
+    commit(160);
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(10000);
+    });
+    expect(result.current.usage.data?.total_tokens).toBe(160);
+    expect(reads).toEqual([false, false]);
+  } finally {
+    unmount();
+    client.clear();
+  }
+});
+
+test("accepts a corrected breakdown only after settling", async () => {
+  const client = new QueryClient();
+  const snapshot = (input: number, output: number) =>
+    Response.json({
+      thread_id: "thread-1",
+      total_input_tokens: input,
+      total_output_tokens: output,
+      total_tokens: input + output,
+    });
+  const request = rs
+    .fn()
+    .mockResolvedValueOnce(snapshot(90, 30))
+    .mockResolvedValueOnce(snapshot(0, 0))
+    .mockResolvedValueOnce(snapshot(75, 25))
+    .mockReturnValueOnce(new Promise(() => undefined))
+    .mockResolvedValueOnce(snapshot(85, 25));
+  rs.stubGlobal("fetch", request);
+  const { result, rerender, unmount } = renderHook(
+    ({ active, tracking }) =>
+      useThreadTokenUsage("thread-1", {
+        active,
+        tracking,
+        settledRunId: active ? undefined : "run-1",
+      }),
+    {
+      initialProps: { active: true, tracking: true },
+      wrapper: createWrapper(client),
+    },
+  );
+  try {
+    await flushFrames();
+    rerender({ active: false, tracking: true });
+    await flushFrames();
+    expect(result.current.data).toMatchObject({
+      total_input_tokens: 90,
+      total_output_tokens: 30,
+      total_tokens: 120,
+    });
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(3001);
+    });
+    expect(result.current.data).toMatchObject({
+      total_input_tokens: 75,
+      total_output_tokens: 25,
+      total_tokens: 100,
+    });
+    // A new submit starts but fails before the SDK receives run metadata.
+    rerender({ active: true, tracking: true });
+    rerender({ active: false, tracking: true });
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(10000);
+    });
+    expect(request).toHaveBeenCalledTimes(5);
+    expect(result.current.data?.total_tokens).toBe(110);
+  } finally {
+    unmount();
+    client.clear();
+  }
+});
+
+test("aborts an initial idle read and discards pending rechecks on a new run, navigation or unmount", async () => {
+  const client = new QueryClient();
+  let finish!: (value: Response) => void;
+  const idle = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  const request = rs
+    .fn()
+    .mockReturnValueOnce(idle)
+    .mockImplementation(async () =>
+      Response.json({ thread_id: "a", total_tokens: 100 }),
+    );
+  rs.stubGlobal("fetch", request);
+  const { result, rerender, unmount } = renderHook(
+    ([threadId, active, settledRunId]: [string, boolean, string]) =>
+      useThreadTokenUsage(threadId, { active, settledRunId }),
+    {
+      initialProps: ["a", false, ""] as [string, boolean, string],
+      wrapper: createWrapper(client),
+    },
+  );
+  rerender(["a", true, ""]);
+  await flushFrames();
+  expect(request.mock.calls[0]?.[1].signal.aborted).toBe(true);
+  finish(Response.json({ thread_id: "a", total_tokens: 999 }));
+  await flushFrames();
+  expect(result.current.data?.total_tokens).toBe(100);
+  rerender(["a", false, "one"]);
+  await flushFrames();
+  rerender(["a", true, "one"]);
+  await act(async () => {
+    await rs.advanceTimersByTimeAsync(3500);
+  });
+  expect(request).toHaveBeenCalledTimes(4);
+  rerender(["a", false, "two"]);
+  await flushFrames();
+  request.mockImplementation(() => new Promise(() => undefined));
+  rerender(["b", true, ""]);
+  expect(result.current.data).toBeUndefined();
+  await act(async () => {
+    await rs.advanceTimersByTimeAsync(3500);
+  });
+  expect(request).toHaveBeenCalledTimes(6);
+  unmount();
+  expect(request.mock.calls[5]?.[1].signal.aborted).toBe(true);
+  client.clear();
+});
+
+test("tracking off keeps settled context reads without active polls or a recheck", async () => {
+  const client = new QueryClient();
+  const request = rs
+    .fn()
+    .mockResolvedValueOnce(Response.json({ thread_id: "a" }))
+    .mockResolvedValueOnce(
+      Response.json({ thread_id: "a", context_usage: { token_count: 30 } }),
+    );
+  rs.stubGlobal("fetch", request);
+  const { result, rerender, unmount } = renderHook(
+    (active) =>
+      useThreadTokenUsage("a", {
+        active,
+        tracking: false,
+        settledRunId: active ? undefined : "one",
+      }),
+    { initialProps: true, wrapper: createWrapper(client) },
+  );
+  await act(async () => {
+    await rs.advanceTimersByTimeAsync(10000);
+  });
+  expect(request).toHaveBeenCalledTimes(1);
+  rerender(false);
+  await act(async () => {
+    await rs.advanceTimersByTimeAsync(10000);
+  });
+  expect(result.current.data?.context_usage?.token_count).toBe(30);
+  expect(request).toHaveBeenCalledTimes(2);
+  for (const [url] of request.mock.calls)
+    expect(String(url)).not.toContain("include_active");
+  unmount();
+  client.clear();
 });
