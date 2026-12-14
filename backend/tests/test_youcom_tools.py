@@ -2,6 +2,7 @@
 
 import json
 import logging
+from collections.abc import Mapping
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -152,16 +153,21 @@ class TestEndpointSelection:
         assert "youdotcom-integration/bytedance-deer-flow" in user_agent
 
 
-async def _search_offline(monkeypatch, settings, payload, **arguments):
+async def _search_offline(
+    monkeypatch: pytest.MonkeyPatch,
+    settings: Mapping[str, object],
+    payload: Mapping[str, object],
+    **arguments: object,
+) -> tuple[list[dict[str, str]] | dict[str, str], list[httpx.Request]]:
     from deerflow.community.youcom import tools
     from deerflow.config.tool_config import ToolConfig
 
     config = ToolConfig(name="web_search", group="web", use="deerflow.community.youcom.tools:web_search_tool", **settings)
     monkeypatch.delenv("YDC_API_KEY", raising=False)
     monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: config))
-    requests = []
+    requests: list[httpx.Request] = []
 
-    def respond(request):
+    def respond(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         return httpx.Response(200, json=payload)
 
@@ -209,6 +215,7 @@ class TestWebSearchTool:
         news = [{"title": host, "url": f"https://{host}/"} for host in ("example.com.evil.test", "search.localhost")]
         result, requests = await _search_offline(monkeypatch, settings, {"results": {"web": web, "news": news}})
 
+        assert isinstance(result, list)
         assert [row["title"] for row in result] == expected
         assert [row["url"] for row in result] == ["" if host == "search.localhost" else f"https://{host}/" for host in expected]
         assert len(requests) == 1
@@ -223,6 +230,7 @@ class TestWebSearchTool:
         result, requests = await _search_offline(monkeypatch, {field: [invalid]}, {"results": {"web": [_web()]}})
 
         assert not requests
+        assert isinstance(result, dict)
         assert field in result["error"]
         assert invalid not in result["error"]
         assert "search terms" not in result["error"]

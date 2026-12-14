@@ -25,6 +25,7 @@ The probes below assert the whole fix:
 import asyncio
 import json
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -101,7 +102,7 @@ async def test_youcom_config_lookup_does_not_block_loop(monkeypatch) -> None:
     loop_thread = threading.get_ident()
     parse_domains = youcom_tools.domain_list
 
-    def track_domains(extra, name):
+    def track_domains(extra: Mapping[str, object], name: str) -> list[str]:
         filter_threads.append(threading.get_ident())
         return parse_domains(extra, name)
 
