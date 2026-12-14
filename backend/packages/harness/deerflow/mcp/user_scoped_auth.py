@@ -1,12 +1,9 @@
 """Per-user credential injection for shared MCP servers.
 
-One configured HTTP/SSE MCP server can serve several DeerFlow users, each
-authenticated to the remote service with their own credential. A server opts in
-by declaring a ``user_auth`` block (:class:`McpUserScopedAuthConfig`) mapping
-DeerFlow user ids to credential header values. On every tool call the
-interceptor resolves the authenticated user and rewrites the configured header
-via ``request.override(headers=...)`` — the same per-call mechanism the OAuth
-interceptor uses.
+One configured MCP server can serve several DeerFlow users, each authenticated
+to the remote service with their own credential. HTTP/SSE servers inject the
+credential as a request header. Stdio servers inject it into the configured
+child-process environment variable when creating a user-scoped session.
 
 The server entry's static ``headers`` are used only for startup tool discovery
 (``tools/list``); they never authenticate a user's tool call when ``user_auth``
@@ -21,20 +18,107 @@ instead of another user's credential or the discovery credential.
 
 from __future__ import annotations
 
+import asyncio
+import hmac
+import json
 import logging
+import secrets
+import threading
 from typing import Any
 
 from langchain_core.tools import ToolException
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpUserScopedAuthConfig
+from deerflow.mcp.client import build_server_params, without_env_var
 from deerflow.mcp.headers import (
     apply_header_overrides,
     header_spellings,
     illegal_header_value_reason,
 )
+from deerflow.mcp.session_pool import normalized_connection_fingerprint
 from deerflow.runtime.user_context import resolve_runtime_user_id
 
 logger = logging.getLogger(__name__)
+_CREDENTIAL_SCOPE_KEY = secrets.token_bytes(32)
+_CREDENTIAL_GENERATIONS_LOCK = threading.Lock()
+_CREDENTIAL_GENERATIONS: dict[tuple[str, str, str], tuple[str | None, int]] = {}
+
+
+def _credential_generation(server_name: str, user_id: str, env_var: str, credential: str | None) -> str | None:
+    """Return a fresh opaque generation each time a credential value changes."""
+    key = (server_name, user_id, env_var)
+    fingerprint = None if credential is None else hmac.new(_CREDENTIAL_SCOPE_KEY, credential.encode("utf-8"), "sha256").hexdigest()
+    with _CREDENTIAL_GENERATIONS_LOCK:
+        previous = _CREDENTIAL_GENERATIONS.get(key)
+        generation = 1 if previous is None else previous[1] + int(previous[0] != fingerprint)
+        _CREDENTIAL_GENERATIONS[key] = (fingerprint, generation)
+    if credential is None:
+        return None
+    material = json.dumps([server_name, user_id, env_var, generation], ensure_ascii=True).encode("utf-8")
+    return hmac.new(_CREDENTIAL_SCOPE_KEY, material, "sha256").hexdigest()
+
+
+def user_scoped_stdio_catalog_revision(user_id: str, mcp_plugins: list[str] | None = None) -> str | None:
+    """Return a secret-safe revision for the selected user's stdio catalog."""
+    if mcp_plugins == []:
+        return None
+    try:
+        config = ExtensionsConfig.from_file()
+        servers = config.get_discoverable_mcp_servers()
+        if mcp_plugins is not None:
+            from deerflow.capabilities.runtime import selected_mcp_server_names
+
+            selected = selected_mcp_server_names(mcp_plugins, config)
+            servers = {name: server for name, server in servers.items() if name in selected}
+        entries = []
+        for name, server in servers.items():
+            if not server.uses_user_scoped_stdio_auth:
+                continue
+            snapshot = server.model_dump(mode="json")
+            snapshot["user_auth"]["users"] = {user_id: server.user_auth.users.get(user_id, "")}
+            entries.append((name, snapshot))
+    except Exception:
+        return None
+    if not entries:
+        return None
+    material = json.dumps(entries, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hmac.new(_CREDENTIAL_SCOPE_KEY, material, "sha256").hexdigest()
+
+
+async def resolve_stdio_user_connection(
+    server_name: str,
+    user_id: str,
+    base_connection: dict[str, Any],
+    env_var: str,
+    *,
+    current_config: ExtensionsConfig | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Resolve live owner credentials and an opaque session generation.
+
+    Personal callers supply their freshly loaded owner configuration. Deployment
+    callers reload the shared file off the event loop on every invocation.
+    """
+    if current_config is None:
+        try:
+            current_config = await asyncio.to_thread(ExtensionsConfig.from_file)
+        except Exception:
+            raise ToolException("The MCP credential configuration could not be reloaded; retry after the operator fixes it") from None
+    server = current_config.mcp_servers.get(server_name)
+    auth = server.user_auth if server is not None else None
+    if server is None or not server.enabled or server.type != "stdio" or auth is None or not auth.enabled or auth.env_var != env_var:
+        raise ToolException("This MCP server credential configuration changed; start a new run")
+    credential = auth.users.get(user_id, "")
+    generation = _credential_generation(server_name, user_id, env_var, credential or None)
+    if not credential:
+        raise ToolException(f"No credential is configured for your account on MCP server '{server_name}'.")
+    connection = without_env_var(build_server_params(server_name, server), env_var)
+    if normalized_connection_fingerprint(connection) != normalized_connection_fingerprint(base_connection):
+        raise ToolException("This MCP server configuration changed; start a new run")
+    connection["env"][env_var] = credential
+    # Track changes without retaining credentials. The counter makes rolling a
+    # credential back to an earlier value produce a new session generation.
+    assert generation is not None
+    return connection, generation
 
 
 def _current_runtime() -> Any | None:
@@ -56,7 +140,7 @@ def _current_runtime() -> Any | None:
 def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> Any | None:
     """Build a tool interceptor injecting per-user credentials, or ``None``.
 
-    Returns ``None`` when no enabled server declares an enabled ``user_auth``
+    Returns ``None`` when no enabled HTTP/SSE server declares an enabled ``user_auth``
     block, so callers can skip registration entirely (mirrors
     ``build_oauth_tool_interceptor``).
     """
@@ -69,16 +153,8 @@ def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> A
         if server_config.user_auth is None or not server_config.user_auth.enabled:
             continue
         if server_config.type not in ("sse", "http"):
-            # A stdio server has no HTTP headers: the pooled stdio path forwards
-            # rewritten headers as call meta, never a transport header, so the
-            # credential would go nowhere while deny errors still fired for
-            # unmapped users. Warn-and-skip matches the existing convention for
-            # transport/config mismatches (e.g. tool_call_timeout on non-stdio).
-            logger.warning(
-                "MCP server '%s' declares user_auth but uses the '%s' transport; user-scoped credentials only apply to 'sse'/'http' servers — ignoring user_auth for this server",
-                server_name,
-                server_config.type,
-            )
+            # Stdio credentials are injected by the pooled-session wrapper,
+            # rather than through HTTP request metadata.
             continue
         user_auth_by_server[server_name] = server_config.user_auth
         spellings_by_server[server_name] = header_spellings(server_config.headers)

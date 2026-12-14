@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import threading
 import time
@@ -34,6 +35,9 @@ TELEGRAM_MAX_INBOUND_FILE_BYTES = 20_000_000
 # Keep Telegram cleanup inside the Gateway's five-second shutdown-hook budget.
 TELEGRAM_SHUTDOWN_TIMEOUT_SECONDS = 4.0
 TELEGRAM_BRIDGE_DRAIN_TIMEOUT_SECONDS = 1.0
+# Outbound listeners await sends inline. Bound each flood wait while still
+# allowing a full group rate-limit window.
+TELEGRAM_MAX_OUTBOUND_RETRY_DELAY_SECONDS = 60.0
 STREAM_EDIT_MIN_INTERVAL_SECONDS = 1.0
 # Groups (negative chat_id) are capped at 20 messages/minute by Telegram,
 # so stream edits there must pace well below the private-chat 1 msg/s guideline.
@@ -594,13 +598,24 @@ class TelegramChannel(Channel):
 
         try:
             input_file = await asyncio.to_thread(_load_telegram_input_file, attachment.actual_path, attachment.filename)
+            from telegram.error import BadRequest
+
             if attachment.is_image and attachment.size <= 10 * 1024 * 1024:
                 kwargs: dict[str, Any] = {"chat_id": chat_id, "photo": input_file}
                 if reply_to:
                     kwargs["reply_to_message_id"] = reply_to
                     if chat_id > 0:
                         kwargs["allow_sending_without_reply"] = True
-                sent = await bot.send_photo(**kwargs)
+                try:
+                    sent = await bot.send_photo(**kwargs)
+                except BadRequest as exc:
+                    if str(exc).casefold() not in {"photo_invalid_dimensions", "image_process_failed"}:
+                        raise
+                    logger.info("[Telegram] photo rejected (%s); delivering as document: %s", exc, attachment.filename)
+                    # A rejected photo can still be delivered unchanged as a file.
+                    # Keep the reply target and reuse the already loaded bytes.
+                    kwargs["document"] = kwargs.pop("photo")
+                    sent = await bot.send_document(**kwargs)
             else:
                 kwargs = {"chat_id": chat_id, "document": input_file}
                 if reply_to:
@@ -967,6 +982,24 @@ class TelegramChannel(Channel):
             "last_text": last_text,
         }
 
+    def _outbound_retry_delay(self, attempt: int, exc: Exception) -> float:
+        """Extend the shared backoff for new plain or Rich final-reply sends.
+
+        Only sends through ``_send_with_retry`` use this policy. The running
+        acknowledgment and intermediate stream updates are best effort.
+        Final edits have their own retry path.
+        """
+        delay = super()._outbound_retry_delay(attempt, exc)
+        if not self._is_retry_after(exc):
+            return delay
+        try:
+            hint = self._retry_after_seconds(exc)
+        except (TypeError, ValueError, OverflowError):
+            return delay
+        if not math.isfinite(hint):
+            return delay
+        return max(delay, min(hint, TELEGRAM_MAX_OUTBOUND_RETRY_DELAY_SECONDS))
+
     @staticmethod
     def _is_retry_after(exc: Exception) -> bool:
         return getattr(exc, "retry_after", None) is not None
@@ -1008,7 +1041,7 @@ class TelegramChannel(Channel):
         return chunks
 
     async def _send_running_reply(self, chat_id: str, reply_to_message_id: int) -> None:
-        """Send a 'Working on it...' reply and register it as the stream target."""
+        """Send a best-effort acknowledgment before dispatching inbound work."""
         if not self._application:
             return
         try:
@@ -1100,32 +1133,43 @@ class TelegramChannel(Channel):
         if self._connection_repo is None or not state_token:
             return False
 
-        state = await self._connection_repo.consume_oauth_state(provider="telegram", state=state_token)
-        if state is None:
-            text = await self._connect_reply_text("invalid_link")
-            await self._run_on_telegram_loop(update.message.reply_text(text))
+        message = update.effective_message
+        if message is None:
+            return True
+        user = update.effective_user
+        chat = update.effective_chat
+        if not user or not isinstance(user.id, int) or not chat or not isinstance(chat.id, int):
+            text = await self._connect_reply_text("incomplete")
+            await self._run_on_telegram_loop(message.reply_text(text))
             return True
 
-        owner_user_id = state["owner_user_id"]
-        user_id = str(update.effective_user.id)
-        chat_id = str(update.effective_chat.id)
-        connection = await self._connection_repo.upsert_connection(
-            owner_user_id=owner_user_id,
+        message_id = message.message_id
+        confirmation = await self._connection_repo.confirm_binding(
+            state=state_token,
             provider="telegram",
-            external_account_id=user_id,
-            external_account_name=self._telegram_display_name(update.effective_user),
-            workspace_id=chat_id,
-            workspace_name=None,
+            external_account_id=str(user.id),
+            external_account_name=self._telegram_display_name(user),
+            workspace_id=str(chat.id),
+            platform_event_id=str(message_id) if isinstance(message_id, int) and message_id > 0 else None,
             metadata={
-                "chat_id": chat_id,
-                "chat_type": update.effective_chat.type,
-                "telegram_username": getattr(update.effective_user, "username", None),
+                "chat_id": str(chat.id),
+                "chat_type": chat.type,
+                "telegram_username": getattr(user, "username", None),
             },
-            status="connected",
         )
-        logger.info("[Telegram] bound chat=%s user=%s to DeerFlow user=%s connection=%s", chat_id, user_id, owner_user_id, connection["id"])
-        text = await self._connect_reply_text("connected", owner_user_id=owner_user_id)
-        await self._run_on_telegram_loop(update.message.reply_text(text))
+        if confirmation is None:
+            text = await self._connect_reply_text("invalid_link")
+        else:
+            if not confirmation.replayed:
+                logger.info(
+                    "[Telegram] bound chat=%s user=%s to DeerFlow user=%s connection=%s",
+                    chat.id,
+                    user.id,
+                    confirmation.owner_user_id,
+                    confirmation.connection_id,
+                )
+            text = await self._connect_reply_text("already_processed" if confirmation.replayed else "connected", owner_user_id=confirmation.owner_user_id)
+        await self._run_on_telegram_loop(message.reply_text(text))
         return True
 
     async def _bind_connection_from_start_token(self, update, state_token: str) -> bool:
@@ -1134,7 +1178,7 @@ class TelegramChannel(Channel):
             return False
 
         if self._main_loop and self._main_loop.is_running():
-            msg_id = getattr(getattr(update, "message", None), "message_id", None)
+            msg_id = getattr(update.effective_message, "message_id", None)
             scheduled = self._submit_threadsafe_coroutine(
                 self._bind_connection_from_start_token_on_main(update, state_token),
                 self._main_loop,
@@ -1193,9 +1237,10 @@ class TelegramChannel(Channel):
             handled = await self._bind_connection_from_start_token(update, str(args[0]))
             if handled:
                 return
-        if not self._check_user(update.effective_user.id):
+        message = update.effective_message
+        if message is None or not self._check_user(update.effective_user.id):
             return
-        await update.message.reply_text("Welcome to DeerFlow! Send me a message to start a conversation.\nType /help for available commands.")
+        await message.reply_text("Welcome to DeerFlow! Send me a message to start a conversation.\nType /help for available commands.")
 
     async def _process_incoming_with_reply(
         self,

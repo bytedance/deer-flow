@@ -1544,7 +1544,8 @@ class TestWecomMediaUrlGate:
         assert "/private/" not in logged
         assert "host=ww-aibot-img-1258476243.cos.ap-guangzhou.myqcloud.com" in logged
 
-    def test_http_failure_does_not_log_url_credentials(self, tmp_path, monkeypatch, caplog):
+    @pytest.mark.parametrize("error_type", ["HTTPStatusError (403)", "ReadTimeout"])
+    def test_http_failure_does_not_log_url_credentials(self, tmp_path, monkeypatch, caplog, error_type):
         """A real HTTP failure must not leak the signed URL through the
         exception traceback.
 
@@ -1564,7 +1565,9 @@ class TestWecomMediaUrlGate:
         uploads_dir.mkdir()
         secret_url = "https://ww-aibot-img-1258476243.cos.ap-guangzhou.myqcloud.com/private/BearerSecret?token=QuerySecret"
 
-        def handler(_request: httpx.Request) -> httpx.Response:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if error_type == "ReadTimeout":
+                raise httpx.ReadTimeout(f"Timed out reading {request.url}", request=request)
             return httpx.Response(403)
 
         real_async_client = httpx.AsyncClient
@@ -1591,7 +1594,7 @@ class TestWecomMediaUrlGate:
         assert "QuerySecret" not in caplog.text
         assert "/private/" not in caplog.text
         # The operator still sees what failed and for which host.
-        assert "HTTPStatusError (403)" in caplog.text
+        assert error_type in caplog.text
         assert "ww-aibot-img-1258476243.cos.ap-guangzhou.myqcloud.com" in caplog.text
 
     def test_operator_media_host_suffixes_extend_the_wecom_gate(self):
@@ -1822,3 +1825,64 @@ def test_embedded_upload_retries_claim_collision(tmp_path, monkeypatch, channel_
     advertised = "/mnt/user-data/uploads/report_2.pdf"
     assert advertised in result.text
     assert synced == ([] if mounted else [(advertised, payload)])
+
+
+class TestWecomMediaSizeLimits:
+    """WeCom's aibot media upload accepts images up to 10 MB.
+
+    The adapter used to cap images at 2 MB — the *voice* limit in the same
+    protocol — and silently skipped anything larger before uploading it, so a
+    2-10 MB chart never reached the user. See
+    https://developer.work.weixin.qq.com/document/path/101917
+    """
+
+    @staticmethod
+    def _channel():
+        from types import SimpleNamespace
+
+        from app.channels.wecom import WeComChannel
+
+        channel = WeComChannel(MessageBus(), {})
+        channel._ws_client = SimpleNamespace(reply=AsyncMock())
+        channel._upload_media_ws = AsyncMock(return_value="media-1")
+        return channel
+
+    def test_image_above_two_megabytes_reaches_the_uploader(self, tmp_path):
+        channel = self._channel()
+        msg = _file_reply(tmp_path, channel_name="wecom")
+        channel._ws_frames[msg.thread_ts] = {"body": {"msgid": msg.thread_ts}}
+        channel._ws_stream_ids[msg.thread_ts] = "stream-1"
+
+        path = tmp_path / "chart.png"
+        path.write_bytes(b"\x89PNG\r\n\x1a\n")
+        attachment = ResolvedAttachment(
+            "/mnt/user-data/outputs/chart.png",
+            path,
+            "chart.png",
+            "image/png",
+            5 * 1024 * 1024,
+            True,
+        )
+
+        assert _run(channel.send_file(msg, attachment)) is True
+        channel._upload_media_ws.assert_awaited_once()
+
+    def test_image_above_the_platform_limit_is_still_skipped(self, tmp_path):
+        channel = self._channel()
+        msg = _file_reply(tmp_path, channel_name="wecom")
+        channel._ws_frames[msg.thread_ts] = {"body": {"msgid": msg.thread_ts}}
+        channel._ws_stream_ids[msg.thread_ts] = "stream-1"
+
+        path = tmp_path / "huge.png"
+        path.write_bytes(b"\x89PNG\r\n\x1a\n")
+        attachment = ResolvedAttachment(
+            "/mnt/user-data/outputs/huge.png",
+            path,
+            "huge.png",
+            "image/png",
+            11 * 1024 * 1024,
+            True,
+        )
+
+        assert _run(channel.send_file(msg, attachment)) is False
+        channel._upload_media_ws.assert_not_awaited()

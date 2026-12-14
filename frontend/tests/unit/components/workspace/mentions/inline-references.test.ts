@@ -37,7 +37,7 @@ describe("conversation reference reconciliation", () => {
         { enabled: false, maxReferences: 0, isLoading: true, isSuccess: false },
         "self",
       ),
-    ).toEqual({ text, references: [] });
+    ).toEqual({ text, references: [], edits: [] });
     const result = reconcileConversationReferences(
       text,
       [],

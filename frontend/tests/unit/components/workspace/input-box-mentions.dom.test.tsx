@@ -9,6 +9,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import type { ComponentProps, ReactNode } from "react";
+import { toast } from "sonner";
 
 import { PromptInputProvider } from "@/components/ai-elements/prompt-input";
 import { InputBox } from "@/components/workspace/input-box";
@@ -24,6 +25,7 @@ import { DEFAULT_LOCALE } from "@/core/i18n";
 import { I18nProvider } from "@/core/i18n/context";
 import {
   buildComposerDraftKey,
+  readComposerDraft,
   writeComposerDraft,
 } from "@/core/threads/composer-draft";
 
@@ -333,7 +335,7 @@ describe("mention selection focus", () => {
       '[contenteditable="true"]',
     )!;
     act(() => focusReferenceAt(editor, 2));
-    const picker = screen.getByTestId("add-attachments-button");
+    const picker = screen.getByTestId("mention-button");
     act(() => picker.focus());
     holdAnimationFrames();
     fireEvent.click(picker);
@@ -630,11 +632,29 @@ describe("unified composer mentions", () => {
     enterMention(container, "@");
     expect(screen.queryByRole("option", { name: "Writer brief" })).toBeNull();
   });
-  it("the attachment button opens the same picker", () => {
-    renderComposer();
+  it("the attachment button opens the file input directly", () => {
+    const { container } = renderComposer();
+    const fileInput =
+      container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const click = rs.spyOn(fileInput, "click");
     fireEvent.click(screen.getByTestId("add-attachments-button"));
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("mention-picker")).toBeNull();
+  });
+  it("the mention button keeps the reference picker and its upload action", () => {
+    const { container } = renderComposer();
+    const fileInput =
+      container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const click = rs.spyOn(fileInput, "click");
+    fireEvent.click(screen.getByTestId("mention-button"));
+    expect(click).not.toHaveBeenCalled();
     expect(screen.getByTestId("mention-picker")).toBeTruthy();
+    expect(
+      screen.getByRole("option", { name: "research Research a topic" }),
+    ).toBeTruthy();
     expect(screen.getByRole("option", { name: "Upload a file" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("option", { name: "Upload a file" }));
+    expect(click).toHaveBeenCalledTimes(1);
   });
   it("does not select upload automatically for an unknown query", () => {
     const { container } = renderComposer();
@@ -742,6 +762,40 @@ describe("reference review regressions", () => {
     await waitFor(() => expect(submit).toHaveBeenCalled());
     expect(submit.mock.calls[0]![1].conversationReferences).toBeUndefined();
     expect(submit.mock.calls[0]![0].text).toContain("@Writer brief");
+  });
+  it("keeps the original template field when disabled references on both sides are flattened", async () => {
+    capability.enabled = false;
+    const threadId = "disabled-template-refs";
+    const key = buildComposerDraftKey({ userId: "user-1", threadId });
+    const field = "[topic]";
+    const text = `${referenceToken("conversation", "source-1", "Brief [topic]")} research ${field} ${referenceToken("conversation", "source-2", "Notes")}`;
+    const start = text.indexOf(field);
+    saveDraft(threadId, text, {
+      suggestionPlaceholder: { start, end: start + field.length, text: field },
+    });
+    const warn = rs.spyOn(toast, "warning");
+    const submit = rs.fn();
+    const { container } = renderComposer(threadId, submit);
+    const normalized = "@Brief [topic] research [topic] @Notes";
+    const normalizedStart = normalized.lastIndexOf(field);
+
+    await waitFor(() =>
+      expect(readComposerDraft(window.sessionStorage, key)).toMatchObject({
+        text: normalized,
+        suggestionPlaceholder: {
+          start: normalizedStart,
+          end: normalizedStart + field.length,
+          text: field,
+        },
+      }),
+    );
+    fireEvent.submit(container.querySelector("form")!);
+    await waitFor(() =>
+      expect(warn).toHaveBeenCalledWith(
+        "Replace the suggestion placeholder before sending.",
+      ),
+    );
+    expect(submit).not.toHaveBeenCalled();
   });
   it("uses the current capability limit on paste, edits, and picker counts", async () => {
     capability.maxReferences = 4;
@@ -1049,4 +1103,20 @@ describe("reference discovery failures and polish round trips", () => {
       "research",
     ]);
   });
+});
+
+it("keeps cancellation available while approvals lock new input", async () => {
+  const stop = rs.fn();
+  renderComposer("approval-stop", rs.fn(), rs.fn(), {
+    status: "streaming",
+    inputLocked: true,
+    onStop: stop,
+  });
+  expect(screen.getByRole<HTMLTextAreaElement>("textbox").disabled).toBe(true);
+  const submit = screen.getByRole<HTMLButtonElement>("button", {
+    name: "Stop current task",
+  });
+  expect(submit.disabled).toBe(false);
+  fireEvent.click(submit);
+  expect(stop).toHaveBeenCalledOnce();
 });

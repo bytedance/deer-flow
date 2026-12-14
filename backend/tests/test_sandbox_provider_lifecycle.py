@@ -17,8 +17,32 @@ from unittest.mock import Mock
 import pytest
 
 import deerflow.sandbox.sandbox_provider as sandbox_provider
+from deerflow.community.boxd_sandbox import BoxdSandboxProvider
+from deerflow.community.boxlite import BoxliteProvider
+from deerflow.community.e2b_sandbox import E2BSandboxProvider
+from deerflow.community.opensandbox import OpenSandboxProvider
+from deerflow.community.tenki import TenkiSandboxProvider
+from deerflow.community.vefaas_sandbox import VeFaaSSandboxProvider
+from deerflow.sandbox.local import LocalSandboxProvider
+from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef, supports_instance_recovery
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider_type", [LocalSandboxProvider, BoxdSandboxProvider, BoxliteProvider, E2BSandboxProvider, OpenSandboxProvider, TenkiSandboxProvider, VeFaaSSandboxProvider])
+async def test_legacy_provider_explicitly_rejects_instance_api(provider_type):
+    provider = provider_type.__new__(provider_type)
+    ref = SandboxInstanceRef("sandbox", Mock(spec=Sandbox))
+    assert not supports_instance_recovery(provider)
+    with pytest.raises(NotImplementedError):
+        provider.acquire_instance("thread", user_id="user")
+    with pytest.raises(NotImplementedError):
+        await provider.acquire_instance_async("thread", user_id="user")
+    with pytest.raises(NotImplementedError):
+        provider.report_failure(ref, SandboxFailureEvidence.SUSPECT)
+    with pytest.raises(NotImplementedError):
+        provider.release_instance(ref)
 
 
 class SlowSandboxProvider(SandboxProvider):

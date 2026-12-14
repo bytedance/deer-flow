@@ -40,6 +40,67 @@ _executor_mock.get_background_task_result = MagicMock()
 sys.modules["deerflow.subagents.executor"] = _executor_mock
 
 
+@pytest.fixture
+def run_lease_clock(monkeypatch):
+    """Control run lease timestamps without changing SQLite or PostgreSQL server time."""
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from deerflow.persistence.run import sql as run_sql
+    from deerflow.runtime.runs import manager as run_manager
+    from deerflow.runtime.runs.store import memory
+    from deerflow.utils import time as runtime_time
+
+    class ClockType(type):
+        def __instancecheck__(cls, instance):
+            return isinstance(instance, datetime)
+
+    # Preserve ordinary datetimes when serializing rows and binding SQL values.
+    class Clock(datetime, metaclass=ClockType):
+        current = datetime.now(UTC)
+        fromisoformat = staticmethod(datetime.fromisoformat)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.replace(tzinfo=None) if tz is None else cls.current.astimezone(tz)
+
+        @classmethod
+        def track_loop(cls):
+            # Opt in only for deadline tests. Real time keeps ticking so a stalled
+            # worker still times out, even when the test stops advancing the clock.
+            loop = asyncio.get_running_loop()
+            real_time = loop.time
+            start = cls.current
+            monkeypatch.setattr(loop, "time", lambda: real_time() + (cls.current - start).total_seconds())
+
+        @classmethod
+        async def advance_past(cls, deadline):
+            cls.current = deadline + timedelta(milliseconds=50)
+            # Queue behind all timers due at the original deadline.
+            elapsed = asyncio.Event()
+            asyncio.get_running_loop().call_later(0, elapsed.set)
+            await elapsed.wait()
+
+    for module in (run_manager, memory, run_sql, runtime_time):
+        monkeypatch.setattr(module, "datetime", Clock)
+    return Clock
+
+
+@pytest.fixture
+def set_launch_db_time(monkeypatch):
+    """Advance the database clock for launch leases independently of the poll timestamp."""
+    from datetime import timedelta
+
+    from sqlalchemy import literal
+
+    from deerflow.persistence.scheduled_task_runs import sql
+
+    def set_time(now):
+        monkeypatch.setattr(sql, "_launch_lease_time", lambda session, *, seconds_from_now=0: literal(now + timedelta(seconds=seconds_from_now)))
+
+    return set_time
+
+
 @pytest.fixture()
 def provisioner_module():
     """Load docker/provisioner/app.py as an importable test module.
@@ -76,6 +137,22 @@ def provisioner_module():
 # contextvar is unset. The fixture sets a default test user on every
 # test; tests that explicitly want to verify behaviour *without* a user
 # context should mark themselves ``@pytest.mark.no_auto_user``.
+
+
+@pytest.fixture(autouse=True)
+def _reset_sandbox_authz_config_state():
+    """Reset the process-global authorization-config flag between tests.
+
+    Several suites exercise the real ``safe_app_config()`` with an
+    authorization-enabled config, while config-less suites rely on its no-op
+    branch. Reset the flag for every test so collection order and pytest shard
+    ordering cannot leak authorization state across modules.
+    """
+    from deerflow.authz import sandbox_authz
+
+    sandbox_authz._authorization_config_loaded = False
+    yield
+    sandbox_authz._authorization_config_loaded = False
 
 
 @pytest.fixture(autouse=True)
@@ -182,3 +259,27 @@ def _auto_user_context(request):
         yield
     finally:
         reset_current_user(token)
+
+
+@pytest.fixture(scope="session")
+def ci_marked_modules() -> dict[str, set[str]]:
+    """Discover both CI selections in one pass per pytest session."""
+    import ast
+    import unicodedata
+
+    tests_dir = Path(__file__).resolve().parent
+    marked = {"benchmark": set(), "bundled_extension": set()}
+    for path in tests_dir.rglob("test_*.py"):
+        source = path.read_text(encoding="utf-8")
+        # CI can run the checks in separate processes. Skip parsing non-candidates
+        # in each one, accounting for Python's NFKC normalization of identifiers.
+        if "pytestmark" not in unicodedata.normalize("NFKC", source):
+            continue
+        for node in ast.parse(source, filename=str(path)).body:
+            if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets):
+                # Check only the pytestmark value so marker names in unrelated strings don't count.
+                value = ast.dump(node.value)
+                for marker, modules in marked.items():
+                    if marker in value:
+                        modules.add(path.relative_to(tests_dir).as_posix())
+    return marked

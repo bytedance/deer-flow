@@ -39,6 +39,28 @@ _UNKNOWN_TOOL_NAME = "unknown_tool"
 _EMPTY_TOOL_NAME_ERROR = "Tool call could not be executed because its name was missing or empty."
 _SYNTHETIC_TOOL_CALL_ID_PREFIX = "deerflow_synthetic_tool_call_"
 
+# Middleware producers spell an absent provider ID differently: "" is the canonical
+# spelling, but ``str(tool_call.get("id", ""))`` yields "None" once the key is present
+# with a null value, and the artifact/deferred/knowledge middlewares fall back to
+# "missing_tool_call_id". They all answer the same call, so pairing treats them alike.
+_ABSENT_TOOL_CALL_ID_SPELLINGS = frozenset({"None", "missing_tool_call_id"})
+
+
+def _canonical_tool_call_id(tool_call_id: object) -> object:
+    """Return one value for every spelling middleware uses for "this call had no ID"."""
+    return "" if _absent_tool_call_id(tool_call_id) else tool_call_id
+
+
+def _absent_tool_call_id(tool_call_id: object) -> bool:
+    """Whether an ID is missing in any spelling: null, blank, or a producer sentinel."""
+    if not _valid_tool_call_id(tool_call_id):
+        return True
+    return isinstance(tool_call_id, str) and tool_call_id in _ABSENT_TOOL_CALL_ID_SPELLINGS
+
+
+def _same_tool_call_id(left: object, right: object) -> bool:
+    return _canonical_tool_call_id(left) == _canonical_tool_call_id(right)
+
 
 def _valid_tool_name(name: object) -> bool:
     return isinstance(name, str) and bool(name.strip())
@@ -75,8 +97,9 @@ def _relabel_tool_call_ids(tool_calls: list, msg_index: int, source: str) -> tup
     The id is derived from the call's position so both the pairing pass and the
     model-bound message agree on it without threading state between them.
 
-    Returns the rewritten list, one ``{original, synthetic, name}`` claim entry per
-    relabelled call, and whether anything changed.
+    Returns the rewritten list, one ``{original, synthetic, name, executable}`` claim
+    entry per relabelled call, and whether anything changed. The executable flag
+    breaks ties between equally strong name matches.
     """
     relabeled: list = []
     assigned: list[dict] = []
@@ -88,17 +111,24 @@ def _relabel_tool_call_ids(tool_calls: list, msg_index: int, source: str) -> tup
         synthetic = f"{_SYNTHETIC_TOOL_CALL_ID_PREFIX}{msg_index}_{source}_{position}"
         relabeled.append({**tool_call, "id": synthetic})
         changed = True
-        assigned.append({"original": tool_call.get("id"), "synthetic": synthetic, "name": _tool_call_name(tool_call)})
+        assigned.append(
+            {
+                "original": tool_call.get("id"),
+                "synthetic": synthetic,
+                "name": _tool_call_name(tool_call),
+                "executable": source != "invalid",
+            }
+        )
     return relabeled, assigned, changed
 
 
 def _turn_malformed_result_count(messages: list, start: int) -> int:
-    """Count the malformed results issued by the turn opened at ``start``."""
+    """Count the unpaired results issued by the turn opened at ``start``."""
     count = 0
     for msg in messages[start + 1 :]:
         if getattr(msg, "type", None) == "ai":
             break
-        if isinstance(msg, ToolMessage) and not _valid_tool_call_id(msg.tool_call_id):
+        if isinstance(msg, ToolMessage) and _absent_tool_call_id(msg.tool_call_id):
             count += 1
     return count
 
@@ -108,7 +138,11 @@ def _claim_synthetic_id(open_calls: list[dict], result: ToolMessage, positional:
 
     Malformed originals are all equally empty, so they cannot identify their own
     result; ``open_calls`` is already scoped to the issuing turn. Within that turn the
-    result's name narrows the candidates, and only a *forced* choice is taken:
+    result's name narrows the candidates. An exact name match takes precedence
+    over candidates with missing names. Within the same name-match priority,
+    executable calls take precedence so an invalid same-name sibling cannot
+    steal or block their result (#7821). A persisted ToolMessage can still pair
+    with an invalid call (#2894). Among the remaining candidates:
 
     * one compatible call — its name, or being the turn's only call, identifies it;
     * several compatible calls — position identifies them, but only while ``positional``
@@ -123,8 +157,17 @@ def _claim_synthetic_id(open_calls: list[dict], result: ToolMessage, positional:
     Returning ``None`` leaves the result malformed for the orphan pass to drop, which is
     what an unattributable result gets today — better than inventing a pairing.
     """
-    candidates = [position for position, entry in enumerate(open_calls) if entry["original"] == result.tool_call_id and _names_can_pair(entry["name"], result.name)]
-    if not candidates or (len(candidates) > 1 and not positional):
+    candidates = [position for position, entry in enumerate(open_calls) if _same_tool_call_id(entry["original"], result.tool_call_id) and _names_can_pair(entry["name"], result.name)]
+    if not candidates:
+        return None
+
+    if _valid_tool_name(result.name):
+        exact_matches = [position for position in candidates if _valid_tool_name(open_calls[position]["name"])]
+        candidates = exact_matches or candidates
+
+    executable_matches = [position for position in candidates if open_calls[position]["executable"]]
+    candidates = executable_matches or candidates
+    if len(candidates) > 1 and not positional:
         return None
     return open_calls.pop(candidates[0])["synthetic"]
 
@@ -143,7 +186,7 @@ def _parse_json_object(value: object) -> dict | None:
         return None
     try:
         parsed = json.loads(value)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return parsed if isinstance(parsed, dict) else None
 
@@ -153,7 +196,7 @@ def _normalize_tool_arguments(arguments: object) -> str:
     if isinstance(arguments, dict):
         try:
             return json.dumps(arguments, ensure_ascii=False, allow_nan=False)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             return "{}"
     return arguments if _parse_json_object(arguments) is not None else "{}"
 
@@ -415,8 +458,9 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                 continue
 
             # Re-point an already-paired result at its call's new id so the pairing
-            # below keeps it instead of dropping it as an orphan.
-            if not isinstance(msg, ToolMessage) or _valid_tool_call_id(msg.tool_call_id):
+            # below keeps it instead of dropping it as an orphan. Results carrying a
+            # producer sentinel are still unpaired — the sentinel is not the call's id.
+            if not isinstance(msg, ToolMessage) or not _absent_tool_call_id(msg.tool_call_id):
                 continue
             synthetic = _claim_synthetic_id(open_calls, msg, positional)
             if synthetic is not None:

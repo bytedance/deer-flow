@@ -15,7 +15,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from app.gateway.deps import require_admin_user
 from app.gateway.mcp_oauth_tokens import forget_unconfigured_mcp_oauth_tokens
 from app.gateway.persistent_writes import run_drained_write
+from app.gateway.secret_masking import MASKED_VALUE, mask_secret_values, normalize_config_key
 from deerflow.config.extensions_config import (
+    MCP_CODE_INJECTING_ENV_VARS,
     ExtensionsConfig,
     McpRoutingConfig,
     McpTaskToolsetConfig,
@@ -27,6 +29,7 @@ from deerflow.config.extensions_config import (
     normalize_mcp_transport_alias,
     read_raw_extensions_config,
     reload_extensions_config,
+    validate_mcp_credential_env_var,
     validate_raw_extensions_config,
 )
 from deerflow.constants import DEFAULT_MCP_SESSION_INIT_TIMEOUT
@@ -319,56 +322,13 @@ _EXEC_ARGS_OUTSIDE_PACKAGE_LAUNCHERS = frozenset({"-p"})
 # new single-letter entry above cannot forget its clustered spelling.
 _CLUSTERED_EXEC_LETTERS = frozenset(flag[1] for flag in _ARBITRARY_EXEC_ARGS | _EXEC_ARGS_OUTSIDE_PACKAGE_LAUNCHERS if len(flag) == 2 and flag.startswith("-"))
 
-# Environment variables that inject code into a process at startup, which is
-# the same bypass as an exec flag by another name.
-#
-# `PYTHONPATH` matters most: `site` imports `sitecustomize.py` from any
-# `sys.path` entry before the tool's entry point runs, so a caller-controlled
-# directory is code execution under `uvx` -- on the *default* allowlist.
-# `PYTHONSTARTUP` is inert for the non-interactive launchers in scope and is
-# kept only as belt-and-braces for an operator who allowlists a REPL.
-#
-# Known residual, accepted. Every entry below executes code *unconditionally*
-# at process startup. Caller-controlled *search paths* are a different, weaker
-# shape -- they reach code only if the process happens to load a name the
-# caller can shadow -- and they stay out:
-#
-#   `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` run a shadowed library's constructor,
-#   and native-dependency servers legitimately set them.
-#
-#   `NODE_PATH` is narrower still, and not for the reason it first looks like.
-#   Node searches it *after* the local `node_modules` chain -- the resolver
-#   unshifts the requiring module's own paths ahead of it -- so it cannot
-#   shadow an installed dependency, and ESM `import` ignores it entirely. It
-#   can only supply a CJS module that would otherwise fail to resolve, i.e. an
-#   optional `try { require(...) } catch {}` dependency absent from the install.
-#
-# Adding them would make the "unconditional" rule above untrue, and a
-# defense-in-depth list that grows because each entry was cheap is how it ends
-# up mistaken for a boundary. A denylist is not what makes MCP registration
-# safe for an untrusted admin anyway.
-_CODE_INJECTING_ENV_VARS = frozenset(
-    {
-        "BASH_ENV",
-        "DYLD_INSERT_LIBRARIES",
-        "ENV",
-        "LD_AUDIT",
-        "LD_PRELOAD",
-        "NODE_OPTIONS",
-        "PERL5OPT",
-        "PYTHONHOME",
-        "PYTHONPATH",
-        "PYTHONSTARTUP",
-        "RUBYOPT",
-    }
-)
-
 
 class McpUserScopedAuthConfigResponse(BaseModel):
     """Per-user credential injection configuration for an MCP server."""
 
     enabled: bool = Field(default=True, description="Whether user-scoped credential injection is enabled")
     header: str = Field(default="Authorization", description="HTTP header to set with the resolved user credential")
+    env_var: str | None = Field(default=None, description="Environment variable receiving the user's credential for a stdio MCP server")
     users: dict[str, str] = Field(default_factory=dict, description="Map of DeerFlow user id to credential header value")
     on_missing: Literal["deny", "passthrough"] = Field(default="deny", description="Behavior when the calling user has no mapped credential")
     # Mirror the harness-side McpUserScopedAuthConfig (extra="allow"): without
@@ -385,6 +345,11 @@ class McpUserScopedAuthConfigResponse(BaseModel):
         if not value.strip():
             raise ValueError("user_auth.header must not be empty")
         return value
+
+    @field_validator("env_var")
+    @classmethod
+    def _validate_env_var(cls, value: str | None) -> str | None:
+        return validate_mcp_credential_env_var(value)
 
 
 class McpContextHeadersConfigResponse(BaseModel):
@@ -457,7 +422,8 @@ class McpServerConfigResponse(BaseModel):
     url: str | None = Field(default=None, description="URL of the MCP server (for sse or http type)")
     headers: dict[str, str] = Field(default_factory=dict, description="HTTP headers to send (for sse or http type)")
     oauth: McpOAuthConfigResponse | None = Field(default=None, description="OAuth configuration for MCP HTTP/SSE servers")
-    user_auth: McpUserScopedAuthConfigResponse | None = Field(default=None, description="Per-user credential injection for MCP HTTP/SSE servers")
+    agent_auth: bool = Field(default=False, description="Require an administrator-granted agent credential on this deployment HTTP server")
+    user_auth: McpUserScopedAuthConfigResponse | None = Field(default=None, description="Per-user credential injection for HTTP/SSE headers or stdio child-process environment variables")
     headers_from_context: McpContextHeadersConfigResponse | None = Field(default=None, description="Per-request credential injection for MCP HTTP/SSE servers: map header names to config.context.secrets keys")
     description: str = Field(default="", description="Human-readable description of what this MCP server provides")
     routing: McpRoutingConfig = Field(default_factory=McpRoutingConfig, description="Soft routing hints for tools from this MCP server")
@@ -552,29 +518,19 @@ class McpCacheResetResponse(BaseModel):
     message: str = Field(description="Human-readable reset status")
 
 
-_MASKED_VALUE = "***"
+_MASKED_VALUE = MASKED_VALUE
 _SENSITIVE_EXTRA_KEY_RE = re.compile(
     r"(^|_)(api_key|apikey|access_key|private_key|client_secret|secret|token|password|passwd|credential|credentials|authorization|bearer)(_|$)",
     re.IGNORECASE,
 )
 
 
-def _normalize_config_key(key: str) -> str:
-    with_boundaries = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", key)
-    with_boundaries = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", with_boundaries)
-    return re.sub(r"[^a-z0-9]+", "_", with_boundaries.lower()).strip("_")
-
-
 def _is_sensitive_extra_key(key: str) -> bool:
-    return bool(_SENSITIVE_EXTRA_KEY_RE.search(_normalize_config_key(key)))
+    return bool(_SENSITIVE_EXTRA_KEY_RE.search(normalize_config_key(key)))
 
 
 def _mask_sensitive_extra_value(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {key: _MASKED_VALUE if _is_sensitive_extra_key(str(key)) else _mask_sensitive_extra_value(nested) for key, nested in value.items()}
-    if isinstance(value, list):
-        return [_mask_sensitive_extra_value(item) for item in value]
-    return value
+    return mask_secret_values(value, _is_sensitive_extra_key)
 
 
 def _contains_masked_sensitive_extra_value(key: str, value: Any) -> bool:
@@ -830,7 +786,7 @@ def _validate_mcp_update_request(
                 )
 
         for env_name in server.env:
-            if env_name.strip().upper() in _CODE_INJECTING_ENV_VARS:
+            if env_name.strip().upper() in MCP_CODE_INJECTING_ENV_VARS:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=(f"MCP server '{name}' sets environment variable '{env_name}', which would run arbitrary code at process startup."),
@@ -1029,9 +985,9 @@ def _merge_preserving_secrets(
             # inherits omitted sub-fields under the legacy bulk PUT contract.
             effective: dict[str, Any] = {}
             if base is not None:
-                effective.update({name: getattr(base, name) for name in ("enabled", "header", "users", "on_missing")})
+                effective.update({name: getattr(base, name) for name in ("enabled", "header", "env_var", "users", "on_missing")})
                 effective.update(base_extra)
-            for name in ("enabled", "header", "on_missing"):
+            for name in ("enabled", "header", "env_var", "on_missing"):
                 if name in set_fields:
                     effective[name] = getattr(incoming_ua, name)
             effective.update(merged_extra)
@@ -1115,6 +1071,9 @@ def _merge_preserving_secrets(
     }
     if preserve_omitted_fields and "user_auth" not in incoming.model_fields_set:
         update["user_auth"] = existing.user_auth
+    # Changing an ordinary field must not silently remove credential enforcement.
+    if "agent_auth" not in incoming.model_fields_set:
+        update["agent_auth"] = existing.agent_auth
     if preserve_omitted_fields and "headers_from_context" not in incoming.model_fields_set:
         update["headers_from_context"] = existing.headers_from_context
     if preserve_omitted_fields and "routing" not in incoming.model_fields_set:
@@ -1139,6 +1098,8 @@ def _merge_preserving_secrets(
     # it and silently detach an Agent's capability selection.
     if isinstance(existing_extra.get("capability"), dict):
         update["capability"] = existing_extra["capability"]
+    if "user_oauth" not in incoming_extra and "user_oauth" in existing_extra:
+        update["user_oauth"] = existing_extra["user_oauth"]
     merged = incoming.model_copy(update=update)
     _ensure_no_masked_secrets(merged)
     return merged
@@ -1346,7 +1307,11 @@ def _apply_mcp_config_update(body: McpConfigUpdateRequest) -> dict:
 
     try:
         logger.info(f"MCP configuration updated and saved to: {config_path}")
-        return _mcp_server_responses_from_committed_raw(config_data)
+        committed = _mcp_server_responses_from_committed_raw(config_data)
+        from app.gateway.computer_capability import warn_raw_cua_driver_mcp
+
+        warn_raw_cua_driver_mcp(committed, source="api")
+        return committed
     finally:
         finish_mcp_reconciliation(pending)
 
@@ -1390,7 +1355,12 @@ def _apply_mcp_server_state_update(body: McpServerStateUpdateRequest) -> dict:
 
     try:
         logger.info("MCP server %s enabled state updated to %s", body.server_name, body.enabled)
-        return _mcp_server_responses_from_committed_raw(raw_data)
+        committed = _mcp_server_responses_from_committed_raw(raw_data)
+        if body.enabled and body.server_name in committed:
+            from app.gateway.computer_capability import warn_raw_cua_driver_mcp
+
+            warn_raw_cua_driver_mcp({body.server_name: committed[body.server_name]}, source="api")
+        return committed
     finally:
         finish_mcp_reconciliation(pending)
 
@@ -1489,7 +1459,11 @@ def _apply_mcp_servers_create(body: McpConfigUpdateRequest) -> dict:
 
     try:
         logger.info("Added MCP servers: %s", ", ".join(body.mcp_servers))
-        return _mcp_server_responses_from_committed_raw(raw_data)
+        committed = _mcp_server_responses_from_committed_raw(raw_data)
+        from app.gateway.computer_capability import warn_raw_cua_driver_mcp
+
+        warn_raw_cua_driver_mcp({name: committed[name] for name in body.mcp_servers if name in committed}, source="api")
+        return committed
     finally:
         finish_mcp_reconciliation(pending)
 
@@ -1520,7 +1494,12 @@ def _apply_mcp_server_config_update(body: McpServerConfigUpdateRequest) -> dict:
 
     try:
         logger.info("Updated MCP server: %s", body.server_name)
-        return _mcp_server_responses_from_committed_raw(raw_data)
+        committed = _mcp_server_responses_from_committed_raw(raw_data)
+        if body.server_name in committed:
+            from app.gateway.computer_capability import warn_raw_cua_driver_mcp
+
+            warn_raw_cua_driver_mcp({body.server_name: committed[body.server_name]}, source="api")
+        return committed
     finally:
         finish_mcp_reconciliation(pending)
 

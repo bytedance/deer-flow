@@ -1,4 +1,4 @@
-"""Optional AIO startup owned by the same lease as its agent execution."""
+"""Optional AIO and veFaaS sandbox startup owned by the same lease as its agent execution."""
 
 from __future__ import annotations
 
@@ -29,11 +29,28 @@ from deerflow.utils.file_io import await_drained
 
 logger = logging.getLogger(__name__)
 
+_PREWARM_PROVIDER_SUFFIXES = (
+    ":AioSandboxProvider",
+    ":VeFaaSSandboxProvider",
+)
+
+
+def _supports_prewarm_provider(sandbox_use: object) -> bool:
+    return isinstance(sandbox_use, str) and sandbox_use.endswith(_PREWARM_PROVIDER_SUFFIXES)
+
+
 _CODE_FENCE_RE = re.compile(r"```")
-_URL_RE = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>]+")
+# These run on the event loop before every model call, over user text of any
+# length, so each must stay linear. A URL scheme starts at the first letter after
+# a word boundary within a run of scheme characters. Group 1 keeps the part of the
+# run before it, which the substitution puts back. The atomic group tries that
+# start only, instead of every later letter in a run that never reaches "://".
+_URL_RE = re.compile(r"(?<![a-zA-Z0-9+.-])(?>([a-zA-Z0-9+.-]*?)\b(?=[a-zA-Z]))[a-zA-Z0-9+.-]*+://[^\s<>]+")
 _PATH_RE = re.compile(r"(?:^|[\s`\"'(])(?:~/(?:[\w.-]+/)*[\w.-]+|/(?:[\w.-]+)(?:/[\w.-]+)*|[A-Za-z]:\\)")
 _COMMAND_RE = re.compile(
-    r"^\s*(?:\$\s+\S|python(?:3)?\s+(?:-[cmV]\b|\S+\.py\b)|"
+    # ``[^\S\n]*`` rather than ``\s*``: under MULTILINE, ``\s*`` would run on
+    # across blank lines from every line start. Each line start is tried anyway.
+    r"^[^\S\n]*(?:\$\s+\S|python(?:3)?\s+(?:-[cmV]\b|\S+\.py\b)|"
     r"(?:pip|pip3)\s+(?:install|list|show|freeze|check)\b|"
     r"git\s+(?:status|diff|log|show|clone|checkout|switch|fetch|pull|push|commit|add|branch)\b|"
     r"(?:npm|pnpm)\s+(?:run|install|test|build|exec|add)\b|"
@@ -42,7 +59,7 @@ _COMMAND_RE = re.compile(
     r"docker\s+(?:run|build|compose|ps|logs|exec|inspect)\b|kubectl\s+(?:get|describe|logs|exec|apply)\b)",
     re.MULTILINE,
 )
-_TRACEBACK_RE = re.compile(r"(?:Traceback \(most recent call last\)|^\s*File [\"'].+[\"'], line \d+)", re.MULTILINE)
+_TRACEBACK_RE = re.compile(r"(?:Traceback \(most recent call last\)|^[^\S\n]*File [\"'].+[\"'], line \d+)", re.MULTILINE)
 
 # Identity keyed and bounded by live speculative handles. A lock, rather than an
 # asyncio semaphore, also covers the isolated subagent loop. No provider IO runs
@@ -78,7 +95,7 @@ def should_prewarm_sandbox(state: dict[str, Any]) -> bool:
     message = next((item for item in reversed(messages) if isinstance(item, HumanMessage)), None)
     if message is None:
         return False
-    text = _URL_RE.sub("", _message_text(message))
+    text = _URL_RE.sub(r"\1", _message_text(message))
     return bool(_CODE_FENCE_RE.search(text) or _PATH_RE.search(text) or _COMMAND_RE.search(text) or _TRACEBACK_RE.search(text))
 
 
@@ -117,15 +134,16 @@ class SandboxPrewarm:
             if config is None:
                 config = await asyncio.to_thread(get_app_config)
             sandbox = config.sandbox
-            if not getattr(sandbox, "prewarm", False) or not sandbox.use.endswith(":AioSandboxProvider"):
+            if not getattr(sandbox, "prewarm", False) or not _supports_prewarm_provider(getattr(sandbox, "use", None)):
                 return None
             # Startup policy is run-scoped, but authorization must be fresh;
             # claiming later does not replace the ordinary tool's fresh gate.
             await authorize_sandbox_execution_async(context=self.context, app_config=await safe_app_config_async())
             self.provider = get_initialized_sandbox_provider()
             if self.provider is None:
-                # Only AIO opts in here; its constructor performs filesystem and
-                # backend setup, so keep that work off the model's event loop.
+                # Only AIO and veFaaS opt in here; their constructors perform
+                # filesystem/store/backend setup, so keep that work off the
+                # model's event loop.
                 self.provider = await run_sync_lifecycle_operation(get_sandbox_provider)
             self.manager = get_sandbox_lease_manager(self.provider)
             limit = getattr(sandbox, "prewarm_max_concurrent", 1)
@@ -186,7 +204,10 @@ class SandboxPrewarm:
 
     async def close(self) -> None:
         self.closed = True
-        if self._cleanup_task is None:
+        previous = self._cleanup_task
+        if previous is None or (previous.done() and (previous.cancelled() or previous.exception() is not None)):
+            # A failed release can still own an instance. The next lifecycle
+            # fence can retry it, including for an unused speculative acquire.
             self._cleanup_task = asyncio.create_task(self._cleanup(), name=f"sandbox-prewarm-cleanup:{self.owner_id}")
         # after_agent and the execution finally may both arrive here. Keep the
         # same task reachable through repeated cancellation and reentrant cleanup.

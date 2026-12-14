@@ -44,17 +44,23 @@ logger = logging.getLogger(__name__)
 # TodoMiddleware prompts (minimal SDK version)
 # ---------------------------------------------------------------------------
 
-_TODO_SYSTEM_PROMPT = """
+_TODO_SYSTEM_PROMPT = (
+    """
 <todo_list_system>
 You have access to the `write_todos` tool to help you manage and track complex multi-step objectives.
 
 **CRITICAL RULES:**
-- Mark todos as completed IMMEDIATELY after finishing each step - do NOT batch completions
-- Keep EXACTLY ONE task as `in_progress` at any time (unless tasks can run in parallel)
-- Update the todo list in REAL-TIME as you work - this gives users visibility into your progress
+- Update todos at meaningful milestones and group related changes when practical
+- Mark `completed` only after a task is fully finished and verified
+- Use `in_progress` only while actively working; use `blocked` or `waiting` when work cannot continue in this run
 - DO NOT use this tool for simple tasks (< 3 steps) - just complete them directly
-</todo_list_system>
+
 """
+    "Task states: `pending` (not started), `in_progress` (active), `blocked` (blocked by a dependency or error), "
+    "`waiting` (waiting for the user or an external resource), and `completed` (fully finished and verified). "
+    "Keep `completed` truthful; blocked or waiting tasks may remain when the run ends.\n"
+    "</todo_list_system>\n"
+)
 
 _TODO_TOOL_DESCRIPTION = "Use this tool to create and manage a structured task list for complex work sessions.  Only use for complex tasks (3+ steps)."
 
@@ -448,7 +454,10 @@ def _assemble_from_features(
     # middlewares, and the always-last ClarificationMiddleware.
     from deerflow.agents.middlewares.model_content_compatibility_middleware import ModelContentCompatibilityMiddleware
 
-    chain.append(ModelContentCompatibilityMiddleware())
+    # The factory has no model capability profile. The vision feature already
+    # sends images to the model in a user message, so it declares a model that
+    # accepts them; without it the capability is unknown.
+    chain.append(ModelContentCompatibilityMiddleware(supports_vision=True if feat.vision is not False else None))
 
     # --- [14] Clarification (always last among built-ins) ---
     chain.append(ClarificationMiddleware())

@@ -1,5 +1,17 @@
 # Full-stack plugin contributions
 
+Page surfaces may use optional `context.requestBackend(path, options)` for
+contributed `/api/extensions/` routes. It returns the HTTP Response and supports
+method, headers, body (including File) and an optional signal. The host supplies
+the configured Gateway URL, credentialed CSRF fetcher, descriptor-bound viewer
+header and page abort signal. Foreign URLs, traversal and redirects are rejected;
+writes are never retried. Gateway returns 409 for stale viewer headers before
+extension dispatch. This is not an authorization grant: contributed routes must
+retain all principal, plugin and resource checks. Older hosts omit this service;
+modules must render an unavailable state. The independent
+[knowledge center](https://github.com/deer-flow/deerflow-extension-knowledge-center#readme)
+demonstrates capability-aware ingestion and status views using existing APIs.
+
 A deployment-installed Python extension can register a `PluginContribution` with
 optional browser code, authenticated backend actions and model tools. This extends
 the existing `install(registry, config)` workflow. MCP and Skills keep their existing
@@ -22,7 +34,7 @@ sidebar entry. The [bookmarks example](../examples/deerflow-extension-bookmarks/
 uses all three: save the last visible answer, then search, rename or delete it under
 **My bookmarks**. Existing notification and Markdown/JSON export behavior is unchanged.
 
-The [Jev context pruning example](../examples/deerflow-extension-jev-context/README.md)
+The [Jev context pruning example](https://github.com/deer-flow/deerflow-extension-jev-context#readme)
 combines a catalog contribution with public middleware hooks to shorten old read-only
 tool results. It requires deployment opt-in and a separate Jev API key.
 
@@ -94,11 +106,11 @@ Use the matching host and extension-api 0.2.6 or newer, and declare that API flo
 through the existing extension decorator and package requirement. Artifacts can
 be persisted and exposed to host clients; they are not secret storage. Generic
 artifact support does not grant citation trust or change native RAGFlow tool-name
-checks. See the [local retrieval example](../examples/deerflow-extension-retrieval/README.md)
+checks. See the [local retrieval example](https://github.com/deer-flow/deerflow-extension-retrieval#readme)
 for a small, default-disabled plugin without a knowledge-management service.
 
 A plugin can also contribute tools alone. The
-[text classification example](../examples/deerflow-extension-jev-classify/README.md)
+[text classification example](https://github.com/deer-flow/deerflow-extension-jev-classify#readme)
 registers one model tool and a status action, no browser code: the agent labels a
 list of texts through a deployment-configured Jev or chat-model backend, and the
 plugin keeps the whole call inside those bounds with its own batch and deadline
@@ -161,6 +173,29 @@ unrelated tools remain available. Duplicate names within the plugin tool set sti
 strict validation.
 
 ## Packaged resources (`assets-v1`)
+
+### Artifact previews
+
+Browser modules can declare `artifactPreviews: [{ id, extensions, mount }]` to
+render otherwise unsupported binary files in the artifact panel and separate reader.
+`extensions` contains 1–32 exact lowercase extensions without dots (for example
+`["xlsx", "docx", "pptx"]`); there may be at most 16 uniquely named renderers per
+module. Built-in text and browser media readers take precedence. The first enabled
+matching contribution for the current viewer is selected.
+
+`mount(root, { filename, locale, signal, readFile, onError })` runs synchronously and
+returns `{ dispose() }`. The host places the root inside a shadow tree and remounts
+on viewer, file, conversation, locale or contribution changes. `readFile()` uses the
+current conversation's authenticated artifact route and enforces a 25 MiB streamed
+limit. Observe the abort signal during asynchronous work; call `onError()` for a
+localized download fallback, and release all resources in `dispose()`. Shadow DOM
+isolates styling, not plugin privileges. Third-party parsers must ship in the trusted
+package and apply their own expansion/render limits.
+
+Optional `getReadingState()` and `saveReadingState(state)` callbacks become available
+after `readFile()` and retain bounded JSON in memory for unchanged content in the
+current viewer session. They are scoped to viewer, thread, file, renderer and content
+hash. Do not store document contents or credentials in reading preferences.
 
 Register a package-owned directory alongside the Python implementation:
 
@@ -423,15 +458,20 @@ visiting an unavailable page directly does not mount a plugin.
 Inline modules use authenticated fetch plus a released Blob URL. Manifest assets use
 native credentialed module scripts, preserving relative imports and resource URLs.
 Both honor the backend base and prefixes; transport and cache semantics are documented in
-`docs/full-stack-plugins.md`. Host copy belongs in the typed locale dictionaries.
+`docs/full-stack-plugins.md`. Host UI labels belong in the typed locale dictionaries;
+package purpose and usage come from `deerflow-extension.json` (see the
+[authoring contract](../examples/README.md#describe-the-extension)). Installed copy
+takes precedence over the generated bundled snapshot; omit empty prerequisites.
 Conversation action factories, shapes and availability callbacks are guarded per plugin;
 only validated value snapshots reach the toolbar/sidebar render paths.
 `PluginNavigation` and the dynamic workspace extension route consume page declarations;
 Capability Center defaults to the repository examples in `core/extensions/catalog.ts`,
 merged by explicit namespace with runtime descriptors. Catalog-only entries are discovery
-metadata, never module-loader inputs or proof of installation. Backend-only examples may
-have no plugin descriptor; keep their runtime status unasserted. Details link to package
-installation instructions. Keep the catalog aligned with `examples/deerflow-extension-*`.
+metadata, never module-loader inputs or proof of installation. Documented backend
+extensions with successful registrations have runtime-only descriptors without browser
+modules. Other catalog-only entries retain an unknown runtime status. Details show usage
+steps and optional documentation links; launch links require actual enabled page
+registrations through `pluginPages`. See the [published extension directory](../examples/README.md#published-extensions) for standalone repositories and package names.
 Agent teams uses `community.agent-teams`; merge its installed descriptor into the
 localized catalog entry without asserting runtime status for a catalog-only row.
 Conversation action slots augment normal/custom-agent toolbars and sidebar menus without replacing native export or notification.
@@ -525,10 +565,42 @@ model configuration, tools, Skills and policies. No raw secrets are exposed.
 Missing evidence fails closed; the declarative revision remains a separate preflight
 guard. Evidence describes assembly-time configuration, not external service state.
 
+`AgentRuns.import_artifact(thread_id, filename, content)` (extension API 0.2.11)
+imports at most 2 MiB of retained bytes into an idle thread's uploads directory.
+It requires a plugin-scoped delegated handle and rechecks current thread-write
+authority. The host selects a content-addressed filename; identical calls reuse
+the copy, while a replaced or edited destination fails without overwriting it.
+The result contains `filename`, virtual `path`, `sha256` and `size`. Non-mounted
+sandboxes synchronize those exact bytes through an authorized sandbox lease.
+Remote publication uses descriptor-confined staging and conditional links, never
+`update_file`: changed files, hardlinks and symlinks are rejected without writes
+to the destination. Remote images require POSIX/Python 3, and sandbox adapters
+declare their actual `artifact_root` (`None` defaults to unsupported).
+Cancellation drains publication/synchronization before releasing the thread's
+mutation reservation. Descriptor confinement requires POSIX. This primitive
+stores no team policy, artifact versions or acceptance state; those belong to
+the extension.
+
+`ToolContext.run_id` is stamped from the worker's runtime, outside tool arguments.
+`AgentRuns.validate_artifact_source(thread_id, run_id, idempotency_key)` verifies
+the plugin-scoped execution key and running status, and checks capture support.
+This permits registration before a successful admission acknowledgement has
+reached the extension without attributing an unrelated turn to a queued job.
+
+`AgentRuns.start(..., artifact_imports=[receipt])` accepts up to four exact import
+receipts. After durable admission, the worker verifies local and remote hashes
+before constructing the Agent. Failures end with `stop_reason=artifact_conflict`.
+Existing idempotency keys are reconciled before this check, preserving retries
+after a Run edited its own copies. Keep the receipts with frozen input. The
+worker retains the verified remote sandbox lease through execution and drains
+its release across cancellation.
+
 `AgentRuns.read_artifact(thread_id, path)` authorizes a bounded (2 MiB) regular
 output-file snapshot, rejects symlink traversal, and reserves the thread against
-concurrent runs/edits while reading off-loop. The workflow extension stores those
-bytes append-only with SHA-256, approves exact versions, and serves preview and
+concurrent runs/edits while reading off-loop. Its optional `expected_checkpoint_id`
+is compared under that same reservation (412 on mismatch, 409 while busy).
+Non-mounted providers read live remote output through an authorized lease.
+The workflow extension stores those bytes append-only with SHA-256, approves exact versions, and serves preview and
 approved consumer reads from the same snapshot (16 KiB chunks). File versions are
 owner/workflow scoped; consumers cannot use an unapproved version. See the workflow
 extension README for limits and `captureArtifact` / `readArtifact` examples.

@@ -9,18 +9,75 @@ import copy
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from deerflow.runtime.runs.schemas import PENDING_INPUT_RUN, LatestRunStatus
 from deerflow.runtime.runs.store.base import (
+    SETTLED_TOKEN_RUN_STATUSES,
     LeaseRenewal,
     RunIdempotencyConflict,
     RunStore,
     StatusFinalization,
     canonical_run_created_at,
+    execution_created_at,
     run_is_before_cursor,
     run_sort_key,
 )
 
 
 class MemoryRunStore(RunStore):
+    supports_run_inputs = True
+
+    async def mutate_run_inputs(self, run_id, change, *, user_id=None, owner_worker_id=None):
+        from deerflow.runtime.runs.inputs import InputConflict, empty_input_state
+
+        row = self._runs.get(run_id)
+        if row is None or (user_id is not None and row.get("user_id") != user_id):
+            raise InputConflict("Run not found")
+        if owner_worker_id is not None:
+            lease = row.get("lease_expires_at")
+            if row.get("owner_worker_id") != owner_worker_id or (lease and datetime.fromisoformat(lease).replace(tzinfo=UTC) <= datetime.now(UTC)):
+                raise InputConflict("Run ownership changed")
+        state = copy.deepcopy(row.get("run_inputs") or empty_input_state())
+        change(state, row)
+        row["run_inputs"] = state
+        return copy.deepcopy(state)
+
+    async def list_input_runs(self, thread_id, *, user_id=None, limit=10, ignore_scope_case=False):
+        if ignore_scope_case:
+            thread_id = thread_id.lower()
+            owner = user_id.lower() if user_id is not None else None
+            rows = [row for row in self._runs.values() if row["thread_id"].lower() == thread_id and row.get("operation_kind", "run") == "run" and (owner is None or (row.get("user_id") or "").lower() == owner)]
+            rows.sort(key=lambda row: run_sort_key(row.get("created_at"), row["run_id"]), reverse=True)
+        else:
+            rows = await self.list_by_thread(thread_id, user_id=user_id, limit=len(self._runs_by_thread.get(thread_id, {})))
+        with_inputs = [row for row in rows if (row.get("run_inputs") or {}).get("items")]
+        return copy.deepcopy(with_inputs[:limit])
+
+    async def latest_statuses(self, thread_ids: list[str], *, user_id: str) -> dict[str, LatestRunStatus]:
+        result = {}
+        for thread_id in thread_ids:
+            rows = (self._runs[run_id] for run_id in self._runs_by_thread.get(thread_id, ()))
+            latest = max(
+                (row for row in rows if row.get("user_id") == user_id and row.get("operation_kind", "run") == "run"),
+                key=lambda row: run_sort_key(row.get("created_at"), row["run_id"]),
+                default=None,
+            )
+            if latest is not None:
+                result[thread_id] = LatestRunStatus(
+                    latest["status"],
+                    latest.get("stop_reason"),
+                    (latest.get("metadata") or {}).get(PENDING_INPUT_RUN) == latest["run_id"],
+                    execution_created_at(latest.get("created_at")),
+                    run_id=latest["run_id"],
+                )
+        return result
+
+    async def active_input_run(self, thread_id, *, user_id=None):
+        for run_id in reversed(self._runs_by_thread.get(thread_id, {})):
+            row = self._runs[run_id]
+            if (user_id is None or row.get("user_id") == user_id) and row.get("status") in ("pending", "running") and row.get("run_inputs") is not None and not row["run_inputs"]["closed"] and not row.get("cancel_action"):
+                return run_id
+        return None
+
     def __init__(self) -> None:
         self._runs: dict[str, dict[str, Any]] = {}
         self._change_seq = 0
@@ -29,18 +86,35 @@ class MemoryRunStore(RunStore):
         # per-thread queries avoid O(total in-memory runs) full scans. Mirrors
         # the index ``RunManager`` keeps over its own in-memory records.
         self._runs_by_thread: dict[str, dict[str, None]] = {}
+        # Secondary index: idempotency_key -> insertion-ordered run_id set,
+        # maintained in lockstep with ``_runs`` so duplicate-key checks in
+        # ``create_thread_operation_atomic`` avoid O(total in-memory runs) full scans.
+        self._runs_by_idempotency_key: dict[str, dict[str, None]] = {}
 
-    def _index_run(self, run_id: str, thread_id: str) -> None:
-        """Register *run_id* under *thread_id* in the secondary index."""
+    def _index_run(self, run_id: str, thread_id: str, *, idempotency_key: str | None = None) -> None:
+        """Register *run_id* under *thread_id* (and *idempotency_key* if set) in the secondary indexes."""
         self._runs_by_thread.setdefault(thread_id, {})[run_id] = None
+        if idempotency_key is not None:
+            self._runs_by_idempotency_key.setdefault(idempotency_key, {})[run_id] = None
 
-    def _unindex_run(self, run_id: str, thread_id: str) -> None:
-        """Drop *run_id* from the *thread_id* bucket, removing the bucket when empty."""
+    def _unindex_idempotency_key(self, run_id: str, idempotency_key: str | None) -> None:
+        """Drop *run_id* from the *idempotency_key* bucket, removing the bucket when empty."""
+        if idempotency_key is None:
+            return
+        key_bucket = self._runs_by_idempotency_key.get(idempotency_key)
+        if key_bucket is not None:
+            key_bucket.pop(run_id, None)
+            if not key_bucket:
+                self._runs_by_idempotency_key.pop(idempotency_key, None)
+
+    def _unindex_run(self, run_id: str, thread_id: str, *, idempotency_key: str | None = None) -> None:
+        """Drop *run_id* from secondary index buckets, removing empty buckets."""
         bucket = self._runs_by_thread.get(thread_id)
         if bucket is not None:
             bucket.pop(run_id, None)
             if not bucket:
                 self._runs_by_thread.pop(thread_id, None)
+        self._unindex_idempotency_key(run_id, idempotency_key)
 
     def _next_change_seq(self) -> int:
         self._change_seq += 1
@@ -101,13 +175,19 @@ class MemoryRunStore(RunStore):
             # request that may have raced a retry of an earlier snapshot.
             "cancel_action": existing.get("cancel_action") if existing else None,
             "cancel_requested_at": existing.get("cancel_requested_at") if existing else None,
+            "run_inputs": copy.deepcopy(existing.get("run_inputs")) if existing else None,
         }
         # Move membership only after the replacement snapshot was built; a
-        # failed copy must leave the prior row and its index intact.
-        if existing is not None and existing["thread_id"] != thread_id:
-            self._unindex_run(run_id, existing["thread_id"])
+        # failed copy must leave the prior row and its indexes intact.
+        if existing is not None:
+            if existing["thread_id"] != thread_id:
+                self._unindex_run(run_id, existing["thread_id"])
+            old_idem_key = existing.get("idempotency_key")
+            if old_idem_key is not None and old_idem_key != idempotency_key:
+                self._unindex_idempotency_key(run_id, old_idem_key)
         self._mark_changed(self._runs[run_id])
-        self._index_run(run_id, thread_id)
+        self._index_run(run_id, thread_id, idempotency_key=idempotency_key)
+        return self._runs[run_id]
 
     async def get(self, run_id, *, user_id=None):
         run = self._runs.get(run_id)
@@ -234,6 +314,30 @@ class MemoryRunStore(RunStore):
         self._mark_changed(run)
         return True
 
+    async def answer_approval(self, run_id, *, metadata, answered_updated_at, expected_request_id=None):
+        run = self._runs.get(run_id)
+        if run is None or run["status"] != "waiting_for_input":
+            return False
+        if expected_request_id is not None:
+            pause = (run.get("metadata") or {}).get("hitl_approval")
+            if not isinstance(pause, dict) or pause.get("request_id") != expected_request_id:
+                return False
+        run["status"] = "success"
+        run["metadata"] = copy.deepcopy(metadata)
+        run["updated_at"] = answered_updated_at
+        self._mark_changed(run)
+        return True
+
+    async def restore_approval(self, run_id, *, metadata, expected_updated_at):
+        run = self._runs.get(run_id)
+        if run is None or run["status"] != "success" or run.get("updated_at") != expected_updated_at:
+            return False
+        run["status"] = "waiting_for_input"
+        run["metadata"] = copy.deepcopy(metadata)
+        run["updated_at"] = datetime.now(UTC).isoformat()
+        self._mark_changed(run)
+        return True
+
     async def start_run(self, run_id) -> bool:
         run = self._runs.get(run_id)
         if run is None or run["status"] != "pending":
@@ -252,7 +356,7 @@ class MemoryRunStore(RunStore):
     async def delete(self, run_id, *, user_id=None):
         run = self._runs.pop(run_id, None)
         if run is not None:
-            self._unindex_run(run_id, run["thread_id"])
+            self._unindex_run(run_id, run["thread_id"], idempotency_key=run.get("idempotency_key"))
 
     async def delete_by_thread(self, thread_id: str, *, user_id=None) -> int:
         """Delete a thread's historical runs, keeping internal operation rows.
@@ -269,7 +373,7 @@ class MemoryRunStore(RunStore):
             if user_id is not None and run.get("user_id") != user_id:
                 continue
             self._runs.pop(run_id, None)
-            self._unindex_run(run_id, run["thread_id"])
+            self._unindex_run(run_id, run["thread_id"], idempotency_key=run.get("idempotency_key"))
             removed += 1
         return removed
 
@@ -315,7 +419,7 @@ class MemoryRunStore(RunStore):
         return results
 
     async def aggregate_tokens_by_thread(self, thread_id: str, *, include_active: bool = False, user_id: str | None = None) -> dict[str, Any]:
-        statuses = ("success", "error", "running") if include_active else ("success", "error")
+        statuses = (*SETTLED_TOKEN_RUN_STATUSES, "running") if include_active else SETTLED_TOKEN_RUN_STATUSES
         # Use the thread index for an O(runs-in-thread) lookup instead of
         # scanning every run in the process (mirrors ``list_by_thread``).
         run_ids = self._runs_by_thread.get(thread_id) or ()
@@ -359,6 +463,15 @@ class MemoryRunStore(RunStore):
         from deerflow.utils.time import is_lease_expired
 
         return run.get("owner_worker_id") == owner_worker_id and not is_lease_expired(run.get("lease_expires_at"), grace_seconds=0)
+
+    async def merge_owned_metadata(self, run_id, metadata, *, owner_worker_id):
+        run = self._runs.get(run_id)
+        if run is None or run["status"] not in ("pending", "running") or not self._live_owner(run, owner_worker_id):
+            return False
+        run["metadata"] = {**(run.get("metadata") or {}), **copy.deepcopy(metadata)}
+        run["updated_at"] = datetime.now(UTC).isoformat()
+        self._mark_changed(run)
+        return True
 
     async def update_lease(
         self,
@@ -547,17 +660,19 @@ class MemoryRunStore(RunStore):
         cutoff = datetime.now(UTC) - timedelta(seconds=grace_seconds)
 
         if idempotency_key is not None:
-            for existing in self._runs.values():
-                if existing.get("idempotency_key") == idempotency_key:
+            for existing_id in self._runs_by_idempotency_key.get(idempotency_key, ()):
+                existing = self._runs.get(existing_id)
+                if existing is not None and existing.get("idempotency_key") == idempotency_key:
                     raise RunIdempotencyConflict(existing)
 
-        # For reject: check if any active run exists
+        # For reject: check if any active run exists in this thread.
         if multitask_strategy == "reject":
-            for r in self._runs.values():
-                if r["thread_id"] == thread_id and r["status"] in ("pending", "running"):
+            for existing_id in self._runs_by_thread.get(thread_id, ()):
+                r = self._runs.get(existing_id)
+                if r is not None and r["status"] in ("pending", "running"):
                     raise ConflictError(f"Thread {thread_id} already has an active run")
 
-        # For interrupt/rollback: claim inflight runs.
+        # For interrupt/rollback: claim inflight runs in this thread.
         # Two-pass so the memory path mirrors the SQL store's transactional
         # semantics — if any candidate is a live run owned by another worker
         # we must raise ConflictError WITHOUT having already mutated earlier
@@ -568,10 +683,9 @@ class MemoryRunStore(RunStore):
         change_seq: int | None = None
         if multitask_strategy in ("interrupt", "rollback"):
             candidates: list[dict[str, Any]] = []
-            for r in self._runs.values():
-                if r["thread_id"] != thread_id:
-                    continue
-                if r["status"] not in ("pending", "running"):
+            for existing_id in self._runs_by_thread.get(thread_id, ()):
+                r = self._runs.get(existing_id)
+                if r is None or r["status"] not in ("pending", "running"):
                     continue
                 lease_expired = False
                 existing_lease = r.get("lease_expires_at")
@@ -608,6 +722,18 @@ class MemoryRunStore(RunStore):
             for r in candidates:
                 r["status"] = "interrupted"
                 r["error"] = "Cancelled by newer run"
+                if r.get("cancel_action") is None:
+                    # Only a same-worker claim can accept the requested
+                    # strategy: it signals the local task, which holds the
+                    # pre-run rollback point. Any foreign row reaching this
+                    # point is expired or lease-less (live foreign rows raised
+                    # in the scan above), so no task or rollback point exists
+                    # anywhere; accepting rollback there would advertise a
+                    # restore nobody can perform. Record the interrupt the
+                    # claim actually performs and let a rollback fail closed.
+                    # First action wins, as in request_cancel.
+                    r["cancel_action"] = multitask_strategy if r.get("owner_worker_id") == owner_worker_id else "interrupt"
+                    r["cancel_requested_at"] = now
                 r["owner_worker_id"] = owner_worker_id
                 r["updated_at"] = now
                 r["change_seq"] = change_seq
@@ -639,8 +765,15 @@ class MemoryRunStore(RunStore):
         if change_seq is None:
             change_seq = self._next_change_seq()
         new_row["change_seq"] = change_seq
+        previous = self._runs.get(run_id)
+        if previous is not None:
+            if previous["thread_id"] != thread_id:
+                self._unindex_run(run_id, previous["thread_id"])
+            prev_idem_key = previous.get("idempotency_key")
+            if prev_idem_key is not None and prev_idem_key != idempotency_key:
+                self._unindex_idempotency_key(run_id, prev_idem_key)
         self._runs[run_id] = new_row
-        self._index_run(run_id, thread_id)
+        self._index_run(run_id, thread_id, idempotency_key=idempotency_key)
         # Commit acknowledgments must not change when a later writer mutates
         # the in-memory row while the caller is waiting to receive this result.
         return copy.deepcopy(new_row), copy.deepcopy(claimed)

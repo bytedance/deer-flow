@@ -129,6 +129,70 @@ describe("MessageListItem edit shortcuts during IME composition", () => {
       expect(view.queryByRole("textbox")).toBeNull();
     },
   );
+
+  it("submits only the original text of an unchanged image-bearing turn", async () => {
+    const onEditAndRegenerate = rs.fn(async () => true);
+    const imageUrl = "data:image/png;base64,YQ==";
+    const message = {
+      ...makeMessage("human"),
+      content: [
+        {
+          type: "text-plain",
+          mime_type: "text/plain",
+          text: "attachment body",
+        },
+        {
+          type: "text",
+          text: "<current_uploads>example</current_uploads> compare",
+        },
+        { type: "image_url", image_url: { url: imageUrl } },
+        { type: "input_text", text: "these images\n" },
+      ],
+    } as unknown as Message;
+    expect(messageUtils.getMessageCopyData(message)).toBe(
+      `compare\n![image](${imageUrl})`,
+    );
+    const view = render(
+      withI18n(
+        <MessageListItem
+          message={message}
+          threadId="thread-1"
+          canEdit
+          onEditAndRegenerate={onEditAndRegenerate}
+        />,
+      ),
+    );
+    fireEvent.click(
+      view.getByRole("button", { name: enUS.common.editAndRerun }),
+    );
+    expect((view.getByRole("textbox") as HTMLTextAreaElement).value).toBe(
+      "<current_uploads>example</current_uploads> compare\nthese images\n",
+    );
+    const submitButton = view.getByRole("button", {
+      name: enUS.common.updateAndRerun,
+    }) as HTMLButtonElement;
+    expect(submitButton.disabled).toBe(false);
+    await act(async () => {
+      fireEvent.click(submitButton);
+    });
+    expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(
+      "<current_uploads>example</current_uploads> compare\nthese images",
+    );
+    expect(view.queryByRole("textbox")).toBeNull();
+  });
+
+  it("keeps Update and rerun disabled for a whitespace-only draft", async () => {
+    const { view, editor, onEditAndRegenerate } = openEditor();
+    fireEvent.change(editor, { target: { value: "  \n\t  " } });
+    const submitButton = view.getByRole("button", {
+      name: enUS.common.updateAndRerun,
+    }) as HTMLButtonElement;
+    expect(submitButton.disabled).toBe(true);
+    await act(async () => {
+      fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true });
+    });
+    expect(onEditAndRegenerate).not.toHaveBeenCalled();
+  });
 });
 
 describe("MessageListItem copy-data derivation guard", () => {
@@ -158,8 +222,6 @@ describe("MessageListItem copy-data derivation guard", () => {
     const message = makeMessage("human");
 
     const view = renderRow(message, { showCopyButton: true });
-    // One memo serves both editing and the toolbar — not one derivation per
-    // consumer.
     expect(copyDataCalls).toHaveBeenCalledTimes(1);
 
     view.rerender(
@@ -175,12 +237,12 @@ describe("MessageListItem copy-data derivation guard", () => {
     expect(copyDataCalls).toHaveBeenCalledTimes(1);
   });
 
-  it("still derives for a human row while loading (editing needs it)", () => {
+  it("skips copy data while the toolbar is hidden during loading", () => {
     const message = makeMessage("human");
 
     renderRow(message, { showCopyButton: true, isLoading: true });
 
-    expect(copyDataCalls.mock.calls.length).toBeGreaterThan(0);
+    expect(copyDataCalls).toHaveBeenCalledTimes(0);
   });
 });
 

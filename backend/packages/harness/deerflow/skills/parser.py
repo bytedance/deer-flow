@@ -4,8 +4,10 @@ from pathlib import Path
 
 import yaml
 
+from deerflow.utils.host_paths import extended_length_path
+
 from .diagnostics import SkillLoadDiagnostic, yaml_load_diagnostic
-from .frontmatter import _FRONTMATTER_RE
+from .frontmatter import _FRONTMATTER_RE, load_skill_frontmatter
 from .types import SKILL_MD_FILE, SecretRequirement, Skill, SkillCategory
 
 logger = logging.getLogger(__name__)
@@ -222,11 +224,12 @@ def parse_skill_file(skill_file: Path, category: SkillCategory, relative_path: P
     Returns:
         Skill object if parsing succeeds, None otherwise.
     """
-    if not skill_file.exists() or skill_file.name != SKILL_MD_FILE:
+    io_skill_file = extended_length_path(skill_file)
+    if not io_skill_file.exists() or skill_file.name != SKILL_MD_FILE:
         return None
 
     try:
-        content = skill_file.read_text(encoding="utf-8")
+        content = io_skill_file.read_text(encoding="utf-8")
 
         # Keep parser diagnostics richer than the pure helper's host-path-free
         # error string; tests and authoring UX depend on the line-specific hint.
@@ -235,7 +238,7 @@ def parse_skill_file(skill_file: Path, category: SkillCategory, relative_path: P
             return None
         front_matter_text = front_matter_match.group(1)
         try:
-            metadata = yaml.safe_load(front_matter_text)
+            metadata = load_skill_frontmatter(front_matter_text)
         except yaml.YAMLError as exc:
             if diagnostics is not None:
                 diagnostics.append(yaml_load_diagnostic((relative_path or Path(skill_file.parent.name)).as_posix(), exc, front_matter_text, content.count("\n", 0, front_matter_match.start(1))))

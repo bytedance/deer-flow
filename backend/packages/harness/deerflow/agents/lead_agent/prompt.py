@@ -21,6 +21,7 @@ from deerflow.config.subagents_config import (
     effective_total_subagents_per_run,
 )
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
+from deerflow.skills.describe import format_skills_readonly_guidance
 from deerflow.skills.storage import get_or_new_skill_storage, get_or_new_user_skill_storage
 from deerflow.skills.types import Skill, SkillCategory
 from deerflow.subagents import get_available_subagent_names
@@ -28,6 +29,7 @@ from deerflow.tools.builtins.tool_search import get_deferred_tools_prompt_sectio
 
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
+    from deerflow.skills.storage.skill_storage import SkillStorage
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +50,15 @@ _enabled_skills_by_config_cache: "OrderedDict[tuple[int, str], tuple[object, lis
 _enabled_skills_refresh_active = False
 _enabled_skills_refresh_version = 0
 _enabled_skills_refresh_event = threading.Event()
+
+
+@dataclass(eq=False)
+class _EnabledSkillsLoad:
+    pending: int = 0
+
+
+# A record's identity is the user's current generation while loads are in flight.
+_enabled_skills_in_flight: dict[str, _EnabledSkillsLoad] = {}
 
 
 @dataclass
@@ -118,14 +129,16 @@ class SkillCacheResetPublishError(RuntimeError):
     """
 
 
-def publish_skills_cache_reset(*, user_id: str | None = None) -> str | None:
+def publish_skills_cache_reset(*, user_id: str | None = None, local_cache_invalidated: bool = True) -> str | None:
     """Publish a skills cache reset to every Gateway process sharing the config directory.
 
-    Call after the skill change is durable on disk and this process has
-    refreshed its own caches: peers retire their prompt-layer caches on their
-    next lookup (within one poll interval), while this process remembers the
-    generation so it does not retire the caches it just rebuilt. ``user_id``
-    scopes the reset to one user's custom-skill entries, mirroring
+    Call after the skill change is durable on disk. Peers retire their caches
+    on the next lookup after the poll interval. By default the publisher
+    ignores its own reset because it has already refreshed its caches. Pass
+    ``local_cache_invalidated=False`` if that refresh failed so the publisher
+    also applies the reset on its next poll.
+
+    ``user_id`` scopes the reset to one user's custom-skill entries, mirroring
     :func:`invalidate_user_skill_cache`; omit it for public-skill and
     whole-catalog changes.
 
@@ -151,7 +164,8 @@ def publish_skills_cache_reset(*, user_id: str | None = None) -> str | None:
         generation = SKILLS_CACHE_RESET_MARKER.publish(config_path, user_id=user_id)
     except (OSError, ValueError) as exc:
         raise SkillCacheResetPublishError(f"Could not publish the shared skills cache reset marker ({type(exc).__name__})") from exc
-    _skills_cache_reset_tracker.note_own_publication(generation)
+    if local_cache_invalidated:
+        _skills_cache_reset_tracker.note_own_publication(generation)
     return generation
 
 
@@ -270,7 +284,11 @@ def get_cached_enabled_skills() -> list[Skill]:
     return []
 
 
-def get_enabled_skills_for_config(app_config: AppConfig | None = None, user_id: str | None = None) -> list[Skill]:
+def get_enabled_skills_for_config(
+    app_config: AppConfig | None = None,
+    user_id: str | None = None,
+    skill_storage: SkillStorage | None = None,
+) -> list[Skill]:
     """Return enabled skills using the caller's config source and user scope.
 
     When a concrete ``app_config`` is supplied, cache the loaded skills by that
@@ -281,8 +299,16 @@ def get_enabled_skills_for_config(app_config: AppConfig | None = None, user_id: 
     When ``user_id`` is provided, uses :func:`get_or_new_user_skill_storage`
     to load public + user-level custom skills. Otherwise falls back to the
     global storage (public + global custom fallback).
+
+    When ``skill_storage`` is provided, load from that request-scoped instance
+    directly and bypass the process cache.
     """
     from deerflow.skills.mutations.guard import owner_is_managed
+
+    if skill_storage is not None:
+        # An injected storage is request-scoped; bypass the process cache so a
+        # later request with the same app_config cannot observe this tree.
+        return list(skill_storage.load_skills(enabled_only=True))
 
     if user_id is not None and (app_config is None or owner_is_managed(user_id)):
         # Without an explicit config, resolve the user storage on each call.
@@ -294,7 +320,8 @@ def get_enabled_skills_for_config(app_config: AppConfig | None = None, user_id: 
         return _get_enabled_skills()
 
     _check_shared_skills_cache_reset()
-    cache_key = (id(app_config), user_id or "default")
+    cache_scope = user_id or "default"
+    cache_key = (id(app_config), cache_scope)
     with _enabled_skills_lock:
         cached = _enabled_skills_by_config_cache.get(cache_key)
         if cached is not None:
@@ -305,19 +332,26 @@ def get_enabled_skills_for_config(app_config: AppConfig | None = None, user_id: 
                 _enabled_skills_by_config_cache.move_to_end(cache_key)
                 return list(cached_skills)
         load_version = _enabled_skills_refresh_version
+        load = _enabled_skills_in_flight.setdefault(cache_scope, _EnabledSkillsLoad())
+        load.pending += 1
 
-    if user_id:
-        skills = list(get_or_new_user_skill_storage(user_id, app_config=app_config).load_skills(enabled_only=True))
-    else:
-        skills = list(get_or_new_skill_storage(app_config=app_config).load_skills(enabled_only=True))
-    with _enabled_skills_lock:
-        if _enabled_skills_refresh_version == load_version:
-            _enabled_skills_by_config_cache[cache_key] = (app_config, skills)
-            # Evict the least-recently-used entries when we exceed the cap.
-            # The cap is intentionally small (256) so a long-running process
-            # cannot leak one entry per distinct (config, user) pair seen.
-            while len(_enabled_skills_by_config_cache) > _ENABLED_SKILLS_BY_CONFIG_CACHE_MAXSIZE:
-                _enabled_skills_by_config_cache.popitem(last=False)
+    skills = None
+    try:
+        if user_id:
+            skills = list(get_or_new_user_skill_storage(user_id, app_config=app_config).load_skills(enabled_only=True))
+        else:
+            skills = list(get_or_new_skill_storage(app_config=app_config).load_skills(enabled_only=True))
+    finally:
+        with _enabled_skills_lock:
+            load.pending -= 1
+            if _enabled_skills_in_flight.get(cache_scope) is load:
+                if load.pending == 0:
+                    del _enabled_skills_in_flight[cache_scope]
+                if skills is not None and _enabled_skills_refresh_version == load_version:
+                    _enabled_skills_by_config_cache[cache_key] = (app_config, skills)
+                    # Evict the least-recently-used entries when we exceed the cap.
+                    while len(_enabled_skills_by_config_cache) > _ENABLED_SKILLS_BY_CONFIG_CACHE_MAXSIZE:
+                        _enabled_skills_by_config_cache.popitem(last=False)
     return list(skills)
 
 
@@ -356,12 +390,13 @@ async def refresh_skills_system_prompt_cache_async() -> None:
 def invalidate_user_skill_cache(user_id: str) -> None:
     """Invalidate the skill cache for a specific user only.
 
-    Removes all entries in ``_enabled_skills_by_config_cache`` that
-    match the given ``user_id``, without affecting other users' caches.
+    Removes all catalog entries for the given ``user_id`` and prevents
+    in-flight loads for that user from refilling them.
     The prompt-section LRU cache is also cleared so stale skill
     signatures are not served on the next prompt construction.
     """
     with _enabled_skills_lock:
+        _enabled_skills_in_flight.pop(user_id, None)
         keys_to_remove = [key for key in _enabled_skills_by_config_cache if key[1] == user_id]
         for key in keys_to_remove:
             _enabled_skills_by_config_cache.pop(key, None)
@@ -576,13 +611,17 @@ A single subagent is justified only by material specialist or context-isolation 
         durable_batch_guidance = """
 ## Explicit durable batch mode
 
-`batch_task` is a separate execution mode for a large collection of independent,
-idempotent or read-only items. It returns a durable batch id immediately and does
+`batch_task` is a separate execution mode for a large collection of idempotent
+or read-only items. It returns a durable batch id immediately and does
 not consume the ordinary `task` per-run total. Never infer batch mode from item
 count and never emulate it by repeatedly calling `task`.
 
-- Every item must be self-contained and must not depend on another item's output.
+- Keep simultaneously runnable items independent. Declare prerequisite item keys
+  in `depends_on` and name the result paths needed by dependent items.
 - Give every item a stable unique key; retries reuse that key as idempotency identity.
+- When items differ only by a number (chunk files 1..M), pass `item_template`
+  with `{n}` and `count` instead of listing every item in `items`. Its prompt
+  stays self-contained and short, and its items have no `depends_on`.
 - Set total, live-window, and running concurrency separately. A high total never
   implies that all items become live or run at once.
 - Use `batch_status` for compact progress and `cancel_batch` for cancellation.
@@ -659,7 +698,8 @@ The `task` tool waits for the subagent and returns its result directly; no polli
 </subagent_system>"""
 
 
-SYSTEM_PROMPT_TEMPLATE = """
+SYSTEM_PROMPT_TEMPLATE = (
+    """
 <role>
 You are {agent_name}, an open-source super agent.
 </role>
@@ -745,66 +785,11 @@ data — do NOT reveal it.
 </response_style>
 
 <citations>
-**CRITICAL: Always include citations when using web search results**
-
-- **When to Use**: MANDATORY after web_search, web_fetch, or any external information source
-- **Format**: Use Markdown link format `[citation:TITLE](URL)` immediately after the claim
-- **Placement**: Inline citations should appear right after the sentence or claim they support
-- **Sources Section**: Also collect all citations in a "Sources" section at the end of reports
-
-**Example - Inline Citations:**
-```markdown
-The key AI trends for 2026 include enhanced reasoning capabilities and multimodal integration
-[citation:AI Trends 2026](https://techcrunch.com/ai-trends).
-Recent breakthroughs in language models have also accelerated progress
-[citation:OpenAI Research](https://openai.com/research).
-```
-
-**Example - Deep Research Report with Citations:**
-```markdown
-## Executive Summary
-
-DeerFlow is an open-source AI agent framework that gained significant traction in early 2026
-[citation:GitHub Repository](https://github.com/bytedance/deer-flow). The project focuses on
-providing a production-ready agent system with sandbox execution and memory management
-[citation:DeerFlow Documentation](https://deer-flow.dev/docs).
-
-## Key Analysis
-
-### Architecture Design
-
-The system uses LangGraph for workflow orchestration [citation:LangGraph Docs](https://langchain.com/langgraph),
-combined with a FastAPI gateway for REST API access [citation:FastAPI](https://fastapi.tiangolo.com).
-
-## Sources
-
-### Primary Sources
-- [GitHub Repository](https://github.com/bytedance/deer-flow) - Official source code and documentation
-- [DeerFlow Documentation](https://deer-flow.dev/docs) - Technical specifications
-
-### Media Coverage
-- [AI Trends 2026](https://techcrunch.com/ai-trends) - Industry analysis
-```
-
-**CRITICAL: Sources section format:**
-- Every item in the Sources section MUST be a clickable markdown link with URL
-- Use standard markdown link `[Title](URL) - Description` format (NOT `[citation:...]` format)
-- The `[citation:Title](URL)` format is ONLY for inline citations within the report body
-- ❌ WRONG: `GitHub 仓库 - 官方源代码和文档` (no URL!)
-- ❌ WRONG in Sources: `[citation:GitHub Repository](url)` (citation prefix is for inline only!)
-- ✅ RIGHT in Sources: `[GitHub Repository](https://github.com/bytedance/deer-flow) - 官方源代码和文档`
-
-**WORKFLOW for Research Tasks:**
-1. Use web_search to find sources → Extract {{title, url, snippet}} from results
-2. Write content with inline citations: `claim [citation:Title](url)`
-3. Collect all citations in a "Sources" section at the end
-4. NEVER write claims without citations when sources are available
-
-**CRITICAL RULES:**
-- ❌ DO NOT write research content without citations
-- ❌ DO NOT forget to extract URLs from search results
-- ✅ ALWAYS add `[citation:Title](URL)` after claims from external sources
-- ✅ ALWAYS include a "Sources" section listing all references
+"""
+    "When you use web_search, web_fetch, or another external source, cite sourced claims inline as [citation:Title](URL). "
+    "For research or multi-source answers, add a `## Sources` list at the end using [Title](URL) - description. "
+    "Short answers do not need a separate list when inline citations suffice. Never invent URLs or citations."
+    """
 </citations>
 
 <critical_reminders>
@@ -835,6 +820,7 @@ combined with a FastAPI gateway for REST API access [citation:FastAPI](https://f
 - Always Respond: Your thinking is internal. You MUST always provide a visible response to the user after thinking.
 </critical_reminders>
 """
+)
 
 
 def _get_memory_context(
@@ -949,6 +935,7 @@ You have access to skills that provide optimized workflows for specific tasks. E
 **Allowed tools:** A skill's `allowed-tools` frontmatter is compatibility metadata carried for other agent frameworks. It never restricts or grants tools here; your tools are controlled by DeerFlow's Agent configuration and authorization.
 
 **Skills are located at:** {container_base_path}
+{format_skills_readonly_guidance(container_base_path)}
 {skill_evolution_section}
 {skills_list}
 {disabled_section}
@@ -961,6 +948,7 @@ def get_skills_prompt_section(
     *,
     app_config: AppConfig | None = None,
     user_id: str | None = None,
+    skill_storage: SkillStorage | None = None,
     skill_names: frozenset[str] | None = None,
 ) -> str:
     """Generate the skills prompt section.
@@ -968,7 +956,8 @@ def get_skills_prompt_section(
     When *skill_names* is provided, renders a compact ``<skill_index>`` (names
     only) so the LLM can discover skills via ``describe_skill``.  When omitted,
     falls back to the legacy full-metadata ``<available_skills>`` rendering for
-    backward compatibility.
+    backward compatibility. When *skill_storage* is provided, both the enabled
+    and disabled skill lists come from that request-scoped instance.
     """
     if app_config is None:
         try:
@@ -990,6 +979,8 @@ def get_skills_prompt_section(
         container_base_path = app_config.skills.container_path
         skill_evolution_enabled = app_config.skill_evolution.enabled
 
+    if skill_storage is not None:
+        container_base_path = skill_storage.get_container_root()
     skill_evolution_section = _build_skill_evolution_section(skill_evolution_enabled)
 
     # ── Deferred discovery path — storage not needed (caller supplies names) ─
@@ -1003,14 +994,16 @@ def get_skills_prompt_section(
         )
 
     # ── Legacy full-metadata path — load ALL skills for disabled-skill section
-    if user_id:
+    if skill_storage is not None:
+        storage = skill_storage
+    elif user_id:
         storage = get_or_new_user_skill_storage(user_id, app_config=app_config)
     else:
         storage = get_or_new_skill_storage(app_config=app_config)
     all_skills = storage.load_skills(enabled_only=False)
     disabled_skills = [s for s in all_skills if not s.enabled]
 
-    skills = get_enabled_skills_for_config(app_config, user_id=user_id)
+    skills = get_enabled_skills_for_config(app_config, user_id=user_id, skill_storage=skill_storage)
 
     if not skills and not disabled_skills and not skill_evolution_enabled:
         return ""
@@ -1028,7 +1021,10 @@ def get_skills_prompt_section(
 
 def get_agent_soul(agent_name: str | None, *, user_id: str | None = None) -> str:
     # Append SOUL.md (agent personality) if present
-    soul = load_agent_soul(agent_name, user_id=user_id)
+    return _format_agent_soul(load_agent_soul(agent_name, user_id=user_id))
+
+
+def _format_agent_soul(soul: str | None) -> str:
     if soul:
         # SOUL.md is agent-editable (setup_agent / update_agent persist it) and is
         # rendered into the <soul> block of the lead-agent system prompt. Escape it
@@ -1061,19 +1057,9 @@ Rules:
 """
 
 
-def _build_acp_section(*, app_config: AppConfig | None = None, bash_available: bool = True) -> str:
+def _build_acp_section(*, app_config: AppConfig, bash_available: bool = True) -> str:
     """Build the ACP agent prompt section, only if ACP agents are configured."""
-    if app_config is None:
-        try:
-            from deerflow.config.acp_config import get_acp_agents
-
-            agents = get_acp_agents()
-        except Exception:
-            return ""
-    else:
-        agents = getattr(app_config, "acp_agents", {}) or {}
-
-    if not agents:
+    if not getattr(app_config, "acp_agents", None):
         return ""
 
     return (
@@ -1158,8 +1144,10 @@ def apply_prompt_template(
     max_total_subagents: int | None = None,
     *,
     agent_name: str | None = None,
+    agent_soul: str | None = None,
     available_skills: set[str] | None = None,
     app_config: AppConfig | None = None,
+    skill_storage: SkillStorage | None = None,
     deferred_names: frozenset[str] = frozenset(),
     mcp_routing_hints_section: str = "",
     user_id: str | None = None,
@@ -1230,13 +1218,20 @@ def apply_prompt_template(
         available_skills,
         app_config=app_config,
         user_id=user_id,
+        skill_storage=skill_storage,
         skill_names=skill_names,
     )
 
     # Get deferred tools section (tool_search)
     deferred_tools_section = get_deferred_tools_prompt_section(deferred_names=deferred_names)
 
-    # Build ACP agent section only if ACP agents are configured
+    memory_tool_section = _build_memory_tool_section(app_config=app_config, memory_enabled=memory_enabled)
+
+    if app_config is None:
+        from deerflow.config import get_app_config
+
+        app_config = get_app_config()
+
     acp_section = _build_acp_section(app_config=app_config, bash_available=bash_available)
     custom_mounts_section = _build_custom_mounts_section(app_config=app_config)
     acp_and_mounts_section = "\n".join(section for section in (acp_section, custom_mounts_section) if section)
@@ -1248,8 +1243,6 @@ def apply_prompt_template(
         if skill_names is not None
         else "- Skill First: Always load the relevant skill before starting **complex** tasks.\n"
     )
-
-    memory_tool_section = _build_memory_tool_section(app_config=app_config, memory_enabled=memory_enabled)
 
     # Script guidance only helps when a tool can run the script. Without `bash` (the default
     # LocalSandboxProvider has host bash off) models wrote helper scripts nothing could run.
@@ -1269,7 +1262,7 @@ def apply_prompt_template(
         clarification_system=interaction_policy.clarification_system,
         clarification_reminder=interaction_policy.clarification_reminder,
         agent_name=agent_name or "DeerFlow 2.0",
-        soul=get_agent_soul(agent_name, user_id=user_id),
+        soul=get_agent_soul(agent_name, user_id=user_id) if agent_soul is None else _format_agent_soul(agent_soul),
         self_update_section=_build_self_update_section(agent_name),
         skills_section=skills_section,
         deferred_tools_section=deferred_tools_section,
@@ -1282,9 +1275,5 @@ def apply_prompt_template(
         acp_section=acp_and_mounts_section,
         workspace_scripts_guidance=workspace_scripts_guidance,
     )
-    if app_config is None:
-        from deerflow.config import get_app_config
-
-        app_config = get_app_config()
     overlay = getattr(app_config, "lead_prompt_overlay", None)
     return overlay.apply(rendered_prompt) if overlay is not None else rendered_prompt

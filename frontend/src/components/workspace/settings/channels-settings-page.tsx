@@ -13,6 +13,14 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
   Item,
   ItemActions,
   ItemContent,
@@ -20,345 +28,212 @@ import {
   ItemMedia,
   ItemTitle,
 } from "@/components/ui/item";
+import { useAuth } from "@/core/auth/AuthProvider";
 import {
-  useConfigureChannelProvider,
   useChannelConnections,
   useChannelProviders,
-  useConnectChannelProvider,
+  useDisconnectChannelConnection,
   useDisconnectChannelProvider,
 } from "@/core/channels/hooks";
 import {
-  closeConnectWindow,
-  openConnectUrl,
-  prepareConnectWindow,
-} from "@/core/channels/open-connect-url";
-import {
+  channelConnectionLabel,
+  type ChannelConnectionGroup,
   channelProviderName,
+  channelProviderStatus,
+  groupChannelConnections,
   providerCanConnect,
   providerCanEditRuntimeConfig,
   providerNeedsRuntimeConfig,
+  providerUnavailableReason,
 } from "@/core/channels/provider-state";
 import type { ChannelConnection, ChannelProvider } from "@/core/channels/types";
 import { useI18n } from "@/core/i18n/hooks";
 import { cn } from "@/lib/utils";
 
-import { ChannelBindingCodeDialog } from "../channels/channel-binding-code-dialog";
 import { ChannelProviderIcon } from "../channels/channel-provider-icon";
-import { ChannelRuntimeConfigDialog } from "../channels/channel-runtime-config-dialog";
 import { ChannelScheduledUpdates } from "../channels/channel-scheduled-updates";
+import { useChannelConnectFlow } from "../channels/use-channel-connect-flow";
 
 import { SettingsSection } from "./settings-section";
 
-function getProviderDescription(
-  provider: ChannelProvider,
-  descriptions: Record<string, string>,
-): string {
-  return descriptions[provider.provider] ?? provider.display_name;
-}
-
-function getConnectionLabel(connection: ChannelConnection): string | null {
-  const account = connection.external_account_name;
-  const workspace = connection.workspace_name;
-  if (account && workspace) {
-    return `${account} · ${workspace}`;
-  }
-  return account ?? workspace ?? connection.external_account_id ?? null;
-}
-
-function getStatusLabel(
-  provider: ChannelProvider,
-  connection: ChannelConnection | undefined,
-  t: ReturnType<typeof useI18n>["t"],
-): string {
-  if (!provider.enabled) {
-    return t.channels.disabled;
-  }
-  if (!provider.configured) {
-    return t.channels.unconfigured;
-  }
-  if (provider.unavailable_reason) {
-    return t.channels.unavailableShort;
-  }
-  const status = connection?.status ?? provider.connection_status;
-  if (status === "connected") {
-    return t.channels.connected;
-  }
-  if (status === "pending") {
-    return t.channels.pending;
-  }
-  if (status === "revoked") {
-    return t.channels.revoked;
-  }
-  return t.channels.notConnected;
-}
-
-function getProviderUnavailableReason(
-  provider: ChannelProvider,
-  t: ReturnType<typeof useI18n>["t"],
-): string | undefined {
-  if (provider.unavailable_reason) {
-    return provider.unavailable_reason;
-  }
-  if (!provider.enabled) {
-    return t.channels.disabled;
-  }
-  if (!provider.configured) {
-    return t.channels.unconfigured;
-  }
-  return provider.unavailable_reason ?? undefined;
+function PersonalConnection({ connection }: { connection: ChannelConnection }) {
+  const { t } = useI18n();
+  const unlink = useDisconnectChannelConnection();
+  return (
+    <li className="flex flex-wrap items-center justify-between gap-2 py-2">
+      <span className="min-w-0 flex-1 text-sm break-words">
+        {channelConnectionLabel(connection)}
+      </span>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        disabled={unlink.isPending}
+        onClick={() =>
+          unlink.mutate(connection.id, {
+            onSuccess: () => toast.success(t.channels.accountUnlinked),
+            onError: (error) =>
+              toast.error(error.message || t.channels.unavailable),
+          })
+        }
+      >
+        {unlink.isPending ? (
+          <LoaderCircleIcon className="animate-spin" />
+        ) : (
+          <UnplugIcon />
+        )}
+        {t.channels.unlinkMyAccount}
+      </Button>
+    </li>
+  );
 }
 
 function ChannelProviderItem({
-  provider,
-  connection,
+  group: { id, provider, connections, bindingStatus },
+  hasConnectionList,
+  flow,
+  isAdmin,
+  onDisable,
 }: {
-  provider: ChannelProvider;
-  connection?: ChannelConnection;
+  group: ChannelConnectionGroup;
+  hasConnectionList: boolean;
+  flow: ReturnType<typeof useChannelConnectFlow>;
+  isAdmin: boolean;
+  onDisable: (provider: ChannelProvider) => void;
 }) {
   const { t } = useI18n();
-  const connectMutation = useConnectChannelProvider();
-  const configureMutation = useConfigureChannelProvider();
-  const disconnectProviderMutation = useDisconnectChannelProvider();
-  const [setupOpen, setSetupOpen] = useState(false);
-  const [setupStep, setSetupStep] = useState<"setup" | "binding">("setup");
-  const [bindingOpen, setBindingOpen] = useState(false);
-  const openSetup = () => {
-    setSetupStep("setup");
-    setSetupOpen(true);
-  };
-  const runtimeAvailable = provider.configured && !provider.unavailable_reason;
-  const isConnected =
-    runtimeAvailable &&
-    (connection?.status === "connected" ||
-      provider.connection_status === "connected");
-  const canEditRuntimeConfig = providerCanEditRuntimeConfig(provider);
-  const canConnect =
-    (provider.connectable ?? (provider.enabled && provider.configured)) &&
-    !isConnected;
-  const isConnecting =
-    (connectMutation.isPending &&
-      connectMutation.variables === provider.provider) ||
-    (configureMutation.isPending &&
-      configureMutation.variables?.provider === provider.provider);
-  const isDisconnecting =
-    disconnectProviderMutation.isPending &&
-    disconnectProviderMutation.variables === provider.provider;
-  const connectionLabel = connection ? getConnectionLabel(connection) : null;
-  const statusLabel = getStatusLabel(provider, connection, t);
-  const unavailableReason = getProviderUnavailableReason(provider, t);
-
-  const startConnect = (
-    connectProvider: ChannelProvider,
-    preparedWindow?: Window | null,
-  ) => {
-    if (connectProvider.provider === "wechat") {
-      closeConnectWindow(preparedWindow ?? null);
-      setSetupStep(connectProvider.configured ? "binding" : "setup");
-      setSetupOpen(true);
-      return;
-    }
-    // The command stays in a dialog with copy and expiry, not a passing toast.
-    if (connectProvider.auth_mode === "binding_code") {
-      closeConnectWindow(preparedWindow ?? null);
-      setBindingOpen(true);
-      return;
-    }
-    const connectWindow =
-      preparedWindow !== undefined
-        ? preparedWindow
-        : connectProvider.auth_mode === "deep_link"
-          ? prepareConnectWindow()
-          : null;
-    void connectMutation
-      .mutateAsync(connectProvider.provider)
-      .then((result) => {
-        if (result.url) {
-          openConnectUrl(result.url, connectWindow);
-          return;
-        }
-        closeConnectWindow(connectWindow);
-        toast.success(result.instruction);
-      })
-      .catch((error) => {
-        closeConnectWindow(connectWindow);
-        toast.error(
-          error instanceof Error ? error.message : t.channels.unavailable,
-        );
-      });
-  };
+  const name = channelProviderName(
+    provider ?? { provider: id, display_name: id },
+    t,
+  );
+  const hasConnection = connections.length > 0;
+  const status = channelProviderStatus(
+    provider,
+    hasConnectionList ? hasConnection : undefined,
+  );
+  const isConnected = status === "connected";
+  const reason = provider && providerUnavailableReason(provider, isAdmin, t);
+  const description = [
+    Object.hasOwn(t.channels.descriptions, id) && t.channels.descriptions[id],
+    reason,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const canConnect = !!provider && providerCanConnect(provider, bindingStatus);
+  const personalConnectLabel =
+    isConnected && canConnect
+      ? t.channels.addConnection
+      : status === "revoked"
+        ? t.channels.reconnect
+        : t.channels.connect;
+  const needsSetup =
+    !!provider && providerNeedsRuntimeConfig(provider, isAdmin);
+  const canDisable =
+    provider?.enabled && isAdmin && (provider.configured || hasConnection);
+  const pending = flow.isPending(id);
 
   return (
-    <>
-      <Item variant="outline" className="w-full items-start">
-        <ItemMedia variant="icon" className="bg-background">
-          <ChannelProviderIcon
-            provider={provider.provider}
-            className="size-5"
-          />
-        </ItemMedia>
-        <ItemContent className="min-w-0">
-          <ItemTitle className="w-full">
-            <span className="truncate">{channelProviderName(provider, t)}</span>
-            <Badge
-              variant={isConnected ? "default" : "outline"}
-              className={cn(!isConnected && "text-muted-foreground")}
-            >
-              {isConnected ? <CheckCircle2Icon /> : <AlertCircleIcon />}
-              {statusLabel}
-            </Badge>
-          </ItemTitle>
+    <Item variant="outline" className="w-full items-start">
+      <ItemMedia variant="icon" className="bg-background">
+        <ChannelProviderIcon provider={id} className="size-5" />
+      </ItemMedia>
+      <ItemContent className="min-w-0">
+        <ItemTitle className="w-full">
+          <span className="truncate">{name}</span>
+          <Badge
+            variant={isConnected ? "default" : "outline"}
+            className={cn(!isConnected && "text-muted-foreground")}
+          >
+            {isConnected ? <CheckCircle2Icon /> : <AlertCircleIcon />}
+            {t.channels[status]}
+          </Badge>
+        </ItemTitle>
+        {description && (
           <ItemDescription className="line-clamp-none">
-            {getProviderDescription(provider, t.channels.descriptions)}
-            {isConnected && connectionLabel
-              ? ` ${t.channels.connectedAs(connectionLabel)}`
-              : ""}
-            {!isConnected && provider.unavailable_reason
-              ? ` ${provider.unavailable_reason}`
-              : ""}
+            {description}
           </ItemDescription>
+        )}
+        {provider && (
           <ChannelScheduledUpdates
             provider={provider}
             connected={isConnected}
             className="mt-1"
           />
-        </ItemContent>
+        )}
+      </ItemContent>
+      {provider && (canConnect || needsSetup) && (
         <ItemActions className="ml-auto">
-          {isConnected ? (
-            <>
-              {canEditRuntimeConfig ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={isConnecting || isDisconnecting}
-                  onClick={openSetup}
-                >
-                  {isConnecting ? (
-                    <LoaderCircleIcon className="animate-spin" />
-                  ) : (
-                    <PlugIcon />
-                  )}
-                  {t.channels.modify}
-                </Button>
-              ) : null}
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={isDisconnecting}
-                onClick={() => {
-                  void disconnectProviderMutation
-                    .mutateAsync(provider.provider)
-                    .then(() => {
-                      toast.success(t.channels.revoked);
-                    })
-                    .catch((error) => {
-                      toast.error(
-                        error instanceof Error
-                          ? error.message
-                          : t.channels.unavailable,
-                      );
-                    });
-                }}
-              >
-                {isDisconnecting ? (
-                  <LoaderCircleIcon className="animate-spin" />
-                ) : (
-                  <UnplugIcon />
-                )}
-                {t.channels.disconnect}
-              </Button>
-            </>
-          ) : (
-            <>
-              {provider.configured && canEditRuntimeConfig ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={isConnecting || isDisconnecting}
-                  onClick={openSetup}
-                >
-                  {t.channels.modify}
-                </Button>
-              ) : null}
-              <Button
-                type="button"
-                size="sm"
-                disabled={isConnecting}
-                title={unavailableReason}
-                onClick={() => {
-                  if (providerNeedsRuntimeConfig(provider)) {
-                    openSetup();
-                    return;
-                  }
-
-                  if (!canConnect) {
-                    toast.error(unavailableReason ?? t.channels.unavailable);
-                    return;
-                  }
-
-                  startConnect(provider);
-                }}
-              >
-                {isConnecting ? (
-                  <LoaderCircleIcon className="animate-spin" />
-                ) : (
-                  <PlugIcon />
-                )}
-                {connection?.status === "revoked"
-                  ? t.channels.reconnect
-                  : t.channels.connect}
-              </Button>
-            </>
-          )}
+          <Button
+            type="button"
+            size="sm"
+            disabled={pending}
+            onClick={() =>
+              needsSetup
+                ? flow.openRuntimeConfig(provider)
+                : flow.startConnect(provider, bindingStatus)
+            }
+          >
+            {pending ? (
+              <LoaderCircleIcon className="animate-spin" />
+            ) : (
+              <PlugIcon />
+            )}
+            {canConnect && provider.personal_binding_enabled === false
+              ? t.channels.reconnectForNotifications
+              : personalConnectLabel}
+          </Button>
         </ItemActions>
-      </Item>
-      <ChannelRuntimeConfigDialog
-        onConfigured={() => {
-          setSetupOpen(false);
-        }}
-        provider={provider}
-        initialStep={setupStep}
-        open={setupOpen}
-        submitting={configureMutation.isPending}
-        onOpenChange={setSetupOpen}
-        onSubmit={(submitProvider, values) => {
-          const connectWindow =
-            submitProvider.auth_mode === "deep_link"
-              ? prepareConnectWindow()
-              : null;
-          return configureMutation
-            .mutateAsync({ provider: submitProvider.provider, values })
-            .then((updated) => {
-              if (updated.provider === "wechat") return updated;
-              setSetupOpen(false);
-              if (providerCanConnect(updated)) {
-                startConnect(updated, connectWindow);
-                return;
-              }
-              closeConnectWindow(connectWindow);
-              toast.success(t.channels.connected);
-            })
-            .catch((error) => {
-              closeConnectWindow(connectWindow);
-              toast.error(
-                error instanceof Error ? error.message : t.channels.unavailable,
-              );
-            });
-        }}
-      />
-      <ChannelBindingCodeDialog
-        provider={provider}
-        open={bindingOpen}
-        onOpenChange={setBindingOpen}
-      />
-    </>
+      )}
+      {hasConnection && (
+        <ul className="w-full divide-y border-t">
+          {connections.map((connection) => (
+            <PersonalConnection key={connection.id} connection={connection} />
+          ))}
+        </ul>
+      )}
+      {provider && canDisable && (
+        <div
+          role="group"
+          aria-label={t.channels.channelAdministration}
+          className="flex w-full flex-wrap items-center justify-between gap-2 border-t pt-3"
+        >
+          <span className="text-muted-foreground text-sm">
+            {t.channels.channelAdministration}
+          </span>
+          <ItemActions className="flex-wrap">
+            {provider.configured &&
+              providerCanEditRuntimeConfig(provider, isAdmin) && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={pending}
+                  onClick={() => flow.openRuntimeConfig(provider)}
+                >
+                  {t.channels.modify}
+                </Button>
+              )}
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              disabled={pending}
+              onClick={() => onDisable(provider)}
+            >
+              {t.channels.disableChannel}
+            </Button>
+          </ItemActions>
+        </div>
+      )}
+    </Item>
   );
 }
 
 export function ChannelsSettingsPage() {
   const { t } = useI18n();
+  const { user } = useAuth();
+  const isAdmin = user?.system_role === "admin";
+  const flow = useChannelConnectFlow(isAdmin);
   const {
     enabled,
     providers,
@@ -367,20 +242,26 @@ export function ChannelsSettingsPage() {
   } = useChannelProviders();
   const {
     connections,
+    hasConnectionList,
     isLoading: connectionsLoading,
     error: connectionsError,
   } = useChannelConnections();
-  const isLoading = providersLoading || connectionsLoading;
-  const error = providersError ?? connectionsError;
-  const visibleProviders = providers.filter((provider) => provider.enabled);
-
-  const connectionByProvider = new Map<string, ChannelConnection>();
-  for (const connection of connections) {
-    const existing = connectionByProvider.get(connection.provider);
-    if (!existing || connection.status === "connected") {
-      connectionByProvider.set(connection.provider, connection);
-    }
-  }
+  const groups = groupChannelConnections(providers, connections);
+  const localOnly =
+    providers.length > 0 &&
+    providers.every((provider) => provider.personal_binding_enabled === false);
+  const disabled = !enabled && !providersError;
+  const isLoading =
+    providersLoading || (!disabled && !localOnly && connectionsLoading);
+  const loadError = providersError
+    ? t.channels.providerListUnavailable
+    : connectionsError && !localOnly
+      ? t.channels.connectionListUnavailable
+      : undefined;
+  const [disableTarget, setDisableTarget] = useState<ChannelProvider | null>(
+    null,
+  );
+  const disable = useDisconnectChannelProvider();
 
   return (
     <SettingsSection
@@ -389,26 +270,85 @@ export function ChannelsSettingsPage() {
     >
       {isLoading ? (
         <div className="text-muted-foreground text-sm">{t.common.loading}</div>
-      ) : error ? (
-        <div className="text-destructive text-sm">{t.channels.unavailable}</div>
-      ) : !enabled ? (
-        <div className="text-muted-foreground text-sm">
-          {t.settings.channels.disabled}
-        </div>
-      ) : visibleProviders.length === 0 ? (
+      ) : disabled ? (
         <div className="text-muted-foreground text-sm">
           {t.settings.channels.disabled}
         </div>
       ) : (
         <div className="flex w-full flex-col gap-4">
-          {visibleProviders.map((provider) => (
+          {loadError && (
+            <p role="alert" className="text-destructive text-sm">
+              {loadError}
+            </p>
+          )}
+          {groups.length === 0 && !loadError && (
+            <p className="text-muted-foreground text-sm">
+              {t.settings.channels.disabled}
+            </p>
+          )}
+          {groups.map((group) => (
             <ChannelProviderItem
-              key={provider.provider}
-              provider={provider}
-              connection={connectionByProvider.get(provider.provider)}
+              key={group.id}
+              group={group}
+              hasConnectionList={hasConnectionList}
+              flow={flow}
+              isAdmin={isAdmin}
+              onDisable={setDisableTarget}
             />
           ))}
         </div>
+      )}
+      {flow.dialogs}
+      {isAdmin && disableTarget && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open && !disable.isPending) setDisableTarget(null);
+          }}
+        >
+          <DialogContent role="alertdialog" showCloseButton={false}>
+            <DialogHeader>
+              <DialogTitle>
+                {t.channels.disableTitle(channelProviderName(disableTarget, t))}
+              </DialogTitle>
+              <DialogDescription>
+                {t.channels.disableDescription(
+                  channelProviderName(disableTarget, t),
+                )}
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={disable.isPending}
+                onClick={() => setDisableTarget(null)}
+              >
+                {t.common.cancel}
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                disabled={disable.isPending}
+                onClick={() =>
+                  disable.mutate(disableTarget.provider, {
+                    onSuccess: () => {
+                      setDisableTarget(null);
+                      toast.success(t.channels.disabled);
+                    },
+                    onError: (error) =>
+                      toast.error(error.message || t.channels.unavailable),
+                  })
+                }
+              >
+                {disable.isPending && (
+                  <LoaderCircleIcon className="animate-spin" />
+                )}
+                {t.channels.disableChannel}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       )}
     </SettingsSection>
   );

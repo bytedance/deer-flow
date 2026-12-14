@@ -172,6 +172,24 @@ coverage contract. Consumers claiming this protocol must validate the event
 inside the captured boundary; a code upgrade or Seal state alone is insufficient.
 Later recovery appends do not silently upgrade that historical coverage.
 
+`run_events.backend` names one of the built-in stores (`memory`, `db`,
+`jsonl`) or a store an enabled extension registers with
+`ExtensionRegistry.run_event_store(name, factory)`. Config load checks only the
+name's syntax (`^[a-z][a-z0-9_-]{0,63}$`), because extensions load after config.
+The Gateway resolves the name against its own loaded extensions at startup and
+stops when none provides it, naming the backend, the extension-provided
+backends and any extension that failed to load. It never falls back to another
+backend. `producer_fencing: strict` still requires `db`.
+
+For maintainers: the registry only collects factories. `make_run_event_store`
+resolves against the extension snapshot it is passed, never a process-global
+one. `run_event_store()` raises `ValueError` for a built-in name, a duplicate
+or a name that fails the syntax check, so the registering extension fails to
+load with a diagnostic; `False` is reserved for a host without support. A
+factory that raises stops startup with an error naming its extension. The built-in names
+and the name pattern live only in `deerflow/constants.py`
+(`BUILTIN_RUN_EVENT_BACKENDS`, `RUN_EVENTS_BACKEND_PATTERN`).
+
 Confirmation is limited to the Store's declared failure and concurrency model:
 
 | Backend | Guarantee boundary |
@@ -180,6 +198,7 @@ Confirmation is limited to the Store's declared failure and concurrency model:
 | JSONL | File-backed within the declared single-process mutation boundary; no multi-process guarantee. |
 | SQLite | Database-backed confirmation with per-thread in-process serialization; this does not establish PostgreSQL or multi-Gateway concurrency semantics. |
 | PostgreSQL | Database-backed confirmation with per-thread transaction advisory locking across independent connections/processes; concurrency validation requires real sessions. |
+| Extension-provided | Defined by the extension that registers the store; the core guarantees only that the name resolves to that extension's `RunEventStore` at Gateway startup, or startup stops. |
 
 Singleton insertion and RunRow terminal commit are separate transactions.
 `RecoveryTerminalPublisher` backfills an error terminal only after a successful
@@ -214,18 +233,20 @@ Current middleware tags are `guardrail`, `loop_detection`,
 are additive. Because the full event type is limited to 32 characters and
 `middleware:` uses 11, a tag must contain 1-21 characters.
 
-`middleware:loop_detection` records transitions into the warned state (first
-per call hash or per tool-frequency burst) and each hard stop produced by
-`LoopDetectionMiddleware` in lead-agent and ordinary task-tool subagent runs.
+`middleware:loop_detection` records hash-based loop transitions into the
+warned state and each hard stop produced by `LoopDetectionMiddleware` in
+lead-agent and ordinary task-tool subagent runs. Tool-name frequency thresholds
+are observability metrics: they are emitted as INFO logs with
+`action=observe_only` and do not create middleware events or alter control flow.
 Task-tool subagents forward the append to the parent loop because `RunJournal`
 and its event store must not cross the isolated-loop boundary. Durable batch
 subagents have no parent run journal and do not emit these events. The event's
-`action` is `warn` or
-`hard_stop`. The `changes` object identifies the detection layer, affected tool
-names, observed count, effective threshold, whether the producer was a
-subagent, and its agent id when applicable. Tool arguments, prompts, message
-content, tool results, and argument-derived hashes are not persisted in this
-event.
+`action` is `warn` or `hard_stop`. Historical runs can contain `reject_excess`
+actions and the `tool_frequency` detection layer. The `changes` object
+identifies the detection layer, affected tool names, observed count, effective
+threshold, whether the producer was a subagent, and its agent id when applicable. Tool arguments,
+prompts, message content, tool results, and argument-derived hashes are not
+persisted in this event.
 
 `middleware:tool_progress` records effective result-quality state transitions
 from `ToolProgressMiddleware`: `warn` for ACTIVE → WARNED, `block` for a
@@ -245,6 +266,8 @@ Recorder calls happen after the state lock is released, so a slow custom
 recorder cannot stall unrelated tool-state updates. Recorder failures are
 fail-open and do not change guard behavior. These events are emitted only when
 `tool_progress.enabled` is true (the default is false).
+
+When embedding the agent, tool-progress state uses the thread ID from runtime context, then falls back to LangGraph's `configurable.thread_id`.
 
 `middleware:tool_promotion` records deferred MCP schemas newly promoted for
 the active catalog. `changes.source` distinguishes automatic `routing_hint`

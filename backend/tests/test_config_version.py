@@ -477,6 +477,34 @@ def _merge_missing(target: dict, source: dict) -> None:
             _merge_missing(target[key], value)
 
 
+@pytest.mark.parametrize(
+    ("provider", "legacy_opt_in", "warns"),
+    [
+        ("deerflow.sandbox.local:LocalSandboxProvider", True, True),
+        ("deerflow.sandbox.local.local_sandbox_provider:LocalSandboxProvider", "$ENABLE_LEGACY_BASH", True),
+        ("deerflow.sandbox.local:LocalSandboxProvider", False, False),
+        ("deerflow.community.aio_sandbox:AioSandboxProvider", True, False),
+    ],
+)
+def test_load_config_warns_only_for_legacy_local_bash(tmp_path, monkeypatch, caplog, provider, legacy_opt_in, warns):
+    monkeypatch.setenv("ENABLE_LEGACY_BASH", "true")
+    extensions_path = tmp_path / "extensions_config.json"
+    extensions_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions_path))
+    config_path = _make_config_files(
+        tmp_path,
+        {"config_version": 67, "sandbox": {"use": provider, "allow_host_bash": legacy_opt_in}},
+        _load_repo_example(),
+    )
+
+    config = AppConfig.from_file(str(config_path))
+
+    assert config.sandbox.use == provider
+    assert ("allow_host_bash" in caplog.text) is warns
+    assert ("isolated sandbox provider" in caplog.text) is warns
+    assert "outdated" in caplog.text
+
+
 def test_security_fail_closed_bumped_config_version():
     """The example must ship security_fail_closed under a version > 26 so v26 configs upgrade."""
     example = _load_repo_example()
@@ -839,3 +867,70 @@ def test_config_upgrade_checkout_helper_ignores_inherited_env_file(tmp_path, mon
     assert not developer_config.with_suffix(".yaml.bak").exists()
     expected_version = yaml.safe_load((checkout / "config.example.yaml").read_text(encoding="utf-8"))["config_version"]
     assert yaml.safe_load((checkout / "config.yaml").read_text(encoding="utf-8"))["config_version"] == expected_version
+
+
+@pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")
+def test_config_upgrade_skips_index_resolution_under_restricting_mirror(tmp_path):
+    """Config upgrade must use the installed environment without querying uv package indexes."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    requests_seen: list[str] = []
+
+    class _RestrictingMirrorHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requests_seen.append(self.path)
+            self.send_response(403)
+            self.end_headers()
+            try:
+                self.wfile.write(b"Forbidden")
+            except OSError:
+                pass
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+        def handle_error(self, request: object, client_address: object) -> None:
+            return
+
+    server = _QuietThreadingHTTPServer(("127.0.0.1", 0), _RestrictingMirrorHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        mirror_url = f"http://127.0.0.1:{server.server_address[1]}/simple"
+        checkout = tmp_path / "checkout"
+        _write_outdated_config(checkout / "config.yaml")
+
+        result = _run_config_upgrade_in_checkout(
+            checkout,
+            UV_DEFAULT_INDEX=mirror_url,
+            UV_INDEX_URL=mirror_url,
+            UV_INDEX=mirror_url,
+            UV_EXTRA_INDEX_URL=mirror_url,
+            UV_CACHE_DIR=str(tmp_path / "uv-cache"),
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+        expected_version = yaml.safe_load((checkout / "config.example.yaml").read_text(encoding="utf-8"))["config_version"]
+        upgraded = yaml.safe_load((checkout / "config.yaml").read_text(encoding="utf-8"))
+        assert upgraded["config_version"] == expected_version
+        assert requests_seen == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")
+def test_config_upgrade_fails_loudly_when_backend_environment_is_missing(tmp_path):
+    """Standalone config-upgrade must fail and keep config untouched when the backend venv is absent."""
+    checkout = tmp_path / "checkout"
+    checkout_text = _write_outdated_config(checkout / "config.yaml")
+
+    result = _run_config_upgrade_in_checkout(
+        checkout,
+        UV_PROJECT_ENVIRONMENT=str(tmp_path / "missing-venv"),
+    )
+    assert result.returncode != 0
+    assert (checkout / "config.yaml").read_text(encoding="utf-8") == checkout_text
