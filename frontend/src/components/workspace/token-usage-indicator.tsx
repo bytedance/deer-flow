@@ -34,7 +34,6 @@ import { formatContextUsagePercentage } from "./context-usage-format";
 interface TokenUsageIndicatorProps {
   threadId?: string;
   messages: Message[];
-  pendingMessages?: Message[];
   backendUsage?: TokenUsage | null;
   contextUsage?: ContextUsage | null;
   enabled?: boolean;
@@ -46,7 +45,6 @@ interface TokenUsageIndicatorProps {
 export function TokenUsageIndicator({
   threadId,
   messages,
-  pendingMessages,
   backendUsage,
   contextUsage,
   enabled = false,
@@ -61,9 +59,8 @@ export function TokenUsageIndicator({
       selectHeaderTokenUsage({
         backendUsage: threadId ? backendUsage : null,
         messages,
-        pendingMessages,
       }),
-    [backendUsage, messages, pendingMessages, threadId],
+    [backendUsage, messages, threadId],
   );
   const preset = getTokenUsageViewPreset(preferences);
   const contextPercentage = formatContextUsagePercentage(

@@ -8,7 +8,7 @@ import { AuthQueryScopeContext } from "@/core/auth/query-scope";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
-import { useThreadStream } from "@/core/threads/hooks";
+import { useThreadStream, useThreadTokenUsage } from "@/core/threads/hooks";
 
 type StreamOptions = {
   onCreated?: (meta: { thread_id: string; run_id: string }) => void;
@@ -735,4 +735,63 @@ test("polls runs only while no stream follows the active run", async () => {
   expect(apiMockState.listRuns.mock.calls.length).toBe(runsReads + 1);
   expect(historyReads()).toBe(historyBefore);
   unmount();
+});
+
+test("polls active usage and cancels a slow snapshot when the run settles", async () => {
+  const client = new QueryClient();
+  const snapshot = (total_tokens: number) =>
+    Response.json({ thread_id: "thread-1", total_tokens });
+  let resolveSlow!: (value: Response) => void;
+  const slow = new Promise<Response>((resolve) => {
+    resolveSlow = resolve;
+  });
+  const request = rs
+    .fn()
+    .mockResolvedValueOnce(snapshot(110))
+    .mockResolvedValueOnce(snapshot(120))
+    .mockResolvedValueOnce(snapshot(100))
+    .mockReturnValueOnce(slow)
+    .mockResolvedValueOnce(snapshot(100))
+    .mockResolvedValueOnce(snapshot(140));
+  rs.stubGlobal("fetch", request);
+  const { result, rerender, unmount } = renderHook(
+    (active) => useThreadTokenUsage("thread-1", { active }),
+    { initialProps: true, wrapper: createWrapper(client) },
+  );
+  try {
+    await flushFrames();
+    expect(String(request.mock.calls[0]?.[0])).toContain(
+      "token-usage?include_active=true",
+    );
+    expect(result.current.data?.total_tokens).toBe(110);
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(5001);
+    });
+    expect(result.current.data?.total_tokens).toBe(120);
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(5000);
+    });
+    expect(result.current.data?.total_tokens).toBe(120);
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(5000);
+    });
+    expect(request).toHaveBeenCalledTimes(4);
+    rerender(false);
+    await flushFrames();
+    expect(String(request.mock.calls[4]?.[0])).not.toContain("include_active");
+    expect(result.current.data?.total_tokens).toBe(120);
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(2000);
+    });
+    resolveSlow(snapshot(125));
+    await flushFrames();
+    expect(result.current.data?.total_tokens).toBe(140);
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(10000);
+    });
+    expect(request).toHaveBeenCalledTimes(6);
+  } finally {
+    unmount();
+    client.clear();
+  }
 });

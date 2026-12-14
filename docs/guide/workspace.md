@@ -1,5 +1,13 @@
 # Workspace UI
 
+## Chat token usage
+
+With token tracking enabled, the chat header refreshes every five seconds
+while a run is active in the foreground. It includes subagent and middleware
+usage as the Gateway saves progress. The count can lag behind streamed text.
+When the run ends, the header refreshes the recorded total. If the Gateway
+has no usage yet, the header uses the visible messages.
+
 ## Token usage dashboard
 
 Open **Token usage** in the workspace sidebar (`/workspace/usage`) to review

@@ -115,10 +115,6 @@ export default function AgentChatPage() {
   const { enabled: browserControlEnabled } = useBrowserControlEnabled();
   const { scopeSelectionEnabled } = useKnowledgeBaseEnabled();
   const { tokenUsageEnabled } = useModels();
-  const threadTokenUsage = useThreadTokenUsage(
-    isNewThread || isMock ? undefined : threadId,
-    { enabled: !isMock },
-  );
   const threadMetadata = useThreadMetadata(threadId, {
     enabled: !isNewThread && !isMock,
     isMock,
@@ -134,8 +130,6 @@ export default function AgentChatPage() {
     isNewThread,
     enabled: !isMock,
   });
-  const backendTokenUsage = threadTokenUsageToTokenUsage(threadTokenUsage.data);
-  const contextUsage = selectContextUsage(threadTokenUsage.data);
 
   const { showNotification } = useNotification();
   const selectorVisible =
@@ -190,7 +184,6 @@ export default function AgentChatPage() {
 
   const {
     thread,
-    pendingUsageMessages,
     sendMessage,
     sendInput,
     runInputs,
@@ -243,6 +236,13 @@ export default function AgentChatPage() {
     restInterruptsLoading: threadMetadata.isLoading,
     restInterruptsError: threadMetadata.isError,
   });
+
+  const threadTokenUsage = useThreadTokenUsage(
+    isNewThread || isMock ? undefined : threadId,
+    { enabled: !isMock, active: tokenUsageEnabled && thread.isLoading },
+  );
+  const backendTokenUsage = threadTokenUsageToTokenUsage(threadTokenUsage.data);
+  const contextUsage = selectContextUsage(threadTokenUsage.data);
 
   useMarkOpenSidebarResult(
     isNewThread || isMock ? null : threadId,
@@ -582,7 +582,6 @@ export default function AgentChatPage() {
                     contextUsage={contextUsage}
                     enabled={tokenUsageEnabled}
                     messages={thread.messages}
-                    pendingMessages={pendingUsageMessages}
                     preferences={localSettings.tokenUsage}
                     onPreferencesChange={(preferences) =>
                       setLocalSettings("tokenUsage", preferences)

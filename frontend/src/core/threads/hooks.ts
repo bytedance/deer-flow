@@ -1660,16 +1660,6 @@ export function pruneConfirmedTransientMessages(
   });
 }
 
-function getMessagesAfterBaseline(
-  messages: Message[],
-  baselineMessageIds: ReadonlySet<string>,
-): Message[] {
-  return messages.filter((message) => {
-    const id = messageIdentity(message);
-    return !id || !baselineMessageIds.has(id);
-  });
-}
-
 /**
  * Human-message baseline for a prepared replay (regenerate / edit).
  *
@@ -2180,7 +2170,6 @@ export function useThreadStream({
   // and to allow access to the current thread id in onUpdateEvent
   const threadIdRef = useRef<string | null>(threadId ?? null);
   const startedRef = useRef(false);
-  const pendingUsageBaselineMessageIdsRef = useRef<Set<string>>(new Set());
   const pendingPreparedReplayRef = useRef<PendingPreparedReplayMask | null>(
     null,
   );
@@ -2536,7 +2525,6 @@ export function useThreadStream({
         transientHistoryOrderRef.current = [];
         transientHistoryThreadIdRef.current = null;
         summarizedRef.current = new Set<string>();
-        pendingUsageBaselineMessageIdsRef.current = new Set();
         localTurnAnchorRef.current = null;
         tasksRef.current = {};
         setTasks({});
@@ -2610,11 +2598,6 @@ export function useThreadStream({
       setPendingSupersededRunIds(new Set());
       setPendingSupersededMessageIds(new Set());
       toast.error(getStreamErrorToastMessage(error, t, true));
-      pendingUsageBaselineMessageIdsRef.current = new Set(
-        messagesRef.current
-          .map(messageIdentity)
-          .filter((id): id is string => Boolean(id)),
-      );
       if (threadIdRef.current && !isMock) {
         void queryClient.invalidateQueries({
           queryKey: runInputsKey(threadIdRef.current),
@@ -2642,11 +2625,6 @@ export function useThreadStream({
         console.error("Thread onFinish listener failed:", error);
       }
       pendingPreparedReplayRef.current = null;
-      pendingUsageBaselineMessageIdsRef.current = new Set(
-        messagesRef.current
-          .map(messageIdentity)
-          .filter((id): id is string => Boolean(id)),
-      );
       invalidateStoppedThreadCaches(queryClient, threadIdRef.current, isMock);
     },
   });
@@ -3063,7 +3041,6 @@ export function useThreadStream({
       order: EMPTY_MESSAGE_IDENTITIES,
     };
     summarizedRef.current = new Set<string>();
-    pendingUsageBaselineMessageIdsRef.current = new Set();
     pendingPreparedReplayRef.current = null;
     setPendingSupersededRunIds(new Set());
     setPendingSupersededMessageIds(new Set());
@@ -3101,22 +3078,6 @@ export function useThreadStream({
       setLiveMessagesThreadId(null);
     }
   }, [currentViewThreadId, liveMessagesThreadId, optimisticThreadId]);
-
-  // When streaming starts without a baseline (e.g. reconnection, run started
-  // from another client, or page reload mid-stream), snapshot the current
-  // messages so only *new* messages are treated as "pending" for token usage.
-  useEffect(() => {
-    if (
-      thread.isLoading &&
-      pendingUsageBaselineMessageIdsRef.current.size === 0
-    ) {
-      pendingUsageBaselineMessageIdsRef.current = new Set(
-        persistedMessages
-          .map(messageIdentity)
-          .filter((id): id is string => Boolean(id)),
-      );
-    }
-  }, [persistedMessages, thread.isLoading]);
 
   // Clear optimistic when server messages arrive.
   // For messages with a human optimistic message, wait until the server's
@@ -3165,7 +3126,7 @@ export function useThreadStream({
       // Capture the current human message count before showing optimistic
       // messages so we can wait for the server's copy of the user input.
       prevHumanMsgCountRef.current = humanMessageCount;
-      pendingUsageBaselineMessageIdsRef.current = new Set(
+      const baselineIdentities = new Set(
         persistedMessages
           .map(messageIdentity)
           .filter((id): id is string => Boolean(id)),
@@ -3181,7 +3142,7 @@ export function useThreadStream({
       localTurnAnchorRef.current = {
         threadId,
         humanIdentity: hideFromUI ? null : `message:${humanMessageId}`,
-        baselineIdentities: new Set(pendingUsageBaselineMessageIdsRef.current),
+        baselineIdentities,
         preSubmitHistoryIdentities: new Set(
           visibleHistory.map(messageIdentity).filter(isNonEmptyString),
         ),
@@ -3555,7 +3516,7 @@ export function useThreadStream({
       }
       sendInFlightRef.current = true;
       prevHumanMsgCountRef.current = humanMessageCount;
-      pendingUsageBaselineMessageIdsRef.current = new Set(
+      const baselineIdentities = new Set(
         persistedMessages
           .map(messageIdentity)
           .filter((id): id is string => Boolean(id)),
@@ -3565,7 +3526,7 @@ export function useThreadStream({
         // Replay turns submit no new visible human; an edit replay adopts the
         // prepare response's replacement identity once it lands below.
         humanIdentity: null,
-        baselineIdentities: new Set(pendingUsageBaselineMessageIdsRef.current),
+        baselineIdentities,
         preSubmitHistoryIdentities: new Set(
           visibleHistory.map(messageIdentity).filter(isNonEmptyString),
         ),
@@ -3960,12 +3921,6 @@ export function useThreadStream({
     thread.isLoading,
     threadId,
   ]);
-  const pendingUsageMessages = thread.isLoading
-    ? getMessagesAfterBaseline(
-        persistedMessages,
-        pendingUsageBaselineMessageIdsRef.current,
-      )
-    : [];
   const answeredApprovalRequestIds = useMemo(
     () =>
       answeredApprovalState.threadId === currentViewThreadId
@@ -4020,7 +3975,6 @@ export function useThreadStream({
 
   return {
     thread: mergedThread,
-    pendingUsageMessages,
     sendMessage,
     regenerateMessage,
     approvalRequests: [
@@ -4508,16 +4462,42 @@ export function useThreadMetadata(
 
 export function useThreadTokenUsage(
   threadId?: string | null,
-  { enabled = true }: { enabled?: boolean } = {},
+  {
+    enabled = true,
+    active = false,
+  }: { enabled?: boolean; active?: boolean } = {},
 ) {
-  return useQuery<ThreadTokenUsageResponse | null>({
+  const client = useQueryClient();
+  const previous = useRef({ threadId, active });
+  const query = useQuery<ThreadTokenUsageResponse | null>({
     queryKey: threadTokenUsageQueryKey(threadId),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!threadId) {
         return null;
       }
-      return fetchThreadTokenUsage(threadId);
+      const cached = client.getQueryData<ThreadTokenUsageResponse | null>(
+        threadTokenUsageQueryKey(threadId),
+      );
+      const usage = await fetchThreadTokenUsage(threadId, {
+        includeActive: active,
+        signal,
+      });
+      if (!cached || !usage || usage.total_tokens >= cached.total_tokens) {
+        return usage;
+      }
+      // A progress write can lag the stream. Keep the last complete snapshot
+      // until the next poll, or give the terminal write one chance to settle.
+      if (active) {
+        return cached;
+      }
+      await new Promise((resolve) =>
+        setTimeout(resolve, STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS),
+      );
+      signal.throwIfAborted();
+      // A stopped stream can still have a running row until the commit lands.
+      return fetchThreadTokenUsage(threadId, { includeActive: true, signal });
     },
+    refetchInterval: active ? 5000 : false,
     enabled: enabled && Boolean(threadId),
     retry: false,
     refetchOnWindowFocus: false,
@@ -4526,6 +4506,22 @@ export function useThreadTokenUsage(
     placeholderData: (previous) =>
       retainThreadTokenUsagePlaceholder(previous, threadId),
   });
+  useEffect(() => {
+    const last = previous.current;
+    previous.current = { threadId, active };
+    if (
+      enabled &&
+      threadId &&
+      last.threadId === threadId &&
+      last.active !== active
+    ) {
+      // Invalidation alone can reuse a pending first fetch from the old mode.
+      const filters = { queryKey: threadTokenUsageQueryKey(threadId) };
+      void client.cancelQueries(filters);
+      void client.invalidateQueries(filters);
+    }
+  }, [active, client, enabled, threadId]);
+  return query;
 }
 
 export function useBranchThread() {
