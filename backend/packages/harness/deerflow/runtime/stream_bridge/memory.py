@@ -19,6 +19,7 @@ _MEMORY_STREAM_ID_RE = re.compile(r"[0-9]+-([0-9]+)")
 
 @dataclass
 class _RunStream:
+    # Grow on demand. Once full, absolute offset n occupies slot n % capacity.
     events: list[StreamEvent] = field(default_factory=list)
     condition: asyncio.Condition = field(default_factory=asyncio.Condition)
     ended: bool = False
@@ -88,11 +89,10 @@ class MemoryStreamBridge(StreamBridge):
 
     @staticmethod
     def _make_gap(stream: _RunStream, requested_event_id: str | None) -> StreamGap:
-        return StreamGap(
-            requested_event_id=requested_event_id,
-            earliest_available_event_id=stream.events[0].id if stream.events else None,
-            latest_available_event_id=stream.events[-1].id if stream.events else None,
-        )
+        if not stream.events:
+            return StreamGap(requested_event_id, None, None)
+        oldest = stream.start_offset % len(stream.events)
+        return StreamGap(requested_event_id, stream.events[oldest].id, stream.events[oldest - 1].id)
 
     def _resolve_start_offset(self, stream: _RunStream, last_event_id: str | None) -> int | StreamGap:
         # Cleanup can win the Condition after a new reader captures this generation.
@@ -115,8 +115,8 @@ class MemoryStreamBridge(StreamBridge):
             if seq < stream.start_offset:
                 return self._make_gap(stream, last_event_id)
             local_index = seq - stream.start_offset
-            if 0 <= local_index < len(stream.events) and stream.events[local_index].id == last_event_id:
-                return stream.start_offset + local_index + 1
+            if local_index < len(stream.events) and stream.events[seq % self._maxsize].id == last_event_id:
+                return seq + 1
 
         if stream.events:
             logger.warning(
@@ -143,12 +143,13 @@ class MemoryStreamBridge(StreamBridge):
             if stream.retired or stream.ended:
                 return
             entry = StreamEvent(id=self._next_id(run_id, stream), event=event, data=data)
-            stream.events.append(entry)
-            if len(stream.events) > self._maxsize:
-                overflow = len(stream.events) - self._maxsize
-                stream.last_evicted_event_id = stream.events[overflow - 1].id
-                del stream.events[:overflow]
-                stream.start_offset += overflow
+            if len(stream.events) < self._maxsize:
+                stream.events.append(entry)
+            else:
+                oldest = stream.start_offset % self._maxsize
+                stream.last_evicted_event_id = stream.events[oldest].id
+                stream.events[oldest] = entry
+                stream.start_offset += 1
             stream.condition.notify_all()
 
     async def publish_end(self, run_id: str) -> None:
@@ -212,7 +213,7 @@ class MemoryStreamBridge(StreamBridge):
 
                     local_index = next_offset - stream.start_offset
                     if 0 <= local_index < len(stream.events):
-                        entry = stream.events[local_index]
+                        entry = stream.events[next_offset % self._maxsize]
                         next_offset += 1
                         cursor_event_id = entry.id
                     elif stream.ended:
