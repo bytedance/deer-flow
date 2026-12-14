@@ -2,9 +2,13 @@ import type { Run } from "@langchain/langgraph-sdk";
 import { afterEach, beforeEach, expect, rs, test } from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
-import { createElement, type ReactNode } from "react";
+import { createElement, type ReactNode, useState } from "react";
 
-import { getAPIClient, RunStreamEnded } from "@/core/api/api-client";
+import {
+  getAPIClient,
+  RunStreamEnded,
+  RunStreamUnavailable,
+} from "@/core/api/api-client";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
@@ -18,6 +22,7 @@ import { useThreadStream, useThreadTokenUsage } from "@/core/threads/hooks";
 const clientMockState = rs.hoisted(() => ({
   getHistory: rs.fn(async () => [] as unknown[]),
   joinStream: rs.fn(),
+  stream: rs.fn(),
   cancel: rs.fn(async (_threadId: string, _runId: string) => undefined),
   listRuns: rs.fn(async () => [] as Run[]),
 }));
@@ -32,10 +37,12 @@ rs.mock("@/core/api", () => ({
   getAPIClient: () => ({
     runs: {
       cancel: clientMockState.cancel,
+      stream: clientMockState.stream,
       joinStream: clientMockState.joinStream,
       list: clientMockState.listRuns,
     },
     threads: {
+      create: async () => ({ thread_id: "thread-1" }),
       getHistory: clientMockState.getHistory,
       getState: async () => ({ values: {} }),
     },
@@ -110,6 +117,7 @@ beforeEach(() => {
   clientMockState.listRuns.mockReset();
   clientMockState.listRuns.mockResolvedValue([ACTIVE_RUN]);
   clientMockState.joinStream.mockReset();
+  clientMockState.stream.mockReset();
   clientMockState.cancel.mockClear();
   clientMockState.getHistory.mockReset();
   clientMockState.getHistory.mockResolvedValue([]);
@@ -131,6 +139,192 @@ afterEach(() => {
   rs.useRealTimers();
   rs.unstubAllGlobals();
   rs.restoreAllMocks();
+});
+
+test.each(["end", "error"])(
+  "settles a new chat with a single immediate %s frame",
+  async (event) => {
+    const original = fetch;
+    let total = 100;
+    const reads: boolean[] = [];
+    rs.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.includes("/runs/stream")) {
+          const data =
+            event === "end"
+              ? "null"
+              : JSON.stringify({ error: "RunError", message: "failed" });
+          return new Response(`event: ${event}\ndata: ${data}\n\n`, {
+            headers: {
+              "Content-Type": "text/event-stream",
+              "Content-Location": "/threads/thread-1/runs/first",
+            },
+          });
+        }
+        if (url.includes("/token-usage")) {
+          reads.push(url.includes("include_active=true"));
+          return Response.json({ thread_id: "thread-1", total_tokens: total });
+        }
+        return original(input, init);
+      },
+    );
+    const runs = getAPIClient(true).runs;
+    clientMockState.stream.mockImplementation(runs.stream.bind(runs));
+    clientMockState.listRuns.mockResolvedValue([]);
+    const client = new QueryClient();
+    const { result, unmount } = renderHook(
+      () => {
+        const [id, setId] = useState<string>();
+        const stream = useThreadStream({
+          context: DEFAULT_LOCAL_SETTINGS.context,
+          threadId: id,
+          displayThreadId: "thread-1",
+          onStart: (threadId) => setId(threadId),
+        });
+        return { stream, usage: useThreadTokenUsage(id, stream.tokenUsageRun) };
+      },
+      { wrapper: createWrapper(client) },
+    );
+    try {
+      await flushFrames();
+      await act(async () =>
+        result.current.stream.sendMessage("thread-1", {
+          text: "first",
+          files: [],
+        }),
+      );
+      await flushFrames();
+      expect(result.current.stream.tokenUsageRun.settledRunId).toBe("first");
+      expect(result.current.usage.data?.total_tokens).toBe(100);
+      total = 160;
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(3100);
+      });
+      await flushFrames();
+      expect(result.current.usage.data?.total_tokens).toBe(160);
+      expect(reads.filter((live) => !live)).toHaveLength(2);
+    } finally {
+      unmount();
+      client.clear();
+    }
+  },
+);
+
+test("Stop aborts the new POST while an earlier unavailable run is unconfirmed", async () => {
+  window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
+  clientMockState.listRuns.mockResolvedValue([]);
+  clientMockState.joinStream.mockImplementationOnce(async function* () {
+    yield {
+      event: "custom",
+      data: new RunStreamUnavailable("thread-1", "run-active"),
+    };
+  });
+  let signal!: AbortSignal;
+  clientMockState.stream.mockImplementationOnce(async function* (
+    _thread,
+    _agent,
+    options: { signal: AbortSignal },
+  ) {
+    signal = options.signal;
+    await new Promise<void>((resolve) =>
+      signal.addEventListener("abort", () => resolve()),
+    );
+    yield { event: "values", data: { messages: [] } };
+  });
+  const { result, unmount } = renderThread();
+  try {
+    await flushFrames();
+    expect(result.current.thread.isLoading).toBe(false);
+    await act(async () =>
+      result.current.sendMessage("thread-1", { text: "new turn", files: [] }),
+    );
+    await flushFrames();
+    expect(signal.aborted).toBe(false);
+    await act(async () => result.current.thread.stop());
+    expect(signal.aborted).toBe(true);
+    expect(clientMockState.cancel).not.toHaveBeenCalled();
+    const before = clientMockState.listRuns.mock.calls.length;
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(4100);
+    });
+    expect(clientMockState.listRuns.mock.calls.length).toBeGreaterThan(before);
+  } finally {
+    unmount();
+  }
+});
+
+test("restores an initial usage read after a rejected POST without metadata", async () => {
+  clientMockState.listRuns.mockResolvedValue([]);
+  const original = fetch;
+  const reads: boolean[] = [];
+  rs.stubGlobal(
+    "fetch",
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (!url.includes("/token-usage")) return original(input, init);
+      reads.push(url.includes("include_active=true"));
+      if (reads.length < 3) return new Promise<Response>(() => undefined);
+      return Response.json({ thread_id: "thread-1", total_tokens: 160 });
+    },
+  );
+  let reject!: () => void;
+  clientMockState.stream.mockImplementationOnce(async function* () {
+    await new Promise<void>((_, fail) => {
+      reject = () =>
+        fail(Object.assign(new Error("conflict"), { status: 409 }));
+    });
+    yield { event: "values", data: {} };
+  });
+  const { result, unmount } = renderThread();
+  try {
+    await flushFrames();
+    await act(async () =>
+      result.current.sendMessage("thread-1", { text: "retry", files: [] }),
+    );
+    await flushFrames();
+    expect(reads).toEqual([false, true]);
+    act(reject);
+    await flushFrames();
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(5000);
+    });
+    expect(reads).toEqual([false, true, false]);
+    expect(result.current.usage.data?.total_tokens).toBe(160);
+  } finally {
+    unmount();
+  }
+});
+
+test("a missing native reconnect yields to a fresh active run", async () => {
+  window.sessionStorage.setItem("lg:stream:thread-1", "gone");
+  clientMockState.joinStream.mockImplementationOnce(async function* () {
+    throw Object.assign(new Error("missing"), { status: 404 });
+  });
+  clientMockState.joinStream.mockImplementationOnce(async function* () {
+    yield { event: "values", data: { messages: [] } };
+    await new Promise<void>(() => undefined);
+  });
+  const { result, unmount } = renderThread();
+  try {
+    await flushFrames();
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(6100);
+    });
+    await flushFrames();
+    expect(
+      clientMockState.joinStream.mock.calls.map((call) => call[1]),
+    ).toEqual(["gone", "run-active"]);
+    expect(result.current.activeRunId).toBe("run-active");
+    await act(async () => result.current.thread.stop());
+    expect(clientMockState.cancel).toHaveBeenCalledWith(
+      "thread-1",
+      "run-active",
+    );
+  } finally {
+    unmount();
+  }
 });
 
 test("allows an equal fresh list to identify a different active run after reconnect ends", async () => {
@@ -434,6 +628,7 @@ test.each(["remote worker", "early EOF"])(
       expect(result.current.thread.isLoading).toBe(false);
       expect(result.current.tokenUsageRun).toEqual({
         active: true,
+        activeRunId: "run-active",
         settledRunId: undefined,
       });
       clientMockState.listRuns.mockResolvedValue([
