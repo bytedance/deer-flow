@@ -11,6 +11,7 @@ from deerflow_extension_api.search import SearchMessage, SearchMessagePage, Sear
 from app.gateway.conversation_access import _visible_text
 from app.gateway.conversation_reader import default_history_hidden_run_ids, read_visible_message_page
 from deerflow.runtime.events.message_identity import message_identity
+from deerflow.runtime.run_origin import is_coordination_worker_thread
 from deerflow.runtime.user_context import DEFAULT_USER_ID
 from deerflow.utils.time import coerce_iso
 
@@ -65,15 +66,19 @@ class GatewaySearchCorpus:
         result = []
         offset = 0
         while True:
-            rows = await self.thread_store.search(user_id=self.user_id, limit=200, offset=offset)
+            rows = await self.thread_store.search(user_id=self.user_id, limit=200, offset=offset, exclude_managed_workers=True)
             for row in rows:
-                metadata = row.get("metadata") or {}
-                if metadata.get("deerflow_sidecar") is True:
+                if self._hidden(row):
                     continue
                 result.append(self.project_thread(row))
             offset += len(rows)
             if len(rows) < 200:
                 return tuple(result)
+
+    @staticmethod
+    def _hidden(row):
+        metadata = row.get("metadata") or {}
+        return metadata.get("deerflow_sidecar") is True or is_coordination_worker_thread(row["thread_id"], metadata)
 
     @staticmethod
     def project_thread(row) -> SearchThread:
@@ -116,7 +121,7 @@ class GatewaySearchCorpus:
 
     async def owns(self, thread: SearchThread) -> bool:
         row = await self.thread_store.get(thread.thread_id, user_id=self.user_id)
-        return bool(row and str(row.get("incarnation") or row.get("created_at") or "") == thread.incarnation and (row.get("metadata") or {}).get("deerflow_sidecar") is not True)
+        return bool(row and str(row.get("incarnation") or row.get("created_at") or "") == thread.incarnation and not self._hidden(row))
 
     async def revision(self, thread: SearchThread) -> str | None:
         if not await self.owns(thread):

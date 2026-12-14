@@ -555,18 +555,34 @@ class RunRepository(RunStore):
 
     async def start_run(self, run_id: str) -> bool:
         """Start only a still-pending run; cancelled rows must not be resurrected."""
+        return await self.start_run_with_outcome(run_id, owner_worker_id=None) == "running"
+
+    async def start_run_with_outcome(self, run_id: str, *, owner_worker_id: str | None) -> str | None:
+        from deerflow.persistence.coordination.workers import WAKEUP_KEY_PREFIX, consume_wakeup_for_start
+
         async with self._sf() as session:
             change_seq = await self._next_change_seq(session)
-            result = await session.execute(
-                update(RunRow)
-                .where(
-                    RunRow.run_id == run_id,
-                    RunRow.status == "pending",
-                )
-                .values(status="running", updated_at=datetime.now(UTC), change_seq=change_seq)
-            )
+            pending = [RunRow.run_id == run_id, RunRow.status == "pending"]
+            query = select(RunRow.user_id, RunRow.thread_id, RunRow.idempotency_key).where(*pending).with_for_update()
+            run = (await session.execute(query)).one_or_none()
+            if run is None:
+                return None
+            status = "running"
+            # Avoid selecting newer columns (e.g. origin_kind) on ordinary starts
+            # so historical pre-0032 schema downgrade checks remain compatible.
+            if (run.idempotency_key or "").startswith(WAKEUP_KEY_PREFIX):
+                origin_kind = await session.scalar(select(RunRow.origin_kind).where(RunRow.run_id == run_id))
+                if origin_kind == "coordination_wakeup":
+                    pending.append(RunRow.cancel_action.is_(None))
+                    if not await consume_wakeup_for_start(session, run.thread_id, run.user_id, run.idempotency_key, run_id):
+                        status = "interrupted"
+            if owner_worker_id is not None:
+                pending.extend([RunRow.owner_worker_id == owner_worker_id, self._live_lease_predicate(session)])
+            result = await session.execute(update(RunRow).where(*pending).values(status=status, updated_at=datetime.now(UTC), change_seq=change_seq))
+            if not result.rowcount:
+                return None
             await session.commit()
-            return result.rowcount != 0
+            return status
 
     async def update_model_name(self, run_id, model_name):
         async with self._sf() as session:
@@ -1263,7 +1279,15 @@ class RunRepository(RunStore):
                 if current is None:
                     raise ConflictError("Scheduled launch claim is no longer current")
 
-            from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, THREAD_PREFIX, bind_admitted_worker
+            from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, THREAD_PREFIX, WAKEUP_PARENT_RUN_METADATA, bind_admitted_wakeup, bind_admitted_worker, latest_wakeup_parent_run
+
+            if values["origin_kind"] == "coordination_wakeup":
+                parent = await latest_wakeup_parent_run(session, thread_id, resolved_user_id)
+                expected = (metadata or {}).get(WAKEUP_PARENT_RUN_METADATA)
+                if (parent.run_id if parent else None) != expected or (parent and parent.status in ("pending", "running")):
+                    raise ConflictError("Parent conversation advanced")
+                values["metadata_json"].pop(WAKEUP_PARENT_RUN_METADATA, None)
+                await bind_admitted_wakeup(session, thread_id, resolved_user_id, idempotency_key, run_id)
 
             if thread_id.startswith(THREAD_PREFIX) and values["operation_kind"] == "run":
                 await bind_admitted_worker(session, thread_id, resolved_user_id, idempotency_key, run_id, grant_id=(metadata or {}).get(RUN_GRANT_METADATA))
