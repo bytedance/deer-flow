@@ -31,8 +31,10 @@ accounting or the first dashboard implementation.
 ## Reporting contract
 
 - `GET /api/console/usage` supplies 7/30-day totals, daily buckets and per-model
-  counts. Browser UTC offset is sent as `tz_offset_minutes`. Existing fixed-offset
-  semantics apply across the whole window, including daylight-saving transitions.
+  counts. The browser always sends `tz_offset_minutes` and adds `timezone` when
+  Intl provides a named time zone. The zone determines the window start and
+  each record's local date. An invalid zone returns 422. Without a name, the
+  API uses the fixed offset (UTC by default).
 - The API attributes all recorded tokens in a run to its creation date, rather
   than the wall-clock date of each individual model call. Active runs may still
   have partial persisted counters; providers that omit usage can leave gaps.

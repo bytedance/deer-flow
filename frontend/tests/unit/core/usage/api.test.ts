@@ -9,20 +9,34 @@ rs.mock("@/core/config", () => ({
 import { GatewayApiError } from "@/core/api/errors";
 import { fetchUsage, fetchUsageRuns } from "@/core/usage/api";
 
+const timezone = { name: "Asia/Shanghai", offsetMinutes: 480 };
+
 beforeEach(() => mocks.fetch.mockReset());
 
-test("sends local-day offset and propagates cancellation to the authenticated fetcher", async () => {
+test("sends the browser time zone and offset and propagates cancellation", async () => {
   const controller = new AbortController();
   mocks.fetch.mockResolvedValue(Response.json({ days: [] }));
-  await fetchUsage(30, 480, controller.signal);
+  await fetchUsage(30, timezone, controller.signal);
   const [address, options] = mocks.fetch.mock.calls[0]!;
   const url = new URL(address as string);
   expect(url.origin).toBe("https://gateway.example");
   expect(url.pathname).toBe("/api/console/usage");
   expect(url.searchParams.get("days")).toBe("30");
+  expect(url.searchParams.get("timezone")).toBe("Asia/Shanghai");
   expect(url.searchParams.get("tz_offset_minutes")).toBe("480");
   expect((options as RequestInit).signal).toBe(controller.signal);
 });
+
+test.each([undefined, "", "+05:00", "-03:30"])(
+  "sends only the browser offset when Intl resolves to %s",
+  async (name) => {
+    mocks.fetch.mockResolvedValue(Response.json({ days: [] }));
+    await fetchUsage(7, { name, offsetMinutes: -300 });
+    const url = new URL(mocks.fetch.mock.calls[0]![0] as string);
+    expect(url.searchParams.has("timezone")).toBe(false);
+    expect(url.searchParams.get("tz_offset_minutes")).toBe("-300");
+  },
+);
 
 test("all-status pages omit the status filter; failures send the real backend status", async () => {
   mocks.fetch.mockImplementation(async () =>
@@ -44,7 +58,9 @@ test.each([403, 404, 503])(
     mocks.fetch.mockResolvedValue(
       Response.json({ detail: "Unavailable" }, { status }),
     );
-    await expect(fetchUsage(7, 0)).rejects.toBeInstanceOf(GatewayApiError);
+    await expect(fetchUsage(7, timezone)).rejects.toBeInstanceOf(
+      GatewayApiError,
+    );
     mocks.fetch.mockResolvedValue(
       Response.json({ detail: "Unavailable" }, { status }),
     );

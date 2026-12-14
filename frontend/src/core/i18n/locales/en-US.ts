@@ -80,7 +80,7 @@ export const enUS: Translations = {
     models: "Usage by model",
     noUsage: "No usage recorded in this period.",
     unknown: "Unknown",
-    timezoneNote: "Daily buckets use your browser's current UTC offset.",
+    timezoneNote: "Daily totals use your browser’s local time zone.",
     date: "Date",
     model: "Model",
     noModels: "No model usage recorded in this period.",
