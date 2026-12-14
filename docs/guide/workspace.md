@@ -96,6 +96,21 @@ from the composer have no status marker.
 Only structured requests show the reply marker. Older runs recorded as
 successful before this feature are not backfilled.
 
+### Background workers
+
+The background worker panel shows progress and artifacts and lets you review
+tool approvals. In the panel or the full worker conversation, answer the
+current clarification card or use
+**Reply to worker** when the worker pauses for a text answer. Each question
+has its own reply draft. Your unfinished follow-up returns after the pause.
+Use **Continue this worker** in the panel to write a follow-up. Sending a
+follow-up to a completed or failed worker reopens it. In the full worker
+conversation, use **Queue** to send a text update while it is running.
+
+If a background worker’s authorization expires, select **Renew authorization**
+in its panel or full conversation to resume sending messages and replying to
+requests.
+
 ## Search conversations and messages
 
 Use **Search** in the sidebar or **⌘K / Ctrl+K** to find conversation titles and
