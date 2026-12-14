@@ -888,8 +888,9 @@ class SubagentBatchService:
         # that format without requiring a config file from an embedded host.
         if any(key in execution_spec for key in ("mcp_scope_version", "mcp_scoped_plugins", "lead_mcp_scope")):
             raise ValueError("Cannot submit a pre-resolved batch MCP scope")
-        versioned = any(key in execution_spec for key in ("mcp_personal_ids", "mcp_legacy_ids", "mcp_owner_verified", "mcp_explicit_selection"))
-        if versioned or ("mcp_plugins" in execution_spec and independent_mcp_enabled(self._app_config)):
+        # The receiving worker may already have enabled independent selection.
+        # Plain Lead IDs are still literals, even if they look like YAML qualifiers.
+        if any(key in execution_spec for key in ("mcp_personal_ids", "mcp_legacy_ids", "mcp_owner_verified", "mcp_explicit_selection")):
             app_config = self._app_config or await run_assembly(get_app_config)
             if not independent_mcp_enabled(app_config):
                 raise ValueError(INDEPENDENT_MCP_DISABLED)

@@ -931,7 +931,14 @@ async def test_nested_task_keeps_lead_selection_and_host_config(tmp_path, monkey
     models = iter([Coordinator(messages=iter([delegate("inner"), AIMessage(content="outer finished")])), _ScriptedModel(messages=iter([AIMessage(content="inner finished")]))])
     monkeypatch.setattr(executor, "create_chat_model", lambda **kwargs: next(models))
     monkeypatch.setattr("deerflow.tools.get_available_tools", assemble)
-    lead = create_agent(model=_ScriptedModel(messages=iter([delegate("outer"), AIMessage(content="Done")])), tools=[task], context_schema=dict)
+    from typing_extensions import TypedDict
+
+    class LeadContext(TypedDict):
+        app_config: AppConfig
+        thread_id: str
+        user_id: str
+
+    lead = create_agent(model=_ScriptedModel(messages=iter([delegate("outer"), AIMessage(content="Done")])), tools=[task], context_schema=LeadContext)
     metadata = {"model_name": "offline", "allowed_subagents": ["outer", "inner"], "mcp_plugins": ["lead"]}
     result = await lead.ainvoke({"messages": [HumanMessage("Read")]}, {"metadata": metadata}, context={"app_config": app, "thread_id": "nested", "user_id": "user-1"})
     assert "outer finished" in str(result["messages"][-2].content)
@@ -942,9 +949,8 @@ async def test_nested_task_keeps_lead_selection_and_host_config(tmp_path, monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("allow_inner", [False, True])
-async def test_recovered_batch_delegates_once_with_original_lead_scope(tmp_path, monkeypatch, delegated_executor, batch_repository, enabled, allow_inner):
+@pytest.mark.parametrize(("enabled", "allow_inner", "finite"), [(False, False, False), (False, True, False), (True, False, False), (True, True, False), (True, True, True)])
+async def test_recovered_batch_delegates_once_with_original_lead_scope(tmp_path, monkeypatch, delegated_executor, batch_repository, enabled, allow_inner, finite):
     import asyncio
     from datetime import UTC, datetime
 
@@ -971,6 +977,22 @@ async def test_recovered_batch_delegates_once_with_original_lead_scope(tmp_path,
     )
     seen = []
     results = []
+    lead_selection = []
+    discovery = []
+    if finite:
+        from deerflow.mcp.user_config import user_mcp_config_path
+
+        lead_selection = ["lead-only", "mine"]
+        path.write_text('{"mcpServers":{"reports":{"command":"unused","capability":{"id":"lead-only"}}}}', encoding="utf-8")
+        personal = user_mcp_config_path("user-1")
+        personal.parent.mkdir(parents=True, exist_ok=True)
+        personal.write_text('{"mcpServers":{"personal":{"command":"unused","capability":{"id":"mine"}}}}', encoding="utf-8")
+
+        def discover(ids, owner, personal_owners, *, legacy_ids, scoped_snapshot, preserve_inherited_names):
+            discovery.append((ids, owner, legacy_ids, scoped_snapshot, preserve_inherited_names))
+            return []
+
+        monkeypatch.setattr("deerflow.mcp.user_tools.get_selected_mcp_tools", discover)
     admissions = AsyncMock(wraps=batch_repository.mark_item_running)
     monkeypatch.setattr(batch_repository, "mark_item_running", admissions)
 
@@ -988,7 +1010,7 @@ async def test_recovered_batch_delegates_once_with_original_lead_scope(tmp_path,
     monkeypatch.setattr(executor, "create_chat_model", lambda **kwargs: next(models))
     monkeypatch.setattr("deerflow.tools.get_available_tools", assemble)
     runtime = _runtime("inc-1")
-    runtime.config["metadata"] = {"model_name": "offline", "allowed_subagents": ["outer", "inner"] if allow_inner else ["outer"], "mcp_plugins": [], "tool_groups": ["delegate"]}
+    runtime.config["metadata"] = {"model_name": "offline", "allowed_subagents": ["outer", "inner"] if allow_inner else ["outer"], "mcp_plugins": lead_selection, "tool_groups": ["delegate"]}
 
     def service():
         return SubagentBatchService(repository=batch_repository, config=SubagentBatchesConfig(max_attempts=1), runtime_config=SubagentRuntimeConfig(max_running=3), app_config=app)
@@ -1008,7 +1030,12 @@ async def test_recovered_batch_delegates_once_with_original_lead_scope(tmp_path,
         assert admissions.await_count == 1, (done, results, seen)
         assert (done["status"], done["attempt"]) == ("succeeded", 1), done
         assert len(results) == 1 and ("inner finished" if allow_inner else "Unknown subagent type") in str(results[0])
-        assert seen == [([], ["delegate"], "user-1")] * (2 if allow_inner else 1)
+        if finite:
+            inherited = ["deployment:lead-only", "personal:mine"]
+            assert seen == [([], ["delegate"], "user-1"), (inherited, ["delegate"], "user-1")]
+            assert discovery == [([], "user-1", False, True, False), (inherited, "user-1", False, True, True)]
+        else:
+            assert seen == [([], ["delegate"], "user-1")] * (2 if allow_inner else 1)
     finally:
         await worker.stop()
 
@@ -1687,7 +1714,7 @@ async def test_batch_snapshot_preserves_two_explicit_catalogs_for_one_id(tmp_pat
         items=[{"key": "row", "prompt": "Read"}],
         max_live_items=1,
         max_running_items=1,
-        execution_spec={"mcp_plugins": selection},
+        execution_spec={"mcp_plugins": selection, "mcp_explicit_selection": True},
     )
     try:
         await service.submit(request)
@@ -1696,7 +1723,19 @@ async def test_batch_snapshot_preserves_two_explicit_catalogs_for_one_id(tmp_pat
         assert spec["mcp_plugins"] == ["shared"]
         assert spec["mcp_scoped_plugins"] == selection
         assert _restore_batch_mcp_scope(spec) == (selection, False)
+
+        # The same strings from an old or disabled submitter are literal IDs,
+        # not two qualified references. The enabled receiver must not reinterpret them.
+        from dataclasses import replace
+
+        from deerflow.capabilities.runtime import resolve_batch_mcp_selection
         from deerflow.subagents.batch_service import _batch_delegation_scope, _freeze_batch_mcp_scope
+
+        await service.submit(replace(request, submission_key="plain", execution_spec={"mcp_plugins": selection}))
+        (plain,) = await batch_repository.claim_items(now=datetime.now(UTC), lease_owner="worker", lease_seconds=60, limit=1)
+        restored, legacy = _restore_batch_mcp_scope(plain["batch"]["execution_spec"])
+        assert restored == selection and legacy
+        assert resolve_batch_mcp_selection(restored, "user-1", None, legacy_ids=legacy) == []
 
         coordinator = _freeze_batch_mcp_scope({"mcp_plugins": [], "mcp_explicit_selection": True, "allowed_subagents": ["inner"], "lead_mcp_plugins": ["lead-only"]}, "user-1")
         scope = _batch_delegation_scope(coordinator, *_restore_batch_mcp_scope(coordinator))

@@ -164,7 +164,7 @@ async def test_gateway_restart_rediscovers_oauth_tools(session_factory, cipher, 
     from contextlib import ExitStack
 
     from fastapi import FastAPI
-    from test_gateway_lifespan_shutdown import _gateway_lifespan_patches
+    from support.gateway_lifespan import gateway_lifespan_patches
 
     from app.gateway import mcp_oauth_tokens
     from app.gateway.app import lifespan
@@ -209,7 +209,7 @@ async def test_gateway_restart_rediscovers_oauth_tools(session_factory, cipher, 
     try:
         previous = None
         with ExitStack() as stack:
-            for patcher in _gateway_lifespan_patches(app):
+            for patcher in gateway_lifespan_patches(app):
                 stack.enter_context(patcher)
             for _ in range(2):
                 async with lifespan(FastAPI()):

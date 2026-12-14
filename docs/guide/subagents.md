@@ -692,6 +692,8 @@ batches **before** disabling the switch. A disabled worker fails versioned
 items before tool discovery, even if the selection was inherited. Clear
 explicit managed lists before downgrading to a reader that rejects new
 fields. Disabled deployments submit inherited selections in the old format.
+A newer service still treats unmarked IDs as literal lead installation IDs,
+including names beginning with `deployment:` or `personal:`.
 
 With independent selection enabled, Batch submission records the catalog-resolved installations for a finite selection and
 whether each one belongs to the deployment or the submitter. Unknown, disabled
