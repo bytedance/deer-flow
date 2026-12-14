@@ -1718,16 +1718,31 @@ def test_a_referenced_value_the_trial_process_prints_is_redacted_from_every_file
     _sealed(directory)
 
 
-def test_wall_seconds_are_measured_on_the_monotonic_clock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_wall_seconds_are_measured_on_the_monotonic_clock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: _Clock):
+    from datetime import UTC, datetime
+
     task = load_tasks(["deliver-csv-summary"])[0]
     _child(monkeypatch, "raise SystemExit(3)")
-    # The wall clock jumps a day forward while the trial runs.
-    jumps = iter([1_000_000.0, 1_086_400.0])
-    monkeypatch.setattr(process_module.time, "time", lambda: next(jumps, 1_086_400.0))
+    wait = subprocess.Popen.wait
+    monkeypatch.setattr(process_module, "time", clock)
+    # The wall clock jumps a day during the trial, while only three seconds elapse.
+    monkeypatch.setattr(process_module, "now_utc", lambda: datetime.fromtimestamp(clock.now + (86400 if clock.now else 0), UTC).isoformat())
 
-    record = _run_trial(_spec(), task, "control", 1, order=0, out=tmp_path, planned_fingerprint=None, script=None)
+    def timed_wait(process, timeout=None):
+        code = wait(process, timeout)
+        clock.sleep(3)
+        return code
 
-    assert record.wall_seconds < 3_600
+    def observe(event):
+        if event.phase == "finalizing":
+            clock.sleep(10)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", timed_wait)
+    record = _run_trial(_spec(), task, "control", 1, order=0, out=tmp_path, planned_fingerprint=None, script=None, progress=observe)
+
+    assert record.wall_seconds == 3
+    assert record.finished_at == "1970-01-02T00:00:03+00:00"
+    assert clock.now == 13
 
 
 def _script_file(tmp_path: Path, name: str, data: object) -> Path:

@@ -183,6 +183,8 @@ def run_trial(
                     _end_process_group(process)
                     if returncode is None:
                         returncode = process.wait()
+                finished = time.monotonic()
+                finished_at = now_utc()
 
         # Observers can stop polling before the parent redacts and seals the files.
         notify("finalizing")
@@ -234,8 +236,8 @@ def run_trial(
                 assembly_fingerprint=None,
                 budget=budget,
                 started_at=started_at,
-                finished_at=now_utc(),
-                wall_seconds=round(max(0.0, time.monotonic() - started), 3),
+                finished_at=finished_at,
+                wall_seconds=round(max(0.0, finished - started), 3),
             )
         elif notes:
             _append_log(log_path, f"agent-tasks: {'; '.join(notes)}")
