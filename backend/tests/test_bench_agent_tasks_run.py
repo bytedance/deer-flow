@@ -1253,6 +1253,70 @@ Path("../trial.json").write_bytes(json.dumps(record).encode())
 """
 
 
+@pytest.mark.parametrize("step", ["launch", "wait", "failed_launch"])
+def test_sigint_before_or_during_wait_cannot_leave_a_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str):
+    task = load_tasks(["deliver-csv-summary"])[0]
+    spec = _spec(model={**SCRIPTED, "base_url": "$TRIAL_CANARY"}, budget={"wall_seconds": 5})
+    canary = "private-trial-value"
+    monkeypatch.setenv("TRIAL_CANARY", canary)
+    directory = trial_dir(tmp_path, task.id, "control", 1)
+    # The child cannot write the marker until released. Even on a broken
+    # runner the test owns the pipe and can always unblock and reap it.
+    _child(monkeypatch, 'import os, sys\nfrom pathlib import Path\nprint(os.environ["TRIAL_CANARY"], flush=True)\nsys.stdin.read()\nPath("survived").touch()')
+    real_popen = subprocess.Popen
+    children = []
+    delivered = []
+
+    def interrupt():
+        for _ in range(2):
+            signal.raise_signal(signal.SIGINT)
+            delivered.append(step)
+
+    class Child(real_popen):
+        def wait(self, timeout=None):
+            if step == "wait" and timeout is not None and not delivered:
+                interrupt()
+            return super().wait(timeout)
+
+    def launch(*args, **kwargs):
+        if step == "failed_launch":
+            interrupt()
+            raise OSError("worker unavailable")
+        child = Child(*args, stdin=subprocess.PIPE, **kwargs)
+        children.append(child)
+        _wait_for(lambda: canary in _log(directory), "worker output")
+        if step == "launch":
+            interrupt()
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    previous = signal.getsignal(signal.SIGINT)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _run_trial(spec, task, "control", 1, order=0, out=tmp_path, planned_fingerprint=None, script=None, kill_grace_seconds=0)
+        for child in children:
+            assert child.returncode is not None, "the runner must reap the child before raising"
+    finally:
+        for child in children:
+            child.stdin.close()
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+
+    assert delivered == [step, step], "SIGINT must return normally even inside Popen and wait"
+    assert signal.getsignal(signal.SIGINT) is previous
+    assert not (directory / worker.HOME_DIR / "survived").exists()
+    _sealed(directory)
+    record = TrialBundle(directory).record
+    assert record.status == "harness_error" and record.exit_code is None
+    if step == "failed_launch":
+        assert not children and record.error.type == "TrialNotStarted"
+    else:
+        assert len(children) == 1 and record.error.type == "Interrupted"
+        assert "$TRIAL_CANARY" in _log(directory)
+        assert not [path for path in tmp_path.rglob("*") if path.is_file() and canary.encode() in path.read_bytes()]
+
+
 @pytest.mark.parametrize("step", ["_end_process_group", "finalizing", "redact_tree", "write_json", "seal_trial", "trial_finished", "reap", "thread"])
 def test_interrupt_during_finalization_seals_before_stopping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str):
     from concurrent.futures import ThreadPoolExecutor
@@ -2203,11 +2267,21 @@ def test_a_failing_trial_process_leaves_a_record_with_its_phase(tmp_path: Path, 
 def test_a_hung_trial_process_is_killed_and_recorded_as_a_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     task = load_tasks(["deliver-csv-summary"])[0]
     _wait_for_log_then(monkeypatch, trial_dir(tmp_path, task.id, "control", 1) / "gateway.log", "injected fault setup:hang")
+    wait = subprocess.Popen.wait
+    requests = []
 
+    def observe_wait(process, timeout=None):
+        if timeout is not None:
+            requests.append(timeout)
+        return wait(process, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", observe_wait)
     record = _run_trial(_spec(budget={"wall_seconds": 1}), task, "control", 1, order=0, out=tmp_path, planned_fingerprint=None, script=None, kill_grace_seconds=1, extra_env={FAULT_ENV: "setup:hang"})
 
     directory = trial_dir(tmp_path, task.id, "control", 1)
     assert "agent-tasks: injected fault setup:hang" in _log(directory)
+    # Check the requested blocking intervals, independent of scheduler delays.
+    assert requests and max(requests) <= 0.1
     assert record.status == "timeout"
     assert record.error is not None and (record.error.phase, record.error.type) == ("setup", "TrialKilled")
     assert TrialBundle(directory).record == record and record.exit_code is None

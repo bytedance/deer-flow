@@ -23,8 +23,8 @@ import stat
 import subprocess
 import threading
 import time
-from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from ..core.bundle import (
@@ -55,34 +55,51 @@ from .worker import HOME_DIR, INPUT_FILE, PROGRESS_FILE, now_utc
 _PHASES: frozenset[str] = frozenset({"setup", "seed", "run", "collect"})
 
 
-@contextmanager
-def _defer_interrupts(progress: ProgressCallback | None):
-    """Finish evidence in one pass, even across repeated Ctrl-C or an interrupt from an observer."""
-    pending = False
+class _TrialInterrupts:
+    """Remember Ctrl-C from launch through sealing, including interrupts raised by observers."""
 
-    def remember(signum, frame):
-        nonlocal pending
-        pending = True
+    def __init__(self, progress: ProgressCallback | None):
+        self.progress = progress
+        self.pending = False
+        self.previous = None
 
-    def notify(phase: Phase, **fields: Any) -> None:
-        nonlocal pending
+    def _remember(self, signum, frame):
+        self.pending = True
+
+    def __enter__(self):
+        # Python delivers signals only on the main thread.
+        if threading.current_thread() is threading.main_thread():
+            self.previous = signal.signal(signal.SIGINT, self._remember)
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        if self.previous is not None:
+            signal.signal(signal.SIGINT, self.previous)
+        if exc_type is None and self.pending:
+            raise KeyboardInterrupt
+
+    def notify(self, phase: Phase, **fields: Any) -> None:
         try:
-            emit(progress, phase, **fields)
+            emit(self.progress, phase, **fields)
         except KeyboardInterrupt:
-            pending = True
+            self.pending = True
 
-    # Python delivers signals only on the main thread. Other callers can
-    # still be interrupted explicitly by their progress callback.
-    main = threading.current_thread() is threading.main_thread()
-    if main:
-        previous = signal.signal(signal.SIGINT, remember)
-    try:
-        yield notify
-    finally:
-        if main:
-            signal.signal(signal.SIGINT, previous)
-    if pending:
-        raise KeyboardInterrupt
+    def wait(self, process: subprocess.Popen, timeout: float) -> int | None:
+        """Return the exit code, or None if interrupted with a live worker."""
+        # Use a real deadline independent of the record's clock. A slice
+        # expiring is not a timeout of the trial, and never resets its budget.
+        deadline = monotonic() + timeout
+        while not self.pending:
+            remaining = max(0.0, deadline - monotonic())
+            try:
+                return process.wait(timeout=min(0.05, remaining))
+            except subprocess.TimeoutExpired:
+                if monotonic() >= deadline:
+                    raise
+            except KeyboardInterrupt:
+                self.pending = True
+        # A worker that already finished keeps its result.
+        return process.poll()
 
 
 def run_trial(
@@ -156,40 +173,35 @@ def run_trial(
     )
     env = isolated_env(paths, references=references, extra={**({SCRIPT_ENV: str(script)} if script else {}), **(extra_env or {})})
     killed = False
-    interrupted: KeyboardInterrupt | None = None
+    interrupted = False
     returncode: int | None = None
     not_started: OSError | None = None
     log_path = directory / GATEWAY_LOG_FILE
-    # Enter the guard as soon as waiting ends and keep it across closing
-    # the log, sealing the trial and delivering its record.
-    with ExitStack() as cleanup:
+    # Install before Popen so an interrupt cannot strand a child before
+    # the parent gets its handle, or between the wait and group cleanup.
+    with _TrialInterrupts(progress) as interrupts:
         with log_path.open("wb") as log:
-            process = None
             try:
+                process = subprocess.Popen(worker.module_command("trial", str(directory)), cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT, **_new_process_group())
+            except OSError as exc:
+                not_started = exc
+            else:
                 try:
-                    process = subprocess.Popen(worker.module_command("trial", str(directory)), cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT, **_new_process_group())
-                except OSError as exc:
-                    not_started = exc
-                else:
-                    try:
-                        returncode = process.wait(timeout=budget.wall_seconds + kill_grace_seconds)
-                    except subprocess.TimeoutExpired:
-                        killed = True
-                    except KeyboardInterrupt as exc:
-                        interrupted = exc
-            finally:
-                notify = cleanup.enter_context(_defer_interrupts(progress))
-                if process is not None:
+                    returncode = interrupts.wait(process, budget.wall_seconds + kill_grace_seconds)
+                    interrupted = returncode is None
+                except subprocess.TimeoutExpired:
+                    killed = True
+                finally:
                     _end_process_group(process)
                     if returncode is None:
                         returncode = process.wait()
-                finished = time.monotonic()
-                finished_at = now_utc()
+            finished = time.monotonic()
+            finished_at = now_utc()
 
         # Observers can stop polling before the parent redacts and seals the files.
-        notify("finalizing")
+        interrupts.notify("finalizing")
         # The code the process exited with on its own; ``None`` when it never ran or the parent killed it.
-        exit_code = returncode if not_started is None and not killed and interrupted is None else None
+        exit_code = returncode if not_started is None and not killed and not interrupted else None
         notes = _clear_foreign_files(directory)
         identity = {"experiment": spec.name, "execution_id": experiment.execution_id, "task_id": task.id, "arm": arm, "rep": rep}
         record: TrialRecord | None = None
@@ -210,7 +222,7 @@ def run_trial(
             if not_started is not None:
                 status: TrialStatus = "harness_error"
                 error = TrialError(phase="setup", type="TrialNotStarted", message=f"the trial process could not be started: {type(not_started).__name__}: {not_started}")
-            elif interrupted is not None:
+            elif interrupted:
                 status = "harness_error"
                 error = TrialError(phase=snapshot["phase"] or "run", type="Interrupted", message="the experiment was interrupted while this trial ran; its process group was ended")
             elif killed:
@@ -243,9 +255,7 @@ def run_trial(
             _append_log(log_path, f"agent-tasks: {'; '.join(notes)}")
         record = record.model_copy(update={"execution_id": experiment.execution_id, "exit_code": exit_code})
         record = _finish(out, directory, values, record)
-        notify("trial_finished", record=record)
-    if interrupted is not None:
-        raise interrupted
+        interrupts.notify("trial_finished", record=record)
     return record
 
 
