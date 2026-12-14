@@ -92,7 +92,7 @@ def test_restore_failure_preserves_published_output_and_cleans_owned_temp(tmp_pa
     destination = tmp_path / "output.txt"
     destination.write_bytes(b"previous complete output")
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise OSError("storage unavailable")
 
     monkeypatch.setattr(mw.os, operation, fail)

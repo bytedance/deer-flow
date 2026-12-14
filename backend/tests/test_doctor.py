@@ -1573,6 +1573,12 @@ class TestMainConfigResolution:
         # serve.sh's `source .env` expands an unquoted leading `~` (bash tilde
         # expansion in an assignment) and keeps a quoted one literal.
         repo_root = _fake_checkout(tmp_path, runtime_path_env)
+        # An empty HOME can make Corepack download pnpm. Keep the real doctor
+        # subprocess but resolve the version locally, as in TestCheckPnpm.
+        runner = repo_root / "scripts" / "pnpm.py"
+        runner.write_text("import sys\nassert sys.argv[1:] == ['-v']\nprint('10.26.2')\n", encoding="utf-8")
+        runtime_path_env.setattr(doctor, "PNPM_SCRIPT_PATH", runner)
+        runtime_path_env.setattr(doctor, "FRONTEND_DIR", repo_root)
         for home_var in ("HOME", "USERPROFILE"):
             runtime_path_env.setenv(home_var, str(tmp_path))
         (tmp_path / "cfg.yaml").write_text("config_version: 5\nmodels:\n  - name: home-model\n")
