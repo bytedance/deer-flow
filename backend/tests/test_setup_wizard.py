@@ -189,6 +189,8 @@ class TestProviders:
             assert "MiniMax-M3.1-Flash" in provider.models
             assert provider.extra_config_for("MiniMax-M3.1-Flash")["supports_vision"] is True
             assert "when_thinking_disabled" not in provider.extra_config_for("MiniMax-M3.1-Flash")
+            assert "DeepSeek-Flash" in provider.models
+            assert provider.extra_config_for("DeepSeek-Flash")["supports_vision"] is True
             assert provider.extra_config_for("MiniMax-M2.7")["supports_vision"] is False
             assert provider.extra_config_for("MiniMax-M2.7-highspeed")["supports_vision"] is False
             # Override must not mutate the shared provider-level config.
