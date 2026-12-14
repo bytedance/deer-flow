@@ -37,9 +37,9 @@ make test-blocking-io
   that raised and a call that returned an empty stop response
   (`model_response.is_empty_stop_response`). A wrap that takes a queued hint for
   one call puts it back in both cases, or the retry goes out without it.
-- **A model fallback is only for provider outages.** The chain is resolved
-  and authorized at assembly, and a run sticks to its first usable fallback.
-  Deterministic failures (overflow, auth, quota, generic) never switch models.
+- **A model fallback is only for provider outages.** Overflow, auth, quota and
+  generic failures never switch. Progress is run-scoped, so a switch applies
+  the backup's own window and resets the breaker to guard it.
 
 ## Rules for a middleware that changes messages
 

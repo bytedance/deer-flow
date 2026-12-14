@@ -148,6 +148,42 @@ def test_unconstructable_fallback_is_skipped(monkeypatch: pytest.MonkeyPatch) ->
     assert built == ["backup-a", "backup-b"]
 
 
+def test_entries_carry_their_budget_and_a_redacted_policy(built_models: list[tuple[str, dict[str, Any]]]) -> None:
+    config = _app_config(
+        _model("primary", fallbacks=["backup-a"]),
+        ModelConfig(
+            name="backup-a",
+            use="langchain_openai:ChatOpenAI",
+            model="gpt-mini",
+            context_window=32000,
+            max_tokens=2048,
+            api_key="sk-secret-value",
+            temperature=0.2,
+        ),
+    )
+
+    resolved = resolve_model_fallbacks("primary", app_config=config)
+
+    (fallback,) = resolved
+    assert fallback.context_window == 32000
+    assert fallback.output_cap == 2048
+    assert fallback.policy["provider"] == "langchain_openai:ChatOpenAI"
+    assert fallback.policy["model"] == "gpt-mini"
+    assert isinstance(fallback.policy["settings_hash"], str)
+    assert "sk-secret-value" not in repr(fallback.policy)
+
+
+def test_policy_hash_follows_a_backup_setting_change(built_models: list[tuple[str, dict[str, Any]]]) -> None:
+    def settings_hash(temperature: float) -> str:
+        config = _app_config(
+            _model("primary", fallbacks=["backup-a"]),
+            ModelConfig(name="backup-a", use="langchain_openai:ChatOpenAI", model="gpt-mini", temperature=temperature),
+        )
+        return resolve_model_fallbacks("primary", app_config=config)[0].policy["settings_hash"]
+
+    assert settings_hash(0.1) != settings_hash(0.2)
+
+
 def test_middleware_builder_carries_the_resolved_chain() -> None:
     from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
     from deerflow.agents.middlewares.tool_error_handling_middleware import build_lead_runtime_middlewares

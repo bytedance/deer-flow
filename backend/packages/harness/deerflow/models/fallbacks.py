@@ -19,30 +19,51 @@ Fallbacks are a provider-level availability measure, not a quality ranking:
   were authored for the primary model and may be invalid on another provider.
 * Authorization is re-checked per name with the same ``model:use`` contract the
   primary passed. An unauthorized entry is skipped, never used as a bypass.
+
+Each entry also carries what the runtime needs to honour its own limits, and a
+sanitized identity for the assembly release policy (provider, model and a hash
+of the profile's provider settings, never a credential value).
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from deerflow.authz.principal import build_principal_from_context
 from deerflow.authz.provider import AuthzDecision, AuthzRequest
 from deerflow.authz.runtime import resolve_authorization_provider
 from deerflow.config.app_config import AppConfig
-from deerflow.models.factory import create_chat_model
+from deerflow.models.factory import _MODEL_METADATA_FIELDS, create_chat_model
 
 logger = logging.getLogger(__name__)
+
+# Credential-shaped profile fields, as suffixes. Deliberately not the sandbox
+# ``*TOKEN*`` glob: it also matches ``max_tokens`` and ``max_completion_tokens``,
+# which are behaviour-affecting settings and belong in the policy hash.
+_CREDENTIAL_FIELD_SUFFIXES = ("_key", "_secret", "_password", "_token", "_credential", "_credentials")
+_CREDENTIAL_FIELD_NAMES = frozenset({"apikey", "secret", "password", "credential", "credentials", "dsn"})
 
 
 @dataclass(frozen=True)
 class ModelFallback:
-    """One usable fallback entry: its configured name and a built model."""
+    """One usable fallback entry: its configured name and a built model.
+
+    ``context_window`` and ``output_cap`` are copied from the entry's profile so
+    a switch can re-apply the fallback's own budget instead of inheriting the
+    primary's. ``policy`` is the JSON-safe identity exported through the
+    middleware's release policy.
+    """
 
     name: str
     model: Any
+    context_window: int | None = None
+    output_cap: int | None = None
+    # Excluded from hashing: a dict is unhashable, and entries are never set
+    # members. Comparison still includes it so two entries stay distinguishable.
+    policy: Mapping[str, Any] = field(default_factory=dict, hash=False)
 
 
 def _authorized_fallback_names(
@@ -90,6 +111,40 @@ def _authorized_fallback_names(
     return allowed
 
 
+def _is_credential_field_name(name: str) -> bool:
+    lowered = name.strip().casefold()
+    if lowered in _CREDENTIAL_FIELD_NAMES:
+        return True
+    return lowered.endswith(_CREDENTIAL_FIELD_SUFFIXES)
+
+
+def _fallback_policy(config: Any) -> Mapping[str, Any]:
+    """Return the fallback's release-policy identity, without credential values.
+
+    Provider and model are readable; every other provider setting is reduced to
+    one canonical hash, so changing a backup's endpoint, sampling or timeout
+    changes the assembly fingerprint that an observer compares, while a
+    credential rotation does not.
+    """
+    provider = getattr(config, "use", None)
+    model = getattr(config, "model", None)
+    try:
+        dumped = config.model_dump(mode="json")
+    except Exception:
+        logger.debug("Could not dump fallback model config for the release policy", exc_info=True)
+        dumped = None
+    settings_hash: str | None = None
+    if isinstance(dumped, Mapping):
+        settings = {key: value for key, value in dumped.items() if key not in _MODEL_METADATA_FIELDS and not _is_credential_field_name(str(key))}
+        try:
+            from deerflow_extension_api import canonical_hash
+
+            settings_hash = canonical_hash(settings)
+        except Exception:
+            logger.debug("Could not hash fallback model settings for the release policy", exc_info=True)
+    return {"provider": provider, "model": model, "settings_hash": settings_hash}
+
+
 def resolve_model_fallbacks(
     model_name: str,
     *,
@@ -134,6 +189,9 @@ def resolve_model_fallbacks(
 
     fallbacks: list[ModelFallback] = []
     for name in candidates:
+        config = app_config.get_model_config(name)
+        if config is None:
+            continue
         try:
             model = create_chat_model(
                 name=name,
@@ -150,7 +208,17 @@ def resolve_model_fallbacks(
                 exc_info=True,
             )
             continue
-        fallbacks.append(ModelFallback(name=name, model=model))
+        window = getattr(config, "context_window", None)
+        output_cap = getattr(config, "max_tokens", None)
+        fallbacks.append(
+            ModelFallback(
+                name=name,
+                model=model,
+                context_window=window if isinstance(window, int) and window > 0 else None,
+                output_cap=output_cap if isinstance(output_cap, int) and output_cap > 0 else None,
+                policy=_fallback_policy(config),
+            )
+        )
 
     if fallbacks:
         logger.info(
