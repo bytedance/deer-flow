@@ -11,12 +11,35 @@ self-references and cycles are rejected before saving. Dependent items consume n
 worker slot until every prerequisite succeeds without a guardrail stop reason.
 Retryable attempts keep dependents waiting; exhausted failures, cancellation or
 terminal capped results fail unstarted descendants. Independent items continue.
-Retrying a failed prerequisite by hand does not requeue the descendants it already
-failed; retry each blocked item as well.
+Retrying a failed prerequisite by hand still retries only that item.
 
 Item prompts must name their input/output paths. Ordering does not certify factual
 accuracy or make advisory acceptance mandatory. Use existing result readers; full
 reports are not copied into every dependent's context.
+
+### Resume ready dependents
+
+After a prerequisite succeeds, the thread owner with write permission can
+release its ready direct dependents in one request. Use the prerequisite's
+item ID from the batch item list. No request body is needed.
+
+```http
+POST /api/threads/{thread_id}/subagent-batches/{batch_id}/items/{item_id}/resume-dependents
+```
+
+For example, B and D need A and C, and E needs B and D. If A failed and C
+succeeded, retry A first. Once A succeeds, posting on A returns
+`{"resumed": 2}` and puts B and D back into pending. The same transaction
+reopens a completed batch. The scheduler applies the usual worker limits.
+Repeating the request with no newly eligible items returns `{"resumed": 0}`.
+After B and D succeed, post on either one to release E.
+
+Only items recorded as dependency failures before their first lease qualify.
+Every prerequisite must have succeeded without a stop reason. Existing reports
+remain available. An item that ran and failed still requires individual review
+and an explicit retry. The action rejects paused or cancelled batches, batches
+with a continuation, and missing or unsuccessful prerequisites with HTTP 409.
+A missing batch or a batch outside the owner's thread is unavailable.
 
 ## Requested follow-up
 
@@ -82,6 +105,11 @@ Completed item results remain available. The Web panel discovers follow-up Runs
 through existing observers; refresh never launches work. Chat Stop remains available.
 
 ## Upgrade and verification
+
+Migration `0069_batch_dependency_state` adds a nullable eligibility marker.
+Upgrade all workers before using the action. Older rows have no marker and
+remain eligible only for the existing individual retry when failed. Downgrading
+drops the marker. Reapplying the migration cannot restore it.
 
 Migration `0052_batch_continuation` adds dependency edges and nullable follow-up data,
 status and Run ID. Existing rows need no backfill. Upgrade all batch workers before
