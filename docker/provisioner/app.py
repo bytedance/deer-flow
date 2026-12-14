@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import hashlib
 import ipaddress
 import logging
 import ntpath
@@ -1385,10 +1386,24 @@ def _build_pod(
                 value=_pod_environment_value(LARK_BROKER_URL),
             )
         )
+    applied_keys = []
+    dropped_keys = []
     for name, value in sorted((environment or {}).items()):
         if name in RESERVED_SANDBOX_ENVIRONMENT_KEYS:
+            dropped_keys.append(name)
             continue
+        applied_keys.append(name)
         sandbox_env.append(k8s_client.V1EnvVar(name=name, value=_pod_environment_value(value)))
+    # Record what was trimmed so an operator can see why fewer variables than
+    # configured reach the Pod, including direct callers that bypass the
+    # Gateway trim. Key names only, never values.
+    logger.info(
+        "sandbox.provision_requested stage=provisioner env.count=%d env.applied=%d dropped_keys=%s keys_hash=%s",
+        len(environment or {}),
+        len(applied_keys),
+        ",".join(dropped_keys),
+        hashlib.sha256("\n".join(applied_keys).encode()).hexdigest()[:16],
+    )
     return k8s_client.V1Pod(
         metadata=k8s_client.V1ObjectMeta(
             name=_pod_name(sandbox_id),

@@ -17,6 +17,7 @@ Architecture:
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import logging
 import posixpath
@@ -146,7 +147,19 @@ def operator_provisioner_environment(environment: Mapping[str, str] | None) -> d
     and ``RemoteSandboxBackend`` both go through this function; a map that one
     of them publishes and the other trims would drift.
     """
-    return {name: value for name, value in (environment or {}).items() if name not in PROVISIONER_OWNED_ENVIRONMENT_KEYS}
+    forwarded = {name: value for name, value in (environment or {}).items() if name not in PROVISIONER_OWNED_ENVIRONMENT_KEYS}
+    # Record what was trimmed so an operator can see why fewer variables than
+    # configured reach the Pod. Key names only, never values: these entries
+    # commonly carry credentials.
+    dropped_keys = sorted(name for name in (environment or {}) if name in PROVISIONER_OWNED_ENVIRONMENT_KEYS)
+    logger.info(
+        "sandbox.provision_requested stage=gateway env.count=%d env.applied=%d dropped_keys=%s keys_hash=%s",
+        len(environment or {}),
+        len(forwarded),
+        ",".join(dropped_keys),
+        hashlib.sha256("\n".join(sorted(forwarded)).encode()).hexdigest()[:16],
+    )
+    return forwarded
 
 
 def check_provisioner_environment(environment: dict[str, str]) -> None:
