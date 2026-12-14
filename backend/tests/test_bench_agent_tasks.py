@@ -83,7 +83,13 @@ def test_imports_follow_the_execution_layers_even_inside_functions():
     root = Path(core.__file__).parents[1]
     package = "scripts.benchmark.agent_tasks"
     contracts = {"core.spec", "core.config", "core.bundle", "core.progress"}
-    modules = {}
+    forwarders = {
+        "bundle": {"core.bundle"},
+        "checks": {"core.checks", "core.grade"},
+        "scripted_model": {"runtime.scripted_model"},
+        "trial": {"runtime.trial", "runtime.process", "core.spec", "core.run"},
+    }
+    modules = {name: root / f"{name}.py" for name in forwarders}
     for layer in ("cli", "core", "runtime"):
         for path in (root / layer).rglob("*.py"):
             name = ".".join(path.relative_to(root).with_suffix("").parts).removesuffix(".__init__")
@@ -95,7 +101,7 @@ def test_imports_follow_the_execution_layers_even_inside_functions():
             if isinstance(node, ast.Import):
                 yield from (item.name for item in node.names)
             elif isinstance(node, ast.ImportFrom):
-                target = resolve_name("." * node.level + (node.module or ""), f"{package}.{parent}")
+                target = resolve_name("." * node.level + (node.module or ""), f"{package}.{parent}" if parent else package)
                 for item in node.names:
                     child = f"{target}.{item.name}"
                     yield child if target == package or child.removeprefix(package + ".") in modules else target
@@ -109,8 +115,10 @@ def test_imports_follow_the_execution_layers_even_inside_functions():
             if not target.startswith(package + "."):
                 continue
             dep = target.removeprefix(package + ".")
-            assert dep in modules, f"{name} imports compatibility module {dep}"
-            if name in contracts:
+            assert dep in modules and dep not in forwarders, (name, dep)
+            if name in forwarders:
+                assert dep in forwarders[name], (name, dep)
+            elif name in contracts:
                 assert dep in contracts, (name, dep)
             elif name.startswith("runtime"):
                 assert dep.startswith("runtime") or dep in contracts, (name, dep)
@@ -123,25 +131,44 @@ def test_imports_follow_the_execution_layers_even_inside_functions():
     TopologicalSorter(graph).prepare()
 
 
-@pytest.mark.parametrize("entry", ["core", "runtime.trial"])
+@pytest.mark.parametrize("entry", ["core", "worker"])
 def test_entry_points_load_only_their_own_dependencies(tmp_path: Path, entry: str):
+    from scripts.benchmark.agent_tasks.runtime import worker
+
     backend = Path(__file__).resolve().parents[1]
     code = """
+import runpy
 import sys
 sys.path.insert(0, sys.argv[1])
+package = "scripts.benchmark.agent_tasks."
 if sys.argv[2] == "core":
-    from scripts.benchmark.agent_tasks.core import plan_experiment, run_experiment, grade_experiment, build_report, load_experiment, resolve_experiment
-    assert load_experiment(resolve_experiment('smoke')).trials == 1
-    assert 'scripts.benchmark.agent_tasks.runtime' not in sys.modules
+    from scripts.benchmark.agent_tasks import core
+    # Exercise lazy imports as well as the static imports checked by the graph.
+    for name in core.__all__:
+        getattr(core, name)
+    assert core.load_experiment(core.resolve_experiment("smoke")).trials == 1
+    assert all(name.startswith(package + "core") for name in sys.modules if name.startswith(package))
 else:
-    from scripts.benchmark.agent_tasks.runtime.trial import main
-    for module in ('plan', 'run', 'grade', 'report', 'summary'):
-        assert 'scripts.benchmark.agent_tasks.core.' + module not in sys.modules
-assert not any(name.startswith(('scripts.benchmark.agent_tasks.cli', 'app.gateway')) for name in sys.modules)
+    sys.argv = sys.argv[2:]
+    try:
+        runpy.run_module(sys.argv[0], run_name="__main__", alter_sys=True)
+    except SystemExit as exc:
+        assert exc.code == 0
+    else:
+        raise AssertionError("worker did not handle --help")
+    for module in ("plan", "run", "grade", "report", "summary"):
+        assert package + "core." + module not in sys.modules
+assert not any(name.startswith((package + "cli", "app.gateway")) for name in sys.modules)
 """
-    result = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(backend), entry], capture_output=True, cwd=tmp_path, text=True, timeout=30)
+    command = worker.module_command("--help")
+    args = ["core"] if entry == "core" else command[command.index("-m") + 1 :]
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(backend), *args], capture_output=True, cwd=tmp_path, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
-    assert result.stdout == result.stderr == ""
+    assert result.stderr == ""
+    if entry == "core":
+        assert result.stdout == ""
+    else:
+        assert "trial" in result.stdout and "assemble" in result.stdout
 
 
 def test_original_worker_probe_and_model_addresses_reach_the_new_implementations():
@@ -438,7 +465,9 @@ def test_execution_summary_uses_the_plan_in_the_evidence_directory(tmp_path: Pat
     other, _, _, _ = _sealed_pair(tmp_path, "second")
     records = [TrialBundle(directory).record for directory in (control, treatment)]
 
-    assert core.summarize_run(out, records).fingerprints["matched"] == 2
+    assert core.summarize_run(out, records).fingerprints == {"matched": 2, "mismatched": 0, "unavailable": 0}
+    changed = records[1].model_copy(update={"assembly_fingerprint": records[0].assembly_fingerprint})
+    assert core.summarize_run(out, [records[0], changed]).fingerprints == {"matched": 1, "mismatched": 1, "unavailable": 0}
     with pytest.raises(ValueError, match="different execution"):
         core.summarize_run(other, records)
     with pytest.raises(ValueError, match="No experiment plan"):

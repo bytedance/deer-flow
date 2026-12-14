@@ -1360,6 +1360,30 @@ def test_unavailable_stderr_preserves_run_failure_exit(tmp_path: Path, monkeypat
     assert "2/2 trials recorded" in summary and "error: every trial" not in summary
 
 
+@pytest.mark.parametrize("error", [OSError, RuntimeError])
+def test_run_cli_reports_assembly_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], error):
+    def fail(*args, **kwargs):
+        raise error("assembly unavailable")
+
+    monkeypatch.setattr(assembly_module, "assemble_in_subprocess", fail)
+    assert cli_main(["run", "smoke", "--out", str(tmp_path / "out")]) == 1
+    assert "error: run failed: assembly unavailable" in capsys.readouterr().err
+
+
+def test_run_cli_survives_progress_write_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    _fake_assembly(monkeypatch)
+    _child(monkeypatch, _COMPLETED_CHILD)
+    writes = []
+
+    def disconnected(text):
+        writes.append(text)
+        raise OSError("terminal disconnected")
+
+    monkeypatch.setattr(sys, "stderr", SimpleNamespace(isatty=lambda: False, write=disconnected))
+    assert cli_main(["run", "smoke", "--out", str(tmp_path / "out")]) == 0
+    assert writes and "2/2 trials recorded" in capsys.readouterr().out
+
+
 def test_run_cli_reports_only_execution_outcomes_and_next_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     _fake_assembly(monkeypatch)
     _child(monkeypatch, 'print("private log message")\nraise SystemExit(3)')
@@ -1438,6 +1462,7 @@ def test_run_cli_interrupt_clears_the_panel_and_counts_the_sealed_record(tmp_pat
     assert verify_seal(out, log.parent, read_experiment(out)) is None
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows uses plain stage messages")
 def test_run_panel_uses_recorded_usage_and_observed_trial_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: _Clock, capsys: pytest.CaptureFixture[str]):
     from scripts.benchmark.agent_tasks.cli.presentation import progress, run
     from scripts.benchmark.agent_tasks.cli.presentation.run_summary import render_summary
@@ -1468,18 +1493,22 @@ def test_run_panel_uses_recorded_usage_and_observed_trial_time(tmp_path: Path, m
                 assert "ETA --" in frames
             if index == 3:
                 assert "2/4" in frames and "50%" in frames and "Elapsed 2m20s" in frames and "ETA 20.0s" in frames
-                assert "Recent trials" in frames and "Tokens 2,400" in frames
+                assert "Recent trials" in frames and "Tokens >=2,400" in frames
             clock.sleep(10)
             events = synthetic.EventLog()
             events.ai(input_tokens=1000, output_tokens=200)
-            runs = [] if index == 4 else None  # The last event total is only a floor.
+            runs = [] if index == 1 else None  # Later complete trials cannot fill the first gap.
             directory = synthetic.write_trial(tmp_path, task_id=task.id, arm=arm, rep=rep, events=events.events, runs=runs, status="timeout" if index == 2 else "completed")
+            capsys.readouterr()
             view(ProgressEvent("finalizing"))
+            # A stale poll would immediately replace this frame with the old turn.
+            assert "Sealing evidence" in capsys.readouterr().err
             view(ProgressEvent("trial_finished", record=TrialBundle(directory).record))
     result = view.summary.data(160, False)
     assert result["overall"]["completed"] == 3 and result["overall"]["timeout"] == 1
     assert result["overall"]["total_tokens"] == 4800 and not result["overall"]["usage_complete"]
-    assert result["arms"]["control"]["total_tokens"] == 2400 and result["arms"]["treatment"]["usage_complete"]
+    assert result["arms"]["control"]["total_tokens"] == 2400 and not result["arms"]["control"]["usage_complete"]
+    assert result["arms"]["treatment"]["usage_complete"]
     output = render_summary(view.summary, 160, False)
     assert ">=4,800" in output and f"grade {tmp_path}" in output
 
@@ -1524,6 +1553,9 @@ def test_trial_progress_exposes_only_phase_and_turn_count(tmp_path: Path):
     progress.run_ids = ["one", "two"]
     progress.enter("run")
     assert process_module.trial_progress(tmp_path) == ("run", 2)
+    # Valid JSON that would expose a turn if the poll read beyond its 1 MiB budget.
+    progress.path.write_bytes(json.dumps({"phase": "run", "run_ids": ["x" * (1024 * 1024)]}).encode())
+    assert process_module.trial_progress(tmp_path) == (None, 0)
     progress.path.write_text("{", encoding="utf-8", newline="\n")
     assert process_module.trial_progress(tmp_path) == (None, 0)
 
@@ -1654,6 +1686,9 @@ def test_a_record_is_accepted_only_for_the_trial_the_parent_started(tmp_path: Pa
     assert record == own.model_copy(update={"exit_code": 78}), "the record stands and keeps the code the parent saw"
     assert "exited with code 78 after writing trial.json" in _log(trial_dir(tmp_path / "b", task.id, "control", 1))
     _sealed(trial_dir(tmp_path / "b", task.id, "control", 1))
+    summary = core.summarize_run(tmp_path / "b", [record])
+    assert summary.overall.completed == 1
+    assert [(issue.arm, issue.status, issue.exit_code) for issue in summary.issues] == [("control", "completed", 78)]
 
     # A record of another execution of the same experiment is not this trial's evidence either.
     _child(monkeypatch, child_writes(own, 0))
