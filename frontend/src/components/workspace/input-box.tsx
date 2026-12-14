@@ -753,6 +753,7 @@ export function InputBox({
   const [dismissedCommandSuggestionValue, setDismissedCommandSuggestionValue] =
     useState<string | null>(null);
   const lastGeneratedForAiIdRef = useRef<string | null>(null);
+  const pendingFollowupIdRef = useRef<string | null>(null);
   const wasStreamingRef = useRef(false);
   // Set when the user stops a streaming turn. Such a turn ends on a
   // half-finished response, so we must NOT generate follow-up suggestions for it.
@@ -3046,10 +3047,7 @@ export function InputBox({
     !showCommandSuggestions &&
     !showMentions &&
     !followupsHidden &&
-    // Never show stale follow-up chips while a turn is streaming: a message
-    // sent before the previous response finished would otherwise leave the
-    // old chips (and the lone close button) overlapping the input box.
-    status !== "streaming" &&
+    status === "ready" &&
     (followupsLoading || followups.length > 0);
 
   useEffect(() => {
@@ -3060,37 +3058,60 @@ export function InputBox({
     return () => onFollowupsVisibilityChange?.(false);
   }, [onFollowupsVisibilityChange]);
 
+  useLayoutEffect(() => {
+    wasStreamingRef.current = false;
+    stoppedByUserRef.current = false;
+    pendingFollowupIdRef.current = null;
+    lastGeneratedForAiIdRef.current = null;
+    setFollowups([]);
+    setFollowupsLoading(false);
+  }, [threadId, user?.id]);
+
   useEffect(() => {
     messagesRef.current = thread.messages;
   }, [thread.messages]);
 
   useEffect(() => {
-    const streaming = status === "streaming";
     const wasStreaming = wasStreamingRef.current;
-    wasStreamingRef.current = streaming;
-    if (!wasStreaming || streaming) {
+    wasStreamingRef.current = status === "streaming";
+    const stopped = stoppedByUserRef.current;
+    if (status !== "streaming") stoppedByUserRef.current = false;
+
+    const pendingId = pendingFollowupIdRef.current;
+    pendingFollowupIdRef.current = null;
+    if (
+      status !== "ready" ||
+      stopped ||
+      disabled ||
+      isMock ||
+      (suggestionsConfigLoaded && !suggestionsEnabled)
+    ) {
+      setFollowups([]);
       return;
     }
+    if (!wasStreaming && !pendingId) return;
 
-    // The turn was interrupted by the user, so skip generating follow-ups for
-    // this half-finished response.
-    if (stoppedByUserRef.current) {
-      stoppedByUserRef.current = false;
-      return;
-    }
-
-    if (disabled || isMock) {
-      return;
-    }
-
-    const lastAi = [...messagesRef.current]
+    // A turn without an answer must not reuse an earlier turn's reply.
+    const last = [...messagesRef.current]
       .reverse()
-      .find((m) => m.type === "ai");
-    const lastAiId = lastAi?.id ?? null;
-    if (!lastAiId || lastAiId === lastGeneratedForAiIdRef.current) {
+      .find(
+        (m) =>
+          m.type === "human" ||
+          (m.type === "ai" &&
+            !isHiddenFromUIMessage(m) &&
+            textOfMessage(m)?.trim()),
+      );
+    const lastAiId = last?.type === "ai" ? last.id : null;
+    if (
+      !lastAiId ||
+      lastAiId === lastGeneratedForAiIdRef.current ||
+      (pendingId && pendingId !== lastAiId)
+    ) {
       return;
     }
     if (!suggestionsConfigLoaded) {
+      // Only this completed reply can resume when the config query resolves.
+      pendingFollowupIdRef.current = lastAiId;
       return;
     }
     lastGeneratedForAiIdRef.current = lastAiId;
@@ -3105,15 +3126,6 @@ export function InputBox({
       })
       .filter((m) => m.content.trim().length > 0)
       .slice(-6);
-
-    if (recent.length === 0) {
-      return;
-    }
-
-    if (!suggestionsEnabled) {
-      setFollowups([]);
-      return;
-    }
 
     const controller = new AbortController();
     setFollowupsHidden(false);
@@ -3137,6 +3149,7 @@ export function InputBox({
         return (await res.json()) as { suggestions?: string[] };
       })
       .then((data) => {
+        if (controller.signal.aborted) return;
         const suggestions = (data.suggestions ?? [])
           .map((s) => (typeof s === "string" ? s.trim() : ""))
           .filter((s) => s.length > 0)
@@ -3144,13 +3157,16 @@ export function InputBox({
         setFollowups(suggestions);
       })
       .catch(() => {
-        setFollowups([]);
+        if (!controller.signal.aborted) setFollowups([]);
       })
       .finally(() => {
-        setFollowupsLoading(false);
+        if (!controller.signal.aborted) setFollowupsLoading(false);
       });
 
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      setFollowupsLoading(false);
+    };
   }, [
     context.model_name,
     disabled,
@@ -3160,6 +3176,7 @@ export function InputBox({
     suggestionsConfigLoaded,
     suggestionsEnabled,
     threadId,
+    user?.id,
   ]);
 
   const handleSuggestionEdit = (event: FormEvent<HTMLDivElement>) => {

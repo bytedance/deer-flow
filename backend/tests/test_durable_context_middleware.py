@@ -1,12 +1,16 @@
 import asyncio
+import json
 import re
 from types import SimpleNamespace
 from typing import Annotated
 
+import anthropic
+import httpx
 import pytest
 from _agent_e2e_helpers import FakeToolCallingModel
 from langchain.agents import create_agent
 from langchain.tools import InjectedToolCallId
+from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
@@ -14,14 +18,17 @@ from langgraph.types import Command
 
 from deerflow.agents import thread_state as thread_state_module
 from deerflow.agents.lead_agent import agent as lead_agent_module
+from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCaptureMiddleware
 from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
 from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
 from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
 from deerflow.agents.thread_state import ThreadState, merge_delegations
 from deerflow.config.app_config import AppConfig
 from deerflow.config.model_config import ModelConfig
 from deerflow.config.sandbox_config import SandboxConfig
+from deerflow.models.claude_provider import ClaudeChatModel
 from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
 from deerflow.runtime.goal import build_goal_state
 from deerflow.subagents.status_contract import make_subagent_additional_kwargs
@@ -681,7 +688,7 @@ class TestBeforeModelCapture:
         assert out is not None
         assert [(entry["id"], entry["status"], entry["run_id"]) for entry in out["delegations"]] == [("old-call", "cancelled", "run-old")]
         ledger = merge_delegations(existing, out["delegations"])
-        request, _pending = middleware._prepare_request(SimpleNamespace(messages=messages, state={"delegations": ledger}, runtime=None, override=lambda **kwargs: SimpleNamespace(**kwargs)))[:2]
+        request, _pending = middleware._prepare_request(SimpleNamespace(messages=messages, tools=[], state={"delegations": ledger}, runtime=None, override=lambda **kwargs: SimpleNamespace(**kwargs)))[:2]
         data = next(message.content for message in request.messages if isinstance(message, HumanMessage) and "<durable_context_data>" in message.content)
         assert "do NOT delegate again" not in data
         assert "[cancelled] research auth" in data
@@ -1803,12 +1810,13 @@ class TestRequestPrefixStability:
         assert len(model.received) == 2
         first = _request_view(model.received[0])
         second = _request_view(model.received[1])
-        # The first call carries no durable content, so it has no authority
-        # contract; the second prepends it once the delegation ledger exists,
-        # then keeps the whole first request in order behind it, with the
-        # update appended after everything — including the tool batch, whose
-        # assistant/tool adjacency the ordering contract requires.
-        assert second[1 : 1 + len(first)] == first
+        # Bound tools put the authority contract on the first call, before any
+        # durable content exists, so the second call keeps the whole first
+        # request in order, with the update appended after everything —
+        # including the tool batch, whose assistant/tool adjacency the ordering
+        # contract requires.
+        assert first[0][0] == "system" and "## Durable context authority contract" in first[0][1]
+        assert second[: len(first)] == first
         ai_index = next(index for index, (kind, _content) in enumerate(second) if kind == "ai")
         assert second[ai_index + 1][0] == "tool"
         assert second[-1][0] == "human" and "## Work already delegated" in second[-1][1]
@@ -1865,6 +1873,72 @@ class TestRequestPrefixStability:
         # the ledger update at the very end rather than rewriting anything.
         assert second[1 : 1 + len(first)] == first
         assert second[-1][0] == "human" and "## Work already delegated" in second[-1][1]
+
+
+@tool("export_report", parse_docstring=True)
+def export_report(name: str) -> str:
+    """Write a report file.
+
+    Args:
+        name: file name of the report.
+    """
+    return f"Saved the report to /mnt/user-data/outputs/{name}"
+
+
+def _wire_system_text(payload: dict) -> str:
+    system = payload["system"]
+    return system if isinstance(system, str) else "".join(block["text"] for block in system)
+
+
+def _anthropic_reply(content: list[dict], stop_reason: str) -> dict:
+    return {"id": "msg-1", "type": "message", "role": "assistant", "model": "claude-sonnet-5-5", "content": content, "stop_reason": stop_reason, "stop_sequence": None, "usage": {"input_tokens": 10, "output_tokens": 5}}
+
+
+@pytest.mark.parametrize("adapter", [ChatAnthropic, ClaudeChatModel])
+def test_artifact_from_first_tool_keeps_the_signed_thinking_prefix(adapter):
+    """#9170: Anthropic rejects a thinking block whose request prefix changed.
+
+    On a fresh thread the first artifact-producing tool creates the first
+    durable field. The second call must still send the system prompt the
+    first call sent, because it carries that call's signed thinking block.
+    """
+    replies = [
+        _anthropic_reply(
+            [
+                {"type": "thinking", "thinking": "Export the report first.", "signature": "sig-call-1"},
+                {"type": "tool_use", "id": "call-export", "name": "export_report", "input": {"name": "report.html"}},
+            ],
+            "tool_use",
+        ),
+        _anthropic_reply([{"type": "text", "text": "Report exported."}], "end_turn"),
+    ]
+    payloads = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
+        return httpx.Response(200, json=replies[len(payloads) - 1])
+
+    model = adapter(model="claude-sonnet-5-5", anthropic_api_key="sk-ant-fake", max_tokens=4096, thinking={"type": "enabled", "budget_tokens": 1024}, max_retries=0)
+    agent = create_agent(
+        model=model,
+        tools=[export_report],
+        system_prompt="Base instructions.",
+        middleware=[ToolErrorHandlingMiddleware(), ArtifactCaptureMiddleware(), DurableContextMiddleware(), SystemMessageCoalescingMiddleware()],
+        state_schema=ThreadState,
+    )
+    with anthropic.Anthropic(api_key="sk-ant-fake", max_retries=0, http_client=httpx.Client(transport=httpx.MockTransport(respond))) as client:
+        model._client = client
+        result = agent.invoke({"messages": [HumanMessage(content="Export the report.")]}, context={"thread_id": "artifact-thread"})
+
+    assert result["tool_artifacts"], "the tool result must register an artifact"
+    first, second = payloads
+    signed = [block for message in second["messages"] if message["role"] == "assistant" and isinstance(message["content"], list) for block in message["content"] if block.get("type") == "thinking"]
+    assert [block["signature"] for block in signed] == ["sig-call-1"]
+    assert any("report.html" in json.dumps(message["content"]) and "durable_context" in json.dumps(message["content"]) for message in second["messages"] if message["role"] == "user")
+    # ClaudeChatModel moves its cache breakpoints as the request grows; the
+    # signature binds the prompt text, so compare that.
+    assert _wire_system_text(second) == _wire_system_text(first)
+    assert _wire_system_text(first).count("## Durable context authority contract") == 1
 
 
 class TestConsolidationAndContractGating:

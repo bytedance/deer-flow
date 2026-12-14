@@ -500,7 +500,7 @@ class DeerFlowClient:
         # callbacks at the graph invocation root so a single embedded run
         # produces one trace with correct session_id / user_id propagation.
         # Attaching them again on the model would emit duplicate spans.
-        chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, attach_tracing=False, model_overrides=agent_model_overrides)
+        chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=self._app_config, attach_tracing=False, model_overrides=agent_model_overrides)
         mcp_discovery_status = {"complete": True}
         tools = self._get_tools(
             model_name=model_name,
@@ -622,14 +622,30 @@ class DeerFlowClient:
         logger.info("Agent created: agent_name=%s, model=%s, thinking=%s", self._agent_name, model_name, thinking_enabled)
         return graph, model_name
 
-    @staticmethod
     def _get_tools(
-        *, model_name: str | None, subagent_enabled: bool, chat_model: BaseChatModel, mcp_plugins: list[str] | None = None, groups: list[str] | None = None, mcp_user_id: str | None = None, mcp_discovery_status: dict[str, bool] | None = None
+        self,
+        *,
+        model_name: str | None,
+        subagent_enabled: bool,
+        chat_model: BaseChatModel,
+        mcp_plugins: list[str] | None = None,
+        groups: list[str] | None = None,
+        mcp_user_id: str | None = None,
+        mcp_discovery_status: dict[str, bool] | None = None,
     ):
         """Lazy import to avoid circular dependency at module level."""
         from deerflow.tools import get_available_tools
 
-        return get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, mcp_plugins=mcp_plugins, groups=groups, chat_model=chat_model, mcp_user_id=mcp_user_id, mcp_discovery_status=mcp_discovery_status)
+        return get_available_tools(
+            app_config=self._app_config,
+            model_name=model_name,
+            subagent_enabled=subagent_enabled,
+            mcp_plugins=mcp_plugins,
+            groups=groups,
+            chat_model=chat_model,
+            mcp_user_id=mcp_user_id,
+            mcp_discovery_status=mcp_discovery_status,
+        )
 
     @staticmethod
     def _serialize_tool_calls(tool_calls) -> list[dict]:
@@ -1744,7 +1760,30 @@ class DeerFlowClient:
             FileNotFoundError: If the file does not exist.
             ValueError: If the file is invalid.
         """
-        return get_or_new_user_skill_storage(get_effective_user_id(), app_config=self._app_config).install_skill_from_archive(skill_path)
+        user_id = get_effective_user_id()
+        result = get_or_new_user_skill_storage(user_id, app_config=self._app_config).install_skill_from_archive(skill_path)
+        if not result.get("success"):
+            return result
+
+        # The archive is already installed. A local cache failure must not
+        # prevent the graph reset or the notification to other processes.
+        local_cache_invalidated = False
+        try:
+            from deerflow.agents.lead_agent.prompt import invalidate_user_skill_cache
+
+            invalidate_user_skill_cache(user_id)
+            local_cache_invalidated = True
+        except Exception:
+            logger.warning("Skill installed, but local skill cache invalidation failed", exc_info=True)
+        self.reset_agent()
+
+        try:
+            from deerflow.agents.lead_agent.prompt import publish_skills_cache_reset
+
+            publish_skills_cache_reset(user_id=user_id, local_cache_invalidated=local_cache_invalidated)
+        except Exception:
+            logger.warning("Skill installed, but the shared skill cache reset could not be published", exc_info=True)
+        return result
 
     # ------------------------------------------------------------------
     # Public API — memory management

@@ -565,3 +565,127 @@ class TestJournalCacheRead:
         # Sparse record shape: no explicit 0 when the provider reported no
         # cache hits (record_external_llm_usage_records treats absent as 0).
         assert "cache_read_tokens" not in records[0]
+
+
+@pytest.mark.anyio
+async def test_settled_non_success_runs_included_in_both_stores(tmp_path):
+    """Interrupted, timed-out, and waiting_for_input runs persist consumed tokens
+    and must be counted in aggregate_tokens_by_thread across both stores."""
+    from datetime import UTC, datetime
+
+    async def _seed_all_statuses(store) -> None:
+        await store.put("run-success", thread_id=_THREAD, status="pending", model_name="lead-model")
+        await store.update_run_completion(
+            "run-success",
+            status="success",
+            total_input_tokens=60,
+            total_output_tokens=40,
+            total_tokens=100,
+            llm_call_count=1,
+            lead_agent_tokens=100,
+            token_usage_by_model={"lead-model": {"input_tokens": 60, "output_tokens": 40, "total_tokens": 100}},
+        )
+        await store.put("run-error", thread_id=_THREAD, status="pending", model_name="lead-model")
+        await store.update_run_completion(
+            "run-error",
+            status="error",
+            total_input_tokens=15,
+            total_output_tokens=5,
+            total_tokens=20,
+            llm_call_count=1,
+            lead_agent_tokens=20,
+            token_usage_by_model={"lead-model": {"input_tokens": 15, "output_tokens": 5, "total_tokens": 20}},
+        )
+        await store.put("run-interrupted", thread_id=_THREAD, status="pending", model_name="lead-model")
+        await store.update_run_completion(
+            "run-interrupted",
+            status="interrupted",
+            total_input_tokens=50,
+            total_output_tokens=20,
+            total_tokens=70,
+            llm_call_count=2,
+            lead_agent_tokens=40,
+            subagent_tokens=30,
+            token_usage_by_model={
+                "lead-model": {"input_tokens": 30, "output_tokens": 10, "total_tokens": 40},
+                "subagent-model": {"input_tokens": 20, "output_tokens": 10, "total_tokens": 30},
+            },
+        )
+        await store.put("run-timeout", thread_id=_THREAD, status="pending", model_name="timeout-model")
+        await store.update_run_completion(
+            "run-timeout",
+            status="timeout",
+            total_input_tokens=25,
+            total_output_tokens=5,
+            total_tokens=30,
+            llm_call_count=1,
+            lead_agent_tokens=30,
+            token_usage_by_model={"timeout-model": {"input_tokens": 25, "output_tokens": 5, "total_tokens": 30}},
+        )
+        await store.put("run-paused", thread_id=_THREAD, status="pending", model_name="pause-model")
+        await store.update_run_completion(
+            "run-paused",
+            status="waiting_for_input",
+            total_input_tokens=10,
+            total_output_tokens=5,
+            total_tokens=15,
+            llm_call_count=1,
+            lead_agent_tokens=15,
+            token_usage_by_model={"pause-model": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}},
+        )
+        await store.put("run-running", thread_id=_THREAD, status="pending", model_name="active-model")
+        await store.update_status("run-running", "running")
+        await store.update_run_progress(
+            "run-running",
+            total_input_tokens=8,
+            total_output_tokens=2,
+            total_tokens=10,
+            lead_agent_tokens=10,
+            token_usage_by_model={"active-model": {"input_tokens": 8, "output_tokens": 2, "total_tokens": 10}},
+        )
+        # Only one inflight (pending/running) run may exist per thread; put pending on a sibling thread.
+        await store.put("run-pending", thread_id=f"{_THREAD}-pending", status="pending", model_name="pending-model")
+
+    mem = MemoryRunStore()
+    sql = await _make_sql_repo(tmp_path)
+    try:
+        await _seed_all_statuses(mem)
+        await _seed_all_statuses(sql)
+
+        for store in (mem, sql):
+            pending_only = await store.aggregate_tokens_by_thread(f"{_THREAD}-pending", include_active=True)
+            assert pending_only["total_runs"] == 0
+            assert pending_only["total_tokens"] == 0
+
+            settled = await store.aggregate_tokens_by_thread(_THREAD)
+            assert settled["total_runs"] == 5
+            assert settled["total_tokens"] == 235
+            assert settled["total_input_tokens"] == 160
+            assert settled["total_output_tokens"] == 75
+            assert settled["by_caller"] == {"lead_agent": 205, "subagent": 30, "middleware": 0}
+            assert settled["by_model"] == {
+                "lead-model": {"tokens": 160, "runs": 3},
+                "subagent-model": {"tokens": 30, "runs": 1},
+                "timeout-model": {"tokens": 30, "runs": 1},
+                "pause-model": {"tokens": 15, "runs": 1},
+            }
+            assert sum(b["tokens"] for b in settled["by_model"].values()) == settled["total_tokens"]
+
+            with_active = await store.aggregate_tokens_by_thread(_THREAD, include_active=True)
+            assert with_active["total_runs"] == 6
+            assert with_active["total_tokens"] == 245
+            assert with_active["by_model"]["active-model"] == {"tokens": 10, "runs": 1}
+
+        assert await mem.aggregate_tokens_by_thread(_THREAD) == await sql.aggregate_tokens_by_thread(_THREAD)
+        assert await mem.aggregate_tokens_by_thread(_THREAD, include_active=True) == await sql.aggregate_tokens_by_thread(_THREAD, include_active=True)
+
+        # Answering the paused run transitions waiting_for_input -> success without double-counting.
+        answered_at = datetime.now(UTC).isoformat()
+        assert await mem.answer_approval("run-paused", metadata={}, answered_updated_at=answered_at) is True
+        assert await sql.answer_approval("run-paused", metadata={}, answered_updated_at=answered_at) is True
+        for store in (mem, sql):
+            after_answer = await store.aggregate_tokens_by_thread(_THREAD)
+            assert after_answer["total_runs"] == 5
+            assert after_answer["total_tokens"] == 235
+    finally:
+        await _close_sql_engine()

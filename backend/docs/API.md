@@ -315,6 +315,15 @@ and one `files` part per file. Set `mode` to `queue`. The text may be empty
 when the message includes files. Upload limits and thread write permission
 apply.
 
+On an ordinary Web thread, if the current turn or a queued follow-up asks the user a question, remaining
+queued inputs stay available as `not_applied`. Answer the question, then retry
+or remove those inputs. Their text and staged attachments are retained.
+
+Managed worker threads use a task inbox for queued text. While the worker is
+waiting for clarification, those entries remain pending. Answer in the worker
+chat; the answer runs in its own turn before the inbox continues. A queued
+task update does not answer the question. Managed workers accept text only.
+
 The input receipt and `GET /api/threads/{thread_id}/inputs` show attachment
 names and sizes. Files become readable by the Agent when the queued message's
 run starts. An available filename is preserved. If a name is taken, the
@@ -388,8 +397,9 @@ with no `Retry-After`. The same shape on `/runs/wait` returns 200
 state. Retrying a finished run through `/runs/wait` also returns that durable
 status payload rather than the latest thread checkpoint: a later run on the
 same thread may have advanced the head, and `/wait` does not claim that head
-as this run's result. That status is the durable row after completion, not
-the hydrated record from admission time. The original creating `/wait` still
+as this run's result. Even if the event stream expires before the retry reads
+its first event, `/wait` returns the durable status after completion, not the
+status at admission time. The original creating `/wait` still
 reads the checkpoint identified by its worker, even if a later run finishes first.
 If that checkpoint is unavailable, it returns the run status and error.
 Retrying a finished run whose SSE log is gone emits a `gap` frame
