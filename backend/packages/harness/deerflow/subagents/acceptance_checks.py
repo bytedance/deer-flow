@@ -95,13 +95,6 @@ _LIMITATION = "execution evidence only, does not validate claim correctness"
 #: Bounds for untrusted evidence text folded into leaf details.
 _DETAIL_MAX_CHARS = 160
 
-#: Remote providers (E2B/OpenSandbox/BoxLite/Tenki/AIO) return an
-#: ``"Error: ..."`` string from ``read_file`` instead of raising — the same
-#: prefix convention ``tool_result_meta`` uses to classify tool errors. A
-#: returned error string is NOT file content: treating it as such would
-#: report a missing file as existing (and non-empty, and read-back-ok).
-_PROVIDER_ERROR_PREFIX = "Error:"
-
 _FILE_LEAF_RE = re.compile(r"^file:(?P<path>.+?)\s+(?P<mode>exists|non-empty)$", re.IGNORECASE)
 _JSON_FILE_LEAF_RE = re.compile(r"^file:(?P<path>.+?)\s+json-valid$", re.IGNORECASE)
 _FILE_NAME_LIST_LEAF_RE = re.compile(
@@ -159,6 +152,12 @@ def _unittest_test_summary_holds(text: str) -> bool:
 # must not be mistaken for Go's package-level `ok` record above.
 _NODE_TEST_POINT_RE = re.compile(r"^[ \t]*(?:\#[ \t]+Subtest:[^\r\n]*|(?:not )?ok[ \t]+[0-9]+(?:[ \t]+[-#][^\r\n]*|[ \t]*)|[✔✖﹣▶⚠][ \t]+[^\r\n]*)\r?$", re.MULTILINE)
 _ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;:]*m")
+# In pytest output a parameter ID can precede a verbose outcome or a short
+# report's optional " - message". Keep the outcome, message and actual totals.
+_PYTEST_PARAMETER_ID_RE = re.compile(
+    r"(\.py::[^\[\r\n]+)\[[^\r\n]*?\](?=[ \t]+(?:PASSED|SKIPPED|FAILED|ERROR|XFAIL|XPASS)\b|[ \t]+-[ \t]|[ \t]*\r?$)",
+    re.MULTILINE,
+)
 _NODE_TEST_SUMMARY_RE = re.compile(
     r"^(?P<prefix>\#|ℹ)[ \t]+tests (?P<total>[0-9]{1,9})\r?\n"
     r"(?P=prefix)[ \t]+suites [0-9]{1,9}\r?\n"
@@ -902,7 +901,7 @@ def _check_file_leaf(
     # package is imported in cycles with deerflow.tools (same pattern as
     # report_contract).
     from deerflow.sandbox.exceptions import SandboxError, SandboxFileNotFoundError
-    from deerflow.sandbox.tools import is_local_sandbox
+    from deerflow.sandbox.tools import is_local_sandbox, read_result_reports_failure
 
     base: AcceptanceLeaf = {"criterion": "", "family": family, "checked": False, "holds": False, "detail": ""}
     if family == "file_csv_columns" and csv_columns is None:
@@ -996,14 +995,15 @@ def _check_file_leaf(
         return base
     # The probes above may have lazily initialized the parent's sandbox, so the
     # earlier classification can be stale: recheck before interpreting the
-    # provider result. A local read returns genuine content even when it starts
-    # with ``Error:``; only a remote provider encodes failures as text.
-    if not is_local_sandbox(runtime) and content.startswith(_PROVIDER_ERROR_PREFIX):
-        # A missing/inaccessible file on a REMOTE provider comes back as an
+    # provider result. A provider that marks failed reads returns genuine
+    # ``Error:``-prefixed content as plain text; an unmarked remote result keeps
+    # the conservative refusal.
+    if read_result_reports_failure(runtime, content):
+        # A missing/inaccessible file on a REMOTE provider can come back as an
         # error string, not an exception — the check ran and the file cannot
-        # be confirmed, so the leaf deterministically does not hold. The
-        # local sandbox raises instead, so an ``Error:``-prefixed string from
-        # it is genuine file content and must not be classified as a failure.
+        # be confirmed, so the leaf deterministically does not hold. A local
+        # read raises instead, so its ``Error:``-prefixed string is genuine
+        # content.
         base["checked"] = True
         base["detail"] = _bound_detail(f"read returned an error: {content}")
         return base
@@ -2194,6 +2194,7 @@ def summarize_test_output(output: str) -> Literal["passed", "failed", "unverifie
     # Test names are arbitrary data, not runner summaries. Exclude TAP/spec
     # point labels from negative/zero evidence too (`test('1 failed', ...)`).
     text = _NODE_TEST_POINT_RE.sub("", _ANSI_SGR_RE.sub("", output))
+    text = _PYTEST_PARAMETER_ID_RE.sub(r"\1[]", text)
     build_summary = _build_test_summary_holds(text)
     node_summary = _node_test_summary_outcome(text)
     if node_summary is not None:
@@ -2309,7 +2310,10 @@ def check_acceptance_criteria(
     Returns ``None`` when no usable criterion exists (caller stamps nothing).
     The async call site offloads the synchronous sandbox IO and drains it
     before cleanup. The shared normalizer keeps the
-    checked list identical to the persisted and delegated list.
+    checked list identical to the persisted and delegated list. A custom
+    ``content_reader`` must return the sandbox result unchanged: a provider
+    that marks failed reads returns ``ReadFailureText``, and re-wrapping or
+    re-encoding it as plain text would classify a failed read as content.
 
     ``admission_denied`` carries a ``sandbox:execute`` decision already made
     by an async entry point (``check_acceptance_criteria_async``): ``True``

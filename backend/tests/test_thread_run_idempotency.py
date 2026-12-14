@@ -18,7 +18,7 @@ from app.gateway.auth.models import User
 from app.gateway.routers import thread_runs
 from app.gateway.run_models import RunCreateRequest
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
-from deerflow.runtime import DisconnectMode, RunManager, RunRecord, RunStatus
+from deerflow.runtime import DisconnectMode, RunManager, RunRecord, RunStatus, StreamBridge
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
 from deerflow.runtime.runs.store.memory import MemoryRunStore
 
@@ -54,7 +54,7 @@ def _make_client(monkeypatch, user: User, admissions: dict[str, RunRecord]) -> T
     monkeypatch.setattr(thread_runs, "start_run_reporting_reuse", reporting_reuse(fake_start_run))
     app = make_authed_test_app(user_factory=lambda: user)
     app.include_router(thread_runs.router)
-    app.state.stream_bridge = MagicMock(stream_exists=AsyncMock(return_value=False))
+    app.state.stream_bridge = MagicMock(stream_exists=AsyncMock(return_value=False), is_replay_cursor=MagicMock(return_value=False))
     app.state.run_manager = MagicMock()
     return TestClient(app)
 
@@ -187,6 +187,7 @@ def test_oversized_idempotency_key_is_rejected(monkeypatch):
 
 class _LocalBridge:
     supports_cross_process = False
+    is_replay_cursor = StreamBridge.is_replay_cursor
 
     async def stream_exists(self, run_id):
         del run_id

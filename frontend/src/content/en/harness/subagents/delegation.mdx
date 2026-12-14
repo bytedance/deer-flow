@@ -107,6 +107,23 @@ batch_task(
 | Retries                        | Up to 3 attempts per item (`max_attempts`)                     |
 | Results                        | Full result up to 100,000 characters, preview 2,000            |
 
+When the items differ only by a number, pass `item_template` instead of `items`. Every `{n}` in its `key` (default `item-{n}`), `prompt` and `acceptance_criteria` becomes the item number, from `first` (default 1) to `first + count - 1`. The tool builds the items before submitting them, so the call has the same size for any count:
+
+```
+batch_task(
+  title="Enrich 150 CSV chunks",
+  subagent_type="general-purpose",
+  item_template={
+    "key": "chunk-{n}",
+    "prompt": "Enrich /mnt/user-data/workspace/chunks/chunk-{n}.csv as described in /mnt/user-data/workspace/instructions.md and write /mnt/user-data/outputs/result-{n}.csv",
+    "acceptance_criteria": ["file:/mnt/user-data/outputs/result-{n}.csv non-empty"],
+    "count": 150,
+  },
+)
+```
+
+A call gives either `items` or `item_template`. With more than one item, `key` and `prompt` must contain `{n}`. `count` is checked against `max_items_per_batch` and the built items against the item limits above before anything is submitted. `count` times the size of the largest built item (key, prompt and criteria) may be at most 10,000,000 characters, about 100 characters per item at the 100,000-item ceiling, so keep the prompt short and put long shared instructions in a file. `first` is at most 1,000,000,000. Template items have no `depends_on`.
+
 A successful submission returns `Batch <id> accepted with <n> items. It is running independently and survives Gateway restarts.`, telling the Lead Agent to use `batch_status` for progress and not to launch ordinary `task` calls for those items. Resubmitting the same `tool_call_id` within a run returns the existing batch instead of creating a new one.
 
 Companion tools: `batch_status(batch_id)` returns the batch status and per-status item counts; `cancel_batch(batch_id)` cancels it. Both are scoped to batches owned by the current user.

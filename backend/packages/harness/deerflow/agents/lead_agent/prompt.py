@@ -129,14 +129,16 @@ class SkillCacheResetPublishError(RuntimeError):
     """
 
 
-def publish_skills_cache_reset(*, user_id: str | None = None) -> str | None:
+def publish_skills_cache_reset(*, user_id: str | None = None, local_cache_invalidated: bool = True) -> str | None:
     """Publish a skills cache reset to every Gateway process sharing the config directory.
 
-    Call after the skill change is durable on disk and this process has
-    refreshed its own caches: peers retire their prompt-layer caches on their
-    next lookup (within one poll interval), while this process remembers the
-    generation so it does not retire the caches it just rebuilt. ``user_id``
-    scopes the reset to one user's custom-skill entries, mirroring
+    Call after the skill change is durable on disk. Peers retire their caches
+    on the next lookup after the poll interval. By default the publisher
+    ignores its own reset because it has already refreshed its caches. Pass
+    ``local_cache_invalidated=False`` if that refresh failed so the publisher
+    also applies the reset on its next poll.
+
+    ``user_id`` scopes the reset to one user's custom-skill entries, mirroring
     :func:`invalidate_user_skill_cache`; omit it for public-skill and
     whole-catalog changes.
 
@@ -162,7 +164,8 @@ def publish_skills_cache_reset(*, user_id: str | None = None) -> str | None:
         generation = SKILLS_CACHE_RESET_MARKER.publish(config_path, user_id=user_id)
     except (OSError, ValueError) as exc:
         raise SkillCacheResetPublishError(f"Could not publish the shared skills cache reset marker ({type(exc).__name__})") from exc
-    _skills_cache_reset_tracker.note_own_publication(generation)
+    if local_cache_invalidated:
+        _skills_cache_reset_tracker.note_own_publication(generation)
     return generation
 
 
@@ -616,6 +619,9 @@ count and never emulate it by repeatedly calling `task`.
 - Keep simultaneously runnable items independent. Declare prerequisite item keys
   in `depends_on` and name the result paths needed by dependent items.
 - Give every item a stable unique key; retries reuse that key as idempotency identity.
+- When items differ only by a number (chunk files 1..M), pass `item_template`
+  with `{n}` and `count` instead of listing every item in `items`. Its prompt
+  stays self-contained and short, and its items have no `depends_on`.
 - Set total, live-window, and running concurrency separately. A high total never
   implies that all items become live or run at once.
 - Use `batch_status` for compact progress and `cancel_batch` for cancellation.
@@ -1075,19 +1081,9 @@ Rules:
 """
 
 
-def _build_acp_section(*, app_config: AppConfig | None = None, bash_available: bool = True) -> str:
+def _build_acp_section(*, app_config: AppConfig, bash_available: bool = True) -> str:
     """Build the ACP agent prompt section, only if ACP agents are configured."""
-    if app_config is None:
-        try:
-            from deerflow.config.acp_config import get_acp_agents
-
-            agents = get_acp_agents()
-        except Exception:
-            return ""
-    else:
-        agents = getattr(app_config, "acp_agents", {}) or {}
-
-    if not agents:
+    if not getattr(app_config, "acp_agents", None):
         return ""
 
     return (
@@ -1273,7 +1269,11 @@ def apply_prompt_template(
         skill_names=skill_names,
     )
 
-    # Build ACP agent section only if ACP agents are configured
+    if app_config is None:
+        from deerflow.config import get_app_config
+
+        app_config = get_app_config()
+
     acp_section = _build_acp_section(app_config=app_config, bash_available=bash_available)
     custom_mounts_section = _build_custom_mounts_section(app_config=app_config)
     acp_and_mounts_section = "\n".join(section for section in (acp_section, custom_mounts_section) if section)

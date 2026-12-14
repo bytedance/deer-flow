@@ -62,6 +62,7 @@ import {
   getRunDurationDisplaysByGroupIndex,
   type RunDurationDisplay,
 } from "@/core/messages/run-duration";
+import { getToolCalls } from "@/core/messages/tool-calls";
 import {
   buildTokenDebugSteps,
   type TokenDebugStep,
@@ -580,6 +581,7 @@ export function MessageList({
   // human turn as the last group mid-run. Identity also excludes history
   // loads (prepend), thread switches and restoring a mid-run thread.
   const [pinGroupKey, setPinGroupKey] = useState<string | null>(null);
+  const [pinSpacerHeight, setPinSpacerHeight] = useState(0);
   const lastSeenThreadIdRef = useRef(threadId);
   const pinnedKeysRef = useRef<Set<string>>(new Set());
   // Captured during the first render, not inside the effect: React StrictMode
@@ -1372,6 +1374,7 @@ export function MessageList({
             groups={groupedMessages}
             isLoading={thread.isLoading}
             pinGroupKey={pinGroupKey}
+            onPinSpacerHeightChange={setPinSpacerHeight}
             onActiveGroupChange={
               conversationOutlineEnabled ? handleActiveGroupChange : undefined
             }
@@ -1697,7 +1700,7 @@ export function MessageList({
                   if (message.type !== "ai") {
                     continue;
                   }
-                  for (const toolCall of message.tool_calls ?? []) {
+                  for (const toolCall of getToolCalls(message)) {
                     const task = toolCall.id
                       ? renderedSubtasks.tasks.get(toolCall.id)
                       : undefined;
@@ -1751,7 +1754,7 @@ export function MessageList({
                   } else if (message.id) {
                     subagentDebugMessageIds.push(message.id);
                   }
-                  const taskIds = message.tool_calls?.flatMap((toolCall) =>
+                  const taskIds = getToolCalls(message).flatMap((toolCall) =>
                     toolCall.name === "task" && toolCall.id
                       ? [toolCall.id]
                       : [],
@@ -1881,7 +1884,10 @@ export function MessageList({
               <RunActivity startTime={turnStartTime} />
             </div>
           )}
-          <div style={{ height: `${paddingBottom}px` }} />
+          <div
+            aria-hidden="true"
+            style={{ height: `${paddingBottom + pinSpacerHeight}px` }}
+          />
         </ConversationContent>
         <ConversationScrollButton
           aria-label={t.common.scrollToBottom}

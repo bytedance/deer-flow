@@ -30,7 +30,7 @@ from deerflow.runtime import ConflictError, RunRecord
 from deerflow.runtime.run_origin import origin_kind_of
 from deerflow.scheduler.host_notes import RUN_ERROR_DELETED_WHILE_QUEUED, RUN_ERROR_INTERRUPTED, RUN_ERROR_LEASE_LOST, RUN_ERROR_PAUSED_WHILE_QUEUED, RUN_ERROR_QUEUE_TIMEOUT, RUN_ERROR_RESTARTED
 from deerflow.scheduler.runtime import ScheduledLaunchClaim
-from deerflow.scheduler.schedules import pauses_unschedulable, should_advance_schedule_cursor, stored_next_run_at
+from deerflow.scheduler.schedules import pauses_unschedulable, should_advance_schedule_cursor, stored_next_run_at, validate_timezone
 from deerflow.scheduler.stop_rule import launch_prompt
 from deerflow.trace_context import ensure_trace_context
 from deerflow.utils.thread_id import validate_thread_id
@@ -469,6 +469,27 @@ class ScheduledTaskService:
                 # failure (e.g. the candidate query) must not skip admission or
                 # queue draining for this poll.
                 logger.exception("Failed to reconcile terminal scheduled runs")
+            # A startup repair that failed once keeps its exact identity for a
+            # targeted retry. No later single-instance poll revisits an orphaned
+            # ``running`` occurrence, or a ``running`` once parent, otherwise.
+            try:
+                retried = await self._task_run_repo.retry_pending_startup_recovery(
+                    error=_RESTART_RECOVERY_ERROR,
+                    now=now,
+                )
+                if retried:
+                    logger.warning("Reconciled %d scheduled occurrence(s) on startup recovery retry", retried)
+            except Exception:
+                logger.exception("Failed to retry startup scheduled occurrence recovery")
+            try:
+                retried = await self._task_repo.retry_pending_startup_once_tasks(
+                    error=_RESTART_RECOVERY_ERROR,
+                    now=now,
+                )
+                if retried:
+                    logger.warning("Reconciled %d stuck once task(s) on startup recovery retry", retried)
+            except Exception:
+                logger.exception("Failed to retry startup once task reconciliation")
         try:
             await self._expire_waiting_runs(now=now)
         except Exception:
@@ -986,7 +1007,8 @@ class ScheduledTaskService:
         if task.get("context_mode") == "fresh_thread_per_run":
             title = origin["task_title"][:80]
             if not _zone_is_placeholder(task):
-                title = f"{title} · {scheduled_for.astimezone(ZoneInfo(task['timezone'])):%m-%d %H:%M}"
+                zone = ZoneInfo(validate_timezone(task["timezone"]))
+                title = f"{title} · {scheduled_for.astimezone(zone):%m-%d %H:%M}"
             elif run_number is not None:
                 # No zone the reader would recognise: name the run, not a UTC time.
                 title = f"{title} · #{run_number}"

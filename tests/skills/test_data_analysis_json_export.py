@@ -7,6 +7,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -144,6 +145,8 @@ def test_json_export_preserves_unique_and_case_distinct_keys(analysis, tmp_path)
         "'-Infinity'::DOUBLE",
         "[1.0, 'NaN'::DOUBLE]",
         "{'nested': 'Infinity'::DOUBLE}",
+        "MAP {'NaN'::DOUBLE: 1}",
+        "MAP {'-Infinity'::DOUBLE: 1}",
     ],
 )
 @pytest.mark.parametrize("existing", [False, True])
@@ -209,6 +212,41 @@ def test_json_export_writes_decimals_as_numbers(
 
 
 @pytest.mark.parametrize(
+    "expression, expected",
+    [
+        # Top-level values set the form that nested values must follow.
+        ("TIMESTAMP '2024-01-02 03:04:05'", "2024-01-02T03:04:05"),
+        ("'\\xDE\\xAD'::BLOB", "dead"),
+        ("[TIMESTAMP '2024-01-02 03:04:05']", ["2024-01-02T03:04:05"]),
+        ("{'at': TIMESTAMP '2024-01-02 03:04:05'}", {"at": "2024-01-02T03:04:05"}),
+        (
+            "[{'at': [TIMESTAMP '2024-01-02 03:04:05']}]",
+            [{"at": ["2024-01-02T03:04:05"]}],
+        ),
+        ("['\\xDE\\xAD'::BLOB]", ["dead"]),
+        ("[DATE '2024-01-02', NULL]", ["2024-01-02", None]),
+        ("[TIME '10:11:12']", ["10:11:12"]),
+        ("MAP {'k': TIMESTAMP '2024-01-02 03:04:05'}", {"k": "2024-01-02T03:04:05"}),
+        # JSON object keys are text, whatever type the MAP key has.
+        ("MAP {1: 'one'}", {"1": "one"}),
+        ("MAP {DATE '2024-01-02': 1}", {"2024-01-02": 1}),
+        ("MAP {TIMESTAMP '2024-01-02 03:04:05': 1}", {"2024-01-02T03:04:05": 1}),
+        ("MAP {1.50::DECIMAL(3, 2): 'x'}", {"1.50": "x"}),
+        ("MAP {'\\xDE\\xAD'::BLOB: 1}", {"dead": 1}),
+        ("MAP {'k': 2.50::DECIMAL(10, 2)}", {"k": 2.5}),
+    ],
+)
+def test_json_export_converts_nested_values_like_top_level_values(
+    analysis, tmp_path, expression, expected
+):
+    output = tmp_path / "result.json"
+    with duckdb.connect() as con:
+        analysis["action_query"](con, f"SELECT {expression} AS value", {}, str(output))
+    exported = json.loads(output.read_text(encoding="utf-8"))
+    assert json.dumps(exported) == json.dumps([{"value": expected}])
+
+
+@pytest.mark.parametrize(
     "expression",
     [
         "12345678901234567890.0123456789::DECIMAL(38, 10)",
@@ -235,6 +273,80 @@ def test_json_export_rejects_inexact_decimals_before_writing(
         assert output.read_bytes() == original
     else:
         assert not output.exists()
+
+
+def _union_map(first, second, members):
+    union = f"UNION({members})"
+    return f"MAP([{first}::{union}, {second}::{union}], [17, 23])"
+
+
+_DATE_VARCHAR = _union_map("DATE '2024-01-02'", "'2024-01-02'", "d DATE, s VARCHAR")
+_NS = "TIMESTAMP_NS '2024-01-01 00:00:00.00000000"
+# DuckDB keeps both entries of each MAP; fetchall() merges or hides the pair.
+_LOSSY_MAPS = [
+    _union_map("1.50::DECIMAL(8, 2)", "1.5::DOUBLE", "d DECIMAL(8, 2), f DOUBLE"),
+    _union_map("1", "1.0::DOUBLE", "i INTEGER, f DOUBLE"),
+    _union_map("1", "true", "i INTEGER, b BOOLEAN"),
+    _union_map("1", "1.0::DECIMAL(3, 1)", "i INTEGER, d DECIMAL(3, 1)"),
+    _union_map("1::BIGINT", "1::HUGEINT", "b BIGINT, h HUGEINT"),
+    _union_map("'2024-01-02'", "DATE '2024-01-02'", "s VARCHAR, d DATE"),
+    _union_map("1", "'1'", "i INTEGER, s VARCHAR"),
+    f"MAP([{_NS}1', {_NS}2'], [17, 23])",
+    _DATE_VARCHAR,
+    f"[{_DATE_VARCHAR}]",
+    f"MAP {{'k': {_DATE_VARCHAR}}}",
+]
+
+
+@pytest.mark.parametrize("expression", _LOSSY_MAPS)
+@pytest.mark.parametrize("existing", [False, True])
+def test_json_export_rejects_maps_whose_keys_python_can_merge(
+    analysis, tmp_path, expression, existing
+):
+    output = tmp_path / "result.json"
+    original = b'[{"previous": "keep me"}]\n'
+    if existing:
+        output.write_bytes(original)
+
+    with duckdb.connect() as con:
+        with pytest.raises(ValueError) as error:
+            analysis["action_query"](con, f"SELECT {expression} AS m", {}, str(output))
+
+    assert str(error.value).startswith(
+        "JSON export requires MAP keys that Python keeps apart; column 'm' has keys"
+    )
+    assert 'map_entries("m")' in str(error.value) and "VARCHAR" in str(error.value)
+    assert output.read_bytes() == original if existing else not output.exists()
+
+
+@pytest.mark.parametrize("pair", [(date(2024, 1, 2), "2024-01-02"), (1, "1")])
+def test_json_export_rejects_distinct_keys_with_the_same_json_text(
+    analysis, tmp_path, pair
+):
+    with pytest.raises(ValueError, match="distinct as JSON text; column 'm' has dup"):
+        analysis["_export_results"](
+            ["m"], [(dict.fromkeys(pair, 1),)], str(tmp_path / "result.json")
+        )
+
+
+@pytest.mark.parametrize(
+    "expression, expected",
+    [
+        ("MAP {'k': 1::UNION(i INTEGER, s VARCHAR)}", {"k": 1}),
+        (
+            f"map_entries({_LOSSY_MAPS[0]})",
+            [{"key": 1.5, "value": 17}, {"key": 1.5, "value": 23}],
+        ),
+    ],
+)
+def test_json_export_keeps_maps_whose_entries_stay_distinct(
+    analysis, tmp_path, expression, expected
+):
+    output = tmp_path / "result.json"
+    with duckdb.connect() as con:
+        analysis["action_query"](con, f"SELECT {expression} AS m", {}, str(output))
+    exported = json.loads(output.read_text(encoding="utf-8"))
+    assert json.dumps(exported) == json.dumps([{"m": expected}])
 
 
 @pytest.mark.parametrize(

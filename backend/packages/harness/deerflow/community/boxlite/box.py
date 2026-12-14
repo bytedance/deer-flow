@@ -69,6 +69,9 @@ class BoxliteBox(Sandbox):
     #: survives into the next command.
     persistent_shell_sessions = False
     artifact_root = "/mnt/user-data"
+    #: ``read_file`` raises on a failed read, so every string it returns is
+    #: file content, even when that content starts with ``"Error:"``.
+    marks_read_failures = True
 
     TERMINAL_ERROR_MARKERS = (
         "vsock",

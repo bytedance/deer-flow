@@ -21,6 +21,7 @@ import { MESSAGE_LIST_DEFAULT_PADDING_BOTTOM } from "@/components/workspace/mess
 import { ThreadContext } from "@/components/workspace/messages/context";
 import { HumanInputCard } from "@/components/workspace/messages/human-input-card";
 import { SearchableMessageList as MessageList } from "@/components/workspace/search-message-window";
+import { useMarkOpenSidebarResult } from "@/components/workspace/sidebar-schedule-status";
 import {
   SidecarProvider,
   SidecarTrigger,
@@ -265,6 +266,14 @@ export default function ChatPage() {
     restInterruptsLoading: threadMetadata.isLoading,
     restInterruptsError: threadMetadata.isError,
   });
+
+  useMarkOpenSidebarResult(
+    isNewThread || isMock ? null : threadId,
+    threadMetadata.data,
+    !isHistoryLoading && !thread.isLoading,
+    thread.messages,
+    scheduledTaskEvents.data,
+  );
 
   const hasThreadMessages = thread.messages.length > 0;
   // A schedule_task result refreshes the header button and cards at once.

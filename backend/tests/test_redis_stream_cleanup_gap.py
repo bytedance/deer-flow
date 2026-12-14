@@ -4,9 +4,12 @@ import asyncio
 import json
 
 import anyio
+import httpx
 import pytest
+from _router_auth_helpers import make_authed_test_app
 from test_stream_bridge import REDIS_TEST_URL, _DelayedBlockingReadRedis, _FakeRedis, requires_redis
 
+from app.gateway.routers import thread_runs
 from deerflow.runtime import (
     ORPHAN_RECOVERY_STOP_REASON,
     RunManager,
@@ -243,6 +246,122 @@ async def test_gateway_emits_recovery_gap_after_stream_cleanup(cleanup_bridge):
             assert record.status == RunStatus.success
         finally:
             await stream.aclose()
+    finally:
+        await bridge.cleanup(run_id)
+        await manager.shutdown()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cleanup_bridge", ["fake"], indirect=True)
+@pytest.mark.parametrize("endpoint", ["join", "stream"])
+async def test_redis_run_reconnect_after_cleanup_reports_gap(cleanup_bridge, endpoint):
+    bridge = cleanup_bridge
+    manager = RunManager()
+    record = await manager.create("cleanup-gap-thread")
+    run_id = record.run_id
+    path = f"/api/threads/{record.thread_id}/runs/{run_id}/{endpoint}"
+    try:
+        await bridge.publish(run_id, "messages", "first")
+        subscription = bridge.subscribe(run_id)
+        try:
+            cursor = (await anext(subscription)).id
+        finally:
+            await subscription.aclose()
+        await bridge.publish(run_id, "messages", "second")
+        await manager.set_status(run_id, RunStatus.success)
+        await bridge.publish_end(run_id)
+
+        app = make_authed_test_app()
+        app.include_router(thread_runs.router)
+        app.state.run_manager = manager
+        app.state.stream_bridge = bridge
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            headers = {"Last-Event-ID": cursor}
+            with anyio.fail_after(2):
+                retained = await client.get(path, headers=headers)
+                assert retained.status_code == 200
+                assert [line for line in retained.text.splitlines() if line.startswith("event: ")] == ["event: messages", "event: end"]
+                assert 'event: messages\ndata: "second"' in retained.text
+
+                await bridge.cleanup(run_id)
+                for no_cursor in ({}, {"Last-Event-ID": "malformed"}):
+                    fresh = await client.get(path, headers=no_cursor)
+                    assert fresh.status_code == 200
+                    assert fresh.text == "event: end\ndata: null\n\n"
+
+                expired = await client.get(path, headers=headers)
+                assert expired.status_code == 200
+                assert [line for line in expired.text.splitlines() if line.startswith("event: ")] == ["event: gap"]
+                data = next(line.removeprefix("data: ") for line in expired.text.splitlines() if line.startswith("data: "))
+                assert json.loads(data) == {
+                    "code": "stream_replay_gap",
+                    "run_id": run_id,
+                    "requested_event_id": cursor,
+                    "earliest_available_event_id": None,
+                    "latest_available_event_id": None,
+                    "recovery": "reload_durable_state",
+                }
+    finally:
+        await bridge.cleanup(run_id)
+        await manager.shutdown()
+
+
+class _CleanupAfterExistsBridge:
+    """Proxy that deletes the stream right after the Gateway's first existence check."""
+
+    def __init__(self, bridge):
+        self._bridge = bridge
+        self.exists_calls = 0
+
+    def __getattr__(self, name):
+        return getattr(self._bridge, name)
+
+    async def stream_exists(self, run_id):
+        self.exists_calls += 1
+        exists = await self._bridge.stream_exists(run_id)
+        if self.exists_calls == 1:
+            await self._bridge.cleanup(run_id)
+        return exists
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cleanup_bridge", BACKENDS, indirect=True)
+@pytest.mark.parametrize("endpoint", ["join", "stream"])
+@pytest.mark.parametrize("with_cursor", [True, False])
+async def test_cleanup_between_existence_check_and_first_read(cleanup_bridge, endpoint, with_cursor):
+    bridge = cleanup_bridge
+    manager = RunManager()
+    record = await manager.create("cleanup-gap-thread")
+    run_id = record.run_id
+    path = f"/api/threads/{record.thread_id}/runs/{run_id}/{endpoint}"
+    try:
+        await bridge.publish(run_id, "messages", "first")
+        subscription = bridge.subscribe(run_id)
+        try:
+            cursor = (await anext(subscription)).id
+        finally:
+            await subscription.aclose()
+        await bridge.publish(run_id, "messages", "second")
+        await manager.set_status(run_id, RunStatus.success)
+        await bridge.publish_end(run_id)
+
+        racing = _CleanupAfterExistsBridge(bridge)
+        app = make_authed_test_app()
+        app.include_router(thread_runs.router)
+        app.state.run_manager = manager
+        app.state.stream_bridge = racing
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            with anyio.fail_after(2):
+                response = await client.get(path, headers={"Last-Event-ID": cursor} if with_cursor else {})
+        assert response.status_code == 200
+        assert racing.exists_calls >= 2
+        events = [line for line in response.text.splitlines() if line.startswith("event: ")]
+        if with_cursor:
+            assert events == ["event: gap"]
+            data = next(line.removeprefix("data: ") for line in response.text.splitlines() if line.startswith("data: "))
+            assert json.loads(data)["requested_event_id"] == cursor
+        else:
+            assert events == ["event: end"]
     finally:
         await bridge.cleanup(run_id)
         await manager.shutdown()

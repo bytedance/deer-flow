@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import tomllib
 from pathlib import Path
 
@@ -10,7 +9,6 @@ import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-TESTS_DIR = REPO_ROOT / "backend/tests"
 WORKFLOW = REPO_ROOT / ".github/workflows/bundled-extension-tests.yml"
 MAKEFILE = REPO_ROOT / "backend/Makefile"
 MARKER = "bundled_extension"
@@ -36,19 +34,6 @@ def _workflow() -> dict:
     return yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
 
-def _marked_modules() -> set[str]:
-    # Parse the assignment instead of grepping: this file mentions the marker in
-    # strings, and a marked module may live in a subdirectory.
-    marked = set()
-    for path in TESTS_DIR.rglob("test_*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in tree.body:
-            if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets):
-                if "bundled_extension" in ast.dump(node.value):
-                    marked.add(path.relative_to(TESTS_DIR).as_posix())
-    return marked
-
-
 @pytest.mark.parametrize("event", ["push", "pull_request"])
 def test_each_event_triggers_on_the_bundled_payloads(event: str) -> None:
     paths = _workflow()["on"][event]["paths"]
@@ -58,9 +43,9 @@ def test_each_event_triggers_on_the_bundled_payloads(event: str) -> None:
 
 
 @pytest.mark.parametrize("event", ["push", "pull_request"])
-def test_each_marked_module_is_listed_in_the_trigger_paths(event: str) -> None:
+def test_each_marked_module_is_listed_in_the_trigger_paths(event: str, ci_marked_modules: dict[str, set[str]]) -> None:
     paths = _workflow()["on"][event]["paths"]
-    marked = _marked_modules()
+    marked = ci_marked_modules[MARKER]
 
     assert marked, "no module carries the marker"
     for path in SHARED_TEST_PATHS:
