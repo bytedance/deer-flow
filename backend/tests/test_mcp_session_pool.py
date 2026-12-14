@@ -3255,6 +3255,8 @@ async def test_disconnect_cleanup_timeout_preserves_owner_tracking():
                 await asyncio.gather(cm.owner, return_exceptions=True)
             while pool._teardown_tasks:
                 await asyncio.gather(*list(pool._teardown_tasks), return_exceptions=True)
+                # Completed gathers may not yield; let reaper discard callbacks run.
+                await asyncio.sleep(0)
 
     assert not pool._teardown_tasks
 
@@ -3449,24 +3451,28 @@ async def test_cross_loop_eviction_tracks_detached_owner_teardown():
             assert not foreign_owner.done()
             assert reaper_tracked is True
         finally:
-            if victim_release_box:
-                foreign_loop.call_soon_threadsafe(victim_release_box[0].set)
-            await pool.close_all()
+            try:
+                if victim_release_box:
+                    foreign_loop.call_soon_threadsafe(victim_release_box[0].set)
+                await pool.close_all()
 
-            async def _drain_foreign() -> None:
-                if foreign_owner_box:
-                    await asyncio.gather(*foreign_owner_box, return_exceptions=True)
-                while True:
-                    same_loop = [t for t in list(pool._teardown_tasks) if t.get_loop() is foreign_loop]
-                    if not same_loop:
-                        break
-                    await asyncio.gather(*same_loop, return_exceptions=True)
+                async def _drain_foreign() -> None:
+                    if foreign_owner_box:
+                        await asyncio.gather(*foreign_owner_box, return_exceptions=True)
+                    while True:
+                        same_loop = [t for t in list(pool._teardown_tasks) if t.get_loop() is foreign_loop]
+                        if not same_loop:
+                            break
+                        await asyncio.gather(*same_loop, return_exceptions=True)
+                        # A done gather must yield before the next registry read.
+                        await asyncio.sleep(0)
 
-            await asyncio.wait_for(asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_drain_foreign(), foreign_loop)), timeout=2.0)
-            foreign_loop.call_soon_threadsafe(foreign_loop.stop)
-            foreign_thread.join(timeout=5.0)
-            assert not foreign_thread.is_alive()
-            foreign_loop.close()
+                await asyncio.wait_for(asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_drain_foreign(), foreign_loop)), timeout=2.0)
+            finally:
+                foreign_loop.call_soon_threadsafe(foreign_loop.stop)
+                foreign_thread.join(timeout=5.0)
+                assert not foreign_thread.is_alive()
+                foreign_loop.close()
 
     assert not pool._teardown_tasks
 

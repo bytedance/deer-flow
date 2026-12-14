@@ -5,6 +5,12 @@
     "postgresql": {
       "type": "object",
       "properties": {
+        "external": {
+          "type": "object",
+          "properties": {
+            "rolloutRevision": { "type": "string" }
+          }
+        },
         "image": {
           "type": "object",
           "properties": {

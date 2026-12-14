@@ -444,31 +444,28 @@ class QQChannel(Channel):
         while len(self._replies) > MAX_CACHED_MESSAGES:
             self._replies.popitem(last=False)
         if code:
-            state = await self._connection_repo.consume_oauth_state(provider="qq", state=code)
-            reply_key, owner_user_id = "invalid_code", None
-            if state is not None:
-                group_name = str(data.get("group_name") or "").strip() if group else ""
-                upsert_kwargs: dict[str, Any] = {}
-                if group:
-                    upsert_kwargs["workspace_name"] = notification_group_display_name(state.get("metadata")) or group_name[:256] or None
-                await self._connection_repo.upsert_connection(
-                    owner_user_id=state["owner_user_id"],
-                    binding_attempt_id=state.get("attempt_id"),
-                    provider="qq",
-                    external_account_id=sender,
-                    workspace_id=workspace,
-                    metadata={"chat_type": "group", "group_openid": target} if group else {"chat_type": scope},
-                    status="connected",
-                    **upsert_kwargs,
-                )
-                reply_key, owner_user_id = "connected", state["owner_user_id"]
+            group_name = str(data.get("group_name") or "").strip() if group else ""
+            confirmation = await self._connection_repo.confirm_binding(
+                provider="qq",
+                state=code,
+                external_account_id=sender,
+                workspace_id=workspace,
+                platform_event_id=message_id,
+                workspace_name=group_name[:256] or None,
+                workspace_name_from_attempt=notification_group_display_name if group else None,
+                metadata={"chat_type": "group", "group_openid": target} if group else {"chat_type": scope},
+            )
+            if confirmation is None:
+                reply = await self._connect_reply_text("invalid_code")
+            else:
+                reply = await self._connect_reply_text("already_processed" if confirmation.replayed else "connected", owner_user_id=confirmation.owner_user_id)
             await self.send(
                 OutboundMessage(
                     channel_name="qq",
                     chat_id=chat_id,
                     thread_id="",
                     thread_ts=message_id,
-                    text=await self._connect_reply_text(reply_key, owner_user_id=owner_user_id),
+                    text=reply,
                 )
             )
             return

@@ -67,6 +67,7 @@ import {
   getRunDurationDisplaysByGroupIndex,
   type RunDurationDisplay,
 } from "@/core/messages/run-duration";
+import { getToolCalls } from "@/core/messages/tool-calls";
 import {
   buildTokenDebugSteps,
   type TokenDebugStep,
@@ -85,6 +86,7 @@ import {
   hasContent,
   hasPresentFiles,
   hasReasoning,
+  hasVisibleProcessingSteps,
   isAssistantMessageGroupStreaming,
   isHiddenFromUIMessage,
   type MessageGroup as ThreadMessageGroup,
@@ -121,6 +123,7 @@ import {
   ComputerViewProvider,
   useComputerHeldByYou,
 } from "../computer";
+import { BackgroundTaskReceiptCard } from "../coordination/background-task-receipt";
 import { CopyButton } from "../copy-button";
 import { useMaybeSidecar } from "../sidecar/context";
 import { SkillUsageMenu } from "../skill-usage/skill-usage-menu";
@@ -390,6 +393,7 @@ function MessageListContent({
   onRegenerateMessage,
   onEditAndRegenerateMessage,
   onSubmitHumanInput,
+  activeHumanInputRequestId,
   approvalRequests = [],
   approvalMetadataLoading = false,
   approvalMetadataError = false,
@@ -404,6 +408,7 @@ function MessageListContent({
   editLockedByGoal = false,
   canBranch = false,
   enableSidecarActions = true,
+  enableConversationQuotes = true,
   enableConversationOutline = false,
   sidecarSurface = false,
   initialScroll = "smooth",
@@ -428,6 +433,7 @@ function MessageListContent({
     messageId: string,
     replacementText: string,
   ) => boolean | Promise<boolean>;
+  activeHumanInputRequestId?: string;
   onSubmitHumanInput?: (
     request: HumanInputRequest,
     response: HumanInputResponse,
@@ -454,6 +460,7 @@ function MessageListContent({
   editLockedByGoal?: boolean;
   canBranch?: boolean;
   enableSidecarActions?: boolean;
+  enableConversationQuotes?: boolean;
   enableConversationOutline?: boolean;
   sidecarSurface?: boolean;
   initialScroll?: ConversationProps["initial"];
@@ -629,6 +636,7 @@ function MessageListContent({
   // human turn as the last group mid-run. Identity also excludes history
   // loads (prepend), thread switches and restoring a mid-run thread.
   const [pinGroupKey, setPinGroupKey] = useState<string | null>(null);
+  const [pinSpacerHeight, setPinSpacerHeight] = useState(0);
   const lastSeenThreadIdRef = useRef(threadId);
   const pinnedKeysRef = useRef<Set<string>>(new Set());
   // Captured during the first render, not inside the effect: React StrictMode
@@ -916,8 +924,9 @@ function MessageListContent({
       deriveHumanInputThreadState(
         messages,
         (message) => !isHiddenFromUIMessage(message),
+        activeHumanInputRequestId,
       ),
-    [messages],
+    [activeHumanInputRequestId, messages],
   );
 
   useEffect(() => {
@@ -1452,6 +1461,7 @@ function MessageListContent({
             groups={groupedMessages}
             isLoading={thread.isLoading}
             pinGroupKey={pinGroupKey}
+            onPinSpacerHeightChange={setPinSpacerHeight}
             onActiveGroupChange={
               conversationOutlineEnabled ? handleActiveGroupChange : undefined
             }
@@ -1654,6 +1664,10 @@ function MessageListContent({
                   const pending = pendingHumanInputRequestIds.has(
                     humanInputRequest.request_id,
                   );
+                  const canSubmit =
+                    onSubmitHumanInput &&
+                    humanInputState.latestOpenRequestId ===
+                      humanInputRequest.request_id;
                   return withRunDuration(
                     group,
                     groupIndex,
@@ -1667,15 +1681,13 @@ function MessageListContent({
                             thread.isLoading ||
                             pending ||
                             Boolean(answeredResponse) ||
-                            humanInputState.latestOpenRequestId !==
-                              humanInputRequest.request_id ||
-                            !onSubmitHumanInput
+                            !canSubmit
                           }
                           pending={pending}
                           request={humanInputRequest}
                           threadId={threadId}
                           onSubmit={
-                            onSubmitHumanInput
+                            canSubmit
                               ? (response) =>
                                   handleSubmitHumanInput(
                                     humanInputRequest,
@@ -1715,6 +1727,23 @@ function MessageListContent({
                   );
                 }
                 return withRunDuration(group, groupIndex, null);
+              } else if (group.type === "assistant:background-task") {
+                return withRunDuration(
+                  group,
+                  groupIndex,
+                  <div className="flex w-full flex-col gap-2">
+                    {group.receipts.map((receipt, index) => (
+                      <BackgroundTaskReceiptCard
+                        key={`${receipt.taskId}:${group.messages[index]?.id ?? index}`}
+                        receipt={receipt}
+                      />
+                    ))}
+                    {renderTokenUsage({
+                      messages: group.messages,
+                      turnUsageMessages,
+                    })}
+                  </div>,
+                );
               } else if (group.type === "assistant:scheduled-task") {
                 return withRunDuration(
                   group,
@@ -1777,7 +1806,7 @@ function MessageListContent({
                   if (message.type !== "ai") {
                     continue;
                   }
-                  for (const toolCall of message.tool_calls ?? []) {
+                  for (const toolCall of getToolCalls(message)) {
                     const task = toolCall.id
                       ? renderedSubtasks.tasks.get(toolCall.id)
                       : undefined;
@@ -1809,6 +1838,7 @@ function MessageListContent({
                         value={artifactPaths}
                       >
                         <MessageGroup
+                          sidecarSurface={sidecarSurface}
                           messages={[message]}
                           durationSeconds={
                             reasoningDurations.get(message)?.durationSeconds
@@ -1827,7 +1857,7 @@ function MessageListContent({
                   } else if (message.id) {
                     subagentDebugMessageIds.push(message.id);
                   }
-                  const taskIds = message.tool_calls?.flatMap((toolCall) =>
+                  const taskIds = getToolCalls(message).flatMap((toolCall) =>
                     toolCall.name === "task" && toolCall.id
                       ? [toolCall.id]
                       : [],
@@ -1871,12 +1901,25 @@ function MessageListContent({
                   inlineDurationRunIds,
                 );
               }
+              const awaitingApprovalForGroup =
+                approvalRequests.length > 0 && groupIndex === lastGroupIndex;
+              const hasTurnUsage =
+                tokenUsageInlineMode === "per_turn" &&
+                Boolean(turnUsageMessages?.length);
+              if (
+                !hasVisibleProcessingSteps(group.messages) &&
+                !awaitingApprovalForGroup &&
+                !hasTurnUsage
+              ) {
+                return withRunDuration(group, groupIndex, null);
+              }
               return withRunDuration(
                 group,
                 groupIndex,
                 <div className="w-full">
                   <MessageArtifactPathsContext.Provider value={artifactPaths}>
                     <MessageGroup
+                      sidecarSurface={sidecarSurface}
                       messages={group.messages}
                       durationSeconds={
                         reasoningDurations.values().next().value
@@ -1890,10 +1933,7 @@ function MessageListContent({
                       )}
                       showTokenDebugSummaries={showTokenDebugSummaries}
                       toolArtifacts={thread.values?.tool_artifacts}
-                      awaitingApproval={
-                        approvalRequests.length > 0 &&
-                        groupIndex === lastGroupIndex
-                      }
+                      awaitingApproval={awaitingApprovalForGroup}
                     />
                     {/* The takeover result stays in its processing group, so
                         its card renders after the group's steps. */}
@@ -1957,7 +1997,10 @@ function MessageListContent({
               <RunActivity startTime={turnStartTime} />
             </div>
           )}
-          <div style={{ height: `${paddingBottom}px` }} />
+          <div
+            aria-hidden="true"
+            style={{ height: `${paddingBottom + pinSpacerHeight}px` }}
+          />
         </ConversationContent>
         <MessageListScrollButton
           aria-label={t.common.scrollToBottom}
@@ -1986,17 +2029,19 @@ function MessageListContent({
           data-sidecar-selection-toolbar
           style={{ left: selectionToolbar.x, top: selectionToolbar.y }}
         >
-          <Button
-            className="h-8 rounded-full px-2.5 text-xs"
-            size="sm"
-            type="button"
-            variant="ghost"
-            onClick={handleAddSelectionToConversation}
-            onMouseDown={(event) => event.preventDefault()}
-          >
-            <MessageCircleIcon className="size-3.5" />
-            {t.sidecar.addToConversation}
-          </Button>
+          {enableConversationQuotes && (
+            <Button
+              className="h-8 rounded-full px-2.5 text-xs"
+              size="sm"
+              type="button"
+              variant="ghost"
+              onClick={handleAddSelectionToConversation}
+              onMouseDown={(event) => event.preventDefault()}
+            >
+              <MessageCircleIcon className="size-3.5" />
+              {t.sidecar.addToConversation}
+            </Button>
+          )}
           {!sidecarSurface && (
             <Button
               className="h-8 rounded-full px-2.5 text-xs"

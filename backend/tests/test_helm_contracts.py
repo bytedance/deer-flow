@@ -310,6 +310,68 @@ def test_external_postgres_url_ignores_bundled_password() -> None:
     assert secret["stringData"] == {"database-url": dsn}
 
 
+def test_gateway_rolls_when_chart_managed_external_postgres_url_changes(helm_claim_api) -> None:
+    objects, connection = helm_claim_api
+    key = "deerflow.tech/postgres-revision"
+    dsn = "postgresql://user:example@db-a:5432/app"
+
+    def render(url: str, *settings: str) -> tuple[dict, dict, str]:
+        docs = _render_chart("postgresql.enabled=false", f"postgresql.external.databaseUrl={url}", *settings, helm_args=(*connection, "--is-upgrade"))
+        secret = _by_kind(docs, "Secret", "-postgres")
+        template = _gateway_deployment(docs)["spec"]["template"]
+        ref = _secret_ref(_gateway(docs), "DATABASE_URL")
+        assert ref["name"] == secret["metadata"]["name"]
+        assert not ref.get("optional", False)
+        assert secret["stringData"]["database-url"] == url
+        assert secret["metadata"]["annotations"][key] == template["metadata"]["annotations"][key]
+        # The API stores stringData as base64-encoded entries in data.
+        data = secret.setdefault("data", {})
+        for name, value in secret.pop("stringData").items():
+            data[name] = base64.b64encode(value.encode()).decode()
+        assert base64.b64decode(data[ref["key"]]).decode() == url
+        return secret, template, ref["key"]
+
+    # helm template simulates release revision 1. Seed a distinct installed revision.
+    old_secret, old_template, _ = render(dsn, "postgresql.external.rolloutRevision=previous")
+    meta = old_secret["metadata"]
+    path = f"/api/v1/namespaces/{meta['namespace']}/secrets/{meta['name']}"
+    objects[path] = old_secret
+    _, unchanged, _ = render(dsn)
+    assert unchanged == old_template
+
+    replacements = []
+    for url in (dsn.replace("db-a", "db-b"), dsn.replace("example", "rotated")):
+        objects[path] = old_secret
+        secret, template, required_key = render(url)
+        assert required_key not in old_secret["data"], "a stale cached Secret must not satisfy a replacement Pod"
+        assert template["metadata"]["annotations"][key] == "helm-1"
+        assert "checksum/postgres-url" not in template["metadata"]["annotations"]
+        replacements.append(template)
+
+        objects[path] = secret
+        _, unchanged, _ = render(url)
+        assert unchanged == template
+
+    # Neither the host nor the password influences the public Pod template.
+    assert replacements[0] == replacements[1]
+
+
+def test_offline_external_postgres_rollout_revision() -> None:
+    def template(host: str, revision: str) -> dict:
+        docs = _render_chart("postgresql.enabled=false", f"postgresql.external.databaseUrl=postgresql://{host}/app", f"postgresql.external.rolloutRevision={revision}")
+        return _gateway_deployment(docs)["spec"]["template"]
+
+    assert template("db-a", "first") == template("db-b", "first")
+    assert template("db-b", "first") != template("db-b", "second")
+
+
+@pytest.mark.parametrize("setting", ["postgresql.external.existingSecret", "postgresql.existingSecret"])
+def test_gateway_ignores_external_postgres_url_with_user_secret(setting: str) -> None:
+    documents = _render_chart("postgresql.enabled=false", "postgresql.external.databaseUrl=postgresql://unused/app", f"{setting}=custom-pg")
+    annotations = _gateway_deployment(documents)["spec"]["template"]["metadata"]["annotations"]
+    assert "deerflow.tech/postgres-revision" not in annotations
+
+
 @pytest.mark.parametrize(
     ("settings", "expected"),
     [

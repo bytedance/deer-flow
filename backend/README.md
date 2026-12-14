@@ -555,7 +555,7 @@ the only execution path, which keeps operational mistakes off the table. See
 ### Testing
 
 ```bash
-# Default offline backend suite (six parallel shards matching CI; excludes live,
+# Default offline backend suite (eight parallel shards matching CI; excludes live,
 # blocking-I/O, bundled-extension and benchmark tests)
 make test
 

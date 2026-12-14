@@ -12,7 +12,6 @@ import errno
 import hashlib
 import logging
 import os
-import shutil
 import subprocess
 import sys
 import threading
@@ -21,6 +20,7 @@ import types
 
 import pytest
 from pydantic import ValidationError
+from support.remote_search import RemoteSearchContract, remote_search_env, requires_search_tools
 
 from deerflow.community.boxlite.box import BoxliteBox
 from deerflow.community.boxlite.provider import BoxliteProvider, _import_simplebox
@@ -269,6 +269,34 @@ def test_read_file_raises_on_non_utf8_bytes() -> None:
 
     with pytest.raises(UnicodeDecodeError):
         box.read_file("/mnt/user-data/workspace/gbk.csv")
+
+
+def test_str_replace_edits_a_file_that_starts_with_the_error_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    # read_file raises on a failed read, so text beginning with "Error:" is
+    # file content. The provider declares marks_read_failures, which tells
+    # str_replace to edit it instead of refusing the result as a failed read.
+    from deerflow.sandbox.tools import str_replace_tool
+
+    source = "Error: timeout\nretry after 30s\n"
+    written: list[str] = []
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+    monkeypatch.setattr(box, "read_file", lambda path: source)
+    monkeypatch.setattr(box, "write_file", lambda path, content, append=False: written.append(content))
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: box)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda runtime: False)
+    runtime = types.SimpleNamespace(state={"sandbox": {"sandbox_id": "box-id"}}, context={"thread_id": "t1"})
+
+    result = str_replace_tool.func(
+        runtime=runtime,
+        description="replace in a log",
+        path="/mnt/user-data/outputs/log.txt",
+        old_str="30s",
+        new_str="60s",
+    )
+
+    assert result == "OK"
+    assert written == ["Error: timeout\nretry after 60s\n"]
 
 
 def test_read_file_falls_back_to_cat_when_base64_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1939,27 +1967,10 @@ def test_list_dir_uses_find_H_to_dereference_start_point() -> None:
 
 # ── Remote grep/glob failure contract against a real POSIX sh (#5376) ─────────
 
-_RS_POSIX = pytest.mark.skipif(
-    os.name == "nt" or any(shutil.which(tool) is None for tool in ("sh", "head", "grep", "find")),
-    reason="POSIX sh, head, grep and find required",
-)
-
-
-def _rs_env(tmp_path, failing: str | None = None) -> dict[str, str]:
-    env = os.environ.copy()
-    if failing is not None:
-        bin_dir = tmp_path / "fake-bin"
-        bin_dir.mkdir()
-        fake = bin_dir / failing
-        fake.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
-        fake.chmod(0o755)
-        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
-    return env
-
 
 def _rs_box(tmp_path, monkeypatch, failing: str | None = None) -> BoxliteBox:
     box = BoxliteBox("box-id", box=_FakeBox(name="box-id"), run=_fake_run)
-    shell_env = _rs_env(tmp_path, failing)
+    shell_env = remote_search_env(tmp_path, failing)
 
     def sh(script: str, env=None, timeout=None):
         # ``sh -c`` (not ``-lc``) keeps a login profile from overriding the fake PATH.
@@ -1970,80 +1981,11 @@ def _rs_box(tmp_path, monkeypatch, failing: str | None = None) -> BoxliteBox:
     return box
 
 
-def _rs_search(box, op: str, root: str):
-    return box.grep(root, "needle") if op == "grep" else box.glob(root, "**/*.py")
+class TestRemoteSearch(RemoteSearchContract):
+    make_sandbox = staticmethod(_rs_box)
 
 
-@_RS_POSIX
-@pytest.mark.parametrize("op", ["grep", "glob"])
-def test_remote_search_missing_root_raises_file_not_found(tmp_path, monkeypatch, op) -> None:
-    with pytest.raises(FileNotFoundError):
-        _rs_search(_rs_box(tmp_path, monkeypatch), op, str(tmp_path / "missing"))
-
-
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "binary"), [("grep", "grep"), ("glob", "find")])
-def test_remote_search_missing_binary_raises_instead_of_no_matches(tmp_path, monkeypatch, op, binary) -> None:
-    with pytest.raises(OSError, match="exited with code 127"):
-        _rs_search(_rs_box(tmp_path, monkeypatch, failing=binary), op, str(tmp_path))
-
-
-@_RS_POSIX
-def test_remote_search_keeps_real_matches_and_genuine_no_match(tmp_path, monkeypatch) -> None:
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "app.py").write_text("def needle():\n", encoding="utf-8")
-    box = _rs_box(tmp_path, monkeypatch)
-
-    matches, _ = box.grep(str(tmp_path), "needle")
-    assert [(os.path.basename(m.path), m.line_number) for m in matches] == [("app.py", 1)]
-    assert box.grep(str(tmp_path), "zzz_nothing") == ([], False)
-    found, _ = box.glob(str(tmp_path), "**/*.py")
-    assert [os.path.basename(path) for path in found] == ["app.py"]
-    assert box.glob(str(tmp_path), "*.md") == ([], False)
-
-
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "entries", "truncated"), [("grep", 51, False), ("grep", 52, True), ("glob", 51, False), ("glob", 52, True)])
-def test_remote_search_reports_truncation_when_the_cap_hides_filtered_results(tmp_path, monkeypatch, op, entries, truncated) -> None:
-    # max_results=1 caps the raw stream at 51 lines, and every line falls outside
-    # the glob, so nothing survives the Python-side filter. Only the cap decides
-    # whether that empty result is complete; reporting it as such reads as "no
-    # matches" while an in-scope file may sit past the cap.
-    (tmp_path / "other").mkdir()
-    for index in range(entries):
-        (tmp_path / "other" / f"f{index}.js").write_text("needle\n", encoding="utf-8")
-    box = _rs_box(tmp_path, monkeypatch)
-
-    if op == "grep":
-        result = box.grep(str(tmp_path), "needle", glob="src/*.js", max_results=1)
-    else:
-        result = box.glob(str(tmp_path), "src/*.js", max_results=1)
-
-    assert result == ([], truncated)
-
-
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "entries", "truncated"), [("grep", 1, False), ("grep", 2, True), ("glob", 1, False), ("glob", 2, True)])
-def test_remote_search_exactly_full_is_not_truncated(tmp_path, monkeypatch, op, entries, truncated) -> None:
-    # max_results=1 over a tree holding one in-scope match is a complete result:
-    # the Python-side loop used to return on the max-th match without looking for
-    # one more, so an exhausted search over a one-match tree read as cut off. A
-    # second match keeps that report honest.
-    (tmp_path / "src").mkdir()
-    for index in range(entries):
-        (tmp_path / "src" / f"f{index}.js").write_text("needle\n", encoding="utf-8")
-    box = _rs_box(tmp_path, monkeypatch)
-
-    if op == "grep":
-        matches, reported = box.grep(str(tmp_path), "needle", glob="src/*.js", max_results=1)
-    else:
-        matches, reported = box.glob(str(tmp_path), "src/*.js", max_results=1)
-
-    assert len(matches) == 1
-    assert reported is truncated
-
-
-@_RS_POSIX
+@requires_search_tools
 def test_grep_glob_keeps_its_directory_prefix(tmp_path, monkeypatch) -> None:
     # grep has no portable --include, so the glob is applied in Python. Matching
     # only its basename broadened "src/*.js" to every *.js in the tree; the scope
@@ -2066,7 +2008,7 @@ def test_grep_glob_keeps_its_directory_prefix(tmp_path, monkeypatch) -> None:
         assert grep_scope(glob) == glob_scope(glob), glob
 
 
-@_RS_POSIX
+@requires_search_tools
 def test_grep_single_file_path_with_matching_glob(tmp_path, monkeypatch) -> None:
     target = tmp_path / "a.txt"
     target.write_text("needle here\n", encoding="utf-8")

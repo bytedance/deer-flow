@@ -589,15 +589,29 @@ class ChannelConnectionRepository:
                 "redirect_after": row.redirect_after,
             }
 
+    async def get_pending_binding_metadata(self, *, provider: str, state: str) -> dict[str, Any] | None:
+        """Read metadata for optional preparation before attempting confirmation."""
+        statement = select(ChannelOAuthStateRow.metadata_json).where(
+            ChannelOAuthStateRow.state_hash == self.hash_state(state),
+            ChannelOAuthStateRow.provider == provider,
+            ChannelOAuthStateRow.consumed_at.is_(None),
+            ChannelOAuthStateRow.expires_at >= datetime.now(UTC),
+        )
+        async with self.session_factory() as session:
+            row = (await session.execute(statement)).one_or_none()
+            return dict(row[0] or {}) if row is not None else None
+
     async def confirm_binding(
         self,
         *,
         provider: str,
         state: str,
         external_account_id: str,
-        workspace_id: str,
+        workspace_id: str | None,
         platform_event_id: str | None = None,
         external_account_name: str | None = None,
+        workspace_name: str | None = None,
+        workspace_name_from_attempt: Callable[[dict[str, Any]], str | None] | None = None,
         metadata: dict[str, Any] | None = None,
         now: datetime | None = None,
     ) -> BindingConfirmation | None:
@@ -605,11 +619,14 @@ class ChannelConnectionRepository:
 
         The code determines the owner. A replay of the same event can read
         the committed result during the code's lifetime without writing it again.
+        The optional name resolver reads the locked attempt's metadata and must
+        perform no I/O. Platform lookups belong before confirmation.
         """
-        if not state or not external_account_id or not workspace_id:
+        if not state or not external_account_id:
             return None
         state_hash = self.hash_state(state)
-        event_fingerprint = self.hash_state(json.dumps((external_account_id, workspace_id, platform_event_id))) if platform_event_id else None
+        workspace = self._normalize_optional_identity(workspace_id)
+        event_fingerprint = self.hash_state(json.dumps((external_account_id, workspace, platform_event_id))) if platform_event_id else None
 
         async def write(session: AsyncSession) -> BindingConfirmation | None:
             await session.execute(delete(ChannelOAuthStateRow).where(ChannelOAuthStateRow.expires_at < (now or datetime.now(UTC))))
@@ -627,6 +644,7 @@ class ChannelConnectionRepository:
                     return BindingConfirmation(attempt.owner_user_id, connection_id, replayed=True)
                 return None
 
+            attempt_workspace_name = workspace_name_from_attempt(attempt.metadata_json or {}) if workspace_name_from_attempt is not None else None
             row = await self._upsert_connection_row(
                 session,
                 owner_user_id=attempt.owner_user_id,
@@ -634,6 +652,7 @@ class ChannelConnectionRepository:
                 external_account_id=external_account_id,
                 external_account_name=external_account_name,
                 workspace_id=workspace_id,
+                workspace_name=attempt_workspace_name or workspace_name,
                 metadata=metadata,
                 attempt=attempt,
             )

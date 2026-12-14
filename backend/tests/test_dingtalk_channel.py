@@ -7,6 +7,8 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -19,6 +21,7 @@ from app.channels.commands import KNOWN_CHANNEL_COMMANDS
 from app.channels.dingtalk import (
     _CONVERSATION_TYPE_GROUP,
     _CONVERSATION_TYPE_P2P,
+    DINGTALK_API_BASE,
     DingTalkChannel,
     _adapt_markdown_for_dingtalk,
     _convert_markdown_table,
@@ -3528,6 +3531,11 @@ class TestSendFileDeliveryVerification:
         result, _ = self._run_send({}, status=500)
         assert result is False
 
+    def test_null_failure_lists_return_true(self):
+        """``null`` recipient lists mean nobody was rejected, not a malformed body."""
+        result, _ = self._run_send({"processQueryKey": "key_001", "invalidStaffIdList": None, "flowControlledStaffIdList": None})
+        assert result is True
+
     # -- non-list failure list types (defensive) -----------------------
 
     def test_non_list_invalid_list_returns_false(self):
@@ -3575,3 +3583,160 @@ class TestSendFileDeliveryVerification:
         _, captured = self._run_send({"processQueryKey": "key_001"}, staff_id="ignored", group=True)
         assert "openConversationId" in captured[0]
         assert "userIds" not in captured[0]
+
+
+class TestTextReplyDeliveryVerification:
+    """Markdown replies must not count a rejected send as delivered.
+
+    Same HTTP 200 contract as ``TestSendFileDeliveryVerification``: DingTalk
+    reports an invalid or flow-controlled recipient, or an app-level error,
+    in the body. ``send()`` has to raise so the shared retry policy runs.
+    """
+
+    _STAFF_ID = "user_001"
+
+    def _make_channel(self) -> DingTalkChannel:
+        channel = DingTalkChannel(MessageBus(), config={})
+        channel._client_id = "robot_001"
+        channel._get_access_token = AsyncMock(return_value="token_001")
+        channel._outbound_retry_delay = lambda attempt, exc: 0
+        return channel
+
+    @staticmethod
+    @contextmanager
+    def _mock_transport(payload) -> Iterator[list[httpx.Request]]:
+        """Serve every request with *payload* through the real ``httpx.AsyncClient``.
+
+        Only the transport is replaced, so the requests the channel builds go
+        through httpx's own encoding and can be inspected afterwards.
+        """
+        from unittest.mock import patch
+
+        requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json=payload)
+
+        real_async_client = httpx.AsyncClient
+
+        def client_over_mock_transport(**kwargs) -> httpx.AsyncClient:
+            # A proxy from the environment would route around the mock transport.
+            return real_async_client(**{**kwargs, "transport": httpx.MockTransport(respond), "trust_env": False})
+
+        with patch("app.channels.dingtalk.httpx.AsyncClient", side_effect=client_over_mock_transport):
+            yield requests
+
+    def _run_send(self, payload, *, group: bool = False, max_retries: int = 2) -> tuple[Exception | None, list[httpx.Request]]:
+        channel = self._make_channel()
+        msg = OutboundMessage(
+            channel_name="dingtalk",
+            chat_id="conv_001" if group else self._STAFF_ID,
+            thread_id="thread_001",
+            text="the final answer",
+            metadata={"conversation_type": _CONVERSATION_TYPE_GROUP if group else _CONVERSATION_TYPE_P2P},
+        )
+        error: Exception | None = None
+        with self._mock_transport(payload) as requests:
+            try:
+                _run(channel.send(msg, _max_retries=max_retries))
+            except Exception as exc:
+                error = exc
+        return error, requests
+
+    @pytest.mark.parametrize(
+        ("group", "path", "recipient"),
+        [
+            pytest.param(False, "/v1.0/robot/oToMessages/batchSend", {"userIds": [_STAFF_ID]}, id="p2p"),
+            pytest.param(True, "/v1.0/robot/groupMessages/send", {"openConversationId": "conv_001"}, id="group"),
+        ],
+    )
+    def test_reply_request_reaches_the_robot_api(self, group, path, recipient):
+        error, requests = self._run_send({"processQueryKey": "key_001"}, group=group)
+
+        assert error is None
+        [request] = requests
+        assert (request.method, str(request.url)) == ("POST", f"{DINGTALK_API_BASE}{path}")
+        assert request.headers["x-acs-dingtalk-access-token"] == "token_001"
+        body = json.loads(request.content)
+        assert json.loads(body.pop("msgParam")) == {"title": "DeerFlow", "text": "the final answer"}
+        assert body == {"msgKey": "sampleMarkdown", "robotCode": "robot_001", **recipient}
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param({"processQueryKey": "key_001", "flowControlledStaffIdList": [_STAFF_ID]}, id="flow-controlled"),
+            pytest.param({"processQueryKey": "key_001", "invalidStaffIdList": [_STAFF_ID]}, id="invalid-recipient"),
+            pytest.param({"processQueryKey": "key_001", "invalidStaffIdList": _STAFF_ID}, id="malformed-list"),
+            pytest.param({"code": "Forbidden.AccessDenied", "message": "denied"}, id="no-process-key"),
+        ],
+    )
+    def test_rejected_p2p_reply_raises_and_is_retried(self, payload):
+        error, captured = self._run_send(payload)
+        assert isinstance(error, RuntimeError)
+        assert len(captured) == 2
+
+    def test_group_reply_without_process_key_raises(self):
+        error, captured = self._run_send({"code": "Forbidden.AccessDenied"}, group=True)
+        assert isinstance(error, RuntimeError)
+        assert len(captured) == 2
+
+    @pytest.mark.parametrize(
+        ("payload", "group"),
+        [
+            pytest.param({"processQueryKey": "key_001"}, False, id="p2p"),
+            pytest.param({"processQueryKey": "key_001", "flowControlledStaffIdList": ["other_user"]}, False, id="p2p-other-user-listed"),
+            pytest.param({"processQueryKey": "key_001", "invalidStaffIdList": None, "flowControlledStaffIdList": None}, False, id="p2p-null-lists"),
+            pytest.param({"processQueryKey": "key_001"}, True, id="group"),
+        ],
+    )
+    def test_accepted_reply_is_sent_once(self, payload, group):
+        error, captured = self._run_send(payload, group=group)
+        assert error is None
+        assert len(captured) == 1
+
+    def test_rejection_keeps_the_response_body_out_of_logs_and_errors(self, caplog):
+        with caplog.at_level(logging.DEBUG, logger="app.channels"):
+            error, _ = self._run_send({"code": "Forbidden.AccessDenied", "message": "secret-detail"})
+        assert error is not None
+        assert "secret-detail" not in str(error)
+        assert any("not delivered" in record.getMessage() for record in caplog.records)
+        assert "secret-detail" not in caplog.text
+
+    def test_card_fallback_raises_on_rejected_reply(self):
+        channel = self._make_channel()
+        with self._mock_transport({"processQueryKey": "key_001", "flowControlledStaffIdList": [self._STAFF_ID]}) as requests:
+            with pytest.raises(RuntimeError, match="flowControlledStaffIdList"):
+                _run(channel._send_markdown_fallback("robot_001", _CONVERSATION_TYPE_P2P, self._STAFF_ID, "", "the final answer"))
+        assert len(requests) == 1
+
+    @pytest.mark.parametrize(
+        ("group", "payload", "reason"),
+        [
+            pytest.param(False, {"processQueryKey": "key_001", "invalidStaffIdList": [_STAFF_ID]}, "invalidStaffIdList", id="p2p-invalid-recipient"),
+            pytest.param(False, {"code": "Forbidden.AccessDenied"}, "processQueryKey", id="p2p-no-process-key"),
+            pytest.param(True, {"code": "Forbidden.AccessDenied"}, "processQueryKey", id="group-no-process-key"),
+        ],
+    )
+    def test_rejected_text_reply_raises(self, group, payload, reason):
+        """The ``sampleText`` senders behind ``/connect`` notices and the running reply check the body too."""
+        channel = self._make_channel()
+        with self._mock_transport(payload) as requests:
+            with pytest.raises(RuntimeError, match=f"text not delivered: .*{reason}"):
+                if group:
+                    _run(channel._send_text_message_to_group("robot_001", "conv_001", "Connected."))
+                else:
+                    _run(channel._send_text_message_to_user("robot_001", self._STAFF_ID, "Connected."))
+        [request] = requests
+        assert json.loads(request.content)["msgKey"] == "sampleText"
+
+    @pytest.mark.parametrize("group", [False, True], ids=["p2p", "group"])
+    def test_accepted_text_reply_does_not_raise(self, group):
+        channel = self._make_channel()
+        with self._mock_transport({"processQueryKey": "key_001"}) as requests:
+            if group:
+                _run(channel._send_text_message_to_group("robot_001", "conv_001", "Connected."))
+            else:
+                _run(channel._send_text_message_to_user("robot_001", self._STAFF_ID, "Connected."))
+        [request] = requests
+        assert json.loads(json.loads(request.content)["msgParam"]) == {"content": "Connected."}

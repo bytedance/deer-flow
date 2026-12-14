@@ -101,6 +101,17 @@ def _validate_aes_128_key(key: bytes) -> None:
         raise ValueError("AES-128-ECB requires a 16-byte key")
 
 
+def _ack_code_for_log(code: Any) -> str:
+    """The value of an iLink acknowledgement code, safe to log.
+
+    A malformed code is provider-controlled text and can echo a context
+    credential, so only its type is reported.
+    """
+    if code is None or type(code) in (int, float):
+        return repr(code)
+    return f"<{type(code).__name__}>"
+
+
 def _encrypt_aes_128_ecb(content: bytes, key: bytes) -> bytes:
     _validate_aes_128_key(key)
     padder = padding.PKCS7(128).padder()
@@ -510,7 +521,9 @@ class WechatChannel(Channel):
         payload = self._text_message_payload(chat_id=chat_id, context_token=context_token, text=text, client_id_prefix=client_id_prefix)
 
         async def send_message() -> None:
-            data = await self._request_json("/ilink/bot/sendmessage", payload)
+            # A 200 body that is not a JSON object (null, [], text) must not be
+            # coerced to {} and read as an omitted-success ACK.
+            data = await self._request_json("/ilink/bot/sendmessage", payload, require_object=True)
             self._ensure_success(data, "sendmessage")
 
         await self._send_with_retry(
@@ -626,7 +639,7 @@ class WechatChannel(Channel):
                 },
                 "base_info": self._base_info(),
             }
-            response = await self._request_json("/ilink/bot/sendmessage", send_payload)
+            response = await self._request_json("/ilink/bot/sendmessage", send_payload, require_object=True)
             self._ensure_success(response, "sendmessage")
             return True
         except Exception:
@@ -720,7 +733,7 @@ class WechatChannel(Channel):
                 },
                 "base_info": self._base_info(),
             }
-            response = await self._request_json("/ilink/bot/sendmessage", send_payload)
+            response = await self._request_json("/ilink/bot/sendmessage", send_payload, require_object=True)
             self._ensure_success(response, "sendmessage")
             return True
         except Exception:
@@ -812,6 +825,7 @@ class WechatChannel(Channel):
 
         text = self._extract_text(raw_message)
         context_token = str(raw_message.get("context_token") or "").strip()
+        message_id = str(raw_message.get("message_id") or raw_message.get("msg_id") or "").strip()
 
         # Handle the connect code before applying allowed_users so a browser-initiated
         # bind can bootstrap an external identity that is not yet whitelisted.
@@ -823,6 +837,7 @@ class WechatChannel(Channel):
             handled = await self._bind_connection_from_connect_code(
                 chat_id=chat_id,
                 context_token=context_token,
+                message_id=message_id,
                 code=connect_code,
             )
             if handled:
@@ -854,7 +869,7 @@ class WechatChannel(Channel):
                 metadata={
                     "context_token": context_token,
                     "ilink_user_id": chat_id,
-                    "message_id": str(raw_message.get("message_id") or raw_message.get("msg_id") or "").strip(),
+                    "message_id": message_id,
                     "ref_msg": self._extract_ref_message(raw_message),
                     "raw_message": raw_message,
                 },
@@ -878,29 +893,28 @@ class WechatChannel(Channel):
             workspace_id=inbound.chat_id,
         )
 
-    async def _bind_connection_from_connect_code(self, *, chat_id: str, context_token: str, code: str) -> bool:
+    async def _bind_connection_from_connect_code(self, *, chat_id: str, context_token: str, message_id: str, code: str) -> bool:
         if self._connection_repo is None or not code:
             return False
 
-        state = await self._connection_repo.consume_oauth_state(provider="wechat", state=code)
-        if state is None:
-            await self._send_connection_reply(chat_id, context_token, await self._connect_reply_text("invalid_code"))
-            return True
-
         if not chat_id:
-            await self._send_connection_reply(chat_id, context_token, await self._connect_reply_text("incomplete", owner_user_id=state["owner_user_id"]))
+            await self._send_connection_reply(chat_id, context_token, await self._connect_reply_text("incomplete"))
             return True
 
-        connection = await self._connection_repo.upsert_connection(
-            owner_user_id=state["owner_user_id"],
-            binding_attempt_id=state.get("attempt_id"),
+        confirmation = await self._connection_repo.confirm_binding(
             provider="wechat",
+            state=code,
             external_account_id=chat_id,
             workspace_id=chat_id,
-            status="connected",
+            platform_event_id=message_id or None,
         )
-        await self._remember_notification_context(connection_id=connection["id"], owner_user_id=state["owner_user_id"], chat_id=chat_id, context_token=context_token)
-        await self._send_connection_reply(chat_id, context_token, await self._connect_reply_text("connected", owner_user_id=state["owner_user_id"]))
+        if confirmation is None:
+            text = await self._connect_reply_text("invalid_code")
+        else:
+            if not confirmation.replayed:
+                await self._remember_notification_context(connection_id=confirmation.connection_id, owner_user_id=confirmation.owner_user_id, chat_id=chat_id, context_token=context_token)
+            text = await self._connect_reply_text("already_processed" if confirmation.replayed else "connected", owner_user_id=confirmation.owner_user_id)
+        await self._send_connection_reply(chat_id, context_token, text)
         return True
 
     async def _send_connection_reply(self, chat_id: str, context_token: str, text: str) -> None:
@@ -1703,12 +1717,18 @@ class WechatChannel(Channel):
         return _safe_media_filename(default_prefix, ".bin", message_id=message_id, index=index)
 
     def _ensure_success(self, data: dict[str, Any], operation: str) -> None:
-        ret = data.get("ret", 0)
-        if ret in (0, None):
-            return
+        ret = data.get("ret")
         errcode = data.get("errcode")
-        errmsg = data.get("errmsg") or data.get("msg") or "unknown error"
-        raise RuntimeError(f"iLink {operation} failed: ret={ret} errcode={errcode} errmsg={errmsg}")
+        # iLink permits omitted success codes, but a present code must be a
+        # numeric zero. The notification path checks the same response from the
+        # same endpoint this way; a nonzero or malformed errcode is a rejection,
+        # not an ACK, even when ret is 0.
+        if not any(code is not None and (type(code) not in (int, float) or code != 0) for code in (ret, errcode)):
+            return
+        # The provider's free-form errmsg can echo context credentials, and the
+        # retry helper logs this exception at warning/error level. Report only
+        # the codes, and a malformed code by type, as the notification path does.
+        raise RuntimeError(f"iLink {operation} was not acknowledged (ret={_ack_code_for_log(ret)} errcode={_ack_code_for_log(errcode)})")
 
     def _load_state(self) -> None:
         self._load_auth_state()
