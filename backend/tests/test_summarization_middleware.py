@@ -1386,6 +1386,41 @@ def test_compaction_keeps_completed_pairs_before_an_interrupted_reused_turn() ->
     assert prompt.index("gamma") < prompt.index(note)
 
 
+def test_compaction_keeps_late_outputs_with_distinct_owners() -> None:
+    """Two late outputs must not both claim the latest reused turn.
+
+    Three turns reuse ``call_0`` and only the last two results are stored, after
+    the third declaration. The latest-compatible fallback assigned both results
+    to that final declaration, so the second output was dropped from the summary
+    source. Each result now claims a distinct earlier declaration in storage
+    order, and the first turn reads as the interrupted one.
+    """
+    middleware = _middleware(trigger=("messages", 8), keep=("messages", 2))
+    messages = [
+        HumanMessage(content="first request", id="first"),
+        AIMessage(content="reading a", id="plan-a", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "alpha"}}]),
+        HumanMessage(content="second request", id="second"),
+        AIMessage(content="reading b", id="plan-b", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "beta"}}]),
+        HumanMessage(content="third request", id="third"),
+        AIMessage(content="reading c", id="plan-c", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "gamma"}}]),
+        ToolMessage(content="OUT_LATE_A", tool_call_id="call_0", name="read_file", id="result-a"),
+        ToolMessage(content="OUT_LATE_B", tool_call_id="call_0", name="read_file", id="result-b"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    note = "[Tool call was interrupted and did not return a result.]"
+    assert prompt.count("OUT_LATE_A") == 1
+    assert prompt.count("OUT_LATE_B") == 1
+    assert prompt.count(note) == 1
+    assert prompt.index("alpha") < prompt.index(note) < prompt.index("second request")
+    assert prompt.index("beta") < prompt.index("OUT_LATE_B") < prompt.index("third request")
+    assert prompt.index("gamma") < prompt.index("OUT_LATE_A")
+
+
 def test_compaction_omits_invalid_arguments_from_the_summary() -> None:
     """The summary must not recover malformed arguments from the parser error.
 

@@ -553,8 +553,18 @@ def _assign_result_owners(
 
     for position in pending:
         result_index, result = results[position]
-        eligible = [declaration for declaration in remaining_declarations if declaration[0] < result_index]
-        owners[position] = _latest_compatible_issuer(eligible, result.name)
+        eligible = [(declaration_position, declaration) for declaration_position, declaration in enumerate(declarations) if declaration_position not in claimed and declaration[0] < result_index]
+        owner = _latest_compatible_issuer([declaration for _, declaration in eligible], result.name)
+        if owner is None:
+            continue
+        claimed_position = next(
+            (declaration_position for declaration_position, declaration in reversed(eligible) if declaration[0] == owner),
+            None,
+        )
+        if claimed_position is None:
+            continue
+        claimed.add(claimed_position)
+        owners[position] = owner
     return owners
 
 
