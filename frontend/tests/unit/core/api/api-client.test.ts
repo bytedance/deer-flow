@@ -7,6 +7,7 @@ import {
   isInactiveRunStreamError,
   isRunNotCancellableError,
   StreamReplayGapError,
+  RunStreamEnded,
   RunStreamUnavailable,
 } from "@/core/api/api-client";
 import { getMessageGroups } from "@/core/messages/utils";
@@ -208,7 +209,13 @@ test.each([0, 1, 4, 5])(
       { id: "1-0", event: "custom", data: { phase: "started" } },
       ...(recoveryFailures === 5
         ? []
-        : [{ id: "2-0", event: "end", data: null }]),
+        : [
+            {
+              event: "custom",
+              data: new RunStreamEnded("thread-reconnect", "run-reconnect"),
+            },
+            { id: "2-0", event: "end", data: null },
+          ]),
     ]);
     expect(requests).toEqual([
       {
@@ -256,7 +263,13 @@ test("keeps retries for reads and explicit stream joins", async () => {
     received.push(entry);
   }
 
-  expect(received).toEqual([{ event: "end", data: null }]);
+  expect(received).toEqual([
+    {
+      event: "custom",
+      data: new RunStreamEnded("thread-read-retry", "run-read-retry"),
+    },
+    { event: "end", data: null },
+  ]);
   expect([...attempts.entries()]).toEqual([
     ["/mock/api/threads/thread-read-retry/runs/run-read-retry", 2],
     ["/mock/api/threads/thread-read-retry/runs/run-read-retry/stream", 2],
@@ -420,6 +433,10 @@ test("short-circuits reconnect to a terminal run", async () => {
   rs.stubGlobal("fetch", fetchFn);
 
   const gen = getAPIClient(true).runs.joinStream("thread-1", "run-1");
+  await expect(gen.next()).resolves.toMatchObject({
+    done: false,
+    value: { event: "custom", data: new RunStreamEnded("thread-1", "run-1") },
+  });
   await expect(gen.next()).resolves.toMatchObject({ done: true });
 
   // Preflight only — no stream/join request beyond the GET.
@@ -615,7 +632,13 @@ test("continues reconnect when durable state hydration fails", async () => {
     entries.push(entry);
   }
 
-  expect(entries).toEqual([{ event: "end", data: null }]);
+  expect(entries).toEqual([
+    {
+      event: "custom",
+      data: new RunStreamEnded("thread-no-state", "run-no-state"),
+    },
+    { event: "end", data: null },
+  ]);
   expect(fetchFn).toHaveBeenCalledTimes(3);
 });
 
@@ -913,6 +936,7 @@ test("recovers a join stream gap from durable state and resumes after the retain
         ],
       },
     },
+    { event: "custom", data: new RunStreamEnded("thread-1", "run-1") },
     { event: "end", data: null },
   ]);
   expect(new Headers(recoveryRequests[1]?.headers).get("Last-Event-ID")).toBe(
@@ -1006,6 +1030,10 @@ test.each([
     await expect(snapshot).resolves.toEqual({
       done: false,
       value: { event: "values", data: { messages: [] } },
+    });
+    await expect(stream.next()).resolves.toEqual({
+      done: false,
+      value: { event: "custom", data: new RunStreamEnded(threadId, runId) },
     });
     await expect(stream.next()).resolves.toEqual({
       done: false,
@@ -1106,6 +1134,7 @@ test("recovers a gap emitted by the initial run stream", async () => {
         ],
       },
     },
+    { event: "custom", data: new RunStreamEnded("thread-2", "run-2") },
     { event: "end", data: null },
   ]);
   expect(recoveryHeaders[0]?.get("Last-Event-ID")).toBe("5-0");
@@ -1170,6 +1199,10 @@ test("recovers from stream replay gap with null retained bounds", async () => {
     {
       event: "values",
       data: { messages: [{ type: "ai", content: "checkpoint" }] },
+    },
+    {
+      event: "custom",
+      data: new RunStreamEnded("thread-null", "run-null-bounds"),
     },
     { event: "end", data: null },
   ]);
@@ -1404,6 +1437,10 @@ test("short-circuits reconnect to an interrupted (user-cancelled) run", async ()
   rs.stubGlobal("fetch", fetchFn);
 
   const gen = getAPIClient(true).runs.joinStream("thread-1", "run-1");
+  await expect(gen.next()).resolves.toMatchObject({
+    done: false,
+    value: { event: "custom", data: new RunStreamEnded("thread-1", "run-1") },
+  });
   await expect(gen.next()).resolves.toMatchObject({ done: true });
 
   expect(fetchFn).toHaveBeenCalledTimes(1);

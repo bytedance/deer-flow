@@ -126,6 +126,52 @@ afterEach(() => {
   rs.restoreAllMocks();
 });
 
+test.each(["terminal preflight", "end frame"])(
+  "settles on %s even without a history head or runs list",
+  async (reason) => {
+    const original = fetch;
+    rs.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (path.endsWith("/runs/run-active"))
+          return Response.json({
+            ...ACTIVE_RUN,
+            status: reason === "terminal preflight" ? "success" : "running",
+          });
+        if (path.includes("/runs/run-active/stream"))
+          return new Response("event: end\ndata: null\n\n", {
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        return original(input, init);
+      },
+    );
+    const runs = getAPIClient(true).runs;
+    clientMockState.joinStream.mockImplementation(runs.joinStream.bind(runs));
+    clientMockState.listRuns.mockResolvedValue([]);
+    window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
+    const { result, unmount } = renderThread();
+    try {
+      await flushFrames();
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(5000);
+      });
+      expect(clientMockState.joinStream).toHaveBeenCalledTimes(1);
+      expect(result.current.tokenUsageRun).toEqual({
+        active: false,
+        settledRunId: "run-active",
+      });
+    } finally {
+      unmount();
+    }
+  },
+);
+
 test.each(["remote worker", "early EOF"])(
   "observes a running run after %s with existing history",
   async (reason) => {
@@ -133,7 +179,12 @@ test.each(["remote worker", "early EOF"])(
     rs.stubGlobal(
       "fetch",
       async (input: RequestInfo | URL, init?: RequestInit) => {
-        const path = String(input);
+        const path =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
         if (path.endsWith("/runs/run-active")) return Response.json(ACTIVE_RUN);
         if (path.includes("/runs/run-active/stream")) {
           return reason === "remote worker"

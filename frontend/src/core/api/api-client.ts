@@ -447,6 +447,13 @@ async function* recoverStreamReplayGaps({
 // finish when history is nonempty. A remote worker's 409 or a truncated
 // stream says nothing about run completion. Only this adapter can create
 // an instance, so a wire-level custom event cannot impersonate the signal.
+export class RunStreamEnded {
+  constructor(
+    readonly thread_id: string,
+    readonly run_id: string,
+  ) {}
+}
+
 export class RunStreamUnavailable {
   constructor(
     readonly thread_id: string,
@@ -466,7 +473,14 @@ async function* handleInactiveRunStream({
   let ended = false;
   try {
     for await (const entry of stream) {
-      if (entry.event === "end" || entry.event === "error") ended = true;
+      if (entry.event === "error") ended = true;
+      if (entry.event === "end" && !ended) {
+        ended = true;
+        const runId = expectedRunId();
+        if (threadId && runId) {
+          yield { event: "custom", data: new RunStreamEnded(threadId, runId) };
+        }
+      }
       yield entry;
     }
     if (ended) return;
@@ -590,6 +604,8 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
       : undefined;
     if (reconnectRun && TERMINAL_RUN_STATUSES.has(reconnectRun.status)) {
       clearReconnectRun(threadId, runId);
+      if (threadId)
+        yield { event: "custom", data: new RunStreamEnded(threadId, runId) };
       return;
     }
     if (threadId && reconnectRun) {

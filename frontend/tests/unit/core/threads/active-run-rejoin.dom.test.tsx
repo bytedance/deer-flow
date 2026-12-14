@@ -8,6 +8,7 @@ import {
 import { act, renderHook } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 
+import { RunStreamUnavailable } from "@/core/api/api-client";
 import { AuthQueryScopeContext } from "@/core/auth/query-scope";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
@@ -15,6 +16,7 @@ import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
 import { useThreadStream, useThreadTokenUsage } from "@/core/threads/hooks";
 
 type StreamOptions = {
+  onCustomEvent?: (event: unknown) => void;
   onCreated?: (meta: { thread_id: string; run_id: string }) => void;
   onError?: (
     error: unknown,
@@ -928,6 +930,10 @@ test("lagging Run Inputs cannot replace the submitted run reported by the list",
   await advance(100);
   expect(result.current.activeRunId).toBe("run-active");
   expect(streamMockState.joinStream).not.toHaveBeenCalledWith("old");
+  expect(result.current.canSendInput).toBe(false);
+  await expect(
+    result.current.sendInput("do not steer old", "steer"),
+  ).rejects.toThrow(enUS.inputBox.runInputUnavailable);
   unmount();
 });
 
@@ -1257,6 +1263,40 @@ test("aborts an initial idle read and discards pending rechecks on a new run, na
   client.clear();
 });
 
+test("stale inputs do not supersede an unavailable native reconnect", async () => {
+  window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
+  streamMockState.isLoading = true;
+  apiMockState.listRuns.mockResolvedValue([]);
+  apiMockState.inputsActiveRunId = "old";
+  const { result, rerender, unmount } = renderThread("thread-1", "account");
+  await advance(100);
+  act(() => {
+    window.sessionStorage.removeItem("lg:stream:thread-1");
+    streamMockState.options?.onCustomEvent?.(
+      new RunStreamUnavailable("thread-1", "run-active"),
+    );
+    streamMockState.isLoading = false;
+  });
+  rerender({ activeThreadId: "thread-1" });
+  await advance(100);
+  expect(result.current.canSendInput).toBe(false);
+  expect(streamMockState.joinStream).not.toHaveBeenCalled();
+  apiMockState.listRuns.mockResolvedValue([
+    ACTIVE_RUN,
+    { ...ACTIVE_RUN, run_id: "old", status: "success" },
+  ]);
+  await advance(2001);
+  expect(result.current.activeRunId).toBe("run-active");
+  expect(result.current.tokenUsageRun.active).toBe(true);
+  apiMockState.listRuns.mockResolvedValue([
+    { ...ACTIVE_RUN, status: "success" },
+  ]);
+  await advance(2001);
+  expect(result.current.tokenUsageRun.settledRunId).toBe("run-active");
+  expect(streamMockState.joinStream).not.toHaveBeenCalled();
+  unmount();
+});
+
 test("settles a native reconnect when status precedes SDK history and inputs lag", async () => {
   window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
   streamMockState.isLoading = true;
@@ -1274,6 +1314,13 @@ test("settles a native reconnect when status precedes SDK history and inputs lag
     queryClient.setQueryData(["thread", "thread-1"], ended);
   });
   await advance(1);
+  // SDK history may take longer than the final usage recheck.
+  expect(result.current.tokenUsageRun).toEqual({
+    active: false,
+    settledRunId: "run-active",
+  });
+  await advance(3500);
+  expect(result.current.tokenUsageRun.active).toBe(false);
   act(() => {
     window.sessionStorage.removeItem("lg:stream:thread-1");
     streamMockState.options?.onFinish?.(
