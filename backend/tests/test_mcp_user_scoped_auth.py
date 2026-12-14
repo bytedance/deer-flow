@@ -15,6 +15,7 @@ from deerflow.config.extensions_config import (
     McpServerConfig,
     McpUserScopedAuthConfig,
 )
+from deerflow.mcp import credential_store
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors
 from deerflow.mcp.lifecycle import _stdio_fingerprints
 from deerflow.mcp.session_pool import MCPSessionPool, normalized_connection_fingerprint
@@ -566,6 +567,56 @@ def test_stdio_discovery_skips_only_servers_without_the_callers_credential():
     assert prepared.server_names == ("shared",)
     assert set(prepared.connections) == {"shared"}
     assert prepared.connections["shared"]["env"]["SERVICE_TOKEN"] == "alice-secret"
+
+
+@pytest.mark.asyncio
+async def test_credential_store_outage_skips_only_affected_stdio_server(monkeypatch):
+    from deerflow.mcp import tools as mcp_tools
+
+    config = ExtensionsConfig(
+        mcp_servers={
+            "unavailable": McpServerConfig(
+                type="stdio",
+                command="python",
+                user_auth=McpUserScopedAuthConfig(credential_source="database", env_var="UNAVAILABLE_TOKEN"),
+            ),
+            "healthy": McpServerConfig(
+                type="stdio",
+                command="python",
+                user_auth=McpUserScopedAuthConfig(env_var="HEALTHY_TOKEN", users={"alice": "healthy-secret"}),
+            ),
+        },
+        skills={},
+    )
+
+    class BrokenStore:
+        def load(self, user_id, server_name):
+            assert (user_id, server_name) == ("alice", "unavailable")
+            raise credential_store.McpCredentialStoreUnavailable("database offline")
+
+    monkeypatch.setattr("deerflow.mcp.user_scoped_auth.get_mcp_user_credential_store", lambda: BrokenStore())
+    prepared = _prepare_server_discovery(
+        config,
+        server_names=None,
+        personal_user_id=None,
+        stdio_user_id="alice",
+        session_pool=MCPSessionPool(),
+    )
+    assert prepared is not None
+    assert prepared.server_names == ("healthy",)
+    assert set(prepared.connections) == {"healthy"}
+
+    discovered = {}
+
+    async def record_discovery(_config, *, server_names, **_kwargs):
+        discovered["server_names"] = server_names
+        return {"healthy": mcp_tools.ServerDiscoveryResult(tools=())}
+
+    monkeypatch.setattr(mcp_tools, "get_mcp_tools_by_server", record_discovery)
+    status = {"complete": True}
+    assert await mcp_tools.get_user_scoped_stdio_mcp_tools(config, "alice", discovery_status=status) == []
+    assert discovered["server_names"] == ["healthy"]
+    assert status["complete"] is False
 
 
 def test_stdio_user_auth_requires_explicit_environment_opt_in_and_fail_closed_policy():

@@ -48,10 +48,7 @@ _CREDENTIAL_GENERATIONS: dict[tuple[str, str, str], tuple[str | None, int]] = {}
 def resolve_user_credential(server_name: str, user_id: str, auth: McpUserScopedAuthConfig) -> McpUserCredential | None:
     """Resolve one credential. SQL and key loading require a worker thread."""
     if auth.credential_source == "database":
-        try:
-            return get_mcp_user_credential_store().load(user_id, server_name)
-        except McpCredentialStoreUnavailable:
-            raise ToolException("MCP credential storage is unavailable. Try again later.") from None
+        return get_mcp_user_credential_store().load(user_id, server_name)
     value = auth.users.get(user_id, "")
     return McpUserCredential(value, "") if value else None
 
@@ -127,7 +124,10 @@ async def resolve_stdio_user_connection(
     auth = server.user_auth if server is not None else None
     if server is None or not server.enabled or server.type != "stdio" or auth is None or not auth.enabled or auth.env_var != env_var:
         raise ToolException("This MCP server credential configuration changed; start a new run")
-    resolved = await asyncio.to_thread(resolve_user_credential, server_name, user_id, auth)
+    try:
+        resolved = await asyncio.to_thread(resolve_user_credential, server_name, user_id, auth)
+    except McpCredentialStoreUnavailable:
+        raise ToolException("MCP credential storage is unavailable. Try again later.") from None
     credential = resolved.value if resolved else ""
     generation = _credential_generation(server_name, user_id, env_var, credential or None)
     if not credential:
@@ -211,7 +211,10 @@ def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> A
             server = live.get_enabled_mcp_servers().get(request.server_name)
             if server is None or server.type not in ("http", "sse") or server.user_auth != user_auth or server.url != urls_by_server[request.server_name]:
                 raise ToolException("This MCP server credential configuration changed; start a new run")
-        resolved = await asyncio.to_thread(resolve_user_credential, request.server_name, user_id, user_auth)
+        try:
+            resolved = await asyncio.to_thread(resolve_user_credential, request.server_name, user_id, user_auth)
+        except McpCredentialStoreUnavailable:
+            raise ToolException("MCP credential storage is unavailable. Try again later.") from None
         credential = resolved.value if resolved else ""
         if not credential:
             if user_auth.on_missing == "passthrough":

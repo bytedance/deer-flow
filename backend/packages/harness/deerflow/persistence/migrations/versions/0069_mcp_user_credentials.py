@@ -1,7 +1,7 @@
 """add MCP user credential storage
 
-Revision ID: 0067_mcp_user_credentials
-Revises: 0066_coord_task_list_index
+Revision ID: 0069_mcp_user_credentials
+Revises: 0068_coordination_parent_thread
 Create Date: 2026-12-13 16:03:07.925210
 
 """
@@ -14,8 +14,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "0067_mcp_user_credentials"
-down_revision: str | Sequence[str] | None = "0066_coord_task_list_index"
+revision: str = "0069_mcp_user_credentials"
+down_revision: str | Sequence[str] | None = "0068_coordination_parent_thread"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

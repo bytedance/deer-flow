@@ -21,6 +21,7 @@ from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig,
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, Paths, get_paths
 from deerflow.constants import DEFAULT_MCP_SESSION_INIT_TIMEOUT, MCP_TMP_SUBDIR
 from deerflow.mcp.client import build_server_params, build_servers_config, stdio_binding_fingerprint, without_env_var
+from deerflow.mcp.credential_store import McpCredentialStoreUnavailable
 from deerflow.mcp.headers import apply_header_overrides
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors, compose_tool_interceptors
 from deerflow.mcp.oauth import OAuthTokenManager, build_oauth_tool_interceptor, get_initial_oauth_headers
@@ -1492,7 +1493,12 @@ def _prepare_server_discovery(
         user_auth = server_config.user_auth
         if connection.get("transport", "stdio") != "stdio" or not server_config.uses_user_scoped_stdio_auth:
             continue
-        resolved = resolve_user_credential(server_name, stdio_user_id, user_auth) if stdio_user_id is not None else None
+        try:
+            resolved = resolve_user_credential(server_name, stdio_user_id, user_auth) if stdio_user_id is not None else None
+        except McpCredentialStoreUnavailable:
+            logger.warning("Skipping MCP server '%s' during discovery because credential storage is unavailable", server_name)
+            del connections[server_name]
+            continue
         credential = resolved.value if resolved else ""
         if not user_auth.env_var or not credential:
             logger.info("Skipping MCP server '%s': no caller credential for discovery", server_name)
@@ -1765,16 +1771,25 @@ async def get_user_scoped_stdio_mcp_tools(
         return []
 
     def expected_servers():
-        return [name for name in server_names if resolve_user_credential(name, user_id, extensions_config.mcp_servers[name].user_auth)]
+        expected = []
+        storage_unavailable = False
+        for name in server_names:
+            try:
+                if resolve_user_credential(name, user_id, extensions_config.mcp_servers[name].user_auth):
+                    expected.append(name)
+            except McpCredentialStoreUnavailable:
+                storage_unavailable = True
+                logger.warning("Skipping MCP server '%s' because credential storage is unavailable", name)
+        return expected, storage_unavailable
 
-    expected_names = await asyncio.to_thread(expected_servers)
+    expected_names, storage_unavailable = await asyncio.to_thread(expected_servers)
     groups = await get_mcp_tools_by_server(
         extensions_config,
         server_names=expected_names,
         stdio_user_id=user_id,
     )
     if discovery_status is not None:
-        discovery_status["complete"] = set(groups) == set(expected_names)
+        discovery_status["complete"] = not storage_unavailable and set(groups) == set(expected_names)
     return _flatten_server_tool_groups(server_names, groups)
 
 

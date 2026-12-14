@@ -440,13 +440,13 @@ def test_migration_upgrade_idempotency_orm_shape_and_downgrade(repository):
         url = engine.url.set(drivername="sqlite+aiosqlite").render_as_string(hide_password=False)
     cfg.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
     command.upgrade(cfg, "0066_coord_task_list_index")
-    command.upgrade(cfg, "0067_mcp_user_credentials")
+    command.upgrade(cfg, "0069_mcp_user_credentials")
     try:
         with engine.connect() as conn:
             assert "mcp_user_credentials" in sa.inspect(conn).get_table_names()
             context = MigrationContext.configure(conn, opts={"include_object": lambda obj, name, type_, reflected, compare_to: name == "mcp_user_credentials" if type_ == "table" else True})
             assert not compare_metadata(context, Base.metadata)
-        revision = importlib.import_module("deerflow.persistence.migrations.versions.0067_mcp_user_credentials")
+        revision = importlib.import_module("deerflow.persistence.migrations.versions.0069_mcp_user_credentials")
         with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
             revision.upgrade()
             revision.upgrade()

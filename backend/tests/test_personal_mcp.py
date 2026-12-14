@@ -288,6 +288,24 @@ def test_untrusted_users_cannot_launch_packages_or_connect_to_private_hosts(pers
     assert read_user_mcp_config("alice")["mcpServers"]["github"]["personal_public_network"] is True
 
 
+def test_personal_server_rejects_database_backed_user_credentials(personal_client):
+    response = personal_client.post(
+        "/api/mcp/personal/config/servers",
+        headers={"test-user": "alice"},
+        json={
+            "mcp_servers": {
+                "remote": {
+                    "type": "http",
+                    "url": "https://example.com/mcp",
+                    "user_auth": {"credential_source": "database"},
+                }
+            }
+        },
+    )
+
+    assert response.status_code == 422
+
+
 @pytest.mark.parametrize(
     "provider,credentials",
     [
