@@ -285,6 +285,13 @@ they are persisted or synced into a non-local sandbox. Oversized resources and
 per-file path failures are surfaced as a failure placeholder in the message text
 without aborting later attachments in the same inbound message.
 
+Feishu labels a resource only as an image, so its stored name comes from the
+image signature in the bytes: a JPEG sent as `capture.png` or without a name is
+saved as `capture.jpg` or `feishu_<key>.jpg`, while a name whose extension
+already matches the bytes is kept as sent. `view_image` rejects an image whose
+extension disagrees with its contents. An image with no recognized signature
+and a non-image file keep the name Feishu sent.
+
 ```mermaid
 sequenceDiagram
     autonumber

@@ -19,12 +19,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from deerflow.persistence.run.model import CompletedRunSnapshotRow, RunChangeClockRow, RunRow
 from deerflow.runtime.run_origin import origin_kind_of
+from deerflow.runtime.runs.schemas import PENDING_INPUT_RUN, LatestRunStatus
 from deerflow.runtime.runs.store.base import (
+    SETTLED_TOKEN_RUN_STATUSES,
     LeaseRenewal,
     RunIdempotencyConflict,
     RunStore,
     StatusFinalization,
     canonical_run_created_at,
+    execution_created_at,
     normalize_run_created_at_iso,
 )
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_user_id
@@ -93,6 +96,25 @@ class RunRepository(RunStore):
                 query = query.where(scope_filter(RunRow.user_id, user_id))
             rows = await session.execute(query.order_by(RunRow.created_at.desc(), RunRow.run_id.desc()).limit(limit))
             return [self._row_to_dict(row) for row in rows.scalars()]
+
+    async def latest_statuses(self, thread_ids: list[str], *, user_id: str) -> dict[str, LatestRunStatus]:
+        if not thread_ids:
+            return {}
+        # Rank only IDs; read the tiny projection (including one JSON key)
+        # from the winning rows, not the transcripts or metadata of every run.
+        ranked = (
+            select(RunRow.run_id, func.row_number().over(partition_by=RunRow.thread_id, order_by=(RunRow.created_at.desc(), RunRow.run_id.desc())).label("rank"))
+            .where(RunRow.thread_id.in_(thread_ids), RunRow.user_id == user_id, RunRow.operation_kind == "run")
+            .subquery()
+        )
+        query = (
+            select(RunRow.thread_id, RunRow.status, RunRow.stop_reason, RunRow.metadata_json[PENDING_INPUT_RUN].as_string() == RunRow.run_id, RunRow.created_at, RunRow.run_id)
+            .join(ranked, ranked.c.run_id == RunRow.run_id)
+            .where(ranked.c.rank == 1)
+        )
+        async with self._sf() as session:
+            rows = await session.execute(query)
+            return {thread_id: LatestRunStatus(status, reason, bool(has_request), execution_created_at(created_at), run_id=run_id) for thread_id, status, reason, has_request, created_at, run_id in rows}
 
     async def active_input_run(self, thread_id, *, user_id=None):
         async with self._sf() as session:
@@ -276,7 +298,7 @@ class RunRepository(RunStore):
                     RunRow.owner_worker_id == owner_worker_id,
                     or_(RunRow.lease_expires_at.is_(None), RunRow.lease_expires_at > datetime.now(UTC)),
                     RunRow.evidence_retention_revision == receipt.retention_revision,
-                    RunRow.status.in_(("success", "error", "timeout", "interrupted", "waiting_for_input")),
+                    RunRow.status.in_(SETTLED_TOKEN_RUN_STATUSES),
                     RunRow.evidence_seal_state == "pending",
                 )
                 .values(evidence_seal_state="sealed", evidence_revision=uuid4().hex, evidence_upper_seq=receipt.upper_event_seq, evidence_event_count=receipt.event_count, change_seq=change_seq)
@@ -793,7 +815,7 @@ class RunRepository(RunStore):
         their own columns and are therefore unaffected by the JSON column being
         empty.
         """
-        statuses = ("success", "error", "running") if include_active else ("success", "error")
+        statuses = (*SETTLED_TOKEN_RUN_STATUSES, "running") if include_active else SETTLED_TOKEN_RUN_STATUSES
         _completed = RunRow.status.in_(statuses)
         _thread = RunRow.thread_id == thread_id
         _run_operation = RunRow.operation_kind == "run"
@@ -1082,7 +1104,7 @@ class RunRepository(RunStore):
         cutoff = datetime.now(UTC) - timedelta(seconds=grace_seconds)
         predicates = (
             RunRow.operation_kind == "run",
-            RunRow.status.in_(("success", "error", "timeout", "interrupted", "waiting_for_input")),
+            RunRow.status.in_(SETTLED_TOKEN_RUN_STATUSES),
             RunRow.evidence_seal_state == "pending",
             RunRow.created_at <= before_dt,
             _lease_expired_or_null(RunRow.lease_expires_at, cutoff),

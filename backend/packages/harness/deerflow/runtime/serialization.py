@@ -14,6 +14,12 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
+
+#: Middleware-internal channels that are checkpoint bookkeeping, not public
+#: state. They stay readable inside the graph but never reach an API response.
+_CHECKPOINT_ONLY_CHANNELS = frozenset({"durable_context_snapshot", "harness_guard_history", SHARED_THREAD_SKILL_VIEW_STATE_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY})
+
 
 def serialize_lc_object(obj: Any) -> Any:
     """Recursively serialize a LangChain object to a JSON-serialisable dict.
@@ -81,7 +87,7 @@ def public_channel_values(channel_values: Mapping[str, Any]) -> dict[str, Any]:
     Keep ``__interrupt__`` so the LangGraph SDK recognizes interrupt events
     in values chunks (issue #3595).
     """
-    return {key: value for key, value in channel_values.items() if not key.startswith("__pregel_") and key not in {"durable_context_snapshot", "harness_guard_history"}}
+    return {key: value for key, value in channel_values.items() if not key.startswith("__pregel_") and key not in _CHECKPOINT_ONLY_CHANNELS}
 
 
 def serialize_channel_values(channel_values: dict[str, Any]) -> dict[str, Any]:

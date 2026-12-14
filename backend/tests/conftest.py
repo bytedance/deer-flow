@@ -41,6 +41,52 @@ sys.modules["deerflow.subagents.executor"] = _executor_mock
 
 
 @pytest.fixture
+def run_lease_clock(monkeypatch):
+    """Control run lease timestamps without changing SQLite or PostgreSQL server time."""
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from deerflow.persistence.run import sql as run_sql
+    from deerflow.runtime.runs import manager as run_manager
+    from deerflow.runtime.runs.store import memory
+    from deerflow.utils import time as runtime_time
+
+    class ClockType(type):
+        def __instancecheck__(cls, instance):
+            return isinstance(instance, datetime)
+
+    # Preserve ordinary datetimes when serializing rows and binding SQL values.
+    class Clock(datetime, metaclass=ClockType):
+        current = datetime.now(UTC)
+        fromisoformat = staticmethod(datetime.fromisoformat)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.replace(tzinfo=None) if tz is None else cls.current.astimezone(tz)
+
+        @classmethod
+        def track_loop(cls):
+            # Opt in only for deadline tests. Real time keeps ticking so a stalled
+            # worker still times out, even when the test stops advancing the clock.
+            loop = asyncio.get_running_loop()
+            real_time = loop.time
+            start = cls.current
+            monkeypatch.setattr(loop, "time", lambda: real_time() + (cls.current - start).total_seconds())
+
+        @classmethod
+        async def advance_past(cls, deadline):
+            cls.current = deadline + timedelta(milliseconds=50)
+            # Queue behind all timers due at the original deadline.
+            elapsed = asyncio.Event()
+            asyncio.get_running_loop().call_later(0, elapsed.set)
+            await elapsed.wait()
+
+    for module in (run_manager, memory, run_sql, runtime_time):
+        monkeypatch.setattr(module, "datetime", Clock)
+    return Clock
+
+
+@pytest.fixture
 def set_launch_db_time(monkeypatch):
     """Advance the database clock for launch leases independently of the poll timestamp."""
     from datetime import timedelta
@@ -213,3 +259,27 @@ def _auto_user_context(request):
         yield
     finally:
         reset_current_user(token)
+
+
+@pytest.fixture(scope="session")
+def ci_marked_modules() -> dict[str, set[str]]:
+    """Discover both CI selections in one pass per pytest session."""
+    import ast
+    import unicodedata
+
+    tests_dir = Path(__file__).resolve().parent
+    marked = {"benchmark": set(), "bundled_extension": set()}
+    for path in tests_dir.rglob("test_*.py"):
+        source = path.read_text(encoding="utf-8")
+        # CI can run the checks in separate processes. Skip parsing non-candidates
+        # in each one, accounting for Python's NFKC normalization of identifiers.
+        if "pytestmark" not in unicodedata.normalize("NFKC", source):
+            continue
+        for node in ast.parse(source, filename=str(path)).body:
+            if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets):
+                # Check only the pytestmark value so marker names in unrelated strings don't count.
+                value = ast.dump(node.value)
+                for marker, modules in marked.items():
+                    if marker in value:
+                        modules.add(path.relative_to(tests_dir).as_posix())
+    return marked
