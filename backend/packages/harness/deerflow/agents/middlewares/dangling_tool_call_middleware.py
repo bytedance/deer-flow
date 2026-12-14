@@ -475,11 +475,16 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
 
         A tool-call id is unique only within one response: some providers number
         every response's calls from ``call_0``. So a result answers the most recent
-        preceding AIMessage that issued its id, never an earlier turn's call. An
-        interrupted call whose id a later turn reused stays unanswered instead of
-        taking that turn's result, and a result that the latest call with its id
-        already received is not handed to an earlier one. A result stored before any
-        call with its id answers the first later call that issues it.
+        preceding AIMessage that issued its id. An interrupted call whose id a later
+        turn reused stays unanswered instead of taking that turn's result, and a
+        result that the latest call with its id already received is not handed to an
+        earlier one. A result stored before any call with its id answers the first
+        later call that issues it.
+
+        Ownership is tracked per id, so a result delayed past a later turn that did
+        not reuse its id still answers its own call. ``pair_tool_call_results``
+        differs here: it pairs only within the most recent AIMessage and leaves such
+        a delayed result unanswered.
 
         Returns the pairs and the indexes of the results they use.
         """
