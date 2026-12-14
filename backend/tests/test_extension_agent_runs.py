@@ -2868,3 +2868,76 @@ async def test_managed_worker_resume_409_in_recovery_preserves_rotated_grant_and
     if (driver_2 := workers._drivers.get((owner, task_id_2))) is not None:
         await driver_2
     assert admit_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_managed_worker_direct_resume_rotation_409_aborts_row_for_client_retry(worker_gateway, monkeypatch):
+    from langgraph.types import interrupt
+
+    from app.gateway import services as gateway_services
+    from deerflow.config.app_config import get_app_config
+    from deerflow.persistence.coordination.workers import is_interrupt_resume
+
+    assert is_interrupt_resume({"resume_key": "k", "frozen_input": {"command": {"resume": {}}}}) is True
+    assert is_interrupt_resume({"resume_key": "k", "frozen_input": {"messages": []}}) is False
+
+    client, _, state, _, owner = worker_gateway
+    payload = {
+        "version": 2,
+        "kind": "hitl_approval",
+        "request_id": "req-1",
+        "transport": "checkpoint",
+        "allowed_decisions": ["approve", "reject"],
+        "pending_tool_call_ids": ["call-1"],
+        "actions": [{"request_id": "req-1", "tool_call_id": "call-1", "tool_name": "write_file", "args": {"path": "/tmp/a"}}],
+    }
+
+    async def hitl_interrupt(prompt, _runtime):
+        if prompt == "hitl-pause":
+            interrupt(payload)
+
+    state.present_worker_report = hitl_interrupt
+    get_app_config().hitl_approval.enabled = True
+    url = "/api/coordination/tasks"
+    workers = state.coordination_workers
+
+    first = (await client.post(url, json={"request_id": "hitl-direct-rotate", "objective": "hitl-pause"})).raise_for_status().json()
+    task_id = first["task"]["id"]
+    paused = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input")
+
+    original_start_run = gateway_services.start_run
+    rotated_once = False
+
+    async def rotate_before_direct_resume(body, thread_id, request, **kwargs):
+        nonlocal rotated_once
+        if not rotated_once and body.command is not None:
+            rotated_once = True
+            assert (await client.put(f"{url}/{task_id}/authorization")).raise_for_status().json()["authorization_required"] is False
+        return await original_start_run(body, thread_id, request, **kwargs)
+
+    monkeypatch.setattr(gateway_services, "start_run", rotate_before_direct_resume)
+    target = f"/api/threads/{first['assignment']['thread_id']}/runs"
+    resume_body = {"command": {"resume": {"responses": [{"request_id": "req-1", "tool_call_id": "call-1", "option_id": "approve"}]}}}
+
+    conflict = await client.post(target, json=resume_body, headers={"Idempotency-Key": "direct-rotate-key"})
+    assert conflict.status_code == 409
+    assert rotated_once is True
+
+    view = (await client.get(f"{url}/{task_id}")).raise_for_status().json()
+    assert view["task"]["status"] == "running"
+    assert view["execution"]["id"] == paused["execution"]["id"]
+    assert view["execution"]["status"] == "waiting_for_input"
+
+    # Recovery must not admit a request whose direct HTTP response returned 409.
+    await workers.recover_once()
+    if (driver := workers._drivers.get((owner, task_id))) is not None:
+        await driver
+    after_recovery = (await client.get(f"{url}/{task_id}")).raise_for_status().json()
+    assert after_recovery["execution"]["id"] == paused["execution"]["id"]
+    assert after_recovery["execution"]["status"] == "waiting_for_input"
+
+    # Keyed client retry against the fresh grant must succeed.
+    retry = await client.post(target, json=resume_body, headers={"Idempotency-Key": "direct-rotate-key"})
+    assert retry.status_code == 200, retry.text
+    finished = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    assert finished["task"]["status"] == "succeeded"

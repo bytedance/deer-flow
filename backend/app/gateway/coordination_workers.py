@@ -13,7 +13,7 @@ from app.gateway.deps import get_agent_runs
 from deerflow.agents.human_input import extract_unanswered_human_input_request
 from deerflow.persistence.coordination.model import WAITING_FOR_CLARIFICATION, TaskStatus
 from deerflow.persistence.coordination.sql import TaskConflict, TaskNotFound
-from deerflow.persistence.coordination.workers import THREAD_PREFIX, WORKER_CHECKPOINT_RUN, WORKER_SHUTDOWN
+from deerflow.persistence.coordination.workers import THREAD_PREFIX, WORKER_CHECKPOINT_RUN, WORKER_SHUTDOWN, is_interrupt_resume
 from deerflow.runtime.runs.manager import LEASE_ORPHAN_RECOVERY_ERROR, ORPHAN_RECOVERY_STOP_REASON, STARTUP_ORPHAN_RECOVERY_ERROR
 
 logger = logging.getLogger(__name__)
@@ -242,19 +242,25 @@ class CoordinationWorkers:
         worker, execution, project = turn
         thread = worker["thread_id"]
         if execution["run_id"] is None:
-            is_resume = execution["resume_key"] is not None and "command" in execution["frozen_input"]
+            is_resume = is_interrupt_resume(execution)
             try:
                 await runs.create_thread(thread_id=thread, assistant_id=worker["assistant_id"], project_id=project)
                 admitted = await runs.start_coordination_worker(task_id=task_id, execution_id=execution["id"], grant_id=grant_id)
                 return admitted.run_id
             except AgentRunError as exc:
                 if is_resume:
-                    if exc.status_code in (400, 404, 422):
-                        await self.repo.abort_unadmitted_resume(owner, task_id, execution["id"])
-                    elif exc.status_code == 409:
-                        rotated = preserve_on_rotated_grant and await self._refresh_rotated_authority(owner, task_id, grant_id) is not None
-                        if not rotated:
-                            await self.repo.abort_unadmitted_resume(owner, task_id, execution["id"])
+                    # Direct callers (preserve_on_rotated_grant=False) abort on any 409—including
+                    # grant rotation—so the caller gets a deterministic retry without surprise
+                    # background admission. The drive loop passes preserve_on_rotated_grant=True
+                    # so watch() can immediately retry the same row with the rotated grant.
+                    should_abort = exc.status_code in (400, 404, 422) or (exc.status_code == 409 and not (preserve_on_rotated_grant and await self._refresh_rotated_authority(owner, task_id, grant_id) is not None))
+                    if should_abort and not await self.repo.abort_unadmitted_resume(owner, task_id, execution["id"]):
+                        logger.warning(
+                            "Declined rollback of unadmitted resume execution %s for task %s after %s rejection",
+                            execution["id"],
+                            task_id,
+                            exc.status_code,
+                        )
                 elif exc.status_code in (400, 404, 422):
                     await self.repo.settle(owner, task_id, execution["id"], None, "admission_failed", [])
                 raise
