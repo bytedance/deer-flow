@@ -566,7 +566,7 @@ and writes the detailed result to `.next/performance-results.json`.
 ## Documentation
 
 - [Configuration Guide](backend/docs/CONFIGURATION.md) - Setup and configuration
-- [Architecture Overview](backend/CLAUDE.md) - Technical architecture
+- [Architecture Overview](docs/ARCHITECTURE.md) - Technical architecture
 - [MCP Setup Guide](backend/docs/MCP_SERVER.md) - Model Context Protocol configuration
 
 ## Troubleshooting Bundle
