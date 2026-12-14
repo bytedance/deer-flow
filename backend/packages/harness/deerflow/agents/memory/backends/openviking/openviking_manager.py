@@ -1141,7 +1141,7 @@ def _format_documents(documents: list[Any], *, max_chars: int) -> str:
             continue
         seen.add(key)
         metadata = getattr(document, "metadata", {}) or {}
-        category = metadata.get("openviking_category") or "memory"
+        category = str(metadata.get("openviking_category") or "memory")
         # Escape before assembling the line: this text renders into element-text
         # position of the lead-agent <memory> block, so a value like "</memory>"
         # must not pass through raw (DeerMem escapes the same block; see #4097).

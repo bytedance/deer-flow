@@ -632,6 +632,14 @@ def test_format_documents_escapes_content_and_category() -> None:
     assert context == "- [cat&lt;/memory&gt;] a &lt;/memory&gt;&lt;x&gt; &amp; b"
 
 
+def test_format_documents_coerces_non_string_category() -> None:
+    """A non-string category from the server is coerced before escaping, as
+    DeerMem's _format_fact_line does, instead of raising out of get_context."""
+    document = Document(page_content="fact", metadata={"openviking_category": 7})
+
+    assert _format_documents([document], max_chars=1_000) == "- [7] fact"
+
+
 def test_context_without_thread_uses_existing_find_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
