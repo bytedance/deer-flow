@@ -508,18 +508,21 @@ least half of the baseline in 30 days, or when the slowest test step exceeds
 the fastest by more than 20% in each of the last three successful **Unit Tests**
 push runs on `main`. The comparison excludes setup and queue time.
 
-To measure on demand, run the workflow on upstream `main`. Manual runs preview
-the result by default. Select **Open a draft refresh PR** to publish it.
-Each shard starts from the same baseline. All three samples must pass and match
+Scheduled refreshes upload the results as an artifact only. To measure on demand,
+run the workflow on upstream `main`. Manual runs also default to an artifact.
+Every job checks out the triggering commit. All three samples must pass and match
 the independent collection before the workflow computes per-test medians and
 estimates the new shard loads. Rerun failed jobs to replace missing samples.
 The estimates exclude collection and runner overhead.
 
-Scheduled and publishing runs skip measurement while a refresh PR is open.
-Only the publication job can write to the repository. It needs permission
-for GitHub Actions to create pull requests. If publication is blocked, download
-the `backend-durations` artifact within seven days and use its `durations.json`
-as `backend/.test_durations` in a PR against the measured revision.
+To publish, select **Open a draft refresh PR** on a manual run. This option
+skips measurement if a refresh PR is already open. If `main` advances during
+measurement, publication stops. Start a new run on `main` to measure the new commit.
+Only the publication job can write to the repository. It needs permission for
+GitHub Actions to create pull requests. The `backend-durations` artifact is
+available for seven days and includes `durations.json` and a `report.md` with
+the measured commit. If PR creation is disabled, use `durations.json` as
+`backend/.test_durations` in a PR against that revision.
 
 Run `cd backend && make test-blocking-io` for strict blocking-I/O checks.
 Maintainers can run the real `DeerFlowClient` suite with `cd backend && make test-live`.

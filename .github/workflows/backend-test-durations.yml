@@ -58,6 +58,7 @@ jobs:
       - name: Checkout with baseline history
         uses: actions/checkout@v6
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -86,7 +87,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == schedule || "${{ inputs.publish }}" == true ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "${{ inputs.publish }}" == true ]]; then
             pending=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --state open --limit 1000 --json headRefName,isCrossRepository \
               --jq 'any(.[]; .isCrossRepository == false and (.headRefName | startswith("ci/backend-test-durations-")))')
             if [[ "$pending" == true ]]; then
@@ -119,6 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - *python
       - *uv
@@ -145,6 +147,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - *python
       - uses: actions/download-artifact@v4
@@ -156,6 +159,8 @@ jobs:
         shell: bash
         run: |
           python backend/scripts/shard_durations.py combine "$RUNNER_TEMP/samples" | tee "$RUNNER_TEMP/samples/report.md"
+          measured=$(git rev-parse HEAD)
+          echo "Measured on $measured in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID." >> "$RUNNER_TEMP/samples/report.md"
           cat "$RUNNER_TEMP/samples/report.md" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
@@ -169,7 +174,7 @@ jobs:
 
   publish:
     needs: combine
-    if: github.repository == 'bytedance/deer-flow' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.publish)
+    if: github.repository == 'bytedance/deer-flow' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -177,6 +182,8 @@ jobs:
       pull-requests: write
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/download-artifact@v4
         with:
           name: backend-durations
@@ -186,8 +193,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           git fetch --no-tags --depth=1 origin main
-          if ! git diff --quiet HEAD FETCH_HEAD -- backend/.test_durations; then
-            echo 'The baseline changed on main during measurement. Run again.' >> "$GITHUB_STEP_SUMMARY"
+          measured=$(git rev-parse HEAD)
+          current=$(git rev-parse FETCH_HEAD)
+          if [[ "$current" != "$measured" ]]; then
+            echo "Measured $measured, but main is now at $current. Start a new workflow run on main to publish." >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           cp "$RUNNER_TEMP/candidate/durations.json" backend/.test_durations
@@ -201,5 +210,4 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit -m "$title" -- backend/.test_durations
           git push origin "HEAD:refs/heads/$branch"
-          echo "Measured on $GITHUB_SHA in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID." >> "$RUNNER_TEMP/candidate/report.md"
           gh pr create --base main --head "$branch" --draft --title "$title" --body-file "$RUNNER_TEMP/candidate/report.md"

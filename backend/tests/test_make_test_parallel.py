@@ -11,8 +11,10 @@ from pathlib import Path
 
 import pytest
 import yaml
+from support.shell import require_script_bash
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = BACKEND_ROOT.parent / ".github/workflows"
 MAKE = shutil.which("make")
 SHARD_GROUPS = range(1, 9)
 pytestmark = pytest.mark.skipif(MAKE is None or os.name == "nt", reason="requires POSIX make")
@@ -214,16 +216,36 @@ def test_extension(): assert False
     assert (project / ".test_durations").read_text(encoding="utf-8") == baseline
 
 
-def test_refresh_only_on_drift_or_age():
-    from scripts.shard_durations import refresh_reason, step_ratio
+@pytest.fixture
+def unit_job():
+    return yaml.safe_load((WORKFLOWS / "backend-unit-tests.yml").read_text(encoding="utf-8"))["jobs"]["backend-unit-tests"]
+
+
+def test_step_ratio_recognizes_the_unit_workflow_matrix(test_project: Path, unit_job):
+    from scripts.shard_durations import step_ratio
+
+    result = run_make(test_project, "test-shard-manifest", "MANIFEST=manifest.json")
+    assert result.returncode == 0, result.stderr
+    args = json.loads((test_project / "0.started").read_text(encoding="utf-8"))
+    splits = int(args[args.index("--shard-manifest") + 2])
+    matrix = unit_job["strategy"]["matrix"]
+    assert matrix == {"shard": list(range(1, splits + 1))}
+    template = next(step["name"] for step in unit_job["steps"] if step.get("run", "").startswith("make test-shard "))
 
     jobs = []
-    for shard, seconds in enumerate((10, 12), 1):
-        step = {"name": f"Run unit tests of backend (shard {shard} of 2)", "started_at": "2026-01-01T00:00:00Z", "completed_at": f"2026-01-01T00:00:{seconds}Z", "conclusion": "success"}
+    for shard in matrix["shard"]:
+        name = template.replace("${{ matrix.shard }}", str(shard)).replace("${{ strategy.job-total }}", str(splits))
+        seconds = 12 if shard == 1 else 10
+        step = {"name": name, "started_at": "2026-01-01T00:00:00Z", "completed_at": f"2026-01-01T00:00:{seconds}Z", "conclusion": "success"}
         jobs.append({"conclusion": "success", "steps": [{"name": "Install backend dependencies"}, step]})
-    assert step_ratio(jobs, 2) == 1.2
-    assert step_ratio(jobs[:1], 2) is None
-    assert step_ratio(jobs + jobs, 2) is None
+    assert step_ratio(jobs, splits) == 1.2
+    assert step_ratio(jobs[:-1], splits) is None
+    assert step_ratio(jobs + jobs, splits) is None
+
+
+def test_refresh_only_on_drift_or_age():
+    from scripts.shard_durations import refresh_reason
+
     assert not refresh_reason(5, 100, 100, [50], [1.3, 1.2, 1.3])
     assert not refresh_reason(0, 100, 100, [50], [1.3, None, 1.3])
     assert refresh_reason(6, 100, 100, [50], [])
@@ -255,18 +277,62 @@ def test_refresh_requires_three_complete_partitions_before_writing_medians(tmp_p
     assert projected_loads(durations, 2) == [4, 4]
 
 
-def test_maintenance_matches_unit_test_services_and_isolates_publication():
-    workflows = BACKEND_ROOT.parent / ".github/workflows"
-    unit = yaml.safe_load((workflows / "backend-unit-tests.yml").read_text(encoding="utf-8"))["jobs"]["backend-unit-tests"]
-    maintenance = yaml.safe_load((workflows / "backend-test-durations.yml").read_text(encoding="utf-8"))
+@pytest.fixture
+def maintenance():
+    return yaml.safe_load((WORKFLOWS / "backend-test-durations.yml").read_text(encoding="utf-8"))
+
+
+def test_maintenance_matches_unit_test_services_and_isolates_publication(maintenance, unit_job):
     assert set(maintenance[True]) == {"schedule", "workflow_dispatch"}
     assert maintenance["permissions"] == {"contents": "read"}
     jobs = maintenance["jobs"]
     for name in ("plan", "measure"):
-        assert jobs[name]["services"] == unit["services"]
-        assert jobs[name]["env"] == unit["env"]
+        assert jobs[name]["services"] == unit_job["services"]
+        assert jobs[name]["env"] == unit_job["env"]
         assert all(value == "read" for value in jobs[name].get("permissions", {}).values())
     assert jobs["measure"]["strategy"]["matrix"]["sample"] == [1, 2, 3]
     assert jobs["combine"]["needs"] == "measure"
+    assert maintenance[True]["workflow_dispatch"]["inputs"]["publish"]["default"] is False
+    assert jobs["publish"]["if"] == "github.repository == 'bytedance/deer-flow' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish"
     assert jobs["publish"]["needs"] == "combine"
     assert jobs["publish"]["permissions"] == {"contents": "write", "pull-requests": "write"}
+
+
+def test_duration_jobs_use_one_revision(maintenance):
+    for job in maintenance["jobs"].values():
+        (checkout,) = [step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@")]
+        assert checkout.get("with", {}).get("ref") == "${{ github.sha }}"
+
+
+def test_publication_stops_when_main_adds_a_test_without_updating_timings(maintenance, tmp_path: Path):
+    if not shutil.which("git"):
+        pytest.skip("git is not installed")
+
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}
+
+    def git(*args):
+        return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args], cwd=tmp_path, env=env, text=True).strip()
+
+    git("init", "-q", "-b", "main")
+    backend = tmp_path / "backend"
+    (backend / "tests").mkdir(parents=True)
+    (backend / ".test_durations").write_text("{}\n", encoding="utf-8", newline="\n")
+    git("add", "backend")
+    git("commit", "-qm", "baseline")
+    measured = git("rev-parse", "HEAD")
+    git("clone", "-q", ".", "worker")
+    (backend / "tests/test_added.py").write_text("def test_added(): pass\n", encoding="utf-8", newline="\n")
+    git("add", "backend")
+    git("commit", "-qm", "new test")
+    current = git("rev-parse", "HEAD")
+
+    # An unchanged candidate would be a successful no-op if only the baseline were checked.
+    (tmp_path / "candidate").mkdir()
+    shutil.copyfile(backend / ".test_durations", tmp_path / "candidate/durations.json")
+    summary = tmp_path / "summary"
+    env.update(GITHUB_SHA=measured, GITHUB_STEP_SUMMARY=str(summary), RUNNER_TEMP=str(tmp_path))
+    script = maintenance["jobs"]["publish"]["steps"][-1]["run"]
+    result = subprocess.run([require_script_bash(), "-e", "-c", script], cwd=tmp_path / "worker", env=env, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 1 and summary.exists(), result.stderr
+    report = summary.read_text(encoding="utf-8")
+    assert measured in report and current in report
