@@ -173,11 +173,12 @@ the middleware chain assembled for each graph invocation. The priority is:
    client retains its legacy fallback of `1000` by setting
    `context.recursion_limit_is_fallback: true`.
 
-Invalid request budgets are ignored. The server clamps the resulting step
-budget to `max_recursion_limit` (default `1000`). Hooks that can jump between
-graph nodes, including Plan Mode completion reminders, make the turn
-translation approximate. These settings apply to the next request without a
-Gateway restart.
+Invalid request budgets are ignored independently. The lead graph checks the
+turn limit before starting each model turn. The server also clamps the
+translated step budget to `max_recursion_limit` (default `1000`). Hooks that
+jump between graph nodes, including Plan Mode completion reminders, can make
+the step limit stop a run earlier. These settings apply to the next request
+without a Gateway restart.
 
 A run that reaches its limit ends with status `error` and
 `stop_reason: recursion_capped`. Its error message lists up to five outputs it

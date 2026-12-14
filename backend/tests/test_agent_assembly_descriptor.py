@@ -354,6 +354,46 @@ class TestLeadAgentAssembly:
         assert clamped.recursion_limit == 1000
         assert any("clamped to 1000" in r.message for r in caplog.records)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_turns", [1, 2])
+    async def test_lead_graph_enforces_model_turn_budget(self, monkeypatch, max_turns):
+        from _agent_e2e_helpers import build_single_tool_call_model
+        from langchain.agents import create_agent
+        from langchain_core.tools import tool
+        from langgraph.errors import GraphRecursionError
+
+        from deerflow.agents.lead_agent import agent as lead_agent_module
+
+        @tool
+        def ping() -> str:
+            """Return a test response."""
+            tool_calls.append("ping")
+            return "pong"
+
+        tool_calls = []
+        model = build_single_tool_call_model(tool_name="ping", tool_args={})
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        app_config.title.enabled = False
+        app_config.memory.enabled = app_config.memory.injection_enabled = False
+        monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [ping])
+        monkeypatch.setattr(lead_agent_module, "create_agent", create_agent)
+        monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: model)
+        config = {"configurable": {"thread_id": "turn-budget", "max_turns": max_turns}}
+        assembly = lead_agent_module.assemble_lead_agent(config, app_config=app_config)
+
+        inputs = {"messages": [{"role": "user", "content": "Call ping"}]}
+        config["recursion_limit"] = assembly.recursion_limit
+        if max_turns == 1:
+            with pytest.raises(GraphRecursionError, match="model-turn limit of 1"):
+                await assembly.graph.ainvoke(inputs, config=config)
+            assert model.i == 1
+        else:
+            result = await assembly.graph.ainvoke(inputs, config=config)
+            assert result["messages"][-1].content == "done"
+            # The fake model cycles to zero after consuming both responses.
+            assert model.i == 0
+        assert tool_calls == ["ping"]
+
     def test_assemble_lead_agent_max_turns_precedence(self, monkeypatch):
         from deerflow.agents.lead_agent import agent as lead_agent_module
         from deerflow.agents.lead_agent.agent import assemble_lead_agent

@@ -28,7 +28,7 @@ import logging
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeGuard
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
@@ -39,6 +39,7 @@ from deerflow.agents.lead_agent.prompt import apply_prompt_template, has_bash_to
 from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
 from deerflow.agents.middlewares.configured_extensions import load_configured_extension_middlewares
 from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
+from deerflow.agents.middlewares.lead_turn_budget_middleware import LeadTurnBudgetMiddleware
 from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
 from deerflow.agents.middlewares.memory_middleware import MemoryMiddleware
 from deerflow.agents.middlewares.model_content_compatibility_middleware import ModelContentCompatibilityMiddleware
@@ -218,12 +219,16 @@ def _append_project_document_tools_if_pinned(tools: list, cfg: dict) -> None:
     _append_named_tools_without_conflicts(tools, get_project_document_tools(), kind="Project document")
 
 
+def _is_valid_turn_budget(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 def _get_runtime_config(config: RunnableConfig) -> dict:
     """Merge legacy configurable options with LangGraph runtime context."""
     cfg = dict(config.get("configurable", {}) or {})
     context = config.get("context", {}) or {}
     if isinstance(context, dict):
-        cfg.update(context)
+        cfg.update({key: value for key, value in context.items() if key != "max_turns" or _is_valid_turn_budget(value)})
     return cfg
 
 
@@ -983,7 +988,7 @@ def _make_lead_agent(config: RunnableConfig, *, app_config: AppConfig):
     return _assemble_lead_agent(config, app_config=app_config).graph
 
 
-def _resolve_lead_recursion_limit(
+def _install_lead_turn_budget(
     cfg: Mapping[str, Any],
     *,
     config: RunnableConfig,
@@ -991,7 +996,7 @@ def _resolve_lead_recursion_limit(
     app_config: AppConfig,
     middlewares: list[Any],
 ) -> int | None:
-    """Translate the request or default turn budget from the bound middleware chain.
+    """Enforce the selected turn budget and translate it to a graph step ceiling.
 
     A valid request turn budget has first priority. A request step limit then
     takes precedence over the agent and application turn defaults. Gateway
@@ -1000,13 +1005,13 @@ def _resolve_lead_recursion_limit(
     from deerflow.subagents.turn_budget import find_jumping_hooks, resolve_recursion_limit
 
     effective_turns = cfg.get("max_turns")
-    if not isinstance(effective_turns, int) or isinstance(effective_turns, bool) or effective_turns < 1:
+    if not _is_valid_turn_budget(effective_turns):
         configured_limit = config.get("recursion_limit")
         if isinstance(configured_limit, int) and not isinstance(configured_limit, bool) and configured_limit > 0 and config.get(RECURSION_LIMIT_FALLBACK_KEY) is not True:
             return None
         agent_turns = getattr(agent_config, "max_turns", None)
         effective_turns = agent_turns if agent_turns is not None else getattr(app_config, "max_turns", None)
-        if not isinstance(effective_turns, int) or isinstance(effective_turns, bool) or effective_turns < 1:
+        if not _is_valid_turn_budget(effective_turns):
             return None
 
     raw_limit = resolve_recursion_limit(effective_turns, middlewares)
@@ -1026,6 +1031,8 @@ def _resolve_lead_recursion_limit(
             effective_turns,
             ", ".join(f"{name}.{hook}" for name, hook in jumping_hooks),
         )
+    # Keep input sanitization first and count outside the model retry wrapper.
+    middlewares.insert(1, LeadTurnBudgetMiddleware(effective_turns))
     return min(raw_limit, max_limit)
 
 
@@ -1417,6 +1424,7 @@ def _assemble_lead_agent(
             memory_enabled=memory_enabled,
             bash_available=has_bash_tool(authorized_tools),
         )
+        resolved_recursion_limit = _install_lead_turn_budget(cfg, config=config, agent_config=None, app_config=resolved_app_config, middlewares=middlewares) if apply_turn_budget else None
         bound_middlewares = normalize_middleware_state_schemas(middlewares, mode)
         verify_declared_tool_view(bound_middlewares, authorized_names=declared_authorized)
         graph = create_agent(
@@ -1442,7 +1450,7 @@ def _assemble_lead_agent(
             middlewares=middlewares,
             deferred_names=setup.deferred_names,
             enabled_skills=bootstrap_skills,
-            recursion_limit=(_resolve_lead_recursion_limit(cfg, config=config, agent_config=None, app_config=resolved_app_config, middlewares=bound_middlewares) if apply_turn_budget else None),
+            recursion_limit=resolved_recursion_limit,
             effective_policies={
                 "bootstrap": True,
                 "non_interactive": non_interactive,
@@ -1586,6 +1594,7 @@ def _assemble_lead_agent(
         memory_enabled=memory_enabled,
         bash_available=has_bash_tool(authorized_tools),
     )
+    resolved_recursion_limit = _install_lead_turn_budget(cfg, config=config, agent_config=agent_config, app_config=resolved_app_config, middlewares=middlewares) if apply_turn_budget else None
     bound_middlewares = normalize_middleware_state_schemas(middlewares, mode)
     verify_declared_tool_view(bound_middlewares, authorized_names=declared_authorized)
     graph = create_agent(
@@ -1596,7 +1605,6 @@ def _assemble_lead_agent(
         state_schema=get_thread_state_schema(mode),
         context_schema=dict,
     )
-    resolved_recursion_limit = _resolve_lead_recursion_limit(cfg, config=config, agent_config=agent_config, app_config=resolved_app_config, middlewares=bound_middlewares) if apply_turn_budget else None
     return _complete_assembly(
         config=config,
         graph=graph,

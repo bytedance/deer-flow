@@ -1792,6 +1792,8 @@ def build_run_config(
             # not caller config, so mirror it here while keeping secret-bearing
             # context keys out of configurable.
             config["configurable"] = {"thread_id": thread_id}
+            if caller_configurable and "max_turns" in caller_configurable:
+                config["configurable"]["max_turns"] = caller_configurable["max_turns"]
         else:
             configurable = {"thread_id": thread_id}
             configurable.update(caller_configurable or {})

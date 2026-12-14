@@ -44,6 +44,7 @@ from langgraph.types import Command, Overwrite, StateSnapshot
 from deerflow.agents.goal_state import GoalEvaluation, GoalState
 from deerflow.agents.interaction_policy import RunInteractionPolicy, resolve_run_interaction_policy
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
+from deerflow.agents.middlewares.lead_turn_budget_middleware import LeadTurnLimitExceeded
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import CheckpointChannelMode
 from deerflow.constants import CONVERSATION_READER_CONTEXT_KEY, DELIVERY_PRESENTATION_TOOL_NAMES, TOOL_RESULTS_DIRNAME
@@ -411,14 +412,15 @@ async def _graph_stream_events(stream: AsyncIterator[Any], accessor: CheckpointS
             raise
 
 
-def _recursion_capped_message(recursion_limit: object, delivery_content: dict[str, Any] | None) -> str:
+def _recursion_capped_message(recursion_limit: object, delivery_content: dict[str, Any] | None, *, max_turns: int | None = None) -> str:
     """Say a run hit its step budget, listing outputs it created but never presented.
 
     LangGraph's own text points at a config key and a troubleshooting URL; users
     see it as an unexplained failure and assume the files they waited for are lost.
     """
     limit = f" (recursion_limit={recursion_limit})" if isinstance(recursion_limit, int) and not isinstance(recursion_limit, bool) else ""
-    message = f"The run stopped at its step limit{limit} before finishing."
+    budget = f"model-turn limit (max_turns={max_turns})" if max_turns is not None else f"step limit{limit}"
+    message = f"The run stopped at its {budget} before finishing."
     content = delivery_content or {}
     presented = set(content.get("matched_paths") or [])
     unpresented = [path for path in content.get("produced_paths") or [] if path not in presented]
@@ -2214,7 +2216,7 @@ async def run_agent(
             # The run used up its step budget: an expected stop, not a crash.
             # Report it plainly with the outputs it never presented, and stand
             # the goal down without an evaluator call.
-            logger.warning("Run %s stopped at its step limit: %s", run_id, error_msg)
+            logger.warning("Run %s exhausted its execution budget: %s", run_id, error_msg)
             produced_output_paths = await _produced_output_paths(
                 pre_run_workspace_snapshot,
                 thread_id=thread_id,
@@ -2226,7 +2228,7 @@ async def run_agent(
                 produced_output_paths,
                 pre_run_snapshot=pre_run_workspace_snapshot,
             )
-            error_msg = _recursion_capped_message(config.get("recursion_limit"), delivery_content)
+            error_msg = _recursion_capped_message(config.get("recursion_limit"), delivery_content, max_turns=exc.max_turns if isinstance(exc, LeadTurnLimitExceeded) else None)
             if not record.abort_event.is_set():
                 await _prepare_goal_continuation_input(
                     bridge=bridge,

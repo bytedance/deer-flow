@@ -109,3 +109,14 @@ def test_invalid_stored_label_does_not_hide_or_break_agent(tmp_path, monkeypatch
 def test_stored_label_tolerance_does_not_mask_other_errors():
     with pytest.raises(ValidationError):
         parse_agent_config({"display_name": 123, "description": []}, "reviewer")
+
+
+@pytest.mark.parametrize("value", [0, "invalid", True])
+def test_stored_agent_ignores_invalid_max_turns(value):
+    config = parse_agent_config({"max_turns": value, "display_name": 123, "description": "healthy"}, "reviewer")
+
+    assert config.max_turns is None
+    assert config.description == "healthy"
+    assert parse_agent_config({"max_turns": 4}, "reviewer").max_turns == 4
+    with pytest.raises(ValidationError, match="description"):
+        parse_agent_config({"max_turns": value, "description": []}, "reviewer")

@@ -1681,6 +1681,10 @@ def test_build_run_config_client_recursion_limit_overrides_configured_default(_s
     [
         (None, {"max_turns": 7}, 1000, 4, None, 14),
         ({"configurable": {"max_turns": 6}}, None, 1000, 4, None, 12),
+        ({"configurable": {"max_turns": 2}, "recursion_limit": 1}, {"max_turns": None}, 1000, None, None, 4),
+        ({"configurable": {"max_turns": 2}, "recursion_limit": 1}, {"max_turns": False}, 1000, None, None, 4),
+        ({"configurable": {"max_turns": 2}, "context": {"max_turns": 0}, "recursion_limit": 1}, None, 1000, None, None, 4),
+        ({"configurable": {"max_turns": 0}, "recursion_limit": 1}, {"max_turns": 2}, 1000, None, None, 4),
         ({"recursion_limit": 100}, None, 1000, 4, None, 100),
         ({"recursion_limit": 500}, None, 100, 4, None, 100),
         ({"recursion_limit": True}, None, 1000, 4, None, 8),
@@ -1688,11 +1692,24 @@ def test_build_run_config_client_recursion_limit_overrides_configured_default(_s
         ({"recursion_limit": 1000}, {"recursion_limit_is_fallback": True}, 1000, 4, 5, 10),
         ({"recursion_limit": 1000}, {"recursion_limit_is_fallback": True}, 1000, None, None, 1000),
     ],
-    ids=["request-context", "legacy-configurable", "explicit-default", "clamped-explicit", "invalid-explicit", "web-global", "web-agent", "web-no-turn-budget"],
+    ids=[
+        "request-context",
+        "legacy-configurable",
+        "null-context",
+        "boolean-context",
+        "invalid-config-context",
+        "invalid-configurable",
+        "explicit-default",
+        "clamped-explicit",
+        "invalid-explicit",
+        "web-global",
+        "web-agent",
+        "web-no-turn-budget",
+    ],
 )
 def test_gateway_resolves_lead_turn_budget(request_config, request_context, ceiling, global_turns, agent_turns, expected):
     from app.gateway.services import build_run_config, merge_run_context_overrides
-    from deerflow.agents.lead_agent.agent import _get_runtime_config, _resolve_lead_recursion_limit
+    from deerflow.agents.lead_agent.agent import _get_runtime_config, _install_lead_turn_budget
     from deerflow.config.agents_config import AgentConfig
     from deerflow.config.app_config import AppConfig
 
@@ -1700,7 +1717,7 @@ def test_gateway_resolves_lead_turn_budget(request_config, request_context, ceil
     config = build_run_config("thread-1", request_config, None, app_config=app_config)
     merge_run_context_overrides(config, request_context)
     agent_config = AgentConfig(name="custom", max_turns=agent_turns) if agent_turns is not None else None
-    translated = _resolve_lead_recursion_limit(_get_runtime_config(config), config=config, agent_config=agent_config, app_config=app_config, middlewares=[])
+    translated = _install_lead_turn_budget(_get_runtime_config(config), config=config, agent_config=agent_config, app_config=app_config, middlewares=[])
 
     assert (config["recursion_limit"] if translated is None else translated) == expected
 

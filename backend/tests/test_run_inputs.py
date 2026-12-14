@@ -465,7 +465,7 @@ async def test_queued_input_preserves_parent_step_limit_precedence(input_store, 
 
     from app.gateway import run_inputs, services
     from app.gateway.routers import thread_runs
-    from deerflow.agents.lead_agent.agent import _get_runtime_config, _resolve_lead_recursion_limit
+    from deerflow.agents.lead_agent.agent import _get_runtime_config, _install_lead_turn_budget
     from deerflow.config.app_config import AppConfig
     from deerflow.runtime.runs.manager import RunManager
 
@@ -501,7 +501,7 @@ async def test_queued_input_preserves_parent_step_limit_precedence(input_store, 
     app_config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}, "max_turns": 4, "max_recursion_limit": 1000})
     config = services.build_run_config("queue-thread", dispatched.config, None, app_config=app_config)
     services.merge_run_context_overrides(config, dispatched.context)
-    translated = _resolve_lead_recursion_limit(_get_runtime_config(config), config=config, agent_config=None, app_config=app_config, middlewares=[])
+    translated = _install_lead_turn_budget(_get_runtime_config(config), config=config, agent_config=None, app_config=app_config, middlewares=[])
     assert (config["recursion_limit"] if translated is None else translated) == expected_limit
 
 
