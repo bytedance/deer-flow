@@ -2225,11 +2225,18 @@ export function useThreadStream({
   });
   const completedRunIdsRef = useRef(new Set<string>());
   const runs = runsQuery.data;
-  const activeRunId = runs?.find(
-    (run) =>
-      ACTIVE_RUN_STATUSES.has(run.status) &&
-      !completedRunIdsRef.current.has(run.run_id),
-  )?.run_id;
+  // React Query keeps the last successful list during a failed or slow
+  // refresh. A snapshot that disagreed with the stream cannot take over
+  // once that stream finishes. A new list can identify the next run.
+  const conflictingRunsRef = useRef<AppRun[] | undefined>(undefined);
+  const activeRunId =
+    runs === conflictingRunsRef.current
+      ? undefined
+      : runs?.find(
+          (run) =>
+            ACTIVE_RUN_STATUSES.has(run.status) &&
+            !completedRunIdsRef.current.has(run.run_id),
+        )?.run_id;
   const endedRunIds = useMemo(
     () =>
       new Set(
@@ -2298,6 +2305,7 @@ export function useThreadStream({
       submittedRunIdRef.current = null;
       sdkRunIdRef.current = null;
       conflictingInputRef.current = null;
+      conflictingRunsRef.current = undefined;
       observedRunRef.current = undefined;
       statusOnlyRunRef.current = null;
       setUsageRun(undefined);
@@ -2846,11 +2854,17 @@ export function useThreadStream({
       isThreadLoading ||
       !activeRunId ||
       activeRunId === sdkRun);
-  const knownActiveRunId = following
-    ? activeFromInputs === sdkRun || activeRunId === sdkRun
-      ? sdkRun
-      : undefined
-    : (activeFromInputs ?? activeRunId);
+  // On the render that first sees the end, the effect below has not
+  // recorded conflicts yet. Preserve a genuine handoff reported together
+  // with the previous run's terminal record.
+  const ending = sdkRun && usageRunEnded && !endedRunIds.has(sdkRun);
+  const knownActiveRunId = ending
+    ? undefined
+    : following
+      ? activeFromInputs === sdkRun || activeRunId === sdkRun
+        ? sdkRun
+        : undefined
+      : (activeFromInputs ?? activeRunId);
   const inputTarget =
     inputCapability && activeFromInputs === knownActiveRunId
       ? activeFromInputs
@@ -3078,13 +3092,11 @@ export function useThreadStream({
   useEffect(() => {
     if (!onStreamThreadId || onStreamThreadId !== threadId || isMock) return;
     if (observedRunRef.current?.run_id !== observedId) return;
-    if (
-      sdkRun &&
-      inputActiveRunId &&
-      sdkRun !== inputActiveRunId &&
-      !usageRunEnded
-    ) {
-      conflictingInputRef.current = inputActiveRunId;
+    if (sdkRun && (following || ending)) {
+      if (inputActiveRunId && sdkRun !== inputActiveRunId)
+        conflictingInputRef.current = inputActiveRunId;
+      if (activeRunId && sdkRun !== activeRunId)
+        conflictingRunsRef.current = runs;
     }
     if (!isThreadLoading && usageRunEnded) sdkRunIdRef.current = null;
     const newlyEnded =
@@ -3104,8 +3116,12 @@ export function useThreadStream({
     if (newlyEnded)
       invalidateStoppedThreadCaches(queryClient, onStreamThreadId);
   }, [
+    activeRunId,
     endedRunIds,
+    ending,
+    following,
     inputActiveRunId,
+    runs,
     sdkRun,
     isThreadLoading,
     isMock,

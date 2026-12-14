@@ -8,7 +8,7 @@ import { getAPIClient, RunStreamEnded } from "@/core/api/api-client";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
-import { useThreadStream } from "@/core/threads/hooks";
+import { useThreadStream, useThreadTokenUsage } from "@/core/threads/hooks";
 
 // Drives the real SDK useStream (not a mock) so the test pins the SDK
 // behavior the hook relies on: one same-tab reconnect from the lg:stream
@@ -87,12 +87,15 @@ function renderThread(
   });
   if (cachedRuns) queryClient.setQueryData(["thread", "thread-1"], cachedRuns);
   const rendered = renderHook(
-    () =>
-      useThreadStream({
+    () => {
+      const stream = useThreadStream({
         context: DEFAULT_LOCAL_SETTINGS.context,
         threadId: "thread-1",
         onFinish,
-      }),
+      });
+      const usage = useThreadTokenUsage("thread-1", stream.tokenUsageRun);
+      return { ...stream, usage };
+    },
     { wrapper: createWrapper(queryClient) },
   );
   return { queryClient, ...rendered };
@@ -128,35 +131,71 @@ afterEach(() => {
   rs.restoreAllMocks();
 });
 
-test("keeps a native reconnect ahead of a cached older active run on mount", async () => {
-  window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
-  const previous = { ...ACTIVE_RUN, run_id: "previous" };
-  clientMockState.listRuns.mockResolvedValue([]);
-  let finish!: () => void;
-  clientMockState.joinStream.mockImplementation(async function* () {
-    yield { event: "values", data: { messages: [] } };
-    await new Promise<void>((resolve) => {
-      finish = resolve;
-    });
-    yield {
-      event: "custom",
-      data: new RunStreamEnded("thread-1", "run-active"),
-    };
-  });
-  const { result, unmount } = renderThread(undefined, [previous]);
-  try {
-    await flushFrames();
-    expect(window.sessionStorage.getItem("lg:stream:thread-1")).toBe(
-      "run-active",
+test.each(["empty", "failed", "pending"])(
+  "keeps a native reconnect ahead of a cached older active run with %s reads",
+  async (mode) => {
+    window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
+    const previous = { ...ACTIVE_RUN, run_id: "previous" };
+    if (mode === "failed")
+      clientMockState.listRuns.mockRejectedValue(new Error("offline"));
+    else if (mode === "pending")
+      clientMockState.listRuns.mockImplementation(
+        () => new Promise<Run[]>(() => undefined),
+      );
+    else clientMockState.listRuns.mockResolvedValue([]);
+    const original = fetch;
+    let total = 120;
+    const reads: boolean[] = [];
+    rs.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (!path.includes("/token-usage")) return original(input, init);
+        reads.push(path.includes("include_active=true"));
+        return Response.json({ thread_id: "thread-1", total_tokens: total });
+      },
     );
-    act(() => finish());
-    await flushFrames();
-    expect(clientMockState.joinStream).toHaveBeenCalledTimes(1);
-    expect(result.current.tokenUsageRun.settledRunId).toBe("run-active");
-  } finally {
-    unmount();
-  }
-});
+    let finish!: () => void;
+    clientMockState.joinStream.mockImplementation(async function* () {
+      yield { event: "values", data: { messages: [] } };
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      yield {
+        event: "custom",
+        data: new RunStreamEnded("thread-1", "run-active"),
+      };
+    });
+    const { result, unmount } = renderThread(undefined, [previous]);
+    try {
+      await flushFrames();
+      expect(window.sessionStorage.getItem("lg:stream:thread-1")).toBe(
+        "run-active",
+      );
+      reads.length = 0;
+      act(() => finish());
+      await flushFrames();
+      expect(clientMockState.joinStream).toHaveBeenCalledTimes(1);
+      expect(result.current.tokenUsageRun.settledRunId).toBe("run-active");
+      expect(reads).toEqual([false]);
+      total = 160;
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(3001);
+      });
+      await flushFrames();
+      expect(reads).toEqual([false, false]);
+      expect(result.current.usage.data?.total_tokens).toBe(160);
+      expect(clientMockState.joinStream).toHaveBeenCalledTimes(1);
+    } finally {
+      unmount();
+    }
+  },
+);
 
 test.each(["terminal preflight", "end frame", "error frame"])(
   "settles on %s even without a history head or runs list",
