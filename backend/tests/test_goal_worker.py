@@ -1066,14 +1066,30 @@ async def test_goal_worker_stands_down_when_thread_changes_before_continuation(m
 
 
 @pytest.mark.asyncio
-async def test_goal_worker_stands_down_without_durable_assistant_receipt():
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [HumanMessage(content="Please finish this task.")],
+        [
+            HumanMessage(content="Please finish this task."),
+            AIMessage(content="Part one is ready."),
+            HumanMessage(content="Continue", additional_kwargs={"hide_from_ui": True, "deerflow_goal_continuation": True}),
+            AIMessage(content="", tool_calls=[{"name": "report_status", "args": {}, "id": "status"}]),
+            ToolMessage(content="Part one is ready.", tool_call_id="status", name="report_status"),
+        ],
+        [HumanMessage(content="Review the chart."), AIMessage(content="Please upload it."), HumanMessage(content=[{"type": "image_url", "image_url": {"url": "https://example.invalid/chart.png"}}])],
+    ],
+    ids=["first-turn", "tool-only-continuation", "image-only-followup"],
+)
+async def test_goal_worker_stands_down_without_durable_assistant_receipt(messages):
+    evaluator = _FailingEvaluatorModel(AssertionError("Unexpected evaluation"))
     checkpointer = InMemorySaver()
     thread_id = "no-receipt-thread"
     await _seed_goal_thread(
         checkpointer,
         thread_id=thread_id,
         goal_text="Finish all tests",
-        messages=[HumanMessage(content="Please finish this task.")],
+        messages=messages,
     )
     bridge = _CollectingBridge()
 
@@ -1085,11 +1101,14 @@ async def test_goal_worker_stands_down_without_durable_assistant_receipt():
         run_id="run-7",
         model_name="test-model",
         app_config=None,
+        evaluator_model_factory=lambda: evaluator,
     )
 
+    assert evaluator.calls == 0
     assert continuation is None
     latest_goal = await read_thread_goal(checkpointer, thread_id)
     assert latest_goal is not None
+    assert latest_goal["continuation_count"] == 0
     assert latest_goal["last_evaluation"]["blocker"] == "run_failed"
     assert latest_goal["last_evaluation"]["stand_down_reason"] == "no_durable_end_of_turn"
 
