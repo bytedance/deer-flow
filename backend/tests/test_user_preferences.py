@@ -132,7 +132,7 @@ async def test_preferences_requires_authentication_and_expected_identity(api):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("locale", ["en-US", "zh-CN"])
+@pytest.mark.parametrize("locale", ["en-US", "zh-CN", "tr-TR"])
 async def test_preferences_api_stores_the_ui_locale(api, preference_repo, locale):
     # The web app syncs its UI language here; scheduled-task IM notices use it.
     client, _ = api

@@ -12,9 +12,9 @@ import {
 } from "react";
 
 import { getLocaleFromCookie, setLocaleInCookie } from "./cookies";
-import { DEFAULT_LOCALE, normalizeLocale } from "./locale";
+import { DEFAULT_LOCALE, normalizeLocale, type Locale } from "./locale";
 
-export type LandingLocale = "en-US" | "zh-CN";
+export type LandingLocale = Locale;
 export type LandingDocsLang = "en" | "zh";
 
 export type LandingLocaleContextValue = {
@@ -39,7 +39,7 @@ const LandingLocaleContext = createContext<LandingLocaleContextValue | null>(
 
 /**
  * Lightweight client locale context for the landing page.
- * Intentionally avoids importing the workspace's 245 KB translation dictionaries
+ * Intentionally avoids importing the workspace's translation dictionaries
  * so `/` remains statically prerenderable and well inside its JS bundle budget.
  */
 export function LandingLocaleProvider({

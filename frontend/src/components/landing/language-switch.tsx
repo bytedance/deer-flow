@@ -23,6 +23,7 @@ const LANGUAGE_OPTIONS: ReadonlyArray<{
   shortLabel: string;
 }> = [
   { locale: "en-US", label: "English", shortLabel: "EN" },
+  { locale: "tr-TR", label: "Türkçe", shortLabel: "TR" },
   { locale: "zh-CN", label: "简体中文", shortLabel: "中文" },
 ];
 
@@ -39,9 +40,15 @@ export function LanguageSwitch({ className, locale }: LanguageSwitchProps) {
   const pathname = usePathname();
   const router = useRouter();
 
-  const currentShortLabel = activeLocale === "zh-CN" ? "中文" : "EN";
+  const currentShortLabel =
+    LANGUAGE_OPTIONS.find((option) => option.locale === activeLocale)
+      ?.shortLabel ?? "EN";
   const triggerAriaLabel =
-    activeLocale === "zh-CN" ? "切换语言" : "Switch language";
+    activeLocale === "tr-TR"
+      ? "Dili değiştir"
+      : activeLocale === "zh-CN"
+        ? "切换语言"
+        : "Switch language";
 
   const handleSelect = (nextLocale: LandingLocale) => {
     setLocaleInCookie(nextLocale);

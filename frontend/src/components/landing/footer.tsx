@@ -63,68 +63,107 @@ function DeerFlowFooterMark() {
 }
 
 function getFooterCopy(locale: LandingLocale, docsLang: LandingDocsLang) {
+  const isTr = locale === "tr-TR";
   const isZh = locale === "zh-CN";
 
   const columns: FooterColumn[] = [
     {
-      heading: isZh ? "产品" : "Product",
+      heading: isTr ? "Ürün" : isZh ? "产品" : "Product",
       links: [
-        { label: isZh ? "架构总览" : "Architecture", href: "/#architecture" },
-        { label: isZh ? "精选案例" : "Case Studies", href: "/#case-studies" },
-        { label: isZh ? "技能系统" : "Skills", href: "/#skills" },
-        { label: isZh ? "隔离沙箱" : "Sandbox", href: "/#sandbox" },
-        { label: isZh ? "最新特性" : "What's New", href: "/#whats-new" },
+        {
+          label: isTr ? "Mimari" : isZh ? "架构总览" : "Architecture",
+          href: "/#architecture",
+        },
+        {
+          label: isTr
+            ? "Kullanım örnekleri"
+            : isZh
+              ? "精选案例"
+              : "Case Studies",
+          href: "/#case-studies",
+        },
+        {
+          label: isTr ? "Beceriler" : isZh ? "技能系统" : "Skills",
+          href: "/#skills",
+        },
+        {
+          label: isTr ? "Yalıtılmış ortam" : isZh ? "隔离沙箱" : "Sandbox",
+          href: "/#sandbox",
+        },
+        {
+          label: isTr ? "Yenilikler" : isZh ? "最新特性" : "What's New",
+          href: "/#whats-new",
+        },
       ],
     },
     {
-      heading: isZh ? "核心能力" : "Capabilities",
+      heading: isTr ? "Yetenekler" : isZh ? "核心能力" : "Capabilities",
       links: [
         {
-          label: isZh ? "模型与服务商" : "Models & Providers",
+          label: isTr
+            ? "Modeller ve sağlayıcılar"
+            : isZh
+              ? "模型与服务商"
+              : "Models & Providers",
           href: `/${docsLang}/docs/reference/model-providers`,
         },
         {
-          label: isZh ? "MCP 工具" : "MCP Tools",
+          label: isTr ? "MCP araçları" : isZh ? "MCP 工具" : "MCP Tools",
           href: `/${docsLang}/docs/harness/mcp`,
         },
         {
-          label: isZh ? "技能生态" : "Skills Ecosystem",
+          label: isTr
+            ? "Beceri ekosistemi"
+            : isZh
+              ? "技能生态"
+              : "Skills Ecosystem",
           href: `/${docsLang}/docs/harness/skills`,
         },
         {
-          label: isZh ? "扩展与插件" : "Extensions",
+          label: isTr ? "Eklentiler" : isZh ? "扩展与插件" : "Extensions",
           href: `/${docsLang}/docs/harness/extensions`,
         },
         {
-          label: isZh ? "IM 渠道" : "IM Channels",
+          label: isTr
+            ? "Mesajlaşma kanalları"
+            : isZh
+              ? "IM 渠道"
+              : "IM Channels",
           href: `/${docsLang}/docs/application/configuration`,
         },
       ],
     },
     {
-      heading: isZh ? "开发者" : "Developers",
+      heading: isTr ? "Geliştiriciler" : isZh ? "开发者" : "Developers",
       links: [
         {
-          label: isZh ? "快速开始" : "Quick Start",
+          label: isTr ? "Hızlı başlangıç" : isZh ? "快速开始" : "Quick Start",
           href: `/${docsLang}/docs/application/quick-start`,
         },
         {
-          label: isZh ? "完整文档" : "Documentation",
+          label: isTr ? "Belgeler" : isZh ? "完整文档" : "Documentation",
           href: `/${docsLang}/docs`,
         },
         {
-          label: isZh ? "Harness 指南" : "Harness Guide",
+          label: isTr
+            ? "Ajan altyapısı kılavuzu"
+            : isZh
+              ? "Harness 指南"
+              : "Harness Guide",
           href: `/${docsLang}/docs/harness/quick-start`,
         },
         {
-          label: isZh ? "部署指南" : "Deployment",
+          label: isTr ? "Dağıtım" : isZh ? "部署指南" : "Deployment",
           href: `/${docsLang}/docs/application/deployment-guide`,
         },
-        { label: isZh ? "技术博客" : "Blog", href: "/blog/posts" },
+        {
+          label: isTr ? "Blog" : isZh ? "技术博客" : "Blog",
+          href: "/blog/posts",
+        },
       ],
     },
     {
-      heading: isZh ? "开源社区" : "Community",
+      heading: isTr ? "Topluluk" : isZh ? "开源社区" : "Community",
       links: [
         {
           label: "GitHub",
@@ -132,22 +171,26 @@ function getFooterCopy(locale: LandingLocale, docsLang: LandingDocsLang) {
           external: true,
         },
         {
-          label: isZh ? "社区讨论" : "Discussions",
+          label: isTr ? "Tartışmalar" : isZh ? "社区讨论" : "Discussions",
           href: "https://github.com/bytedance/deer-flow/discussions",
           external: true,
         },
         {
-          label: isZh ? "问题反馈" : "Issues",
+          label: isTr ? "Sorunlar" : isZh ? "问题反馈" : "Issues",
           href: "https://github.com/bytedance/deer-flow/issues",
           external: true,
         },
         {
-          label: isZh ? "参与贡献" : "Contributing",
+          label: isTr ? "Katkıda bulunma" : isZh ? "参与贡献" : "Contributing",
           href: "https://github.com/bytedance/deer-flow/blob/main/CONTRIBUTING.md",
           external: true,
         },
         {
-          label: isZh ? "进入工作区" : "Open Workspace",
+          label: isTr
+            ? "Çalışma alanını aç"
+            : isZh
+              ? "进入工作区"
+              : "Open Workspace",
           href: "/workspace",
         },
       ],
@@ -155,24 +198,40 @@ function getFooterCopy(locale: LandingLocale, docsLang: LandingDocsLang) {
   ];
 
   return {
-    mission: isZh
-      ? "面向长周期任务的开源超级智能体 Harness——将隔离沙箱、长期记忆、渐进式技能与子智能体编排融为一体。"
-      : "An open-source super agent harness for long-horizon work — uniting isolated sandboxes, persistent memory, progressive skills, and subagent orchestration.",
-    quickStartEyebrow: isZh ? "本地快速运行" : "RUN LOCALLY",
-    docsLinkLabel: isZh ? "阅读文档" : "Docs",
+    mission: isTr
+      ? "Uzun süreli işler için yalıtılmış ortamları, kalıcı belleği, aşamalı becerileri ve alt ajanları bir araya getiren açık kaynaklı ajan altyapısı."
+      : isZh
+        ? "面向长周期任务的开源超级智能体 Harness——将隔离沙箱、长期记忆、渐进式技能与子智能体编排融为一体。"
+        : "An open-source super agent harness for long-horizon work — uniting isolated sandboxes, persistent memory, progressive skills, and subagent orchestration.",
+    quickStartEyebrow: isTr
+      ? "YEREL OLARAK ÇALIŞTIR"
+      : isZh
+        ? "本地快速运行"
+        : "RUN LOCALLY",
+    docsLinkLabel: isTr ? "Belgeler" : isZh ? "阅读文档" : "Docs",
     githubLinkLabel: "GitHub",
-    copyCommandAria: isZh ? "复制启动命令" : "Copy quick-start commands",
-    copiedLabel: isZh ? "已复制" : "Copied",
-    copiedAnnouncement: isZh
-      ? "已复制启动命令到剪贴板"
-      : "Quick-start commands copied to clipboard",
-    copyFailedHint: isZh
-      ? "无法自动复制，请选中上方命令手动复制。"
-      : "Couldn't copy automatically. Select and copy the command above.",
-    license: isZh ? "MIT 开源许可证" : "MIT License",
-    attribution: isZh
-      ? "由 ByteDance 开源并持续维护"
-      : "Open-sourced by ByteDance",
+    copyCommandAria: isTr
+      ? "Hızlı başlangıç komutlarını kopyala"
+      : isZh
+        ? "复制启动命令"
+        : "Copy quick-start commands",
+    copiedLabel: isTr ? "Kopyalandı" : isZh ? "已复制" : "Copied",
+    copiedAnnouncement: isTr
+      ? "Hızlı başlangıç komutları panoya kopyalandı"
+      : isZh
+        ? "已复制启动命令到剪贴板"
+        : "Quick-start commands copied to clipboard",
+    copyFailedHint: isTr
+      ? "Otomatik kopyalanamadı. Yukarıdaki komutu seçip kopyalayın."
+      : isZh
+        ? "无法自动复制，请选中上方命令手动复制。"
+        : "Couldn't copy automatically. Select and copy the command above.",
+    license: isTr ? "MIT Lisansı" : isZh ? "MIT 开源许可证" : "MIT License",
+    attribution: isTr
+      ? "ByteDance tarafından açık kaynak olarak yayımlandı"
+      : isZh
+        ? "由 ByteDance 开源并持续维护"
+        : "Open-sourced by ByteDance",
     columns,
   };
 }

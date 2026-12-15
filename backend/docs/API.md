@@ -55,7 +55,7 @@ authorization credential. PAT, internal, and auth-disabled callers receive
 
 All five fields accept `null` to restore the default. `mode` accepts `flash`,
 `thinking`, `pro`, or `ultra`; `reasoning_effort` accepts `minimal`, `low`,
-`medium`, or `high`; `locale` accepts `en-US` or `zh-CN`; model names are at
+`medium`, or `high`; `locale` accepts `en-US`, `zh-CN` or `tr-TR`; model names are at
 most 200 characters. Unknown fields and
 invalid values return `422`. Missing preferences read as `null`. Separate-field
 patches preserve each other's changes, and same-field writes are last-commit-wins.
@@ -503,7 +503,7 @@ but did not present.
 
 **Client Context:**
 
-Top-level `context.locale` accepts `en-US` or `zh-CN` as the current run's
+Top-level `context.locale` accepts `en-US`, `zh-CN` or `tr-TR` as the current run's
 preferred response and automatic DeerMem-writing language. Explicit user
 language requests take precedence. Unsupported values are ignored. The value
 is runtime-only and is not a checkpoint `configurable` default; legacy

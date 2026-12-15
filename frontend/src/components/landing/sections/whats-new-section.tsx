@@ -1,11 +1,7 @@
 import { ArrowUpRight } from "lucide-react";
 import Link from "next/link";
 
-import {
-  DEFAULT_LOCALE,
-  getLangByLocale,
-  type Locale,
-} from "@/core/i18n/locale";
+import { DEFAULT_LOCALE, type Locale } from "@/core/i18n/locale";
 import { cn } from "@/lib/utils";
 
 import { Section } from "../section";
@@ -96,6 +92,76 @@ const WHATS_NEW_COPY: Record<Locale, WhatsNewCopy> = {
       },
     ],
   },
+  "tr-TR": {
+    eyebrow: "DeerFlow 2.0",
+    title: "DeerFlow 2.0’da yenilikler",
+    subtitle:
+      "Derin araştırma prototipinden gerçek iş akışlarına hazır, genişletilebilir bir ajan altyapısına dönüştü.",
+    features: [
+      {
+        featured: true,
+        badge: "Bağlam mühendisliği",
+        meta: "Bellek ve sıkıştırma",
+        title: "Uzun ve kısa süreli bellek",
+        description:
+          "Kullanıcı tercihlerini, yapılandırılmış bilgileri ve oturum hedeflerini korur. Uzun işlem geçmişini otomatik sıkıştırarak ajanın saatler boyunca verimli çalışmasını sağlar.",
+        pills: [
+          "Konuşmalar arası bilgi",
+          "Otomatik sıkıştırma",
+          "Yapılandırılmış hatırlama",
+        ],
+        linkLabel: "Bellek belgeleri",
+        hrefPath: "/docs/harness/memory",
+      },
+      {
+        featured: true,
+        badge: "Uzun süren görevler",
+        meta: "LangGraph çalışma ortamı",
+        title: "Planlama ve alt görevler",
+        description:
+          "Karmaşık hedefleri açık planlara ayırır ve görevleri sırayla veya paralel çalışan alt ajanlara devreder. Her dal kendi sınırlı bağlamında çalışır.",
+        pills: ["Paralel dağıtım", "Sınırlı araç kümeleri", "Durum kaydı"],
+        linkLabel: "Alt ajan belgeleri",
+        hrefPath: "/docs/harness/subagents",
+      },
+      {
+        badge: "Genişletilebilir",
+        meta: "Beceriler · MCP · Eklentiler",
+        title: "Beceriler ve araçlar",
+        description:
+          "Çekirdek kodu değiştirmeden yerleşik araçları, MCP sunucularını ve Markdown becerilerini ekleyin veya değiştirin.",
+        linkLabel: "Beceriler ve MCP",
+        hrefPath: "/docs/harness/skills",
+      },
+      {
+        badge: "Kalıcı",
+        meta: "Docker · K8s · Yerel",
+        title: "Dosya sistemli yalıtılmış ortam",
+        description:
+          "Gerçek bir bilgisayardaki gibi yalıtılmış bir çalışma alanında dosya okuyup yazın, kabuk komutları çalıştırın ve çıktıları inceleyin.",
+        linkLabel: "Yalıtılmış ortam kılavuzu",
+        hrefPath: "/docs/harness/sandbox",
+      },
+      {
+        badge: "Esnek",
+        meta: "OpenAI uyumlu",
+        title: "Çoklu model desteği",
+        description:
+          "Doubao, DeepSeek, OpenAI, Claude, Gemini ve OpenAI uyumlu tüm akıl yürütme veya çok modlu modellerle çalışır.",
+        linkLabel: "Yapılandırma",
+        hrefPath: "/docs/harness/configuration",
+      },
+      {
+        badge: "MIT Lisansı",
+        meta: "Kendi sunucunuzda",
+        title: "Açık kaynak",
+        description:
+          "Şeffaf altyapı ve genişletilebilir eklenti sözleşmesiyle kendi sunucunuzda tam denetim sağlar.",
+        linkLabel: "GitHub’da görüntüle",
+        externalHref: "https://github.com/bytedance/deer-flow",
+      },
+    ],
+  },
   "zh-CN": {
     eyebrow: "DeerFlow 2.0",
     title: "DeerFlow 2.0 新特性",
@@ -172,7 +238,7 @@ export function WhatsNewSection({
   locale?: Locale;
 }) {
   const copy = WHATS_NEW_COPY[locale] ?? WHATS_NEW_COPY["en-US"];
-  const lang = getLangByLocale(locale);
+  const lang = locale === "zh-CN" ? "zh" : "en";
 
   return (
     <Section

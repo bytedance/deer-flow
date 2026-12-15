@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 # Languages of DeerFlow's own IM texts (scheduled-task notices, /connect and
 # /goal replies): the web UI's languages.
-NotificationLocale = Literal["en-US", "zh-CN"]
+NotificationLocale = Literal["en-US", "zh-CN", "tr-TR"]
 
 
 class BindingCodeChannelConnectionConfig(BaseModel):

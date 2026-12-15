@@ -15,9 +15,10 @@ import {
 } from "lucide-react";
 import { type KeyboardEvent, useId, useRef, useState } from "react";
 
+import type { Locale } from "@/core/i18n/locale";
 import { cn } from "@/lib/utils";
 
-export type ArchitectureLocale = "en-US" | "zh-CN";
+export type ArchitectureLocale = Locale;
 
 export type ArchitectureDiagramProps = {
   className?: string;
@@ -201,6 +202,119 @@ const BLUEPRINT_COPY: Record<ArchitectureLocale, BlueprintCopy> = {
         subtitle: "External Servers",
         inspectTrace:
           "mcp: attach stdio & SSE external tool servers with scoped per-thread execution",
+      },
+    ],
+  },
+  "tr-TR": {
+    regionLabel: "DeerFlow üç katmanlı ajan mimarisi",
+    headerTitle: "AJAN MİMARİSİ",
+    tablistLabel: "İş akışı yürütme modları",
+    tier1Label: "01 · GİRİŞ VE TETİKLEYİCİLER",
+    tier2Badge: "02 · DEERFLOW · KONUŞMAYA ÖZEL ORTAM",
+    tier3Label: "03 · EKLENTİ KATMANI",
+    tracePrefix: "iz ›",
+    modulePrefix: "modül ›",
+    modes: [
+      {
+        id: "research",
+        label: "Araştırma",
+        harnessStatus: "PARALEL DAĞITIM",
+        activeEntry: "web",
+        activeEngines: ["lead", "subagents"],
+        activeModules: ["models", "skills", "mcp"],
+        trace:
+          "skill:deep-research yükle → 2 alt ajan başlat → mcp:web-search → raporu sun",
+      },
+      {
+        id: "sandbox",
+        label: "Kod ve yalıtım",
+        harnessStatus: "YALITILMIŞ İŞLEM",
+        activeEntry: "api",
+        activeEngines: ["lead", "subagents"],
+        activeModules: ["models", "sandboxes", "skills"],
+        trace:
+          "/mnt/user-data bağla → skill:code-review yükle → sandbox:exec testleri → çıktıyı aktar",
+      },
+      {
+        id: "im-bot",
+        label: "Sohbet botu",
+        harnessStatus: "KONUŞMA BELLEĞİ",
+        activeEntry: "im",
+        activeEngines: ["lead"],
+        activeModules: ["models", "mcp"],
+        trace:
+          "lark:mention → konuşma belleğini getir → mcp:issue-tracker → yanıtı aktar",
+      },
+    ],
+    entries: [
+      {
+        id: "web",
+        modeId: "research",
+        icon: Globe,
+        title: "Web çalışma alanı",
+        subtitle: "Sohbet ve çıktılar",
+      },
+      {
+        id: "im",
+        modeId: "im-bot",
+        icon: MessageSquare,
+        title: "Mesajlaşma",
+        subtitle: "Lark · Slack · TG",
+      },
+      {
+        id: "api",
+        modeId: "sandbox",
+        icon: Webhook,
+        title: "API ve zamanlama",
+        subtitle: "Gateway · Cron",
+      },
+    ],
+    engines: [
+      {
+        id: "lead",
+        icon: Workflow,
+        title: "Ana ajan döngüsü",
+        subtitle: "Model seçimi · Bağlam sıkıştırma · Bellek",
+      },
+      {
+        id: "subagents",
+        icon: Layers,
+        title: "Alt ajan yönetimi",
+        subtitle: "Paralel çalışma · Görev devri",
+      },
+    ],
+    modules: [
+      {
+        id: "models",
+        icon: Cpu,
+        title: "Modeller",
+        subtitle: "Çoklu LLM",
+        inspectTrace:
+          "modeller: akıl yürütme ve hızlı yanıtları OpenAI, Anthropic, DeepSeek ve yerel uç noktalara yönlendir",
+      },
+      {
+        id: "sandboxes",
+        icon: Box,
+        title: "Yalıtılmış ortamlar",
+        subtitle: "Docker / K8s / Yerel",
+        inspectTrace:
+          "yalıtım: /mnt/user-data çalışma alanı, yüklemeler ve çıktılarla konuşmaya özel bash ortamı",
+      },
+      {
+        id: "skills",
+        icon: Sparkles,
+        title: "Beceriler",
+        subtitle: "Aşamalı SKILL.md",
+        inspectTrace:
+          "beceriler: önce kısa tanımları dizine ekle, tam talimatları yalnızca eşleşme olursa yükle",
+      },
+      {
+        id: "mcp",
+        icon: Plug,
+        title: "MCP araçları",
+        subtitle: "Harici sunucular",
+        inspectTrace:
+          "mcp: konuşmaya özel yetkilerle harici stdio ve SSE araç sunucularını bağla",
       },
     ],
   },

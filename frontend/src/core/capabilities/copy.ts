@@ -34,6 +34,43 @@ const en = {
   noPlugins: "No configured plugins",
   invalidUrl: "Enter an HTTP or HTTPS server URL.",
 };
+const tr: typeof en = {
+  platformTitle: "Platformun sundukları",
+  platformHint: "Dağıtım ayarlarından yönetilen ortak yetenekler.",
+  personalTitle: "Eklentilerim",
+  personalHint:
+    "Bağlantılarınız ve ayarlarınız yalnızca hesabınızda kullanılır.",
+  install: "Eklentiyi yapılandır",
+  name: "Bağlantı adı",
+  url: "Sunucu URL’si",
+  authorization: "Yetkilendirme başlığı (isteğe bağlı)",
+  access_token: "Erişim belirteci",
+  sign_secret: "Bot imzalama anahtarı",
+  webhook_key: "Bot webhook anahtarı (URL’deki key parametresi)",
+  save: "Yapılandırmayı kaydet",
+  accountHint:
+    "Bu yapılandırma hesabınıza kaydedilir ve yalnızca sizin çalıştırmalarınızda kullanılır.",
+  saved: "Yapılandırma kaydedildi",
+  unknown: "Kontrol edilmedi",
+  required: "Hesap gerekli",
+  configured: "Kimlik bilgileri ayarlandı",
+  notConfigured: "Yapılandırılmadı",
+  connected: "Hesap bağlandı",
+  notRequired: "Yapılandırılmış hesap yok",
+  catalogError: "Eklenti dizini yüklenemedi",
+  adapterError: "Entegrasyon durumu alınamadı",
+  installed: "Yapılandırıldı",
+  selectionTitle: "Eklentiler ve beceriler",
+  plugins: "MCP eklentileri",
+  skills: "Beceriler (entegrasyon becerileri dahil)",
+  all: "Etkin olanların tümünü kullan",
+  selected: "Yetenekleri seç",
+  unavailable: "Kullanılamıyor",
+  hint: "Ajanın kullanabileceği eklenti ve becerileri seçin. Değişiklikler devredilen görevler dahil sonraki çalıştırmada uygulanır.",
+  version: "Katalog sürümü",
+  noPlugins: "Yapılandırılmış eklenti yok",
+  invalidUrl: "HTTP veya HTTPS sunucu URL’si girin.",
+};
 const zh: typeof en = {
   platformTitle: "平台提供",
   platformHint: "由平台统一配置，供所有用户使用。",
@@ -70,4 +107,4 @@ const zh: typeof en = {
   invalidUrl: "请输入 HTTP 或 HTTPS 服务地址。",
 };
 export const capabilityCopy = (locale: string) =>
-  locale === "zh-CN" ? zh : en;
+  locale === "zh-CN" ? zh : locale === "tr-TR" ? tr : en;

@@ -228,6 +228,150 @@ const INSPECTOR_COPY: Record<Locale, InspectorCopy> = {
       },
     ],
   },
+  "tr-TR": {
+    railAriaLabel: "Beceri yükleme adımları",
+    skillsListAriaLabel: "DeerFlow becerileri",
+    mountPath: "/mnt/skills/",
+    installedHeading: "Beceri dizini",
+    manifestOnlyLabel: "tanım",
+    loadedLabel: "yüklendi",
+    executingLabel: "çalışıyor",
+    fullPromptSuffix: "token (tam)",
+    manifestSuffix: "~180 token",
+    budgetTitle: "Bağlam bütçesi",
+    budgetSavedPrefix: "Tasarruf",
+    budgetSavedSuffix: "toplu yüklemeye göre",
+    eagerPrefix: "Tümü baştan yüklense:",
+    play: "Oynat",
+    pause: "Duraklat",
+    autoplayDisabledHint:
+      "Hareketi azaltma tercih edildiği için otomatik oynatma kapalı",
+    reset: "Sıfırla",
+    promptLabel: "EŞLEŞEN GÖREV",
+    frontmatterHeading: "01 · YAML üst bilgisi (her zaman dizinde)",
+    instructionsHeading: "02 · Gerektiğinde talimatlar ve referanslar",
+    sandboxHeading: "03 · Yalıtılmış ortam işlem kaydı",
+    onDemandHint:
+      "SKILL.md talimatlarının tamamını yüklemek için 02. adımı seçin veya Oynat’a basın.",
+    onDemandHintReducedMotion:
+      "SKILL.md talimatlarının tamamını yüklemek için 02. adımı seçin.",
+    executeHint:
+      "Paket betiklerini yalıtılmış ortamda çalıştırmak için 03. adıma geçin.",
+    artifactDelivered: "Çıktı kaydedildi",
+    stepStatus: {
+      discover: "Üst bilgi taranıyor",
+      load: "Eşleşen SKILL.md yükleniyor",
+      execute: "Yalıtılmış ortamda çalışıyor",
+    },
+    steps: [
+      {
+        id: "discover",
+        number: "01",
+        title: "Tanımı keşfet",
+        caption:
+          "Beceri başına yaklaşık 180 tokenlık YAML üst verisini dizine ekle.",
+      },
+      {
+        id: "load",
+        number: "02",
+        title: "Gerektiğinde yükle",
+        caption: "SKILL.md ve şablonları yalnızca eşleşme olduğunda oku.",
+      },
+      {
+        id: "execute",
+        number: "03",
+        title: "Yalıtılmış ortamda çalıştır",
+        caption: "Paket betiklerini çalıştır ve doğrulanmış çıktılar üret.",
+      },
+    ],
+    skills: [
+      {
+        id: "deep-research",
+        manifestTokens: 180,
+        fullTokens: 1420,
+        tagline: "Çok kaynaklı sentez ve atıflı raporlar",
+        prompt:
+          "Açık kaynaklı yalıtılmış ajan ortamlarını karşılaştır ve kaynak gösteren bir teknik özet hazırla.",
+        triggers: ["research", "citations", "literature", "brief"],
+        templateFile: "references/citation-matrix.md",
+        instructions: [
+          "Aramadan önce sorguyu birbirinden bağımsız 3–5 alt soruya böl.",
+          "İddiaları birincil belgeler ve karşılaştırma depolarıyla doğrula.",
+          "Bulguları kaynak bağlantılarıyla outputs/report.md dosyasına yaz.",
+        ],
+        command: "python /mnt/skills/deep-research/scripts/verify_links.py",
+        outputs: [
+          "18 birincil kaynak doğrulandı (bozuk bağlantı yok)",
+          "Karşılaştırma tablosu oluşturuldu (6 ortam × 5 boyut)",
+        ],
+        artifactPath: "/mnt/user-data/outputs/sandbox-brief.md",
+      },
+      {
+        id: "slide-deck",
+        manifestTokens: 175,
+        fullTokens: 1180,
+        tagline: "Yapılandırılmış anlatım ve HTML/PPTX sunumları",
+        prompt:
+          "Üçüncü çeyrek mimari inceleme notlarını 10 slaytlık yönetici sunumuna dönüştür.",
+        triggers: ["slides", "presentation", "deck", "pptx"],
+        templateFile: "templates/editorial-grid.json",
+        instructions: [
+          "Her slaytta tek bir sav ve en fazla 35 kelimelik açıklama kullan.",
+          "editorial-grid.json dosyasından uygun görsel düzenleri seç.",
+          "Son .pptx arşivini oluşturmadan önce vektör grafiklerini hazırla.",
+        ],
+        command:
+          "node /mnt/skills/slide-deck/scripts/build_deck.mjs --theme warm",
+        outputs: [
+          "Yazı düzeni ayarlanmış 10 slayt oluşturuldu",
+          "3 SVG mimari şeması eklendi",
+        ],
+        artifactPath: "/mnt/user-data/outputs/q3-architecture.pptx",
+      },
+      {
+        id: "data-analysis",
+        manifestTokens: 185,
+        fullTokens: 1540,
+        tagline: "Keşif amaçlı not defterleri ve grafikler",
+        prompt:
+          "subscriptions.csv içindeki müşteri kaybı nedenlerini analiz et ve kohort grafiklerini dışa aktar.",
+        triggers: ["csv", "pandas", "cohort", "statistics"],
+        templateFile: "references/chart-spec.md",
+        instructions: [
+          "Modellemeden önce şemayı, eksik değerleri ve aykırı değer dilimlerini incele.",
+          "Kohort bazında müşteri tutma tablolarını güven aralıklarıyla hesapla.",
+          "Özet not defteriyle birlikte yüksek çözünürlüklü PNG grafikler oluştur.",
+        ],
+        command: "python /mnt/skills/data-analysis/scripts/cohort_report.py",
+        outputs: [
+          "14 sütunda 148.290 satır incelendi",
+          "retention_heatmap.png ve summary.html oluşturuldu",
+        ],
+        artifactPath: "/mnt/user-data/outputs/churn-analysis.html",
+      },
+      {
+        id: "code-review",
+        manifestTokens: 170,
+        fullTokens: 1060,
+        tagline: "Değişiklik incelemesi, test eksikleri ve riskler",
+        prompt:
+          "Yalıtılmış ortam sağlayıcısının PR’ında eşzamanlılık ve temizleme hatalarını denetle.",
+        triggers: ["review", "diff", "audit", "regression"],
+        templateFile: "checklists/async-safety.md",
+        instructions: [
+          "Durum geçişlerini, zaman aşımı sonrasındaki temizliği ve hataların iletimini incele.",
+          "Zaman uyumsuz isteklerde engelleyici G/Ç işlemlerini ve açık kalan kaynakları işaretle.",
+          "Her ciddi bulguyu yeniden üretmek için basit bir test öner.",
+        ],
+        command: "python /mnt/skills/code-review/scripts/scan_diff.py --strict",
+        outputs: [
+          "Değişen 12 modül async-safety.md ile karşılaştırıldı",
+          "Yaşam döngüsündeki 2 uç durum düzeltme önerileriyle işaretlendi",
+        ],
+        artifactPath: "/mnt/user-data/outputs/review-summary.md",
+      },
+    ],
+  },
   "zh-CN": {
     railAriaLabel: "技能加载三阶段进度",
     skillsListAriaLabel: "DeerFlow 技能列表",

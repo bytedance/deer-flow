@@ -11,13 +11,14 @@ import {
 import Link from "next/link";
 import { type SVGProps, useEffect, useState } from "react";
 
+import type { Locale } from "@/core/i18n/locale";
 import { env } from "@/env";
 import { cn } from "@/lib/utils";
 
 import { ArchitectureDiagram } from "./architecture-diagram";
 import { LANDING_CONTAINER } from "./section";
 
-export type HeroLocale = "en-US" | "zh-CN";
+export type HeroLocale = Locale;
 
 export type HeroProps = {
   className?: string;
@@ -53,6 +54,18 @@ const HERO_COPY: Record<HeroLocale, HeroCopy> = {
     quickStart: "Quick Start",
     docs: "Docs",
     openSource: "Open Source",
+  },
+  "tr-TR": {
+    eyebrow: "AÇIK KAYNAKLI AJAN ALTYAPISI · V2",
+    description:
+      "Birden fazla modeli, konuşmaya özel yalıtılmış ortamları, kalıcı belleği, paralel alt ajanları, aşamalı yüklenen becerileri ve MCP araçlarını genişletilebilir tek bir LangGraph ortamında yönetin.",
+    partnership: "İş birliğiyle",
+    starsLabel: "Yıldız",
+    forksLabel: "Çatallama",
+    getStarted: "Başlayın",
+    quickStart: "Hızlı başlangıç",
+    docs: "Belgeler",
+    openSource: "Açık kaynak",
   },
   "zh-CN": {
     eyebrow: "开源智能体引擎 · V2",
@@ -155,7 +168,13 @@ export function Hero({ className, locale = "en-US" }: HeroProps) {
                   : "leading-[1.06] text-balance",
               )}
             >
-              {locale === "zh-CN" ? (
+              {locale === "tr-TR" ? (
+                <>
+                  DeerFlow: Açık kaynaklı{" "}
+                  <em className="text-[var(--df-accent)] italic">süper ajan</em>{" "}
+                  altyapısı
+                </>
+              ) : locale === "zh-CN" ? (
                 <>
                   <span>DeerFlow：</span>
                   <span className="inline-block text-[var(--df-accent)]">

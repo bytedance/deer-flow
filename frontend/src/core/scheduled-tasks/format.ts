@@ -17,7 +17,7 @@ export type TaskTimeLabels = {
 export type FormatTaskTimeOptions = {
   /** IANA zone the time is shown in. */
   timeZone: string;
-  /** App locale ("en-US", "zh-CN"); anything starting with "zh" formats as Chinese. */
+  /** App locale for calendar dates. */
   locale: string;
   labels: TaskTimeLabels;
   now?: Date;
@@ -115,6 +115,22 @@ function dayPart(
     if (diff === 0) return { relative: labels.today, absolute: "" };
     if (diff === 1) return { relative: labels.tomorrow, absolute: "" };
     if (diff === -1) return { relative: labels.yesterday, absolute: "" };
+  }
+  if (locale === "tr-TR") {
+    const day = new Date(Date.UTC(date.year, date.month - 1, date.day));
+    return {
+      relative: null,
+      absolute: day.toLocaleDateString(locale, {
+        timeZone: "UTC",
+        ...(labels && diff > 1 && diff < 7
+          ? { weekday: "short" }
+          : {
+              day: "numeric",
+              month: "short",
+              year: date.year === now.year ? undefined : "numeric",
+            }),
+      }),
+    };
   }
   if (labels && diff > 1 && diff < 7) {
     const weekday = (zh ? ZH_WEEKDAYS : EN_WEEKDAYS)[date.weekday] ?? "";

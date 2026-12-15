@@ -74,6 +74,57 @@ const CASE_STUDY_COPY: Record<Locale, CaseStudyCopy> = {
       },
     ],
   },
+  "tr-TR": {
+    eyebrow: "Kullanım örnekleri",
+    title: "Kullanım örnekleri",
+    subtitle:
+      "DeerFlow’un nasıl plan yaptığını, araştırdığını, kod yazdığını ve sonuçları sunduğunu baştan sona izleyin.",
+    inspectReplay: "Kaydı incele",
+    items: [
+      {
+        threadId: "7cfa5f8f-a2f8-47ad-acbd-da7137baf990",
+        category: "Derin araştırma",
+        title: "2026’da ajan teknolojilerindeki eğilimler ve fırsatlar",
+        description:
+          "2026’da ajan teknolojilerindeki eğilim ve fırsatlara dair öngörüler içeren kapsamlı bir araştırma raporunu web sayfası olarak hazırla.",
+      },
+      {
+        threadId: "4f3e55ee-f853-43db-bfb3-7d1a411f03cb",
+        category: "Çok modlu",
+        title: "Gurur ve Önyargı romanından video oluşturma",
+        description:
+          "Gurur ve Önyargı romanındaki belirli sahneyi bul ve buna dayalı bir video ile referans görseli oluştur.",
+      },
+      {
+        threadId: "21cfea46-34bd-4aa6-9e1f-3009452fbeb9",
+        category: "Görsel hikâye",
+        title: "Doraemon MoE mimarisini anlatıyor",
+        description:
+          "Yapay zekâyla ilgilenen gençlere MoE mimarisini açıklayan bir Doraemon çizgi öyküsü hazırla.",
+      },
+      {
+        threadId: "ad76c455-5bf9-4335-8517-fc03834ab828",
+        category: "Veri analizi",
+        title: "Titanic veri kümesinde keşifsel veri analizi",
+        description:
+          "Titanic veri kümesini incele ve hayatta kalma oranlarını etkileyen temel faktörleri grafik ve bulgularla göster.",
+      },
+      {
+        threadId: "d3e5adaf-084c-4dd5-9d29-94f1d6bccd98",
+        category: "Derin araştırma",
+        title: "Y Combinator videosundan kapsamlı araştırmaya",
+        description:
+          "Verilen Y Combinator YouTube videosunu izle ve YC’nin teknoloji girişimi kurucularına tavsiyelerini derinlemesine araştır.",
+      },
+      {
+        threadId: "3823e443-4e2b-4679-b496-a9506eae462b",
+        category: "Podcast özeti",
+        title: "Dr. Fei-Fei Li’nin podcast yayınlarını derle ve özetle",
+        description:
+          "Dr. Fei-Fei Li’nin son 6 ayda katıldığı tüm podcast yayınlarını derle ve kapsamlı bir raporda özetle.",
+      },
+    ],
+  },
   "zh-CN": {
     eyebrow: "真实回放",
     title: "实战案例",
