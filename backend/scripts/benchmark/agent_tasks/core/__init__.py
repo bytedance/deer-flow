@@ -8,7 +8,8 @@ from .progress import ProgressCallback, ProgressEvent
 from .spec import ExperimentSpec, TaskSpec, load_experiment, load_tasks, resolve_experiment
 
 if TYPE_CHECKING:
-    from .grade import grade_experiment
+    from .grade import grade_experiment, grade_with_summary
+    from .grade_summary import GradeSummary
     from .plan import plan_experiment
     from .report import build_report
     from .run import run_experiment
@@ -17,9 +18,11 @@ if TYPE_CHECKING:
 # A worker importing core.bundle must not pull the experiment orchestrators
 # back into the child. Load each operation only when a caller requests it.
 _OPERATIONS = {
+    "GradeSummary": "grade_summary",
     "RunSummary": "summary",
     "build_report": "report",
     "grade_experiment": "grade",
+    "grade_with_summary": "grade",
     "plan_experiment": "plan",
     "run_experiment": "run",
     "summarize_run": "summary",
@@ -36,6 +39,7 @@ __all__ = [
     "ExperimentRecord",
     "ExperimentSpec",
     "GradeRecord",
+    "GradeSummary",
     "ProgressCallback",
     "ProgressEvent",
     "RunSummary",
@@ -43,6 +47,7 @@ __all__ = [
     "TrialRecord",
     "build_report",
     "grade_experiment",
+    "grade_with_summary",
     "load_experiment",
     "load_tasks",
     "plan_experiment",

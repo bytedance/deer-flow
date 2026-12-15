@@ -32,8 +32,27 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--live", action="store_true", help="Allow calls to a model provider (charges may apply)")
     run.set_defaults(handler=commands.run)
 
-    grade = sub.add_parser("grade", help="Grade collected evidence; no Gateway and no model call")
-    grade.add_argument("out", type=_output_directory)
+    grade = sub.add_parser(
+        "grade",
+        help="Grade collected evidence; no Gateway and no model call",
+        description="Verify and grade collected trials offline. Follow progress on stderr and read verdicts on stdout.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples
+  %(prog)s /tmp/agent-tasks-smoke
+  %(prog)s /tmp/agent-tasks-smoke --verbose
+  %(prog)s /tmp/agent-tasks-smoke --json
+  %(prog)s /tmp/agent-tasks-smoke --tasks fixed-tasks
+
+Exit codes
+  0    Grades written, regardless of trial verdicts
+  1    Grading failed
+  2    Invalid usage or missing input
+  130  Interrupted""",
+    )
+    grade.add_argument("out", type=_output_directory, metavar="DIR", help="Output directory from run")
+    modes = grade.add_mutually_exclusive_group()
+    modes.add_argument("--json", action="store_true", help="Print one JSON summary without progress messages")
+    modes.add_argument("--verbose", action="store_true", help="List every failed or unscored trial, check diagnostics and changed grader digests")
     grade.add_argument(
         "--tasks",
         type=_output_directory,

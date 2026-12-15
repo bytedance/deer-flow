@@ -640,7 +640,7 @@ def _record_directories(out: Path) -> list[Path]:
     root = out / "trials"
     if not root.is_dir():
         return []
-    return sorted({path.parent for name in (TRIAL_FILE, SEAL_FILE) for path in root.glob(f"*/*/*/{name}")})
+    return sorted({path.parent for path in root.glob("*/*/*/*") if path.name in (TRIAL_FILE, SEAL_FILE)})
 
 
 def iter_trials(out: Path) -> Iterator[TrialBundle]:
@@ -653,15 +653,21 @@ def iter_trials(out: Path) -> Iterator[TrialBundle]:
     not be graded as a second trial, and must not stop the grading of the
     others. ``stray_trial_directories`` lists those.
     """
+    trials, _ = discover_trials(out)
+    yield from trials
+
+
+def discover_trials(out: Path) -> tuple[list[TrialBundle], list[Path]]:
+    """Partition one listing so the progress total and ignored paths describe the same run."""
     found = [(directory, repetition_of(directory.name)) for directory in _record_directories(out)]
     trials = [(directory.parent.parent.name, directory.parent.name, rep, directory) for directory, rep in found if rep is not None]
-    for _, _, _, directory in sorted(trials):
-        yield TrialBundle(directory)
+    return [TrialBundle(directory) for _, _, _, directory in sorted(trials)], [directory for directory, rep in found if rep is None]
 
 
 def stray_trial_directories(out: Path) -> list[Path]:
     """Directories below ``trials/`` that hold a record or a seal and are not named for a repetition."""
-    return sorted(directory for directory in _record_directories(out) if repetition_of(directory.name) is None)
+    _, strays = discover_trials(out)
+    return strays
 
 
 def read_grades(out: Path) -> list[GradeRecord]:

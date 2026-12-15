@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import time
+from pathlib import Path
 
 from .. import core
-from ..core.bundle import REPORT_MD_FILE, stray_trial_directories
+from ..core.bundle import GRADES_FILE, REPORT_MD_FILE
 from .presentation.console import diagnostic
 
 
@@ -70,15 +72,47 @@ def run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _grade_file_id(path: Path) -> int:
+    try:
+        return path.lstat().st_ino
+    except FileNotFoundError:
+        return 0
+
+
 def grade(args: argparse.Namespace) -> int:
-    # Without ``--tasks`` a trial is graded with the copy of its task that ``plan`` staged.
-    grades = core.grade_experiment(args.out, tasks_dir=args.tasks)
-    for stray in stray_trial_directories(args.out):
-        diagnostic(f"ignored {stray}: not a trial directory (trials/<task>/<arm>/<repetition>)")
-    counts: dict[str, int] = {}
-    for grade in grades:
-        counts[grade.triage] = counts.get(grade.triage, 0) + 1
-    print(f"{len(grades)} trials graded: " + ", ".join(f"{count} {triage}" for triage, count in sorted(counts.items())))
+    from .presentation.formatting import plain
+    from .presentation.progress import Progress
+
+    path = args.out / GRADES_FILE
+    before = None
+    try:
+        with Progress(enabled=not args.json, first="Reading experiment plan") as display:
+            from .presentation.grade import render_grade, show_grade_progress
+
+            if not args.out.is_dir():
+                raise ValueError(plain(f"{args.out} is not a directory. Use the output of run EXPERIMENT --out NEW_DIR."))
+            if args.tasks is not None and not args.tasks.is_dir():
+                raise ValueError(plain(f"{args.tasks} is not a directory. Run grade {shlex.quote(str(args.out))} with a valid --tasks DIR or omit --tasks."))
+            before = _grade_file_id(path)
+            _, summary = core.grade_with_summary(args.out, tasks_dir=args.tasks, progress=None if args.json else lambda event: show_grade_progress(display, event))
+    except KeyboardInterrupt:
+        # A signal can arrive after the atomic rename but before the writer returns.
+        try:
+            changed = before is not None and _grade_file_id(path) != before
+        except OSError:
+            diagnostic("Grade interrupted. Could not check grades.jsonl. Run grade again.")
+        else:
+            diagnostic("Grade interrupted. grades.jsonl was replaced." if changed else "Grade interrupted. grades.jsonl was not changed.")
+        return 130
+    except (OSError, RuntimeError) as error:
+        diagnostic(plain(f"error: grade failed: {error}"))
+        return 1
+
+    for stray in summary.stray_directories:
+        diagnostic(plain(f"ignored {stray}: not a trial directory (trials/<task>/<arm>/<repetition>)"))
+    if not summary.found:
+        raise ValueError(plain(f"No trials found in {args.out}. Use the output of run EXPERIMENT --out NEW_DIR."))
+    print(json.dumps(summary.data(), indent=2) if args.json else render_grade(summary, args.verbose))
     return 0
 
 

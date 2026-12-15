@@ -793,6 +793,316 @@ def test_metrics_extracts_tokens_cache_tool_errors_callers_and_handles_missing_k
     assert "subagent" in md.lower() and "middleware" in md.lower()
 
 
+def test_grade_summary_counts_verdicts_and_preserves_the_grade_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    import shlex
+
+    out = tmp_path / "partial run"
+    (task,) = load_tasks([SALES])
+    synthetic.write_plan(out, [task], trials=3)
+    synthetic.write_trial(out, task_id=SALES, events=synthetic.delivery_events("go", ["outputs/summary.json"]), user_data=task.reference_dir)
+    events = synthetic.delivery_events("go", [])
+    failed = synthetic.write_trial(out, task_id=SALES, rep=2, events=events, runs=[synthetic.run_record(events, stop_reason="turn_capped")])
+    synthetic.write_trial(out, task_id=SALES, arm="treatment", status="harness_error")
+    synthetic.write_trial(out, task_id=SALES, arm="treatment", rep=2, seal=False)
+    grades = grade_experiment(out)
+    original = (out / GRADES_FILE).read_bytes()
+    assert [g.triage for g in grades] == ["behavior", "budget", "blocked", "eval_error"]
+    assert grade_output(out) == grades
+
+    assert cli.main(["grade", str(out), "--json"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    data = json.loads(captured.out)
+    assert set(data) == {
+        "experiment",
+        "out",
+        "grades_file",
+        "has_plan",
+        "planned",
+        "found",
+        "passed",
+        "failed",
+        "unscored",
+        "arms",
+        "checks_passed",
+        "checks_run",
+        "verified",
+        "unverified",
+        "grader_source",
+        "tasks_dir",
+        "grader_changed",
+        "task_changed",
+        "task_changed_during_grading",
+        "issues",
+        "stray_directories",
+    }
+    assert (data["experiment"], data["out"], data["grades_file"]) == ("synthetic", str(out), str(out / GRADES_FILE))
+    assert (data["has_plan"], data["planned"], data["found"]) == (True, 6, 4)
+    assert (data["passed"], data["failed"], data["unscored"]) == (1, 1, 2)
+    assert data["arms"] == {
+        "control": {"passed": 1, "failed": 1, "blocked": 0, "eval_error": 0},
+        "treatment": {"passed": 0, "failed": 0, "blocked": 1, "eval_error": 1},
+    }
+    assert (data["checks_passed"], data["checks_run"]) == (3, 6)
+    assert (data["verified"], data["unverified"]) == (3, {"seal_broken": 1})
+    assert data["grader_source"] == "staged"
+    assert len(data["issues"]) == 3
+    assert data["issues"][0] == {
+        "task_id": SALES,
+        "arm": "control",
+        "rep": 2,
+        "triage": "budget",
+        "failed_checks": ["delivered", "parses", "totals"],
+        "flags": grades[1].flags,
+        "directory": str(failed),
+    }
+    assert cli.main(["grade", str(out)]) == 0
+    captured = capsys.readouterr()
+    assert "Grade complete" in captured.out and "1 passed" in captured.out and "1 failed" in captured.out and "2 unscored" in captured.out
+    assert "turn_capped" in captured.out and "delivered" in captured.out and str(failed) in captured.out
+    assert shlex.split(captured.out.splitlines()[-1])[-2:] == ["report", str(out)]
+    assert (out / GRADES_FILE).read_bytes() == original
+
+
+def test_grade_progress_observes_one_listing_and_precedes_verification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from scripts.benchmark.agent_tasks.core import bundle
+
+    out = _make_valid_planned_output(tmp_path / "plan")
+    events = []
+    calls = []
+    for module, name in [(grade_module, "read_experiment"), (bundle, "_record_directories"), (grade_module, "verify_seal"), (grade_module, "_source_changed"), (grade_module, "write_jsonl")]:
+        original = getattr(module, name)
+
+        def observe(*args, call=original, label=name, **kwargs):
+            calls.append((label, events[-1].phase))
+            return call(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, observe)
+
+    grade_experiment(out, progress=events.append)
+    assert [e.phase for e in events] == ["grade_reading", "grade_discovered", "grade_trial", "grade_trial", "grade_rechecking", "grade_saving"]
+    assert events[1].total == 2
+    assert [(e.current, e.total, e.task_id, e.arm, e.rep) for e in events[2:4]] == [(1, 2, SALES, "control", 1), (2, 2, SALES, "treatment", 1)]
+    assert all(isinstance(value, str | int) or value is None for e in events for value in vars(e).values())
+    assert calls == [
+        ("read_experiment", "grade_reading"),
+        ("_record_directories", "grade_reading"),
+        ("verify_seal", "grade_trial"),
+        ("verify_seal", "grade_trial"),
+        ("_source_changed", "grade_rechecking"),
+        ("write_jsonl", "grade_saving"),
+    ]
+
+
+@pytest.mark.parametrize("tty", [False, pytest.param(True, marks=pytest.mark.skipif(os.name != "posix", reason="Transient terminal display requires POSIX"))])
+def test_grade_shows_the_first_stage_immediately_and_bounds_pipe_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tty: bool):
+    import sys
+
+    for rep in range(1, 74):
+        synthetic.write_trial(tmp_path, task_id=SALES, rep=rep, status="harness_error")
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: tty)
+    read = grade_module.read_experiment
+    first = []
+
+    def read_plan(path):
+        first.append(capsys.readouterr())
+        return read(path)
+
+    monkeypatch.setattr(grade_module, "read_experiment", read_plan)
+    assert cli.main(["grade", str(tmp_path)]) == 0
+    assert len(first) == 1 and first[0].out == "" and "Reading experiment plan" in first[0].err
+    output = capsys.readouterr()
+    assert "Grade complete" in output.out and "Grade complete" not in output.err
+    assert "Writing grades.jsonl" in output.err and "Writing grades.jsonl" not in output.out
+    assert "[1/73]" in output.err and "[73/73]" in output.err
+    if tty:
+        assert "[37/73]" in output.err and output.err.endswith("\r")
+    else:
+        assert "\r" not in output.err and len(output.err.splitlines()) <= 13
+
+
+@pytest.mark.parametrize("case", ["missing", "file", "empty", "stray", "tasks"])
+def test_grade_refuses_missing_inputs_without_creating_or_emptying_results(tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str):
+    out = tmp_path / "run"
+    args = ["grade", str(out)]
+    if case == "file":
+        out.write_bytes(b"file")
+    elif case != "missing":
+        out.mkdir()
+        (out / GRADES_FILE).write_bytes(b"previous\n")
+        if case == "stray":
+            trial = synthetic.write_trial(out, task_id=SALES)
+            trial.rename(trial.with_name("01"))
+        if case == "tasks":
+            synthetic.write_trial(out, task_id=SALES)
+            args += ["--tasks", str(tmp_path / "missing")]
+    assert cli.main(args) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and ("--tasks" if case == "tasks" else "run ") in captured.err
+    if case == "missing":
+        assert not out.exists()
+    elif case == "file":
+        assert out.read_bytes() == b"file"
+    else:
+        assert (out / GRADES_FILE).read_bytes() == b"previous\n"
+        if case == "stray":
+            assert "01" in captured.err and "not a trial directory" in captured.err
+        if case == "tasks":
+            assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.parametrize("failure,code", [(KeyboardInterrupt, 130), (OSError, 1), (RuntimeError, 1)])
+def test_grade_stops_before_replacing_grades(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, failure, code: int):
+    synthetic.write_trial(tmp_path, task_id=SALES)
+    path = tmp_path / GRADES_FILE
+    path.write_bytes(b"prior grades\n")
+    attempted = []
+
+    def fail(source, destination):
+        attempted.append(destination)
+        raise failure("write failed")
+
+    monkeypatch.setattr(os, "replace", fail)
+    assert cli.main(["grade", str(tmp_path), "--json"]) == code
+    captured = capsys.readouterr()
+    assert attempted == [path] and path.read_bytes() == b"prior grades\n"
+    assert captured.out == "" and ("grades.jsonl was not changed" if code == 130 else "write failed") in captured.err
+
+
+def test_grade_interrupt_after_atomic_replacement_reports_the_written_grades(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch):
+    synthetic.write_trial(tmp_path, task_id=SALES, status="harness_error")
+    path = tmp_path / GRADES_FILE
+    path.write_bytes(b"prior grades\n")
+    replace = os.replace
+
+    def interrupt_after_write(source, destination):
+        replace(source, destination)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "replace", interrupt_after_write)
+    assert cli.main(["grade", str(tmp_path)]) == 130
+    captured = capsys.readouterr()
+    assert captured.out == "" and "grades.jsonl was replaced" in captured.err
+    assert read_grades(tmp_path)[0].triage == "blocked"
+
+
+def test_grade_summary_tracks_strays_and_grader_edits_during_grading(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    from scripts.benchmark.agent_tasks import core
+
+    out = _make_valid_planned_output(tmp_path / "plan")
+    stray = trial_dir(out, SALES, "control", 1).with_name("backup")
+    shutil.copytree(trial_dir(out, SALES, "control", 1), stray)
+    assert cli.main(["grade", str(out), "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["stray_directories"] == [str(stray)]
+    assert captured.err.count("not a trial directory") == 1 and str(stray) in captured.err
+    assert "Reading experiment plan" not in captured.err
+
+    def edit_source(event):
+        if event.phase == "grade_rechecking":
+            (staged_tasks_dir(out) / SALES / "task.yaml").unlink()
+
+    grades, summary = core.grade_with_summary(out, progress=edit_source)
+    assert all(grade.passed for grade in grades) and summary.passed == 2
+    assert summary.data()["task_changed_during_grading"] == [SALES]
+    empty = tmp_path / "empty"
+    assert grade_experiment(empty) == [] and (empty / GRADES_FILE).read_bytes() == b""
+
+
+def test_grade_refuses_an_invalid_plan_without_echoing_header_values(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    synthetic.write_trial(tmp_path, task_id=SALES)
+    write_json(tmp_path / EXPERIMENT_FILE, {"headers": {"Authorization": "PRIVATE-HEADER"}})
+    for mode in ([], ["--verbose"], ["--json"]):
+        assert cli.main(["grade", str(tmp_path), *mode]) == 2
+        captured = capsys.readouterr()
+        assert captured.out == "" and EXPERIMENT_FILE in captured.err and "PRIVATE-HEADER" not in captured.err
+        assert not (tmp_path / GRADES_FILE).exists()
+
+
+def test_grade_distinguishes_failed_verification_from_errors_after_identity(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    synthetic.write_plan(tmp_path, load_tasks([SALES]), trials=2)
+    synthetic.write_trial(tmp_path, task_id=SALES, seal=False)
+    synthetic.write_trial(tmp_path, task_id=SALES, arm="extra")
+    synthetic.write_trial(tmp_path, task_id=SALES, rep=2, fingerprint="other")
+    for rep, filename in enumerate((TRIAL_FILE, EVENTS_FILE), 1):
+        directory = synthetic.write_trial(tmp_path, task_id=SALES, arm="treatment", rep=rep)
+        (directory / filename).write_bytes(b"{")
+        seal_trial(tmp_path, directory)
+    assert cli.main(["grade", str(tmp_path), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["unscored"] == 5 and data["verified"] == 1
+    assert data["unverified"] == {"seal_broken": 1, "evidence_mismatch": 1, "assembly_mismatch": 1, "evidence_unreadable": 1}
+    assert list(data["arms"]) == ["control", "treatment", "extra"]
+    assert cli.main(["grade", str(tmp_path)]) == 0
+    output = capsys.readouterr().out
+    assert "No trials scored" in output and "agent_tasks report" not in output
+
+
+def test_grade_shows_changed_grader_and_task_sources(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    out = _make_valid_planned_output(tmp_path / "plan")
+    plan = read_experiment(out)
+    fixed = shutil.copytree(staged_tasks_dir(out), tmp_path / "fixed")
+    hidden = fixed / SALES / "hidden" / "expected.json"
+    write_json(hidden, read_json(hidden) | {"grand_total": 1401})
+    args = ["grade", str(out), "--tasks", str(fixed)]
+    assert cli.main([*args, "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert (data["grader_source"], data["tasks_dir"], data["grader_changed"]) == ("override", str(fixed), [SALES])
+    assert cli.main([*args, "--verbose"]) == 0
+    output = capsys.readouterr().out
+    assert "grader_changed" in output and str(fixed) in output
+    assert plan.tasks[SALES].grader[:12] in output and task_grader_digest(load_task(fixed / SALES))[:12] in output
+    (staged_tasks_dir(out) / SALES / "task.yaml").unlink()
+    assert cli.main(["grade", str(out), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["task_changed"] == [SALES]
+
+
+def test_grade_caps_only_human_issues_and_keeps_evidence_private(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    marker = "PRIVATE-EVIDENCE"
+    untrusted = synthetic.delivery_events(marker, [], model=marker)
+    synthetic.write_trial(tmp_path, task_id=SALES, events=untrusted, runs=[synthetic.run_record(untrusted, stop_reason=marker)])
+    for rep in range(2, 7):
+        synthetic.write_trial(tmp_path, task_id=SALES, rep=rep, status="harness_error", error=TrialError(phase="setup", type=marker, message=marker))
+    events = synthetic.model_failure_events(marker, message=marker)
+    last = synthetic.write_trial(tmp_path, task_id=SALES, rep=7, events=events, runs=[synthetic.run_record(events, status="error")], state=synthetic.fallback_state(marker, error_reason="quota", error_detail=marker), gateway_log=marker)
+    for mode in ([], ["--verbose"], ["--json"]):
+        assert cli.main(["grade", str(tmp_path), *mode]) == 0
+        captured = capsys.readouterr()
+        assert marker not in captured.out + captured.err and synthetic.MODEL_NAME not in captured.out
+        if mode == ["--json"]:
+            data = json.loads(captured.out)
+            assert (data["experiment"], data["has_plan"], data["planned"], data["verified"], data["grader_source"]) == (None, False, None, None, "library")
+            assert len(data["issues"]) == 7 and "provider_error" in data["issues"][-1]["flags"]
+        else:
+            assert "No plan" in captured.out and "not verified" in captured.out
+            assert captured.out.count("  rep ") == (7 if mode else 5)
+            if mode:
+                assert str(last) in captured.out and "gateway.log" in captured.out
+            else:
+                assert "2 more" in captured.out and "--verbose" in captured.out
+
+
+def test_grade_verbose_clips_grader_diagnostics_and_keeps_them_out_of_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    checks = [{"kind": "python", "id": "custom", "fn": "probe:check"}, {"kind": "python", "id": "broken", "fn": "probe:broken"}]
+    probe = """def check(ctx):
+    return dict(passed=False, fields={}, detail="wrong\\nvalue" + "x" * 500 + "END")
+def broken(ctx):
+    raise ValueError("bad\\x1bprobe")
+"""
+    task = _make_task_dir(tmp_path / "tasks", "example", checks=checks, probe_code=probe)
+    synthetic.write_plan(tmp_path, [task])
+    synthetic.write_trial(tmp_path, task_id=task.id, events=synthetic.delivery_events("go", []))
+    for mode in ([], ["--json"], ["--verbose"]):
+        assert cli.main(["grade", str(tmp_path), *mode]) == 0
+        output = capsys.readouterr().out
+        assert "END" not in output and "custom" in output and "broken" in output
+        if mode == ["--verbose"]:
+            assert "python" in output and "wrong?value" in output and "bad?probe" in output
+        else:
+            assert "wrong?value" not in output and "bad?probe" not in output and "x" * 100 not in output
+
+
 def test_report_hand_computed_three_tasks_two_arms_three_reps_with_blocked_pair(tmp_path: Path):
     out = tmp_path / "exp"
     synthetic.write_plan(out, load_tasks(), experiment="tool-search-ab", trials=3)
