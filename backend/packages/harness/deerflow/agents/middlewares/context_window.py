@@ -21,7 +21,7 @@ from deerflow.agents.middlewares.durable_context_middleware import durable_conte
 from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_context_reminder
 from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
-from deerflow.utils.messages import UNTRUSTED_INPUT_KEY
+from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY
 
 CONTEXT_TRIM_POLICY = "preserve_injected_context_v1"
 
@@ -150,14 +150,31 @@ def _digest_oldest_tool_outputs(messages: list[Any], *, protected_start: int, ta
     return patched if changed else None
 
 
+_SYNTHETIC_HINT_MESSAGE_NAMES = frozenset({"progress_hint", "loop_warning", "budget_warning"})
+
+
 def _is_caller_input(message: object) -> bool:
     # The Gateway marks hidden caller input (including Save Agent) separately
-    # from the middleware messages that share its presentation flag.
-    return is_genuine_user_message(message) or (isinstance(message, HumanMessage) and message.additional_kwargs.get(UNTRUSTED_INPUT_KEY) is True)
+    # from the middleware messages that share its presentation flag. Outer
+    # request-only middlewares also append transient hint HumanMessages at the
+    # tail without hide_from_ui; those do not start a new user turn unless the
+    # outer input guardrail already framed caller-supplied content on them.
+    if not isinstance(message, HumanMessage):
+        return False
+    if message.additional_kwargs.get(UNTRUSTED_INPUT_KEY) is True or isinstance(message.additional_kwargs.get(ORIGINAL_USER_CONTENT_KEY), str):
+        return True
+    if message.name in _SYNTHETIC_HINT_MESSAGE_NAMES:
+        return False
+    return is_genuine_user_message(message)
 
 
 def _active_turn_start(messages: list[Any]) -> int:
     start = next((i for i in reversed(range(len(messages))) if _is_caller_input(messages[i])), None)
+    if start is None:
+        start = next(
+            (i for i in reversed(range(len(messages))) if isinstance(messages[i], HumanMessage) and messages[i].name not in _SYNTHETIC_HINT_MESSAGE_NAMES),
+            None,
+        )
     if start is None:
         return next((i for i in reversed(range(len(messages))) if isinstance(messages[i], HumanMessage)), 0)
 

@@ -316,3 +316,71 @@ def test_hidden_save_command_starts_a_new_turn() -> None:
     seen, _ = _run(ContextBudgetMiddleware(1_000, output_reserve_tokens=200), messages)
 
     assert seen == [[language, save]]
+
+
+def _inject_transient_hint(messages: list, kind: str) -> list:
+    from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
+    from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
+    from deerflow.agents.middlewares.tool_progress_middleware import ToolProgressMiddleware
+
+    request = SimpleNamespace(
+        messages=list(messages),
+        system_message=None,
+        model=None,
+        runtime=SimpleNamespace(context={"thread_id": "t1", "run_id": "r1"}),
+        override=lambda **kw: SimpleNamespace(**kw),
+    )
+    if kind == "progress_hint":
+        return ToolProgressMiddleware()._inject_hints(request, ["Tool web_fetch is not producing new results."]).messages
+    if kind == "loop_warning":
+        return LoopDetectionMiddleware()._inject_warnings(request, ["Tool web_fetch was called repeatedly."]).messages
+    if kind == "budget_warning":
+        from deerflow.config.token_budget_config import TokenBudgetConfig
+
+        return TokenBudgetMiddleware(TokenBudgetConfig())._inject_warnings(request, ["80% of run token budget used."]).messages
+    raise AssertionError(f"unexpected hint kind: {kind}")
+
+
+@pytest.mark.parametrize("hint_name", ["progress_hint", "loop_warning", "budget_warning"])
+def test_transient_framework_hints_at_tail_do_not_move_the_turn_boundary(hint_name: str) -> None:
+    from deerflow.agents.middlewares.context_window import trim_messages_to_budget
+
+    messages: list = [SystemMessage(content="sys")]
+    for index in range(3):
+        messages.append(HumanMessage(content=f"question {index} " + "y" * 600))
+        messages.append(AIMessage(content=f"answer {index} " + "z" * 1_200))
+    question = HumanMessage(content="compare the fetched pages")
+    fetch = AIMessage(content="", tool_calls=[{"id": "fetch-1", "name": "web_fetch", "args": {}}])
+    page = ToolMessage(content="page body " * 300, tool_call_id="fetch-1", name="web_fetch")
+    messages.extend([question, fetch, page])
+
+    hinted = _inject_transient_hint(messages, hint_name)
+    hint = hinted[-1]
+    assert hint.name == hint_name
+
+    # Old turns are dropped while the active turn's tool output and trailing hint stay intact.
+    seen, _ = _run(ContextBudgetMiddleware(2_400, output_reserve_tokens=200), hinted)
+    delivered = seen[0]
+    assert len(delivered) < len(hinted)
+    assert delivered[-4:] == [question, fetch, page, hint]
+    assert "question 0" not in " ".join(str(m.content) for m in delivered)
+
+    # When the active turn itself exceeds the budget, trimming refuses rather than dropping it.
+    assert trim_messages_to_budget(hinted, target_tokens=160) is None
+
+
+def test_caller_message_using_a_hint_name_still_starts_a_new_turn_after_sanitization() -> None:
+    from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
+
+    sanitizer = InputSanitizationMiddleware()
+    caller = sanitizer._sanitize_message(HumanMessage(content="follow up question", name="progress_hint"))
+    assert caller is not None
+    messages = [
+        HumanMessage(content="old question " + "y" * 2_000),
+        AIMessage(content="old answer " + "z" * 4_000),
+        caller,
+    ]
+
+    seen, _ = _run(ContextBudgetMiddleware(1_000, output_reserve_tokens=200), messages)
+
+    assert seen == [[caller]]
