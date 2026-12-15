@@ -51,16 +51,17 @@ _CREDENTIAL_FIELD_NAMES = frozenset({"apikey", "secret", "password", "credential
 class ModelFallback:
     """One usable fallback entry: its configured name and a built model.
 
-    ``context_window`` and ``output_cap`` are copied from the entry's profile so
-    a switch can re-apply the fallback's own budget instead of inheriting the
-    primary's. ``policy`` is the JSON-safe identity exported through the
-    middleware's release policy.
+    ``context_window``, ``output_cap`` and ``supports_vision`` are copied from
+    the entry's profile so a switch can apply the fallback's own limits and
+    content capabilities instead of inheriting the primary's. ``policy`` is the
+    JSON-safe identity exported through the middleware's release policy.
     """
 
     name: str
     model: Any
     context_window: int | None = None
     output_cap: int | None = None
+    supports_vision: bool | None = None
     # Excluded from hashing: a dict is unhashable, and entries are never set
     # members. Comparison still includes it so two entries stay distinguishable.
     policy: Mapping[str, Any] = field(default_factory=dict, hash=False)
@@ -210,12 +211,14 @@ def resolve_model_fallbacks(
             continue
         window = getattr(config, "context_window", None)
         output_cap = getattr(config, "max_tokens", None)
+        vision = getattr(config, "supports_vision", None)
         fallbacks.append(
             ModelFallback(
                 name=name,
                 model=model,
                 context_window=window if isinstance(window, int) and window > 0 else None,
                 output_cap=output_cap if isinstance(output_cap, int) and output_cap > 0 else None,
+                supports_vision=vision if isinstance(vision, bool) else None,
                 policy=_fallback_policy(config),
             )
         )

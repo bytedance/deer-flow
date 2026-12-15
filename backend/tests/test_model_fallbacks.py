@@ -76,6 +76,18 @@ def test_resolves_declared_order_and_skips_unknown_names(built_models: list[tupl
         assert kwargs["app_config"] is config
 
 
+def test_fallback_carries_the_profiles_vision_capability(built_models: list[tuple[str, dict[str, Any]]]) -> None:
+    config = _app_config(
+        _model("primary", fallbacks=["backup-vision", "backup-text"]),
+        ModelConfig(name="backup-vision", use="langchain_openai:ChatOpenAI", model="backup-vision", supports_vision=True),
+        _model("backup-text"),
+    )
+
+    resolved = resolve_model_fallbacks("primary", app_config=config)
+
+    assert [fallback.supports_vision for fallback in resolved] == [True, False]
+
+
 def test_no_declared_fallbacks_returns_empty_and_builds_nothing(built_models: list[tuple[str, dict[str, Any]]]) -> None:
     config = _app_config(_model("primary"))
 

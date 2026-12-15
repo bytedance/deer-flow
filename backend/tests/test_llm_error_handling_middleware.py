@@ -3972,8 +3972,10 @@ def test_breaker_guards_the_active_fallback() -> None:
 
     assert seen == ["primary", "backup"]
     assert first.additional_kwargs["deerflow_error_fallback"] is True
-    # The switch resets the breaker, then the fallback's own failure reopens it.
-    assert middleware._circuit_state == "open"
+    # Each model has its own breaker: the primary's failure opened its breaker,
+    # then the fallback's own failure opened the fallback's breaker.
+    assert middleware._circuit_breakers["primary"].state == "open"
+    assert middleware._circuit_breakers["backup"].state == "open"
 
     def unreachable(request: _FallbackRequest) -> AIMessage:
         seen.append("called")
@@ -3983,6 +3985,93 @@ def test_breaker_guards_the_active_fallback() -> None:
 
     assert second.additional_kwargs["error_type"] == "CircuitBreakerOpen"
     assert seen == ["primary", "backup"]
+
+
+def test_circuit_breaker_state_is_keyed_by_active_model() -> None:
+    middleware = _fallback_middleware("backup")
+    middleware.circuit_failure_threshold = 1
+    middleware.circuit_recovery_timeout_sec = 60
+    now = 100.0
+    middleware._circuit_clock = lambda: now
+    runtime_a = SimpleNamespace(context={})
+    runtime_b = SimpleNamespace(context={})
+
+    def primary_down_backup_ok(request: _FallbackRequest) -> AIMessage:
+        if request.model.model_name == "primary":
+            raise FakeError("provider unavailable", status_code=503)
+        return AIMessage(content="ok")
+
+    # Run A fails over to the backup; the primary's breaker opens.
+    first = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime_a), primary_down_backup_ok)
+    assert first.content == "ok"
+
+    # After the recovery window the primary is healthy again; run B probes and
+    # closes the primary's breaker.
+    now += 61.0
+    seen_b: list[str] = []
+
+    def primary_ok(request: _FallbackRequest) -> AIMessage:
+        seen_b.append(request.model.model_name)
+        return AIMessage(content="primary ok")
+
+    second = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime_b), primary_ok)
+    assert second.content == "primary ok"
+    assert seen_b == ["primary"]
+
+    # Run A is still sticky on the backup; the backup now trips its own breaker.
+    def backup_down(request: _FallbackRequest) -> AIMessage:
+        raise FakeError("provider unavailable", status_code=503)
+
+    middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime_a), backup_down)
+    assert middleware._circuit_breakers["backup"].state == "open"
+
+    # The backup's open circuit must not make run B skip its healthy primary.
+    seen_b.clear()
+    third = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime_b), primary_ok)
+    assert third.content == "primary ok"
+    assert seen_b == ["primary"]
+
+
+def test_fallback_switch_keeps_primary_breaker_history() -> None:
+    middleware = _fallback_middleware("backup")
+    middleware.circuit_failure_threshold = 2
+    middleware.circuit_recovery_timeout_sec = 60
+
+    def primary_or_backup(request: _FallbackRequest) -> AIMessage:
+        if request.model.model_name == "primary":
+            raise FakeError("provider unavailable", status_code=503)
+        return AIMessage(content="ok")
+
+    first = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=SimpleNamespace(context={})), primary_or_backup)
+    assert first.content == "ok"
+    assert middleware._circuit_breakers["primary"].failure_count == 1
+    assert middleware._circuit_breakers["primary"].state == "closed"
+
+    # A switch does not clear the primary's failure history: the next primary
+    # failure reaches the threshold and opens its breaker.
+    second = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=SimpleNamespace(context={})), primary_or_backup)
+    assert second.content == "ok"
+    assert middleware._circuit_breakers["primary"].failure_count == 2
+    assert middleware._circuit_breakers["primary"].state == "open"
+
+
+def test_open_circuit_skips_a_fallback_whose_breaker_is_open() -> None:
+    from deerflow.agents.middlewares.llm_error_handling_middleware import _CircuitBreakerState
+
+    middleware = _fallback_middleware("backup-a", "backup-b")
+    middleware._circuit_breakers["backup-a"] = _CircuitBreakerState(state="open", open_until=middleware._circuit_clock() + 60)
+    middleware._circuit_state = "open"
+    middleware._circuit_open_until = middleware._circuit_clock() + 60
+    seen: list[str] = []
+
+    def handler(request: _FallbackRequest) -> AIMessage:
+        seen.append(request.model.model_name)
+        return AIMessage(content="ok")
+
+    result = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary")), handler)
+
+    assert result.content == "ok"
+    assert seen == ["backup-b"]
 
 
 def test_fallback_switch_applies_the_fallbacks_own_window() -> None:
