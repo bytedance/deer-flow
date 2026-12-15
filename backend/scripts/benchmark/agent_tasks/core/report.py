@@ -29,6 +29,7 @@ from .bundle import (
     TrialBundle,
     TrialRecord,
     iter_trials,
+    load_staged_task,
     read_experiment,
     read_grades,
     seal_digest,
@@ -36,7 +37,10 @@ from .bundle import (
     write_json,
     write_text_atomic,
 )
+from .config import model_info
 from .metrics import valid_cache_read
+from .progress import ProgressCallback, emit
+from .spec import ExperimentSpec
 from .triage import LIMIT_STOP_REASONS, model_error_details
 
 TRIAGE_CLASSES: tuple[str, ...] = ("behavior", "budget", "blocked", "eval_error")
@@ -109,13 +113,17 @@ def _partition_grades(
     grades: list[GradeRecord],
     experiment: ExperimentRecord | None,
     bundles: dict[_Key, TrialBundle],
+    *,
+    progress: ProgressCallback | None = None,
 ) -> tuple[list[GradeRecord], list[dict[str, Any]], dict[_Key, list[str]]]:
     """Reject every copy of a duplicate before either the inventory or the comparison."""
     counts = Counter((g.experiment, _key(g)) for g in grades)
     participating: list[GradeRecord] = []
     unexpected: list[dict[str, Any]] = []
     rejected: dict[_Key, list[str]] = defaultdict(list)
-    for grade in grades:
+    for index, grade in enumerate(grades, start=1):
+        # Counters only: the task and arm of a row are unchecked text from grades.jsonl.
+        emit(progress, "report_verifying", current=index, total=len(grades))
         key = _key(grade)
         reasons: list[str] = []
         if experiment:
@@ -180,6 +188,11 @@ def _read_records(grades: list[GradeRecord], bundles: dict[_Key, TrialBundle]) -
 
 def _format_reason_label(reason: str) -> str:
     return _REASON_LABELS.get(reason, reason)
+
+
+def pair_reason_label(reason: str) -> str:
+    """The reason of an excluded pair as ``report.md`` spells it."""
+    return _format_pair_reason_md(reason)
 
 
 def _format_pair_reason_md(reason: str) -> str:
@@ -822,7 +835,10 @@ def _comparison(
     arms_order: list[str],
     planned_task_ids: list[str] | None,
     planned_pair_keys: set[tuple[str, int]] | None,
+    *,
+    progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
+    emit(progress, "report_pairing")
     paired, included_pairs, cost_pairs, pairs_by_task, excluded_by_task = _build_paired(
         grades,
         records,
@@ -830,6 +846,7 @@ def _comparison(
         rejected,
         planned_pair_keys=planned_pair_keys,
     )
+    emit(progress, "report_computing")
     paired_by_arm: dict[str, list[GradeRecord]] = {
         "control": [ctrl for ctrl, _ in included_pairs],
         "treatment": [trt for _, trt in included_pairs],
@@ -870,8 +887,15 @@ def _unclassified_rows(grades: list[GradeRecord], bundles: dict[_Key, TrialBundl
     return rows
 
 
-def build_report(out: Path) -> dict[str, Any]:
-    """Read ``grades.jsonl``, write ``report.json`` and ``report.md``, and return the report dict."""
+def build_report(out: Path, *, progress: ProgressCallback | None = None) -> dict[str, Any]:
+    """Read ``grades.jsonl``, write ``report.json`` and ``report.md``, and return the report dict.
+
+    ``progress`` receives a ``ProgressEvent`` at each step, in this order:
+    ``report_reading``, one ``report_verifying`` per grade row, ``report_pairing``,
+    ``report_computing``, ``report_analyzing`` and ``report_saving``. Nothing is
+    written before ``report_saving``. An event carries counters only.
+    """
+    emit(progress, "report_reading")
     # An unreadable experiment.json stops the command and writes nothing.
     experiment_record = read_experiment(out)
     grades_path = out / GRADES_FILE
@@ -900,11 +924,12 @@ def build_report(out: Path) -> dict[str, Any]:
         planned_pair_keys = None
 
     bundles = {(b.directory.parent.parent.name, b.directory.parent.name, int(b.directory.name)): b for b in iter_trials(out)}
-    grades, unexpected_rows, rejected = _partition_grades(out, all_grades, experiment_record, bundles)
+    grades, unexpected_rows, rejected = _partition_grades(out, all_grades, experiment_record, bundles, progress=progress)
     arms_order = _ordered_arm_names(all_grades, has_plan=has_experiment_file)
     records = _read_records(grades, bundles)
-    comparison = _comparison(grades, records, bundles, rejected, arms_order, planned_task_ids, planned_pair_keys)
+    comparison = _comparison(grades, records, bundles, rejected, arms_order, planned_task_ids, planned_pair_keys, progress=progress)
     arms, paired, tasks = comparison["arms"], comparison["paired"], comparison["tasks"]
+    emit(progress, "report_analyzing")
     grader_changed = _grader_changed_tasks(grades, planned_graders)
     caveats = _build_caveats(
         experiment_info,
@@ -947,6 +972,33 @@ def build_report(out: Path) -> dict[str, Any]:
         remaining_keys = planned_pair_keys - affected if planned_pair_keys is not None else None
         remaining_rejected = {k: v for k, v in rejected.items() if (k[0], k[2]) not in affected}
         report["without_unclassified_model_errors"] = _comparison(remaining, records, bundles, remaining_rejected, arms_order, planned_task_ids, remaining_keys)
+    markdown = render_markdown(report)
+    emit(progress, "report_saving")
     write_json(out / REPORT_JSON_FILE, report)
-    write_text_atomic(out / REPORT_MD_FILE, render_markdown(report))
+    write_text_atomic(out / REPORT_MD_FILE, markdown)
     return report
+
+
+def planned_setting(out: Path, report: dict[str, Any]) -> tuple[ExperimentSpec | None, str | None]:
+    """The experiment and model mode of the plan that ``report`` was built from.
+
+    Both are ``None`` when the evidence has no plan or the plan's spec does not
+    load. The mode is what ``model_info`` resolves after the task and arm
+    patches, so it needs the staged tasks, whose config patches can replace the
+    model: it is ``None`` when a staged copy is missing or no longer has the
+    planned digests. Neither value is part of the report.
+    """
+    info = report.get("experiment") or {}
+    if "execution_id" not in info:
+        return None, None
+    try:
+        experiment = ExperimentRecord.model_validate(info)
+        spec = ExperimentSpec.model_validate(experiment.spec)
+    except (ValueError, TypeError):
+        return None, None
+    try:
+        tasks = [load_staged_task(out, task_id, experiment) for task_id in sorted(experiment.tasks)]
+        _, mode = model_info(spec, tasks)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return spec, None
+    return spec, mode

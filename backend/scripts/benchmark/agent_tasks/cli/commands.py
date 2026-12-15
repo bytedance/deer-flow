@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from .. import core
-from ..core.bundle import GRADES_FILE, REPORT_MD_FILE
+from ..core.bundle import GRADES_FILE, REPORT_JSON_FILE, REPORT_MD_FILE
 from .presentation.console import diagnostic
 
 
@@ -117,8 +117,45 @@ def grade(args: argparse.Namespace) -> int:
 
 
 def report(args: argparse.Namespace) -> int:
-    core.build_report(args.out)
-    print((args.out / REPORT_MD_FILE).read_text(encoding="utf-8"))
+    from ..core.report import planned_setting
+    from .presentation.formatting import next_command
+    from .presentation.progress import Progress
+    from .presentation.report import FIRST_STAGE, ReportView, render_summary
+
+    out = args.out
+    # Refuse before build_report can read anything, so a wrong path changes nothing.
+    if not out.is_dir():
+        diagnostic(f"error: no output directory at {out}; pass the directory that run wrote and grade graded")
+        return 2
+    if not (out / GRADES_FILE).is_file():
+        diagnostic(f"error: {out} has no {GRADES_FILE}; grade the trials first")
+        diagnostic(next_command(f"grade {shlex.quote(str(out))}"))
+        return 2
+    machine = args.json or args.markdown
+    view = None
+    try:
+        with Progress(enabled=not machine, first=FIRST_STAGE) as display:
+            view = ReportView(display)
+            # The view follows a machine mode as well: its display is off, and it still knows how far saving got.
+            report = core.build_report(out, progress=view)
+            view.saved = True
+        if args.json:
+            # The document as written, which already ends with a newline.
+            text = (out / REPORT_JSON_FILE).read_text(encoding="utf-8").removesuffix("\n")
+        elif args.markdown:
+            text = (out / REPORT_MD_FILE).read_text(encoding="utf-8")
+        else:
+            spec, mode = planned_setting(out, report)
+            text = render_summary(report, out, spec, mode, verbose=args.verbose)
+    except KeyboardInterrupt:
+        if view is None:
+            raise
+        diagnostic(view.interrupted())
+        return 130
+    except (OSError, RuntimeError) as error:
+        diagnostic(f"error: report failed: {error}")
+        return 1
+    print(text)
     return 0
 
 
