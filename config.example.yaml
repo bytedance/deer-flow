@@ -3112,6 +3112,8 @@ database:
 # backend: memory  -- No persistence, data lost on restart (default)
 # backend: db      -- SQL database via ORM, full query capability (production)
 # backend: jsonl   -- Append-only JSONL files (lightweight single-node persistence)
+# backend: <name>  -- A store registered by an enabled extension; Gateway startup
+#                     stops if no loaded extension provides that name
 #
 # run_events:
 #   backend: memory

@@ -10,7 +10,6 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = REPO_ROOT / ".github/workflows/bundled-extension-tests.yml"
-MAKEFILE = REPO_ROOT / "backend/Makefile"
 MARKER = "bundled_extension"
 
 # The marked suites load the bundled examples into these host subtrees, so a
@@ -83,13 +82,9 @@ def test_the_job_runs_the_bundled_target_in_the_backend() -> None:
     assert step["working-directory"] == "backend"
 
 
-def test_core_and_bundled_selections_stay_complementary() -> None:
-    makefile = MAKEFILE.read_text(encoding="utf-8")
-
-    # Core shards and their duration baseline exclude the marker; the bundled
-    # target selects exactly it. Renaming either side must fail here.
-    assert makefile.count('-m "not live and not bundled_extension and not benchmark"') == 2
-    assert makefile.count('-m "bundled_extension and not live"') == 1
+def test_core_and_bundled_selections_stay_complementary(ci_pytest_markers: dict[str, str]) -> None:
+    assert ci_pytest_markers["test-shard"] == "not live and not bundled_extension and not benchmark"
+    assert ci_pytest_markers["test-bundled-extensions"] == "bundled_extension and not live"
 
 
 def test_marker_is_registered() -> None:

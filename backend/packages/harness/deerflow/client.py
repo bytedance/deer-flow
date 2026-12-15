@@ -1896,7 +1896,7 @@ class DeerFlowClient:
     def upload_files(self, thread_id: str, files: list[str | Path]) -> dict:
         """Upload local files into a thread's uploads directory.
 
-        For PDF, PPT, Excel, and Word files, they are also converted to Markdown.
+        For PDF, Excel, PowerPoint (.pptx), and Word (.docx) files, they are also converted to Markdown.
 
         The uploads directory is writable from inside the sandbox, so neither
         the upload nor its Markdown companion is ever written through an
