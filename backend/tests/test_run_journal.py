@@ -2470,7 +2470,8 @@ class TestCallerBucketing:
         assert j.get_completion_data()["llm_call_count"] == 1
         assert j.get_completion_data()["token_usage_by_model"] == {}
 
-        j.on_llm_end(_make_llm_response("Replay payload", usage=positive_usage), run_id=run_id, parent_run_id=None, tags=["lead_agent"])
+        replay = AIMessage(content="", usage_metadata=positive_usage)
+        j.on_llm_end(LLMResult(generations=[[ChatGeneration(message=replay)]]), run_id=run_id, parent_run_id=None, tags=["lead_agent"])
         await j.flush()
 
         messages = await store.list_messages("t1")

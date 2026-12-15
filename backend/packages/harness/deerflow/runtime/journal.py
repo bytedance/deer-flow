@@ -137,6 +137,12 @@ def _first_str(mapping: Any, *keys: str) -> str | None:
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingLlmUsage:
+    model: str | None
+    reported_zero: bool
+
+
 @dataclass
 class _PendingLlmResponse:
     llm_run_id: str
@@ -399,9 +405,8 @@ class RunJournal(BaseCallbackHandler):
 
         # Only the first positive token report for a LangChain run_id is final.
         self._counted_llm_run_ids: set[str] = set()
-        # Calls already counted that can still gain tokens on replay. A model
-        # name means usage is missing, None means the provider reported zero.
-        self._pending_llm_usage: dict[str, str | None] = {}
+        # Already counted calls that can still receive tokens on replay.
+        self._pending_llm_usage: dict[str, _PendingLlmUsage] = {}
         self._counted_external_source_ids: set[str] = set()
         self._counted_message_llm_run_ids: set[str] = set()
         self._llm_response_callers: dict[str, str] = {}
@@ -626,6 +631,9 @@ class RunJournal(BaseCallbackHandler):
         response_events: list[dict] = []
         should_schedule_progress = False
         rid = str(run_id)
+        pending = self._pending_llm_usage.get(rid)
+        known_model = pending.model if pending else None
+        reported_zero = pending.reported_zero if pending else False
         callback_caller = self._identify_caller(tags)
         is_canonical_callback = rid not in self._counted_message_llm_run_ids
         caller = self._llm_response_callers.get(rid, callback_caller)
@@ -703,18 +711,20 @@ class RunJournal(BaseCallbackHandler):
                     total_tk = input_tk + output_tk
                 per_call_model = _first_str(getattr(message, "response_metadata", None), "model_name", "model")
                 if total_tk == 0 and not is_fallback:
-                    if rid not in self._pending_llm_usage:
+                    # Model, usage and answer may arrive on different generations.
+                    known_model = known_model or per_call_model
+                    reported_zero = reported_zero or bool(usage_dict)
+                    if pending is None:
                         if is_empty_stop_response(message):
                             continue
                         self._llm_call_count += 1
-                    elif not usage_dict or self._pending_llm_usage[rid] is None:
-                        continue
-                    self._pending_llm_usage[rid] = None if usage_dict else per_call_model or "unknown"
-                    should_schedule_progress = True
+                    updated = _PendingLlmUsage(known_model, reported_zero)
+                    if updated != pending:
+                        pending = updated
+                        self._pending_llm_usage[rid] = pending
+                        should_schedule_progress = True
                 elif total_tk > 0:
-                    if rid in self._pending_llm_usage:
-                        del self._pending_llm_usage[rid]
-                    else:
+                    if self._pending_llm_usage.pop(rid, None) is None:
                         self._llm_call_count += 1
                     self._counted_llm_run_ids.add(rid)
                     self._total_input_tokens += input_tk
@@ -728,7 +738,8 @@ class RunJournal(BaseCallbackHandler):
                     else:
                         self._lead_agent_tokens += total_tk
 
-                    self._record_model_usage(per_call_model, input_tk, output_tk, total_tk, self._extract_cache_read(usage_dict))
+                    # A usage-only replay may omit the original model name.
+                    self._record_model_usage(per_call_model or known_model, input_tk, output_tk, total_tk, self._extract_cache_read(usage_dict))
 
                     should_schedule_progress = True
 
@@ -2046,9 +2057,9 @@ class RunJournal(BaseCallbackHandler):
         by_model = {model: dict(usage) for model, usage in self._tokens_by_model.items()}
         # A late report can resolve a missing call, even under a different
         # model name. Apply pending markers only to this snapshot.
-        for model in self._pending_llm_usage.values():
-            if model is not None:
-                self._add_missing_usage(by_model, model)
+        for pending in self._pending_llm_usage.values():
+            if not pending.reported_zero:
+                self._add_missing_usage(by_model, pending.model or "unknown")
         return {
             "total_input_tokens": self._total_input_tokens,
             "total_output_tokens": self._total_output_tokens,

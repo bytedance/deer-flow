@@ -88,21 +88,41 @@ class TestJournalByModel:
         assert data["lead_agent_tokens"] == 15
         assert data["middleware_tokens"] == 5
 
-    @pytest.mark.parametrize("tokens", [0, 5])
-    def test_late_middleware_usage_clears_missing_report(self, tokens: int) -> None:
+    @pytest.mark.parametrize(
+        ("first_model", "report_model", "tokens"),
+        [(None, "title-model", 0), (None, "title-model", 5), ("title-model", None, 5), ("alias", "title-model", 5)],
+    )
+    def test_late_middleware_usage_clears_missing_report(self, first_model: str | None, report_model: str | None, tokens: int) -> None:
         j = _journal()
         rid = uuid4()
-        j.on_llm_end(_make_llm_response(usage=None, model_name=None), run_id=rid, tags=["middleware:title"])
+        j.on_llm_end(_make_llm_response(usage=None, model_name=first_model), run_id=rid, tags=["middleware:title"])
         before = j.get_completion_data()
         usage = {"input_tokens": tokens, "output_tokens": 0, "total_tokens": tokens}
-        j.on_llm_end(_make_llm_response(usage=usage, model_name="title-model", content=""), run_id=rid)
+        j.on_llm_end(_make_llm_response(usage=usage, model_name=report_model, content=""), run_id=rid)
         j.on_llm_end(_make_llm_response(usage=None, model_name=None), run_id=rid)
 
-        assert before["token_usage_by_model"]["unknown"]["missing_usage_calls"] == 1
+        assert before["token_usage_by_model"][first_model or "unknown"]["missing_usage_calls"] == 1
         data = j.get_completion_data()
         assert data["llm_call_count"] == 1
         assert data["middleware_tokens"] == tokens
         assert data["token_usage_by_model"] == ({"title-model": usage} if tokens else {})
+
+    @pytest.mark.parametrize("zero_first", [True, False])
+    def test_zero_usage_applies_to_the_call_regardless_of_generation_order(self, zero_first: bool) -> None:
+        j = _journal()
+        rid = uuid4()
+        zero_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        zero = ChatGeneration(message=AIMessage(content="", response_metadata={"model": "lead-model"}, usage_metadata=zero_usage))
+        answer = ChatGeneration(message=AIMessage(content="Answer"))
+        j.on_llm_end(LLMResult(generations=[[zero, answer] if zero_first else [answer, zero]]), run_id=rid)
+
+        data = j.get_completion_data()
+        assert data["llm_call_count"] == 1
+        assert data["token_usage_by_model"] == {}
+
+        usage = {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+        j.on_llm_end(_make_llm_response(usage=usage, model_name=None, content=""), run_id=rid)
+        assert j.get_completion_data()["token_usage_by_model"] == {"lead-model": usage}
 
     def test_missing_model_name_falls_back_to_unknown(self) -> None:
         j = _journal()
