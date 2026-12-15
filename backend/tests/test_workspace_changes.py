@@ -140,7 +140,7 @@ def test_diff_breaks_lines_only_at_lf(tmp_path, before, after):
     assert "@@ -1 +1 @@" in change.diff, change.diff
     assert (change.additions, change.deletions) == (1, 1), change.diff
     # The whole changed line stays one diff line, terminator included.
-    assert change.diff.endswith(f"-{before.decode().rstrip(chr(10))}\n+{after.decode().rstrip(chr(10))}\n")
+    assert change.diff.endswith(f"-{before.decode().rstrip(chr(10))}\n+{after.decode().rstrip(chr(10))}")
 
 
 def test_diff_reports_a_line_ending_only_change(tmp_path):
@@ -176,7 +176,26 @@ def test_diff_marks_a_file_losing_its_final_newline(tmp_path):
     change = result.files[0]
     assert (change.additions, change.deletions) == (1, 1), change.diff
     assert "-beta\n" in change.diff
-    assert change.diff.endswith("+beta\n\\ No newline at end of file\n"), change.diff
+    assert change.diff.endswith("+beta\n\\ No newline at end of file"), change.diff
+
+
+def test_diff_of_an_lf_edit_keeps_the_legacy_wire_format(tmp_path):
+    """An ordinary LF-only edit renders byte-identically to the pre-fix diff.
+
+    One diff per file without a trailing newline: ``WorkspaceDiff`` renders
+    rows with ``diff.split("\\n")``, so a trailing newline would show up as an
+    extra blank row.
+    """
+    roots = _roots(tmp_path)
+    target = roots[0].host_path / "notes.txt"
+    target.write_bytes(b"alpha\nbeta\n")
+    snapshot_before = scan_workspace_roots(roots)
+
+    target.write_bytes(b"alpha\ngamma\n")
+    snapshot_after = scan_workspace_roots(roots)
+
+    change = compare_snapshots(snapshot_before, snapshot_after).files[0]
+    assert change.diff == ("--- a/mnt/user-data/workspace/notes.txt\n+++ b/mnt/user-data/workspace/notes.txt\n@@ -1,2 +1,2 @@\n alpha\n-beta\n+gamma")
 
 
 @pytest.mark.parametrize("include_text", [False, True])

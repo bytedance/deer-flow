@@ -209,6 +209,10 @@ def _render_diff(lines: list[str]) -> str:
     difflib yields a body line without its terminator when the file's last
     line has none; appending the marker keeps the next line from being glued
     onto it and preserves the git/diff(1) convention.
+
+    Like the legacy ``"\\n".join(lines)``, the rendered diff has no trailing
+    newline: consumers render it with ``diff.split("\\n")``, so a trailing one
+    would add a blank row, and LF-only edits must stay byte-identical.
     """
     rendered: list[str] = []
     for line in lines:
@@ -217,7 +221,7 @@ def _render_diff(lines: list[str]) -> str:
             continue
         rendered.append(f"{line}\n")
         rendered.append("\\ No newline at end of file\n")
-    return "".join(rendered)
+    return "".join(rendered).removesuffix("\n")
 
 
 def _build_diff(
