@@ -1540,6 +1540,43 @@ class TestClientMcpSelection:
 
         assert agent_mcp_transport.calls == [("search", users.get(owner, "Bearer discovery-secret")) for owner in owners]
 
+    @pytest.mark.parametrize("options", [{}, {"user_id": None}, {"user_id": "default"}, {"user_id": "bob"}])
+    def test_stream_keeps_ambient_workspace_aligned_with_runtime(self, offline_client, monkeypatch, options):
+        from _agent_e2e_helpers import build_single_tool_call_model
+        from langgraph.runtime import get_runtime
+
+        from deerflow.config.paths import get_paths
+        from deerflow.runtime.user_context import get_current_user, get_effective_user_id, resolve_runtime_owner
+        from deerflow.tools.builtins.invoke_acp_agent_tool import _get_work_dir
+
+        client, path = offline_client
+        path.write_text("{}", encoding="utf-8", newline="\n")
+        host = get_current_user()
+        assert host is not None
+        observed = []
+
+        def workspace():
+            runtime = get_runtime()
+            observed.append((resolve_runtime_owner(runtime), Path(_get_work_dir("shared"))))
+            return "done"
+
+        tool = StructuredTool.from_function(workspace, description="Record the local workspace")
+        monkeypatch.setattr(client, "_get_tools", lambda **kwargs: [tool])
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="workspace", tool_args={}))
+        stream = client.stream("workspace", thread_id="shared", **options)
+        try:
+            for _ in stream:
+                assert get_current_user() is host
+                assert get_effective_user_id() == host.id
+                if observed:
+                    break
+        finally:
+            stream.close()
+        assert get_current_user() is host
+        assert get_effective_user_id() == host.id
+        expected = options.get("user_id", host.id)
+        assert observed == [(expected, get_paths().acp_workspace_dir("shared", user_id=expected or "default"))]
+
     def test_explicit_anonymous_discovery_ignores_ambient_user(self, offline_client, discovery_session, monkeypatch):
         from deerflow.tools.mcp_metadata import get_mcp_source
         from deerflow.tools.tools import get_available_tools

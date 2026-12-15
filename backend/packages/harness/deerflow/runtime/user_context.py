@@ -52,6 +52,7 @@ class CurrentUser(Protocol):
 
 
 _current_user: Final[ContextVar[CurrentUser | None]] = ContextVar("deerflow_current_user", default=None)
+_embedded_storage_owner: Final[ContextVar[str | None]] = ContextVar("deerflow_embedded_storage_owner", default=None)
 _authenticated_user_id: Final[ContextVar[str | None]] = ContextVar("deerflow_authenticated_user_id", default=None)
 
 
@@ -93,6 +94,22 @@ def reset_current_user(token: Token[CurrentUser | None]) -> None:
     _current_user.reset(token)
 
 
+@contextmanager
+def bind_embedded_user(caller: CurrentUser | None, owner: str | None) -> Iterator[None]:
+    """Align context-only storage helpers with one SDK step, including cleanup.
+
+    Keep the host's user object only for its own turn. A storage override
+    must never manufacture a current user or a verified identity.
+    """
+    user_token = set_current_user(caller if caller is not None and str(caller.id) == owner else None)
+    storage_token = _embedded_storage_owner.set(owner)
+    try:
+        yield
+    finally:
+        _embedded_storage_owner.reset(storage_token)
+        reset_current_user(user_token)
+
+
 def get_current_user() -> CurrentUser | None:
     """Return the current user, or ``None`` if unset.
 
@@ -124,14 +141,14 @@ DEFAULT_USER_ID: Final[str] = "default"
 
 
 def get_effective_user_id() -> str:
-    """Return the current user's id as a string, or DEFAULT_USER_ID if unset.
+    """Return the current user's ID, the SDK turn's storage owner or DEFAULT_USER_ID.
 
     Unlike :func:`require_current_user` this never raises — it is designed
     for filesystem-path resolution where a valid user bucket is always needed.
     """
     user = _current_user.get()
     if user is None:
-        return DEFAULT_USER_ID
+        return _embedded_storage_owner.get() or DEFAULT_USER_ID
     return str(user.id)
 
 

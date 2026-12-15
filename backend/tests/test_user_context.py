@@ -15,6 +15,8 @@ from deerflow.config.paths import Paths, make_safe_user_id
 from deerflow.runtime.user_context import (
     DEFAULT_USER_ID,
     CurrentUser,
+    bind_embedded_user,
+    get_authenticated_user_id,
     get_current_user,
     get_effective_user_id,
     require_current_user,
@@ -31,6 +33,21 @@ from deerflow.runtime.user_context import (
 def test_default_is_none():
     """Before any set, contextvar returns None."""
     assert get_current_user() is None
+
+
+def test_nested_embedded_storage_does_not_create_a_request_user():
+    host = get_current_user()
+    assert host is not None
+    with bind_embedded_user(host, "bob"):
+        assert get_effective_user_id() == "bob"
+        assert get_current_user() is None
+        assert get_authenticated_user_id() is None
+        assert resolve_runtime_owner(None) is None
+        with bind_embedded_user(None, None):
+            assert get_effective_user_id() == DEFAULT_USER_ID
+        assert get_effective_user_id() == "bob"
+    assert get_current_user() is host
+    assert get_effective_user_id() == host.id
 
 
 @pytest.mark.no_auto_user

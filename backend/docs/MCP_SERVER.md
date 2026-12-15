@@ -122,6 +122,9 @@ retried on the next turn.
 An omitted caller can inherit the current request identity. An explicit
 `user_id=None` in run context keeps the turn anonymous even on a reused
 worker. Authenticated Agent Server identity still takes precedence.
+During an embedded turn, storage helpers such as the ACP workspace resolver
+use the same storage bucket as the sandbox. The SDK restores the host's
+user context between stream events and when the stream closes.
 
 For standalone graphs, pass the caller in the run context. The legacy
 `configurable.user_id` field alone selects storage during graph assembly

@@ -68,7 +68,7 @@ from deerflow.runtime.checkpoint_mode import (
     inject_checkpoint_mode,
 )
 from deerflow.runtime.goal import DEFAULT_MAX_GOAL_CONTINUATIONS, build_goal_state, goal_thread_lock, read_thread_goal, write_thread_goal
-from deerflow.runtime.user_context import DEFAULT_USER_ID, get_current_user, get_effective_user_id, reset_current_user, resolve_context_owner, set_current_user
+from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_embedded_user, get_current_user, get_effective_user_id, resolve_context_owner
 from deerflow.skills.describe import build_skill_search_setup
 from deerflow.skills.storage import get_or_new_user_skill_storage
 from deerflow.subagents.capacity import configure_subagent_execution_capacity
@@ -967,22 +967,18 @@ class DeerFlowClient:
         # Pin even an absent caller. A host can resume this generator under
         # another user between the model response and a delegated tool call.
         caller = get_current_user()
+        owner = resolve_context_owner(overrides)
         inner = self._stream_turn(message, emit_values, thread_id=thread_id, **overrides)
-        _EXHAUSTED = object()
         try:
             while True:
                 token = bind_trace_id(trace_id)
-                user_token = set_current_user(caller)
                 try:
-                    try:
+                    with bind_embedded_user(caller, owner):
                         event = next(inner)
-                    except StopIteration:
-                        event = _EXHAUSTED
-                finally:
-                    reset_current_user(user_token)
-                    reset_trace_id(token)
-                if event is _EXHAUSTED:
+                except StopIteration:
                     break
+                finally:
+                    reset_trace_id(token)
                 yield event
         finally:
             # close() drives the inner generator's finally path (GeneratorExit
@@ -992,11 +988,10 @@ class DeerFlowClient:
             # across a yield, so the per-step cross-context safety holds even
             # when GC closes the generator from another Context.
             token = bind_trace_id(trace_id)
-            user_token = set_current_user(caller)
             try:
-                inner.close()
+                with bind_embedded_user(caller, owner):
+                    inner.close()
             finally:
-                reset_current_user(user_token)
                 reset_trace_id(token)
 
     def _stream_turn(
