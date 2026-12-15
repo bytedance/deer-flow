@@ -11,6 +11,7 @@ import json
 from dataclasses import dataclass
 from typing import Literal, get_args
 
+import httpx
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
@@ -104,7 +105,7 @@ def classify_exception(exc: BaseException | str) -> dict[str, object]:
         status = getattr(getattr(exc, "response", None), "status_code", None)
     category = _http_error_category(status)
     if category is None:
-        if isinstance(exc, (TimeoutError, ConnectionError)):
+        if isinstance(exc, (TimeoutError, ConnectionError, httpx.TimeoutException, httpx.ConnectError)):
             category = "transient"
         elif isinstance(exc, PermissionError):
             category = "permission"

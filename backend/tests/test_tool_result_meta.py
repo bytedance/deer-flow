@@ -6,6 +6,7 @@ import json
 import os
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
@@ -449,9 +450,10 @@ def test_tool_result_meta_from_dict():
     assert meta.recommended_next_action == "continue"
 
 
-def test_stamp_exception_meta_classifies_from_exc_info_not_content():
+@pytest.mark.parametrize("exc", [ConnectionError("connection refused"), httpx.ConnectError("unreachable"), httpx.ReadTimeout("read timed out")])
+def test_stamp_exception_meta_classifies_from_exc_info_not_content(exc):
     msg = _make_msg("Error: no results found", status="error")
-    result = stamp_exception_meta(msg, ConnectionError("connection refused"))
+    result = stamp_exception_meta(msg, exc)
     m = _meta(result)
     assert m["source"] == "exception"
     assert m["error_type"] == "transient"
