@@ -66,6 +66,9 @@ preserving nulls. Change the XLS cache key when this materialization changes.
 - **JSON export rejects duplicate column names** before it opens the output
   file, and tells the caller to add SQL aliases. CSV and Markdown keep
   duplicates.
+- **A CSV that DuckDB rejects is rechecked by decoding its bytes as UTF-8.**
+  DuckDB's message differs between versions, and reading GBK or other legacy
+  encodings needs its `encodings` extension, which breaks offline CSV analysis.
 - **At the CLI boundary a `ValueError` becomes a short stderr message and a
   non-zero exit.** The connection closes in `finally`.
 

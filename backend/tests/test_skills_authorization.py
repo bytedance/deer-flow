@@ -1515,6 +1515,8 @@ def test_async_activation_path_uses_aauthorize(tmp_path, monkeypatch):
     )
 
     class _Request(SimpleNamespace):
+        tools = ()
+
         def override(self, **kwargs):
             updates = dict(self.__dict__)
             updates.update(kwargs)
@@ -1759,6 +1761,8 @@ def test_async_secret_binding_canonicalizes_persisted_entry_paths(tmp_path, monk
     run_context = {"secrets": {"API_KEY": "secret-value"}}
 
     class _Request(SimpleNamespace):
+        tools = ()
+
         def override(self, **kwargs):
             updates = dict(self.__dict__)
             updates.update(kwargs)
@@ -1852,6 +1856,8 @@ def test_async_secret_binding_preserves_prepass_failure(tmp_path, monkeypatch):
     run_context: dict = {"secrets": {"SLASH_KEY": "slash-value", "ENTRY_KEY": "entry-value"}}
 
     class _Request(SimpleNamespace):
+        tools = ()
+
         def override(self, **kwargs):
             updates = dict(self.__dict__)
             updates.update(kwargs)
@@ -1949,6 +1955,8 @@ def test_async_secret_binding_resolves_entries_against_prepass_snapshot(tmp_path
     run_context: dict = {"secrets": {"ENTRY_KEY": "entry-value"}}
 
     class _Request(SimpleNamespace):
+        tools = ()
+
         def override(self, **kwargs):
             updates = dict(self.__dict__)
             updates.update(kwargs)
@@ -2004,6 +2012,8 @@ def test_async_model_call_without_skill_refs_skips_registry_scan(tmp_path, monke
     )
 
     class _Request(SimpleNamespace):
+        tools = ()
+
         def override(self, **kwargs):
             updates = dict(self.__dict__)
             updates.update(kwargs)
@@ -2088,6 +2098,8 @@ def test_slash_secret_binding_uses_post_activation_registry(tmp_path, monkeypatc
     run_context: dict = {"secrets": {"OLD_KEY": "old-value", "NEW_KEY": "new-value"}}
 
     class _Request(SimpleNamespace):
+        tools = ()
+
         def override(self, **kwargs):
             updates = dict(self.__dict__)
             updates.update(kwargs)
@@ -2176,6 +2188,8 @@ def test_snapshot_entries_bind_while_slash_fresh_load_fails(tmp_path, monkeypatc
     run_context: dict = {"secrets": {"SLASH_KEY": "slash-value", "ENTRY_KEY": "entry-value"}}
 
     class _Request(SimpleNamespace):
+        tools = ()
+
         def override(self, **kwargs):
             updates = dict(self.__dict__)
             updates.update(kwargs)
@@ -2268,6 +2282,8 @@ def test_slash_era_dominates_entry_source_for_same_skill(tmp_path, monkeypatch):
     run_context: dict = {"secrets": {"OLD_KEY": "old-value", "NEW_KEY": "new-value"}}
 
     class _Request(SimpleNamespace):
+        tools = ()
+
         def override(self, **kwargs):
             updates = dict(self.__dict__)
             updates.update(kwargs)
@@ -2346,6 +2362,8 @@ def test_sync_chain_secret_binding_uses_sync_api_and_canonical_names(tmp_path, m
     run_context: dict = {"secrets": {"API_KEY": "v"}}
 
     class _Request(SimpleNamespace):
+        tools = ()
+
         def override(self, **kwargs):
             updates = dict(self.__dict__)
             updates.update(kwargs)
@@ -2449,6 +2467,8 @@ def test_durable_render_hides_denied_entries_async(tmp_path, monkeypatch):
     activation, durable, entries, load_calls = _durable_render_setup(tmp_path, monkeypatch, provider=provider)
 
     class _Request(SimpleNamespace):
+        tools = ()
+
         def override(self, **kwargs):
             updates = dict(self.__dict__)
             updates.update(kwargs)
@@ -2481,6 +2501,8 @@ def test_durable_render_hides_denied_entries_sync(tmp_path, monkeypatch):
     activation, durable, entries, load_calls = _durable_render_setup(tmp_path, monkeypatch, provider=provider)
 
     class _Request(SimpleNamespace):
+        tools = ()
+
         def override(self, **kwargs):
             updates = dict(self.__dict__)
             updates.update(kwargs)
@@ -2544,6 +2566,8 @@ def test_durable_render_applies_current_visibility_to_historical_projections(tmp
     original_retained = deepcopy(retained)
 
     class _Request(SimpleNamespace):
+        tools = ()
+
         def override(self, **kwargs):
             updates = dict(self.__dict__)
             updates.update(kwargs)
@@ -2651,6 +2675,8 @@ def test_durable_render_unfiltered_without_authorization(tmp_path, monkeypatch):
     durable = DurableContextMiddleware(skills_container_path="/mnt/skills")
 
     class _Request(SimpleNamespace):
+        tools = ()
+
         def override(self, **kwargs):
             updates = dict(self.__dict__)
             updates.update(kwargs)
@@ -2889,6 +2915,8 @@ def test_slash_dominance_holds_when_activation_era_declares_no_secrets(tmp_path,
     run_context: dict = {"secrets": {"OLD_KEY": "old-value"}}
 
     class _Request(SimpleNamespace):
+        tools = ()
+
         def override(self, **kwargs):
             updates = dict(self.__dict__)
             updates.update(kwargs)
@@ -2971,6 +2999,8 @@ def test_slash_dominance_anchors_on_path_across_midrun_rename(tmp_path, monkeypa
     run_context: dict = {"secrets": {"OLD_KEY": "old-value", "NEW_KEY": "new-value"}}
 
     class _Request(SimpleNamespace):
+        tools = ()
+
         def override(self, **kwargs):
             updates = dict(self.__dict__)
             updates.update(kwargs)

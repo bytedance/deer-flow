@@ -359,6 +359,17 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
               Local provider manages container lifecycle directly (start/stop).
         """
         provisioner_url = self._config.get("provisioner_url")
+        configured_api_key = str(self._config.get("provisioner_api_key") or "").strip()
+        if not provisioner_url and configured_api_key:
+            logger.warning(
+                "sandbox.provisioner_api_key is set but sandbox.provisioner_url is empty; "
+                "AioSandboxProvider will use local container sandboxes instead of provisioner "
+                "Pods; local sandboxes need a Docker or Apple Container runtime. If provisioner mode "
+                "was intended, check the spelling of sandbox.provisioner_url, then restart the "
+                "Gateway after correcting it (rerun the launcher for Docker Compose so it "
+                "applies provisioner mode); if local mode is intended, remove "
+                "sandbox.provisioner_api_key."
+            )
         if provisioner_url:
             if self.sandbox_network_mode() != "open":
                 raise RuntimeError("sandbox.network restricted modes are currently supported only by the local Docker AIO backend")

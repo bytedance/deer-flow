@@ -80,7 +80,7 @@ export const enUS: Translations = {
     models: "Usage by model",
     noUsage: "No usage recorded in this period.",
     unknown: "Unknown",
-    timezoneNote: "Daily buckets use your browser's current UTC offset.",
+    timezoneNote: "Daily totals use your browser’s local time zone.",
     date: "Date",
     model: "Model",
     noModels: "No model usage recorded in this period.",
@@ -912,6 +912,39 @@ export const enUS: Translations = {
         documents > 0
           ? `Knowledge: ${datasets} ${datasets === 1 ? "base" : "bases"}, ${documents} ${documents === 1 ? "file" : "files"}`
           : `Knowledge: ${datasets} ${datasets === 1 ? "base" : "bases"}`,
+    },
+  },
+  coordinationTasks: {
+    relations: "Session relations",
+    previous: "Previous agents",
+    waiting: "Waiting for input",
+    view: "View",
+    cancel: "Cancel worker",
+    expand: "Open full conversation",
+    back: "Back to parent conversation",
+    switchWorker: "Switch worker",
+    artifacts: "Artifacts",
+    needsApproval: "Review the tool approval above to continue.",
+    authorizationRequired: "Authorization expired",
+    authorizationExpired: "This worker’s authorization has expired.",
+    renewAuthorization: "Renew authorization",
+    followUp: "Message this worker",
+    replyToWorker: "Reply to worker",
+    replyPlaceholder: "Type your reply…",
+    continueWorker: "Continue this worker",
+    sendingReopensWorker: "Sending will reopen this worker",
+    textOnly:
+      "Workers accept text only. Remove attachments and references to send.",
+    loadFailed: "Could not load this worker.",
+    actionFailed: "Could not update this worker.",
+    retry: "Retry",
+    status: {
+      queued: "Queued",
+      running: "Running",
+      succeeded: "Completed",
+      failed: "Failed",
+      cancelling: "Cancelling",
+      cancelled: "Cancelled",
     },
   },
   // Sidebar projects section
@@ -1810,6 +1843,14 @@ export const enUS: Translations = {
 
   // Chats
   chats: {
+    runStatus: {
+      scheduled: "Scheduled",
+      queued: "Queued",
+      running: "Running",
+      waiting: "Waiting for your reply",
+      completed: "Completed",
+      failed: "Run failed",
+    },
     deleteChat: "Delete chat",
     deleteConfirm: (title) =>
       `Delete “${title}”? This will delete the conversation and its files. This action cannot be undone.`,

@@ -1669,7 +1669,8 @@ async def test_approval_pause_bypasses_terminal_goal_delivery_and_batch_completi
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["full", "delta"])
-async def test_disabled_hitl_does_not_materialize_pending_approval_snapshot(mode):
+@pytest.mark.parametrize("stream_mode", ["values", "updates"])
+async def test_disabled_hitl_does_not_materialize_pending_approval_snapshot(mode, stream_mode):
     from langgraph.checkpoint.memory import InMemorySaver
 
     from deerflow.agents.thread_state import ThreadState
@@ -1718,6 +1719,7 @@ async def test_disabled_hitl_does_not_materialize_pending_approval_snapshot(mode
         agent_factory=lambda *, config: graph,
         graph_input={"messages": [HumanMessage(content="Finish normally")]},
         config={"configurable": {"thread_id": record.thread_id}},
+        stream_modes=[stream_mode],
     )
 
     assert record.status == RunStatus.success

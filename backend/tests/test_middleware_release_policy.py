@@ -348,6 +348,15 @@ def test_context_usage_policy_covers_the_persisted_snapshot_identity():
     assert str(params["token_counter"]).endswith("count_tokens_approximately")
 
 
+def test_overflow_retry_budget_changes_assembly_identity(monkeypatch):
+    current = _make_llm_error_handling_middleware()
+    previous = _make_llm_error_handling_middleware()
+    previous_params = previous.release_policy_parameters()
+    assert previous_params.pop("overflow_retry_budget") == "provider_scaled_v1"
+    monkeypatch.setattr(previous, "release_policy_parameters", lambda: previous_params)
+    assert _middleware_fingerprint(current) != _middleware_fingerprint(previous)
+
+
 def test_todo_completion_reminder_template_changes_assembly_identity(monkeypatch):
     """Model-visible reminder text belongs in the assembly fingerprint.
 
