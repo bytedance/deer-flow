@@ -6,6 +6,8 @@ reasons the harness composed, flags and paths. A report holds no text from a
 trial, and the summary adds none.
 """
 
+import math
+import re
 import shlex
 import textwrap
 from collections import Counter
@@ -27,6 +29,8 @@ LOG_LINES = 10
 CASES = 3
 NOT_AVAILABLE = "N/A"
 WRAP = 96
+# The report copies an error type from fallback metadata in the evidence, where nothing restricts it.
+_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,79}")
 
 
 def report_stage(event: ProgressEvent) -> str:
@@ -34,7 +38,8 @@ def report_stage(event: ProgressEvent) -> str:
         case "report_reading":
             return FIRST_STAGE
         case "report_verifying":
-            return f"[{event.current}/{event.total}] Rechecking each grade against its trial"
+            # Neutral: without a plan no row is checked against a trial.
+            return f"[{event.current}/{event.total}] Checking each grade row"
         case "report_pairing":
             return "Pairing the arms by task and repetition"
         case "report_computing":
@@ -88,26 +93,51 @@ def _wrap(text: str, indent: str = "  - ") -> list[str]:
     return textwrap.wrap(plain(text), WRAP, initial_indent=indent, subsequent_indent=" " * len(indent), break_on_hyphens=False) or [indent.rstrip()]
 
 
-def _percent(value: float | None) -> str:
-    return NOT_AVAILABLE if value is None else f"{value * 100:.1f}%"
+def _finite(value: Any) -> float | None:
+    """A figure the summary can print. Hand-built grades can carry NaN or an infinity into the report."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
-def _points(value: float | None) -> str:
-    return NOT_AVAILABLE if value is None else f"{value:+.2f} pp"
+def _percent(value: Any) -> str:
+    number = _finite(value)
+    return NOT_AVAILABLE if number is None or _finite(number * 100) is None else f"{number * 100:.1f}%"
 
 
-def _relative(control: float | None, treatment: float | None) -> str:
-    if control is None or treatment is None or control == 0:
+def _points(value: Any) -> str:
+    number = _finite(value)
+    return NOT_AVAILABLE if number is None else f"{number:+.2f} pp"
+
+
+def _relative(control: Any, treatment: Any) -> str:
+    low, high = _finite(control), _finite(treatment)
+    if low is None or high is None or low == 0:
         return NOT_AVAILABLE
-    return f"{(treatment - control) / control * 100:+.1f}%"
+    change = _finite((high - low) / low * 100)
+    return NOT_AVAILABLE if change is None else f"{change:+.1f}%"
 
 
-def _mean_tokens(value: float | None) -> str:
-    return NOT_AVAILABLE if value is None else f"{value:,.0f}"
+def _mean_tokens(value: Any) -> str:
+    number = _finite(value)
+    return NOT_AVAILABLE if number is None else f"{number:,.0f}"
 
 
-def _mean_wall(value: float | None) -> str:
-    return NOT_AVAILABLE if value is None else duration(value)
+def _mean_wall(value: Any) -> str:
+    number = _finite(value)
+    return NOT_AVAILABLE if number is None else duration(number)
+
+
+def _status(value: Any) -> str:
+    return str(value) if type(value) is int else NOT_AVAILABLE
+
+
+def _error_type(value: Any) -> str:
+    return value if isinstance(value, str) and _TYPE_NAME.fullmatch(value) else NOT_AVAILABLE
 
 
 def _arm(comparison: dict[str, Any], arm: str) -> dict[str, Any]:
@@ -165,6 +195,20 @@ def _bars(paired: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _trial_directory(out: Path, task_id: str, arm: str, rep: int) -> str:
+    """The trial directory to open, only when it is there inside the output directory.
+
+    Without a plan the task id comes from a grade row, and ``/outside`` would
+    otherwise name a path anywhere on the machine.
+    """
+    directory = trial_dir(out, task_id, arm, rep)
+    try:
+        inside = directory.resolve().is_relative_to((out / "trials").resolve()) and directory.is_dir()
+    except (OSError, RuntimeError, ValueError):
+        inside = False
+    return _clip(str(directory), 400) if inside else "no trial directory"
+
+
 def _cases(out: Path, pairs: list[dict[str, Any]], heading: str, limit: int | None) -> list[str]:
     if not pairs:
         return []
@@ -173,7 +217,7 @@ def _cases(out: Path, pairs: list[dict[str, Any]], heading: str, limit: int | No
     for pair in shown:
         task_id, rep = str(pair["task_id"]), int(pair["rep"])
         lines.append(_clip(f"  {task_id}  rep {rep}"))
-        lines.append(fields([(f"  {arm}", _clip(str(trial_dir(out, task_id, arm, rep)), 400)) for arm in ("control", "treatment")]))
+        lines.append(fields([(f"  {arm}", _trial_directory(out, task_id, arm, rep)) for arm in ("control", "treatment")]))
     if len(pairs) > len(shown):
         lines.append(f"  ... and {len(pairs) - len(shown)} more under paired.discordant in {REPORT_JSON_FILE}; --verbose lists all.")
     return lines
@@ -190,9 +234,11 @@ def _setting(spec: ExperimentSpec | None) -> str:
 
 def _coverage(paired: dict[str, Any]) -> str:
     planned = paired.get("planned_pairs")
+    # Without a plan the report counts the pairs that grade rows name; nothing says that their trials exist.
+    observed = "with trials" if planned is not None else "named by grade rows"
     parts = [
         f"{planned if planned is not None else NOT_AVAILABLE} planned",
-        f"{paired.get('pairs_with_trials', 0)} with trials",
+        f"{paired.get('pairs_with_trials', 0)} {observed}",
         f"{paired['pairs']} included",
         f"{paired['cost_pairs']} for cost",
     ]
@@ -201,8 +247,9 @@ def _coverage(paired: dict[str, Any]) -> str:
 
 def _title(report: dict[str, Any]) -> str:
     paired = report["paired"]
-    name = plain(str(report["experiment"].get("name") or "(unnamed)"))
     planned = paired.get("planned_pairs")
+    # Without a plan the name comes from unverified grade rows, so none is shown, as in grade.
+    name = plain(str(report["experiment"].get("name") or "(unnamed)")) if planned is not None else "No plan"
     included = f"{paired['pairs']}/{planned} pairs included" if planned is not None else f"{paired['pairs']} pairs included"
     state = title("Report ready") if paired["pairs"] else "Report has no included pair"
     return f"{state}  {name}  |  {included}  |  {paired['cost_pairs']} of them count for cost"
@@ -210,10 +257,11 @@ def _title(report: dict[str, Any]) -> str:
 
 def _notes(report: dict[str, Any], mode: str | None) -> list[str]:
     notes = []
+    # The mode is what the plan configures, not what the trials did.
     if mode == "scripted":
-        notes.append("Scripted run: no provider was called. It checks the pipeline only, and its token usage is an estimate.")
+        notes.append("The plan uses the scripted model only: this run checks the pipeline, not a model, and its token usage is an estimate.")
     elif mode == "mixed":
-        notes.append("Some trials used the scripted model; their token usage is an estimate.")
+        notes.append("The plan uses the scripted model for some trials; their token usage is an estimate.")
     # Every caveat is shown: each kind appears at most once, and a hidden one is a risk nobody reads.
     lines = ["", "Reading notes"]
     for note in [*notes, *(str(caveat) for caveat in report["caveats"])]:
@@ -247,13 +295,10 @@ def _verbose(out: Path, report: dict[str, Any]) -> list[str]:
         rows = [[_clip(str(row["task_id"]), 60), _clip(str(row["arm"]), 20), str(row["rep"]), _clip(", ".join(str(reason) for reason in row["reasons"]), 100)] for row in report["unexpected_rows"]]
         lines.extend(["", "Rejected grade rows", table(["Task", "Arm", "Rep", "reasons"], rows, text=(1, 3))])
     if report.get("trial_notes"):
-        rows = [[_clip(str(row["task_id"]), 60), str(row["arm"]), str(row["rep"]), str(row["triage"]), _clip(", ".join(row["flags"]), 100)] for row in report["trial_notes"]]
-        lines.extend(["", "Trial notes", table(["Task", "Arm", "Rep", "class", "flags"], rows, text=(1, 3, 4))])
+        # Their flags can hold a run's stop reason as the evidence wrote it. grade --verbose lists these trials with filtered flags.
+        lines.extend(["", f"Trial notes  {len(report['trial_notes'])} trial(s) have notes; see Trial Notes in {REPORT_MD_FILE}, or run grade --verbose."])
     if report.get("unclassified_model_errors"):
-        rows = [
-            [_clip(str(row["task_id"]), 60), str(row["arm"]), str(row["rep"]), str(row["status_code"]) if row["status_code"] is not None else NOT_AVAILABLE, _clip(str(row["error_type"] or NOT_AVAILABLE), 60), str(row["passed"])]
-            for row in report["unclassified_model_errors"]
-        ]
+        rows = [[_clip(str(row["task_id"]), 60), str(row["arm"]), str(row["rep"]), _status(row["status_code"]), _error_type(row["error_type"]), str(row["passed"])] for row in report["unclassified_model_errors"]]
         lines.extend(["", "Unclassified model errors (see gateway.log in each trial directory)", table(["Task", "Arm", "Rep", "status", "error type", "passed"], rows, text=(1, 4, 5))])
         sensitivity = report.get("without_unclassified_model_errors")
         if sensitivity:

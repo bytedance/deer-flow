@@ -986,7 +986,8 @@ def planned_setting(out: Path, report: dict[str, Any]) -> tuple[ExperimentSpec |
     load. The mode is what ``model_info`` resolves after the task and arm
     patches, so it needs the staged tasks, whose config patches can replace the
     model: it is ``None`` when a staged copy is missing or no longer has the
-    planned digests. Neither value is part of the report.
+    planned digests, and when the plan lists no task. Neither value is part of
+    the report.
     """
     info = report.get("experiment") or {}
     if "execution_id" not in info:
@@ -996,6 +997,9 @@ def planned_setting(out: Path, report: dict[str, Any]) -> tuple[ExperimentSpec |
         spec = ExperimentSpec.model_validate(experiment.spec)
     except (ValueError, TypeError):
         return None, None
+    if not experiment.tasks:
+        # ``model_info`` over no task is ``all([])``: scripted by vacuous truth, which no plan shows.
+        return spec, None
     try:
         tasks = [load_staged_task(out, task_id, experiment) for task_id in sorted(experiment.tasks)]
         _, mode = model_info(spec, tasks)

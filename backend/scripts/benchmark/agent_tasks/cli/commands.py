@@ -164,10 +164,16 @@ def report(args: argparse.Namespace) -> int:
             raise
         diagnostic(view.interrupted())
         return 130
-    except (OSError, RuntimeError) as error:
+    # A figure too large for a float stops the computation before anything is written.
+    except (OSError, RuntimeError, ArithmeticError) as error:
         diagnostic(plain(f"error: report failed: {error}"))
         return 1
-    print(text)
+    try:
+        # Outside the failure handler: a closed stdout is not a failed report. Both files are written by now.
+        print(text)
+    except KeyboardInterrupt:
+        diagnostic(view.interrupted())
+        return 130
     return 0
 
 

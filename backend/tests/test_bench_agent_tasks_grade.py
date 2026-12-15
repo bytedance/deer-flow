@@ -3488,18 +3488,34 @@ def test_report_events_follow_the_real_steps_and_carry_only_counters(tmp_path: P
             synthetic.write_trial(out, task_id=SALES, arm=arm, rep=rep, events=synthetic.delivery_events("go", []))
     grade_output(out)
     events = []
-    real_write = report_module.write_json
+    entered = []
 
-    def write_json(path, value):
-        # Nothing is written before the saving event.
-        assert events[-1].phase == "report_saving"
-        real_write(path, value)
+    def observe(name: str, phase: str, real):
+        def wrapper(*args, **kwargs):
+            # The event of a step is delivered before its work starts, not held back.
+            assert events and events[-1].phase == phase, (name, [event.phase for event in events])
+            if phase == "report_verifying":
+                assert events[-1].current == len([step for step in entered if step == name]) + 1
+            entered.append(name)
+            return real(*args, **kwargs)
 
-    report_module.write_json = write_json
-    try:
+        return wrapper
+
+    steps = {
+        "read_experiment": "report_reading",
+        "read_grades": "report_reading",
+        "_current_seal": "report_verifying",
+        "_build_paired": "report_pairing",
+        "_summarize_arm": "report_computing",
+        "_build_caveats": "report_analyzing",
+        "write_json": "report_saving",
+        "write_text_atomic": "report_saving",
+    }
+    with pytest.MonkeyPatch.context() as patch:
+        for name, phase in steps.items():
+            patch.setattr(report_module, name, observe(name, phase, getattr(report_module, name)))
         build_report(out, progress=events.append)
-    finally:
-        report_module.write_json = real_write
+    assert set(entered) == set(steps) and entered.count("_current_seal") == 4
 
     phases = [event.phase for event in events]
     assert phases == ["report_reading", *["report_verifying"] * 4, "report_pairing", "report_computing", "report_analyzing", "report_saving"]
@@ -3568,11 +3584,46 @@ def test_report_summary_lists_the_discordant_pairs_with_their_trial_directories(
     for heading, rep in (("Only treatment passed", 2), ("Only control passed", 1)):
         start = lines.index(heading)
         assert lines[start + 1] == f"  {SALES}  rep {rep}"
-        assert lines[start + 2].split() == ["control", str(trial_dir(out, SALES, "control", rep))]
-        assert lines[start + 3].split() == ["treatment", str(trial_dir(out, SALES, "treatment", rep))]
+        # A label, then the path as it is: the temporary root may hold spaces.
+        assert re.split(r"\s{2,}", lines[start + 2].strip(), maxsplit=1) == ["control", str(trial_dir(out, SALES, "control", rep))]
+        assert re.split(r"\s{2,}", lines[start + 3].strip(), maxsplit=1) == ["treatment", str(trial_dir(out, SALES, "treatment", rep))]
     # A synthetic plan carries no loadable spec: the setting is unknown and no mode is claimed.
-    assert "Setting   unknown" in stdout and "Scripted" not in stdout
-    assert "3/3 pairs included" in lines[0]
+    assert "Setting   unknown" in stdout and "scripted" not in stdout
+    assert lines[0].startswith("Report ready  synthetic  |") and "3/3 pairs included" in lines[0]
+    assert "3 planned  |  3 with trials  |" in stdout
+
+    # A trial directory that is gone after the report was built is not offered to open.
+    report = build_report(out)
+    shutil.rmtree(trial_dir(out, SALES, "treatment", 2))
+    from scripts.benchmark.agent_tasks.cli.presentation.report import render_summary
+
+    lines = render_summary(report, out, None, None).splitlines()
+    start = lines.index("Only treatment passed")
+    assert re.split(r"\s{2,}", lines[start + 2].strip()) == ["control", str(trial_dir(out, SALES, "control", 2))]
+    assert re.split(r"\s{2,}", lines[start + 3].strip()) == ["treatment", "no trial directory"]
+
+
+def test_report_without_a_plan_names_no_experiment_and_no_path_outside_the_directory(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    out = tmp_path / "out"
+    # Hand-built grades: the name, the task ids and the directories they imply are unverified.
+    outside = tmp_path / "outside"
+    for arm in ("control", "treatment"):
+        (outside / arm / "1").mkdir(parents=True)
+    rows = [_graded(str(outside), "control", 1, False), _graded(str(outside), "treatment", 1, True), _graded("a", "control", 1, True), _graded("a", "treatment", 1, False)]
+    rows = [row.model_copy(update={"experiment": "NAME-from-a-grade-row"}) for row in rows]
+    write_jsonl(out / GRADES_FILE, rows)
+
+    code, stdout, stderr = _report_cli(capsys, str(out))
+    assert code == 0
+    lines = stdout.splitlines()
+    assert lines[0].startswith("Report ready  No plan  |") and "NAME-from-a-grade-row" not in stdout
+    assert "N/A planned  |  2 named by grade rows  |  2 included" in stdout and "with trials" not in stdout
+    for heading in ("Only treatment passed", "Only control passed"):
+        start = lines.index(heading)
+        assert [re.split(r"\s{2,}", line.strip()) for line in lines[start + 2 : start + 4]] == [["control", "no trial directory"], ["treatment", "no trial directory"]]
+    assert str(outside / "control") not in stdout and str(out / "trials") not in stdout
+    # Nothing is checked against a trial, and the stage says no more than that.
+    assert "[4/4] Checking each grade row" in stderr and "against its trial" not in stderr
 
 
 def _plan_with_spec(out: Path, spec_overrides: dict[str, Any] | None = None) -> None:
@@ -3605,12 +3656,33 @@ def test_report_names_the_planned_setting_and_says_scripted_only_when_the_plan_s
     spec, mode = planned_setting(out, read_json(out / REPORT_JSON_FILE))
     assert spec is not None and mode == model_info(spec, load_tasks([SALES]))[1] == ("scripted" if scripted else "live")
     assert f"  Setting   {setting(spec)}" in stdout.splitlines()
-    assert ("Scripted run: no provider was called." in stdout) is scripted
+    assert ("The plan uses the scripted model only: this run checks the pipeline, not a model" in _flat(stdout)) is scripted
+    assert "no provider was called" not in stdout
 
     # A staged task that no longer has its planned digests hides the mode rather than guessing it.
     (staged_tasks_dir(out) / SALES / "task.yaml").write_text("turns: [changed]\n", encoding="utf-8", newline="\n")
     _, stdout, _ = _report_cli(capsys, str(out))
-    assert "Scripted" not in stdout and f"  Setting   {setting(spec)}" in stdout.splitlines()
+    assert "scripted model" not in stdout and f"  Setting   {setting(spec)}" in stdout.splitlines()
+
+
+def test_report_notes_the_scripted_model_of_a_mixed_plan_and_nothing_for_a_plan_without_tasks(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch):
+    from scripts.benchmark.agent_tasks.core import report as report_module
+    from scripts.benchmark.agent_tasks.core.report import planned_setting
+    from scripts.benchmark.agent_tasks.core.spec import ExperimentSpec
+
+    out = tmp_path / "out"
+    _plan_with_spec(out)
+    monkeypatch.setattr(report_module, "model_info", lambda spec, tasks: (None, "mixed"))
+    _, stdout, _ = _report_cli(capsys, str(out))
+    assert "The plan uses the scripted model for some trials; their token usage is an estimate." in _flat(stdout)
+
+    # No task: model_info over an empty list says scripted, as all([]) is true; no plan shows that.
+    monkeypatch.undo()
+    report = build_report(out)
+    assert report_module.model_info(ExperimentSpec.model_validate(report["experiment"]["spec"]), [])[1] == "scripted"
+    report["experiment"]["tasks"] = {}
+    spec, mode = planned_setting(out, report)
+    assert spec is not None and mode is None
 
 
 def test_report_reading_notes_are_the_reports_own_caveats(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
@@ -3653,7 +3725,9 @@ def test_report_machine_modes_print_one_document_and_keep_the_old_output(tmp_pat
     assert json.loads(stdout) == build_report(out)
 
     code, stdout, stderr = _report_cli(capsys, str(out))
-    assert code == 0 and stdout.startswith("Report ready  golden") and "# Agent Task Eval Report" not in stdout
+    # Without a plan the name in the grade rows is not shown; report.md keeps it as before.
+    assert code == 0 and stdout.startswith("Report ready  No plan  |") and "golden" not in stdout.splitlines()[0]
+    assert "# Agent Task Eval Report" not in stdout
     assert stderr.splitlines()[0] == "Reading the plan and grades" and "Report ready" not in stderr
 
     for flags in (["--verbose", "--json"], ["--verbose", "--markdown"], ["--json", "--markdown"]):
@@ -3711,7 +3785,9 @@ def test_report_on_a_terminal_draws_one_transient_line_and_clears_it(tmp_path: P
     drawn = terminal.getvalue()
     assert "[14/14]" in drawn and "\n" not in drawn
     # The last write blanks the line and returns to its start, so only the summary stays.
-    assert drawn.endswith("\r") and drawn[drawn.rindex("Saving") :].count("\r") >= 2
+    # The last frame is the saving stage; the clear returns to the start, blanks every cell it drew and returns again.
+    *_, frame, blank, rest = drawn.split("\r")
+    assert rest == "" and frame.endswith("Saving report.json and report.md") and blank == " " * len(frame)
     assert capsys.readouterr().out.startswith("Report ready")
 
 
@@ -3758,8 +3834,10 @@ def test_report_interrupt_says_what_state_the_files_are_in(tmp_path: Path, capsy
 
 def test_report_output_never_carries_text_from_a_trial(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     marker = "MARKER-7f3a-never-printed"
+    # Two values the evidence does not restrict, which the report files keep as before.
+    stop_marker, type_marker = "STOP-MARKER-from-runs-json", "TypeMarker in evidence"
     out = tmp_path / "out"
-    synthetic.write_plan(out, load_tasks([SALES]), trials=2)
+    synthetic.write_plan(out, load_tasks([SALES]), trials=4)
     # An unclassified model error, whose message, events, state and log hold the marker.
     failed = synthetic.model_failure_events("go", error_type="BadRequestError", message=f"Error code: 400 {marker}")
     state = synthetic.fallback_state(error_reason="generic", error_type="BadRequestError", error_detail=f"invalid request {marker}", error_status_code=400)
@@ -3768,15 +3846,140 @@ def test_report_output_never_carries_text_from_a_trial(tmp_path: Path, capsys: p
     # A harness error, whose reason in grades.jsonl quotes the trial's exception message.
     synthetic.write_trial(out, task_id=SALES, arm="control", rep=2, status="harness_error", error=TrialError(phase="setup", type="GatewayStartFailed", message=marker), gateway_log=marker)
     synthetic.write_trial(out, task_id=SALES, arm="treatment", rep=2, events=synthetic.delivery_events("go", []))
+    # A run's stop reason, which triage copies into the flags of a trial with a note.
+    delivered = synthetic.delivery_events("go", [])
+    synthetic.write_trial(out, task_id=SALES, arm="control", rep=3, events=delivered, runs=[synthetic.run_record(delivered, stop_reason=stop_marker)], exit_code=1)
+    synthetic.write_trial(out, task_id=SALES, arm="treatment", rep=3, events=delivered)
+    # An error type from fallback metadata that is not the name of a type.
+    odd = synthetic.fallback_state(error_reason="generic", error_type=type_marker, error_detail="invalid request", error_status_code=400)
+    synthetic.write_trial(out, task_id=SALES, arm="control", rep=4, events=failed, runs=[synthetic.run_record(failed, status="error")], state=odd)
+    synthetic.write_trial(out, task_id=SALES, arm="treatment", rep=4, events=delivered)
     grade_output(out)
     assert marker in (out / GRADES_FILE).read_text(encoding="utf-8")
     assert "model_error_unclassified" in read_grades(out)[0].flags
+    report = build_report(out)
+    assert [row["error_type"] for row in report["unclassified_model_errors"]] == ["BadRequestError", type_marker]
+    assert any(stop_marker in note["flags"] for note in report["trial_notes"])
 
     outputs = []
     for mode in ([], ["--verbose"], ["--json"], ["--markdown"]):
         code, stdout, stderr = _report_cli(capsys, str(out), *mode)
         assert code == 0
         outputs.append(stdout + stderr)
-    # The verbose summary names the status and the error type the report recorded, and nothing else.
-    assert "BadRequestError" in outputs[1] and "400" in outputs[1]
+    # The verbose summary names the status and an error type shaped like a type name, and nothing else.
+    verbose = outputs[1].splitlines()
+    assert [re.split(r"\s{2,}", line.strip())[3:5] for line in verbose if line.startswith(f"  {SALES}  control") and line.split()[2] in ("1", "4")] == [["400", "BadRequestError"], ["400", "N/A"]]
+    # Trial notes are counted and pointed to, not listed with their flags.
+    assert f"Trial notes  {len(report['trial_notes'])} trial(s) have notes; see Trial Notes in {REPORT_MD_FILE}, or run grade --verbose." in verbose
     assert not any(marker in output for output in outputs)
+    assert not any(stop_marker in output or type_marker in output for output in outputs[:2])
+    # The files print as written, and they hold both values as they did before this summary existed.
+    assert all(stop_marker in output and type_marker in output for output in outputs[2:])
+
+
+@pytest.mark.parametrize("wall", ["NaN", "1e999"])
+def test_report_prints_a_figure_that_is_not_a_finite_number_as_not_available(tmp_path: Path, capsys: pytest.CaptureFixture[str], wall: str):
+    out = tmp_path / "out"
+    rows = [_graded("a", "control", 1, False), _graded("a", "treatment", 1, True)]
+    rows[1].metrics.wall_seconds = float(wall)
+    write_jsonl(out / GRADES_FILE, rows)
+    assert f'"wall_seconds": {"NaN" if wall == "NaN" else "Infinity"}' in (out / GRADES_FILE).read_text(encoding="utf-8")
+
+    code, stdout, stderr = _report_cli(capsys, str(out))
+    assert code == 0 and "Traceback" not in stderr
+    assert _row(stdout, "Mean wall time") == ["Mean wall time", "10.0s", "N/A", "N/A"]
+    assert _row(stdout, "Mean tokens / trial") == ["Mean tokens / trial", "1,000", "1,000", "+0.0%"]
+    # Both files are written, and hold the figure as json and Python write it: report.json as a
+    # non-standard literal, report.md as Python's text for the float.
+    literal, text = ("NaN", "nan") if wall == "NaN" else ("Infinity", "inf")
+    assert f'"mean_wall_seconds": {literal}' in (out / REPORT_JSON_FILE).read_text(encoding="utf-8")
+    assert re.search(rf"^\| treatment \|.* \| {text} \|$", (out / REPORT_MD_FILE).read_text(encoding="utf-8"), re.MULTILINE)
+
+    # No figure the summary formats can make it raise.
+    from scripts.benchmark.agent_tasks.cli.presentation.report import render_summary
+
+    report = build_report(out)
+    for value in (float("nan"), float("inf"), float("-inf"), 10**400, "text", None):
+        report["paired"]["control_pass_rate"] = report["paired"]["pass_rate_delta_pp"] = value
+        report["arms"]["control"]["cost"]["mean_total_tokens"] = report["arms"]["treatment"]["cost"]["mean_wall_seconds"] = value
+        summary = render_summary(report, out, None, None, verbose=True)
+        assert _row(summary, "Pass rate")[1].startswith("N/A") and _row(summary, "Mean tokens / trial")[1] == "N/A"
+
+
+def test_report_too_large_to_compute_fails_with_an_error_line_and_writes_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    out = tmp_path / "out"
+    rows = [_graded("a", arm, 1, arm == "treatment") for arm in ("control", "treatment")]
+    for row in rows:
+        row.metrics.total_tokens = int("9" * 311)
+    write_jsonl(out / GRADES_FILE, rows)
+    before = sorted(path.name for path in out.iterdir())
+
+    code, stdout, stderr = _report_cli(capsys, str(out))
+    assert (code, stdout) == (1, "")
+    assert stderr.splitlines()[-1].startswith("error: report failed: ") and "Traceback" not in stderr
+    assert sorted(path.name for path in out.iterdir()) == before
+
+
+@pytest.mark.parametrize("mode", [[], ["--json"]])
+def test_report_interrupt_while_printing_says_that_both_files_were_written(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, mode: list[str]):
+    from scripts.benchmark.agent_tasks.cli import commands
+
+    out = tmp_path / "out"
+    write_jsonl(out / GRADES_FILE, _golden_grades())
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(commands, "print", interrupt, raising=False)
+    code, stdout, stderr = _report_cli(capsys, str(out), *mode)
+    assert (code, stdout) == (130, "")
+    assert stderr.splitlines()[-1] == f"Report interrupted. {REPORT_JSON_FILE} and {REPORT_MD_FILE} were written; open them, or run report again for the summary."
+    assert (out / REPORT_JSON_FILE).is_file() and (out / REPORT_MD_FILE).is_file()
+
+
+def test_report_summary_pins_the_reasons_the_per_task_arms_and_the_comparison_without_model_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    out = tmp_path / "golden"
+    write_jsonl(out / GRADES_FILE, _golden_grades())
+    _, stdout, _ = _report_cli(capsys, str(out))
+    assert "  Excluded by reason: 1 treatment=blocked, 1 grader digest mismatch, 1 control=eval_error" in stdout.splitlines()
+    _, stdout, _ = _report_cli(capsys, str(out), "--verbose")
+    lines = stdout.splitlines()
+    start = lines.index("Without those pairs  |  3 pairs included  |  2 for cost")
+    after = "\n".join(lines[start:])
+    assert _row(after, "Pass rate") == ["Pass rate", "66.7% (2/3)", "66.7% (2/3)", "+0.00 pp"]
+    assert _row(after, "Mean tokens / trial") == ["Mean tokens / trial", "1,000", "1,450", "+45.0%"]
+    assert _row(after, "Mean wall time") == ["Mean wall time", "10.0s", "11.5s", "+15.0%"]
+
+    # Uneven arms, so that control and treatment cannot trade places unseen.
+    out = tmp_path / "uneven"
+    rows = []
+    for rep, (control, treatment) in enumerate([(True, True), (False, True), (False, True), (False, False)], start=1):
+        rows += [_graded("a", "control", rep, control), _graded("a", "treatment", rep, treatment)]
+    rows += [_graded("a", "control", 5, True), _graded("a", "treatment", 5, None, triage="blocked")]
+    write_jsonl(out / GRADES_FILE, rows)
+    _, stdout, _ = _report_cli(capsys, str(out), "--verbose")
+    lines = stdout.splitlines()
+    start = lines.index("By task (included pairs)")
+    assert re.split(r"\s{2,}", lines[start + 1].strip()) == ["Task", "Pairs", "Excluded", "control", "treatment", "delta", "labels"]
+    assert re.split(r"\s{2,}", lines[start + 2].strip())[:6] == ["a", "4", "1", "1/4", "3/4", "+50.00 pp"]
+
+
+def test_report_exit_codes_tell_a_wrong_input_from_a_failed_read(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    out = tmp_path / "out"
+    write_jsonl(out / GRADES_FILE, _golden_grades())
+    with (out / GRADES_FILE).open("a", encoding="utf-8") as handle:
+        handle.write('{"task_id": "a"}\n')
+    code, stdout, stderr = _report_cli(capsys, str(out))
+    assert (code, stdout) == (2, "") and "line 15" in stderr and not (out / REPORT_JSON_FILE).exists()
+
+    write_jsonl(out / GRADES_FILE, _golden_grades())
+    if os.name == "nt" or os.geteuid() == 0:
+        return
+    (out / GRADES_FILE).chmod(0)
+    try:
+        code, stdout, stderr = _report_cli(capsys, str(out))
+    finally:
+        (out / GRADES_FILE).chmod(0o644)
+    assert (code, stdout) == (1, "") and stderr.splitlines()[-1].startswith("error: report failed: ") and not (out / REPORT_JSON_FILE).exists()
+    help_text = cli.build_parser()._subparsers._group_actions[0].choices["report"].format_help()
+    assert "1    failed while reading or writing, a permission error" in help_text and "2    wrong input:" in help_text
