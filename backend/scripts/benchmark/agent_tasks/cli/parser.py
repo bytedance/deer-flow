@@ -11,6 +11,21 @@ def _output_directory(value: str) -> Path:
     return Path(value).resolve()
 
 
+REPORT_EPILOG = """examples:
+  report DIR              summary of the comparison
+  report DIR --verbose    the summary with the per-task comparison, excluded pairs and all caveats
+  report DIR --markdown   the text of report.md
+  report DIR --json       the text of report.json
+
+exit codes:
+  0    report.json and report.md were written
+  1    failed while reading the evidence or writing the report
+  2    refused: DIR is not a directory, or its grades.jsonl is missing or unreadable,
+       or its plan cannot be read; nothing was written
+  130  interrupted; the message says what state report.json and report.md are in
+"""
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m scripts.benchmark.agent_tasks", description="End-to-end lead-agent task evals with paired arms.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -43,8 +58,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     grade.set_defaults(handler=commands.grade)
 
-    report = sub.add_parser("report", help="Compare the arms from grades.jsonl")
-    report.add_argument("out", type=_output_directory)
+    report = sub.add_parser(
+        "report",
+        help="Compare the arms from grades.jsonl; no Gateway and no model call",
+        description=("Pair the graded trials by task and repetition, compare the arms over the included\npairs, and write report.json and report.md into DIR. Follow progress on stderr and\nread a one-screen summary on stdout."),
+        epilog=REPORT_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    report.add_argument("out", type=_output_directory, metavar="DIR", help="The output directory of a run, after grade")
+    output = report.add_mutually_exclusive_group()
+    output.add_argument("--verbose", action="store_true", help="Extend the summary: per-task comparison, every excluded pair and every caveat")
+    output.add_argument("--markdown", action="store_true", help="Print report.md without progress messages, as report printed before it had a summary")
+    output.add_argument("--json", action="store_true", help="Print report.json as written, without progress messages")
     report.set_defaults(handler=commands.report)
 
     validate = sub.add_parser("validate-tasks", help="Run each task's checks over its reference and negative trees")

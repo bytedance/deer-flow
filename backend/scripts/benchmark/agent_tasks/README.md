@@ -186,6 +186,12 @@ Both planning and execution accept an optional `progress` callback receiving
 evidence. The callback runs synchronously, so keep it short. When a trial is
 interrupted, the runner delivers its record before re-raising `KeyboardInterrupt`.
 
+`build_report` also takes an optional `progress` callback. Its events name the
+step (`report_reading`, one `report_verifying` per grade row with `current`
+and `total`, `report_pairing`, `report_computing`, `report_analyzing`,
+`report_saving`) and carry counters only, never a grade row, a record or text
+from a trial. Nothing is written before `report_saving`.
+
 ## Code layout
 
 | Package | Responsibility |
@@ -193,6 +199,9 @@ interrupted, the runner delivers its record before re-raising `KeyboardInterrupt
 | `cli/` | Parse commands, call the Python API, render progress and format results. |
 | `core/` | Define the experiment and evidence contracts, plan and schedule trials, aggregate usage, grade and compare results. |
 | `runtime/` | Assemble agents, launch and end workers, drive the Gateway, run the scripted model and seal evidence. |
+
+`cli/presentation/report.py` names the `report` stages and renders its summary
+from the dict that `build_report` returns.
 
 Only `core.plan` and `core.run` start runtime work. Workers share the
 `spec`, `config`, `bundle` and `progress` modules with the orchestrators.
@@ -245,6 +254,55 @@ gets the Gateway's default of 100 graph steps, which a real model spends in
 about six calls.
 
 ## Reading a report
+
+`report <dir>` writes `report.json` and `report.md` into the output directory
+and prints a one-screen summary on stdout. Progress goes to stderr: in a
+terminal one line that updates, in a log one line per stage and about ten
+count lines for the check of the grade rows, whatever their number. That check
+hashes the sealed files of every trial again and is the slow step.
+
+The summary answers three questions: can the paired coverage be trusted, how
+far apart are the arms, and which pairs are worth a look.
+
+- The title gives the included pairs out of the planned pairs, and how many of
+  them count for cost. **Coverage** splits the planned pairs into those with
+  trials, those included and those counted for cost.
+- **Setting** is the line `plan` and `run` print, from the plan's spec. It says
+  "unknown" for evidence without a plan.
+- The table compares the pass rate over the included pairs (the delta is
+  treatment minus control, in percentage points) and the mean tokens and wall
+  time per trial over the cost pairs only (the delta is the relative change).
+  `N/A` marks a figure that cannot be computed; it is never a zero. Without an
+  included pair no comparison is printed, and without a cost pair the cost
+  rows say why they are missing.
+- **Pair outcomes** counts the four outcomes of an included pair and the
+  excluded pairs, with the main reasons for exclusion. Then up to three pairs
+  that only treatment passed and three that only control passed, each with
+  the two trial directories to open.
+- **Reading notes** are the report's own caveats, the first four of them, and,
+  when the plan shows that every trial used the scripted model, a note that
+  the run checks the pipeline only and its usage is an estimate. The model
+  mode comes from the plan's spec and the staged tasks, as `plan` resolves it;
+  when a staged task no longer has its planned digests the summary says
+  nothing about the mode.
+
+`--verbose` adds the comparison per task, the pair outcomes as bars, every
+excluded pair with its reason, the rejected grade rows, the trial notes, every
+caveat, and, when there are unclassified model errors, their status codes and
+error types and the comparison without those pairs. No mode prints text from a
+trial: the summary holds names, ids, counts, flags, reasons the harness
+composed and paths. Open a trial's files for the rest.
+
+For scripts, `--markdown` prints `report.md` (what `report` printed before it
+had a summary) and `--json` prints `report.json` as written. Both print one
+document and no progress, and `--verbose` cannot be combined with either.
+
+`report` exits with 2 and writes nothing when the directory does not exist or
+has no `grades.jsonl` (the message gives the `grade` command to run), or when
+`grades.jsonl` or `experiment.json` cannot be read. It exits with 1 when
+reading the evidence or writing the report fails, and with 130 on Ctrl-C. An
+interrupt before saving leaves both files as they were; one during saving can
+leave them out of step, and the message then says to run `report` again.
 
 A check looks at the final state: the files in the thread's user data and the
 delivery the run recorded. How the agent got there (turns, tool errors, tokens,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import py_compile
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -3070,3 +3071,372 @@ def test_check_diagnostics_never_copy_unbounded_headers_or_delivery_paths(tmp_pa
     (grade,) = grade_output(tmp_path)
     assert grade.triage == "behavior" and grade.checks[0].passed and not grade.passed
     assert len(grade.checks[-1].detail) <= 512 and (tmp_path / GRADES_FILE).stat().st_size < 10000
+
+
+# --- report command: summary, machine modes, progress, refusals and interrupts ---
+
+REPORT_JSON_SHA256 = "0841401eb7cc5a8297be59d38fff5fe2f778f9a1668b09b77f3d18fe05e9a084"
+REPORT_MD_SHA256 = "c40d673bebef23c78c5f9ad7f7e499c07517a9c04b07112813944c13773fc85b"
+
+
+def _graded(task: str, arm: str, rep: int, passed: bool | None, *, triage: str = "behavior", tokens: int = 1000, wall: float = 10.0, complete: bool = True, flags: tuple[str, ...] = (), digest: str = "g1", cache: int = 0) -> GradeRecord:
+    from scripts.benchmark.agent_tasks.core.bundle import TrialMetrics
+
+    metrics = TrialMetrics(input_tokens=tokens - 100, output_tokens=100, total_tokens=tokens, lead_input_tokens=tokens - 100, cache_read_tokens=cache, lead_turns=2, wall_seconds=wall, usage_complete=complete)
+    return GradeRecord(experiment="golden", task_id=task, arm=arm, rep=rep, triage=triage, passed=passed, metrics=metrics, flags=list(flags), grader_digest=digest)
+
+
+def _golden_grades() -> list[GradeRecord]:
+    """Hand-built grades without a plan. The two SHA-256 above are what build_report wrote for them before the summary existed."""
+    return [
+        _graded("a", "control", 1, True),
+        _graded("a", "treatment", 1, True, tokens=1500, wall=12.0, cache=200),
+        _graded("a", "control", 2, False),
+        _graded("a", "treatment", 2, True, tokens=1400, wall=11.0),
+        _graded("a", "control", 3, True, complete=False),
+        _graded("a", "treatment", 3, False, triage="budget", flags=("loop_capped",)),
+        _graded("b", "control", 1, False, flags=("model_error_unclassified",)),
+        _graded("b", "treatment", 1, False),
+        _graded("b", "control", 2, True),
+        _graded("b", "treatment", 2, None, triage="blocked"),
+        _graded("b", "control", 3, True, digest="g2"),
+        _graded("b", "treatment", 3, True),
+        _graded("c", "control", 1, None, triage="eval_error", flags=("seal_broken",)),
+        _graded("c", "treatment", 1, True, flags=("nonzero_exit",)),
+    ]
+
+
+def _report_cli(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, str]:
+    code = cli.main(["report", *argv])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def _row(stdout: str, label: str) -> list[str]:
+    """The cells of the summary table row whose label is ``label``."""
+    line = next(line for line in stdout.splitlines() if line.startswith(f"  {label}  "))
+    return re.split(r"\s{2,}", line.strip())
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def test_report_files_stay_byte_identical_and_the_old_call_still_works(tmp_path: Path):
+    import hashlib
+
+    events = []
+    for name, progress in (("plain", None), ("observed", events.append)):
+        out = tmp_path / name
+        write_jsonl(out / GRADES_FILE, _golden_grades())
+        report = build_report(out) if progress is None else build_report(out, progress=progress)
+        assert hashlib.sha256((out / REPORT_JSON_FILE).read_bytes()).hexdigest() == REPORT_JSON_SHA256
+        assert hashlib.sha256((out / REPORT_MD_FILE).read_bytes()).hexdigest() == REPORT_MD_SHA256
+        assert report == read_json(out / REPORT_JSON_FILE)
+    assert events
+
+
+def test_report_events_follow_the_real_steps_and_carry_only_counters(tmp_path: Path):
+    from scripts.benchmark.agent_tasks.core import report as report_module
+
+    out = tmp_path / "out"
+    synthetic.write_plan(out, load_tasks([SALES]), trials=2)
+    for rep in (1, 2):
+        for arm in ("control", "treatment"):
+            synthetic.write_trial(out, task_id=SALES, arm=arm, rep=rep, events=synthetic.delivery_events("go", []))
+    grade_output(out)
+    events = []
+    real_write = report_module.write_json
+
+    def write_json(path, value):
+        # Nothing is written before the saving event.
+        assert events[-1].phase == "report_saving"
+        real_write(path, value)
+
+    report_module.write_json = write_json
+    try:
+        build_report(out, progress=events.append)
+    finally:
+        report_module.write_json = real_write
+
+    phases = [event.phase for event in events]
+    assert phases == ["report_reading", *["report_verifying"] * 4, "report_pairing", "report_computing", "report_analyzing", "report_saving"]
+    assert [(event.current, event.total) for event in events if event.phase == "report_verifying"] == [(1, 4), (2, 4), (3, 4), (4, 4)]
+    for event in events:
+        assert event.plan is None and event.record is None
+        assert (event.task_id, event.arm, event.rep, event.name) == ("", "", 0, "")
+
+
+def test_report_summary_compares_included_pairs_and_cost_pairs_only(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    out = tmp_path / "out"
+    rows = []
+    for rep, (control, treatment) in enumerate([(True, True), (False, True), (False, True), (False, False)], start=1):
+        rows.append(_graded("a", "control", rep, control, tokens=1000, wall=10.0))
+        rows.append(_graded("a", "treatment", rep, treatment, tokens=1500, wall=12.0))
+    # A usage gap keeps this pair in the pass rate and out of every cost figure.
+    rows.append(_graded("a", "control", 5, True, tokens=900000, wall=900.0, complete=False))
+    rows.append(_graded("a", "treatment", 5, True, tokens=1500, wall=12.0))
+    # A blocked arm keeps this pair out of both.
+    rows.append(_graded("a", "control", 6, True, tokens=900000))
+    rows.append(_graded("a", "treatment", 6, None, triage="blocked"))
+    write_jsonl(out / GRADES_FILE, rows)
+
+    code, stdout, _ = _report_cli(capsys, str(out))
+    assert code == 0
+    # 2/5 against 4/5 included pairs: treatment minus control, in percentage points.
+    assert _row(stdout, "Pass rate") == ["Pass rate", "40.0% (2/5)", "80.0% (4/5)", "+40.00 pp"]
+    assert _row(stdout, "Mean tokens / trial") == ["Mean tokens / trial", "1,000", "1,500", "+50.0%"]
+    assert _row(stdout, "Mean wall time") == ["Mean wall time", "10.0s", "12.0s", "+20.0%"]
+    assert "5 pairs included  |  4 of them count for cost" in stdout.splitlines()[0]
+
+    # No cost pair: the pass rate stays, and cost says why it is not available.
+    write_jsonl(out / GRADES_FILE, [_graded("a", arm, 1, arm == "treatment", complete=False) for arm in ("control", "treatment")])
+    _, stdout, _ = _report_cli(capsys, str(out))
+    assert _row(stdout, "Pass rate")[-1] == "+100.00 pp"
+    assert "Mean tokens / trial" not in stdout and "Cost: N/A." in stdout
+
+    # A zero denominator is not available, not zero and not an error.
+    write_jsonl(out / GRADES_FILE, [_graded("a", arm, 1, True, tokens=0) for arm in ("control", "treatment")])
+    _, stdout, _ = _report_cli(capsys, str(out))
+    assert _row(stdout, "Mean tokens / trial") == ["Mean tokens / trial", "0", "0", "N/A"]
+
+    # No included pair: no comparison is printed at all.
+    write_jsonl(out / GRADES_FILE, [_graded("a", "control", 1, None, triage="blocked"), _graded("a", "treatment", 1, True)])
+    code, stdout, _ = _report_cli(capsys, str(out))
+    assert code == 0 and "Pass rate" not in stdout and "No comparison: no pair is included" in stdout
+    assert stdout.startswith("Report has no included pair")
+
+
+def test_report_summary_lists_the_discordant_pairs_with_their_trial_directories(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    out = tmp_path / "out"
+    synthetic.write_plan(out, load_tasks([SALES]), trials=3)
+    summary = '{"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400}'
+    passing = {"events": synthetic.delivery_events("go", ["outputs/summary.json"]), "files": {"outputs/summary.json": summary}}
+    failing = {"events": synthetic.delivery_events("go", [])}
+    outcomes = {1: (passing, failing), 2: (failing, passing), 3: (passing, passing)}
+    for rep, (control, treatment) in outcomes.items():
+        synthetic.write_trial(out, task_id=SALES, arm="control", rep=rep, **control)
+        synthetic.write_trial(out, task_id=SALES, arm="treatment", rep=rep, **treatment)
+    grade_output(out)
+
+    code, stdout, _ = _report_cli(capsys, str(out))
+    assert code == 0
+    lines = stdout.splitlines()
+    assert "Pair outcomes  1 both passed  0 both failed  1 only control passed  1 only treatment passed  0 excluded" in lines
+    for heading, rep in (("Only treatment passed", 2), ("Only control passed", 1)):
+        start = lines.index(heading)
+        assert lines[start + 1] == f"  {SALES}  rep {rep}"
+        assert lines[start + 2].split() == ["control", str(trial_dir(out, SALES, "control", rep))]
+        assert lines[start + 3].split() == ["treatment", str(trial_dir(out, SALES, "treatment", rep))]
+    # A synthetic plan carries no loadable spec: the setting is unknown and no mode is claimed.
+    assert "Setting   unknown" in stdout and "Scripted" not in stdout
+    assert "3/3 pairs included" in lines[0]
+
+
+def _plan_with_spec(out: Path, spec_overrides: dict[str, Any] | None = None) -> None:
+    from scripts.benchmark.agent_tasks.core import load_experiment, resolve_experiment
+
+    spec = load_experiment(resolve_experiment("smoke")).model_copy(update=spec_overrides or {})
+    record = synthetic.write_plan(out, load_tasks([SALES]), experiment=spec.name, trials=spec.trials)
+    write_json(out / EXPERIMENT_FILE, record.model_copy(update={"spec": spec.model_dump(mode="json")}))
+    for arm in ("control", "treatment"):
+        synthetic.write_trial(out, task_id=SALES, arm=arm, experiment=spec.name, events=synthetic.delivery_events("go", []))
+    grade_output(out)
+
+
+@pytest.mark.parametrize(
+    ("model", "scripted"),
+    [
+        (None, True),
+        ({"name": "provider", "use": "langchain_openai:ChatOpenAI", "model": "gpt-test", "api_key": "$OPENAI_API_KEY"}, False),
+    ],
+)
+def test_report_names_the_planned_setting_and_says_scripted_only_when_the_plan_shows_it(tmp_path: Path, capsys: pytest.CaptureFixture[str], model: dict[str, Any] | None, scripted: bool):
+    from scripts.benchmark.agent_tasks.cli.presentation.experiment import setting
+    from scripts.benchmark.agent_tasks.core.config import model_info
+    from scripts.benchmark.agent_tasks.core.report import planned_setting
+
+    out = tmp_path / "out"
+    _plan_with_spec(out, {"model": model} if model else None)
+    code, stdout, _ = _report_cli(capsys, str(out))
+    assert code == 0
+    spec, mode = planned_setting(out, read_json(out / REPORT_JSON_FILE))
+    assert spec is not None and mode == model_info(spec, load_tasks([SALES]))[1] == ("scripted" if scripted else "live")
+    assert f"  Setting   {setting(spec)}" in stdout.splitlines()
+    assert ("Scripted run: no provider was called." in stdout) is scripted
+
+    # A staged task that no longer has its planned digests hides the mode rather than guessing it.
+    (staged_tasks_dir(out) / SALES / "task.yaml").write_text("turns: [changed]\n", encoding="utf-8", newline="\n")
+    _, stdout, _ = _report_cli(capsys, str(out))
+    assert "Scripted" not in stdout and f"  Setting   {setting(spec)}" in stdout.splitlines()
+
+
+def test_report_reading_notes_are_the_reports_own_caveats(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    # Without a plan: missing plan, fewer than three repetitions, a small difference and a grader mismatch.
+    handbuilt = tmp_path / "handbuilt"
+    write_jsonl(handbuilt / GRADES_FILE, _golden_grades())
+    # With trials: identical assembly and uneven exclusion.
+    sealed = tmp_path / "sealed"
+    for arm in ("control", "treatment"):
+        synthetic.write_trial(sealed, task_id=SALES, arm=arm, rep=1, events=synthetic.delivery_events("go", []), fingerprint="same-agent")
+    synthetic.write_trial(sealed, task_id=SALES, arm="control", rep=2, events=synthetic.delivery_events("go", []))
+    synthetic.write_trial(sealed, task_id=SALES, arm="treatment", rep=2, status="harness_error", error=TrialError(phase="setup", type="GatewayStartFailed", message="no port"))
+    grade_output(sealed)
+
+    expected = {
+        handbuilt: ("experiment.json was absent", "Fewer than 3 included repetitions", "under 3 percentage points", "different grader digests"),
+        sealed: ("identical_assembly", "Uneven trial exclusion"),
+    }
+    for out, fragments in expected.items():
+        caveats = build_report(out)["caveats"]
+        for fragment in fragments:
+            assert any(fragment in caveat for caveat in caveats), fragment
+        _, stdout, _ = _report_cli(capsys, str(out), "--verbose")
+        assert all(_flat(caveat) in _flat(stdout) for caveat in caveats)
+        _, stdout, _ = _report_cli(capsys, str(out))
+        notes = stdout[stdout.index("Reading notes") :]
+        shown = [caveat for caveat in caveats if _flat(caveat) in _flat(notes)]
+        assert shown == caveats[: len(shown)] and len(shown) == min(len(caveats), 4)
+        if len(caveats) > 4:
+            assert f"... and {len(caveats) - 4} more under Caveats in {REPORT_MD_FILE}" in notes
+
+
+def test_report_machine_modes_print_one_document_and_keep_the_old_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    out = tmp_path / "out"
+    write_jsonl(out / GRADES_FILE, _golden_grades())
+
+    code, stdout, stderr = _report_cli(capsys, str(out), "--markdown")
+    # What report printed before it had a summary.
+    assert (code, stderr) == (0, "") and stdout == (out / REPORT_MD_FILE).read_text(encoding="utf-8") + "\n"
+    code, stdout, stderr = _report_cli(capsys, str(out), "--json")
+    assert (code, stderr) == (0, "") and stdout == (out / REPORT_JSON_FILE).read_text(encoding="utf-8")
+    assert json.loads(stdout) == build_report(out)
+
+    code, stdout, stderr = _report_cli(capsys, str(out))
+    assert code == 0 and stdout.startswith("Report ready  golden") and "# Agent Task Eval Report" not in stdout
+    assert stderr.splitlines()[0] == "Reading the plan and grades" and "Report ready" not in stderr
+
+    for flags in (["--verbose", "--json"], ["--verbose", "--markdown"], ["--json", "--markdown"]):
+        with pytest.raises(SystemExit) as exit_info:
+            cli.build_parser().parse_args(["report", str(out), *flags])
+        assert exit_info.value.code == 2
+    assert cli.build_parser().parse_args(["report", "x"]).verbose is False
+
+
+def test_report_shows_its_first_stage_at_once_and_bounds_a_pipe_log(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch):
+    from scripts.benchmark.agent_tasks.core import report as report_module
+
+    out = tmp_path / "out"
+    write_jsonl(out / GRADES_FILE, [_graded(f"t{index}", arm, 1, True) for index in range(100) for arm in ("control", "treatment")])
+    real_build = report_module.build_report
+    seen = []
+
+    def build(path, *, progress=None):
+        seen.append(capsys.readouterr().err)
+        return real_build(path, progress=progress)
+
+    monkeypatch.setattr(report_module, "build_report", build)
+    code, stdout, stderr = _report_cli(capsys, str(out))
+    assert code == 0 and seen == ["Reading the plan and grades\n"]
+    lines = stderr.splitlines()
+    # 200 rows give about ten count lines, and every other stage gets its own line.
+    counted = [line for line in lines if line.startswith("[")]
+    assert 2 <= len(counted) <= 11 and counted[-1].startswith("[200/200]")
+    assert len(lines) == len(counted) + 4 and lines[-1] == "Saving report.json and report.md"
+    assert stdout.startswith("Report ready")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the transient line needs a POSIX terminal")
+def test_report_on_a_terminal_draws_one_transient_line_and_clears_it(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch):
+    import io
+    import sys
+
+    from scripts.benchmark.agent_tasks.core import report as report_module
+
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+    terminal = Terminal()
+    monkeypatch.setattr(sys, "stderr", terminal)
+    monkeypatch.setenv("TERM", "xterm")
+    out = tmp_path / "out"
+    write_jsonl(out / GRADES_FILE, _golden_grades())
+    real_build = report_module.build_report
+    seen = []
+    monkeypatch.setattr(report_module, "build_report", lambda path, *, progress=None: seen.append(terminal.getvalue()) or real_build(path, progress=progress))
+
+    assert cli.main(["report", str(out)]) == 0
+    assert "Reading the plan and grades" in seen[0] and "\n" not in seen[0]
+    drawn = terminal.getvalue()
+    assert "[14/14]" in drawn and "\n" not in drawn
+    # The last write blanks the line and returns to its start, so only the summary stays.
+    assert drawn.endswith("\r") and drawn[drawn.rindex("Saving") :].count("\r") >= 2
+    assert capsys.readouterr().out.startswith("Report ready")
+
+
+def test_report_refuses_a_missing_directory_or_missing_grades_and_writes_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    import shlex
+
+    missing = tmp_path / "missing"
+    code, stdout, stderr = _report_cli(capsys, str(missing))
+    assert (code, stdout) == (2, "") and "no output directory" in stderr and not missing.exists()
+
+    out = tmp_path / "a run"
+    synthetic.write_trial(out, task_id=SALES, events=synthetic.delivery_events("go", []))
+    before = sorted(path.relative_to(out) for path in out.rglob("*"))
+    code, stdout, stderr = _report_cli(capsys, str(out))
+    assert (code, stdout) == (2, "") and GRADES_FILE in stderr
+    hint = stderr.splitlines()[-1].removeprefix("Next  ")
+    assert shlex.split(hint)[-2:] == ["grade", str(out)]
+    assert sorted(path.relative_to(out) for path in out.rglob("*")) == before
+
+
+@pytest.mark.parametrize(("step", "state"), [("_build_paired", "were not changed"), ("write_text_atomic", "may be out of step")])
+@pytest.mark.parametrize("mode", [[], ["--json"]])
+def test_report_interrupt_says_what_state_the_files_are_in(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, step: str, state: str, mode: list[str]):
+    from scripts.benchmark.agent_tasks.core import report as report_module
+
+    out = tmp_path / "out"
+    write_jsonl(out / GRADES_FILE, _golden_grades())
+    (out / REPORT_MD_FILE).write_text("previous\n", encoding="utf-8")
+    fired = []
+
+    def interrupt(*args, **kwargs):
+        fired.append(step)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(report_module, step, interrupt)
+    code, stdout, stderr = _report_cli(capsys, str(out), *mode)
+    assert fired == [step]
+    assert (code, stdout) == (130, "") and stderr.splitlines()[-1].startswith("Report interrupted") and state in stderr
+    if state == "were not changed":
+        assert not (out / REPORT_JSON_FILE).exists() and (out / REPORT_MD_FILE).read_text(encoding="utf-8") == "previous\n"
+    else:
+        assert (out / REPORT_JSON_FILE).is_file() and (out / REPORT_MD_FILE).read_text(encoding="utf-8") == "previous\n"
+
+
+def test_report_output_never_carries_text_from_a_trial(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    marker = "MARKER-7f3a-never-printed"
+    out = tmp_path / "out"
+    synthetic.write_plan(out, load_tasks([SALES]), trials=2)
+    # An unclassified model error, whose message, events, state and log hold the marker.
+    failed = synthetic.model_failure_events("go", error_type="BadRequestError", message=f"Error code: 400 {marker}")
+    state = synthetic.fallback_state(error_reason="generic", error_type="BadRequestError", error_detail=f"invalid request {marker}", error_status_code=400)
+    synthetic.write_trial(out, task_id=SALES, arm="control", rep=1, events=failed, runs=[synthetic.run_record(failed, status="error")], state=state, gateway_log=f"ERROR {marker}\n")
+    synthetic.write_trial(out, task_id=SALES, arm="treatment", rep=1, events=synthetic.delivery_events("go", []))
+    # A harness error, whose reason in grades.jsonl quotes the trial's exception message.
+    synthetic.write_trial(out, task_id=SALES, arm="control", rep=2, status="harness_error", error=TrialError(phase="setup", type="GatewayStartFailed", message=marker), gateway_log=marker)
+    synthetic.write_trial(out, task_id=SALES, arm="treatment", rep=2, events=synthetic.delivery_events("go", []))
+    grade_output(out)
+    assert marker in (out / GRADES_FILE).read_text(encoding="utf-8")
+    assert "model_error_unclassified" in read_grades(out)[0].flags
+
+    outputs = []
+    for mode in ([], ["--verbose"], ["--json"], ["--markdown"]):
+        code, stdout, stderr = _report_cli(capsys, str(out), *mode)
+        assert code == 0
+        outputs.append(stdout + stderr)
+    # The verbose summary names the status and the error type the report recorded, and nothing else.
+    assert "BadRequestError" in outputs[1] and "400" in outputs[1]
+    assert not any(marker in output for output in outputs)
