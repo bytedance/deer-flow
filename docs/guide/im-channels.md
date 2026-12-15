@@ -271,6 +271,10 @@ Scheduled-task result and lifecycle notices can also be pushed to a bound Feishu
 3. Copy the `Client ID` and `Client Secret`, set `DINGTALK_CLIENT_ID` and `DINGTALK_CLIENT_SECRET` in `.env`, and enable the channel in `config.yaml`.
 4. *(Optional)* To enable streaming AI Card replies (typewriter effect), create an **AI Card** template on the [DingTalk Card Platform](https://open.dingtalk.com/document/dingstart/typewriter-effect-streaming-ai-card), then set `card_template_id` in `config.yaml` to the template ID. You also need to apply for the `Card.Streaming.Write` and `Card.Instance.Write` permissions.
 
+In a DingTalk rich-text message, DeerFlow joins the text fragments in order
+and collects inline images separately. An image with a null or non-string
+`text` field keeps its attachment and contributes no caption text.
+
 DingTalk's Markdown fallback converts same-line code spans with equal-length
 backtick delimiters to bold. For spans with non-space content, it removes one
 ASCII space from each end when both ends are padded. Tables display as labeled

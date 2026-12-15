@@ -14,8 +14,11 @@ zero-filled daily details; runs with zero reported tokens still show details.
 Reporting requires `runs:read` permission and a SQLite or PostgreSQL database;
 it is unavailable in the static demo. Counts reflect persisted provider usage,
 may be incomplete during active runs or when providers omit usage, and are not
-a provider bill. Cache hits are included in input tokens. Daily buckets use the
-browser's current UTC offset and attribute a run to its creation date.
+a provider bill. Cache hits are included in input tokens. The reporting window
+and daily totals follow your browser's time zone, including daylight saving
+changes. Each run counts toward the local date it started. If the browser's
+time zone is missing or unrecognized, the dashboard uses the current UTC
+offset for the entire period.
 The page reuses the existing `/api/console` APIs; their optional cost and currency
 fields and server-side pricing configuration remain supported.
 See [dashboard behavior and design](../../frontend/docs/token-usage-dashboard.md).
@@ -40,6 +43,10 @@ to the model with the new input so it can reconsider the planned actions.
 If a chat cannot reconnect to a running task's live output, it keeps checking
 the task's status. When the task ends, the chat stops showing it as running and
 loads its final messages without a page reload.
+
+When follow-up suggestions are enabled, they can appear after a successful
+reply even if the settings finish loading later. Stopped or failed replies
+do not trigger suggestions. Switching chats discards pending suggestions.
 
 Fill in selected template fields before sending, appending a follow-up, or
 using **Send update**. You can send bracketed text you type yourself, including
@@ -88,6 +95,21 @@ from the composer have no status marker.
 
 Only structured requests show the reply marker. Older runs recorded as
 successful before this feature are not backfilled.
+
+### Background workers
+
+The background worker panel shows progress and artifacts and lets you review
+tool approvals. In the panel or the full worker conversation, answer the
+current clarification card or use
+**Reply to worker** when the worker pauses for a text answer. Each question
+has its own reply draft. Your unfinished follow-up returns after the pause.
+Use **Continue this worker** in the panel to write a follow-up. Sending a
+follow-up to a completed or failed worker reopens it. In the full worker
+conversation, use **Queue** to send a text update while it is running.
+
+If a background worker’s authorization expires, select **Renew authorization**
+in its panel or full conversation to resume sending messages and replying to
+requests.
 
 ## Search conversations and messages
 
