@@ -633,6 +633,32 @@ missing. This includes `helm upgrade --install` after the release record is gone
 For client-side or GitOps rendering, check the two claim names in the cluster
 before applying the manifests.
 
+## Switching the Gateway to another PostgreSQL database
+
+With bundled PostgreSQL disabled, a cluster-connected `helm upgrade` compares
+`postgresql.external.databaseUrl` with the URL in the installed chart-managed
+Secret. A change gives the Gateway a new required Secret key derived from the
+Helm release revision. A replacement Pod waits until its node has that key.
+An upgrade with the same URL reuses the installed revision.
+
+For offline renderers such as Argo CD, set `postgresql.external.rolloutRevision`
+to a new, non-secret string with each URL or password change. If you supply an
+existing Secret, restart the Gateway after rotating its `database-url` key.
+
+When moving to a different database, schedule a maintenance window. During a
+normal rolling update the Service can send writes to both old and new Gateway
+Pods. To keep writes on one database at a time:
+
+1. Pause incoming writes and scheduled work, and let in-flight writes finish.
+2. With the old URL still configured, set `gateway.replicas: 0` and apply the
+   release. Keep any autoscaler from restoring replicas. Wait until all Gateway
+   Pods for the release have terminated.
+3. Finish synchronizing the target database. Apply the new URL or Secret
+   reference while the Gateway is still scaled to zero. For a Secret you manage,
+   use a new Secret name so replacement Pods must read the new credentials.
+4. Restore the desired replica count. Wait for the Gateway to become ready and
+   verify it connects to the target database before resuming writes and scheduled work.
+
 ## Docker Production Deployment
 
 `./scripts/deploy.sh` supports building and starting separately:

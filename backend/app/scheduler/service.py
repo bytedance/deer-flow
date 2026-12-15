@@ -469,6 +469,27 @@ class ScheduledTaskService:
                 # failure (e.g. the candidate query) must not skip admission or
                 # queue draining for this poll.
                 logger.exception("Failed to reconcile terminal scheduled runs")
+            # A startup repair that failed once keeps its exact identity for a
+            # targeted retry. No later single-instance poll revisits an orphaned
+            # ``running`` occurrence, or a ``running`` once parent, otherwise.
+            try:
+                retried = await self._task_run_repo.retry_pending_startup_recovery(
+                    error=_RESTART_RECOVERY_ERROR,
+                    now=now,
+                )
+                if retried:
+                    logger.warning("Reconciled %d scheduled occurrence(s) on startup recovery retry", retried)
+            except Exception:
+                logger.exception("Failed to retry startup scheduled occurrence recovery")
+            try:
+                retried = await self._task_repo.retry_pending_startup_once_tasks(
+                    error=_RESTART_RECOVERY_ERROR,
+                    now=now,
+                )
+                if retried:
+                    logger.warning("Reconciled %d stuck once task(s) on startup recovery retry", retried)
+            except Exception:
+                logger.exception("Failed to retry startup once task reconciliation")
         try:
             await self._expire_waiting_runs(now=now)
         except Exception:
