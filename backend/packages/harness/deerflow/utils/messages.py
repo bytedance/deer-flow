@@ -15,7 +15,16 @@ SUBAGENT_RESULT_MESSAGE_NAME = "subagent-result"
 #: Names of transient HumanMessages a middleware appends to one model request
 #: (progress, loop and budget hints). They never enter graph state, so helpers
 #: that also inspect request copies must not mistake them for caller input.
-SYNTHETIC_HINT_MESSAGE_NAMES = frozenset({"progress_hint", "loop_warning", "budget_warning"})
+PROGRESS_HINT_MESSAGE_NAME = "progress_hint"
+LOOP_WARNING_MESSAGE_NAME = "loop_warning"
+BUDGET_WARNING_MESSAGE_NAME = "budget_warning"
+SYNTHETIC_HINT_MESSAGE_NAMES = frozenset(
+    {
+        PROGRESS_HINT_MESSAGE_NAME,
+        LOOP_WARNING_MESSAGE_NAME,
+        BUDGET_WARNING_MESSAGE_NAME,
+    }
+)
 
 #: Server-owned mark the Gateway stamps on an untrusted caller's message when it
 #: carries a framework marker (``hide_from_ui``, a ``summary`` name) that would
