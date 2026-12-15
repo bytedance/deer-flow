@@ -19,7 +19,7 @@ Configuration example (``config.yaml``)::
       sandbox_group_id: sbg-...        # optional; workspace default group when omitted
       replicas: 3                      # active + warm sandbox cap per gateway process
       idle_timeout: 600                # warm sandbox idle seconds before terminate; 0 disables
-      max_duration: 14400              # Render sandbox lifetime in seconds; 0 disables
+      max_duration: 14400              # Render sandbox lifetime in seconds; 0 uses Render's default
       environment:                     # exported before every command
         PYTHONUNBUFFERED: "1"
 

@@ -23,10 +23,12 @@ import errno
 import logging
 import os
 import posixpath
+import queue
 import re
 import shlex
 import tempfile
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -42,7 +44,7 @@ from deerflow.sandbox.sandbox import Sandbox, _validate_extra_env
 from deerflow.sandbox.search import GrepMatch, is_user_data_path, path_matches, should_ignore_path_under_root, truncate_line
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
 
     from render.sandbox.client_sync import SyncSandboxClient
 
@@ -52,6 +54,11 @@ logger = logging.getLogger(__name__)
 _KILL_GRACE_SECONDS = 5
 # Exit codes `timeout` reports: 124 after SIGTERM, 137 after the SIGKILL grace.
 _TIMEOUT_EXIT_CODES = frozenset({124, 137})
+# Seconds the client waits past the in-sandbox timeout and its kill grace before
+# it stops reading an exec stream that has not ended.
+_WATCHDOG_SLACK_SECONDS = 30
+# Marker _bounded_events yields when the client-side deadline passes.
+_WATCHDOG_EXPIRED = object()
 # Chunk size for reading a staged download back through read_download_stream.
 _READ_CHUNK = 1024 * 1024
 
@@ -95,6 +102,43 @@ def _build_command(script: str, env: dict[str, str] | None, timeout: float | Non
     else:
         lines.append(script)
     return "\n".join(lines)
+
+
+def _bounded_events(events: Iterable[Any], deadline_seconds: float) -> Iterator[Any]:
+    """Yield ``events`` until they end or ``deadline_seconds`` pass.
+
+    The in-sandbox ``timeout`` signals only the command's process group, so a
+    grandchild that left it (``setsid cmd &``) can keep the exec stream open.
+    The SDK's 45 s read timeout does not end such a stream, because Render sends
+    a keep-alive every 15 s. A daemon thread drains the stream, and this
+    generator stops waiting at the deadline and yields ``_WATCHDOG_EXPIRED``.
+    The abandoned thread ends when the stream ends or the sandbox is terminated.
+    Errors from the stream are raised here, in the caller's thread.
+    """
+    inbox: queue.Queue[tuple[str, Any]] = queue.Queue()
+
+    def drain() -> None:
+        try:
+            for event in events:
+                inbox.put(("event", event))
+        except BaseException as e:  # re-raised in the caller's thread
+            inbox.put(("error", e))
+        else:
+            inbox.put(("end", None))
+
+    threading.Thread(target=drain, name="render-exec-drain", daemon=True).start()
+    deadline = time.monotonic() + deadline_seconds
+    while True:
+        try:
+            kind, value = inbox.get(timeout=max(0.0, deadline - time.monotonic()))
+        except queue.Empty:
+            yield _WATCHDOG_EXPIRED
+            return
+        if kind == "end":
+            return
+        if kind == "error":
+            raise value
+        yield value
 
 
 def _iter_file(path: str) -> Iterator[bytes]:
@@ -211,19 +255,30 @@ class RenderSandbox(Sandbox):
         command started could run it twice.
         """
         command = _build_command(script, env, timeout)
+        has_timeout = timeout is not None and timeout > 0
 
         def run() -> ExecResult:
             stdout: list[str] = []
             stderr: list[str] = []
             exit_code: int | None = None
-            for event in self._client.exec(self._remote_id, command):
+            events = self._client.exec(self._remote_id, command)
+            if has_timeout:
+                events = _bounded_events(events, timeout + _KILL_GRACE_SECONDS + _WATCHDOG_SLACK_SECONDS)
+            for event in events:
+                if event is _WATCHDOG_EXPIRED:
+                    logger.warning(
+                        "Render exec in sandbox %s outlived its %ss timeout; returning without waiting for the stream to end",
+                        self.id,
+                        timeout,
+                    )
+                    return ExecResult("".join(stdout), "".join(stderr), None, timed_out=True)
                 if hasattr(event, "exit_code"):
                     exit_code = event.exit_code
                 elif getattr(event, "stream", None) == "stderr":
                     stderr.append(event.data)
                 else:
                     stdout.append(event.data)
-            timed_out = timeout is not None and timeout > 0 and exit_code in _TIMEOUT_EXIT_CODES
+            timed_out = has_timeout and exit_code in _TIMEOUT_EXIT_CODES
             return ExecResult("".join(stdout), "".join(stderr), exit_code, timed_out)
 
         return self._call(run)
@@ -357,7 +412,9 @@ class RenderSandbox(Sandbox):
         # the cap on the bytes actually received, so a file that grows during
         # the transfer still cannot pass it.
         quoted = shlex.quote(resolved)
-        stage = f'[ -f {quoted} ] || {{ echo "No such file: {resolved}" >&2; exit 3; }}; t=$(mktemp /tmp/.deerflow-dl.XXXXXX) && head -c {limit + 1} -- {quoted} > "$t" && printf %s "$t"'
+        # The filename reaches the shell only as a quoted operand, so a quote or
+        # a "$(...)" in it is data, never syntax.
+        stage = f'[ -f {quoted} ] || {{ printf \'No such file: %s\\n\' {quoted} >&2; exit 3; }}; t=$(mktemp /tmp/.deerflow-dl.XXXXXX) && head -c {limit + 1} -- {quoted} > "$t" && printf %s "$t"'
         try:
             result = self._sh(stage)
         except Exception as e:

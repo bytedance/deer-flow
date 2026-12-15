@@ -3,7 +3,8 @@
 The fake keeps a per-sandbox in-memory filesystem and runs exec commands
 through a small script table, so these tests need neither ``render`` nor a
 network. ``test_integration_real_sandbox`` runs against a real Render sandbox
-when ``RENDER_API_KEY`` and ``RENDER_WORKSPACE_ID`` are set.
+when ``DEER_FLOW_RUN_LIVE_TESTS=1``, ``RENDER_API_KEY`` and
+``RENDER_WORKSPACE_ID`` are set.
 """
 
 from __future__ import annotations
@@ -15,11 +16,14 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
 from deerflow.community.render_sandbox import provider as provider_module
+from deerflow.community.render_sandbox import sandbox as sandbox_module
 from deerflow.community.render_sandbox.provider import RenderSandboxProvider
 from deerflow.community.render_sandbox.sandbox import ExecResult, RenderSandbox, _build_command
 from deerflow.sandbox.read_failure import ReadFailureText
@@ -227,6 +231,43 @@ def test_execute_command_returns_errors_as_text_and_evicts_only_on_terminal():
     assert calls == ["sb"]
 
 
+def _hanging_exec(release: threading.Event, *events):
+    """An exec stream that yields ``events`` and then blocks until released."""
+
+    def stream(sandbox_id, command):
+        yield from events
+        release.wait(10)
+
+    return stream
+
+
+def test_exec_watchdog_returns_partial_output_when_stream_never_ends(monkeypatch):
+    monkeypatch.setattr(sandbox_module, "_KILL_GRACE_SECONDS", 0)
+    monkeypatch.setattr(sandbox_module, "_WATCHDOG_SLACK_SECONDS", 0.2)
+    box, client = _box()
+    release = threading.Event()
+    client.exec = _hanging_exec(release, _Output(stream="stdout", data="partial"))
+    started = time.monotonic()
+    try:
+        assert box.execute_command("setsid sleep 999 &", timeout=0.1) == "partial\nError: command timed out\nExit Code: 124"
+    finally:
+        release.set()
+    assert time.monotonic() - started < 5
+
+
+def test_exec_watchdog_raises_stream_errors_in_caller_thread(monkeypatch):
+    calls = []
+    box, client = _box(on_terminal_failure=lambda sid, reason: calls.append(reason))
+
+    def stream(sandbox_id, command):
+        yield _Output(stream="stdout", data="x")
+        raise SandboxEndedError("ended")
+
+    client.exec = stream
+    assert box.execute_command("x", timeout=5).startswith("Error: ended")
+    assert calls == ["ended"]
+
+
 def test_closed_sandbox_refuses_work():
     box, client = _box()
     box.close()
@@ -349,6 +390,36 @@ def test_download_file_guards_and_missing_file():
     assert error.value.errno == errno.ENOENT
 
 
+@pytest.mark.skipif(os.name != "posix" or shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize("name", ['a"b.png', "$(touch pwned).png", "a'b c.png"])
+def test_download_staging_treats_filename_as_data(tmp_path, name):
+    box, client = _box()
+    client.exec_result = ("", "", 0)
+    box_path = f"/mnt/user-data/outputs/{name}"
+    try:
+        box.download_file(box_path)
+    except OSError:
+        pass
+    stage = next(c for _, c in client.commands if "mktemp" in c)
+    # Run the staging script against a real directory: a missing file reports
+    # its name verbatim and runs no substitution; a present file stages.
+    local = tmp_path / "outputs" / name
+    script = stage.replace(shlex.quote(box_path), shlex.quote(str(local)))
+    missing = subprocess.run(["bash", "-c", script], cwd=tmp_path, capture_output=True, text=True)
+    assert missing.returncode == 3
+    assert missing.stderr == f"No such file: {local}\n"
+    assert not (tmp_path / "pwned").exists()
+    local.parent.mkdir()
+    local.write_bytes(b"png")
+    present = subprocess.run(["bash", "-c", script], cwd=tmp_path, capture_output=True, text=True)
+    assert present.returncode == 0, present.stderr
+    staged = present.stdout
+    try:
+        assert open(staged, "rb").read() == b"png"
+    finally:
+        os.unlink(staged)
+
+
 def test_copy_terminal_failure_evicts():
     calls = []
     box, client = _box(on_terminal_failure=lambda sid, reason: calls.append(reason))
@@ -457,6 +528,8 @@ def test_load_config_rejects_invalid_environment_key(monkeypatch):
 # ── live ────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.live
+@pytest.mark.skipif(os.environ.get("DEER_FLOW_RUN_LIVE_TESTS") != "1", reason="Set DEER_FLOW_RUN_LIVE_TESTS=1 to run live tests with real external APIs")
 @pytest.mark.skipif(not (os.environ.get("RENDER_API_KEY") and os.environ.get("RENDER_WORKSPACE_ID")), reason="needs RENDER_API_KEY and RENDER_WORKSPACE_ID")
 def test_integration_real_sandbox(monkeypatch):
     pytest.importorskip("render")

@@ -35,6 +35,12 @@ image; the next `uv sync` then keeps the SDK, at the version in
 `backend/uv.lock`. A non-empty `UV_EXTRAS` replaces the extras detected from
 `config.yaml`, so list every extra you need, e.g. `UV_EXTRAS=postgres,render`.
 
+With the `render` extra installed, Starlette's `TestClient` uses `httpx2`,
+which the Render SDK depends on, in place of `httpx`. About a dozen Gateway
+tests that expect `httpx` exceptions then fail locally (for example in
+`test_threads_router.py` and `test_runtime_lifecycle_e2e.py`). CI does not
+install the extra, and the production Gateway does not use `TestClient`.
+
 Create the API key in the Render Dashboard under **Account Settings → API Keys**.
 A key scoped to sandboxes limits what a prompt-injected agent could do with a
 leaked Gateway credential. The workspace ID (`tea-...`) is in the workspace's
@@ -55,6 +61,12 @@ readiness failure terminates the new sandbox instead of leaking it.
 The Render exec API takes neither environment variables nor a timeout, so the
 adapter exports the environment and wraps the command in coreutils `timeout`.
 A timed-out command keeps its partial output and reports `Exit Code: 124`.
+`timeout` signals only the command's process group, so a background process
+that leaves the group (`setsid cmd &`) can keep the exec stream open. The
+adapter therefore also stops reading the stream 30 seconds after the timeout and
+its kill grace have passed, and reports the command as timed out. Commands that
+DeerFlow runs without a timeout, such as search and file staging, have no such
+bound.
 
 Files move with the SDK's `copy_to`/`copy_from`, which are binary-safe and
 create parent directories. `copy_from` has no size limit, so `download_file`
@@ -78,8 +90,8 @@ downloads; until then, read outputs with `read_file` or `download_file`.
 ## Live test
 
 ```bash
-RENDER_API_KEY=rnd_... RENDER_WORKSPACE_ID=tea-... \
-  uv run pytest tests/test_render_sandbox_provider.py::test_integration_real_sandbox -q
+DEER_FLOW_RUN_LIVE_TESTS=1 RENDER_API_KEY=rnd_... RENDER_WORKSPACE_ID=tea-... \
+  uv run pytest -m live tests/test_render_sandbox_provider.py::test_integration_real_sandbox -q
 ```
 
 The test creates one sandbox, exercises exec, files and search, and terminates

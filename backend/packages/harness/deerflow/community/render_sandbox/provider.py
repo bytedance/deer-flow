@@ -48,7 +48,7 @@ _SANDBOX_NAME_PREFIX = "deer-flow-"
 # Render ends a sandbox at its lifetime (24 hours by default). DeerFlow owns the
 # lifecycle — the warm pool's idle_timeout terminates unused sandboxes — so the
 # lifetime is only a backstop for sandboxes a crashed Gateway left behind.
-# Override with sandbox.max_duration (seconds); 0 disables the limit.
+# Override with sandbox.max_duration (seconds); 0 uses Render's default.
 DEFAULT_MAX_DURATION = 4 * 60 * 60
 # How long to wait for a new sandbox to reach running.
 _READY_TIMEOUT = 120.0
