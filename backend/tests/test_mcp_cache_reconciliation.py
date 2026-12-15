@@ -41,6 +41,7 @@ from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
+from support.mcp_cache import reconciler as reconciler
 
 import deerflow.mcp.cache as cache_module
 from app.gateway.routers import mcp as mcp_router
@@ -56,28 +57,6 @@ from deerflow.mcp.session_pool import (
 )
 from deerflow.mcp.tasks.runtime import McpTaskConfigurationError, set_mcp_task_config_snapshot
 from deerflow.mcp.tools import ServerDiscoveryResult
-
-_MISSING = object()
-
-# ``_applied_mcp_revision`` is the process-local reconciliation baseline; it must
-# be snapshotted/restored like the published-cache globals so no state leaks
-# between tests.
-_TRACKED_GLOBALS = (
-    "_mcp_tools_cache",
-    "_cache_initialized",
-    "_config_path",
-    "_config_signature",
-    "_init_lock",
-    "_init_condition",
-    "_initializing_generation",
-    "_cache_generation",
-    "_mcp_config_snapshot",
-    "_initialized_without_config",
-    "_cache_reset_marker_signature",
-    "_applied_mcp_revision",
-    "_server_tool_cache",
-)
-
 
 # ---------------------------------------------------------------------------
 # Harness
@@ -107,45 +86,6 @@ def _http(url: str = "https://example.test/mcp", **extra) -> dict:
     server = {"enabled": True, "type": "http", "url": url}
     server.update(extra)
     return server
-
-
-@pytest.fixture()
-def reconciler():
-    """Isolate cache coordination state *and* the session-pool singleton."""
-    saved = {name: getattr(cache_module, name, _MISSING) for name in _TRACKED_GLOBALS}
-
-    cache_module._mcp_tools_cache = None
-    cache_module._cache_initialized = False
-    cache_module._server_tool_cache = {}
-    for name in (
-        "_config_path",
-        "_config_signature",
-        "_mcp_config_snapshot",
-        "_initialized_without_config",
-        "_cache_reset_marker_signature",
-        "_applied_mcp_revision",
-    ):
-        if hasattr(cache_module, name):
-            setattr(cache_module, name, None)
-    cache_module._init_lock = threading.RLock()
-    cache_module._init_condition = threading.Condition(cache_module._init_lock)
-    cache_module._initializing_generation = None
-    cache_module._cache_generation = 0
-    session_pool_module.reset_session_pool()
-    # A task server's frozen snapshot is process-global.
-    set_mcp_task_config_snapshot(None)
-
-    try:
-        yield
-    finally:
-        set_mcp_task_config_snapshot(None)
-        session_pool_module.reset_session_pool()
-        for name, value in saved.items():
-            if value is _MISSING:
-                if hasattr(cache_module, name):
-                    delattr(cache_module, name)
-            else:
-                setattr(cache_module, name, value)
 
 
 class _FakeTool:

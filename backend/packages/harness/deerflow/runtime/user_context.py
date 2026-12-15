@@ -176,16 +176,11 @@ def _context_user_id(context: object | None) -> str | None:
     return None
 
 
-def _config_run_user(config: object | None) -> str | None:
-    # Agent Server reserves the auth fields. Gateway injects the caller into context.
-    context = config.get("context") if isinstance(config, Mapping) else None
-    return _user_id_from_langgraph_config(config) or _context_user_id(context)
-
-
 def resolve_config_user_id(config: object | None) -> str:
     """Keep the legacy configurable.user_id fallback for storage and prompt assembly."""
+    context = config.get("context") if isinstance(config, Mapping) else None
     configurable = config.get("configurable") if isinstance(config, Mapping) else None
-    return _config_run_user(config) or _context_user_id(configurable) or get_effective_user_id()
+    return _user_id_from_langgraph_config(config) or _context_user_id(context) or _context_user_id(configurable) or _ambient_owner_if_omitted(context) or DEFAULT_USER_ID
 
 
 def resolve_config_owner(config: object | None) -> str | None:
@@ -195,13 +190,13 @@ def resolve_config_owner(config: object | None) -> str | None:
 
 
 def _context_owner(context: object | None) -> str | None:
+    return _context_user_id(context) or _ambient_owner_if_omitted(context)
+
+
+def _ambient_owner_if_omitted(context: object | None) -> str | None:
     # A caller captured as anonymous must stay anonymous on a reused worker.
     if isinstance(context, Mapping) and "user_id" in context:
-        return _context_user_id(context)
-    return _current_owner()
-
-
-def _current_owner() -> str | None:
+        return None
     user = get_current_user()
     return str(user.id) if user is not None and user.id else None
 

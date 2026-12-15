@@ -753,6 +753,14 @@ def test_stdio_catalog_revision_tracks_only_the_selected_user_credential(monkeyp
     config.mcp_servers["shared"].user_auth.users["alice"] = "alice-b"
     assert user_scoped_mcp_catalog_revision("alice") != alice_revision
 
+    anonymous_revision = user_scoped_mcp_catalog_revision(None)
+    config.mcpInterceptors = "fixture.auth:build"
+    intercepted = user_scoped_mcp_catalog_revision(None)
+    assert intercepted != anonymous_revision
+    config.mcpInterceptors = ["fixture.auth:build"]
+    assert user_scoped_mcp_catalog_revision(None) == intercepted
+    assert user_scoped_mcp_catalog_revision(None, []) is None
+
 
 @pytest.mark.asyncio
 async def test_stdio_tool_applies_rotated_credentials_and_denies_removed_credentials(monkeypatch, tmp_path):

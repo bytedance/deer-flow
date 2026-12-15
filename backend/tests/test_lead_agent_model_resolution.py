@@ -182,14 +182,14 @@ def test_lead_mcp_assembly_distinguishes_storage_fallback(monkeypatch, legacy, c
 
     app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
     owners = []
-    monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: owners.append(kwargs["mcp_user_id"]) or [])
+    monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: owners.append((kwargs["mcp_user_id"], kwargs["personal_mcp_user_id"])) or [])
     monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda *args, **kwargs: [])
     monkeypatch.setattr(lead_agent_module, "apply_prompt_template", lambda **kwargs: "prompt")
     monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: object())
     monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
     config = RunConfig(configurable={"user_id": legacy}, context={"user_id": caller})
     lead_agent_module._make_lead_agent(config, app_config=app_config)
-    assert owners == [caller]
+    assert owners == [(caller, caller)]
 
 
 def test_make_lead_agent_uses_server_auth_identity_for_all_user_scoped_inputs(monkeypatch):

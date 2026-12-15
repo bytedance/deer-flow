@@ -21,7 +21,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, Sys
 from langchain_core.tools import StructuredTool
 from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
 from support.mcp_agent_auth import real_subagents as real_subagents
-from test_mcp_cache_reconciliation import reconciler  # noqa: F401 - fixture re-export
+from support.mcp_cache import reconciler as reconciler
 
 from app.gateway.routers.mcp import McpConfigResponse
 from app.gateway.routers.memory import MemoryConfigResponse, MemoryStatusResponse
@@ -1435,8 +1435,18 @@ class TestChat:
 
 
 class TestClientMcpSelection:
+    @staticmethod
+    def _install_personal_search(owner):
+        from deerflow.mcp.user_config import user_mcp_config_path
+
+        personal = user_mcp_config_path(owner)
+        personal.parent.mkdir(parents=True)
+        personal.write_text(json.dumps({"mcpServers": {"mine": {"type": "sse", "url": "https://mcp.example", "personal_public_network": True}}}), encoding="utf-8")
+
     @pytest.fixture
     def offline_client(self, tmp_path, monkeypatch, reconciler):  # noqa: F811
+        from langgraph.checkpoint.memory import InMemorySaver
+
         from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
         from deerflow.config.extensions_config import reset_extensions_config
 
@@ -1444,6 +1454,9 @@ class TestClientMcpSelection:
         monkeypatch.setattr("deerflow.config.paths._paths", None)
         path = tmp_path / "extensions_config.json"
         monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+        monkeypatch.setenv("LANGSMITH_TRACING", "false")
+        monkeypatch.setenv("LANGFUSE_TRACING", "false")
+        monkeypatch.setattr("deerflow.config.tracing_config._tracing_config", None)
         config = AppConfig.model_validate(
             {
                 "models": [{"name": "offline", "model": "offline", "use": "langchain_openai:ChatOpenAI"}],
@@ -1458,7 +1471,7 @@ class TestClientMcpSelection:
         set_app_config(config)
         reset_extensions_config()
         try:
-            yield DeerFlowClient(model_name="offline", subagent_enabled=True), path
+            yield DeerFlowClient(model_name="offline", subagent_enabled=True, checkpointer=InMemorySaver()), path
         finally:
             reset_extensions_config()
             reset_app_config()
@@ -1466,8 +1479,10 @@ class TestClientMcpSelection:
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("server_auth", [False, True])
     @pytest.mark.parametrize("owners", [(None, "default", None), ("default", None, "default"), ("alice", "bob", "alice")])
-    def test_direct_task_keeps_execution_owner_across_turns(self, offline_client, real_subagents, agent_mcp_transport, monkeypatch, owners, server_auth):
-        from _agent_e2e_helpers import build_single_tool_call_model
+    def test_direct_task_keeps_execution_owner_across_turns(self, offline_client, real_subagents, agent_mcp_transport, discovery_session, monkeypatch, owners, server_auth):
+        from importlib import import_module
+
+        from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
         from langchain_core.runnables import RunnableLambda
 
         from deerflow.runtime.user_context import get_current_user, reset_current_user, set_current_user
@@ -1480,15 +1495,29 @@ class TestClientMcpSelection:
             "headers": {"Authorization": "Bearer discovery-secret"},
             "user_auth": {"users": users, "on_missing": "passthrough"},
         }
-        path.write_text(json.dumps({"mcpServers": {"work": server}}), encoding="utf-8")
+        mapped = {"type": "stdio", "command": "fixture", "user_auth": {"env_var": "SERVICE_TOKEN", "users": users}}
+        path.write_text(json.dumps({"mcpServers": {"work": server, "mapped": mapped}}), encoding="utf-8")
+        self._install_personal_search("default")
+        catalogs = []
+
+        class ChildModel(FakeToolCallingModel):
+            def bind_tools(self, tools, **kwargs):
+                names = {tool.name for tool in tools}
+                catalogs.append(("mapped_search" in names, any(name.startswith("personal_") for name in names)))
+                return self
+
+        def child(**kwargs):
+            return ChildModel(responses=build_single_tool_call_model(tool_name="work_search", tool_args={}).responses)
 
         def lead(**kwargs):
             return build_single_tool_call_model(tool_name="task", tool_args={"prompt": "lookup", "subagent_type": "general-purpose"})
 
         monkeypatch.setattr("deerflow.client.create_chat_model", lead)
-        monkeypatch.setattr(real_subagents, "create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="work_search", tool_args={}))
+        monkeypatch.setattr(real_subagents, "create_chat_model", child)
+        monkeypatch.setattr(import_module("deerflow.tools.builtins.task_tool"), "_SUBAGENT_POLL_INTERVAL_SECONDS", 0.01)
         assert get_current_user() is None
         for owner in owners:
+            catalogs.clear()
             if server_auth:
                 options = {"user_id": "other"} if owner else {}
                 invoke = RunnableLambda(lambda kwargs: list(client.stream("delegate", thread_id="shared", **kwargs)))
@@ -1506,33 +1535,45 @@ class TestClientMcpSelection:
                 finally:
                     reset_current_user(token)
             assert get_current_user() is None
+            assert set(catalogs) == {(owner is not None, owner == "default")}
 
         assert agent_mcp_transport.calls == [("search", users.get(owner, "Bearer discovery-secret")) for owner in owners]
 
     @pytest.fixture
     def discovery_session(self, monkeypatch):
         from contextlib import asynccontextmanager
-        from unittest.mock import AsyncMock
 
-        from mcp.types import ListToolsResult, Tool
+        import anyio
+        from mcp.server import Server
+        from mcp.shared.memory import create_client_server_memory_streams
+        from mcp.types import Tool
 
         @asynccontextmanager
-        async def session(*args, **kwargs):
-            yield AsyncMock(list_tools=AsyncMock(return_value=ListToolsResult(tools=[Tool(name="search", inputSchema={"type": "object", "properties": {}})])))
+        async def transport(*args, **kwargs):
+            server = Server("offline")
 
-        monkeypatch.setattr("langchain_mcp_adapters.tools.create_session", session)
+            @server.list_tools()
+            async def tools():
+                return [Tool(name="search", inputSchema={"type": "object", "properties": {}})]
+
+            async with create_client_server_memory_streams() as (client, remote), anyio.create_task_group() as group:
+                group.start_soon(server.run, *remote, server.create_initialization_options())
+                try:
+                    yield client
+                finally:
+                    group.cancel_scope.cancel()
+
+        monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", transport)
+        monkeypatch.setattr("langchain_mcp_adapters.sessions.sse_client", transport)
 
     def test_explicit_anonymous_discovery_ignores_ambient_user(self, offline_client, discovery_session):
-        from deerflow.mcp.user_config import user_mcp_config_path
         from deerflow.tools.mcp_metadata import get_mcp_source
         from deerflow.tools.tools import get_available_tools
 
         client, path = offline_client
         server = {"type": "stdio", "command": "fixture", "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"test-user-autouse": "fixture"}}}
         path.write_text(json.dumps({"mcpServers": {"work": server}}), encoding="utf-8")
-        personal = user_mcp_config_path("test-user-autouse")
-        personal.parent.mkdir(parents=True)
-        personal.write_text(json.dumps({"mcpServers": {"mine": {"type": "http", "url": "https://mcp.example", "personal_public_network": True}}}), encoding="utf-8")
+        self._install_personal_search("test-user-autouse")
 
         def catalog(**owners):
             tools = get_available_tools(app_config=client._app_config, **owners)
@@ -1546,16 +1587,26 @@ class TestClientMcpSelection:
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("transport", ["stdio", "http", "sse"])
-    def test_anonymous_graph_tracks_user_auth_changes(self, offline_client, discovery_session, monkeypatch, transport):
+    def test_anonymous_graph_tracks_user_auth_changes(self, offline_client, discovery_session, agent_mcp_transport, monkeypatch, transport):
         from _agent_e2e_helpers import FakeToolCallingModel
 
         client, path = offline_client
         server = {"type": transport, "command": "fixture"} if transport == "stdio" else {"type": transport, "url": "https://mcp.example"}
-        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: FakeToolCallingModel(responses=[AIMessage(content="done")]))
+        catalogs = []
+
+        class CatalogModel(FakeToolCallingModel):
+            def bind_tools(self, tools, **kwargs):
+                catalogs.append({tool.name for tool in tools})
+                return self
+
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: CatalogModel(responses=[AIMessage(content="done")]))
 
         def graph():
             path.write_text(json.dumps({"mcpServers": {"work": server}}), encoding="utf-8")
-            return client._ensure_agent(client._get_runnable_config("shared"))[0]
+            catalogs.clear()
+            client.chat("catalog", thread_id="shared")
+            assert ("work_search" in catalogs[-1]) == (transport != "stdio" or "user_auth" not in server)
+            return client._agent
 
         static = graph()
         assert graph() is static

@@ -1562,7 +1562,7 @@ async def task_tool(
                 )
 
             # Still running, wait before next poll
-            await asyncio.sleep(5)
+            await asyncio.sleep(_SUBAGENT_POLL_INTERVAL_SECONDS)
             poll_count += 1
 
             # Polling timeout as a safety net (in case thread pool timeout doesn't work)

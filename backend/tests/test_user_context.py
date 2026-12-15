@@ -315,6 +315,8 @@ def test_explicit_anonymous_context_does_not_recover_the_ambient_caller():
     context = {"user_id": None}
     assert resolve_config_owner({"context": context}) is None
     assert resolve_runtime_owner(Runtime(context=context)) is None
+    assert resolve_config_user_id({"context": context}) == resolve_runtime_user_id(Runtime(context=context)) == DEFAULT_USER_ID
+    assert resolve_config_user_id({"context": context, "configurable": {"user_id": "legacy"}}) == "legacy"
     assert resolve_config_owner({"context": context, "configurable": {"langgraph_auth_user_id": "server"}}) == "server"
 
 

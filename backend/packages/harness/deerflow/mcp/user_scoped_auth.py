@@ -29,6 +29,7 @@ from langchain_core.tools import ToolException
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, McpUserScopedAuthConfig
 from deerflow.mcp.client import build_server_params, without_env_var
+from deerflow.mcp.config_normalization import normalize_mcp_interceptor_paths, normalize_mcp_server_config
 from deerflow.mcp.headers import (
     apply_header_overrides,
     header_spellings,
@@ -73,15 +74,16 @@ def user_scoped_mcp_catalog_revision(user_id: str | None, mcp_plugins: list[str]
         for name, server in servers.items():
             # Static tools and HTTP/SSE interceptors also capture configuration.
             # A later switch to per-user auth must invalidate those graphs.
-            snapshot = server.model_dump(mode="json", exclude={"user_auth": {"users"}})
-            if user_id and server.user_auth and server.user_auth.enabled:
-                snapshot["user_auth"]["users"] = {user_id: server.user_auth.users.get(user_id, "")}
+            snapshot = normalize_mcp_server_config(server)
+            if auth := server.user_auth:
+                snapshot["user_auth"]["users"] = {user_id: auth.users.get(user_id, "")} if user_id and auth.enabled else {}
             entries.append((name, snapshot))
     except Exception:
         return None
     if not entries:
         return None
-    material = json.dumps(entries, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    interceptors = normalize_mcp_interceptor_paths((config.model_extra or {}).get("mcpInterceptors"))
+    material = json.dumps([entries, interceptors], sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return hmac.new(_CREDENTIAL_SCOPE_KEY, material, "sha256").hexdigest()
 
 

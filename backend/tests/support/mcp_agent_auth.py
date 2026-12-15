@@ -1,5 +1,6 @@
 """Offline OAuth/MCP endpoints and isolated operator policy for auth tests."""
 
+import atexit
 import importlib.util
 import json
 import sys
@@ -31,6 +32,7 @@ def real_subagents(monkeypatch):
         for attribute in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "force_cleanup_background_task", "get_background_task_result", "request_cancel_background_task", "run_on_isolated_subagent_loop"):
             monkeypatch.setattr(target, attribute, getattr(module, attribute))
     yield module
+    atexit.unregister(module._shutdown_isolated_subagent_loop)
     module._shutdown_isolated_subagent_loop()
 
 
