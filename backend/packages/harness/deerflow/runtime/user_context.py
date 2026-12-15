@@ -170,39 +170,27 @@ def _user_id_from_langgraph_config(config: object | None) -> str | None:
     return _user_id_from_auth_user(configurable.get("langgraph_auth_user"))
 
 
+def _context_user_id(context: object | None) -> str | None:
+    if isinstance(context, Mapping) and (user_id := context.get("user_id")):
+        return str(user_id)
+    return None
+
+
+def _config_run_user(config: object | None) -> str | None:
+    # Agent Server reserves the auth fields. Gateway injects the caller into context.
+    context = config.get("context") if isinstance(config, Mapping) else None
+    return _user_id_from_langgraph_config(config) or _context_user_id(context)
+
+
 def resolve_config_user_id(config: object | None) -> str:
-    """Return the storage bucket for a LangGraph/Gateway run."""
-    return resolve_config_owner(config) or DEFAULT_USER_ID
+    """Keep the legacy configurable.user_id fallback for storage and prompt assembly."""
+    configurable = config.get("configurable") if isinstance(config, Mapping) else None
+    return _config_run_user(config) or _context_user_id(configurable) or get_effective_user_id()
 
 
 def resolve_config_owner(config: object | None) -> str | None:
-    """Resolve the supplied user from a LangGraph/Gateway run config.
-
-    Server-owned LangGraph authentication fields take precedence over ordinary
-    ``user_id`` values because Agent Server reserves and overwrites the auth
-    fields, while a standalone client may supply regular configurable/context
-    values. Gateway runtime context remains the next source for DeerFlow's
-    embedded run path, followed by the legacy configurable channel and the
-    request ContextVar. Missing identity stays absent.
-    """
-    langgraph_user_id = _user_id_from_langgraph_config(config)
-    if langgraph_user_id:
-        return langgraph_user_id
-
-    if isinstance(config, Mapping):
-        context = config.get("context")
-        if isinstance(context, Mapping):
-            context_user_id = context.get("user_id")
-            if context_user_id:
-                return str(context_user_id)
-
-        configurable = config.get("configurable")
-        if isinstance(configurable, Mapping):
-            configurable_user_id = configurable.get("user_id")
-            if configurable_user_id:
-                return str(configurable_user_id)
-
-    return _current_owner()
+    """Match tool execution, which never takes a caller from legacy storage config."""
+    return _config_run_user(config) or _current_owner()
 
 
 def _current_owner() -> str | None:
@@ -246,15 +234,7 @@ def resolve_runtime_owner(runtime: object | None) -> str | None:
 
 def resolve_context_owner(context: object | None) -> str | None:
     """Capture the caller before a nested SDK graph replaces the active runnable config."""
-    langgraph_user_id = _user_id_from_langgraph_auth()
-    if langgraph_user_id:
-        return langgraph_user_id
-
-    if isinstance(context, Mapping):
-        ctx_user_id = context.get("user_id")
-        if ctx_user_id:
-            return str(ctx_user_id)
-    return _current_owner()
+    return _user_id_from_langgraph_auth() or _context_user_id(context) or _current_owner()
 
 
 def _user_id_from_langgraph_auth() -> str | None:

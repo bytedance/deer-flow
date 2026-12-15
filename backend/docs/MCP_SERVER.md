@@ -104,6 +104,10 @@ forward static headers when the operator selects `passthrough`. An explicit
 `user_id="default"` selects that user's mapping as usual. Static servers still
 work without a caller.
 
+For standalone graphs, pass the caller in the run context. The legacy
+`configurable.user_id` field alone selects storage during graph assembly
+and does not supply an MCP caller.
+
 ## Per-user stdio credentials
 
 A shared stdio server can authenticate each DeerFlow user through a child-process

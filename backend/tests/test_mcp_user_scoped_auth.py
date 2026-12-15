@@ -139,6 +139,30 @@ def test_storage_fallback_cannot_select_default_user_mapping(transport, missing,
         assert result.headers["Authorization"] == "Bearer fixture"
 
 
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+async def test_graph_mapping_requires_runtime_caller_even_with_legacy_storage_user():
+    from langgraph.graph import START, StateGraph
+
+    class State(BaseModel):
+        header: str = ""
+
+    interceptor = build_user_scoped_auth_interceptor(_config(users={"default": "personal", "alice": "other"}, on_missing="passthrough"))
+    assert interceptor is not None
+
+    async def invoke(state: State):
+        result = await interceptor(_request(headers={"Authorization": "static"}), _echo_handler)
+        return {"header": result.headers["Authorization"]}
+
+    graph = StateGraph(State)
+    graph.add_node("invoke", invoke)
+    graph.add_edge(START, "invoke")
+    compiled = graph.compile()
+    for legacy, caller, expected in [("default", None, "static"), ("alice", None, "static"), ("alice", "default", "personal")]:
+        result = await compiled.ainvoke(State(), config={"configurable": {"user_id": legacy, "langgraph_auth_user_id": caller}})
+        assert result["header"] == expected
+
+
 @pytest.mark.asyncio
 async def test_empty_stdio_owner_skips_user_discovery(monkeypatch):
     from deerflow.mcp import tools

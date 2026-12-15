@@ -1088,13 +1088,10 @@ def _assemble_lead_agent(
         resolved_app_config.database.checkpoint_channel_mode,
     )
 
-    # Resolve one authoritative identity for every user-scoped factory input.
-    # Agent Server's reserved auth fields win over ordinary client-supplied
-    # context/configurable values; the embedded Gateway path uses context.user_id.
-    from deerflow.runtime.user_context import DEFAULT_USER_ID, resolve_config_owner
+    from deerflow.runtime.user_context import resolve_config_owner, resolve_config_user_id
 
     owner = resolve_config_owner(config)
-    resolved_user_id = owner or DEFAULT_USER_ID
+    resolved_user_id = resolve_config_user_id(config)
     if skill_storage is not None:
         validate_injected_skill_storage(skill_storage, container_root=resolved_app_config.skills.container_path, user_id=resolved_user_id)
 
