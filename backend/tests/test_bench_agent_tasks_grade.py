@@ -981,7 +981,8 @@ def test_grade_shows_the_first_stage_immediately_and_bounds_pipe_progress(tmp_pa
 
 @pytest.mark.parametrize("case", ["missing", "file", "empty", "stray", "tasks"])
 def test_grade_refuses_missing_inputs_without_creating_or_emptying_results(tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str):
-    out = tmp_path / "run"
+    # A directory name can hold terminal control characters; the refusal must not replay them.
+    out = tmp_path / ("run\x1b[31m" if case == "missing" else "run")
     args = ["grade", str(out)]
     if case == "file":
         out.write_bytes(b"file")
@@ -997,6 +998,7 @@ def test_grade_refuses_missing_inputs_without_creating_or_emptying_results(tmp_p
     assert cli.main(args) == 2
     captured = capsys.readouterr()
     assert captured.out == "" and ("--tasks" if case == "tasks" else "run ") in captured.err
+    assert "\x1b" not in captured.err
     if case == "missing":
         assert not out.exists()
     elif case == "file":
@@ -1187,8 +1189,11 @@ def test_grade_caps_only_human_issues_and_keeps_evidence_private(tmp_path: Path,
         else:
             assert "No plan" in captured.out and "not verified" in captured.out
             assert captured.out.count("  rep ") == (7 if mode else 5)
+            lines = captured.out.splitlines()
+            assert f"  {SALES}  control  rep 1  behavior  |  failed checks: " in captured.out
             if mode:
                 assert str(last) in captured.out and "gateway.log" in captured.out
+                assert any(line.startswith(f"  {SALES}  control  rep 7  blocked  |  flags: ") and "provider_error" in line for line in lines)
             else:
                 assert "2 more" in captured.out and "--verbose" in captured.out
 
