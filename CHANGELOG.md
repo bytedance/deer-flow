@@ -2471,6 +2471,16 @@ This section accumulates work toward the **2.3.0** milestone
   their `integrity` attributes; downloads are unchanged, and the behavior is documented in
   `docs/guide/file-previews.md`. ([#8935])
 
+- **memory:** `memory_search` no longer reports a broken retrieval index as
+  "no matching memories". The FTS5 index is a derived store whose file
+  persists across upgrades, so a locked, unreadable, or outdated one raised
+  `OperationalError` that the search swallowed into an empty list; callers
+  could not tell an index outage from a genuine miss. An index failure is now
+  logged once and falls back to canonical Markdown substring search, while a
+  schema that drifted away from the code reports the missing column so the
+  index can be rebuilt. Malformed FTS5 query syntax still degrades to the
+  tokenized retry. ([#8027])
+
 - **subagents:** Explicit batch-item retries are admitted atomically, so two concurrent retry
   requests can no longer both accept the same failed item. Two SQLite requests could read the
   same failed batch item and both pass the failed-status check; a delayed request then reset a
@@ -4273,6 +4283,14 @@ This section accumulates work toward the **2.3.0** milestone
   GroundRoute entry that no longer reports ok without a key.
   ([#8206])
 
+- **scheduler:** Exceptions escaping the queue-timeout sweep or the
+  queued-occurrence drain are now contained to that occurrence. The
+  scheduler logs the failed row and continues with the remaining queue
+  and the tasks claimed in the same poll. Expired rows are excluded before
+  owner ranking and the batch limit, and a launch claim enforces the same
+  cutoff, so a row left queued by a failed sweep neither starts nor crowds
+  healthy work out of the queue while timeout recovery retries it. ([#8047])
+
 - **github:** Minting a GitHub App installation token no longer builds the App JWT on the
   channel manager's event loop. Every cold or expiring token parsed and validated the RSA
   key inside `jwt.encode` (~45 ms of a ~50 ms stall, with the GIL held); the parsed key is
@@ -4605,16 +4623,6 @@ This section accumulates work toward the **2.3.0** milestone
   search after the upgrade.
   ([#8022])
 
-- **memory:** `memory_search` no longer reports a broken retrieval index as
-  "no matching memories". The FTS5 index is a derived store whose file
-  persists across upgrades, so a locked, unreadable, or outdated one raised
-  `OperationalError` that the search swallowed into an empty list; callers
-  could not tell an index outage from a genuine miss. An index failure is now
-  logged once and falls back to canonical Markdown substring search, while a
-  schema that drifted away from the code reports the missing column so the
-  index can be rebuilt. Malformed FTS5 query syntax still degrades to the
-  tokenized retry. ([#8027])
-
 - **gateway:** Deleting a thread no longer reports success while its
   conversation stays readable. When the checkpoint store failed during
   `DELETE /api/threads/{id}`, the route logged it at DEBUG, removed the
@@ -4699,7 +4707,7 @@ This section accumulates work toward the **2.3.0** milestone
   the error escaped `run_once`'s claimed-task loop every poll. Such a task is now paused with the
   reason like the other unusable schedules, and one task's dispatch failure no longer aborts the
   rest of its claimed batch.
-  ([#7999])
+  ([#7998], [#7999])
 
 - **artifacts:** An artifact range response validates and streams the same
   file generation. The ETag was computed from one `stat()` and a separately
@@ -4769,24 +4777,6 @@ This section accumulates work toward the **2.3.0** milestone
   Gateway `/api/subagents` boundary before attempting filesystem writes,
   preventing `OSError` failures on Windows hosts while keeping existing
   read and delete operations permissive.
-
-- **scheduler:** A stored `schedule_spec` that is JSON null, a list or a string
-  no longer aborts the scheduler poll. `stored_next_run_at` caught the value
-  errors from a dropped zone or a newer cron parser, but a non-object spec
-  fails on `.get`; the launch-failure handler recomputed it again, so the
-  `AttributeError` escaped `run_once`'s claimed-task loop. Such a task is now
-  paused with the reason, like the other unusable schedules. The poll loop also
-  isolates one task's dispatch failure from the rest of its claimed batch, so a
-  future per-record raise costs one tick instead of every other claimed task.
-  ([#7998])
-
-- **scheduler:** Exceptions escaping the queue-timeout sweep or the
-  queued-occurrence drain are now contained to that occurrence. The
-  scheduler logs the failed row and continues with the remaining queue
-  and the tasks claimed in the same poll. Expired rows are excluded before
-  owner ranking and the batch limit, and a launch claim enforces the same
-  cutoff, so a row left queued by a failed sweep neither starts nor crowds
-  healthy work out of the queue while timeout recovery retries it. ([#7998])
 
 - **scheduler:** One scheduled task whose saved schedule can no longer be
   computed no longer stops every other task. When a stored timezone or cron
@@ -22507,6 +22497,7 @@ with **180 merged pull requests** since the first 2.0 milestone tag.
 [#8042]: https://github.com/bytedance/deer-flow/pull/8042
 [#8043]: https://github.com/bytedance/deer-flow/pull/8043
 [#8046]: https://github.com/bytedance/deer-flow/pull/8046
+[#8047]: https://github.com/bytedance/deer-flow/pull/8047
 [#8048]: https://github.com/bytedance/deer-flow/pull/8048
 [#8050]: https://github.com/bytedance/deer-flow/pull/8050
 [#8053]: https://github.com/bytedance/deer-flow/pull/8053
