@@ -813,8 +813,9 @@ This section accumulates work toward the **2.3.0** milestone
   the declarations before the last unresolved result, so an unnamed sibling cannot
   displace an unambiguous match and an interrupted later turn cannot reopen an
   earlier pair. A partition left with only orphan results compacts without a model
-  call; every producer spelling of an absent call id is treated as the same blank
-  id; and a call in `invalid_tool_calls` is labeled in the summary with its name and
+  call; both the request repair and the summary projection treat every producer
+  spelling of an absent call id as the same blank id; and a call in
+  `invalid_tool_calls` is labeled in the summary with its name and
   id while its malformed arguments and parser payload stay out, though the request
   path keeps the fuller diagnostic. Legacy calls stored only in
   `additional_kwargs["tool_calls"]` are projected into the summary so their results
@@ -822,8 +823,9 @@ This section accumulates work toward the **2.3.0** milestone
   falls on the other side of the compaction cutoff from the call it answers,
   including when that id is reused, so the summary does not mark a completed
   call interrupted while its output waits in the retained tail. State and checkpoints still keep the raw messages; the repair
-  shapes the summary input only. `DanglingToolCallMiddleware` and the summarizer
-  share those pairing rules in `tool_call_pairing`. ([#9104])
+  shapes the summary input only. The request path and the summary projection apply
+  the same id-reuse, tool-name and absent-id rules; the summary projection lives in
+  `tool_call_pairing`. ([#9104])
 
 - **agents:** A skipped or failed compaction no longer leaves a long thread
   unable to call the model. Before a model request,

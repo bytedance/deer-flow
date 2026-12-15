@@ -42,9 +42,11 @@ _SYNTHETIC_TOOL_CALL_ID_PREFIX = "deerflow_synthetic_tool_call_"
 
 # Middleware producers spell an absent provider ID differently: "" is the canonical
 # spelling, but ``str(tool_call.get("id", ""))`` yields "None" once the key is present
-# with a null value, and the artifact/deferred/knowledge middlewares fall back to
-# "missing_tool_call_id". They all answer the same call, so pairing treats them alike.
-_ABSENT_TOOL_CALL_ID_SPELLINGS = frozenset({"None", "missing_tool_call_id"})
+# with a null value. The artifact/deferred/knowledge middlewares fall back to
+# "missing_tool_call_id", the sandbox audit middleware to "missing_id", and the
+# read-before-write and harness-guard middlewares to "missing-tool-call-id" and
+# "missing-id". They all answer the same call, so pairing treats them alike.
+_ABSENT_TOOL_CALL_ID_SPELLINGS = frozenset({"None", "missing_id", "missing_tool_call_id", "missing-id", "missing-tool-call-id"})
 
 
 def _canonical_tool_call_id(tool_call_id: object) -> object:
