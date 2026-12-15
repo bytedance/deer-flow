@@ -1035,7 +1035,12 @@ class SubagentBatchService:
                 dispatch_attempted = True
                 if not await self._repository.mark_item_dispatch_started(item_id, lease_owner=lease.owner, now=datetime.now(UTC)):
                     return
-                # Shutdown can begin while the dispatch write is in flight.
+                # Cancellation can commit after dispatch intent but before its
+                # acknowledgement returns, when no execution id exists to stop.
+                if not await lease.renew():
+                    logger.info("Durable batch item %s cancelled or lease lost during dispatch; skipping launch", item_id)
+                    return
+                # Shutdown can begin while either database write is in flight.
                 if self._stopping or self._stop.is_set():
                     raise asyncio.CancelledError
             # Keep this view check through execute_async() await-free.

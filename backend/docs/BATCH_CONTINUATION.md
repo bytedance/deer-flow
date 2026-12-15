@@ -14,7 +14,9 @@ slice is verified on a single Gateway with SQLite.
 
 Each claim persists a new `attempt_id` bound to its existing item, parent batch,
 thread/run and owner. Before launching the native child, the worker commits
-`dispatch_started_at` under that claim's lease. Recovery distinguishes:
+`dispatch_started_at` under that claim's lease, then revalidates ownership and
+cancellation after the commit acknowledgement. A cancelled or lost lease skips
+launch while retaining the dispatch marker. Recovery distinguishes:
 
 - No dispatch intent: the child was not launched through this path; expired
   claims may retry within the existing limit.

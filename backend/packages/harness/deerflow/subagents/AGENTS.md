@@ -43,9 +43,9 @@ from `deerflow.utils.messages`. Keep delayed Steer reports as sanitized history.
 - **Freeze the policy at admission.** Under `conservative`, record dispatch
   before `execute_async`. Only proven admission rejection can clear it for retry.
   A timeout or missing result after dispatch blocks retry, dependents and follow-up.
-- **Check the pin after awaited dispatch writes.** Database waits can outlive it.
-  Keep the check through `execute_async` await-free. An expired pin uses the item's
-  own view without clearing dispatch intent.
+- **Revalidate the lease after dispatch acknowledgement**, then check the skill
+  pin. A lost lease skips launch, retaining intent. Keep pin-check to
+  `execute_async` await-free; expired pins use the item's own view.
 - **Persist data, never live capabilities.** A batch spec stores JSON that a
   different process restores after lease recovery: prompt overlays, knowledge
   scope, acceptance criteria. A malformed stored scope fails the item; it does not

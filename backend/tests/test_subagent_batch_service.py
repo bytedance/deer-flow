@@ -2072,7 +2072,7 @@ def recorded_launches(monkeypatch):
 
         def execute_async(self, _prompt, *, task_id):
             launched.append(task_id)
-            pytest.fail("executor launched after shutdown")
+            pytest.fail("executor launched after cancellation or shutdown")
 
     async def fake_run_assembly(fn, *args, **kwargs):
         return [] if fn.__name__ == "get_available_tools" else None
@@ -2080,6 +2080,59 @@ def recorded_launches(monkeypatch):
     monkeypatch.setattr(service_module, "run_assembly", fake_run_assembly)
     monkeypatch.setattr(service_module, "SubagentExecutor", RecordingExecutor)
     return launched
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_repository", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("renew_before_acknowledgement", [False, True], ids=["unobserved-cancellation", "lease-already-invalid"])
+async def test_cancel_after_dispatch_commit_skips_launch(batch_repository, recorded_launches, monkeypatch: pytest.MonkeyPatch, renew_before_acknowledgement: bool) -> None:
+    repo = batch_repository
+    service = SubagentBatchService(
+        repository=repo,
+        config=SubagentBatchesConfig(recovery_policy="conservative", lease_seconds=60),
+        runtime_config=SubagentRuntimeConfig(),
+        app_config=SimpleNamespace(models=[SimpleNamespace(name="model-a")]),
+    )
+    batch = await service.submit(_request())
+    (item,) = await repo.claim_items(now=datetime.now(UTC), lease_owner="worker-1", lease_seconds=60, limit=1)
+    committed, acknowledge = asyncio.Event(), asyncio.Event()
+    mark_dispatch = repo.mark_item_dispatch_started
+
+    async def hold_dispatch_acknowledgement(*args, **kwargs):
+        recorded = await mark_dispatch(*args, **kwargs)
+        assert recorded
+        committed.set()
+        await acknowledge.wait()
+        return recorded
+
+    monkeypatch.setattr(repo, "mark_item_dispatch_started", hold_dispatch_acknowledgement)
+    # Drive the real lease explicitly so each case controls whether renewal has
+    # already observed cancellation, without waiting for a heartbeat timer.
+    lease = service_module.BatchItemLease(repo, item_id=item["id"], owner="worker-1", seconds=60)
+    task = asyncio.create_task(service._execute_leased_item(item, lease))
+    try:
+        await asyncio.wait_for(committed.wait(), timeout=5)
+        before = await item_state(get_session_factory(), item["id"])
+        assert before["dispatch_started_at"] is not None
+        assert before["attempt_id"] == item["attempt_id"]
+        assert service._execution_ids == {}
+
+        cancelled = await service.cancel_batch(batch_id=batch["id"], user_id="user-1")
+        assert cancelled is not None and cancelled["status"] == "cancelled"
+        if renew_before_acknowledgement:
+            assert not await lease.renew()
+        else:
+            assert lease.valid
+    finally:
+        acknowledge.set()
+        await asyncio.wait_for(task, timeout=5)
+
+    assert recorded_launches == []
+    after = await item_state(get_session_factory(), item["id"])
+    assert after["status"] == "cancelled"
+    assert after["attempt_id"] == before["attempt_id"]
+    assert after["dispatch_started_at"] == before["dispatch_started_at"]
+    assert after["lease_owner"] is None
 
 
 @pytest.mark.asyncio
