@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError as SAIntegrityError
 
 from deerflow.runtime.events.terminal import RecoveryTerminalPublisher
 from deerflow.runtime.keyed_lock import AsyncKeyedLockTable
+from deerflow.runtime.run_origin import origin_kind_of
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, get_current_user, resolve_user_id
 from deerflow.utils.time import is_lease_expired
 from deerflow.utils.time import now_iso as _now_iso
@@ -1439,11 +1440,21 @@ class RunManager:
 
             if self._store is not None:
                 try:
-                    updated = await self._call_store_with_retry(
-                        "start_run",
-                        run_id,
-                        lambda: self._store.start_run(run_id),
-                    )
+                    if origin_kind_of(record.metadata) == "coordination_wakeup":
+                        # A heartbeat must not see a retired wakeup before its worker receives the terminal acknowledgment.
+                        async with self._snapshot_locks.hold(run_id):
+                            outcome = await self._call_store_with_retry(
+                                "start_run",
+                                run_id,
+                                lambda: self._store.start_run_with_outcome(run_id, owner_worker_id=self._worker_id if self.heartbeat_enabled else None),
+                            )
+                            if outcome == "interrupted":
+                                self._acknowledge_terminal(record, self._terminal_outcome(record, RunStatus.interrupted), record.terminal_status_revision)
+                                record.abort_event.set()
+                                return RunStartOutcome.cancelled
+                        updated = outcome == "running"
+                    else:
+                        updated = await self._call_store_with_retry("start_run", run_id, lambda: self._store.start_run(run_id))
                 except Exception as exc:
                     raise RunStartupError(f"Failed to start run {run_id}: {exc}") from exc
                 if updated is False:
@@ -2293,6 +2304,13 @@ class RunManager:
 
         if not is_lease_expired(lease_expires_at, grace_seconds=grace_seconds):
             return await self._request_remote_cancel(run_id, action=action)
+
+        if store_status == "pending" and row.get("origin_kind") == "coordination_wakeup":
+            # Both takeover and orphan recovery end in error. Record the user
+            # request first so either winner leaves a cancellation fence.
+            outcome, _ = await self._request_durable_cancel(run_id, action=action)
+            if outcome != CancelOutcome.requested:
+                return outcome
 
         take_over_msg = f"Run reclaimed by worker {self._worker_id}: the owning worker ({row.get('owner_worker_id') or 'unknown'}) stopped renewing its lease and is presumed dead."
         try:
@@ -3747,7 +3765,8 @@ class RunManager:
             finalizing = [record for record in candidates if record.run_id not in inflight_ids]
             finalizing_ids = {record.run_id for record in finalizing}
             for record in inflight:
-                if not record.abort_event.is_set() and (record.metadata or {}).get(RUN_GRANT_METADATA):
+                unstarted_wakeup = record.status == RunStatus.pending and origin_kind_of(record.metadata) == "coordination_wakeup"
+                if not record.abort_event.is_set() and ((record.metadata or {}).get(RUN_GRANT_METADATA) or unstarted_wakeup):
                     record.coordination_shutdown = True
                 if not record.abort_event.is_set():
                     record.abort_action = pending_winners.get(record.run_id, "interrupt")
@@ -3806,7 +3825,7 @@ class RunManager:
             else:
                 try:
                     results = await asyncio.wait_for(
-                        asyncio.gather(*(self._persist_status(record, RunStatus.interrupted) for record in to_persist), return_exceptions=True),
+                        asyncio.gather(*(self._persist_status(record, RunStatus.interrupted, stop_reason=record.stop_reason) for record in to_persist), return_exceptions=True),
                         timeout=remaining,
                     )
                 except TimeoutError:
