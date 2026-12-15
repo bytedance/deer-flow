@@ -544,3 +544,185 @@ async def test_loop_affine_provider_batch_verdicts(env, monkeypatch, tmp_path, a
     else:
         assert item["acceptance_verdict"] is None
     reset_app_config()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow_live", [False, True])
+async def test_batch_acceptance_revalidates_live_principal_and_discards_stale_claims(env, monkeypatch, tmp_path, allow_live):
+    import sys
+    from types import ModuleType
+
+    from deerflow.authz.provider import AuthzDecision, Principal
+    from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
+    from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.config.skills_config import SkillsConfig
+
+    observed = []
+    provider_module = ModuleType("batch_acceptance_live_principal_provider")
+
+    class LivePrincipalProvider:
+        name = "live-principal"
+
+        def authorize(self, request):
+            observed.append(request.principal)
+            allowed = bool(request.principal.attributes.get("live_grant")) and not request.principal.attributes.get("stale_grant")
+            return AuthzDecision(allow=allowed)
+
+        async def aauthorize(self, request):
+            return self.authorize(request)
+
+        def filter_resources(self, principal, resource_type, candidates):
+            return list(candidates)
+
+    provider_module.LivePrincipalProvider = LivePrincipalProvider
+    monkeypatch.setitem(sys.modules, provider_module.__name__, provider_module)
+
+    skills_root = tmp_path / "skills-live"
+    skills_root.mkdir()
+    config = AppConfig(
+        models=[ModelConfig(name="gpt-4", model="gpt-4", use="langchain_openai:ChatOpenAI")],
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        skills=SkillsConfig(path=str(skills_root)),
+        authorization=AuthorizationConfig(
+            enabled=True,
+            fail_closed=True,
+            default_role="member",
+            provider=AuthorizationProviderConfig(use=f"{provider_module.__name__}:LivePrincipalProvider"),
+        ),
+    )
+    set_app_config(config)
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
+    monkeypatch.setattr("deerflow.sandbox.tools.safe_app_config", lambda: None)
+
+    try:
+        (env.paths.sandbox_outputs_dir("thread-1", user_id="user-1") / "report.md").write_text("Actual report", encoding="utf-8")
+        acquire = Mock(wraps=env.provider.acquire)
+        monkeypatch.setattr(env.provider, "acquire", acquire)
+
+        async def resolve(_batch):
+            return Principal(
+                user_id="user-1",
+                role="member",
+                oauth_provider="live-oauth",
+                oauth_id="live-id",
+                attributes={"live_grant": True} if allow_live else {},
+            )
+
+        env.service._app_config = config
+        env.service._resolve_principal = resolve
+        batch = await env.service.submit(
+            BatchSubmitRequest(
+                user_id="user-1",
+                thread_id="thread-1",
+                run_id="run-1",
+                tool_call_id="call-1",
+                submission_key="run-1:call-1",
+                title="Reports",
+                subagent_type="general-purpose",
+                items=[{"key": "one", "prompt": "Prepare the report", "acceptance_criteria": ["file:../outputs/report.md exists"]}],
+                max_live_items=1,
+                max_running_items=1,
+                execution_spec={
+                    "subagent_config": {"name": "general-purpose", "description": "Worker", "system_prompt": "Work carefully"},
+                    "user_role": "member",
+                    "oauth_provider": "stale-oauth",
+                    "oauth_id": "stale-id",
+                    "authz_attributes": {"stale_grant": True, "live_grant": True},
+                },
+            )
+        )
+        await _execute(env)
+
+        assert len(observed) == 1
+        assert observed[0].oauth_provider == "live-oauth"
+        assert observed[0].oauth_id == "live-id"
+        assert "stale_grant" not in observed[0].attributes
+        item = (await env.repo.list_items(batch["id"], user_id="user-1"))[0]
+        assert item["status"] == "succeeded"
+        if allow_live:
+            acquire.assert_called_once()
+            leaf = item["acceptance_verdict"]["leaves"][0]
+            assert (leaf["checked"], leaf["holds"]) == (True, True)
+        else:
+            acquire.assert_not_called()
+            assert item["acceptance_verdict"] is None
+    finally:
+        reset_app_config()
+
+
+@pytest.mark.asyncio
+async def test_mid_run_owner_revocation_blocks_acceptance_sandbox_lease(env, monkeypatch):
+    from deerflow.authz import sandbox_authz
+    from deerflow.authz.provider import Principal
+
+    calls = 0
+
+    async def resolve(_batch):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return Principal(user_id="user-1", role="member")
+        raise PermissionError("Batch owner is no longer active")
+
+    authorize = AsyncMock(wraps=sandbox_authz.authorize_sandbox_execution_async)
+    acquire = Mock(wraps=env.provider.acquire)
+    monkeypatch.setattr(sandbox_authz, "authorize_sandbox_execution_async", authorize)
+    monkeypatch.setattr(env.provider, "acquire", acquire)
+    env.service._resolve_principal = resolve
+
+    batch = await _submit(env, ["file:../outputs/report.md exists"])
+    await _execute(env)
+
+    assert calls == 2
+    authorize.assert_not_awaited()
+    acquire.assert_not_called()
+    item = (await env.repo.list_items(batch["id"], user_id="user-1"))[0]
+    assert item["status"] == "succeeded"
+    assert item["acceptance_verdict"] is None
+
+
+@pytest.mark.asyncio
+async def test_check_batch_acceptance_rejects_mismatched_principal_owner(env, monkeypatch):
+    from deerflow.authz.provider import Principal
+    from deerflow.subagents.batch_acceptance import check_batch_acceptance
+
+    authorize = AsyncMock(side_effect=AssertionError("must not authorize mismatched owner"))
+    acquire = Mock(side_effect=AssertionError("must not acquire sandbox"))
+    monkeypatch.setattr("deerflow.authz.sandbox_authz.authorize_sandbox_execution_async", authorize)
+    monkeypatch.setattr(env.provider, "acquire", acquire)
+
+    async def resolve():
+        return Principal(user_id="other-user", role="admin")
+
+    with pytest.raises(PermissionError, match="does not match its owner"):
+        await check_batch_acceptance(
+            ["file:../outputs/report.md exists"],
+            batch={"thread_id": "thread-1", "user_id": "user-1", "execution_spec": {"user_role": "member"}},
+            app_config=SimpleNamespace(),
+            bash_executions=None,
+            principal_resolver=resolve,
+        )
+    authorize.assert_not_awaited()
+    acquire.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_evidence_only_criteria_skip_principal_revalidation(env, monkeypatch):
+    from deerflow.subagents.batch_acceptance import check_batch_acceptance
+
+    resolver = AsyncMock(side_effect=AssertionError("evidence-only criteria must not revalidate principal"))
+    authorize = AsyncMock(side_effect=AssertionError("no effective file check"))
+    monkeypatch.setattr("deerflow.authz.sandbox_authz.authorize_sandbox_execution_async", authorize)
+
+    verdict = await check_batch_acceptance(
+        ["quality"],
+        batch={"thread_id": "thread-1", "user_id": "user-1", "execution_spec": {}},
+        app_config=SimpleNamespace(),
+        bash_executions=None,
+        principal_resolver=resolver,
+    )
+    assert verdict is not None
+    resolver.assert_not_awaited()
+    authorize.assert_not_awaited()

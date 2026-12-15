@@ -1172,7 +1172,7 @@ class SubagentBatchService:
             acceptance_verdict = None
             if result.status is SubagentStatus.COMPLETED and item.get("acceptance_criteria"):
                 try:
-                    valid, acceptance_verdict = await self._check_acceptance_with_lease(item, result, app_config, lease)
+                    valid, acceptance_verdict = await self._check_acceptance_with_lease(item, result, app_config, lease, principal_resolver=principal_resolver)
                     if not valid:
                         return
                 except Exception:
@@ -1269,7 +1269,15 @@ class SubagentBatchService:
         )
         return False
 
-    async def _check_acceptance_with_lease(self, item, result, app_config, lease: BatchItemLease):
+    async def _check_acceptance_with_lease(
+        self,
+        item,
+        result,
+        app_config,
+        lease: BatchItemLease,
+        *,
+        principal_resolver: Callable[[], Awaitable[Principal]] | None = None,
+    ):
         """Keep a completed execution leased until its advisory check drains."""
 
         if not await lease.renew():
@@ -1280,6 +1288,7 @@ class SubagentBatchService:
                 batch=item["batch"],
                 app_config=app_config,
                 bash_executions=getattr(result, "bash_executions", None),
+                principal_resolver=principal_resolver,
             )
         )
         try:
