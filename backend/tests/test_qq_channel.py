@@ -14,6 +14,7 @@ import pytest_asyncio
 
 from app.channels import qq
 from app.channels.message_bus import MessageBus, OutboundMessage
+from deerflow.persistence.channel_connections.sql import BindingConfirmation
 
 
 def event(kind="c2c", sender="alice", target="group1", message_id="message1", text="hello"):
@@ -189,17 +190,18 @@ async def test_allowlist_without_an_open_id_denies_everyone(allowed_users, caplo
 @pytest.mark.asyncio
 async def test_binding_precedes_allowlist_and_never_enters_agent(channel):
     repo = AsyncMock()
-    repo.consume_oauth_state.return_value = {"owner_user_id": "owner-a"}
+    repo.confirm_binding.return_value = BindingConfirmation("owner-a", "connection-a")
     channel._connection_repo = repo
     channel._allowed_users = {"bob"}
     channel.send = AsyncMock()
     await channel._handle_inbound(event(text="/connect one-time-fixture"))
-    repo.consume_oauth_state.assert_awaited_once_with(provider="qq", state="one-time-fixture")
-    kwargs = repo.upsert_connection.await_args.kwargs
+    repo.confirm_binding.assert_awaited_once()
+    kwargs = repo.confirm_binding.await_args.kwargs
     assert kwargs["provider"] == "qq"
-    assert kwargs["owner_user_id"] == "owner-a"
+    assert kwargs["state"] == "one-time-fixture"
     assert kwargs["external_account_id"] == "alice"
     assert kwargs["workspace_id"] == "app1:c2c"
+    assert kwargs["platform_event_id"] == "message1"
     assert channel.bus.inbound_queue.empty()
     assert "one-time-fixture" not in channel.send.await_args.args[0].text
 
@@ -207,10 +209,10 @@ async def test_binding_precedes_allowlist_and_never_enters_agent(channel):
 @pytest.mark.asyncio
 async def test_expired_binding_code_is_consumed_locally(channel):
     channel._connection_repo = AsyncMock()
-    channel._connection_repo.consume_oauth_state.return_value = None
+    channel._connection_repo.confirm_binding.return_value = None
     channel.send = AsyncMock()
     await channel._handle_inbound(event(text="/connect expired-fixture"))
-    channel._connection_repo.upsert_connection.assert_not_awaited()
+    channel._connection_repo.confirm_binding.assert_awaited_once()
     assert channel.bus.inbound_queue.empty()
     assert "expired" in channel.send.await_args.args[0].text.lower()
 

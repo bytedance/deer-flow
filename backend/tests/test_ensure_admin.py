@@ -63,6 +63,15 @@ def _make_session_factory(admin_row=None):
     return sf
 
 
+def _run_admin_bootstrap(app, provider, session_factory):
+    # The auth router binds get_local_provider at import time. Load it before
+    # patching so later requests in this worker never inherit the mock.
+    from app.gateway.app import _ensure_admin_user
+
+    with patch("app.gateway.deps.get_local_provider", return_value=provider), patch("deerflow.persistence.engine.get_session_factory", return_value=session_factory):
+        asyncio.run(_ensure_admin_user(app))
+
+
 # ── First boot: no admin → return early ──────────────────────────────────
 
 
@@ -71,11 +80,8 @@ def test_first_boot_does_not_create_admin():
     provider = _make_provider(admin_count=0)
     app = _make_app_stub()
 
-    with patch("app.gateway.deps.get_local_provider", return_value=provider):
-        from app.gateway.app import _ensure_admin_user
-
-        asyncio.run(_ensure_admin_user(app))
-
+    _run_admin_bootstrap(app, provider, _make_session_factory())
+    provider.count_admin_users.assert_awaited_once_with()
     provider.create_user.assert_not_called()
 
 
@@ -86,11 +92,8 @@ def test_first_boot_skips_migration():
     store.asearch = AsyncMock(return_value=[])
     app = _make_app_stub(store=store)
 
-    with patch("app.gateway.deps.get_local_provider", return_value=provider):
-        from app.gateway.app import _ensure_admin_user
-
-        asyncio.run(_ensure_admin_user(app))
-
+    _run_admin_bootstrap(app, provider, _make_session_factory())
+    provider.count_admin_users.assert_awaited_once_with()
     store.asearch.assert_not_called()
 
 
@@ -110,11 +113,7 @@ def test_admin_exists_triggers_migration():
     store.asearch = AsyncMock(return_value=[])
     app = _make_app_stub(store=store)
 
-    with patch("app.gateway.deps.get_local_provider", return_value=provider):
-        with patch("deerflow.persistence.engine.get_session_factory", return_value=sf):
-            from app.gateway.app import _ensure_admin_user
-
-            asyncio.run(_ensure_admin_user(app))
+    _run_admin_bootstrap(app, provider, sf)
 
     store.asearch.assert_called_once()
 
@@ -126,11 +125,7 @@ def test_admin_exists_no_admin_row_skips_migration():
     store = AsyncMock()
     app = _make_app_stub(store=store)
 
-    with patch("app.gateway.deps.get_local_provider", return_value=provider):
-        with patch("deerflow.persistence.engine.get_session_factory", return_value=sf):
-            from app.gateway.app import _ensure_admin_user
-
-            asyncio.run(_ensure_admin_user(app))
+    _run_admin_bootstrap(app, provider, sf)
 
     store.asearch.assert_not_called()
 
@@ -146,13 +141,7 @@ def test_admin_exists_no_store_skips_migration():
     sf = _make_session_factory(admin_row=admin_row)
     app = _make_app_stub(store=None)
 
-    with patch("app.gateway.deps.get_local_provider", return_value=provider):
-        with patch("deerflow.persistence.engine.get_session_factory", return_value=sf):
-            from app.gateway.app import _ensure_admin_user
-
-            asyncio.run(_ensure_admin_user(app))
-
-    # No assertion needed — just verify no crash
+    _run_admin_bootstrap(app, provider, sf)
 
 
 def test_admin_exists_session_factory_none_skips_migration():
@@ -161,11 +150,7 @@ def test_admin_exists_session_factory_none_skips_migration():
     store = AsyncMock()
     app = _make_app_stub(store=store)
 
-    with patch("app.gateway.deps.get_local_provider", return_value=provider):
-        with patch("deerflow.persistence.engine.get_session_factory", return_value=None):
-            from app.gateway.app import _ensure_admin_user
-
-            asyncio.run(_ensure_admin_user(app))
+    _run_admin_bootstrap(app, provider, None)
 
     store.asearch.assert_not_called()
 
@@ -183,12 +168,8 @@ def test_migration_failure_is_non_fatal():
     store.asearch = AsyncMock(side_effect=RuntimeError("store crashed"))
     app = _make_app_stub(store=store)
 
-    with patch("app.gateway.deps.get_local_provider", return_value=provider):
-        with patch("deerflow.persistence.engine.get_session_factory", return_value=sf):
-            from app.gateway.app import _ensure_admin_user
-
-            # Should not raise
-            asyncio.run(_ensure_admin_user(app))
+    _run_admin_bootstrap(app, provider, sf)
+    store.asearch.assert_awaited_once()
 
 
 # ── Section 5.1-5.6 upgrade path: orphan thread migration ────────────────

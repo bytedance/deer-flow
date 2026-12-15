@@ -791,35 +791,21 @@ async def test_invoke_acp_agent_passes_none_env_when_not_configured(monkeypatch,
     assert captured["env"] is None
 
 
-def test_get_available_tools_includes_invoke_acp_agent_when_agents_configured(monkeypatch):
-    from deerflow.config.acp_config import load_acp_config_from_dict
+def test_get_available_tools_uses_runtime_acp_agents():
+    from deerflow.config.app_config import pop_current_app_config, push_current_app_config
 
-    load_acp_config_from_dict(
+    config = AppConfig.model_validate(
         {
-            "codex": {
-                "command": "codex-acp",
-                "args": [],
-                "description": "Codex CLI",
-            }
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "acp_agents": {"codex": {"command": "codex-acp", "description": "Codex CLI"}},
         }
     )
-
-    fake_config = SimpleNamespace(
-        tools=[],
-        models=[],
-        tool_search=SimpleNamespace(enabled=False),
-        get_model_config=lambda name: None,
-    )
-    monkeypatch.setattr("deerflow.tools.tools.get_app_config", lambda: fake_config)
-    monkeypatch.setattr(
-        "deerflow.config.extensions_config.ExtensionsConfig.from_file",
-        classmethod(lambda cls: ExtensionsConfig(mcp_servers={}, skills={})),
-    )
-
-    tools = get_available_tools(include_mcp=True, subagent_enabled=False)
-    assert "invoke_acp_agent" in [tool.name for tool in tools]
-
-    load_acp_config_from_dict({})
+    push_current_app_config(config)
+    try:
+        tools = get_available_tools(include_mcp=False)
+    finally:
+        pop_current_app_config()
+    assert "invoke_acp_agent" in {tool.name for tool in tools}
 
 
 def test_get_available_tools_sync_invoke_acp_agent_preserves_thread_workspace(monkeypatch, tmp_path):
@@ -921,15 +907,15 @@ def test_get_available_tools_uses_explicit_app_config_for_acp_agents(monkeypatch
     sentinel_tool = SimpleNamespace(name="invoke_acp_agent")
     captured: dict[str, object] = {}
 
-    def fail_get_acp_agents():
-        raise AssertionError("ambient get_acp_agents() must not be used when app_config is explicit")
+    def fail_get_app_config():
+        raise AssertionError("ambient get_app_config() must not be used when app_config is explicit")
 
     def fake_build_invoke_acp_agent_tool(agents):
         captured["agents"] = agents
         return sentinel_tool
 
     monkeypatch.setattr("deerflow.tools.tools.is_host_bash_allowed", lambda config=None: True)
-    monkeypatch.setattr("deerflow.config.acp_config.get_acp_agents", fail_get_acp_agents)
+    monkeypatch.setattr("deerflow.tools.tools.get_app_config", fail_get_app_config)
     monkeypatch.setattr("deerflow.tools.builtins.invoke_acp_agent_tool.build_invoke_acp_agent_tool", fake_build_invoke_acp_agent_tool)
 
     tools = get_available_tools(include_mcp=False, subagent_enabled=False, app_config=explicit_config)
