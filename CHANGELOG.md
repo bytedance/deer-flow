@@ -11,6 +11,11 @@ This section accumulates work toward the **2.3.0** milestone
 ([2.3.0](https://github.com/bytedance/deer-flow/milestone/4)).
 
 ### Added
+- **scheduler:** Signed-in system administrators with the required route permissions can pass
+  `owner_user_id` to list, inspect or pause another user's scheduled tasks, even if the account
+  is disabled. Selecting an owner returns only the task ID, title, status, next run time and
+  active run status. Pausing a task preserves its execution owner. ([#8620])
+
 - **context:** The composer gains a read-only context ring next to the model picker that decomposes
   the request the model actually receives, not just checkpoint messages. With `token_usage.enabled`
   on, opening the ring lists approximate token counts for five groups — system prompt, tools
@@ -92,16 +97,15 @@ This section accumulates work toward the **2.3.0** milestone
   `jsonl`), duplicates and names failing the syntax check are rejected, and `producer_fencing:
   strict` still requires `db`. Nothing changes for a deployment using a built-in backend. ([#9178])
 
-- **workspace:** The sidebar's Recent Chats and project sections show one execution marker per chat:
-  a ring for queued or running work, an amber question bubble for a run waiting on input or
-  approval, and a blue or red dot for a completed or failed run, with tooltips distinguishing queued
-  from running and failed or timed-out runs using the red dot. The gray clock keeps its meaning —
-  a configured schedule waiting to run, separate from the active-run ring — and a schedule without
-  a chat links to its task details until its first launch creates a chat. Opening a chat clears that
-  run's outcome dot in this browser without changing the recorded outcome; manually stopped runs
-  show no marker. Thread search returns the latest run status for the current user and
-  scheduled-task listings return recent occurrences, so the sidebar refreshes the shared lists
-  instead of fetching a transcript or run history for each row. ([#9063])
+- **workspace:** Set `sidebar_run_status: true` in `config.yaml` and refresh the workspace to
+  show run markers in Recent Chats and project chats. The feature is off by default. A ring
+  marks queued or running work. Hover over it to tell which. An amber question bubble signals
+  a request for input or approval. A blue dot indicates completion and a red dot indicates
+  failure or timeout. A gray clock marks a schedule waiting to run. Schedules without a chat
+  stay on the Scheduled Tasks page.
+  Viewing a result clears its dot in this browser. Manually stopped runs show no marker.
+  The sidebar refreshes the shared thread and schedule lists without fetching each chat's
+  transcript or run history. ([#9063])
 
 - **subagents:** `batch_task` gains an optional `item_template` argument as an alternative to
   `items`, for batches whose items differ only by a number, such as processing chunk files 1..M. The
@@ -1047,6 +1051,15 @@ This section accumulates work toward the **2.3.0** milestone
 
 ### Fixed
 
+- **coordination:** When a worker resume request is rejected before a run starts, a stale
+  `admitting` record could hide the pending approval and block a corrected response. The Gateway
+  now removes that record on conflicts such as `hitl_approval_disabled`, so the caller can retry.
+  During recovery, a rotated grant can still authorize the same pending execution. ([#9262])
+
+- **runtime:** Goal updates now read the reconstructed checkpoint state before publishing SSE
+  `values` events. In delta mode this keeps chat history intact and lets the serializer filter
+  hidden images. If the state cannot be reconstructed, the worker skips that event. ([#9264])
+
 - **agents:** A reused tool-call id now pairs with the result of the turn that
   issued it, instead of feeding it to an earlier interrupted call. Some
   providers number every response's calls from `call_0`, and
@@ -1223,18 +1236,14 @@ This section accumulates work toward the **2.3.0** milestone
   with its retry budget intact, while a running subagent keeps its attempt and a newer owner's
   lease stays untouched. ([#9245])
 
-- **subagents:** A model-provider outage no longer consumes a durable batch item's attempts. Every
-  item failing with the same 502 charged its attempt against `max_attempts` and retried about
-  300 ms later, so one outage emptied a whole queue in minutes. An attempt that ends in the
-  provider-unavailable class now requeues the item with its attempt returned, guarded by a
-  `not_before` deadline checked in both the claim select and the ownership update (SQLite does
-  not lock readers), and the wait doubles per consecutive outage from 30s to a 30-minute cap.
-  After 12 consecutive outages the item fails normally with the provider error. A rate limit
-  counts as waitable, so a 429 costs one item a backoff while the stricter batch-pause verdict
-  keeps the queue running. Tokens an attempt spent before the outage are accumulated in the same
-  transaction that returns the attempt, so usage views still price that turn; success, an
-  ordinary failure, cancellation or a manual retry clears `not_before` and the outage streak.
-  ([#9022])
+- **subagents:** When a model provider is unavailable, durable batch items now wait before
+  retrying. The delay doubles from 30 seconds to a 30-minute cap, with up to 12 retries
+  for consecutive outages. An attempt is refunded only if no tool ran. Otherwise it counts
+  toward `max_attempts` and the item can fail sooner. Both the claim query and the ownership
+  update check `not_before`. A 429 delays the affected item without pausing the batch.
+  Tokens spent before the outage still count toward usage, even when the attempt is refunded.
+  Success, ordinary failure, cancellation or manual retry clears `not_before` and the outage
+  streak. ([#9022])
 
 - **runtime:** A cancelled producer-lease release no longer strands the Redis active-producer key
   until its TTL expires. If `finish_producer_lease()`, `cleanup()` or `close()` was cancelled
@@ -1462,12 +1471,13 @@ This section accumulates work toward the **2.3.0** milestone
 - **tui:** `--resume` with an empty or whitespace-only value now fails argument parsing with a
   usage error (exit code 2, `--resume requires a non-blank thread id or title`) before the
   session starts. Previously a blank reference was treated as omitted, so
-  `THREAD_ID="" deerflow --resume="$THREAD_ID" --print "continue"` silently started a new
-  thread and exited 0 without the previous conversation. Non-blank ids and exact titles,
-  including any surrounding spaces, pass through unchanged. ([#9195])
+  `deerflow --resume="" --print "continue"` silently started a new thread and exited 0
+  without the previous conversation. Non-blank ids and exact titles, including any
+  surrounding spaces, pass through unchanged. ([#9195])
 
-- **sandbox:** An unusable provisioner create response no longer escapes the ownership-fenced
-  rollback. A 200 whose body was not JSON, not an object, or lacked a usable string
+- **sandbox:** If the provisioner returns a 2xx create response and its fully read body is
+  unusable, the provider now checks ownership and rolls back immediately. A 200 response
+  whose body was invalid JSON, was not an object or lacked a usable string
   `sandbox_url` used to surface from `_provisioner_create` as a plain `RuntimeError`,
   `AttributeError` or `KeyError`, so the provider's `except SandboxCreationError` cleanup never
   ran and a possibly created Pod waited for the provisioner's 600-second orphan sweep; a falsy
@@ -1480,10 +1490,9 @@ This section accumulates work toward the **2.3.0** milestone
   labels by building the same request each readiness client builds, catching forms `urlsplit`
   accepts but `requests` or `httpx` reject. A final non-2xx status is rejected as unconfirmed
   before body parsing because `raise_for_status()` accepts 3xx, so a 302 no longer schedules a
-  fenced DELETE. Cleanup starts immediately on any of these rejections because the destroy path
-  needs only `sandbox_id`; transport and body-read failures keep the no-rollback path owned by
-  the provisioner's idempotent create and orphan sweep, and diagnostics report the status code
-  and sandbox name without echoing the response body. ([#9177])
+  fenced DELETE. Transport and body-read failures also skip immediate rollback and rely on the
+  provisioner's idempotent create and orphan sweep. Diagnostics report the status code and
+  sandbox name without echoing the response body. ([#9177])
 
 - **sandbox:** The documented `sandbox.provisioner_url` key is now a declared `SandboxConfig`
   field instead of an undeclared `extra="allow"` extra. A misspelled key such as
@@ -2015,9 +2024,9 @@ This section accumulates work toward the **2.3.0** milestone
   write rolls back, the previous binding stays active and the same code stays usable until it
   expires; a redelivery of the same message within that window reads the committed receipt and
   answers "already processed" (`BindingConfirmation.replayed`) without writing again, and the reply
-  still lands after commit. A competing writer that wins the unique-identity insert rolls the whole
-  transaction, code included, back and retries against the committed state. Other bindable channels
-  keep the two-step `consume_oauth_state` flow. ([#9039])
+  still lands after commit. If two writers race to insert the same identity, the writer that
+  loses the race rolls back the entire transaction, including code consumption, and retries
+  against the committed state. ([#9039])
 
 - **mcp:** Three paths in `MCPSessionPool` could drop the strong reference that keeps a detached
   session owner task alive until its `__aexit__` finishes, letting the event loop's weak task
@@ -6127,18 +6136,17 @@ This section accumulates work toward the **2.3.0** milestone
   checks, and `test_late_draft_approval_cannot_cancel_ready_checks` in
   `backend/tests/test_ci_changed_scopes.py` pins the split. ([#9287])
 
-- **ci:** A scheduled workflow, `.github/workflows/backend-test-durations.yml`, now maintains
-  `backend/.test_durations` in place of manual measurement runs. Every Monday at 03:17 UTC it
-  refreshes the baseline when more than 5% of collected cases lack a timing, no commit has
-  rewritten at least half of it for 30 days, or the slowest test step ran over 20% longer than the
-  fastest in each of the last three successful `main` push runs. After a `make test-shard-manifest`
-  collection, three samples per shard record against private copies of the baseline via
-  `make test-shard-sample`, and `backend/scripts/shard_durations.py` validates each sample's
-  partition and takes per-case medians. Only the publish job holds write access; it aborts if
-  `main` moved during measurement and otherwise opens a draft PR touching only
-  `backend/.test_durations`. Manual runs keep the result as the `backend-durations` artifact unless
-  **Open a draft refresh PR** is selected, and scheduled or publishing runs skip measurement while
-  a refresh PR is already open. ([#9254])
+- **ci:** Every Monday at 03:17 UTC, `.github/workflows/backend-test-durations.yml` checks
+  whether to refresh `backend/.test_durations`. It measures the suite if more than 5% of cases
+  lack timings, no commit has rewritten at least half the baseline in 30 days, or the slowest
+  test step took over 20% longer than the fastest in each of the last three successful `main`
+  push runs. After `make test-shard-manifest` collects the cases, `make test-shard-sample`
+  records three samples per shard against private baseline copies. `backend/scripts/shard_durations.py`
+  validates each partition and takes per-case medians. Scheduled refreshes and manual previews
+  upload the `backend-durations` artifact. Only a manual run with **Open a draft refresh PR**
+  selected skips measurement if a refresh PR is already open. Only the publish job has write
+  access. It stops if `main` moved during measurement and otherwise proposes changes to
+  `backend/.test_durations` in a draft PR. ([#9254])
 
 - **tests:** The three sandbox line-ending property tests generate valid snippets directly rather
   than drawing and discarding. In `backend/tests/test_sandbox_line_endings.py` the two read
@@ -22740,6 +22748,7 @@ with **180 merged pull requests** since the first 2.0 milestone tag.
 [#8612]: https://github.com/bytedance/deer-flow/pull/8612
 [#8614]: https://github.com/bytedance/deer-flow/pull/8614
 [#8617]: https://github.com/bytedance/deer-flow/pull/8617
+[#8620]: https://github.com/bytedance/deer-flow/pull/8620
 [#8621]: https://github.com/bytedance/deer-flow/pull/8621
 [#8623]: https://github.com/bytedance/deer-flow/pull/8623
 [#8626]: https://github.com/bytedance/deer-flow/pull/8626
@@ -22988,6 +22997,8 @@ with **180 merged pull requests** since the first 2.0 milestone tag.
 [#9254]: https://github.com/bytedance/deer-flow/pull/9254
 [#9260]: https://github.com/bytedance/deer-flow/pull/9260
 [#9261]: https://github.com/bytedance/deer-flow/pull/9261
+[#9262]: https://github.com/bytedance/deer-flow/pull/9262
+[#9264]: https://github.com/bytedance/deer-flow/pull/9264
 [#9272]: https://github.com/bytedance/deer-flow/pull/9272
 [#9273]: https://github.com/bytedance/deer-flow/pull/9273
 [#9280]: https://github.com/bytedance/deer-flow/pull/9280

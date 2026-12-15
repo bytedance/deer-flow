@@ -12,6 +12,9 @@
 本节累积面向 **2.3.0** 里程碑（[2.3.0](https://github.com/bytedance/deer-flow/milestone/4)）的工作。
 
 ### 新增
+- **调度器：** 已登录且具备相应接口权限的系统管理员可以通过 `owner_user_id` 列出、查看或暂停其他用户的定时任务，即使该账号已停用。
+  指定所有者时，接口仅返回任务 ID、标题、状态、下次运行时间和当前运行状态。暂停任务不会改变其执行身份。([#8620])
+
 - **上下文：** composer 在模型选择器旁新增一个只读上下文环，用于分解模型实际接收到的请求，而不仅是 checkpoint 消息。开启 `token_usage.enabled` 后，打开该环会列出五组的近
   似 token 计数——系统提示词、工具（内置 / MCP）、技能、记忆与上下文、对话——以及剩余空间。新增的只读 `ContextUsageMiddleware` 在
   `SystemMessageCoalescingMiddleware` 紧外侧捕获快照，使注入的消息保持其来源；它从不改写请求，计数搭载模型节点的响应，且只有整数计数会被持久化。可选的每模型
@@ -54,9 +57,10 @@
   称，或加载失败的 provider 插件，都会以一条消息终止启动，消息中列出该 backend、扩展提供的 backend 与失败的扩展，并且绝不回退到其他 backend。内置名称（`memory`、`db`、
   `jsonl`）、重复项与未通过语法检查的名称都会被拒绝，`producer_fencing: strict` 仍要求 `db`。使用内置 backend 的部署不受任何影响。([#9178])
 
-- **工作区：** 侧边栏的最近聊天与项目区块为每个聊天显示一个执行标记：排队或运行中的工作显示圆环，等待输入或审批的运行显示琥珀色问号气泡，已完成或失败的运行显示蓝色或红色圆点；tooltip 用于区分排队与运行中，
-  失败或超时的运行使用红点。灰色时钟保持其含义——已配置、等待运行的计划，独立于活跃运行圆环——没有聊天关联的计划会链接到其任务详情，直到其首次启动创建出聊天。打开聊天会在当前浏览器中清除该运行的结果圆点，
-  但不改变已记录的结果；手动停止的运行不显示标记。线程搜索返回当前用户的最新运行状态，计划任务列表返回最近的发生记录，因此侧边栏刷新共享列表即可，不必为每一行都拉取转录或运行历史。([#9063])
+- **工作区：** 在 `config.yaml` 中设置 `sidebar_run_status: true` 并刷新工作区，即可在侧边栏的最近聊天和项目聊天中显示运行状态。此功能默认关闭。
+  圆环表示排队或运行中，悬停可查看具体状态。琥珀色问号气泡表示等待输入或审批，蓝点表示已完成，红点表示失败或超时。灰色时钟表示定时任务正在等待运行。
+  未关联聊天的任务仍留在“定时任务”页面。查看结果后，当前浏览器会清除对应的圆点。手动停止的运行不显示标记。
+  侧边栏通过刷新共享的线程和定时任务列表获取状态，无需逐个加载聊天内容或运行历史。([#9063])
 
 - **子智能体：** `batch_task` 新增可选的 `item_template` 参数，作为 `items` 的替代，适用于各条目仅差一个编号的批次，例如处理 1..M 号分块文件。模板携带
   `prompt`（必填）、`key`（默认 `item-{n}`）与可选的 `acceptance_criteria`，每个字段在条目编号的位置持有 `{n}`；另有 `count` 与 `first`（默认 1）。
@@ -771,6 +775,12 @@
 
 ### 修复
 
+- **协调器：** 在运行开始前，若恢复 worker 的请求被拒绝，残留的 `admitting` 记录可能导致系统找不到待审批请求，用户也无法重新提交。
+  遇到 `hitl_approval_disabled` 等冲突时，Gateway 现在会删除该记录，允许调用方重试。后台恢复时，系统仍可使用轮换后的授权重试同一请求。([#9262])
+
+- **运行时：** 更新目标时，worker 会先读取从检查点还原的完整状态，再发布 SSE `values` 事件。这样在增量模式下可以保留聊天记录，
+  序列化器也能正常过滤隐藏图片。如果无法还原状态，worker 会跳过该事件。([#9264])
+
 - **智能体：** 复用的 tool-call id 现在与发出它的那个轮次的结果配对，而不是把它喂给更早的被中断调用。有些 provider 让每个响应的调用都从 `call_0` 开始编号，而
   `DanglingToolCallMiddleware._build_patched_messages` 曾把已存储的结果按 id 在整个历史范围内排队，并按 `AIMessage` 顺序发放，因此当运行在其工具运行
   期间被停止时，悬空的较早调用会消耗下一轮次的结果：真正产生该结果的调用被当作已中断展示给模型，每次重试都把错位再向后挪一轮，直到压缩移除被中断的调用才结束。结果现在按轮次分配：一个结果回答发出其 id 的最近一条前置
@@ -844,10 +854,10 @@
   `max_attempts=1` 时，租约过期随后会让一个从未启动的条目失败。现在调度器会保留已认领的条目 ID 与租约所有者，直到协程真正启动；关停时通过既有的所有者检查交还未完成的认领：未启动的条目以尝试 0 回
   到 `queued`，另一个 worker 可以立即认领它且重试预算完好；正在运行的子智能体保留其尝试次数，较新所有者的租约不受影响。([#9245])
 
-- **子智能体：** 模型 provider 故障不再消耗持久批次条目的尝试次数。此前每个以同一 502 失败的条目都会把这次尝试计入 `max_attempts` 并在约 300 ms 后重试，因此一次故障就能在几分
-  钟内清空整个队列。现在以 provider 不可用类别结束的尝试会把条目重新入队并返还其尝试次数，由 `not_before` 期限把守，认领选择与所有权更新两处都会检查它（SQLite 不锁定读取者）；连续故障时等
-  待时间从 30s 起逐次翻倍，上限为 30 分钟。连续 12 次故障后，该条目按普通流程失败并携带 provider 错误。速率限制算作可等待：一次 429 会让单个条目付出一次退避，而更严格的批次暂停判定仍让队列保
-  持运行。尝试在故障前花费的 token 会在返还尝试次数的同一事务中累计，因此用量视图仍能为该轮次计价；成功、普通失败、取消或手动重试都会清除 `not_before` 与故障连击。([#9022])
+- **子智能体：** 持久批次条目遇到模型服务故障时会先等待再重试。等待时间从 30 秒开始逐次翻倍，上限为 30 分钟，连续故障时最多重试 12 次。
+  只有在未执行任何工具时才会返还本次尝试次数。如果已执行工具，本次尝试仍计入 `max_attempts`，条目可能更早达到上限而失败。
+  认领查询和所有权更新都会检查 `not_before`。HTTP 429 只会延迟受影响的条目，不会暂停整个批次。即使返还尝试次数，故障前消耗的 token
+  仍计入用量。成功、普通失败、取消或手动重试都会清除 `not_before` 和连续故障计数。([#9022])
 
 - **运行时：** 被取消的生产者租约释放不再使 Redis 的活跃生产者键滞留到 TTL 过期。如果 `finish_producer_lease()`、`cleanup()` 或 `close()` 在等待
   `_delete_if_token` 时被取消，`_stop_producer_lease()` 仍会设置 `lease.stopped = True`，于是之后的每次重试——包括来自
@@ -967,18 +977,19 @@
 
 - **TUI：** `--resume` 取空值或纯空白值时，现在会在会话开始之前在参数解析阶段失败并报用法错误（退出码 2，
   `--resume requires a non-blank thread id or title`）。此前空白引用被当作未提供，因此
-  `THREAD_ID="" deerflow --resume="$THREAD_ID" --print "continue"` 会静默启动一个新线程并以退出码 0 结束，不带此前的对话。非空白的 id
+  `deerflow --resume="" --print "continue"` 会静默启动一个新线程并以退出码 0 结束，不带此前的对话。非空白的 id
   与精确标题（包括任何前后空格）原样传入，不做改动。([#9195])
 
-- **沙箱：** 不可用的 provisioner 创建响应不再能逃出属主围栏保护的回滚。响应码为 200 但响应体不是 JSON、不是对象、或缺少可用字符串 `sandbox_url` 时，此前会以普通的
+- **沙箱：** provisioner 的创建请求返回 2xx 且完整读取的响应体不可用时，现在会立即触发带所有权校验的回滚。
+  响应码为 200 但响应体不是 JSON、不是对象、或缺少可用字符串 `sandbox_url` 时，此前会以普通的
   `RuntimeError`、`AttributeError` 或 `KeyError` 从 `_provisioner_create` 冒出，provider 的
   `except SandboxCreationError` 清理因此从不运行，可能已创建的 Pod 只能等待 provisioner 的 600 秒孤儿清扫；`sandbox_url` 为假值时则会在 60
   秒就绪等待中停滞，之后才回滚。现在响应在使用前先校验：不可用的响应体抛出携带 `SandboxInfo(sandbox_id, "")` 的 `SandboxCreationError`，内层
   `ValueError` 处理器在外层 `RequestException` 处理器之前接管 requests 的 `JSONDecodeError`。新的 `_is_usable_sandbox_url`
   校验器通过构建每个就绪客户端所构建的同一请求，拒绝坏 scheme、缺失主机、非法或零端口、空白或控制字符、非法 IPv4 字面量、IDNA 失败与不可用的主机标签，捕捉 `urlsplit` 接受但
   `requests` 或 `httpx` 拒绝的形式。最终状态非 2xx 时在解析响应体之前即以未确认为由拒绝，因为 `raise_for_status()` 接受 3xx，所以 302 不再会安排一次围栏内的
-  DELETE。出现上述任一拒绝时清理立即开始，因为销毁路径只需要 `sandbox_id`；传输与响应体读取失败仍维持不回滚路径，由 provisioner 的幂等创建与孤儿清扫负责，诊断信息报告状态码与沙箱名称，
-  不回显响应体。([#9177])
+  DELETE。传输失败或响应体读取失败也不会触发立即回滚，仍由 provisioner 的幂等创建和孤儿清扫机制处理。
+  诊断信息会报告状态码与沙箱名称，不回显响应体。([#9177])
 
 - **沙箱：** 文档记载的 `sandbox.provisioner_url` 键现在是一个已声明的 `SandboxConfig` 字段，而不是未声明的 `extra="allow"` 附加项。拼写错误的键（如
   `provisioner_uri`）此前会被当作未使用的附加项接受，`provisioner_url` 保持为空，沙箱静默地以本地容器模式运行——在 Kubernetes 上，首次获取以低层 Docker 错误失败，
@@ -1242,9 +1253,8 @@
   upsert——包括撤销先前所有者的活跃行并删除其凭证——以及浏览器回执。Slack 传入其渠道与消息时间戳，
   Telegram 传入其消息 id；与账号及工作区 id 一起哈希后构成存储在该尝试上的事件指纹。写入回滚时，先前
   绑定保持活跃，同一码在过期前继续可用；该窗口内同一消息的重新投递会读取已提交的回执，并以
-  “already processed” (`BindingConfirmation.replayed`) 应答而不再次写入，且回复在提交后仍然送达。赢得
-  唯一身份插入的竞争写入者会把包括码在内的整个事务回滚，并针对已提交状态重试。其他可绑定渠道保持
-  两步 `consume_oauth_state` 流程。([#9039])
+  “already processed” (`BindingConfirmation.replayed`) 应答而不再次写入，且回复在提交后仍然送达。
+  两个事务并发插入同一身份时，因唯一性冲突而插入失败的一方会回滚整个事务，包括绑定码的消费，再根据已提交的状态重试。([#9039])
 
 - **MCP：** `MCPSessionPool` 中的三条路径可能丢失使分离的会话 owner 任务存活到其 `__aexit__` 结束的强
   引用，让事件循环的弱任务引用在 teardown 中途垃圾回收 owner，从而泄漏传输与子进程或丢失 teardown
@@ -4184,12 +4194,13 @@
   `backend/tests/test_ci_changed_scopes.py` 中的 `test_late_draft_approval_cannot_cancel_ready_checks` 固定了这一区分。
   ([#9287])
 
-- **CI：** 定时工作流 `.github/workflows/backend-test-durations.yml` 现在负责维护 `backend/.test_durations`，取代手动测量运行。每周一
-  03:17 UTC，当收集到的用例中超过 5% 缺少耗时、30 天内没有提交重写过其中至少一半、或最近三次成功的 `main` push 运行中最慢的测试步骤都比最快者慢超过 20% 时，它会刷新基线。在
-  `make test-shard-manifest` 收集之后，每个分片经 `make test-shard-sample` 对照基线的私有副本记录三个样本，
-  `backend/scripts/shard_durations.py` 校验每个样本的划分并取每用例中位数。只有发布 job 持有写权限；若测量期间 `main` 有变动它会中止，否则打开一个只触及
-  `backend/.test_durations` 的草稿 PR。手动运行把结果保留为 `backend-durations` 工件，除非选中 **Open a draft refresh PR**；在刷新 PR 已
-  打开时，定时或发布运行跳过测量。([#9254])
+- **CI：** 每周一 03:17 UTC，`.github/workflows/backend-test-durations.yml` 会检查是否需要刷新 `backend/.test_durations`。
+  如果超过 5% 的用例缺少耗时，或过去 30 天内没有单次提交重写至少一半的基线，工作流会重新测量。若最近三次成功的 `main` 推送中，
+  最慢测试步骤与最快测试步骤的耗时差每次都超过最快者的 20%，也会触发测量。
+  `make test-shard-manifest` 收集用例后，`make test-shard-sample` 使用独立的基线副本为每个分片采集三个样本。
+  `backend/scripts/shard_durations.py` 校验每个样本的分片划分并取每个用例的中位数。定时刷新和手动预览会上传 `backend-durations` 工件。
+  只有手动运行并勾选 **Open a draft refresh PR** 时，工作流才会在已有刷新 PR 的情况下跳过测量。只有发布任务具有写权限。
+  如果测量期间 `main` 有变动，发布任务会中止，否则会为 `backend/.test_durations` 的变更创建草稿 PR。([#9254])
 
 - **测试：** 三个沙箱行尾属性测试改为直接生成有效片段，而不是抽取后丢弃。在 `backend/tests/test_sandbox_line_endings.py` 中，两个读取属性现在抽取非空文件，且整文件读取
   非空或区间 span 格式良好，并丢弃未使用的旧字符串；只有单行尾属性仍要求非空的 `old_str`。空行分隔符、CRLF 边界规则与多 CR 排除规则保持不变。([#9225])
@@ -17216,7 +17227,6 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#7988]: https://github.com/bytedance/deer-flow/pull/7988
 [#7990]: https://github.com/bytedance/deer-flow/pull/7990
 [#7992]: https://github.com/bytedance/deer-flow/pull/7992
-[#8027]: https://github.com/bytedance/deer-flow/pull/8027
 [#7993]: https://github.com/bytedance/deer-flow/pull/7993
 [#7998]: https://github.com/bytedance/deer-flow/issues/7998
 [#7999]: https://github.com/bytedance/deer-flow/pull/7999
@@ -17233,6 +17243,7 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#8020]: https://github.com/bytedance/deer-flow/pull/8020
 [#8022]: https://github.com/bytedance/deer-flow/pull/8022
 [#8025]: https://github.com/bytedance/deer-flow/pull/8025
+[#8027]: https://github.com/bytedance/deer-flow/pull/8027
 [#8029]: https://github.com/bytedance/deer-flow/pull/8029
 [#8031]: https://github.com/bytedance/deer-flow/pull/8031
 [#8032]: https://github.com/bytedance/deer-flow/pull/8032
@@ -17484,6 +17495,7 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#8612]: https://github.com/bytedance/deer-flow/pull/8612
 [#8614]: https://github.com/bytedance/deer-flow/pull/8614
 [#8617]: https://github.com/bytedance/deer-flow/pull/8617
+[#8620]: https://github.com/bytedance/deer-flow/pull/8620
 [#8621]: https://github.com/bytedance/deer-flow/pull/8621
 [#8623]: https://github.com/bytedance/deer-flow/pull/8623
 [#8626]: https://github.com/bytedance/deer-flow/pull/8626
@@ -17732,6 +17744,8 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#9254]: https://github.com/bytedance/deer-flow/pull/9254
 [#9260]: https://github.com/bytedance/deer-flow/pull/9260
 [#9261]: https://github.com/bytedance/deer-flow/pull/9261
+[#9262]: https://github.com/bytedance/deer-flow/pull/9262
+[#9264]: https://github.com/bytedance/deer-flow/pull/9264
 [#9272]: https://github.com/bytedance/deer-flow/pull/9272
 [#9273]: https://github.com/bytedance/deer-flow/pull/9273
 [#9280]: https://github.com/bytedance/deer-flow/pull/9280
