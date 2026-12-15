@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import tomllib
 from pathlib import Path
 
@@ -12,7 +11,6 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TESTS_DIR = REPO_ROOT / "backend/tests"
 WORKFLOW = REPO_ROOT / ".github/workflows/backend-benchmark-tests.yml"
-MAKEFILE = REPO_ROOT / "backend/Makefile"
 MARKER = "benchmark"
 
 REQUIRED_PATHS = [
@@ -33,20 +31,9 @@ def _workflow() -> dict:
     return yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
 
-def _marked_modules() -> set[str]:
-    marked = set()
-    for path in TESTS_DIR.rglob("test_*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in tree.body:
-            if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets):
-                if MARKER in ast.dump(node.value):
-                    marked.add(path.relative_to(TESTS_DIR).as_posix())
-    return marked
-
-
-def test_every_bench_test_module_carries_the_benchmark_marker() -> None:
+def test_every_bench_test_module_carries_the_benchmark_marker(ci_marked_modules: dict[str, set[str]]) -> None:
     bench_modules = {path.relative_to(TESTS_DIR).as_posix() for path in TESTS_DIR.glob("test_bench_*.py")}
-    marked = _marked_modules()
+    marked = ci_marked_modules[MARKER]
 
     assert bench_modules, "no test_bench_*.py modules found"
     assert marked == bench_modules
@@ -85,11 +72,9 @@ def test_the_job_runs_the_benchmark_target_in_the_backend() -> None:
     assert step["working-directory"] == "backend"
 
 
-def test_core_and_benchmark_selections_stay_complementary() -> None:
-    makefile = MAKEFILE.read_text(encoding="utf-8")
-
-    assert makefile.count('-m "not live and not bundled_extension and not benchmark"') == 2
-    assert makefile.count('-m "benchmark and not live"') == 1
+def test_core_and_benchmark_selections_stay_complementary(ci_pytest_markers: dict[str, str]) -> None:
+    assert ci_pytest_markers["test-shard"] == "not live and not bundled_extension and not benchmark"
+    assert ci_pytest_markers["test-benchmark"] == "benchmark and not live"
 
 
 def test_marker_is_registered() -> None:

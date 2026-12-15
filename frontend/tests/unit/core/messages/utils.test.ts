@@ -1,6 +1,7 @@
 import type { Message } from "@langchain/langgraph-sdk";
 import { describe, expect, test } from "@rstest/core";
 
+import { getToolCalls } from "@/core/messages/tool-calls";
 import {
   areStreamMetadataSnapshotsEqual,
   extractContentFromMessage,
@@ -17,7 +18,10 @@ import {
   getStreamMetadataSnapshot,
   getStreamingMessageLookup,
   hasContent,
+  hasPresentFiles,
+  hasToolCalls,
   hasReasoning,
+  hasVisibleProcessingSteps,
   isAssistantMessageGroupStreaming,
   isHiddenFromUIMessage,
   parseUploadedFiles,
@@ -2361,5 +2365,302 @@ describe("scheduled task cards and run prompts", () => {
     expect(getLatestEditableTurn(groups, false)?.humanMessage.id).toBe(
       "local-human-5735ca25-a414-4b81-b042-4bf61c8eeaa8",
     );
+  });
+});
+
+describe("serialized tool calls", () => {
+  test.each([
+    { tool_calls: [{ id: "read-call" }], complete: false },
+    { tool_calls: "invalid JSON", complete: false },
+    { tool_calls: "[]", complete: true },
+  ])("gates Branch and Edit for $tool_calls", ({ tool_calls, complete }) => {
+    const human: Message = { id: "user", type: "human", content: "Read it" };
+    const reply = {
+      id: "reply",
+      type: "ai",
+      content: "Reading the file",
+      tool_calls,
+    } as unknown as Message;
+    const groups = getMessageGroups([human, reply]);
+    expect(getToolCalls(reply)).toEqual([]);
+    expect(getBranchableAssistantGroupIds(groups, false).has("reply")).toBe(
+      complete,
+    );
+    expect(getLatestEditableTurn(groups, false)?.humanMessage).toBe(
+      complete ? human : undefined,
+    );
+  });
+
+  test("classifies serialized present_files and retains the matching result", () => {
+    const message = {
+      type: "ai",
+      id: "owner",
+      content: "Here are the files.",
+      tool_calls: JSON.stringify([
+        {
+          id: "call-1",
+          name: "present_files",
+          args: { filepaths: ["/mnt/user-data/outputs/report.md"] },
+        },
+      ]),
+    } as unknown as Message;
+    expect(hasToolCalls(message)).toBe(true);
+    expect(hasPresentFiles(message)).toBe(true);
+    const result: Message = {
+      type: "tool",
+      tool_call_id: "call-1",
+      content: "OK",
+    };
+    expect(findToolCallResult("call-1", [message, result], "owner")).toBe("OK");
+  });
+});
+
+describe("getToolCalls", () => {
+  const args = {
+    command: 'echo "hello"',
+    description: "执行压缩",
+    nested: { keep: true },
+  };
+  const call = { id: "call-1", name: "bash", type: "tool_call" as const, args };
+
+  test("preserves the original SDK array and extra fields on valid calls", () => {
+    const calls = [{ ...call, index: 0 }];
+    expect(getToolCalls({ type: "ai", tool_calls: calls })).toBe(calls);
+  });
+
+  test.each(["array", "string", "string args", "both strings"])(
+    "accepts %s without mutating the source",
+    (shape) => {
+      const calls = [
+        {
+          ...call,
+          args:
+            shape.includes("args") || shape === "both strings"
+              ? JSON.stringify(args)
+              : args,
+        },
+      ];
+      const message = {
+        type: "ai",
+        tool_calls:
+          shape === "string" || shape === "both strings"
+            ? JSON.stringify(calls)
+            : calls,
+      };
+      const before = JSON.stringify(message);
+      expect(getToolCalls(message)).toEqual([call]);
+      expect(JSON.stringify(message)).toBe(before);
+    },
+  );
+
+  test.each([
+    undefined,
+    null,
+    false,
+    1,
+    {},
+    "",
+    "not JSON",
+    '[{"name":"bash"',
+    '"text"',
+    "null",
+    "{}",
+  ])("ignores a non-list or malformed tool_calls value: %j", (tool_calls) =>
+    expect(getToolCalls({ type: "ai", tool_calls })).toEqual([]),
+  );
+
+  test.each(["human", "tool", "system", undefined])(
+    "ignores tool calls on a %s message",
+    (type) => expect(getToolCalls({ type, tool_calls: [call] })).toEqual([]),
+  );
+
+  test("filters malformed entries while retaining calls without optional IDs", () => {
+    expect(
+      getToolCalls({
+        type: "ai",
+        tool_calls: [
+          null,
+          42,
+          "x",
+          [],
+          {},
+          { name: 42 },
+          { name: " " },
+          { ...call, id: {} },
+          call,
+          { name: "bash", args },
+        ],
+      }),
+    ).toEqual([call, { name: "bash", args }]);
+  });
+
+  test.each([
+    undefined,
+    null,
+    [],
+    false,
+    42,
+    "not JSON",
+    "null",
+    "[]",
+    '"command"',
+    '{"command":"echo "hello""}',
+  ])(
+    "keeps call identity and its result when args are unavailable: %j",
+    (args) => {
+      const message = {
+        type: "ai",
+        id: "owner",
+        content: "",
+        tool_calls: [{ ...call, args }],
+      } as unknown as Message;
+      expect(getToolCalls(message)).toEqual([{ ...call, args: {} }]);
+      expect(
+        findToolCallResult(
+          "call-1",
+          [
+            message,
+            { type: "tool", tool_call_id: "call-1", content: "normal output" },
+          ],
+          "owner",
+        ),
+      ).toBe("normal output");
+    },
+  );
+
+  test("a nameless duplicate prevents guessing the owner of a leading result", () => {
+    const leading: Message = {
+      type: "tool",
+      tool_call_id: call.id,
+      content: "leading result",
+    };
+    const owner: Message = {
+      type: "ai",
+      id: "owner",
+      content: "",
+      tool_calls: [call],
+    };
+    const other = {
+      type: "ai",
+      content: "",
+      tool_calls: JSON.stringify([{ id: call.id }]),
+    } as unknown as Message;
+    expect(getToolCalls(other)).toEqual([]);
+    expect(
+      findToolCallResult(call.id, [leading, owner, other], "owner"),
+    ).toBeUndefined();
+    expect(findToolCallResult(call.id, [owner, leading, other], "owner")).toBe(
+      "leading result",
+    );
+  });
+
+  test("pairs serialized calls by occurrence when IDs repeat", () => {
+    const owner = (id: string): Message =>
+      ({
+        type: "ai",
+        id,
+        content: "",
+        tool_calls: JSON.stringify([call]),
+      }) as unknown as Message;
+    const messages: Message[] = [
+      owner("first"),
+      { type: "tool", tool_call_id: "call-1", content: "first result" },
+      owner("second"),
+      { type: "tool", tool_call_id: "call-1", content: "second result" },
+    ];
+    expect(findToolCallResult("call-1", messages, "first")).toBe(
+      "first result",
+    );
+    expect(findToolCallResult("call-1", messages, "second")).toBe(
+      "second result",
+    );
+  });
+});
+
+describe("background task receipt groups", () => {
+  const receiptMessage = (
+    id: string,
+    toolCallId: string,
+    taskId: string,
+    title: string,
+  ): Message =>
+    ({
+      id,
+      type: "tool",
+      name: "start_background_task",
+      tool_call_id: toolCallId,
+      content: JSON.stringify({ task_id: taskId }),
+      additional_kwargs: {
+        background_task_id: taskId,
+        background_task_title: title,
+        background_task_status: "running",
+      },
+    }) as Message;
+
+  test("coalesces consecutive background-task receipts into one group", () => {
+    const groups = getMessageGroups([
+      { id: "h1", type: "human", content: "Run both" },
+      {
+        id: "ai-1",
+        type: "ai",
+        content: "",
+        tool_calls: [
+          { id: "c1", name: "start_background_task", args: {} },
+          { id: "c2", name: "start_background_task", args: {} },
+        ],
+      },
+      receiptMessage("t1", "c1", "task-1", "Worker A"),
+      receiptMessage("t2", "c2", "task-2", "Worker B"),
+      { id: "ai-2", type: "ai", content: "Started both workers." },
+    ] as Message[]);
+
+    expect(groups.map((group) => group.type)).toEqual([
+      "human",
+      "assistant:processing",
+      "assistant:background-task",
+      "assistant",
+    ]);
+    const receiptGroup = groups[2];
+    expect(receiptGroup?.type).toBe("assistant:background-task");
+    if (receiptGroup?.type === "assistant:background-task") {
+      expect(receiptGroup.receipts.map((item) => item.taskId)).toEqual([
+        "task-1",
+        "task-2",
+      ]);
+    }
+    expect(groups[1]?.messages.map((message) => message.id)).toEqual([
+      "ai-1",
+      "t1",
+      "t2",
+    ]);
+  });
+
+  test("hasVisibleProcessingSteps detects when all calls are promoted receipts", () => {
+    const aiCall: Message = {
+      id: "ai-1",
+      type: "ai",
+      content: "",
+      tool_calls: [
+        { id: "c1", name: "start_background_task", args: {} },
+        { id: "c2", name: "start_background_task", args: {} },
+      ],
+    } as Message;
+    const t1 = receiptMessage("t1", "c1", "task-1", "Worker A");
+    const t2 = receiptMessage("t2", "c2", "task-2", "Worker B");
+
+    // Still running (no receipt result yet) -> visible step.
+    expect(hasVisibleProcessingSteps([aiCall])).toBe(true);
+    // One receipt returned, one still pending -> visible step.
+    expect(hasVisibleProcessingSteps([aiCall, t1])).toBe(true);
+    // All calls promoted to receipts with no text or reasoning -> nothing to show.
+    expect(hasVisibleProcessingSteps([aiCall, t1, t2])).toBe(false);
+    // Accompanying narration text keeps the processing group visible.
+    expect(
+      hasVisibleProcessingSteps([
+        { ...aiCall, content: "Starting..." },
+        t1,
+        t2,
+      ]),
+    ).toBe(true);
   });
 });

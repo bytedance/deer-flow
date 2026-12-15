@@ -117,7 +117,11 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
     @staticmethod
     def _model_request(request: ModelRequest) -> ModelRequest:
         messages = [tool_result_for_model(message) if isinstance(message, ToolMessage) else message for message in request.messages]
-        if all(projected is original for projected, original in zip(messages, request.messages, strict=True)):
+        messages_changed = any(projected is not original for projected, original in zip(messages, request.messages, strict=True))
+        # With tools bound, add the contract from the first call: a system prompt
+        # that changes after the first tool result invalidates provider prefix
+        # caches and the signatures of earlier Anthropic thinking blocks.
+        if not messages_changed and not request.tools:
             return request
         system = request.system_message
         if system is None:
@@ -125,6 +129,8 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         elif not system.additional_kwargs.get(_TOOL_RESULT_CONTRACT_KEY):
             content = system.content + "\n\n" + _TOOL_RESULT_CONTRACT if isinstance(system.content, str) else [*system.content, {"type": "text", "text": _TOOL_RESULT_CONTRACT}]
             system = system.model_copy(update={"content": content, "additional_kwargs": {**system.additional_kwargs, _TOOL_RESULT_CONTRACT_KEY: True}})
+        elif not messages_changed:
+            return request
         return request.override(messages=messages, system_message=system)
 
     @override

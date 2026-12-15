@@ -73,7 +73,18 @@ socket overlay is enabled. This grants the gateway host root-equivalent Docker
 access; see the [sandbox security notes](../../backend/docs/CONFIGURATION.md#sandbox-isolation-and-the-docker-socket-dood).
 A nonempty URL selects provisioner mode without that overlay. Quoted `"null"`
 and `"~"` are nonempty strings, not YAML nulls; mode detection does not validate
-URLs. The default local provider never enables the socket overlay.
+URLs. The default local provider never enables the socket overlay. If
+`sandbox.provisioner_api_key` is set to a non-blank value while
+`sandbox.provisioner_url` is empty, `AioSandboxProvider` logs a warning when the
+provider is first built and uses local container sandboxes. Local sandboxes need
+a Docker or Apple Container runtime, so a Kubernetes gateway without one fails
+when the provider is built in a restricted network mode, or on the first sandbox
+request in open mode. The provider is built lazily on the first sandbox-backed
+path (or during startup when Redis-cluster ownership is configured), once per
+gateway process, and the readiness target is captured at startup. Remove
+`sandbox.provisioner_api_key` if local mode is intended; otherwise check the
+spelling of `provisioner_url`, then restart the Gateway after correcting it. For
+Docker Compose, rerun the launcher as well so it applies provisioner mode.
 
 Local AIO sandbox port allocation stops at TCP port 65535. If the remaining
 ports from the configured starting port are occupied, allocation reports
@@ -374,6 +385,11 @@ storage permissions. An unclean shutdown can leave `.tool-output-*.tmp` files in
 `tool_output.storage_subdir` (default `.tool-results`) under thread outputs.
 Remove leftovers during thread-data maintenance with all Gateway writers stopped,
 or when deleting the corresponding inactive thread's data.
+When the Gateway writes, restores or removes these files directly in thread
+outputs (local containers, or `thread_data_mounts: true`), it does not follow a
+symlink at `outputs` or at `tool_output.storage_subdir`, because the sandbox can
+create one pointing anywhere on the Gateway host. That output then uses the
+inline fallback, and recovery skips it.
 
 Workspace change summaries scan up to 2,000 files by default, in sorted order:
 the workspace root first, then outputs. A workspace that alone reaches the limit
