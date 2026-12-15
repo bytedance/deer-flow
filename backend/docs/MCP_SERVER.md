@@ -106,8 +106,9 @@ work without a caller. The embedded client checks the selected servers again
 on each turn, including anonymous turns, so enabling per-user authentication
 invalidates a graph built with static tools. A shared MCP cache reset also
 refreshes the graph. If discovery fails for every selected deployment server,
-the next turn retries it. An unselected server cannot mask that failure.
-A successful empty catalog stays cached.
+the next turn retries it. Healthy tools stay available during that retry.
+An unselected server cannot mask the failure. A successful empty catalog
+stays cached.
 
 An omitted caller can inherit the current request identity. An explicit
 `user_id=None` in run context keeps the turn anonymous even on a reused

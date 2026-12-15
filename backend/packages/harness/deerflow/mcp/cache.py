@@ -892,7 +892,7 @@ def _wait_for_initialization(generation: int | None) -> None:
         _init_condition.wait_for(lambda: _cache_initialized or _initializing_generation != generation)
 
 
-async def initialize_mcp_tools() -> list[BaseTool]:
+async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None) -> list[BaseTool]:
     """Initialize and cache MCP tools.
 
     This should be called once at application startup.
@@ -906,7 +906,9 @@ async def initialize_mcp_tools() -> list[BaseTool]:
 
     while True:
         with _init_condition:
-            if _cache_initialized:
+            # A retry may fill gaps in the exact publication its caller saw.
+            # Concurrent readers keep that catalog until a replacement is ready.
+            if _cache_initialized and (_retry_catalog is None or _mcp_tools_cache is not _retry_catalog or _initializing_generation is not None):
                 logger.info("MCP tools already initialized")
                 return _mcp_tools_cache or []
 
@@ -1018,6 +1020,11 @@ async def initialize_mcp_tools() -> list[BaseTool]:
                 _cache_reset_marker_signature = loaded_reset_signature
                 previous_revision = _applied_mcp_revision
                 loaded_revision = _derived_applied_revision(loaded_config)
+                if _cache_initialized and loaded_revision != previous_revision:
+                    # The file changed between the retry decision and this claim.
+                    # Reconcile before changing any bindings under live readers.
+                    _invalidate_published_tools_locked()
+                    return []
                 if loaded_revision is None:
                     _applied_mcp_revision = None
                 else:
@@ -1202,9 +1209,11 @@ def get_cached_mcp_tools(*, discovery_status: dict[str, bool] | None = None, sel
     Returns:
         List of cached MCP tools.
     """
+    first_lookup = True
     while True:
         retired_pool = None
         waiting_generation = None
+        retry_catalog = None
         with _init_condition:
             plan = _plan_mcp_reconciliation_locked()
             if plan is not None:
@@ -1217,10 +1226,15 @@ def get_cached_mcp_tools(*, discovery_status: dict[str, bool] | None = None, sel
             if _cache_initialized:
                 if not selected_servers or not selected_servers.isdisjoint(_server_tool_cache):
                     return _mcp_tools_cache or []
-                # Only unselected servers succeeded last time. Keep their
-                # entries and bindings while retrying the missing discoveries.
-                _invalidate_published_tools_locked()
+                # Waiters consume the same partial result. Only a new lookup
+                # can start another attempt, without withdrawing healthy tools.
+                if not first_lookup or _initializing_generation is not None:
+                    if discovery_status is not None:
+                        discovery_status["complete"] = False
+                    return _mcp_tools_cache or []
+                retry_catalog = _mcp_tools_cache
 
+            first_lookup = False
             if _initializing_generation is not None:
                 waiting_generation = _initializing_generation
 
@@ -1247,16 +1261,17 @@ def get_cached_mcp_tools(*, discovery_status: dict[str, bool] | None = None, sel
         except RuntimeError:
             loop = None
         try:
+            discovery = initialize_mcp_tools(_retry_catalog=retry_catalog)
             if loop is None or loop.is_closed():
-                asyncio.run(initialize_mcp_tools())
+                asyncio.run(discovery)
             elif loop.is_running():
                 import concurrent.futures
 
                 with concurrent.futures.ThreadPoolExecutor() as executor:
-                    future = executor.submit(asyncio.run, initialize_mcp_tools())
+                    future = executor.submit(asyncio.run, discovery)
                     future.result()
             else:
-                loop.run_until_complete(initialize_mcp_tools())
+                loop.run_until_complete(discovery)
         except Exception as exc:
             # Never emit the raw exception message or traceback here. Config
             # parsing resolves ``$VAR`` values before validation and discovery

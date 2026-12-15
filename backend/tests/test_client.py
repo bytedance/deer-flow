@@ -1692,11 +1692,48 @@ class TestClientMcpSelection:
         client.chat("unavailable", user_id="alice")
         assert len(agent_mcp_transport.discoveries) == 1
         assert (client._agent is None) == (selected == "work")
+        if selected == "work":
+            from deerflow.mcp.cache import get_cached_mcp_tools
+
+            assert [tool.name for tool in get_cached_mcp_tools()] == ["other_search"]
         agent_mcp_transport.fail_discovery = False
         client.chat("recovered", user_id="alice")
         client.chat("cached", user_id="alice")
         assert len(agent_mcp_transport.discoveries) == (2 if selected == "work" else 1)
         assert client._agent is not None
+
+    def test_partial_catalog_stays_available_during_retry(self, offline_client, agent_mcp_transport, discovery_session):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from deerflow.mcp.cache import get_cached_mcp_tools
+
+        _, path = offline_client
+        servers = {"work": {"type": "http", "url": "https://mcp.example"}, "other": {"type": "sse", "url": "https://mcp.example/other"}}
+        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+        agent_mcp_transport.fail_discovery = True
+        initial = get_cached_mcp_tools()
+        assert [tool.name for tool in initial] == ["other_search"]
+        started, release = Event(), Event()
+
+        def pause_discovery():
+            started.set()
+            assert release.wait(20)
+
+        agent_mcp_transport.before_list = pause_discovery
+        retry_status, peer_status = {"complete": True}, {"complete": True}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            retry = pool.submit(get_cached_mcp_tools, selected_servers={"work"}, discovery_status=retry_status)
+            try:
+                assert started.wait(10)
+                assert pool.submit(get_cached_mcp_tools).result(timeout=5) is initial
+                peer = pool.submit(get_cached_mcp_tools, selected_servers={"work"}, discovery_status=peer_status)
+                assert peer.result(timeout=5) is initial
+            finally:
+                release.set()
+            assert retry.result(timeout=10)[0] is initial[0]
+        assert retry_status == peer_status == {"complete": False}
+        assert len(agent_mcp_transport.discoveries) == 2
 
     @pytest.mark.no_auto_user
     def test_host_tools_survive_cache_reuse_and_owner_changes(self, mcp_client):
