@@ -81,6 +81,7 @@ import {
   hasContent,
   hasPresentFiles,
   hasReasoning,
+  hasVisibleProcessingSteps,
   isAssistantMessageGroupStreaming,
   isHiddenFromUIMessage,
   type MessageGroup as ThreadMessageGroup,
@@ -111,6 +112,7 @@ import { cn } from "@/lib/utils";
 
 import { ArtifactFileList } from "../artifacts/artifact-file-list";
 import { useMaybeBrowserView } from "../browser-view";
+import { BackgroundTaskReceiptCard } from "../coordination/background-task-receipt";
 import { CopyButton } from "../copy-button";
 import { useMaybeSidecar } from "../sidecar/context";
 import { SkillUsageMenu } from "../skill-usage/skill-usage-menu";
@@ -341,6 +343,7 @@ export function MessageList({
   onRegenerateMessage,
   onEditAndRegenerateMessage,
   onSubmitHumanInput,
+  activeHumanInputRequestId,
   approvalRequests = [],
   approvalMetadataLoading = false,
   approvalMetadataError = false,
@@ -355,6 +358,7 @@ export function MessageList({
   editLockedByGoal = false,
   canBranch = false,
   enableSidecarActions = true,
+  enableConversationQuotes = true,
   enableConversationOutline = false,
   sidecarSurface = false,
   initialScroll = "smooth",
@@ -379,6 +383,7 @@ export function MessageList({
     messageId: string,
     replacementText: string,
   ) => boolean | Promise<boolean>;
+  activeHumanInputRequestId?: string;
   onSubmitHumanInput?: (
     request: HumanInputRequest,
     response: HumanInputResponse,
@@ -405,6 +410,7 @@ export function MessageList({
   editLockedByGoal?: boolean;
   canBranch?: boolean;
   enableSidecarActions?: boolean;
+  enableConversationQuotes?: boolean;
   enableConversationOutline?: boolean;
   sidecarSurface?: boolean;
   initialScroll?: ConversationProps["initial"];
@@ -868,8 +874,9 @@ export function MessageList({
       deriveHumanInputThreadState(
         messages,
         (message) => !isHiddenFromUIMessage(message),
+        activeHumanInputRequestId,
       ),
-    [messages],
+    [activeHumanInputRequestId, messages],
   );
 
   useEffect(() => {
@@ -1574,6 +1581,10 @@ export function MessageList({
                   const pending = pendingHumanInputRequestIds.has(
                     humanInputRequest.request_id,
                   );
+                  const canSubmit =
+                    onSubmitHumanInput &&
+                    humanInputState.latestOpenRequestId ===
+                      humanInputRequest.request_id;
                   return withRunDuration(
                     group,
                     groupIndex,
@@ -1587,15 +1598,13 @@ export function MessageList({
                             thread.isLoading ||
                             pending ||
                             Boolean(answeredResponse) ||
-                            humanInputState.latestOpenRequestId !==
-                              humanInputRequest.request_id ||
-                            !onSubmitHumanInput
+                            !canSubmit
                           }
                           pending={pending}
                           request={humanInputRequest}
                           threadId={threadId}
                           onSubmit={
-                            onSubmitHumanInput
+                            canSubmit
                               ? (response) =>
                                   handleSubmitHumanInput(
                                     humanInputRequest,
@@ -1635,6 +1644,23 @@ export function MessageList({
                   );
                 }
                 return withRunDuration(group, groupIndex, null);
+              } else if (group.type === "assistant:background-task") {
+                return withRunDuration(
+                  group,
+                  groupIndex,
+                  <div className="flex w-full flex-col gap-2">
+                    {group.receipts.map((receipt, index) => (
+                      <BackgroundTaskReceiptCard
+                        key={`${receipt.taskId}:${group.messages[index]?.id ?? index}`}
+                        receipt={receipt}
+                      />
+                    ))}
+                    {renderTokenUsage({
+                      messages: group.messages,
+                      turnUsageMessages,
+                    })}
+                  </div>,
+                );
               } else if (group.type === "assistant:scheduled-task") {
                 return withRunDuration(
                   group,
@@ -1729,6 +1755,7 @@ export function MessageList({
                         value={artifactPaths}
                       >
                         <MessageGroup
+                          sidecarSurface={sidecarSurface}
                           messages={[message]}
                           durationSeconds={
                             reasoningDurations.get(message)?.durationSeconds
@@ -1791,12 +1818,25 @@ export function MessageList({
                   inlineDurationRunIds,
                 );
               }
+              const awaitingApprovalForGroup =
+                approvalRequests.length > 0 && groupIndex === lastGroupIndex;
+              const hasTurnUsage =
+                tokenUsageInlineMode === "per_turn" &&
+                Boolean(turnUsageMessages?.length);
+              if (
+                !hasVisibleProcessingSteps(group.messages) &&
+                !awaitingApprovalForGroup &&
+                !hasTurnUsage
+              ) {
+                return withRunDuration(group, groupIndex, null);
+              }
               return withRunDuration(
                 group,
                 groupIndex,
                 <div className="w-full">
                   <MessageArtifactPathsContext.Provider value={artifactPaths}>
                     <MessageGroup
+                      sidecarSurface={sidecarSurface}
                       messages={group.messages}
                       durationSeconds={
                         reasoningDurations.values().next().value
@@ -1810,10 +1850,7 @@ export function MessageList({
                       )}
                       showTokenDebugSummaries={showTokenDebugSummaries}
                       toolArtifacts={thread.values?.tool_artifacts}
-                      awaitingApproval={
-                        approvalRequests.length > 0 &&
-                        groupIndex === lastGroupIndex
-                      }
+                      awaitingApproval={awaitingApprovalForGroup}
                     />
                   </MessageArtifactPathsContext.Provider>
                   {renderTokenUsage({
@@ -1905,17 +1942,19 @@ export function MessageList({
           data-sidecar-selection-toolbar
           style={{ left: selectionToolbar.x, top: selectionToolbar.y }}
         >
-          <Button
-            className="h-8 rounded-full px-2.5 text-xs"
-            size="sm"
-            type="button"
-            variant="ghost"
-            onClick={handleAddSelectionToConversation}
-            onMouseDown={(event) => event.preventDefault()}
-          >
-            <MessageCircleIcon className="size-3.5" />
-            {t.sidecar.addToConversation}
-          </Button>
+          {enableConversationQuotes && (
+            <Button
+              className="h-8 rounded-full px-2.5 text-xs"
+              size="sm"
+              type="button"
+              variant="ghost"
+              onClick={handleAddSelectionToConversation}
+              onMouseDown={(event) => event.preventDefault()}
+            >
+              <MessageCircleIcon className="size-3.5" />
+              {t.sidecar.addToConversation}
+            </Button>
+          )}
           {!sidecarSurface && (
             <Button
               className="h-8 rounded-full px-2.5 text-xs"

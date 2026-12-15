@@ -58,7 +58,8 @@ General preferences remain in Settings.
 Failed skill requests retain their HTTP error status and a readable fallback
 when the server returns an unusable error body.
 
-The **ppt-generation** skill applies photo EXIF orientation before fitting and
+The **ppt-generation** skill accepts UTF-8 presentation plans with or without a
+byte order mark (BOM). It applies photo EXIF orientation before fitting and
 embedding slide images, so rotated or mirrored photos retain their displayed
 orientation.
 
@@ -81,6 +82,10 @@ convert it, for example by saving it as "CSV UTF-8" in Excel.
 The `.xlsx` reader continues to use the spatial extension. Legacy workbooks that
 cannot be opened are reported and skipped while other input files continue;
 analysis fails if no tables can be loaded.
+
+The data-analysis console preview displays carriage returns and line feeds in
+column names and values as `\r` and `\n` so each result row fits on one line.
+Export to CSV or JSON to preserve the original line breaks.
 
 Administrators can see **Could not load** warnings in Capability Center > Skills
 when their own custom skill's `SKILL.md` contains invalid YAML. Warnings show the
@@ -496,6 +501,15 @@ executing the command, and broker execution logs omit argument values. See the
 image rebuild requirements.
 
 If a trusted operator manages the configured skills directory through an external mount such as MinIO, NFS, or CSI, an administrator can call `POST /api/skills/reload` after changing files. This invalidates skill prompt caches in the handling Gateway process, waits up to the bounded refresh timeout, and then advances a durable reset marker (`.extensions_config.json.skills-cache-reset.json`) in the writable config directory. Every Gateway worker or Pod mounting that directory notices the marker within about a second of its next prompt build and rescans the latest files, so one call reaches every replica sharing the volume; the response reports `scope: shared_config`, or `scope: process` when no extensions config path is available. Running tasks are unchanged. Skill installs, edits, deletions, rollbacks and enable/disable toggles made through the API publish the same marker, so a change made on one replica takes effect on the others without a restart. A loader-level filesystem failure returns a generic server error and preserves the last successfully loaded process cache rather than publishing an empty catalog. Replicas with independent filesystems are not covered. Direct mount writes bypass the validation, SkillScan, and history applied by DeerFlow's install/edit APIs, so only operator-controlled systems should have write access.
+
+After a successful `DeerFlowClient.install_skill()`, the embedded client rebuilds
+its agent on the next turn and publishes a reset for the installing user when
+an extensions config is available. Other processes sharing the config and skill
+files pick up the reset on a subsequent catalog lookup. Existing graphs in
+other clients keep their current tools until rebuilt. If local cache invalidation
+or publication fails, the client logs a warning and returns the successful
+install result. If local invalidation fails but publication succeeds, the
+installing process retries invalidation when it next observes the reset.
 
 Agent assembly already in progress may use the catalog snapshot its scan read.
 After a Gateway applies a user-scoped cache reset, either locally or after

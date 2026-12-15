@@ -735,6 +735,38 @@ export interface Translations {
     dragAnnounceEndInPlace: (name: string) => string;
     dragAnnounceCancel: (name: string) => string;
   };
+  coordinationTasks: {
+    relations: string;
+    previous: string;
+    waiting: string;
+    view: string;
+    cancel: string;
+    expand: string;
+    back: string;
+    switchWorker: string;
+    artifacts: string;
+    needsApproval: string;
+    authorizationRequired: string;
+    authorizationExpired: string;
+    renewAuthorization: string;
+    followUp: string;
+    replyToWorker: string;
+    replyPlaceholder: string;
+    continueWorker: string;
+    sendingReopensWorker: string;
+    textOnly: string;
+    loadFailed: string;
+    actionFailed: string;
+    retry: string;
+    status: {
+      queued: string;
+      running: string;
+      succeeded: string;
+      failed: string;
+      cancelling: string;
+      cancelled: string;
+    };
+  };
   // Sidebar projects section
   projects: {
     title: string;

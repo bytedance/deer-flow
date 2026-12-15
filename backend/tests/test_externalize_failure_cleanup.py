@@ -76,14 +76,14 @@ def test_concurrent_externalizations_do_not_share_temporary_files(tmp_path, monk
     release_first = threading.Event()
     real_replace = mw.os.replace
 
-    def ordered_replace(source, destination):
+    def ordered_replace(source, destination, **kwargs):
         if not first_ready.is_set():
             # The first writer has closed its file but has not published it.
             first_ready.set()
             assert release_first.wait(timeout=10)
         elif second_publish_fails:
             raise OSError("Publication failed")
-        return real_replace(source, destination)
+        return real_replace(source, destination, **kwargs)
 
     monkeypatch.setattr(mw.os, "replace", ordered_replace)
     kwargs = dict(tool_name="bash", tool_call_id="same_call", outputs_path=str(tmp_path), storage_subdir="sub")

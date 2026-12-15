@@ -777,11 +777,12 @@ def _summarize_usage(records: list[dict] | None) -> dict | None:
     """Summarize token usage records into a compact dict for SSE events."""
     if not records:
         return None
-    return {
+    usage = {
         "input_tokens": sum(r.get("input_tokens", 0) or 0 for r in records),
         "output_tokens": sum(r.get("output_tokens", 0) or 0 for r in records),
         "total_tokens": sum(r.get("total_tokens", 0) or 0 for r in records),
     }
+    return usage if any(usage.values()) else None
 
 
 def _report_usage_records(recorder: Any, result: Any, *, final: bool = False) -> None:
