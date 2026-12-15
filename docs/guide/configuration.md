@@ -13,6 +13,10 @@ can publish with only one pool slot available. See [Run Event Stream](../../back
 
 PostgreSQL async ORM connections and the offline command accept `postgres://`
 and `postgresql://` URLs, including `?sslmode=disable` or `?sslmode=verify-full`.
+Gateway and Alembic accept `?application_name=deerflow_gateway&connect_timeout=5`.
+In a libpq URL, `+` is a literal plus sign. Use `%20` for spaces.
+Positive connection timeouts have a minimum of two seconds. Zero or negative values disable the timeout.
+The separate `database.command_timeout` limits SQL execution time.
 SSL modes are preserved; conflicting `ssl`/`sslmode` settings are rejected.
 Explicit `channel_binding` options are rejected because asyncpg cannot enforce
 them. Synchronous psycopg and LangGraph DSNs retain their libpq options.

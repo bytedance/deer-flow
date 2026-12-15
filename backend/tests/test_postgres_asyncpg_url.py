@@ -1,6 +1,7 @@
 """Async ORM URLs preserve TLS requirements without changing libpq consumers."""
 
 import os
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -57,9 +58,13 @@ def test_explicit_matching_ssl_options_are_preserved(query):
         "channel_binding=disable",
         "channel_binding=invalid",
         "channel_binding=",
+        "application_name=one&application_name=two",
+        "connect_timeout=5&connect_timeout=10",
+        "connect_timeout=invalid",
+        "connect_timeout=",
     ],
 )
-def test_unsupported_or_ambiguous_security_options_are_rejected_without_secrets(query):
+def test_unsupported_or_ambiguous_options_are_rejected_without_secrets(query):
     config = DatabaseConfig(backend="postgres", postgres_url=f"postgresql://user:private-password@localhost/test?{query}")
     with pytest.raises(ValueError) as caught:
         _ = config.app_sqlalchemy_url
@@ -70,7 +75,8 @@ def test_unsupported_or_ambiguous_security_options_are_rejected_without_secrets(
 def test_asyncpg_url_normalization_is_idempotent():
     from deerflow.persistence.postgres_url import normalize_asyncpg_url
 
-    normalized = normalize_asyncpg_url("postgres://user:p%40ss@localhost/test?sslmode=verify-full")
+    normalized = normalize_asyncpg_url("postgres://user:p%40ss+word@localhost/test?sslmode=verify-full&application_name=web%20app")
+    assert make_url(normalized).password == "p@ss+word"
     assert normalize_asyncpg_url(normalized) == normalized
 
 
@@ -83,22 +89,77 @@ def test_asyncpg_url_rejects_other_drivers(scheme):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "expected_name", "value", "timeout"),
+    [
+        ("web+app", "web+app", "5", 5),
+        ("web%2Bapp", "web+app", "+5", 5),
+        ("web%20app", "web app", "1", 2),
+        ("gateway", "gateway", "0", None),
+        ("gateway", "gateway", "-1", None),
+    ],
+)
+async def test_libpq_options_reach_asyncpg_with_schema_and_command_timeout(monkeypatch, name, expected_name, value, timeout):
+    asyncpg = pytest.importorskip("asyncpg")
+    uri = f"postgresql://localhost/test?application_name={name}&connect_timeout={value}"
+    config = DatabaseConfig(backend="postgres", postgres_url=uri, postgres_schema="tenant", command_timeout=42)
+
+    connect = AsyncMock(side_effect=ConnectionRefusedError)
+    monkeypatch.setattr(asyncpg, "connect", connect)
+    try:
+        with pytest.raises(ConnectionRefusedError):
+            await engine_mod.init_engine_from_config(config)
+        connect.assert_awaited_once_with(host="localhost", database="test", server_settings={"application_name": expected_name, "search_path": "tenant"}, timeout=timeout, command_timeout=42)
+    finally:
+        await engine_mod.close_engine()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("option", "overrides", "expected"),
+    [
+        ("application_name=web+app", {}, {"server_settings": {"application_name": "web+app"}}),
+        ("connect_timeout=5", {}, {"timeout": 5}),
+        ("application_name=web&connect_timeout=5", {"server_settings": {"application_name": "worker"}, "timeout": 3}, {}),
+    ],
+)
+async def test_direct_engine_translates_libpq_options(monkeypatch, option, overrides, expected):
+    asyncpg = pytest.importorskip("asyncpg")
+    config = DatabaseConfig(backend="postgres", postgres_url=f"postgresql://localhost/test?{option}")
+    connect = AsyncMock(side_effect=ConnectionRefusedError)
+    monkeypatch.setattr(asyncpg, "connect", connect)
+    engine = create_async_engine(config.app_sqlalchemy_url, connect_args=overrides)
+    try:
+        with pytest.raises(ConnectionRefusedError):
+            await engine.connect()
+        connect.assert_awaited_once_with(host="localhost", database="test", **overrides, **expected)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_raw_libpq_url_bootstraps_through_database_config():
     uri = os.environ.get("TEST_POSTGRES_URI")
     if not uri:
         pytest.skip("requires TEST_POSTGRES_URI")
     schema = "asyncpg_url_" + uuid4().hex
+    base = make_url(uri).difference_update_query(["application_name", "connect_timeout"])
+    uri = base.render_as_string(hide_password=False)
+    uri += ("&" if base.query else "?") + "application_name=web+app&connect_timeout=+5"
     config = DatabaseConfig(backend="postgres", postgres_url=uri, postgres_schema=schema)
-    cleanup = create_async_engine(asyncpg_test_url(uri))
+    cleanup = create_async_engine(config.app_sqlalchemy_url)
     try:
         await engine_mod.init_engine_from_config(config)
         async with engine_mod.get_engine().connect() as conn:
             assert await conn.scalar(text("SELECT current_schema()")) == schema
+            assert await conn.scalar(text("SHOW application_name")) == "web+app"
             assert await conn.scalar(text("SELECT version_num FROM alembic_version"))
             assert await conn.scalar(text("SELECT to_regclass('runs')")) == "runs"
         assert config.postgres_url == uri
     finally:
         await engine_mod.close_engine()
-        async with cleanup.begin() as conn:
-            await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
-        await cleanup.dispose()
+        try:
+            async with cleanup.begin() as conn:
+                await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        finally:
+            await cleanup.dispose()
