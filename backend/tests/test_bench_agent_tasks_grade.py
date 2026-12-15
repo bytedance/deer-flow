@@ -1011,14 +1011,27 @@ def test_grade_summary_tracks_strays_and_grader_edits_during_grading(tmp_path: P
     assert grade_experiment(empty) == [] and (empty / GRADES_FILE).read_bytes() == b""
 
 
-def test_grade_refuses_an_invalid_plan_without_echoing_header_values(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+def test_an_invalid_plan_is_refused_by_field_name_without_echoing_its_values(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     synthetic.write_trial(tmp_path, task_id=SALES)
     write_json(tmp_path / EXPERIMENT_FILE, {"headers": {"Authorization": "PRIVATE-HEADER"}})
     for mode in ([], ["--verbose"], ["--json"]):
         assert cli.main(["grade", str(tmp_path), *mode]) == 2
         captured = capsys.readouterr()
         assert captured.out == "" and EXPERIMENT_FILE in captured.err and "PRIVATE-HEADER" not in captured.err
+        assert "execution_id: missing" in captured.err
         assert not (tmp_path / GRADES_FILE).exists()
+    # ``report`` reads the same plan through the same reader.
+    (tmp_path / GRADES_FILE).write_text("", encoding="utf-8")
+    for mode in ([], ["--verbose"], ["--json"], ["--markdown"]):
+        assert cli.main(["report", str(tmp_path), *mode]) == 2
+        captured = capsys.readouterr()
+        assert captured.out == "" and EXPERIMENT_FILE in captured.err and "PRIVATE-HEADER" not in captured.err
+        assert "execution_id: missing" in captured.err
+        assert not (tmp_path / REPORT_JSON_FILE).exists() and not (tmp_path / REPORT_MD_FILE).exists()
+    (tmp_path / EXPERIMENT_FILE).write_text('{"name": "PRIVATE-HEADER"', encoding="utf-8")
+    with pytest.raises(ValueError, match="not JSON at line 1") as refused:
+        read_experiment(tmp_path)
+    assert "PRIVATE-HEADER" not in str(refused.value)
 
 
 def test_grade_distinguishes_failed_verification_from_errors_after_identity(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
@@ -3601,14 +3614,12 @@ def test_report_reading_notes_are_the_reports_own_caveats(tmp_path: Path, capsys
         caveats = build_report(out)["caveats"]
         for fragment in fragments:
             assert any(fragment in caveat for caveat in caveats), fragment
-        _, stdout, _ = _report_cli(capsys, str(out), "--verbose")
-        assert all(_flat(caveat) in _flat(stdout) for caveat in caveats)
-        _, stdout, _ = _report_cli(capsys, str(out))
-        notes = stdout[stdout.index("Reading notes") :]
-        shown = [caveat for caveat in caveats if _flat(caveat) in _flat(notes)]
-        assert shown == caveats[: len(shown)] and len(shown) == min(len(caveats), 4)
-        if len(caveats) > 4:
-            assert f"... and {len(caveats) - 4} more under Caveats in {REPORT_MD_FILE}" in notes
+        assert len(caveats) > 4
+        # A caveat is a risk for the reader: the default screen shows each one, in the report's order.
+        for mode in ([], ["--verbose"]):
+            _, stdout, _ = _report_cli(capsys, str(out), *mode)
+            notes = _flat(stdout[stdout.index("Reading notes") :])
+            assert [notes.index(_flat(caveat)) for caveat in caveats] == sorted(notes.index(_flat(caveat)) for caveat in caveats)
 
 
 def test_report_machine_modes_print_one_document_and_keep_the_old_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
@@ -3690,7 +3701,7 @@ def test_report_refuses_a_missing_directory_or_missing_grades_and_writes_nothing
 
     missing = tmp_path / "missing"
     code, stdout, stderr = _report_cli(capsys, str(missing))
-    assert (code, stdout) == (2, "") and "no output directory" in stderr and not missing.exists()
+    assert (code, stdout) == (2, "") and "is not a directory" in stderr and "run EXPERIMENT --out DIR" in stderr and not missing.exists()
 
     out = tmp_path / "a run"
     synthetic.write_trial(out, task_id=SALES, events=synthetic.delivery_events("go", []))

@@ -25,7 +25,6 @@ FIRST_STAGE = "Reading the plan and grades"
 # A pipe gets about this many count lines for a step that repeats per grade row.
 LOG_LINES = 10
 CASES = 3
-NOTES = 4
 NOT_AVAILABLE = "N/A"
 WRAP = 96
 
@@ -209,19 +208,16 @@ def _title(report: dict[str, Any]) -> str:
     return f"{state}  {name}  |  {included}  |  {paired['cost_pairs']} of them count for cost"
 
 
-def _notes(report: dict[str, Any], mode: str | None, verbose: bool) -> list[str]:
+def _notes(report: dict[str, Any], mode: str | None) -> list[str]:
     notes = []
     if mode == "scripted":
         notes.append("Scripted run: no provider was called. It checks the pipeline only, and its token usage is an estimate.")
     elif mode == "mixed":
         notes.append("Some trials used the scripted model; their token usage is an estimate.")
-    caveats = [str(caveat) for caveat in report["caveats"]]
-    shown = caveats if verbose else caveats[:NOTES]
+    # Every caveat is shown: each kind appears at most once, and a hidden one is a risk nobody reads.
     lines = ["", "Reading notes"]
-    for note in [*notes, *shown]:
+    for note in [*notes, *(str(caveat) for caveat in report["caveats"])]:
         lines.extend(_wrap(note))
-    if len(caveats) > len(shown):
-        lines.append(f"  ... and {len(caveats) - len(shown)} more under Caveats in {REPORT_MD_FILE}; --verbose prints all.")
     return lines
 
 
@@ -243,22 +239,22 @@ def _verbose(out: Path, report: dict[str, Any]) -> list[str]:
                     ", ".join(data["labels"]) or "-",
                 ]
             )
-        lines.extend(["", "By task (included pairs)", table(["Task", "Pairs", "Excluded", "control", "treatment", "delta", "labels"], rows)])
+        lines.extend(["", "By task (included pairs)", table(["Task", "Pairs", "Excluded", "control", "treatment", "delta", "labels"], rows, text=(6,))])
     if paired["excluded_pairs"]:
         rows = [[_clip(str(pair["task_id"]), 60), str(pair["rep"]), str(pair["control_triage"]), str(pair["treatment_triage"]), pair_reason_label(str(pair["reason"]))] for pair in paired["excluded_pairs"]]
-        lines.extend(["", "Excluded pairs", table(["Task", "Rep", "control", "treatment", "reason"], rows)])
+        lines.extend(["", "Excluded pairs", table(["Task", "Rep", "control", "treatment", "reason"], rows, text=(2, 3, 4))])
     if report["unexpected_rows"]:
         rows = [[_clip(str(row["task_id"]), 60), _clip(str(row["arm"]), 20), str(row["rep"]), _clip(", ".join(str(reason) for reason in row["reasons"]), 100)] for row in report["unexpected_rows"]]
-        lines.extend(["", "Rejected grade rows", table(["Task", "Arm", "Rep", "reasons"], rows)])
+        lines.extend(["", "Rejected grade rows", table(["Task", "Arm", "Rep", "reasons"], rows, text=(1, 3))])
     if report.get("trial_notes"):
         rows = [[_clip(str(row["task_id"]), 60), str(row["arm"]), str(row["rep"]), str(row["triage"]), _clip(", ".join(row["flags"]), 100)] for row in report["trial_notes"]]
-        lines.extend(["", "Trial notes", table(["Task", "Arm", "Rep", "class", "flags"], rows)])
+        lines.extend(["", "Trial notes", table(["Task", "Arm", "Rep", "class", "flags"], rows, text=(1, 3, 4))])
     if report.get("unclassified_model_errors"):
         rows = [
             [_clip(str(row["task_id"]), 60), str(row["arm"]), str(row["rep"]), str(row["status_code"]) if row["status_code"] is not None else NOT_AVAILABLE, _clip(str(row["error_type"] or NOT_AVAILABLE), 60), str(row["passed"])]
             for row in report["unclassified_model_errors"]
         ]
-        lines.extend(["", "Unclassified model errors (see gateway.log in each trial directory)", table(["Task", "Arm", "Rep", "status", "error type", "passed"], rows)])
+        lines.extend(["", "Unclassified model errors (see gateway.log in each trial directory)", table(["Task", "Arm", "Rep", "status", "error type", "passed"], rows, text=(1, 4, 5))])
         sensitivity = report.get("without_unclassified_model_errors")
         if sensitivity:
             lines.extend(["", f"Without those pairs  |  {sensitivity['paired']['pairs']} pairs included  |  {sensitivity['paired']['cost_pairs']} for cost", *_comparison_table(sensitivity)])
@@ -286,7 +282,7 @@ def render_summary(report: dict[str, Any], out: Path, spec: ExperimentSpec | Non
     lines += _cases(out, paired["discordant"]["control_only"], "Only control passed", limit)
     if verbose:
         lines += _verbose(out, report)
-    lines += _notes(report, mode, verbose)
+    lines += _notes(report, mode)
     lines += ["", fields([("Markdown", str(out / REPORT_MD_FILE)), ("JSON", str(out / REPORT_JSON_FILE))])]
     not_graded = sum(info.get("by_reason", {}).get("not_graded", 0) for info in (paired.get("excluded_trials_by_arm") or {}).values())
     if not_graded:

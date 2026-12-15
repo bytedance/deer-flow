@@ -70,12 +70,12 @@ def _clip(value: str) -> str:
 
 
 def _describe(issue: GradeIssue, verbose: bool) -> str:
-    details = [issue.task_id, issue.arm, f"rep {issue.rep}", issue.triage]
+    details = ["  ".join([issue.task_id, issue.arm, f"rep {issue.rep}", issue.triage])]
     if issue.failed_checks:
-        details.append("checks  " + ", ".join(check.id for check in issue.failed_checks))
+        details.append("failed checks: " + ", ".join(check.id for check in issue.failed_checks))
     if issue.flags:
-        details.append(", ".join(issue.flags))
-    lines = [plain("  " + "  ".join(details)), f"    {plain(issue.directory)}"]
+        details.append("flags: " + ", ".join(issue.flags))
+    lines = [plain("  " + "  |  ".join(details)), f"    {plain(issue.directory)}"]
     if verbose:
         lines.append(f"    Open  {_files(issue)}")
         for check in issue.failed_checks:

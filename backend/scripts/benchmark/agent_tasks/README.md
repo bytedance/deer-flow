@@ -325,7 +325,7 @@ far apart are the arms, and which pairs are worth a look.
   excluded pairs, with the main reasons for exclusion. Then up to three pairs
   that only treatment passed and three that only control passed, each with
   the two trial directories to open.
-- **Reading notes** are the report's own caveats, the first four of them, and,
+- **Reading notes** are the report's own caveats, every one of them, and,
   when the plan shows that every trial used the scripted model, a note that
   the run checks the pipeline only and its usage is an estimate. The model
   mode comes from the plan's spec and the staged tasks, as `plan` resolves it;
@@ -333,9 +333,9 @@ far apart are the arms, and which pairs are worth a look.
   nothing about the mode.
 
 `--verbose` adds the comparison per task, the pair outcomes as bars, every
-excluded pair with its reason, the rejected grade rows, the trial notes, every
-caveat, and, when there are unclassified model errors, their status codes and
-error types and the comparison without those pairs. No mode prints text from a
+excluded pair with its reason, the rejected grade rows, the trial notes, and,
+when there are unclassified model errors, their status codes and error types
+and the comparison without those pairs. No mode prints text from a
 trial: the summary holds names, ids, counts, flags, reasons the harness
 composed and paths. Open a trial's files for the rest.
 

@@ -72,6 +72,20 @@ def run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _refuse(message: str, command: str | None = None) -> int:
+    """End a command whose input is wrong before it reads or writes anything."""
+    from .presentation.formatting import next_command, plain
+
+    diagnostic(plain(f"error: {message}"))
+    if command:
+        diagnostic(next_command(command))
+    return 2
+
+
+def _not_a_run(out: Path) -> str:
+    return f"{out} is not a directory. Pass the output directory of a run (run EXPERIMENT --out DIR)."
+
+
 def _grade_file_id(path: Path) -> int:
     try:
         return path.lstat().st_ino
@@ -83,16 +97,17 @@ def grade(args: argparse.Namespace) -> int:
     from .presentation.formatting import plain
     from .presentation.progress import Progress
 
+    # Refuse before the first stage is shown: nothing has been read yet.
+    if not args.out.is_dir():
+        return _refuse(_not_a_run(args.out))
+    if args.tasks is not None and not args.tasks.is_dir():
+        return _refuse(f"--tasks {args.tasks} is not a directory. Pass a directory of tasks, or leave --tasks out to grade with the copies the plan staged.")
     path = args.out / GRADES_FILE
     before = None
     try:
         with Progress(enabled=not args.json, first="Reading experiment plan") as display:
             from .presentation.grade import render_grade, show_grade_progress
 
-            if not args.out.is_dir():
-                raise ValueError(plain(f"{args.out} is not a directory. Use the output of run EXPERIMENT --out NEW_DIR."))
-            if args.tasks is not None and not args.tasks.is_dir():
-                raise ValueError(plain(f"{args.tasks} is not a directory. Run grade {shlex.quote(str(args.out))} with a valid --tasks DIR or omit --tasks."))
             before = _grade_file_id(path)
             _, summary = core.grade_with_summary(args.out, tasks_dir=args.tasks, progress=None if args.json else lambda event: show_grade_progress(display, event))
     except KeyboardInterrupt:
@@ -111,26 +126,23 @@ def grade(args: argparse.Namespace) -> int:
     for stray in summary.stray_directories:
         diagnostic(plain(f"ignored {stray}: not a trial directory (trials/<task>/<arm>/<repetition>)"))
     if not summary.found:
-        raise ValueError(plain(f"No trials found in {args.out}. Use the output of run EXPERIMENT --out NEW_DIR."))
+        return _refuse(f"{args.out} holds no trial, so nothing was graded and grades.jsonl was not changed. Pass the output directory of a run (run EXPERIMENT --out DIR).")
     print(json.dumps(summary.data(), indent=2) if args.json else render_grade(summary, args.verbose))
     return 0
 
 
 def report(args: argparse.Namespace) -> int:
     from ..core.report import planned_setting
-    from .presentation.formatting import next_command
+    from .presentation.formatting import plain
     from .presentation.progress import Progress
     from .presentation.report import FIRST_STAGE, ReportView, render_summary
 
     out = args.out
     # Refuse before build_report can read anything, so a wrong path changes nothing.
     if not out.is_dir():
-        diagnostic(f"error: no output directory at {out}; pass the directory that run wrote and grade graded")
-        return 2
+        return _refuse(_not_a_run(out))
     if not (out / GRADES_FILE).is_file():
-        diagnostic(f"error: {out} has no {GRADES_FILE}; grade the trials first")
-        diagnostic(next_command(f"grade {shlex.quote(str(out))}"))
-        return 2
+        return _refuse(f"{out} has no {GRADES_FILE}. Grade the trials first.", f"grade {shlex.quote(str(out))}")
     machine = args.json or args.markdown
     view = None
     try:
@@ -153,7 +165,7 @@ def report(args: argparse.Namespace) -> int:
         diagnostic(view.interrupted())
         return 130
     except (OSError, RuntimeError) as error:
-        diagnostic(f"error: report failed: {error}")
+        diagnostic(plain(f"error: report failed: {error}"))
         return 1
     print(text)
     return 0

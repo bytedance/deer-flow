@@ -17,7 +17,6 @@ from typing import Any
 
 from .bundle import (
     EVENTS_FILE,
-    EXPERIMENT_FILE,
     GRADES_FILE,
     RUNS_FILE,
     STATE_FILE,
@@ -548,11 +547,7 @@ def grade_with_summary(
 ) -> tuple[list[GradeRecord], GradeSummary]:
     """Grade and summarize one snapshot. An empty listing leaves previous results intact by default."""
     emit(progress, "grade_reading")
-    try:
-        experiment = read_experiment(out)
-    except ValueError as exc:
-        # Validation errors can quote the input, including credentials from a malformed plan.
-        raise ValueError(f"{out / EXPERIMENT_FILE} is not an experiment record this version can read. Plan and run the experiment again.") from exc
+    experiment = read_experiment(out)
     name = experiment.name if experiment else ""
     trials, strays = discover_trials(out)
     total = len(trials)

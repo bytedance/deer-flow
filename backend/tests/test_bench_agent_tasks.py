@@ -890,3 +890,9 @@ def test_a_summary_table_keeps_labels_left_and_figures_right():
         # A label from a config or a path stays on its line.
         "  a?b             1       0",
     ]
+    # A column of words reads from the left, like the labels.
+    assert table(["Task", "Rep", "reason"], [["a", "10", "blocked"], ["bcd", "2", "no trial"]], text=(2,)).splitlines() == [
+        "  Task  Rep  reason",
+        "  a      10  blocked",
+        "  bcd     2  no trial",
+    ]

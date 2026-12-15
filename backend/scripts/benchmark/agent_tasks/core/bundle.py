@@ -54,7 +54,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from .spec import Budget, TaskSpec, load_task, task_grader_digest, task_input_digest
 
@@ -688,4 +688,18 @@ def read_experiment(out: Path) -> ExperimentRecord | None:
     try:
         return ExperimentRecord.model_validate(read_json(path))
     except (ValueError, OSError) as error:
-        raise ValueError(f"{path} is not an experiment record this version can read; plan and run the experiment again: {error}") from error
+        raise ValueError(f"{path} is not an experiment record this version can read ({_unreadable(error)}). Plan and run the experiment again.") from error
+
+
+def _unreadable(error: Exception) -> str:
+    """Where a record is wrong, never what was there.
+
+    A validation error quotes the rejected input, and a file that is not the
+    plan can hold anything, a credential included. A command prints this text.
+    """
+    if isinstance(error, ValidationError):
+        found = [f"{'.'.join(str(part) for part in item['loc']) or 'record'}: {item['type']}" for item in error.errors(include_url=False, include_context=False, include_input=False)]
+        return ", ".join(found[:5]) + (f" and {len(found) - 5} more" if len(found) > 5 else "")
+    if isinstance(error, json.JSONDecodeError):
+        return f"not JSON at line {error.lineno}"
+    return type(error).__name__
