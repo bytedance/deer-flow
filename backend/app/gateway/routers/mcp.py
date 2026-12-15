@@ -1000,7 +1000,12 @@ def _merge_preserving_secrets(
             effective.update(merged_extra)
             if "users" in set_fields:
                 effective["users"] = merged_users
-            merged_user_auth = McpUserScopedAuthConfigResponse(**effective)
+            try:
+                merged_user_auth = McpUserScopedAuthConfigResponse(**effective)
+            except ValidationError as exc:
+                _raise_invalid_mcp_configuration(
+                    f"user_auth: {_validation_error_summary(exc)}",
+                )
         else:
             # Targeted PUT is a complete replacement. Start from the incoming
             # block so omitted ordinary sub-fields reset and omitted extras or
