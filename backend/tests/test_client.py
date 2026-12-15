@@ -2701,6 +2701,7 @@ class TestThreadQueries:
         client.set_goal("t1", "review")
 
         checkpoints = client.get_thread("t1")["checkpoints"]
+        assert len({cp["ts"] for cp in checkpoints}) == 1
         objectives = [(cp["values"].get("goal") or {}).get("objective") for cp in checkpoints]
         assert objectives == [None, "outline", None, "review"]
         assert [cp["parent_checkpoint_id"] for cp in checkpoints[1:]] == [cp["checkpoint_id"] for cp in checkpoints[:-1]]
