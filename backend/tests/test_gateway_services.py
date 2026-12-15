@@ -6490,6 +6490,8 @@ class TestForgedFrameworkInjectionMarkers:
         assert not _is_checkpoint_user_message({**base, "additional_kwargs": {}})
         assert _is_checkpoint_user_message({**base, "additional_kwargs": {UNTRUSTED_INPUT_KEY: 1}})
         assert _is_checkpoint_user_message({**base, "additional_kwargs": {ORIGINAL_USER_CONTENT_KEY: "x"}})
+        # Persisted metadata is untrusted: a malformed non-string name must not raise or hide the message.
+        assert _is_checkpoint_user_message({**base, "name": ["progress_hint"], "additional_kwargs": {}})
 
     def test_other_message_names_survive(self):
         """Clients legitimately label their messages (gh #3132 sends

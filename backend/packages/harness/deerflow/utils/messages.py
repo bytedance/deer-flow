@@ -302,7 +302,7 @@ def is_synthetic_hint_metadata(additional_kwargs: Mapping[str, Any] | None, name
     framework hint. Truthiness matches the other untrusted-input readers so a
     persisted truthy mark cannot disagree with the guardrail.
     """
-    if name not in SYNTHETIC_HINT_MESSAGE_NAMES:
+    if not isinstance(name, str) or name not in SYNTHETIC_HINT_MESSAGE_NAMES:
         return False
     if isinstance(additional_kwargs, Mapping):
         if additional_kwargs.get(UNTRUSTED_INPUT_KEY):
