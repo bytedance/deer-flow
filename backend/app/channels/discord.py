@@ -715,14 +715,18 @@ class DiscordChannel(Channel):
         return task
 
     def _is_bot_thread(self, thread_obj) -> bool:
-        """Return whether ``thread_obj`` is a conversation thread this bot created.
+        """Return whether ``thread_obj`` is a conversation thread of this bot.
 
-        ``_active_threads`` keeps only the newest thread of each channel, so a
-        second mention replaces the mapping. Discord records the bot as the
-        owner of every thread it starts, which keeps the earlier threads
-        recognizable across replacements and restarts. A thread a person started
-        is not owned by the bot and still needs a mention under ``mention_only``.
+        That is the channel's currently mapped thread, whoever owns it, or a
+        thread this bot created. ``_active_threads`` keeps only the newest
+        thread of each channel, so a second mention replaces the mapping.
+        Discord records the bot as the owner of every thread it starts, which
+        keeps the earlier threads recognizable across replacements and
+        restarts. A thread a person started is not owned by the bot and still
+        needs a mention under ``mention_only``.
         """
+        # Keep this check even though the bot owns every thread it maps: a store
+        # written under a previous bot token maps threads another account owns.
         if str(thread_obj.id) in self._active_thread_ids:
             return True
         user = self._client.user if self._client else None
@@ -846,8 +850,9 @@ class DiscordChannel(Channel):
                 chat_id = str(thread_obj.parent_id or thread_obj.id)
                 typing_target = thread_obj
 
-                # A thread this bot created stays a conversation of its parent
-                # channel, even after a later mention opened a newer thread there.
+                # The mapped thread, and any thread this bot created, stays a
+                # conversation of its parent channel, even after a later mention
+                # opened a newer thread there.
                 if self._is_bot_thread(thread_obj):
                     inbound = self._make_inbound(
                         chat_id=chat_id,
