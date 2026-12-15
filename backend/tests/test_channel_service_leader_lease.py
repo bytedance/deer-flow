@@ -623,26 +623,30 @@ async def test_stop_drains_preempted_lease_action_before_returning(engine, tmp_p
         nonlocal action2_ran
         action2_ran = True
 
-    a._schedule_lease_action("telegram", action1, preempt=False)
-    action1_task = a._lease_actions["telegram"]
-    await asyncio.wait_for(action1_entered.wait(), timeout=2)
-
-    # Preempting overwrites _lease_actions["telegram"] while action1 is still unwinding.
-    a._schedule_lease_action("telegram", action2, preempt=True)
-    action2_task = a._lease_actions["telegram"]
-    await asyncio.wait_for(action1_cancelled.wait(), timeout=2)
-
-    stop_task = asyncio.create_task(a.stop())
-    for _ in range(5):
-        await asyncio.sleep(0)
-
+    stop_task: asyncio.Task | None = None
     try:
+        a._schedule_lease_action("telegram", action1, preempt=False)
+        action1_task = a._lease_actions["telegram"]
+        await asyncio.wait_for(action1_entered.wait(), timeout=2)
+
+        # Preempting overwrites _lease_actions["telegram"] while action1 is still unwinding.
+        a._schedule_lease_action("telegram", action2, preempt=True)
+        action2_task = a._lease_actions["telegram"]
+        await asyncio.wait_for(action1_cancelled.wait(), timeout=2)
+
+        stop_task = asyncio.create_task(a.stop())
+        for _ in range(5):
+            await asyncio.sleep(0)
+
         assert not stop_task.done(), "ChannelService.stop() returned while a preempted lease action was still unwinding"
         assert not action1_task.done()
         assert action1_cancel_count == 1
     finally:
         release_action1.set()
-        await asyncio.wait_for(stop_task, timeout=2)
+        if stop_task is not None:
+            await asyncio.wait_for(stop_task, timeout=2)
+        else:
+            await a.stop()
 
     assert action1_task.done()
     assert action2_task.done()
@@ -670,6 +674,7 @@ async def test_stop_during_late_claim_transport_releases_leader_lease_for_peer(e
 
     a = _service(engine, "A", tmp_path, repo=repo_a, channels={"telegram": {"enabled": False}})
     b = _service(engine, "B", tmp_path, channels={"telegram": {"enabled": True, "bot_token": "b-1"}})
+    start_call: asyncio.Task | None = None
     await a.start()
     try:
         a._config["telegram"] = {"enabled": True, "bot_token": "a-1"}
@@ -694,11 +699,14 @@ async def test_stop_during_late_claim_transport_releases_leader_lease_for_peer(e
         assert (await _lease(engine, "telegram")).owner_id == "B"
     finally:
         release_acquire.set()
+        if start_call is not None and not start_call.done():
+            await asyncio.wait_for(start_call, timeout=2)
+        await a.stop()
         await b.stop()
 
 
 @pytest.mark.parametrize("stop_fails", [False, True], ids=["discard-succeeds", "discard-times-out"])
-async def test_stop_during_late_channel_start_releases_lease_only_when_discarded(engine, tmp_path, stop_fails):
+async def test_stop_during_late_channel_start_releases_lease_only_when_discarded(engine, tmp_path, monkeypatch, stop_fails):
     a = _service(engine, "A", tmp_path, channels={"telegram": {"enabled": False}})
     await a.start()
 
@@ -711,10 +719,8 @@ async def test_stop_during_late_channel_start_releases_lease_only_when_discarded
             await gate.wait()
             await super().start()
 
-    from deerflow import reflection
-
-    orig_resolve = reflection.resolve_class
-    reflection.resolve_class = lambda *_args, **_kwargs: GatedTransport
+    monkeypatch.setattr(reflection, "resolve_class", lambda *_args, **_kwargs: GatedTransport)
+    ensure_task: asyncio.Task | None = None
     try:
         a._config["telegram"] = {"enabled": True, "bot_token": "a-1"}
         ensure_task = asyncio.create_task(a.ensure_channel_ready("telegram"))
@@ -743,7 +749,9 @@ async def test_stop_during_late_channel_start_releases_lease_only_when_discarded
             assert row.lease_expires_at == 0.0
     finally:
         FakeTransport.stop_error = None
-        reflection.resolve_class = orig_resolve
+        gate.set()
+        if ensure_task is not None and not ensure_task.done():
+            await asyncio.wait_for(ensure_task, timeout=2)
         await a.stop()
 
 

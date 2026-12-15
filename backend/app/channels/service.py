@@ -643,7 +643,7 @@ class ChannelService:
                 logger.info("Channel %s is connected by Gateway instance %s, which applies the saved configuration on its next leader lease round", name, leader)
                 return True
             return False
-        if generation != self._shutdown_generation or self._stopping or not self._running:
+        if generation != self._shutdown_generation or self._stopping:
             await self._release_stopped_lease(name)
             return False
 
