@@ -601,6 +601,15 @@ class RunManager:
                 delay = min(policy.max_delay, delay * policy.backoff_factor if delay else policy.initial_delay)
                 attempt += 1
 
+    def _warn_recovery_type_error(self, method: str, run_id: str) -> None:
+        logger.warning(
+            "TypeError calling %s.%s for run %s with the 'recovery' keyword. Check that any wrapper forwards it to a store that supports it.",
+            type(self._store).__name__,
+            method,
+            run_id,
+            exc_info=True,
+        )
+
     async def _persist_snapshot_to_store(
         self,
         run_id: str,
@@ -630,8 +639,11 @@ class RunManager:
             if on_persisted is not None:
                 on_persisted(admitted)
             return True
-        except Exception:
-            logger.warning("Failed to persist run %s to store", run_id, exc_info=True)
+        except Exception as exc:
+            if isinstance(exc, TypeError) and "recovery" in payload:
+                self._warn_recovery_type_error("put", run_id)
+            else:
+                logger.warning("Failed to persist run %s to store", run_id, exc_info=True)
             return False
 
     async def _persist_snapshot_with_reconciliation(
@@ -1096,8 +1108,11 @@ class RunManager:
                     return
             if record is not None and kwargs.get("status") in (None, record.status.value):
                 record.terminal_status_persisted = True
-        except Exception:
-            logger.warning("Failed to persist run completion for %s", run_id, exc_info=True)
+        except Exception as exc:
+            if isinstance(exc, TypeError) and "recovery" in kwargs:
+                self._warn_recovery_type_error("update_run_completion", run_id)
+            else:
+                logger.warning("Failed to persist run completion for %s", run_id, exc_info=True)
 
     async def update_run_progress(self, run_id: str, **kwargs) -> None:
         """Persist a running token/message snapshot without changing status."""

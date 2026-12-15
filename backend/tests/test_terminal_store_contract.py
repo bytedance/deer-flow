@@ -1,5 +1,6 @@
 """Execute the terminal/lease contract against memory and real SQL backends."""
 
+import inspect
 import os
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -14,6 +15,7 @@ from support.postgres import asyncpg_test_url
 from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import CompletedRunSnapshotRow, RunChangeClockRow, RunRow
 from deerflow.runtime import RunManager, RunStatus
+from deerflow.runtime.runs.store.base import RunStore
 from deerflow.runtime.runs.store.memory import MemoryRunStore
 
 
@@ -248,6 +250,34 @@ async def test_recovery_respects_instance_completion_signature(store, monkeypatc
     monkeypatch.setattr(store, "update_run_completion", legacy_completion)
     await manager.update_run_completion(record.run_id, status="success", total_tokens=17)
     assert (await store.get(record.run_id))["total_tokens"] == 17
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("method", ["put", "update_run_completion"])
+async def test_recovery_warns_when_wrapper_rejects_keyword(method, monkeypatch, caplog):
+    store = MemoryRunStore()
+    manager = RunManager(store=store)
+    record = await manager.create_or_reject("thread")
+    await manager.set_status(record.run_id, RunStatus.success)
+    await store.delete(record.run_id)
+    original = getattr(store, method)
+    legacy = inspect.signature(getattr(RunStore, method))
+    attempts = []
+
+    async def wrapper(run_id, **kwargs):
+        attempts.append("recovery" in kwargs)
+        # The wrapper accepts arbitrary keywords, but its delegate only accepts the base contract.
+        legacy.bind(store, run_id, **kwargs)
+        return await original(run_id, **kwargs)
+
+    monkeypatch.setattr(store, method, wrapper)
+    await manager.update_run_completion(record.run_id, status="success", total_tokens=17)
+
+    assert attempts == ([True] if method == "put" else [False, True])
+    (warning,) = [entry for entry in caplog.records if entry.name == "deerflow.runtime.runs.manager" and entry.levelname == "WARNING"]
+    assert warning.exc_info and warning.exc_info[0] is TypeError
+    assert f"MemoryRunStore.{method}" in warning.message
+    assert "recovery" in warning.message and record.run_id in warning.message
 
 
 @pytest.mark.anyio
