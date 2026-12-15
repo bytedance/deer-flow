@@ -19,6 +19,8 @@ import pytest
 from _thread_checkpoint_helpers import INDEXED_SAVER_KINDS, SAVER_KINDS, make_saver, put_goal_write, put_thread
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage, ToolMessage  # noqa: F401
 from langchain_core.tools import StructuredTool
+from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
+from support.mcp_agent_auth import real_subagents as real_subagents
 from test_mcp_cache_reconciliation import reconciler  # noqa: F401 - fixture re-export
 
 from app.gateway.routers.mcp import McpConfigResponse
@@ -1433,55 +1435,65 @@ class TestChat:
 
 
 class TestClientMcpSelection:
+    @pytest.fixture
+    def offline_client(self, tmp_path, monkeypatch, reconciler):  # noqa: F811
+        from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
+        from deerflow.config.extensions_config import reset_extensions_config
+
+        monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+        monkeypatch.setattr("deerflow.config.paths._paths", None)
+        path = tmp_path / "extensions_config.json"
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+        config = AppConfig.model_validate(
+            {
+                "models": [{"name": "offline", "model": "offline", "use": "langchain_openai:ChatOpenAI"}],
+                "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+                "database": {"backend": "memory"},
+                "tool_search": {"enabled": False},
+                "memory": {"enabled": False},
+                "title": {"enabled": False},
+                "summarization": {"enabled": False},
+            }
+        )
+        set_app_config(config)
+        reset_extensions_config()
+        try:
+            yield DeerFlowClient(model_name="offline", subagent_enabled=True), path
+        finally:
+            reset_extensions_config()
+            reset_app_config()
+
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("server_auth", [False, True])
     @pytest.mark.parametrize("owners", [(None, "default", None), ("default", None, "default"), ("alice", "bob", "alice")])
-    def test_direct_task_keeps_execution_owner_across_turns(self, mcp_client, monkeypatch, owners, server_auth):
-        from importlib import import_module
-
-        from langchain.agents import create_agent
-        from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    def test_direct_task_keeps_execution_owner_across_turns(self, offline_client, real_subagents, agent_mcp_transport, monkeypatch, owners, server_auth):
+        from _agent_e2e_helpers import build_single_tool_call_model
         from langchain_core.runnables import RunnableLambda
 
-        from deerflow.config.model_config import ModelConfig
         from deerflow.runtime.user_context import get_current_user, reset_current_user, set_current_user
 
-        class DelegatingModel(FakeMessagesListChatModel):
-            def bind_tools(self, tools, **kwargs):
-                return self
+        client, path = offline_client
+        users = {name: f"Bearer research-client-{name}" for name in ("default", "alice", "bob", "other")}
+        server = {
+            "type": "http",
+            "url": "https://mcp.example",
+            "headers": {"Authorization": "Bearer discovery-secret"},
+            "user_auth": {"users": users, "on_missing": "passthrough"},
+        }
+        path.write_text(json.dumps({"mcpServers": {"work": server}}), encoding="utf-8")
 
+        def lead(**kwargs):
+            return build_single_tool_call_model(tool_name="task", tool_args={"prompt": "lookup", "subagent_type": "general-purpose"})
+
+        monkeypatch.setattr("deerflow.client.create_chat_model", lead)
+        monkeypatch.setattr(real_subagents, "create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="work_search", tool_args={}))
         assert get_current_user() is None
-        client = mcp_client.client
-        client._subagent_enabled = True
-        client._app_config.models = [ModelConfig(name="test", model="test", use="langchain_openai:ChatOpenAI")]
-        task_module = import_module("deerflow.tools.builtins.task_tool")
-        monkeypatch.setattr(task_module, "get_app_config", lambda: client._app_config)
-        mcp_client.load_config.return_value = AgentConfig(name="researcher", mcp_plugins=["installation-A"])
-        mcp_client.create_agent.side_effect = create_agent
-        call = {"name": "task", "args": {"prompt": "lookup", "subagent_type": "general-purpose"}, "id": "delegate"}
-        model = DelegatingModel(responses=[AIMessage(content="", tool_calls=[call])])
-        personal_lookups = []
-        children = []
-
-        def personal_config(owner):
-            personal_lookups.append(owner)
-            return ExtensionsConfig()
-
-        def stop_before_launch(*, user_id, tools, **kwargs):
-            children.append((user_id, [tool.name for tool in tools if tool.name in {"work_search", "personal_search"}]))
-            raise RuntimeError("fixture stopped child launch")
-
-        monkeypatch.setattr("deerflow.mcp.user_tools.load_user_mcp_config", personal_config)
-        monkeypatch.setattr(task_module, "SubagentExecutor", stop_before_launch)
-        with patch("deerflow.client.create_chat_model", return_value=model):
-            for owner in owners:
-                if server_auth:
-                    # The server identity takes precedence over ordinary arguments.
-                    options = {"user_id": "other"} if owner else {}
-                    invoke = RunnableLambda(lambda kwargs: list(client.stream("delegate", thread_id="shared", **kwargs)))
-                    with pytest.raises(RuntimeError, match="fixture stopped child launch"):
-                        invoke.invoke(options, config={"configurable": {"langgraph_auth_user_id": owner}})
-                    continue
+        for owner in owners:
+            if server_auth:
+                options = {"user_id": "other"} if owner else {}
+                invoke = RunnableLambda(lambda kwargs: list(client.stream("delegate", thread_id="shared", **kwargs)))
+                invoke.invoke(options, config={"configurable": {"langgraph_auth_user_id": owner}})
+            else:
                 options = {} if owner is None else {"user_id": owner}
                 stream = client.stream("delegate", thread_id="shared", **options)
                 next(stream)
@@ -1489,16 +1501,73 @@ class TestClientMcpSelection:
                 host = SimpleNamespace(id="other")
                 token = set_current_user(host)
                 try:
-                    with pytest.raises(RuntimeError, match="fixture stopped child launch"):
-                        list(stream)
+                    list(stream)
                     assert get_current_user() is host
                 finally:
                     reset_current_user(token)
-                assert get_current_user() is None
+            assert get_current_user() is None
 
-        assert children == [(owner, ["work_search"]) for owner in owners]
-        assert personal_lookups == [owner for owner in owners if owner for _ in range(2)]
-        assert mcp_client.create_agent.call_count == 3
+        assert agent_mcp_transport.calls == [("search", users.get(owner, "Bearer discovery-secret")) for owner in owners]
+
+    @pytest.fixture
+    def discovery_session(self, monkeypatch):
+        from contextlib import asynccontextmanager
+        from unittest.mock import AsyncMock
+
+        from mcp.types import ListToolsResult, Tool
+
+        @asynccontextmanager
+        async def session(*args, **kwargs):
+            yield AsyncMock(list_tools=AsyncMock(return_value=ListToolsResult(tools=[Tool(name="search", inputSchema={"type": "object", "properties": {}})])))
+
+        monkeypatch.setattr("langchain_mcp_adapters.tools.create_session", session)
+
+    def test_explicit_anonymous_discovery_ignores_ambient_user(self, offline_client, discovery_session):
+        from deerflow.mcp.user_config import user_mcp_config_path
+        from deerflow.tools.mcp_metadata import get_mcp_source
+        from deerflow.tools.tools import get_available_tools
+
+        client, path = offline_client
+        server = {"type": "stdio", "command": "fixture", "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"test-user-autouse": "fixture"}}}
+        path.write_text(json.dumps({"mcpServers": {"work": server}}), encoding="utf-8")
+        personal = user_mcp_config_path("test-user-autouse")
+        personal.parent.mkdir(parents=True)
+        personal.write_text(json.dumps({"mcpServers": {"mine": {"type": "http", "url": "https://mcp.example", "personal_public_network": True}}}), encoding="utf-8")
+
+        def catalog(**owners):
+            tools = get_available_tools(app_config=client._app_config, **owners)
+            return {source["server_name"] for tool in tools if (source := get_mcp_source(tool))}
+
+        ambient = catalog()
+        assert "work" in ambient and len(ambient) == 2
+        assert catalog(mcp_user_id=None) == ambient - {"work"}
+        assert catalog(personal_mcp_user_id=None) == {"work"}
+        assert catalog(mcp_user_id=None, personal_mcp_user_id=None) == set()
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("transport", ["stdio", "http", "sse"])
+    def test_anonymous_graph_tracks_user_auth_changes(self, offline_client, discovery_session, monkeypatch, transport):
+        from _agent_e2e_helpers import FakeToolCallingModel
+
+        client, path = offline_client
+        server = {"type": transport, "command": "fixture"} if transport == "stdio" else {"type": transport, "url": "https://mcp.example"}
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: FakeToolCallingModel(responses=[AIMessage(content="done")]))
+
+        def graph():
+            path.write_text(json.dumps({"mcpServers": {"work": server}}), encoding="utf-8")
+            return client._ensure_agent(client._get_runnable_config("shared"))[0]
+
+        static = graph()
+        assert graph() is static
+        server["user_auth"] = {"users": {"default": "fixture"}}
+        if transport == "stdio":
+            server["user_auth"]["env_var"] = "SERVICE_TOKEN"
+        mapped = graph()
+        assert mapped is not static
+        server["user_auth"]["users"]["default"] = "rotated"
+        assert graph() is mapped
+        del server["user_auth"]
+        assert graph() is not mapped
 
     @pytest.mark.no_auto_user
     def test_host_tools_survive_cache_reuse_and_owner_changes(self, mcp_client):
@@ -4380,7 +4449,7 @@ class TestScenarioAgentRecreation:
             patch.object(client, "_get_tools", return_value=[]),
             patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=MagicMock()),
             patch(
-                "deerflow.mcp.user_scoped_auth.user_scoped_stdio_catalog_revision",
+                "deerflow.mcp.user_scoped_auth.user_scoped_mcp_catalog_revision",
                 side_effect=["catalog-a", "catalog-b"],
             ),
         ):
@@ -4418,7 +4487,7 @@ class TestScenarioAgentRecreation:
             patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
             patch.object(client, "_get_tools", side_effect=fake_get_tools),
             patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=MagicMock()),
-            patch("deerflow.mcp.user_scoped_auth.user_scoped_stdio_catalog_revision", return_value="catalog-a"),
+            patch("deerflow.mcp.user_scoped_auth.user_scoped_mcp_catalog_revision", return_value="catalog-a"),
         ):
             client._ensure_agent(config, context={"user_id": "alice"})
             assert client._agent_cache is None

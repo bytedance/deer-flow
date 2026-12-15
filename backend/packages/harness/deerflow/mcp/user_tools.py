@@ -11,7 +11,7 @@ from langchain_core.tools import ToolException
 
 from deerflow.mcp.personal_access import require_personal_mcp_access
 from deerflow.mcp.user_config import PersonalMcpConfigSnapshot, load_user_mcp_config, load_user_mcp_config_if_changed
-from deerflow.runtime.user_context import resolve_runtime_owner
+from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_runtime_owner
 from deerflow.tools.mcp_metadata import get_mcp_source
 from deerflow.tools.sync import make_sync_tool_wrapper
 
@@ -63,13 +63,13 @@ async def _load(owner: str, config):
     return [_guard(tool, owner, source["server_name"]) for tool in tools if (source := get_mcp_source(tool))]
 
 
-def get_user_mcp_tools(owner: str | None = None):
+def get_user_mcp_tools(owner: str | None | _AutoSentinel = AUTO):
     """Discover from one literal snapshot, with an ownership check on every call.
 
     Deliberately keep personal discovery out of the deployment's singleton
     cache. Stdio session reuse remains owner/thread/revision-scoped.
     """
-    if owner is None:
+    if isinstance(owner, _AutoSentinel):
         owner = resolve_runtime_owner(None)
     if not owner:
         from deerflow.config.extensions_config import ExtensionsConfig

@@ -19,7 +19,9 @@ from deerflow.runtime.user_context import (
     get_effective_user_id,
     require_current_user,
     reset_current_user,
+    resolve_config_owner,
     resolve_config_user_id,
+    resolve_runtime_owner,
     resolve_runtime_user_id,
     set_current_user,
 )
@@ -306,6 +308,14 @@ def test_runtime_user_id_falls_back_to_langgraph_auth_user_identity(monkeypatch)
     )
 
     assert resolve_runtime_user_id(None) == "identity-user"
+
+
+def test_explicit_anonymous_context_does_not_recover_the_ambient_caller():
+    assert resolve_config_owner({"context": {}}) == resolve_runtime_owner(Runtime(context={})) == "test-user-autouse"
+    context = {"user_id": None}
+    assert resolve_config_owner({"context": context}) is None
+    assert resolve_runtime_owner(Runtime(context=context)) is None
+    assert resolve_config_owner({"context": context, "configurable": {"langgraph_auth_user_id": "server"}}) == "server"
 
 
 @pytest.mark.no_auto_user

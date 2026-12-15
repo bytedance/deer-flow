@@ -190,7 +190,15 @@ def resolve_config_user_id(config: object | None) -> str:
 
 def resolve_config_owner(config: object | None) -> str | None:
     """Match tool execution, which never takes a caller from legacy storage config."""
-    return _config_run_user(config) or _current_owner()
+    context = config.get("context") if isinstance(config, Mapping) else None
+    return _user_id_from_langgraph_config(config) or _context_owner(context)
+
+
+def _context_owner(context: object | None) -> str | None:
+    # A caller captured as anonymous must stay anonymous on a reused worker.
+    if isinstance(context, Mapping) and "user_id" in context:
+        return _context_user_id(context)
+    return _current_owner()
 
 
 def _current_owner() -> str | None:
@@ -218,7 +226,7 @@ def resolve_runtime_owner(runtime: object | None) -> str | None:
          the only source that survives boundaries where the contextvar may have
          been lost (background tasks scheduled outside the request task,
          worker pools that don't copy_context, future cross-process drivers).
-      4. The ``_current_user`` ContextVar — set by the auth middleware at
+      4. Only if the context omits ``user_id``, the ``_current_user`` ContextVar — set by the auth middleware at
          request entry. Reliable for in-task work; copied by ``asyncio``
          child tasks and by ``ContextThreadPoolExecutor``.
 
@@ -234,7 +242,7 @@ def resolve_runtime_owner(runtime: object | None) -> str | None:
 
 def resolve_context_owner(context: object | None) -> str | None:
     """Capture the caller before a nested SDK graph replaces the active runnable config."""
-    return _user_id_from_langgraph_auth() or _context_user_id(context) or _current_owner()
+    return _user_id_from_langgraph_auth() or _context_owner(context)
 
 
 def _user_id_from_langgraph_auth() -> str | None:

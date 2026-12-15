@@ -13,6 +13,7 @@ from deerflow.config.tool_config import ToolConfig
 from deerflow.constants import CONVERSATION_TOOL_USE
 from deerflow.mcp.tasks.runtime import is_mcp_task_runtime_available
 from deerflow.reflection import resolve_variable
+from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_runtime_owner
 from deerflow.sandbox.security import is_host_bash_allowed
 from deerflow.scheduler.runtime import SchedulerRunCapability, is_scheduler_capability, scheduler_tools_enabled
 from deerflow.subagents.batch_runtime import is_subagent_batch_runtime_available
@@ -175,8 +176,8 @@ def get_available_tools(
     extensions=None,
     chat_model: BaseChatModel | None = None,
     mcp_browser_user: str | None = None,
-    mcp_user_id: str | None = None,
-    personal_mcp_user_id: str | None = None,
+    mcp_user_id: str | None | _AutoSentinel = AUTO,
+    personal_mcp_user_id: str | None | _AutoSentinel = AUTO,
     mcp_discovery_status: dict[str, bool] | None = None,
     include_computer_tools: bool = False,
 ) -> list[BaseTool]:
@@ -204,8 +205,8 @@ def get_available_tools(
             management or own-schedule stopping. Omitted for embedded,
             bootstrap and subagent assembly.
         mcp_user_id: Owner for deployment stdio mappings, including stored Batch owners.
-        personal_mcp_user_id: Caller for personal discovery. Keep the ambient
-            lookup for hosts that only supplied a deployment mapping owner.
+        personal_mcp_user_id: Caller for personal discovery. Each omitted owner
+            uses the current request independently. Explicit None is anonymous.
         include_computer_tools: Assemble computer_* tools. Only the interactive
             lead assembly passes true; embedded, bootstrap, subagent and
             approval-escape callers keep the default.
@@ -301,9 +302,8 @@ def get_available_tools(
         try:
             from deerflow.config.extensions_config import ExtensionsConfig
             from deerflow.mcp.cache import get_cached_mcp_tools, refresh_mcp_cache_if_active
-            from deerflow.runtime.user_context import resolve_runtime_owner
 
-            owner = mcp_user_id if mcp_user_id is not None else resolve_runtime_owner(None)
+            owner = resolve_runtime_owner(None) if isinstance(mcp_user_id, _AutoSentinel) else mcp_user_id
 
             try:
                 extensions_config = ExtensionsConfig.from_file()

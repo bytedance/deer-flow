@@ -57,8 +57,8 @@ def _credential_generation(server_name: str, user_id: str, env_var: str, credent
     return hmac.new(_CREDENTIAL_SCOPE_KEY, material, "sha256").hexdigest()
 
 
-def user_scoped_stdio_catalog_revision(user_id: str, mcp_plugins: list[str] | None = None) -> str | None:
-    """Return a secret-safe revision for the selected user's stdio catalog."""
+def user_scoped_mcp_catalog_revision(user_id: str | None, mcp_plugins: list[str] | None = None) -> str | None:
+    """Track the selected servers and only the caller's credential, including anonymous graphs."""
     if mcp_plugins == []:
         return None
     try:
@@ -71,10 +71,11 @@ def user_scoped_stdio_catalog_revision(user_id: str, mcp_plugins: list[str] | No
             servers = {name: server for name, server in servers.items() if name in selected}
         entries = []
         for name, server in servers.items():
-            if not server.uses_user_scoped_stdio_auth:
-                continue
-            snapshot = server.model_dump(mode="json")
-            snapshot["user_auth"]["users"] = {user_id: server.user_auth.users.get(user_id, "")}
+            # Static tools and HTTP/SSE interceptors also capture configuration.
+            # A later switch to per-user auth must invalidate those graphs.
+            snapshot = server.model_dump(mode="json", exclude={"user_auth": {"users"}})
+            if user_id and server.user_auth and server.user_auth.enabled:
+                snapshot["user_auth"]["users"] = {user_id: server.user_auth.users.get(user_id, "")}
             entries.append((name, snapshot))
     except Exception:
         return None

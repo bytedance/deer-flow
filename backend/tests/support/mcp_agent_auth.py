@@ -1,7 +1,10 @@
 """Offline OAuth/MCP endpoints and isolated operator policy for auth tests."""
 
+import importlib.util
 import json
+import sys
 from collections import OrderedDict
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -12,6 +15,23 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 
 from deerflow.config.agents_config import AgentConfig
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
+
+
+@pytest.fixture
+def real_subagents(monkeypatch):
+    # conftest stubs this module to break collection-time import cycles.
+    # Restore production execution, including its persistent loop and registry.
+    path = Path(__file__).parents[2] / "packages/harness/deerflow/subagents/executor.py"
+    spec = importlib.util.spec_from_file_location("_mcp_auth_executor", path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    for name in ("deerflow.tools.builtins.task_tool", "deerflow.subagents.batch_service"):
+        target = importlib.import_module(name)
+        for attribute in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "force_cleanup_background_task", "get_background_task_result", "request_cancel_background_task", "run_on_isolated_subagent_loop"):
+            monkeypatch.setattr(target, attribute, getattr(module, attribute))
+    yield module
+    module._shutdown_isolated_subagent_loop()
 
 
 class AgentAuthModel(BaseChatModel):

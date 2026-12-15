@@ -102,7 +102,13 @@ discovery. Ordinary HTTP/SSE calls with `user_auth` follow the existing
 `on_missing` policy for anonymous callers. They deny the call by default or
 forward static headers when the operator selects `passthrough`. An explicit
 `user_id="default"` selects that user's mapping as usual. Static servers still
-work without a caller.
+work without a caller. The embedded client checks the selected servers again
+on each turn, including anonymous turns, so enabling per-user authentication
+invalidates a graph built with static tools.
+
+An omitted caller can inherit the current request identity. An explicit
+`user_id=None` in run context keeps the turn anonymous even on a reused
+worker. Authenticated Agent Server identity still takes precedence.
 
 For standalone graphs, pass the caller in the run context. The legacy
 `configurable.user_id` field alone selects storage during graph assembly
