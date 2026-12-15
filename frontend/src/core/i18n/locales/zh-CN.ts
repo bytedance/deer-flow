@@ -668,9 +668,18 @@ export const zhCN: Translations = {
   // Input Box
   inputBox: {
     mentionPicker: "添加引用",
-    mentionSearch: "搜索技能、项目文件、对话和插件",
+    mentionSearch: "搜索技能、后台智能体、项目文件、对话和插件",
     mentionSkills: "技能",
     mentionFiles: "项目文件",
+    mentionWorkers: "后台智能体",
+    mentionWorkersLimit: "最多选择 8 个后台智能体引用。",
+    referencedWorkers: "引用的后台智能体",
+    reselectEditedWorkers: "请重新选择剩余提及对应的后台智能体。",
+    removeEditedWorker: (name) => `移除对 ${name} 的引用`,
+    addEditedWorker: (name) => `引用 ${name}`,
+    addEditedWorkerAt: (name, occurrence) =>
+      `在第 ${occurrence} 处提及中引用 ${name}`,
+    keepWorkerMentionsAsText: "将未分配的提及保留为文本",
     mentionExtensions: "插件",
     mentionExtensionsLimit: "最多选择 16 个插件引用。",
     mentionConversations: "对话",
@@ -705,6 +714,7 @@ export const zhCN: Translations = {
     inputPolishing: "正在优化输入...",
     inputPolishNoChanges: "当前输入已经足够清晰。",
     inputPolishFailed: "优化输入失败。",
+    inputPolishReferenceMismatch: "优化后的文本无法匹配已选引用。",
     inputPolishUndo: "撤销优化",
     inputPolishCancel: "取消优化",
     voiceInputStartLabel: "语音输入",
@@ -943,6 +953,8 @@ export const zhCN: Translations = {
     },
   },
   coordinationTasks: {
+    referenceInChat: "引用到主对话",
+    referenceWorker: (title: string) => `在主对话中引用 ${title}`,
     relations: "会话关系",
     previous: "之前的智能体",
     waiting: "等待回复",

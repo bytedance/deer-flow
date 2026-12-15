@@ -42,6 +42,7 @@ import {
   countComputerToolActivity,
   extractComputerTakeoverRequests,
 } from "@/core/computer/takeover";
+import { type WorkerReferencePayload } from "@/core/coordination/references";
 import { useI18n } from "@/core/i18n/hooks";
 import { getArtifactArchiveCandidatesByGroupIndex } from "@/core/messages/artifact-archive";
 import {
@@ -432,6 +433,7 @@ function MessageListContent({
   onEditAndRegenerateMessage?: (
     messageId: string,
     replacementText: string,
+    workerReferences?: WorkerReferencePayload[],
   ) => boolean | Promise<boolean>;
   activeHumanInputRequestId?: string;
   onSubmitHumanInput?: (
@@ -1567,7 +1569,7 @@ function MessageListContent({
                             !group.scheduledOrigin &&
                             msg.id &&
                             onEditAndRegenerateMessage
-                              ? async (replacementText) => {
+                              ? async (replacementText, workerReferences) => {
                                   const targetId = msg.id;
                                   if (!targetId) {
                                     return false;
@@ -1577,6 +1579,7 @@ function MessageListContent({
                                     return await onEditAndRegenerateMessage(
                                       targetId,
                                       replacementText,
+                                      workerReferences,
                                     );
                                   } finally {
                                     setEditingMessageId(null);
