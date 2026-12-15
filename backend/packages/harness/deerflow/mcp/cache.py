@@ -439,7 +439,7 @@ def _deployment_binding_delta(
     return active, tuple(sorted(removed))
 
 
-def deployment_bindings_current(bindings: tuple["ServerBinding", ...]) -> bool:
+def mcp_bindings_current(bindings: tuple["ServerBinding", ...]) -> bool:
     """A peer may have retired a graph's bindings and restored identical config."""
     if not bindings:
         return True

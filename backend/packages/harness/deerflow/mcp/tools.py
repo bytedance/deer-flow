@@ -1146,6 +1146,12 @@ class McpDiscoveryStatus(TypedDict):
     bindings: NotRequired[tuple[ServerBinding, ...]]
 
 
+def _record_stdio_bindings(status: McpDiscoveryStatus, groups: Mapping[str, ServerDiscoveryResult]) -> None:
+    bindings = tuple(result.binding for result in groups.values() if result.binding is not None)
+    if bindings:
+        status["bindings"] = status.get("bindings", ()) + bindings
+
+
 def _flatten_server_tool_groups(
     enabled_order: Collection[str],
     groups: Mapping[str, ServerDiscoveryResult],
@@ -1793,7 +1799,7 @@ async def get_user_scoped_stdio_mcp_tools(
     )
     if discovery_status is not None:
         discovery_status["complete"] = set(groups) == set(expected_names)
-        discovery_status["bindings"] = discovery_status.get("bindings", ()) + tuple(result.binding for result in groups.values() if result.binding is not None)
+        _record_stdio_bindings(discovery_status, groups)
     return _flatten_server_tool_groups(server_names, groups)
 
 
@@ -1803,6 +1809,7 @@ async def get_mcp_tools(
     personal_user_id: str | None = None,
     stdio_user_id: str | None = None,
     session_pool: MCPSessionPool | None = None,
+    discovery_status: McpDiscoveryStatus | None = None,
 ) -> list[BaseTool]:
     """Get all tools from enabled MCP servers.
 
@@ -1845,6 +1852,8 @@ async def get_mcp_tools(
 
     try:
         groups = await _discover_and_wrap_prepared(adapter_symbols, prepared)
+        if discovery_status is not None:
+            _record_stdio_bindings(discovery_status, groups)
         return _flatten_server_tool_groups(extensions_config.get_enabled_mcp_servers(), groups)
     except (McpTaskConfigurationError, StaleMCPBindingError):
         raise

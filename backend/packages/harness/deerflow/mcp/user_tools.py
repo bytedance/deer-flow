@@ -6,6 +6,7 @@ import asyncio
 import functools
 import inspect
 import threading
+from typing import TYPE_CHECKING
 
 from langchain_core.tools import ToolException
 
@@ -14,6 +15,9 @@ from deerflow.mcp.user_config import PersonalMcpConfigSnapshot, load_user_mcp_co
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_runtime_owner
 from deerflow.tools.mcp_metadata import get_mcp_source
 from deerflow.tools.sync import make_sync_tool_wrapper
+
+if TYPE_CHECKING:
+    from deerflow.mcp.tools import McpDiscoveryStatus
 
 
 def _runtime_parameter(coroutine) -> str:
@@ -56,14 +60,14 @@ def _guard(tool, owner: str, server_name: str):
     return tool.model_copy(update={"coroutine": invoke, "func": make_sync_tool_wrapper(invoke, tool.name)})
 
 
-async def _load(owner: str, config):
+async def _load(owner: str, config, discovery_status: McpDiscoveryStatus | None = None):
     from deerflow.mcp.tools import get_mcp_tools
 
-    tools = await get_mcp_tools(config, personal_user_id=owner)
+    tools = await get_mcp_tools(config, personal_user_id=owner, discovery_status=discovery_status)
     return [_guard(tool, owner, source["server_name"]) for tool in tools if (source := get_mcp_source(tool))]
 
 
-def get_user_mcp_tools(owner: str | None | _AutoSentinel = AUTO):
+def get_user_mcp_tools(owner: str | None | _AutoSentinel = AUTO, *, discovery_status: McpDiscoveryStatus | None = None):
     """Discover from one literal snapshot, with an ownership check on every call.
 
     Deliberately keep personal discovery out of the deployment's singleton
@@ -78,5 +82,5 @@ def get_user_mcp_tools(owner: str | None | _AutoSentinel = AUTO):
     config = load_user_mcp_config(owner)
     if not config.get_enabled_mcp_servers():
         return [], config
-    tools = make_sync_tool_wrapper(_load, "personal MCP discovery")(owner, config)
+    tools = make_sync_tool_wrapper(_load, "personal MCP discovery")(owner, config, discovery_status)
     return tools, config

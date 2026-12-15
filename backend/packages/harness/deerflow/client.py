@@ -375,7 +375,7 @@ class DeerFlowClient:
         mcp_plugins = getattr(agent_config, "mcp_plugins", None)
         tool_groups = getattr(agent_config, "tool_groups", None)
         reasoning_effort = cfg.get("reasoning_effort", getattr(agent_config, "reasoning_effort", None))
-        from deerflow.mcp.cache import deployment_bindings_current
+        from deerflow.mcp.cache import mcp_bindings_current
         from deerflow.mcp.user_scoped_auth import user_scoped_mcp_catalog_revision
 
         mcp_catalog_revision = user_scoped_mcp_catalog_revision(owner, mcp_plugins)
@@ -421,7 +421,7 @@ class DeerFlowClient:
         # Snapshot the key and graph together; another turn may replace the
         # cache entry without affecting the graph this turn has selected.
         cached = self._agent_cache
-        if cached is not None and cached.key == key and deployment_bindings_current(cached.bindings):
+        if cached is not None and cached.key == key and mcp_bindings_current(cached.bindings):
             return cached.graph, cached.model_name
 
         thinking_enabled = cfg.get("thinking_enabled", True)

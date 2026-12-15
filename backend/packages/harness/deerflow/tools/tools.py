@@ -347,7 +347,7 @@ def get_available_tools(
                 from deerflow.mcp.user_tools import get_user_mcp_tools
 
                 try:
-                    personal_tools, personal_config = get_user_mcp_tools(personal_mcp_user_id)
+                    personal_tools, personal_config = get_user_mcp_tools(personal_mcp_user_id, discovery_status=mcp_discovery_status)
                 except Exception as exc:
                     # Invalid personal credentials must neither be logged nor
                     # bypass explicit selection of the platform tools.

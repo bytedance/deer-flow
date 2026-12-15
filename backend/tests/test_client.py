@@ -1568,6 +1568,39 @@ class TestClientMcpSelection:
         assert catalog(mcp_user_id=None, personal_mcp_user_id=None) == set()
 
     @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("shared", [False, True])
+    def test_personal_stdio_graph_recovers_after_pool_reset(self, offline_client, discovery_session, monkeypatch, shared):
+        from _agent_e2e_helpers import build_single_tool_call_model
+
+        from deerflow.mcp import personal_access
+        from deerflow.mcp.cache import MCP_CACHE_RESET_MARKER, reset_mcp_tools_cache
+        from deerflow.mcp.user_config import personal_server_name, user_mcp_config_path
+
+        async def host_admin(owner):
+            return owner == "alice"
+
+        client, path = offline_client
+        path.write_text("{}", encoding="utf-8", newline="\n")
+        personal = user_mcp_config_path("alice")
+        personal.parent.mkdir(parents=True)
+        server = {"type": "stdio", "command": "fixture"}
+        personal.write_text(json.dumps({"mcpServers": {"mine": server}}), encoding="utf-8", newline="\n")
+        name = personal_server_name("alice", "mine", server) + "_search"
+        monkeypatch.setattr(personal_access, "_admin_checker", host_admin)
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name=name, tool_args={}))
+        client.chat("before", user_id="alice")
+        assert discovery_session == ["search"]
+        first = client._agent
+        assert first is not None
+        if shared:
+            MCP_CACHE_RESET_MARKER.publish(path)
+        else:
+            reset_mcp_tools_cache()
+        client.chat("after", user_id="alice")
+        assert discovery_session == ["search", "search"]
+        assert client._agent is not None and client._agent is not first
+
+    @pytest.mark.no_auto_user
     @pytest.mark.parametrize("mapped", [False, True])
     @pytest.mark.parametrize("variable", ["FIXTURE_MCP_POLICY", "FIXTURE_MCP_SERVER", "FIXTURE_MCP_EPOCH"])
     def test_stdio_graph_rebinds_after_peer_reconfiguration(self, offline_client, discovery_session, monkeypatch, mapped, variable):

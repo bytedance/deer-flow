@@ -73,9 +73,9 @@ def user_scoped_mcp_catalog_revision(user_id: str | None, mcp_plugins: list[str]
 
             selected = selected_mcp_server_names(mcp_plugins, config)
             servers = {name: server for name, server in servers.items() if name in selected}
-        if not servers:
-            return None
         marker = MCP_CACHE_RESET_MARKER.current_signature(ExtensionsConfig.resolve_config_path())
+        if not servers and (not user_id or marker is None):
+            return None
         ledger = parse_mcp_lifecycle(config.model_extra)
         entries = []
         for name, server in servers.items():
