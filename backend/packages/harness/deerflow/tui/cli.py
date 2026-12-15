@@ -233,7 +233,7 @@ deerflow — DeerFlow terminal workbench
 
 def _resolve_message(plan: LaunchPlan) -> str:
     if plan.read_stdin:
-        return sys.stdin.read().strip()
+        return sys.stdin.read().rstrip()
     return plan.message or ""
 
 

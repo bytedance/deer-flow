@@ -27,6 +27,7 @@ import {
   areStringArraysEqual,
   collectThreadArtifactPaths,
 } from "@/core/artifacts/utils";
+import type { TaskSummary } from "@/core/coordination";
 import { useI18n } from "@/core/i18n/hooks";
 import { env } from "@/env";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -34,6 +35,8 @@ import { cn } from "@/lib/utils";
 
 import { useArtifacts } from "../artifacts/context";
 import { useMaybeBrowserView } from "../browser-view/context";
+import { useWorkerPanel, WorkerPanelProvider } from "../coordination/context";
+import { SessionRelationsCard } from "../coordination/session-relations-card";
 import {
   MessageDetailsProvider,
   useMaybeMessageDetails,
@@ -86,15 +89,30 @@ const MessageDetailsPanel = dynamic(
   { loading: RightPanelLoading },
 );
 
+const WorkerThreadPanel = dynamic(
+  () =>
+    import("../coordination/worker-thread-panel").then(
+      (module) => module.WorkerThreadPanel,
+    ),
+  { loading: RightPanelLoading },
+);
+
+const NO_WORKERS: readonly TaskSummary[] = [];
 const RIGHT_PANEL_ANIMATION_MS = 280;
 const RIGHT_PANEL_DEFAULT_SIZE = "40%";
 
-type RightPanelKind = "sidecar" | "artifacts" | "browser" | "details";
+type RightPanelKind =
+  | "sidecar"
+  | "artifacts"
+  | "browser"
+  | "details"
+  | "worker";
 
 interface ChatBoxProps {
   children: React.ReactNode;
   threadId: string;
   browserEnabled?: boolean;
+  workerTasks?: readonly TaskSummary[];
 }
 
 function ChatBox(props: ChatBoxProps) {
@@ -109,8 +127,27 @@ function ChatBox(props: ChatBoxProps) {
 
   return (
     <MessageDetailsProvider key={props.threadId} onSelect={closeOtherPanels}>
-      <ChatBoxContent {...props} />
+      <ChatBoxWithWorkers {...props} closeOtherPanels={closeOtherPanels} />
     </MessageDetailsProvider>
+  );
+}
+
+function ChatBoxWithWorkers({
+  closeOtherPanels,
+  ...props
+}: ChatBoxProps & { closeOtherPanels: () => void }) {
+  const messageDetails = useMaybeMessageDetails();
+  const openWorker = useCallback(() => {
+    closeOtherPanels();
+    messageDetails?.close({ restoreFocus: false });
+  }, [closeOtherPanels, messageDetails]);
+  return (
+    <WorkerPanelProvider
+      tasks={props.workerTasks ?? NO_WORKERS}
+      onOpen={openWorker}
+    >
+      <ChatBoxContent {...props} />
+    </WorkerPanelProvider>
   );
 }
 
@@ -122,6 +159,7 @@ const ChatBoxContent: React.FC<ChatBoxProps> = ({
   const { t } = useI18n();
   const messageDetails = useMaybeMessageDetails();
   const detailsOpen = messageDetails?.open ?? false;
+  const { open: workerOpen, close: closeWorker } = useWorkerPanel();
   const { thread } = useThread();
   const isMobile = useIsMobile();
   const pathname = usePathname();
@@ -206,15 +244,17 @@ const ChatBoxContent: React.FC<ChatBoxProps> = ({
     return artifactsOpen;
   }, [artifactsOpen, artifacts, sidecarOpen]);
 
-  const activeRightPanel: RightPanelKind | null = sidecarOpen
-    ? "sidecar"
-    : browserViewOpen
-      ? "browser"
-      : artifactPanelOpen
-        ? "artifacts"
-        : detailsOpen
-          ? "details"
-          : null;
+  const activeRightPanel: RightPanelKind | null = workerOpen
+    ? "worker"
+    : sidecarOpen
+      ? "sidecar"
+      : browserViewOpen
+        ? "browser"
+        : artifactPanelOpen
+          ? "artifacts"
+          : detailsOpen
+            ? "details"
+            : null;
   const rightPanelOpen = activeRightPanel !== null;
   const [renderedRightPanel, setRenderedRightPanel] =
     useState<RightPanelKind | null>(activeRightPanel);
@@ -264,7 +304,9 @@ const ChatBoxContent: React.FC<ChatBoxProps> = ({
       // Finalize a drag-collapse only after the pointer is released. Closing
       // from onResize at the first 0% frame would break a continuous gesture
       // that reaches the edge and then reverses before release.
-      if (activeRightPanel === "sidecar") {
+      if (activeRightPanel === "worker") {
+        closeWorker();
+      } else if (activeRightPanel === "sidecar") {
         sidecar?.close();
       } else if (activeRightPanel === "browser") {
         browserView?.close();
@@ -277,6 +319,7 @@ const ChatBoxContent: React.FC<ChatBoxProps> = ({
     [
       activeRightPanel,
       browserView,
+      closeWorker,
       messageDetails,
       resizableIdBase,
       setArtifactsOpen,
@@ -362,7 +405,22 @@ const ChatBoxContent: React.FC<ChatBoxProps> = ({
     messageDetails,
   ]);
 
+  useEffect(() => {
+    if (detailsOpen || sidecarOpen || browserViewOpen || artifactPanelOpen) {
+      closeWorker();
+    }
+  }, [
+    detailsOpen,
+    sidecarOpen,
+    browserViewOpen,
+    artifactPanelOpen,
+    closeWorker,
+  ]);
+
   const rightPanelContent = useMemo(() => {
+    if (renderedRightPanel === "worker") {
+      return <WorkerThreadPanel />;
+    }
     if (renderedRightPanel === "details") {
       return <MessageDetailsPanel />;
     }
@@ -437,6 +495,7 @@ const ChatBoxContent: React.FC<ChatBoxProps> = ({
             if (open) {
               return;
             }
+            closeWorker();
             if (detailsOpen) {
               messageDetails?.close();
             }
@@ -457,19 +516,29 @@ const ChatBoxContent: React.FC<ChatBoxProps> = ({
           >
             <SheetHeader className="sr-only">
               <SheetTitle>
-                {renderedRightPanel === "sidecar"
-                  ? "Sidecar"
-                  : renderedRightPanel === "browser"
-                    ? "Browser"
-                    : renderedRightPanel === "details"
-                      ? (messageDetails?.selectedDetail?.title ?? t.common.more)
-                      : "Artifacts"}
+                {renderedRightPanel === "worker"
+                  ? t.coordinationTasks.relations
+                  : renderedRightPanel === "sidecar"
+                    ? "Sidecar"
+                    : renderedRightPanel === "browser"
+                      ? "Browser"
+                      : renderedRightPanel === "details"
+                        ? (messageDetails?.selectedDetail?.title ??
+                          t.common.more)
+                        : "Artifacts"}
               </SheetTitle>
               <SheetDescription>
                 Browse the side panel for this conversation.
               </SheetDescription>
             </SheetHeader>
-            <div className="min-h-0 flex-1 p-3 pt-10">{rightPanelContent}</div>
+            <div
+              className={cn(
+                "min-h-0 flex-1",
+                renderedRightPanel !== "worker" && "p-3 pt-10",
+              )}
+            >
+              {rightPanelContent}
+            </div>
           </SheetContent>
         </Sheet>
       </>
@@ -495,8 +564,12 @@ const ChatBoxContent: React.FC<ChatBoxProps> = ({
         minSize="30%"
         className="relative min-h-0 min-w-0"
       >
-        <div className="relative size-full min-h-0 min-w-0" id="chat">
+        <div
+          className="@container relative size-full min-h-0 min-w-0"
+          id="chat"
+        >
           {children}
+          {!rightPanelOpen && <SessionRelationsCard />}
         </div>
       </ResizablePanel>
       <ResizableHandle
