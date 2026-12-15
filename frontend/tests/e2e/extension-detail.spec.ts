@@ -41,6 +41,8 @@ for (const locale of ["zh-CN", "en-US"]) {
               {
                 kind: "extension",
                 id: "deer-flow/deerflow-extension-agent-teams",
+                namespace: "community.agent-teams",
+                icon: "users",
                 distribution: {
                   type: "pypi",
                   package: "deerflow-extension-agent-teams",

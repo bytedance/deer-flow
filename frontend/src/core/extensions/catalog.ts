@@ -33,43 +33,13 @@ export interface ExtensionCatalogEntry {
   requirements?: string[];
 }
 
-// Preserve existing deep links and icons until Registry v1 exposes manifest IDs.
-const legacy: Record<string, [string, string]> = {
-  "deerflow-extension-agent-teams": ["community.agent-teams", "users"],
-  "deerflow-extension-jev-classify": ["community.jev-classify", "tags"],
-  "deerflow-extension-jev-context": ["community.jev-context", "scissors"],
-  "deerflow-extension-jev-screening": ["catalog/screening", "shield-alert"],
-  "deerflow-extension-knowledge": ["catalog/knowledge", "sparkles"],
-  "deerflow-extension-knowledge-suite": ["knowledge-suite", "book-open"],
-  "deerflow-extension-knowledge-center": ["knowledge-center", "book-open"],
-  "deerflow-extension-knowledge-management": [
-    "knowledge-management",
-    "file-up",
-  ],
-  "deerflow-extension-knowledge-platform": [
-    "knowledge-platform",
-    "folder-tree",
-  ],
-  "deerflow-extension-lightrag": ["catalog/lightrag", "waypoints"],
-  "deerflow-extension-office-preview": ["office-preview", "file-text"],
-  "deerflow-extension-report-sections": [
-    "community.report-sections",
-    "pen-line",
-  ],
-  "deerflow-extension-retrieval": ["example.retrieval", "file-search"],
-  "deerflow-extension-run-postmortem": ["community.run-postmortem", "activity"],
-  "deerflow-extension-skill-evolution": [
-    "catalog/skillEvolution",
-    "flask-conical",
-  ],
-  "deerflow-extension-weknora": ["catalog/weknora", "database"],
-  "deerflow-extension-workflows": ["community.workflows", "git-branch"],
-  "deerflow-extension-workspace-search": ["catalog/workspaceSearch", "search"],
-};
-
 const registryItem = documentationSchema.omit({ schema_version: true }).extend({
   kind: z.literal("extension"),
   id: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+  namespace: z
+    .string()
+    .regex(/^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/)
+    .optional(),
   repository_url: documentationSchema.shape.docs_url.unwrap(),
   distribution: z.object({
     type: z.literal("pypi"),
@@ -107,11 +77,7 @@ export function extensionDirectory(
   });
   for (const item of registry) {
     const pkg = item.distribution.package;
-    const alias =
-      item.id === "deer-flow/" + pkg && Object.hasOwn(legacy, pkg)
-        ? legacy[pkg]
-        : undefined;
-    const id = alias?.[0] ?? "registry/" + item.id;
+    const id = item.namespace ?? `registry/${item.id}`;
     if (entries.some((entry) => entry.id === id || entry.package === pkg))
       continue;
     entries.push({
@@ -119,7 +85,7 @@ export function extensionDirectory(
       package: pkg,
       ...localizeDocumentation(item, locale),
       category: item.category ?? "other",
-      icon: alias?.[1],
+      icon: item.icon,
       guide: item.docs_url ?? item.repository_url,
     });
   }

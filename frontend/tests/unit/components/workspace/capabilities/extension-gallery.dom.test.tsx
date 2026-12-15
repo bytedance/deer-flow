@@ -50,13 +50,19 @@ const registry = parseRegistry({
   schema_version: 1,
   entries: (
     [
-      ["agent-teams", "orchestration", team],
-      ["retrieval", "examples", { ...team, title: "Local retrieval example" }],
-      ["sample", "knowledge", { ...team, title: "Sample" }],
+      ["agent-teams", "community.agent-teams", "orchestration", team],
+      [
+        "retrieval",
+        "example.retrieval",
+        "examples",
+        { ...team, title: "Local retrieval example" },
+      ],
+      ["sample", "catalog/sample", "knowledge", { ...team, title: "Sample" }],
     ] as const
-  ).map(([name, category, en]) => ({
+  ).map(([name, namespace, category, en]) => ({
     kind: "extension",
     id: "deer-flow/deerflow-extension-" + name,
+    namespace,
     category,
     distribution: { type: "pypi", package: "deerflow-extension-" + name },
     repository_url:

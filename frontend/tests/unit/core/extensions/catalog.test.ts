@@ -258,8 +258,8 @@ test("pluginPages falls back to documentation icon when frontend module omits on
   expect(pluginPages([loaded])[0]?.icon).toBe("users");
 });
 
-test("registry discovery validates links, localizes metadata and merges only known namespaces", () => {
-  const pkg = "deerflow-extension-agent-teams";
+test("registry discovery validates links, localizes metadata and merges by published namespace", () => {
+  const pkg = "acme-team-tools";
   const copy = {
     title: "Teams",
     description: "Demo",
@@ -267,8 +267,10 @@ test("registry discovery validates links, localizes metadata and merges only kno
   };
   const item = {
     kind: "extension",
-    id: "deer-flow/" + pkg,
-    repository_url: "https://github.com/deer-flow/" + pkg,
+    id: "acme/" + pkg,
+    namespace: "acme.collaboration",
+    icon: "users",
+    repository_url: "https://github.com/acme/" + pkg,
     distribution: { type: "pypi", package: pkg },
     locales: { en: copy, zh: { ...copy, title: "团队" } },
   };
@@ -277,13 +279,14 @@ test("registry discovery validates links, localizes metadata and merges only kno
     entries: [
       item,
       item,
+      { ...item, namespace: "bad id" },
       { ...item, kind: "mcp" },
       { ...item, docs_url: "javascript:alert(1)" },
       null,
     ],
   });
   expect(data).toHaveLength(2);
-  const runtime = { ...contribution, namespace: "community.agent-teams" };
+  const runtime = { ...contribution, namespace: "acme.collaboration" };
   const entries = extensionDirectory(
     [runtime],
     enUS.extensions.catalog,
@@ -293,8 +296,24 @@ test("registry discovery validates links, localizes metadata and merges only kno
   expect(entries).toHaveLength(extensionCatalog.length + 1);
   expect(entries.at(-1)).toMatchObject({
     title: "团队",
+    id: item.namespace,
+    icon: "users",
     loaded: runtime,
     guide: item.repository_url,
   });
+  for (const namespace of [undefined, "catalog/demoCase"]) {
+    const catalog = parseRegistry({
+      schema_version: 1,
+      entries: [{ ...item, namespace, icon: undefined }],
+    });
+    const result = extensionDirectory(
+      [],
+      enUS.extensions.catalog,
+      "en",
+      catalog,
+    );
+    expect(result.at(-1)?.id).toBe(namespace ?? `registry/${item.id}`);
+    expect(result.at(-1)?.icon).toBeUndefined();
+  }
   expect(() => parseRegistry({ schema_version: 2, entries: [] })).toThrow();
 });
