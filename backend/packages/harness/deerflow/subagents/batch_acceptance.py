@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -12,6 +13,8 @@ from deerflow.subagents.report_contract import normalize_acceptance_criteria
 
 if TYPE_CHECKING:
     from deerflow.authz.provider import Principal
+
+logger = logging.getLogger(__name__)
 
 
 def _thread_data(thread_id: str, user_id: str) -> dict[str, str]:
@@ -65,6 +68,12 @@ async def check_batch_acceptance(
                     channel_user_id=principal.channel_user_id,
                     is_internal=principal.is_internal,
                     authz_attributes=normalize_authz_attributes(principal.attributes),
+                )
+            else:
+                logger.warning(
+                    "Batch file acceptance running without a principal resolver; falling back to submission-time claims (thread_id=%s, user_id=%s)",
+                    thread_id,
+                    user_id,
                 )
             await authorize_sandbox_execution_async(context=context, app_config=app_config)
             provider = await run_sync_lifecycle_operation(get_sandbox_provider)

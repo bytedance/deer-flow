@@ -3,6 +3,7 @@
 import asyncio
 import importlib
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from types import SimpleNamespace
@@ -548,7 +549,7 @@ async def test_loop_affine_provider_batch_verdicts(env, monkeypatch, tmp_path, a
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("allow_live", [False, True])
-async def test_batch_acceptance_revalidates_live_principal_and_discards_stale_claims(env, monkeypatch, tmp_path, allow_live):
+async def test_batch_acceptance_revalidates_live_principal_and_discards_stale_claims(env, monkeypatch, tmp_path, caplog, allow_live):
     import sys
     from types import ModuleType
 
@@ -633,7 +634,8 @@ async def test_batch_acceptance_revalidates_live_principal_and_discards_stale_cl
                 },
             )
         )
-        await _execute(env)
+        with caplog.at_level(logging.WARNING, logger="deerflow.subagents.batch_service"):
+            await _execute(env)
 
         assert len(observed) == 1
         assert observed[0].oauth_provider == "live-oauth"
@@ -641,19 +643,23 @@ async def test_batch_acceptance_revalidates_live_principal_and_discards_stale_cl
         assert "stale_grant" not in observed[0].attributes
         item = (await env.repo.list_items(batch["id"], user_id="user-1"))[0]
         assert item["status"] == "succeeded"
+        warnings = [record.getMessage() for record in caplog.records if record.name == "deerflow.subagents.batch_service"]
         if allow_live:
             acquire.assert_called_once()
             leaf = item["acceptance_verdict"]["leaves"][0]
             assert (leaf["checked"], leaf["holds"]) == (True, True)
+            assert not any("Batch acceptance check denied by authorization" in msg for msg in warnings)
         else:
             acquire.assert_not_called()
             assert item["acceptance_verdict"] is None
+            assert any("Batch acceptance check denied by authorization" in msg and "SandboxAuthorizationError" in msg for msg in warnings)
+            assert not any("Batch acceptance check failed" in msg for msg in warnings)
     finally:
         reset_app_config()
 
 
 @pytest.mark.asyncio
-async def test_mid_run_owner_revocation_blocks_acceptance_sandbox_lease(env, monkeypatch):
+async def test_mid_run_owner_revocation_blocks_acceptance_sandbox_lease(env, monkeypatch, caplog):
     from deerflow.authz import sandbox_authz
     from deerflow.authz.provider import Principal
 
@@ -673,7 +679,8 @@ async def test_mid_run_owner_revocation_blocks_acceptance_sandbox_lease(env, mon
     env.service._resolve_principal = resolve
 
     batch = await _submit(env, ["file:../outputs/report.md exists"])
-    await _execute(env)
+    with caplog.at_level(logging.WARNING, logger="deerflow.subagents.batch_service"):
+        await _execute(env)
 
     assert calls == 2
     authorize.assert_not_awaited()
@@ -681,6 +688,9 @@ async def test_mid_run_owner_revocation_blocks_acceptance_sandbox_lease(env, mon
     item = (await env.repo.list_items(batch["id"], user_id="user-1"))[0]
     assert item["status"] == "succeeded"
     assert item["acceptance_verdict"] is None
+    warnings = [record.getMessage() for record in caplog.records if record.name == "deerflow.subagents.batch_service"]
+    assert any("Batch acceptance check denied by authorization" in msg and "PermissionError" in msg for msg in warnings)
+    assert not any("Batch acceptance check failed" in msg for msg in warnings)
 
 
 @pytest.mark.asyncio
@@ -726,3 +736,33 @@ async def test_evidence_only_criteria_skip_principal_revalidation(env, monkeypat
     assert verdict is not None
     resolver.assert_not_awaited()
     authorize.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_file_acceptance_without_principal_resolver_logs_warning(env, caplog):
+    from deerflow.subagents.batch_acceptance import check_batch_acceptance
+
+    (env.paths.sandbox_outputs_dir("thread-1", user_id="user-1") / "report.md").write_text("Actual report", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.subagents.batch_acceptance"):
+        verdict = await check_batch_acceptance(
+            ["file:../outputs/report.md exists"],
+            batch={"thread_id": "thread-1", "user_id": "user-1", "execution_spec": {}},
+            app_config=SimpleNamespace(),
+            bash_executions=None,
+            principal_resolver=None,
+        )
+    assert verdict is not None
+    assert any("without a principal resolver" in record.getMessage() for record in caplog.records if record.name == "deerflow.subagents.batch_acceptance")
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="deerflow.subagents.batch_acceptance"):
+        evidence_verdict = await check_batch_acceptance(
+            ["quality"],
+            batch={"thread_id": "thread-1", "user_id": "user-1", "execution_spec": {}},
+            app_config=SimpleNamespace(),
+            bash_executions=None,
+            principal_resolver=None,
+        )
+    assert evidence_verdict is not None
+    assert not [record for record in caplog.records if record.name == "deerflow.subagents.batch_acceptance"]
