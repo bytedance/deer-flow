@@ -115,8 +115,10 @@ rebuilds one reminder from current todos when no `write_todos` call is still
 visible; empty todos need no reminder. Both automatic and manual compaction use
 this shared preparation path. Coverage: `tests/test_todo_compaction.py`.
 `todo_middleware.py::TODO_REMINDER_MESSAGE_NAME` owns the backend message name;
-the producer, presence check, and compaction filter share it. Its value remains
-`todo_reminder` for compatibility with the frontend's hidden-message filtering.
+the producer, presence check, and compaction filter share it, and the filter only
+removes messages carrying a middleware stamp or a verified pre-stamp rendering.
+Its value remains `todo_reminder` for compatibility with the frontend's
+hidden-message filtering.
 
 ## Configuration
 
