@@ -11,6 +11,12 @@ from deerflow.community.provider_credentials import redact_secret
 logger = logging.getLogger(__name__)
 
 
+class BrowserlessHTTPFailure(str):
+    """Keep the client string contract while carrying the Browserless response status."""
+
+    status_code: int
+
+
 @dataclass(frozen=True)
 class BrowserlessFetchResult:
     html: str
@@ -107,6 +113,11 @@ class BrowserlessClient:
                 if encoded != self.token:
                     text = redact_secret(text, encoded)
         return text
+
+    def _http_failure(self, response: httpx.Response) -> BrowserlessHTTPFailure:
+        failure = BrowserlessHTTPFailure(f"Error: Browserless HTTP {response.status_code}: {self.redact(response.text)[:200]}")
+        failure.status_code = response.status_code
+        return failure
 
     def _target_status_headers(self, headers: Any) -> tuple[str, str]:
         """Validate ``X-Response-Code`` and redact ``X-Response-Status`` at the client boundary."""
@@ -233,7 +244,7 @@ class BrowserlessClient:
                 )
 
                 if code != 200:
-                    return f"Error: Browserless HTTP {code}: {self.redact(resp.text)[:200]}"
+                    return self._http_failure(resp)
 
                 html = resp.text
                 if not html or not html.strip():
@@ -330,7 +341,7 @@ class BrowserlessClient:
                 )
 
                 if code != 200:
-                    return f"Error: Browserless HTTP {code}: {self.redact(resp.text)[:200]}"
+                    return self._http_failure(resp)
 
                 content = resp.content
                 if not content:
