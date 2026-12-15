@@ -21,6 +21,7 @@ from deerflow.agents.middlewares.pii_redaction_middleware import redact_texts
 from deerflow.config.title_config import get_title_config
 from deerflow.models import create_chat_model
 from deerflow.utils.assembly_io import run_assembly
+from deerflow.utils.llm_text import strip_leading_think_blocks, strip_think_blocks
 from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, get_original_user_content_text
 
 if TYPE_CHECKING:
@@ -262,8 +263,9 @@ class TitleMiddleware(AgentMiddleware[TitleMiddlewareState]):
         return prompt, user_msg
 
     def _strip_think_tags(self, text: str) -> str:
-        """Remove <think>...</think> blocks emitted by reasoning models (e.g. minimax, DeepSeek-R1)."""
-        return re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
+        # A truncated leading block has no visible answer. In prose, a lone
+        # <think> can be a literal example, so only remove complete blocks there.
+        return strip_think_blocks(strip_leading_think_blocks(text), truncate_unclosed=False)
 
     def _parse_title(self, content: object) -> str:
         """Normalize model output into a clean title string."""
