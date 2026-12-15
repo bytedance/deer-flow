@@ -1077,9 +1077,28 @@ def test_peer_gateway_observing_update_skill_marker_retires_its_own_skill_cache(
 
     embedded_client.update_skill(_CLIENT_SKILL, enabled=False)
 
+    # update_skill already retired this process's own cache locally, so re-warm
+    # an entry after the toggle to make the peer observation's retirement
+    # observable. The clock has not advanced yet, so the lookup's poll stays
+    # throttled and the marker is not consumed before the assertion below.
+    _prime_client_cache(custom_skill_app.config)
     shared_config.clock.advance(shared_reset_marker_module.DEFAULT_POLL_INTERVAL_SECONDS)
+
+    # _check_shared_skills_cache_reset owns the single poll that observes the
+    # marker and applies it, so record that poll's result rather than polling a
+    # second time (which the tracker would throttle/ignore after recording).
+    observed: list[SharedResetChange | None] = []
+    real_poll = prompt_module._skills_cache_reset_tracker.poll
+
+    def _recording_poll() -> SharedResetChange | None:
+        change = real_poll()
+        observed.append(change)
+        return change
+
+    monkeypatch.setattr(prompt_module._skills_cache_reset_tracker, "poll", _recording_poll)
     prompt_module._check_shared_skills_cache_reset()
 
+    assert observed == [SharedResetChange(user_ids=frozenset({_CLIENT_USER}), generation=_marker_payload(shared_config)["generation"])]
     assert _client_cache_retired(custom_skill_app.config)
     assert _marker_payload(shared_config)["user_id"] == _CLIENT_USER
 
