@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents import create_agent
 from langchain.agents.middleware import TodoListMiddleware
 from langchain.agents.middleware.types import ModelRequest
@@ -36,6 +37,7 @@ from deerflow.agents.middlewares.todo_middleware import (
     _reminder_in_messages,
     _rendered_todo_section,
     _todos_in_messages,
+    is_todo_reminder_message,
 )
 from deerflow.agents.thread_state import ThreadState
 
@@ -139,6 +141,28 @@ class TestReminderInMessages:
     def test_false_for_human_without_name(self):
         msgs = [HumanMessage(content="todo_reminder")]
         assert _reminder_in_messages(msgs) is False
+
+    def test_predicate_rejects_other_middleware_producer_stamp(self):
+        other = HumanMessage(
+            content="other middleware context",
+            name=TODO_REMINDER_MESSAGE_NAME,
+            additional_kwargs={
+                "hide_from_ui": True,
+                **provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "dynamic_context"),
+            },
+        )
+        assert is_todo_reminder_message(other) is False
+
+    def test_predicate_rejects_list_content_legacy_lookalike(self):
+        legacy = _legacy_reminder_msg("- [pending] Old task")
+        lookalike = HumanMessage(
+            id="list-lookalike",
+            name=TODO_REMINDER_MESSAGE_NAME,
+            additional_kwargs={"hide_from_ui": True},
+            content=[{"type": "text", "text": legacy.content}],
+        )
+        assert is_todo_reminder_message(legacy) is True
+        assert is_todo_reminder_message(lookalike) is False
 
 
 class TestFormatTodos:

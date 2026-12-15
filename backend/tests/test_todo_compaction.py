@@ -166,6 +166,62 @@ async def test_compaction_preserves_caller_text_named_todo_reminder(asynchronous
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("aged", [False, True], ids=["stays-preserved", "ages-into-summary"])
+async def test_repeated_compaction_keeps_caller_message_as_ordinary_history(asynchronous, aged):
+    middleware = _middleware(trigger=4)
+    caller = HumanMessage(
+        content="Please keep this request",
+        id="caller-request",
+        name=TODO_REMINDER_MESSAGE_NAME,
+    )
+    first_messages = [
+        SystemMessage(content="Document the project accurately.", id="system"),
+        HumanMessage(content="First question", id="old-user-1"),
+        AIMessage(content="First answer", id="old-ai-1"),
+        HumanMessage(content="Second question", id="old-user-2"),
+        AIMessage(content="Second answer", id="old-ai-2"),
+        caller,
+    ]
+    runtime = SimpleNamespace(context={"thread_id": "docs", "run_id": "docs-run"})
+    first_state = {"messages": first_messages}
+    first_result = await middleware.acompact_state(first_state, runtime) if asynchronous else middleware.compact_state(first_state, runtime)
+    assert first_result is not None
+    assert first_result.preserved_messages[-1].id == "caller-request"
+
+    if aged:
+        appended = [
+            HumanMessage(content="New question", id="new-user"),
+            AIMessage(content="New answer", id="new-ai"),
+            HumanMessage(content="Another question", id="new-user-2"),
+            AIMessage(content="Another answer", id="new-ai-2"),
+        ]
+    else:
+        appended = [AIMessage(content="New answer", id="new-ai")]
+    second_state = {
+        "messages": [*first_result.preserved_messages, *appended],
+        "summary_text": first_result.summary_text,
+    }
+    original_second_state = deepcopy(second_state)
+    second_result = await middleware.acompact_state(second_state, runtime, force=True) if asynchronous else middleware.compact_state(second_state, runtime, force=True)
+
+    assert second_result is not None
+    summarized_ids = [message.id for message in second_result.messages_to_summarize]
+    preserved_ids = [message.id for message in second_result.preserved_messages]
+    assert summarized_ids.count("caller-request") == (1 if aged else 0)
+    assert preserved_ids.count("caller-request") == (0 if aged else 1)
+    assert len(preserved_ids) == len(set(preserved_ids))
+    assert len(summarized_ids) == len(set(summarized_ids))
+    call = middleware.model.ainvoke.call_args if asynchronous else middleware.model.invoke.call_args
+    if aged:
+        # Once outside the retained tail it is summarized like any other history.
+        assert "Please keep this request" in str(call)
+    else:
+        assert "Please keep this request" not in str(call)
+    assert second_state == original_second_state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("reason", ["below-trigger", "summary-failed", "no-history"])
 async def test_unsuccessful_compaction_leaves_todo_reminders_and_state_untouched(asynchronous, reason):
     events = []
