@@ -32,6 +32,14 @@ There is no second credential database, background plugin daemon, executable
 package loader, or remote marketplace dependency. The operator Python extension
 loader is separate from this user-facing directory.
 
+The **Extensions** tab reads public PyPI extension descriptions from the
+[Registry catalog](https://deer-flow.github.io/deer-flow-registry/catalog.json).
+The browser sends no credentials or referrer. The catalog provides localized
+guides only. The Gateway determines installed status and supplies runtime modules.
+When the registry is unreachable, local examples and Gateway results remain
+available. See the [independent repositories](../examples/README.md#published-extensions)
+for package-specific setup and tests.
+
 ## Bundled business integrations
 
 Three entries ship working API clients with the harness, using the `business`

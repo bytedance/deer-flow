@@ -1,6 +1,9 @@
+import { z } from "zod";
+
 import type { Translations } from "@/core/i18n/locales/types";
 
 import {
+  documentationSchema,
   bundledMetadata,
   localizeDocumentation,
   type ExtensionCategory,
@@ -8,91 +11,13 @@ import {
 import type { LoadedContribution } from "./registry";
 
 // Discovery metadata only: catalog entries never enter the runtime module loader.
-// Ordered by scenario so each directory section lists user-facing entries first.
 export const extensionCatalog = [
-  {
-    key: "agentTeams",
-    package: "deerflow-extension-agent-teams",
-    namespace: "community.agent-teams",
-  },
-  {
-    key: "workflows",
-    package: "deerflow-extension-workflows",
-    namespace: "community.workflows",
-  },
-  {
-    key: "knowledgeCenter",
-    package: "deerflow-extension-knowledge-center",
-    namespace: "knowledge-center",
-  },
-  { key: "weknora", package: "deerflow-extension-weknora", namespace: null },
-  { key: "lightrag", package: "deerflow-extension-lightrag", namespace: null },
-  {
-    key: "knowledgePlatform",
-    package: "deerflow-extension-knowledge-platform",
-    namespace: "knowledge-platform",
-  },
-  {
-    key: "knowledgeManagement",
-    package: "deerflow-extension-knowledge-management",
-    namespace: "knowledge-management",
-  },
-  {
-    key: "officePreview",
-    package: "deerflow-extension-office-preview",
-    namespace: "office-preview",
-  },
-  {
-    key: "workspaceSearch",
-    package: "deerflow-extension-workspace-search",
-    namespace: null,
-  },
   {
     key: "bookmarks",
     package: "deerflow-extension-bookmarks",
     namespace: "community.bookmarks",
   },
-  {
-    key: "reportSections",
-    package: "deerflow-extension-report-sections",
-    namespace: "community.report-sections",
-  },
-  {
-    key: "classify",
-    package: "deerflow-extension-jev-classify",
-    namespace: "community.jev-classify",
-  },
-  {
-    key: "runPostmortem",
-    package: "deerflow-extension-run-postmortem",
-    namespace: "community.run-postmortem",
-  },
-  {
-    key: "context",
-    package: "deerflow-extension-jev-context",
-    namespace: "community.jev-context",
-  },
-  {
-    key: "screening",
-    package: "deerflow-extension-jev-screening",
-    namespace: null,
-  },
-  {
-    key: "skillEvolution",
-    package: "deerflow-extension-skill-evolution",
-    namespace: null,
-  },
   { key: "example", package: "deerflow-extension-example", namespace: null },
-  {
-    key: "retrieval",
-    package: "deerflow-extension-retrieval",
-    namespace: "example.retrieval",
-  },
-  {
-    key: "knowledge",
-    package: "deerflow-extension-knowledge",
-    namespace: null,
-  },
 ] as const;
 
 export interface ExtensionCatalogEntry {
@@ -108,10 +33,65 @@ export interface ExtensionCatalogEntry {
   requirements?: string[];
 }
 
+// Preserve existing deep links and icons until Registry v1 exposes manifest IDs.
+const legacy: Record<string, [string, string]> = {
+  "deerflow-extension-agent-teams": ["community.agent-teams", "users"],
+  "deerflow-extension-jev-classify": ["community.jev-classify", "tags"],
+  "deerflow-extension-jev-context": ["community.jev-context", "scissors"],
+  "deerflow-extension-jev-screening": ["catalog/screening", "shield-alert"],
+  "deerflow-extension-knowledge": ["catalog/knowledge", "sparkles"],
+  "deerflow-extension-knowledge-suite": ["knowledge-suite", "book-open"],
+  "deerflow-extension-knowledge-center": ["knowledge-center", "book-open"],
+  "deerflow-extension-knowledge-management": [
+    "knowledge-management",
+    "file-up",
+  ],
+  "deerflow-extension-knowledge-platform": [
+    "knowledge-platform",
+    "folder-tree",
+  ],
+  "deerflow-extension-lightrag": ["catalog/lightrag", "waypoints"],
+  "deerflow-extension-office-preview": ["office-preview", "file-text"],
+  "deerflow-extension-report-sections": [
+    "community.report-sections",
+    "pen-line",
+  ],
+  "deerflow-extension-retrieval": ["example.retrieval", "file-search"],
+  "deerflow-extension-run-postmortem": ["community.run-postmortem", "activity"],
+  "deerflow-extension-skill-evolution": [
+    "catalog/skillEvolution",
+    "flask-conical",
+  ],
+  "deerflow-extension-weknora": ["catalog/weknora", "database"],
+  "deerflow-extension-workflows": ["community.workflows", "git-branch"],
+  "deerflow-extension-workspace-search": ["catalog/workspaceSearch", "search"],
+};
+
+const registryItem = documentationSchema.omit({ schema_version: true }).extend({
+  kind: z.literal("extension"),
+  id: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+  repository_url: documentationSchema.shape.docs_url.unwrap(),
+  distribution: z.object({
+    type: z.literal("pypi"),
+    package: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/),
+  }),
+});
+
+export function parseRegistry(data: unknown) {
+  const catalog = z
+    .object({ schema_version: z.literal(1), entries: z.array(z.unknown()) })
+    .parse(data);
+  return catalog.entries.flatMap((raw) => {
+    const result = registryItem.safeParse(raw);
+    return result.success ? [result.data] : [];
+  });
+}
+
 export function extensionDirectory(
   loaded: LoadedContribution[],
   copy: Translations["extensions"]["catalog"],
   locale = "en-US",
+  registry: ReturnType<typeof parseRegistry> = [],
 ): ExtensionCatalogEntry[] {
   const entries: ExtensionCatalogEntry[] = extensionCatalog.map((item) => {
     const meta = bundledMetadata(item.package);
@@ -125,9 +105,24 @@ export function extensionDirectory(
       loaded: loaded.find((entry) => entry.namespace === item.namespace),
     };
   });
-  const known = new Set<string | null>(
-    extensionCatalog.map((item) => item.namespace),
-  );
+  for (const item of registry) {
+    const pkg = item.distribution.package;
+    const alias =
+      item.id === "deer-flow/" + pkg && Object.hasOwn(legacy, pkg)
+        ? legacy[pkg]
+        : undefined;
+    const id = alias?.[0] ?? "registry/" + item.id;
+    if (entries.some((entry) => entry.id === id || entry.package === pkg))
+      continue;
+    entries.push({
+      id,
+      package: pkg,
+      ...localizeDocumentation(item, locale),
+      category: item.category ?? "other",
+      icon: alias?.[1],
+      guide: item.docs_url ?? item.repository_url,
+    });
+  }
   for (const entry of loaded) {
     const page =
       entry.documentation?.id === entry.namespace
@@ -144,7 +139,6 @@ export function extensionDirectory(
         });
       continue;
     }
-    if (known.has(entry.namespace)) continue;
     entries.push({
       id: entry.namespace,
       title: entry.title,

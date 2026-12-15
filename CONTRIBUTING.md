@@ -535,7 +535,7 @@ This command requires a valid root `config.yaml` and API credentials.
 It can incur API costs and create local sandboxes, artifacts, or files.
 Direct pytest runs additionally require `DEER_FLOW_RUN_LIVE_TESTS=1`.
 
-Bundled extension examples keep their behavior suites in `backend/tests/` under
+The bookmarks and reference examples keep their behavior suites in `backend/tests/` under
 the `bundled_extension` pytest marker. The core shards exclude them so an
 optional example cannot fail an unrelated core PR, and a separate CI workflow
 runs them when an example, the public extension contract or the bundled tests

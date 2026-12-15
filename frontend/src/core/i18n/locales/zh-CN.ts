@@ -189,43 +189,10 @@ export const zhCN: Translations = {
         other: "未声明分类的扩展",
       },
     },
+    registryUnavailable:
+      "暂时无法连接社区目录，仍可查看本地示例和已发现的扩展。",
     catalog: {
-      officePreview: bundledCopy("deerflow-extension-office-preview", "zh-CN"),
-      workspaceSearch: bundledCopy(
-        "deerflow-extension-workspace-search",
-        "zh-CN",
-      ),
-      agentTeams: bundledCopy("deerflow-extension-agent-teams", "zh-CN"),
       bookmarks: bundledCopy("deerflow-extension-bookmarks", "zh-CN"),
-      context: bundledCopy("deerflow-extension-jev-context", "zh-CN"),
-      classify: bundledCopy("deerflow-extension-jev-classify", "zh-CN"),
-      screening: bundledCopy("deerflow-extension-jev-screening", "zh-CN"),
-      workflows: bundledCopy("deerflow-extension-workflows", "zh-CN"),
-      reportSections: bundledCopy(
-        "deerflow-extension-report-sections",
-        "zh-CN",
-      ),
-      retrieval: bundledCopy("deerflow-extension-retrieval", "zh-CN"),
-      knowledge: bundledCopy("deerflow-extension-knowledge", "zh-CN"),
-      knowledgeManagement: bundledCopy(
-        "deerflow-extension-knowledge-management",
-        "zh-CN",
-      ),
-      knowledgePlatform: bundledCopy(
-        "deerflow-extension-knowledge-platform",
-        "zh-CN",
-      ),
-      knowledgeCenter: bundledCopy(
-        "deerflow-extension-knowledge-center",
-        "zh-CN",
-      ),
-      skillEvolution: bundledCopy(
-        "deerflow-extension-skill-evolution",
-        "zh-CN",
-      ),
-      lightrag: bundledCopy("deerflow-extension-lightrag", "zh-CN"),
-      runPostmortem: bundledCopy("deerflow-extension-run-postmortem", "zh-CN"),
-      weknora: bundledCopy("deerflow-extension-weknora", "zh-CN"),
       example: bundledCopy("deerflow-extension-example", "zh-CN"),
     },
     pageUnavailable: "扩展页面不可用",

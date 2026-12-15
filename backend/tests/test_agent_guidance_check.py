@@ -64,13 +64,6 @@ EXPECTED_GUIDANCE_PATHS = {
     "frontend/src/core/models/AGENTS.md",
     "frontend/tests/e2e/AGENTS.md",
     "scripts/AGENTS.md",
-    "examples/deerflow-extension-agent-teams/AGENTS.md",
-    "examples/deerflow-extension-workflows/AGENTS.md",
-    "examples/deerflow-extension-weknora/AGENTS.md",
-    "examples/deerflow-extension-knowledge-management/AGENTS.md",
-    "examples/deerflow-extension-knowledge-platform/AGENTS.md",
-    "examples/deerflow-extension-knowledge-center/AGENTS.md",
-    "examples/deerflow-extension-lightrag/AGENTS.md",
 }
 
 

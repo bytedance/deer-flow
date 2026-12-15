@@ -5,60 +5,6 @@ import { expect, test } from "@playwright/test";
 
 import { mockLangGraphAPI } from "./utils/mock-api";
 
-test("backend-only writing instructions and optional prerequisites are visible", async ({
-  page,
-  baseURL,
-}) => {
-  await page
-    .context()
-    .addCookies([{ name: "locale", value: "zh-CN", url: baseURL! }]);
-  mockLangGraphAPI(page, { threads: [] });
-  await page.route("**/api/plugins", (route) => route.fulfill({ json: [] }));
-  await page.setViewportSize({ width: 1512, height: 1000 });
-  await page.goto(
-    "/workspace/capabilities?tab=extensions&extension=community.report-sections",
-  );
-  await expect(page.getByRole("heading", { name: "汇总并下载" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "使用前准备" })).toHaveCount(
-    0,
-  );
-  await expect(page.getByRole("heading", { name: "工作区入口" })).toHaveCount(
-    0,
-  );
-  const directory = process.env.CAPABILITY_SCREENSHOT_DIR;
-  if (directory) {
-    await mkdir(directory, { recursive: true });
-    await page.screenshot({
-      path: path.join(directory, "report-sections-desktop.png"),
-      fullPage: true,
-    });
-  }
-  await page.setViewportSize({ width: 390, height: 844 });
-  expect(
-    await page.evaluate(
-      () => document.documentElement.scrollWidth - innerWidth,
-    ),
-  ).toBe(0);
-  if (directory)
-    await page.screenshot({
-      path: path.join(directory, "report-sections-mobile.png"),
-      fullPage: true,
-    });
-  await page.goto(
-    "/workspace/capabilities?tab=extensions&extension=community.jev-context",
-  );
-  await expect(page.getByRole("heading", { name: "使用前准备" })).toBeVisible();
-  await expect(
-    page.getByRole("heading", { name: "达到阈值时自动处理" }),
-  ).toBeVisible();
-  await page.setViewportSize({ width: 1512, height: 1000 });
-  if (directory)
-    await page.screenshot({
-      path: path.join(directory, "context-pruning-desktop.png"),
-      fullPage: true,
-    });
-});
-
 const modulePath = `/api/plugins/modules/teams.v1/${"a".repeat(64)}.mjs`;
 const moduleSource = `export default {
   apiVersion: 1, module: "teams.v1",
@@ -85,6 +31,39 @@ for (const locale of ["zh-CN", "en-US"]) {
       .context()
       .addCookies([{ name: "locale", value: locale, url: baseURL! }]);
     mockLangGraphAPI(page, { threads: [] });
+    await page.route(
+      "https://deer-flow.github.io/deer-flow-registry/catalog.json",
+      (route) =>
+        route.fulfill({
+          json: {
+            schema_version: 1,
+            entries: [
+              {
+                kind: "extension",
+                id: "deer-flow/deerflow-extension-agent-teams",
+                distribution: {
+                  type: "pypi",
+                  package: "deerflow-extension-agent-teams",
+                },
+                repository_url:
+                  "https://github.com/deer-flow/deerflow-extension-agent-teams",
+                locales: {
+                  en: {
+                    title: "Agent teams",
+                    description: "Teams",
+                    usage: [{ title: "Build your team", description: "Start" }],
+                  },
+                  zh: {
+                    title: "Agent 团队",
+                    description: "团队",
+                    usage: [{ title: "组建你的团队", description: "开始" }],
+                  },
+                },
+              },
+            ],
+          },
+        }),
+    );
     await page.route("**/api/plugins", (route) =>
       route.fulfill({
         json: [
