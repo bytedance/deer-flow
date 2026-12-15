@@ -98,10 +98,11 @@ sandbox/artifact API.
 
 An embedded client without a caller still stores files under `default`.
 Its lead agent and direct Tasks skip personal tools and user-mapped stdio
-discovery. HTTP/SSE servers with `user_auth` apply their existing `on_missing`
-policy to anonymous calls. They deny the call by default or forward static
-headers when the operator selects `passthrough`. An explicit `user_id="default"`
-selects that user's mapping as usual. Static servers still work without a caller.
+discovery. Ordinary HTTP/SSE calls with `user_auth` follow the existing
+`on_missing` policy for anonymous callers. They deny the call by default or
+forward static headers when the operator selects `passthrough`. An explicit
+`user_id="default"` selects that user's mapping as usual. Static servers still
+work without a caller.
 
 ## Per-user stdio credentials
 
@@ -531,9 +532,11 @@ instead of retrying forever; if the user had requested cancellation, it also
 ends as `failed` because the remote task can no longer be reached. Restoring
 the same definition does not revive an already terminal task.
 
-When `user_auth` is enabled on an HTTP/SSE server, background status and
-cancellation calls use the persisted task owner's configured credential,
-including after a Gateway restart.
+When `user_auth` is enabled on an HTTP/SSE server, submitting a durable
+task requires an identified caller, even with `on_missing: "passthrough"`.
+DeerFlow rejects anonymous submissions before contacting the remote tool.
+Background status and cancellation calls use the persisted task owner's
+configured credential, including after a Gateway restart.
 Only the user ID is carried from the task record; no request credential is stored.
 An unmapped owner remains denied unless `user_auth.on_missing` is `passthrough`.
 Request-scoped secrets from a particular Agent run are not durable task

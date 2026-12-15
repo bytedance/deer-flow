@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 from langchain_core.messages import AIMessage
-from langchain_core.tools import StructuredTool
+from langchain_core.tools import StructuredTool, ToolException
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 from pydantic import BaseModel
@@ -175,6 +175,48 @@ async def test_submit_wrapper_persists_before_returning_only_the_local_handle(co
         }
     finally:
         set_mcp_task_submitter(None)
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("transport", "auth_enabled", "missing", "requires_owner"),
+    [
+        ("http", True, "deny", True),
+        ("http", True, "passthrough", True),
+        ("sse", True, "passthrough", True),
+        ("http", False, "deny", False),
+        ("stdio", True, "deny", False),  # Legacy block without env_var.
+    ],
+)
+async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport, auth_enabled, missing, requires_owner):
+    server = McpServerConfig.model_validate(
+        {
+            "type": transport,
+            "task_toolsets": _server_config().task_toolsets,
+            "user_auth": {"enabled": auth_enabled, "on_missing": missing, "users": {"default": "fixture"}},
+            **({"command": "python"} if transport == "stdio" else {"url": "https://reports.invalid/mcp"}),
+        }
+    )
+    (submit,) = _configure_task_tools_for_server(
+        [_tool("submit_report"), _tool("get_report_status"), _tool("cancel_report")],
+        server_name="reports",
+        server_config=server,
+        tool_name_prefix=False,
+    )
+    assert isinstance(submit, StructuredTool) and submit.coroutine is not None
+    submitter = FakeSubmitter()
+    with patch("deerflow.mcp.tools.get_mcp_task_submitter", return_value=submitter):
+        for owner in (None, "default", "alice", None):
+            runtime = SimpleNamespace(context={"user_id": owner, "thread_id": "t", "thread_incarnation": "i"}, config={})
+            if requires_owner and owner is None:
+                with pytest.raises(ToolException, match="execution user"):
+                    await submit.coroutine(deerflow_runtime=runtime, topic="report")
+            else:
+                await submit.coroutine(deerflow_runtime=runtime, topic="report")
+
+    expected = ["default", "alice"] if requires_owner else ["default", "default", "alice", "default"]
+    assert [call["request"].user_id for call in submitter.calls] == expected
 
 
 @pytest.mark.asyncio

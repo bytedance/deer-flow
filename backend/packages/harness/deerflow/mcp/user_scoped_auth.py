@@ -27,7 +27,7 @@ from typing import Any
 
 from langchain_core.tools import ToolException
 
-from deerflow.config.extensions_config import ExtensionsConfig, McpUserScopedAuthConfig
+from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, McpUserScopedAuthConfig
 from deerflow.mcp.client import build_server_params, without_env_var
 from deerflow.mcp.headers import (
     apply_header_overrides,
@@ -136,6 +136,13 @@ def _current_runtime() -> Any | None:
         return None
 
 
+def get_http_user_auth(server: McpServerConfig) -> McpUserScopedAuthConfig | None:
+    """Return the user mapping shared by HTTP/SSE calls and durable task admission."""
+    if server.type in ("http", "sse") and server.user_auth is not None and server.user_auth.enabled:
+        return server.user_auth
+    return None
+
+
 def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> Any | None:
     """Build a tool interceptor injecting per-user credentials, or ``None``.
 
@@ -149,13 +156,10 @@ def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> A
     # adapter's case-sensitive connection merge (see ``mcp/headers.py``).
     spellings_by_server: dict[str, dict[str, str]] = {}
     for server_name, server_config in extensions_config.get_enabled_mcp_servers().items():
-        if server_config.user_auth is None or not server_config.user_auth.enabled:
+        user_auth = get_http_user_auth(server_config)
+        if user_auth is None:
             continue
-        if server_config.type not in ("sse", "http"):
-            # Stdio credentials are injected by the pooled-session wrapper,
-            # rather than through HTTP request metadata.
-            continue
-        user_auth_by_server[server_name] = server_config.user_auth
+        user_auth_by_server[server_name] = user_auth
         spellings_by_server[server_name] = header_spellings(server_config.headers)
 
     if not user_auth_by_server:
