@@ -1386,24 +1386,27 @@ def _build_pod(
                 value=_pod_environment_value(LARK_BROKER_URL),
             )
         )
-    applied_keys = []
     dropped_keys = []
     for name, value in sorted((environment or {}).items()):
         if name in RESERVED_SANDBOX_ENVIRONMENT_KEYS:
             dropped_keys.append(name)
             continue
-        applied_keys.append(name)
         sandbox_env.append(k8s_client.V1EnvVar(name=name, value=_pod_environment_value(value)))
     # Record what was trimmed so an operator can see why fewer variables than
     # configured reach the Pod, including direct callers that bypass the
-    # Gateway trim. Key names only, never values.
+    # Gateway trim. Key names only, never values. env.applied/keys_hash cover
+    # the Pod's full env, including the dedicated AIO_BASH_MAX_SESSIONS /
+    # MAX_SHELL_SESSIONS / DEERFLOW_LARK_BROKER_URL entries added above, so
+    # the count matches what the container actually receives.
+    pod_env_keys = sorted(var.name for var in sandbox_env)
     logger.log(
         logging.INFO if dropped_keys else logging.DEBUG,
-        "sandbox.provision_requested stage=provisioner env.count=%d env.applied=%d dropped_keys=%s keys_hash=%s",
+        "sandbox.provision_requested stage=provisioner sandbox_id=%s env.count=%d env.applied=%d dropped_keys=%s keys_hash=%s",
+        sandbox_id,
         len(environment or {}),
-        len(applied_keys),
+        len(pod_env_keys),
         ",".join(dropped_keys),
-        hashlib.sha256("\n".join(applied_keys).encode()).hexdigest()[:16],
+        hashlib.sha256("\n".join(pod_env_keys).encode()).hexdigest()[:16],
     )
     return k8s_client.V1Pod(
         metadata=k8s_client.V1ObjectMeta(

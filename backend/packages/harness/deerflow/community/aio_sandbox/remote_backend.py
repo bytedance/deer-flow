@@ -139,16 +139,18 @@ def _is_usable_sandbox_url(url: str) -> bool:
     return True
 
 
-def operator_provisioner_environment(environment: Mapping[str, str] | None, *, stage: str = "backend") -> dict[str, str]:
+def operator_provisioner_environment(environment: Mapping[str, str] | None) -> dict[str, str]:
     """Return the ``sandbox.environment`` entries that actually reach the provisioner.
 
     Keys the provider fills from dedicated request fields are dropped here, so
     the published entry limit counts operator entries only. Gateway start-up
-    and ``RemoteSandboxBackend`` both go through this function; a map that one
-    of them publishes and the other trims would drift.
+    validation and ``RemoteSandboxBackend`` both trim through this rule; a map
+    that one of them publishes and the other trims would drift. This helper
+    deliberately does not log: the ``sandbox.provision_requested`` record is
+    emitted per provisioning request in ``_provisioner_create``, so start-up
+    validation never looks like a request that did not happen.
     """
-    forwarded, dropped_keys = _trim_operator_environment(environment)
-    _log_provision_requested(stage, len(environment or {}), forwarded, dropped_keys)
+    forwarded, _dropped_keys = _trim_operator_environment(environment)
     return forwarded
 
 
@@ -158,15 +160,15 @@ def _trim_operator_environment(environment: Mapping[str, str] | None) -> tuple[d
     return forwarded, dropped_keys
 
 
-def _log_provision_requested(stage: str, received_count: int, forwarded: Mapping[str, str], dropped_keys: list[str]) -> None:
+def _log_provision_requested(sandbox_id: str, received_count: int, forwarded: Mapping[str, str], dropped_keys: list[str]) -> None:
     # Record what was trimmed so an operator can see why fewer variables than
     # configured reach the Pod. Key names only, never values: these entries
     # commonly carry credentials. INFO only when something was actually
     # trimmed; a clean pass on every sandbox create would drown the signal.
     logger.log(
         logging.INFO if dropped_keys else logging.DEBUG,
-        "sandbox.provision_requested stage=%s env.count=%d env.applied=%d dropped_keys=%s keys_hash=%s",
-        stage,
+        "sandbox.provision_requested stage=backend sandbox_id=%s env.count=%d env.applied=%d dropped_keys=%s keys_hash=%s",
+        sandbox_id,
         received_count,
         len(forwarded),
         ",".join(dropped_keys),
@@ -578,7 +580,7 @@ class RemoteSandboxBackend(SandboxBackend):
         )
         if provisioner_extra_mounts:
             payload["extra_mounts"] = provisioner_extra_mounts
-        _log_provision_requested("backend", self._environment_received_count, self._environment, self._environment_dropped_keys)
+        _log_provision_requested(sandbox_id, self._environment_received_count, self._environment, self._environment_dropped_keys)
         try:
             resp = requests.post(
                 f"{self._provisioner_url}/api/sandboxes",

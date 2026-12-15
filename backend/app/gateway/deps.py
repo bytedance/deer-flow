@@ -441,7 +441,7 @@ def _validate_provisioner_environment(config: AppConfig) -> None:
     from deerflow.community.aio_sandbox.remote_backend import check_provisioner_environment, operator_provisioner_environment
 
     try:
-        check_provisioner_environment(operator_provisioner_environment(environment, stage="startup-validation"))
+        check_provisioner_environment(operator_provisioner_environment(environment))
     except ValueError as exc:
         raise SystemExit(f"{exc}. Correct sandbox.environment in config.yaml, or remove it to use the image defaults.") from None
 
