@@ -98,10 +98,10 @@ sandbox/artifact API.
 
 An embedded client without a caller still stores files under `default`.
 Its lead agent and direct Tasks skip personal tools and user-mapped stdio
-discovery. HTTP/SSE servers with `user_auth` require an execution user even
-with `on_missing: "passthrough"`, which applies to identified users without
-a mapping. A host that explicitly supplies `user_id="default"` selects that
-user as usual. Static servers continue to work without a caller.
+discovery. HTTP/SSE servers with `user_auth` apply their existing `on_missing`
+policy to anonymous calls. They deny the call by default or forward static
+headers when the operator selects `passthrough`. An explicit `user_id="default"`
+selects that user's mapping as usual. Static servers still work without a caller.
 
 ## Per-user stdio credentials
 

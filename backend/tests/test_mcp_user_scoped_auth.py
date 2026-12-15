@@ -117,16 +117,26 @@ def test_on_missing_passthrough_keeps_static_headers():
 
 
 @pytest.mark.no_auto_user
+@pytest.mark.parametrize("transport", ["http", "sse"])
 @pytest.mark.parametrize("missing", ["deny", "passthrough"])
-def test_storage_fallback_cannot_select_default_user_mapping(missing):
-    interceptor = build_user_scoped_auth_interceptor(_config(users={"default": "Bearer fixture"}, on_missing=missing))
+@pytest.mark.parametrize("users", [{}, {"default": ""}, {"default": "Bearer fixture"}])
+def test_storage_fallback_cannot_select_default_user_mapping(transport, missing, users):
+    config = _config(users=users, on_missing=missing)
+    config.mcp_servers["shared-http"].type = transport
+    interceptor = build_user_scoped_auth_interceptor(config)
     assert interceptor is not None
-    handler = AsyncMock()
-    with pytest.raises(ToolException):
-        asyncio.run(interceptor(_request(runtime=SimpleNamespace(context={})), handler))
-    handler.assert_not_awaited()
-    result = asyncio.run(interceptor(_request(runtime=_runtime_for_user("default")), _echo_handler))
-    assert result.headers["Authorization"] == "Bearer fixture"
+    request = _request(headers={"Authorization": "Bearer static"}, runtime=SimpleNamespace(context={}))
+    if missing == "passthrough":
+        forwarded = asyncio.run(interceptor(request, _echo_handler))
+        assert forwarded.headers == {"Authorization": "Bearer static"}
+    else:
+        handler = AsyncMock()
+        with pytest.raises(ToolException):
+            asyncio.run(interceptor(request, handler))
+        handler.assert_not_awaited()
+    if users.get("default"):
+        result = asyncio.run(interceptor(_request(runtime=_runtime_for_user("default")), _echo_handler))
+        assert result.headers["Authorization"] == "Bearer fixture"
 
 
 @pytest.mark.asyncio

@@ -174,15 +174,14 @@ def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> A
         if runtime is None:
             runtime = _current_runtime()
         user_id = resolve_runtime_owner(runtime)
-        if not user_id:
-            raise ToolException("An execution user is required for this user-scoped MCP server")
-        # Empty string covers a `$ENV_VAR` reference whose variable was unset:
-        # ExtensionsConfig.resolve_env_variables stores "" for those, and an
-        # empty credential must fail closed rather than send an empty header.
-        credential = user_auth.users.get(user_id, "")
+        # An absent owner has no mapping, even if "default" has one. Apply
+        # the same missing-credential policy as for an empty $ENV_VAR.
+        credential = user_auth.users.get(user_id, "") if user_id else ""
         if not credential:
             if user_auth.on_missing == "passthrough":
                 return await handler(request)
+            if not user_id:
+                raise ToolException("An execution user is required for this user-scoped MCP server")
             logger.warning(
                 "Denied MCP tool call to server '%s': no user-scoped credential for user '%s'",
                 request.server_name,
