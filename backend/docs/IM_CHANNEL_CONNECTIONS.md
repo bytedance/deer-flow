@@ -206,6 +206,10 @@ the last card is clipped and marked `... (truncated)`. A retry of a partially
 delivered answer resumes after the cards already sent, and a reply to any of the
 cards continues the conversation.
 
+Feishu cards show Markdown images with URL targets as links. Image examples
+inside code stay literal. A closing fence ends the example with either LF or
+CRLF line endings.
+
 Discord caps a message at 2,000 characters, so a longer answer is sent as
 several messages, split at line breaks where possible. When a split falls inside
 a code block, the message ends with closing backticks and the next one reopens
