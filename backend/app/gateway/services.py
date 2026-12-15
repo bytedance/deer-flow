@@ -124,7 +124,7 @@ from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, ensure_trace_con
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.file_io import await_drained
 from deerflow.utils.goal_objective import normalize_goal_objective
-from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_KEY, ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY, message_to_text
+from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_KEY, ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY, is_synthetic_hint_metadata, message_to_text
 from deerflow.utils.thread_id import validate_thread_id
 
 if TYPE_CHECKING:
@@ -505,11 +505,15 @@ def _skips_input_guardrail(additional_kwargs: dict[str, Any], name: Any) -> bool
     """Whether these markers would make ``InputSanitizationMiddleware`` skip a message.
 
     Mirrors ``is_genuine_user_message`` exactly, truthiness included: a
-    ``summary`` name, or a truthy ``hide_from_ui`` without a valid human-input
-    reply. Keying off key presence instead would mark ``hide_from_ui: False``,
-    which never skipped the guardrail and so needs no mark.
+    ``summary`` name, a transient synthetic hint name (unless the untrusted or
+    framed-caller markers override it), or a truthy ``hide_from_ui`` without a
+    valid human-input reply. Keying off key presence instead would mark
+    ``hide_from_ui: False``, which never skipped the guardrail and so needs no
+    mark.
     """
     if name == _SUMMARY_MESSAGE_NAME:
+        return True
+    if is_synthetic_hint_metadata(additional_kwargs, name):
         return True
     return bool(additional_kwargs.get("hide_from_ui")) and read_human_input_response(additional_kwargs) is None
 
@@ -517,11 +521,12 @@ def _skips_input_guardrail(additional_kwargs: dict[str, Any], name: Any) -> bool
 def _mark_untrusted_framework_markers(additional_kwargs: dict[str, Any], name: Any) -> dict[str, Any]:
     """Mark a caller's message whose markers would skip the input guardrail.
 
-    ``is_genuine_user_message`` reads ``hide_from_ui`` and a human
-    ``name="summary"`` as proof the framework wrote the message, and the guardrail
-    skips those — so a caller able to set either one placed raw
-    ``<system-reminder>`` text outside the user-input boundary markers, which the
-    lead-agent prompt declares trusted internal framework data.
+    ``is_genuine_user_message`` reads ``hide_from_ui``, a human
+    ``name="summary"``, or a transient synthetic hint name as proof the framework
+    wrote the message, and the guardrail skips those — so a caller able to set
+    any of them placed raw ``<system-reminder>`` text outside the user-input
+    boundary markers, which the lead-agent prompt declares trusted internal
+    framework data.
 
     The markers are deliberately *kept*. ``hide_from_ui`` has a second,
     legitimate role: three frontend senders (quoted conversation context, sidecar

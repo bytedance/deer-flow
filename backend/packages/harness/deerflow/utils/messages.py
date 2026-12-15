@@ -293,25 +293,30 @@ def restore_original_human_message(message: HumanMessage) -> HumanMessage:
     )
 
 
-def is_synthetic_hint_message(message: object) -> bool:
-    """Return whether *message* is a transient framework hint for one model call.
+def is_synthetic_hint_metadata(additional_kwargs: Mapping[str, Any] | None, name: Any) -> bool:
+    """Return whether metadata/name identify a transient framework hint.
 
     A caller-supplied message may carry one of these names; the Gateway marks
     such content with :data:`UNTRUSTED_INPUT_KEY` (or sanitization frames it
     with :data:`ORIGINAL_USER_CONTENT_KEY`), and that is caller input, not a
-    framework hint.
+    framework hint. Truthiness matches the other untrusted-input readers so a
+    persisted truthy mark cannot disagree with the guardrail.
     """
-    if not isinstance(message, HumanMessage):
+    if name not in SYNTHETIC_HINT_MESSAGE_NAMES:
         return False
-    if getattr(message, "name", None) not in SYNTHETIC_HINT_MESSAGE_NAMES:
-        return False
-    additional_kwargs = getattr(message, "additional_kwargs", None)
     if isinstance(additional_kwargs, Mapping):
-        if additional_kwargs.get(UNTRUSTED_INPUT_KEY) is True:
+        if additional_kwargs.get(UNTRUSTED_INPUT_KEY):
             return False
         if isinstance(additional_kwargs.get(ORIGINAL_USER_CONTENT_KEY), str):
             return False
     return True
+
+
+def is_synthetic_hint_message(message: object) -> bool:
+    """Return whether *message* is a transient framework hint for one model call."""
+    if not isinstance(message, HumanMessage):
+        return False
+    return is_synthetic_hint_metadata(getattr(message, "additional_kwargs", None), getattr(message, "name", None))
 
 
 def is_real_user_message(message: object) -> bool:
