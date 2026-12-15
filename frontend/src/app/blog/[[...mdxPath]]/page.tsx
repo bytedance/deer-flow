@@ -1,13 +1,16 @@
 import { notFound } from "next/navigation";
 import { importPage } from "nextra/pages";
-import { cache } from "react";
+import { LastUpdated } from "nextra-theme-docs";
+import { cache, type ComponentProps } from "react";
 
+import { PostByline } from "@/components/landing/post-byline";
 import { PostList, PostMeta } from "@/components/landing/post-list";
 import {
   BLOG_LANGS,
   type BlogLang,
   formatTagName,
   getAllPosts,
+  getBlogAuthors,
   getBlogIndexData,
   getPreferredBlogLang,
 } from "@/core/blog";
@@ -16,15 +19,28 @@ import { getI18n } from "@/core/i18n/server";
 import { useMDXComponents as getMDXComponents } from "../../../mdx-components";
 
 // eslint-disable-next-line @typescript-eslint/unbound-method
-const Wrapper = getMDXComponents().wrapper;
+const { wrapper: Wrapper, h1: H1, h2: H2 } = getMDXComponents();
 
-function isBlogLang(value: string): value is BlogLang {
-  return BLOG_LANGS.includes(value as BlogLang);
+// Existing posts start with a Markdown title. A post that starts with prose
+// needs its front matter title above the byline, even if it has later sections.
+function getTitleHeading(sourceCode: string) {
+  const body = sourceCode
+    .replace(/^---[ \t]*\r?\n[\s\S]*?\n---[ \t]*\r?\n/, "")
+    .trimStart();
+  if (body.startsWith("# ")) return "h1";
+  if (body.startsWith("## ")) return "h2";
+}
+
+async function resolveBlogLang(queryLang: unknown) {
+  const requested = BLOG_LANGS.find((lang) => lang === queryLang);
+  if (requested) return requested;
+  const { locale } = await getI18n();
+  return getPreferredBlogLang(locale);
 }
 
 const loadBlogPage = cache(async function loadBlogPage(
   mdxPath: string[] | undefined,
-  preferredLang?: (typeof BLOG_LANGS)[number],
+  preferredLang?: BlogLang,
 ) {
   const slug = mdxPath ?? [];
   const matches = await Promise.all(
@@ -57,11 +73,15 @@ const loadBlogPage = cache(async function loadBlogPage(
     return null;
   }
 
+  const authors = getBlogAuthors(selected.page.metadata);
   return {
     ...selected.page,
+    authors,
     lang: selected.lang,
     metadata: {
       ...selected.page.metadata,
+      // Next.js also reads `authors` for document metadata.
+      authors: authors.map(({ name, url }) => ({ name, url })),
       languages: availableMatches.map(({ lang }) => lang),
     },
     slug,
@@ -71,8 +91,6 @@ const loadBlogPage = cache(async function loadBlogPage(
 export async function generateMetadata(props) {
   const params = await props.params;
   const mdxPath = params.mdxPath ?? [];
-  const { locale } = await getI18n();
-  const preferredLang = getPreferredBlogLang(locale);
 
   if (mdxPath.length === 0) {
     return {
@@ -86,6 +104,7 @@ export async function generateMetadata(props) {
     };
   }
 
+  const preferredLang = await resolveBlogLang((await props.searchParams)?.lang);
   const page = await loadBlogPage(mdxPath, preferredLang);
 
   if (!page) {
@@ -97,15 +116,8 @@ export async function generateMetadata(props) {
 
 export default async function Page(props) {
   const params = await props.params;
-  const searchParams = await props.searchParams;
   const mdxPath = params.mdxPath ?? [];
-  const { locale } = await getI18n();
-  const localePreferredLang = getPreferredBlogLang(locale);
-  const queryLang = searchParams?.lang;
-  const preferredLang =
-    typeof queryLang === "string" && isBlogLang(queryLang)
-      ? queryLang
-      : localePreferredLang;
+  const preferredLang = await resolveBlogLang((await props.searchParams)?.lang);
 
   if (mdxPath.length === 0) {
     const posts = await getAllPosts(preferredLang);
@@ -155,7 +167,27 @@ export default async function Page(props) {
     notFound();
   }
 
-  const { default: MDXContent, toc, metadata, sourceCode, lang, slug } = page;
+  const {
+    default: MDXContent,
+    toc,
+    metadata: { timestamp, ...metadata },
+    sourceCode,
+    lang,
+    slug,
+    authors,
+  } = page;
+  const byline = authors.length > 0 && <PostByline authors={authors} />;
+  const titleHeading = byline && getTitleHeading(sourceCode);
+  const Heading = titleHeading === "h1" ? H1 : H2;
+  // Nextra includes h2 in the TOC but omits h1. Keep its original anchors.
+  const components = titleHeading && {
+    [titleHeading]: (props: ComponentProps<"h1" | "h2">) => (
+      <>
+        <Heading {...props} />
+        {(titleHeading === "h1" || props.id === toc[0]?.id) && byline}
+      </>
+    ),
+  };
   const postMetaData = metadata as {
     date?: string;
     languages?: string[];
@@ -172,7 +204,24 @@ export default async function Page(props) {
         languages={postMetaData.languages}
         pathname={slug.length === 0 ? "/blog" : `/blog/${slug.join("/")}`}
       />
-      <MDXContent {...props} params={{ ...params, lang, mdxPath: slug }} />
+      {byline && !titleHeading && (
+        <>
+          <H2>{metadata.title}</H2>
+          {byline}
+        </>
+      )}
+      <MDXContent
+        {...props}
+        components={components}
+        params={{ ...params, lang, mdxPath: slug }}
+      />
+      {/* Render directly because Nextra's wrapper can clone an unresolved
+          LastUpdated component during server rendering. */}
+      {timestamp && (
+        <div className="text-muted-foreground mt-12 text-end text-xs">
+          <LastUpdated date={new Date(timestamp)} />
+        </div>
+      )}
     </Wrapper>
   );
 }
