@@ -5,6 +5,7 @@ import os
 import re
 import uuid
 from collections import defaultdict
+from contextlib import aclosing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -536,13 +537,16 @@ async def test_evicted_last_event_id_yields_gap_before_partial_replay():
     bridge = MemoryStreamBridge(queue_maxsize=2)
     run_id = "run-evicted-cursor"
     await bridge.publish(run_id, "e1", {"step": 1})
+    async with aclosing(bridge.subscribe(run_id)) as initial:
+        e1_id = (await anext(initial)).id
     await bridge.publish(run_id, "e2", {"step": 2})
-
-    stream = bridge._streams[run_id]
-    e1_id = stream.events[0].id
     await bridge.publish(run_id, "e3", {"step": 3})  # trims e1
     await bridge.publish(run_id, "e4", {"step": 4})  # trims the unread e2
+    await bridge.publish(run_id, "e5", {"step": 5})  # physical slots now hold e5, e4
     await bridge.publish_end(run_id)
+    first, last, end = [entry async for entry in bridge.subscribe(run_id)]
+    assert [first.event, last.event] == ["e4", "e5"]
+    assert end is END_SENTINEL
 
     received = []
     async for entry in bridge.subscribe(
@@ -555,8 +559,8 @@ async def test_evicted_last_event_id_yields_gap_before_partial_replay():
     assert received == [
         StreamGap(
             requested_event_id=e1_id,
-            earliest_available_event_id=stream.events[0].id,
-            latest_available_event_id=stream.events[-1].id,
+            earliest_available_event_id=first.id,
+            latest_available_event_id=last.id,
         )
     ]
 
@@ -576,11 +580,13 @@ async def test_slow_subscriber_yields_gap_after_buffer_trim():
     await bridge.publish(run_id, "e3", {"step": 3})
     await bridge.publish(run_id, "e4", {"step": 4})
 
-    stream = bridge._streams[run_id]
+    async with aclosing(bridge.subscribe(run_id)) as replay:
+        earliest, latest = await anext(replay), await anext(replay)
+        assert [earliest.event, latest.event] == ["e3", "e4"]
     assert await anext(subscriber) == StreamGap(
         requested_event_id=first.id,
-        earliest_available_event_id=stream.events[0].id,
-        latest_available_event_id=stream.events[-1].id,
+        earliest_available_event_id=earliest.id,
+        latest_available_event_id=latest.id,
     )
     with pytest.raises(StopAsyncIteration):
         await anext(subscriber)

@@ -87,11 +87,10 @@ class MemoryStreamBridge(StreamBridge):
         """Check whether the ID has the memory bridge's replay cursor format."""
         return event_id is not None and MemoryStreamBridge._parse_event_seq(event_id) is not None
 
-    @staticmethod
-    def _make_gap(stream: _RunStream, requested_event_id: str | None) -> StreamGap:
+    def _make_gap(self, stream: _RunStream, requested_event_id: str | None) -> StreamGap:
         if not stream.events:
             return StreamGap(requested_event_id, None, None)
-        oldest = stream.start_offset % len(stream.events)
+        oldest = stream.start_offset % self._maxsize
         return StreamGap(requested_event_id, stream.events[oldest].id, stream.events[oldest - 1].id)
 
     def _resolve_start_offset(self, stream: _RunStream, last_event_id: str | None) -> int | StreamGap:
