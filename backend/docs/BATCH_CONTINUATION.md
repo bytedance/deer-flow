@@ -11,9 +11,12 @@ self-references and cycles are rejected before saving. Dependent items consume n
 worker slot until every prerequisite succeeds without a guardrail stop reason.
 Retryable attempts keep dependents waiting; exhausted failures, cancellation or
 terminal capped results fail unstarted descendants. Independent items continue.
-When the Gateway records a prerequisite's final failure, it fails unstarted
-descendants in the same transaction. Retrying the prerequisite alone leaves
-those descendants failed. Retry each blocked item you want to run.
+When the Gateway records a final failure or a capped partial result, it fails
+unstarted descendants in the same transaction. A paused batch can then finish
+without a resume if all items are terminal, making a requested follow-up
+eligible for the usual admission checks. If independent work is still pending,
+the batch stays paused. Retrying a failed prerequisite alone leaves its
+descendants failed. Retry each blocked item you want to run.
 
 **Paused batches after an upgrade.** This rule applies to failures recorded by
 the updated Gateway. An older Gateway may have left A failed and its dependent

@@ -319,3 +319,27 @@ async def test_capped_attempt_can_retry_before_releasing_its_dependent(repo):
     ready = await claim(repo)
     assert [item["item_key"] for item in ready] == ["b"]
     assert ready[0]["attempt"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("independent", [False, True])
+async def test_paused_batch_propagates_capped_result_without_another_poll(repo, independent):
+    items = [{"key": "a", "prompt": "Read A"}, {"key": "b", "prompt": "Use A", "depends_on": ["a"]}, {"key": "d", "prompt": "Use B", "depends_on": ["b"]}]
+    if independent:
+        items.append({"key": "c", "prompt": "Independent work"})
+    await create(repo, items, max_live_items=1, continuation={"prompt": "Summarize"})
+    (item,) = await claim(repo)
+    assert item["item_key"] == "a"
+    await repo.pause_batch("batch", user_id="owner")
+    assert await finish(repo, item, stop_reason="turn_capped")
+
+    # A paused batch with no expired lease gets no further item poll.
+    rows = await repo.list_items("batch", user_id="owner", include_result=True)
+    assert rows[0]["status"] == "succeeded" and rows[0]["result"] == "A useful result"
+    assert [(row["status"], row["attempt"]) for row in rows[1:3]] == [("failed", 0), ("failed", 0)]
+    batch = await repo.get_batch("batch", user_id="owner")
+    assert batch["status"] == ("paused" if independent else "completed")
+    if independent:
+        assert rows[3]["status"] == "pending"
+    followups = await repo.claim_continuations(now=datetime.now(UTC), lease_owner="lead", lease_seconds=120)
+    assert [entry["id"] for entry in followups] == ([] if independent else ["batch"])
