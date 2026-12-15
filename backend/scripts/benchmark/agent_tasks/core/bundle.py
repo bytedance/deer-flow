@@ -671,7 +671,18 @@ def stray_trial_directories(out: Path) -> list[Path]:
 
 
 def read_grades(out: Path) -> list[GradeRecord]:
-    return [GradeRecord.model_validate(row) for row in read_jsonl(out / GRADES_FILE)]
+    path = out / GRADES_FILE
+    grades = []
+    with path.open(encoding="utf-8") as handle:
+        for number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            try:
+                grades.append(GradeRecord.model_validate(json.loads(line)))
+            except ValueError as error:
+                # A row can hold the error text of a trial, so the message names the line and not its content.
+                raise ValueError(f"{path} line {number} is not a grade this version can read ({_unreadable(error)}). Run grade again.") from error
+    return grades
 
 
 def read_experiment(out: Path) -> ExperimentRecord | None:
@@ -701,5 +712,5 @@ def _unreadable(error: Exception) -> str:
         found = [f"{'.'.join(str(part) for part in item['loc']) or 'record'}: {item['type']}" for item in error.errors(include_url=False, include_context=False, include_input=False)]
         return ", ".join(found[:5]) + (f" and {len(found) - 5} more" if len(found) > 5 else "")
     if isinstance(error, json.JSONDecodeError):
-        return f"not JSON at line {error.lineno}"
+        return "not JSON"
     return type(error).__name__

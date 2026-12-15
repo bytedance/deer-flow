@@ -1029,9 +1029,28 @@ def test_an_invalid_plan_is_refused_by_field_name_without_echoing_its_values(tmp
         assert "execution_id: missing" in captured.err
         assert not (tmp_path / REPORT_JSON_FILE).exists() and not (tmp_path / REPORT_MD_FILE).exists()
     (tmp_path / EXPERIMENT_FILE).write_text('{"name": "PRIVATE-HEADER"', encoding="utf-8")
-    with pytest.raises(ValueError, match="not JSON at line 1") as refused:
+    with pytest.raises(ValueError, match="not JSON") as refused:
         read_experiment(tmp_path)
     assert "PRIVATE-HEADER" not in str(refused.value)
+
+
+def test_an_invalid_grade_row_is_refused_by_line_and_field_without_echoing_the_row(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    synthetic.write_trial(tmp_path, task_id=SALES, status="harness_error", error=TrialError(phase="setup", type="RuntimeError", message="PRIVATE-TRIAL-TEXT"))
+    grade_output(tmp_path)
+    row = json.loads((tmp_path / GRADES_FILE).read_text(encoding="utf-8"))
+    assert "PRIVATE-TRIAL-TEXT" in row["triage_reason"]
+    del row["triage"]
+    (tmp_path / GRADES_FILE).write_text("\n" + json.dumps(row) + "\n", encoding="utf-8")
+    for mode in ([], ["--verbose"], ["--json"], ["--markdown"]):
+        assert cli.main(["report", str(tmp_path), *mode]) == 2
+        captured = capsys.readouterr()
+        assert captured.out == "" and f"{GRADES_FILE} line 2" in captured.err and "triage: missing" in captured.err
+        assert "PRIVATE-TRIAL-TEXT" not in captured.err
+    (tmp_path / GRADES_FILE).write_text('{"triage_reason": "PRIVATE-TRIAL-TEXT"', encoding="utf-8")
+    with pytest.raises(ValueError, match="line 1 is not a grade this version can read .not JSON.") as refused:
+        read_grades(tmp_path)
+    assert "PRIVATE-TRIAL-TEXT" not in str(refused.value)
+    assert not (tmp_path / REPORT_JSON_FILE).exists() and not (tmp_path / REPORT_MD_FILE).exists()
 
 
 def test_grade_distinguishes_failed_verification_from_errors_after_identity(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
