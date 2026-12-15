@@ -102,16 +102,22 @@ discovery. Ordinary HTTP/SSE calls with `user_auth` follow the existing
 `on_missing` policy for anonymous callers. They deny the call by default or
 forward static headers when the operator selects `passthrough`. An explicit
 `user_id="default"` selects that user's mapping as usual. Static servers still
-work without a caller. The embedded client checks the selected servers again
-on each turn, including anonymous turns, so enabling per-user authentication
+work without a caller. On each turn, including anonymous turns, the embedded
+client rechecks the selected deployment servers. Enabling per-user authentication
 invalidates a graph built with static tools. This includes changes to
 `$VAR` values made inside the embedded process. A shared MCP cache reset
 also refreshes the graph. If another client retires a stdio binding, the
 next turn rebuilds the affected graph even if the original settings have
 been restored. If discovery fails for every selected deployment server,
-the next turn retries it. Healthy tools stay available during that retry.
-An unselected server cannot mask the failure. A successful empty catalog
-stays cached.
+the next turn retries discovery. With a partial deployment catalog, the
+client retries only missing servers in that selection and keeps healthy
+tools available. Without a published catalog, initialization discovers
+all shared deployment servers. A successful empty catalog stays cached.
+
+The embedded client also checks the caller's personal connection definitions
+before reusing a graph. Adding, editing or removing a connection takes effect
+on the next turn. A failed discovery of a selected personal connection is
+retried on the next turn.
 
 An omitted caller can inherit the current request identity. An explicit
 `user_id=None` in run context keeps the turn anonymous even on a reused

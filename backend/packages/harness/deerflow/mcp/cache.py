@@ -905,7 +905,7 @@ def _wait_for_initialization(generation: int | None) -> None:
         _init_condition.wait_for(lambda: _cache_initialized or _initializing_generation != generation)
 
 
-async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None) -> list[BaseTool]:
+async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None, _retry_servers: set[str] | None = None) -> list[BaseTool]:
     """Initialize and cache MCP tools.
 
     This should be called once at application startup.
@@ -926,6 +926,9 @@ async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None) 
                 return _mcp_tools_cache or []
 
             if _initializing_generation is None:
+                # A reset can supersede the caller's publication before we
+                # acquire the claim. Cold initialization still covers all servers.
+                retry_servers = _retry_servers if _cache_initialized else None
                 claim_generation = _cache_generation
                 _initializing_generation = claim_generation
                 break
@@ -1016,6 +1019,7 @@ async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None) 
                     # personal-domain-only state keeps its domain boundary.
                     logger.info("Shared MCP cache reset generation changed before this claim; retiring local MCP state")
                     retired_before_claim = _reset_mcp_tools_cache_state_and_retire_pool_locked()
+                    retry_servers = None
                     claim_generation = _cache_generation
                     _initializing_generation = claim_generation
                     claimed_pool = get_session_pool()
@@ -1075,7 +1079,9 @@ async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None) 
                 retired_before_claim.close_all_sync()
 
         enabled_names = [name for name, server in loaded_config.get_discoverable_mcp_servers().items() if not server.uses_user_scoped_stdio_auth]
-        missing_names = [name for name in enabled_names if name not in reusable_entries]
+        # A partial publication remains shared, but only this caller's missing
+        # servers should hold up its retry. Keep all reusable siblings.
+        missing_names = [name for name in enabled_names if name not in reusable_entries and (retry_servers is None or name in retry_servers)]
         discovered_groups: dict[str, ServerDiscoveryResult] = {}
         try:
             if missing_names:
@@ -1288,7 +1294,7 @@ def get_cached_mcp_tools(*, discovery_status: McpDiscoveryStatus | None = None, 
         except RuntimeError:
             loop = None
         try:
-            discovery = initialize_mcp_tools(_retry_catalog=retry_catalog)
+            discovery = initialize_mcp_tools(_retry_catalog=retry_catalog, _retry_servers=selected_servers)
             if loop is None or loop.is_closed():
                 asyncio.run(discovery)
             elif loop.is_running():

@@ -351,12 +351,15 @@ def get_available_tools(
                             tag_mcp_tool(t)
                 from deerflow.mcp.user_tools import get_user_mcp_tools
 
+                personal_status = mcp_discovery_status if mcp_plugins != [] else None
                 try:
-                    personal_tools, personal_config = get_user_mcp_tools(personal_mcp_user_id, discovery_status=mcp_discovery_status)
+                    personal_tools, personal_config = get_user_mcp_tools(personal_mcp_user_id, discovery_status=personal_status)
                 except Exception as exc:
                     # Invalid personal credentials must neither be logged nor
                     # bypass explicit selection of the platform tools.
                     logger.warning("Could not load personal MCP tools (%s)", type(exc).__name__)
+                    if personal_status is not None:
+                        personal_status["complete"] = False
                     personal_tools, personal_config = [], ExtensionsConfig()
                 if owner and any(server.uses_user_scoped_stdio_auth for server in servers.values()):
                     from deerflow.mcp.tools import get_user_scoped_stdio_mcp_tools
@@ -393,6 +396,9 @@ def get_available_tools(
 
                     mcp_tools.extend(make_sync_tool_wrapper(get_browser_mcp_tools, "browser MCP discovery")(extensions_config, mcp_browser_user, selected))
                 extensions_config = extensions_config.model_copy(update={"mcp_servers": {**extensions_config.mcp_servers, **personal_config.mcp_servers}})
+                if personal_status is not None and (failed := personal_status.get("failed_personal_servers")):
+                    if mcp_plugins is None or not failed.isdisjoint(selected_mcp_server_names(mcp_plugins, extensions_config)):
+                        personal_status["complete"] = False
                 if mcp_plugins is not None:
                     from deerflow.capabilities.runtime import filter_mcp_plugins
 

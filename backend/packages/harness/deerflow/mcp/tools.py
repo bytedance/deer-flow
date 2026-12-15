@@ -1140,11 +1140,13 @@ class ServerDiscoveryResult:
 
 
 class McpDiscoveryStatus(TypedDict):
-    """The embedded graph may only reuse the exact stdio bindings it captured."""
+    """Evidence from tool assembly used to decide whether an embedded graph is reusable."""
 
     complete: bool
     bindings: NotRequired[tuple[ServerBinding, ...]]
     catalog_revision: NotRequired[str | None]
+    personal_servers: NotRequired[tuple[str, ...]]
+    failed_personal_servers: NotRequired[set[str]]
 
 
 def _record_stdio_bindings(status: McpDiscoveryStatus, groups: Mapping[str, ServerDiscoveryResult]) -> None:
@@ -1851,9 +1853,15 @@ async def get_mcp_tools(
     if prepared is None:
         return []
 
+    if discovery_status is not None and personal_user_id is not None:
+        # Only count attempted servers. A deliberately omitted connection
+        # or a successful tools/list with no tools is not a discovery failure.
+        discovery_status["failed_personal_servers"] = set(prepared.server_names)
     try:
         groups = await _discover_and_wrap_prepared(adapter_symbols, prepared)
         if discovery_status is not None:
+            if personal_user_id is not None:
+                discovery_status["failed_personal_servers"].difference_update(groups)
             _record_stdio_bindings(discovery_status, groups)
         return _flatten_server_tool_groups(extensions_config.get_enabled_mcp_servers(), groups)
     except (McpTaskConfigurationError, StaleMCPBindingError):

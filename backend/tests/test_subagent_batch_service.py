@@ -5,11 +5,14 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import event
 from sqlalchemy.orm import Session
+from support.mcp_cache import discovery_session as discovery_session
+from support.mcp_cache import owner_catalog as owner_catalog
+from support.mcp_cache import reconciler as reconciler
 from support.subagent_batches import batch_repository as batch_repository
 from support.subagent_batches import create_batch, finalize_item, item_state
 
@@ -343,9 +346,10 @@ async def test_submit_defaults_only_the_limits_the_caller_omitted(overrides: dic
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner", ["user-1", "default"])
 @pytest.mark.parametrize("ambient", [None, "host"])
-async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(monkeypatch, owner, ambient):
+async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_catalog, owner, ambient):
+    from langchain_mcp_adapters import sessions
+
     from deerflow.config.app_config import AppConfig
-    from deerflow.config.extensions_config import ExtensionsConfig
     from deerflow.config.sandbox_config import SandboxConfig
     from deerflow.runtime.user_context import reset_current_user, set_current_user
 
@@ -353,32 +357,20 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(monkeyp
     batch = {"id": "batch", "user_id": request.user_id, "thread_id": request.thread_id, "execution_spec": request.execution_spec}
     app = AppConfig(models=[], sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
     service = SubagentBatchService(repository=SimpleNamespace(), config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig(), app_config=app)
-    catalog_reads = []
-    deployment = ExtensionsConfig.model_validate({"mcpServers": {"mapped": {"type": "stdio", "command": "python", "user_auth": {"env_var": "SERVICE_TOKEN", "users": {owner: "fixture"}}}}})
-    discover = AsyncMock(return_value=[])
-
-    def personal_config(owner):
-        catalog_reads.append(owner)
-        return ExtensionsConfig()
-
-    monkeypatch.setattr(ExtensionsConfig, "from_file", lambda *args, **kwargs: deployment)
-    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda *, observed_config: [])
-    monkeypatch.setattr("deerflow.mcp.tools.get_user_scoped_stdio_mcp_tools", discover)
-    monkeypatch.setattr("deerflow.mcp.user_tools.load_user_mcp_config", personal_config)
+    owner_catalog(owner, ambient or "default")
     # Stop at the real lease check after off-loop tool assembly.
     repository = SimpleNamespace(renew_item_lease=AsyncMock(return_value={"valid": False}))
     lease = service_module.BatchItemLease(repository, item_id="item", owner="worker", seconds=30)
     token = set_current_user(SimpleNamespace(id=ambient)) if ambient else None
     try:
-        await service._execute_leased_item({"id": "item", "batch": batch}, lease)
+        with patch.object(sessions, "stdio_client", wraps=sessions.stdio_client) as stdio, patch.object(sessions, "sse_client", wraps=sessions.sse_client) as sse:
+            await service._execute_leased_item({"id": "item", "batch": batch}, lease)
     finally:
         if token is not None:
             reset_current_user(token)
     repository.renew_item_lease.assert_awaited_once()
-    assert catalog_reads == [ambient or "default"]
-    discover.assert_awaited_once()
-    assert discover.await_args is not None
-    assert discover.await_args.args[1] == owner
+    stdio.assert_called_once()
+    sse.assert_called_once()
 
 
 @pytest.mark.asyncio

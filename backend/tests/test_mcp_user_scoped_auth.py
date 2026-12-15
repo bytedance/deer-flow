@@ -736,9 +736,12 @@ def test_stdio_user_discovery_uses_caller_credential_with_shared_binding():
     assert "deployment-token" not in str(alice.connections["shared"])
 
 
-def test_stdio_catalog_revision_tracks_only_the_selected_user_credential(monkeypatch):
+def test_stdio_catalog_revision_tracks_only_the_selected_user_credential(monkeypatch, tmp_path):
     from deerflow.mcp.user_scoped_auth import user_scoped_mcp_catalog_revision
 
+    path = tmp_path / "extensions_config.json"
+    path.write_text("{}", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
     config = _stdio_config({"alice": "alice-a", "bob": "bob-a"})
     monkeypatch.setattr(ExtensionsConfig, "from_file", classmethod(lambda cls, config_path=None: config))
 

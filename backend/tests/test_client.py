@@ -1442,7 +1442,7 @@ class TestClientMcpSelection:
 
         personal = user_mcp_config_path(owner)
         personal.parent.mkdir(parents=True)
-        personal.write_text(json.dumps({"mcpServers": {"mine": {"type": "sse", "url": "https://mcp.example", "personal_public_network": True}}}), encoding="utf-8")
+        personal.write_text(json.dumps({"mcpServers": {"mine": {"type": "sse", "url": "https://mcp.example", "personal_public_network": True}}}), encoding="utf-8", newline="\n")
 
     @pytest.fixture
     def offline_client(self, tmp_path, monkeypatch, reconciler):  # noqa: F811
@@ -1497,7 +1497,7 @@ class TestClientMcpSelection:
             "user_auth": {"users": users, "on_missing": "passthrough"},
         }
         mapped = {"type": "stdio", "command": "fixture", "user_auth": {"env_var": "SERVICE_TOKEN", "users": users}}
-        path.write_text(json.dumps({"mcpServers": {"work": server, "mapped": mapped}}), encoding="utf-8")
+        path.write_text(json.dumps({"mcpServers": {"work": server, "mapped": mapped}}), encoding="utf-8", newline="\n")
         self._install_personal_search("default")
         catalogs = []
 
@@ -1546,7 +1546,7 @@ class TestClientMcpSelection:
 
         client, path = offline_client
         server = {"type": "stdio", "command": "fixture", "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"test-user-autouse": "fixture"}}}
-        path.write_text(json.dumps({"mcpServers": {"work": server}}), encoding="utf-8")
+        path.write_text(json.dumps({"mcpServers": {"work": server}}), encoding="utf-8", newline="\n")
         self._install_personal_search("test-user-autouse")
 
         def catalog(**owners):
@@ -1566,6 +1566,69 @@ class TestClientMcpSelection:
         assert catalog(mcp_user_id=None, personal_mcp_user_id=None) == {"work"}
         monkeypatch.setenv("FIXTURE_MCP_POLICY", "true")
         assert catalog(mcp_user_id=None, personal_mcp_user_id=None) == set()
+
+    @pytest.fixture
+    def bound_catalogs(self, monkeypatch):
+        from _agent_e2e_helpers import FakeToolCallingModel
+
+        catalogs = []
+
+        class CatalogModel(FakeToolCallingModel):
+            def bind_tools(self, tools, **kwargs):
+                catalogs.append({tool.name for tool in tools})
+                return self
+
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: CatalogModel(responses=[AIMessage(content="done")]))
+        return catalogs
+
+    @pytest.mark.no_auto_user
+    def test_personal_catalog_tracks_edits_between_turns(self, offline_client, discovery_session, bound_catalogs):
+        from deerflow.mcp.user_config import personal_server_name, user_mcp_config_path
+
+        client, path = offline_client
+        path.write_text("{}", encoding="utf-8", newline="\n")
+        personal = user_mcp_config_path("alice")
+        personal.parent.mkdir(parents=True)
+
+        def catalog():
+            client.chat("catalog", user_id="alice")
+            return {name for name in bound_catalogs[-1] if name.startswith("personal_")}
+
+        assert catalog() == set()
+        for suffix in ("a", "b"):
+            server = {"type": "sse", "url": f"https://mcp.example/{suffix}", "personal_public_network": True}
+            personal.write_text(json.dumps({"mcpServers": {"mine": server}}), encoding="utf-8", newline="\n")
+            expected = {personal_server_name("alice", "mine", server) + "_search"}
+            assert catalog() == expected
+            graph = client._agent
+            assert catalog() == expected and graph is not None and client._agent is graph
+        personal.unlink()
+        assert catalog() == set()
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("selected", [True, False])
+    def test_failed_personal_discovery_recovers_on_next_turn(self, offline_client, discovery_session, bound_catalogs, monkeypatch, selected):
+        from langchain_mcp_adapters import sessions
+
+        client, path = offline_client
+        path.write_text("{}", encoding="utf-8", newline="\n")
+        self._install_personal_search("alice")
+        if not selected:
+            directory = path.parent / "users" / "alice" / "agents" / "researcher"
+            directory.mkdir(parents=True)
+            (directory / "config.yaml").write_text(json.dumps({"name": "researcher", "mcp_plugins": ["other"]}), encoding="utf-8", newline="\n")
+            client._agent_name = "researcher"
+        with monkeypatch.context() as fault:
+            unavailable = MagicMock(side_effect=OSError("offline fixture"))
+            fault.setattr(sessions, "sse_client", unavailable)
+            client.chat("first", user_id="alice")
+            unavailable.assert_called_once()
+        assert not any(name.startswith("personal_") for name in bound_catalogs[-1])
+        initial = client._agent
+        client.chat("recovered", user_id="alice")
+        assert any(name.startswith("personal_") for name in bound_catalogs[-1]) == selected
+        assert (initial is client._agent) == (not selected)
+        assert client._agent is not None
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("shared", [False, True])
@@ -1747,41 +1810,39 @@ class TestClientMcpSelection:
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("owner", [None, "alice"])
-    def test_graph_retries_failed_policy_refresh(self, offline_client, agent_mcp_transport, discovery_session, monkeypatch, owner):
-        from _agent_e2e_helpers import FakeToolCallingModel
-
+    def test_graph_retries_failed_policy_refresh(self, offline_client, agent_mcp_transport, discovery_session, bound_catalogs, owner):
         client, path = offline_client
-        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: FakeToolCallingModel(responses=[AIMessage(content="done")]))
         servers = {
             "work": {"type": "http", "url": "https://mcp.example"},
             "mapped": {"type": "stdio", "command": "fixture", "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture"}}},
         }
-        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
         client.chat("warm", user_id=owner)
         servers["work"]["user_auth"] = {"users": {"default": "fixture"}}
-        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
         agent_mcp_transport.fail_discovery = True
         client.chat("unavailable", user_id=owner)
         assert len(agent_mcp_transport.discoveries) == 2
         assert client._agent is None
+        assert "work_search" not in bound_catalogs[-1]
+        assert ("mapped_search" in bound_catalogs[-1]) == bool(owner)
         agent_mcp_transport.fail_discovery = False
         client.chat("recovered", user_id=owner)
+        assert "work_search" in bound_catalogs[-1]
         recovered = client._agent
         client.chat("cached", user_id=owner)
+        assert "work_search" in bound_catalogs[-1]
         assert recovered is not None and client._agent is recovered
         assert len(agent_mcp_transport.discoveries) == 3
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("selected", ["mapped", "work"])
-    def test_graph_retries_only_when_selected_deployment_discovery_fails(self, offline_client, agent_mcp_transport, discovery_session, monkeypatch, selected):
-        from _agent_e2e_helpers import FakeToolCallingModel
-
+    def test_graph_retries_only_when_selected_deployment_discovery_fails(self, offline_client, agent_mcp_transport, discovery_session, bound_catalogs, selected):
         client, path = offline_client
         directory = path.parent / "users" / "alice" / "agents" / "researcher"
         directory.mkdir(parents=True)
-        (directory / "config.yaml").write_text(json.dumps({"name": "researcher", "mcp_plugins": [selected]}), encoding="utf-8")
+        (directory / "config.yaml").write_text(json.dumps({"name": "researcher", "mcp_plugins": [selected]}), encoding="utf-8", newline="\n")
         client._agent_name = "researcher"
-        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: FakeToolCallingModel(responses=[AIMessage(content="done")]))
         servers = {
             "work": {"type": "http", "url": "https://mcp.example", "capability": {"id": "work"}},
             "mapped": {"type": "stdio", "command": "fixture", "capability": {"id": "mapped"}, "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture"}}},
@@ -1789,10 +1850,11 @@ class TestClientMcpSelection:
         if selected == "work":
             # A healthy unselected server publishes a partial deployment cache.
             servers["other"] = {"type": "sse", "url": "https://mcp.example/other"}
-        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+            servers["unselected"] = {"type": "http", "url": "https://mcp.example/unused"}
+        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
         agent_mcp_transport.fail_discovery = True
         client.chat("unavailable", user_id="alice")
-        assert len(agent_mcp_transport.discoveries) == 1
+        assert len(agent_mcp_transport.discoveries) == (2 if selected == "work" else 1)
         assert (client._agent is None) == (selected == "work")
         if selected == "work":
             from deerflow.mcp.cache import get_cached_mcp_tools
@@ -1800,19 +1862,21 @@ class TestClientMcpSelection:
             assert [tool.name for tool in get_cached_mcp_tools()] == ["other_search"]
         agent_mcp_transport.fail_discovery = False
         client.chat("recovered", user_id="alice")
+        assert f"{selected}_search" in bound_catalogs[-1]
         client.chat("cached", user_id="alice")
-        assert len(agent_mcp_transport.discoveries) == (2 if selected == "work" else 1)
+        assert bound_catalogs[-1] & {f"{name}_search" for name in servers} == {f"{selected}_search"}
+        assert len(agent_mcp_transport.discoveries) == (3 if selected == "work" else 1)
         assert client._agent is not None
 
     @pytest.mark.no_auto_user
-    def test_host_tools_survive_cache_reuse_and_owner_changes(self, mcp_client):
-        client = mcp_client.client
-        mcp_client.load_config.return_value = AgentConfig(name="researcher")
+    def test_host_tools_survive_cache_reuse_and_owner_changes(self, offline_client, bound_catalogs):
+        client, path = offline_client
+        path.write_text("{}", encoding="utf-8", newline="\n")
         override = StructuredTool.from_function(lambda: "host", name="work_search", description="Host search")
         with patch.object(client, "_get_tools", return_value=[override]) as load:
             for options in ({}, {}, {"user_id": "default"}, {"user_id": "default"}, {}):
                 list(client.stream("hello", thread_id="shared", **options))
-                assert override in mcp_client.create_agent.call_args.kwargs["tools"]
+                assert override.name in bound_catalogs[-1]
         assert [call.kwargs["mcp_user_id"] for call in load.call_args_list] == [None, "default", None]
 
     @pytest.fixture

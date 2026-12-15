@@ -10,6 +10,9 @@ from unittest.mock import ANY, AsyncMock, MagicMock, create_autospec
 import pytest
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import HumanMessage
+from support.mcp_cache import discovery_session as discovery_session
+from support.mcp_cache import owner_catalog as owner_catalog
+from support.mcp_cache import reconciler as reconciler
 
 from deerflow.agents.lead_agent import agent as lead_agent_module
 from deerflow.agents.middlewares import summarization_middleware as summarization_middleware_module
@@ -172,24 +175,24 @@ def test_lead_conversation_tool_requires_callable_host_reader(monkeypatch, reade
     ("legacy", "caller"),
     [(None, None), ("default", None), ("alice", None), (None, "default"), ("alice", "default")],
 )
-def test_lead_mcp_assembly_distinguishes_storage_fallback(monkeypatch, legacy, caller):
+def test_lead_mcp_assembly_distinguishes_storage_fallback(monkeypatch, owner_catalog, legacy, caller):
     from langchain_core.runnables import RunnableConfig
-
-    import deerflow.tools as tools_module
 
     class RunConfig(RunnableConfig):
         context: dict
 
     app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
-    owners = []
-    monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: owners.append((kwargs["mcp_user_id"], kwargs["personal_mcp_user_id"])) or [])
+    app_config.tool_search.enabled = False
+    owner_catalog("default", "default")
     monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda *args, **kwargs: [])
     monkeypatch.setattr(lead_agent_module, "apply_prompt_template", lambda **kwargs: "prompt")
     monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: object())
     monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
     config = RunConfig(configurable={"user_id": legacy}, context={"user_id": caller})
-    lead_agent_module._make_lead_agent(config, app_config=app_config)
-    assert owners == [(caller, caller)]
+    graph = lead_agent_module._make_lead_agent(config, app_config=app_config)
+    names = {tool.name for tool in graph["tools"]}
+    assert ("mapped_search" in names) == (caller == "default")
+    assert any(name.startswith("personal_") for name in names) == (caller == "default")
 
 
 def test_make_lead_agent_uses_server_auth_identity_for_all_user_scoped_inputs(monkeypatch):

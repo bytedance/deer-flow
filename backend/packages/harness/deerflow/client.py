@@ -187,6 +187,7 @@ class _CachedAgent:
     graph: CompiledStateGraph
     model_name: str | None
     bindings: tuple["ServerBinding", ...] = field(default=(), repr=False)
+    personal_servers: tuple[str, ...] | None = field(default=None, repr=False)
 
 
 class DeerFlowClient:
@@ -377,6 +378,7 @@ class DeerFlowClient:
         reasoning_effort = cfg.get("reasoning_effort", getattr(agent_config, "reasoning_effort", None))
         from deerflow.mcp.cache import mcp_bindings_current
         from deerflow.mcp.user_scoped_auth import user_scoped_mcp_catalog_revision
+        from deerflow.mcp.user_tools import personal_catalog_current
 
         mcp_catalog_revision = user_scoped_mcp_catalog_revision(owner, mcp_plugins)
         # Delegation reads this run's metadata, including when the graph is cached.
@@ -421,7 +423,7 @@ class DeerFlowClient:
         # Snapshot the key and graph together; another turn may replace the
         # cache entry without affecting the graph this turn has selected.
         cached = self._agent_cache
-        if cached is not None and cached.key == key and mcp_bindings_current(cached.bindings):
+        if cached is not None and cached.key == key and mcp_bindings_current(cached.bindings) and personal_catalog_current(owner, cached.personal_servers):
             return cached.graph, cached.model_name
 
         thinking_enabled = cfg.get("thinking_enabled", True)
@@ -610,7 +612,7 @@ class DeerFlowClient:
         # Model creation can overlap an operator edit. Never store a graph
         # under a policy that differs from the one used to assemble its tools.
         if mcp_discovery_status["complete"] and mcp_discovery_status.get("catalog_revision", mcp_catalog_revision) == mcp_catalog_revision:
-            self._agent_cache = _CachedAgent(key, graph, model_name, mcp_discovery_status.get("bindings", ()))
+            self._agent_cache = _CachedAgent(key, graph, model_name, bindings=mcp_discovery_status.get("bindings", ()), personal_servers=mcp_discovery_status.get("personal_servers"))
         else:
             # Retry failed deployment or user-scoped discovery on the next turn.
             self._agent_cache = None

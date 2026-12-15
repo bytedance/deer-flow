@@ -1,5 +1,6 @@
 """Isolate deployment MCP discovery for offline cache and client tests."""
 
+import json
 import threading
 
 import pytest
@@ -73,3 +74,24 @@ def discovery_session(monkeypatch):
     monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", transport)
     monkeypatch.setattr("langchain_mcp_adapters.sessions.sse_client", transport)
     return calls
+
+
+@pytest.fixture
+def owner_catalog(tmp_path, monkeypatch, reconciler, discovery_session):
+    """Install one mapped stdio server and one personal SSE server for the requested owners."""
+    from deerflow.mcp.user_config import user_mcp_config_path
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    path = tmp_path / "extensions_config.json"
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+
+    def install(mapped_owner, personal_owner):
+        server = {"type": "stdio", "command": "fixture", "user_auth": {"env_var": "SERVICE_TOKEN", "users": {mapped_owner: "fixture"}}}
+        path.write_text(json.dumps({"mcpServers": {"mapped": server}}), encoding="utf-8", newline="\n")
+        personal = user_mcp_config_path(personal_owner)
+        personal.parent.mkdir(parents=True, exist_ok=True)
+        server = {"type": "sse", "url": "https://mcp.example", "personal_public_network": True}
+        personal.write_text(json.dumps({"mcpServers": {"mine": server}}), encoding="utf-8", newline="\n")
+
+    return install

@@ -67,6 +67,19 @@ async def _load(owner: str, config, discovery_status: McpDiscoveryStatus | None 
     return [_guard(tool, owner, source["server_name"]) for tool in tools if (source := get_mcp_source(tool))]
 
 
+def personal_catalog_current(owner: str | None, servers: tuple[str, ...] | None) -> bool:
+    """Personal runtime names include the owner and the literal connection revision."""
+    if servers is None:
+        return True
+    if not owner:
+        return False
+    try:
+        return tuple(load_user_mcp_config(owner).mcp_servers) == servers
+    except Exception:
+        # Assembly handles and reports an unreadable personal configuration.
+        return False
+
+
 def get_user_mcp_tools(owner: str | None | _AutoSentinel = AUTO, *, discovery_status: McpDiscoveryStatus | None = None):
     """Discover from one literal snapshot, with an ownership check on every call.
 
@@ -80,6 +93,9 @@ def get_user_mcp_tools(owner: str | None | _AutoSentinel = AUTO, *, discovery_st
 
         return [], ExtensionsConfig()
     config = load_user_mcp_config(owner)
+    if discovery_status is not None:
+        # Capture even the empty catalog so adding the first connection is visible.
+        discovery_status["personal_servers"] = tuple(config.mcp_servers)
     if not config.get_enabled_mcp_servers():
         return [], config
     tools = make_sync_tool_wrapper(_load, "personal MCP discovery")(owner, config, discovery_status)
