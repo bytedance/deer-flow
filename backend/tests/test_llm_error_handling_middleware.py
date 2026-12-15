@@ -3578,7 +3578,8 @@ async def test_anthropic_overloaded_stream_from_a_real_chat_model_is_retried(mon
     assert isinstance(result, AIMessage)
     assert result.content == "recovered"
     assert "deerflow_error_fallback" not in result.additional_kwargs
-    
+
+
 def test_classify_error_context_length_400_is_context_overflow() -> None:
     middleware = _build_middleware()
     exc = FakeError(
