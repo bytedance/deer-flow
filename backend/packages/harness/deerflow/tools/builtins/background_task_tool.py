@@ -119,7 +119,9 @@ async def send_task_followup(task_id: str, message: str, runtime: Runtime, reply
     """Queue a revision or answer a worker's text clarification.
 
     For an answer, copy reply_to_execution_id from the question's pending_input.
-    Omit it for queued work. Leave approvals and forms to the user in the worker.
+    Omit it for queued work. A legacy question uses the first queued input as its
+    answer. If input is already queued, check the worker for its next question.
+    Leave approvals and forms to the user in the worker.
     """
     service, runs, owner, thread = _bound(runtime)
     message = message.strip()
