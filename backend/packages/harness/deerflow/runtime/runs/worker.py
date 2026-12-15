@@ -99,7 +99,7 @@ from deerflow.runtime.goal import (
     wake_goal_after_external_wait,
     write_thread_goal,
 )
-from deerflow.runtime.goal_progress import observe_goal_operations
+from deerflow.runtime.goal_progress import observe_goal_operations, starts_goal_turn
 from deerflow.runtime.keyed_lock import AsyncKeyedLockTable
 from deerflow.runtime.run_origin import origin_kind_of
 from deerflow.runtime.runs.schemas import GOAL_RUN_HARD_STOP_REASONS
@@ -3066,13 +3066,13 @@ def _has_durable_goal_turn_receipt(checkpoint_tuple: Any, messages: list[Any]) -
         return False
     if getattr(checkpoint_tuple, "pending_writes", None):
         return False
-    visible_messages = []
-    for message in messages:
+    for message in reversed(messages):
+        # Hidden continuations and non-text input also begin a new turn.
+        if starts_goal_turn(message):
+            return False
         if _is_visible_message(message) and message_to_text(message).strip():
-            visible_messages.append(message)
-    if not visible_messages:
-        return False
-    return _message_type(visible_messages[-1]) == "ai"
+            return _message_type(message) == "ai"
+    return False
 
 
 def _ends_on_human_input_request(messages: list[Any]) -> bool:
