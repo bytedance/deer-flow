@@ -908,10 +908,32 @@ def _insert_hitl_approval_middleware(middlewares: list, final_tools: list, app_c
         hitl_config.max_actions,
     )
     # Resolve artifact handles first, then approve the concrete operation.
-    # Authorization remains inside this wrapper so edited arguments are checked
-    # by the same mandatory guardrails before reaching the bound tool.
-    index = next((i + 1 for i, middleware in enumerate(middlewares) if type(middleware).__name__ == "ArtifactResolutionMiddleware"), 0)
+    # Receipts wrap approval so denied calls still enter the ledger, while
+    # authorization/audit/write/progress/error layers stay inside approval so
+    # edited arguments are re-checked by mandatory guardrails before execution.
+    from deerflow.extensions.isolation import IsolatedMiddleware
+    from deerflow.extensions.ordering import assert_ordering
+
+    def _mw_name(middleware: object) -> str:
+        target = middleware.inner if isinstance(middleware, IsolatedMiddleware) else middleware
+        return type(target).__name__
+
+    index = next((i + 1 for i, middleware in enumerate(middlewares) if _mw_name(middleware) == "ArtifactResolutionMiddleware"), None)
+    if index is None:
+        index = next((i + 1 for i, middleware in enumerate(middlewares) if _mw_name(middleware) == "ToolReceiptMiddleware"), None)
+    if index is None:
+        policy_names = frozenset(
+            {
+                "GuardrailMiddleware",
+                "SandboxAuditMiddleware",
+                "ReadBeforeWriteMiddleware",
+                "ToolProgressMiddleware",
+                "ToolErrorHandlingMiddleware",
+            }
+        )
+        index = next((i for i, middleware in enumerate(middlewares) if _mw_name(middleware) in policy_names), 0)
     middlewares.insert(index, ToolApprovalMiddleware(hitl_config, app_config=app_config, supports_resume=supports_resume, model_name=model_name))
+    assert_ordering(middlewares, {})
 
 
 def _load_enabled_available_skills(
