@@ -1568,6 +1568,11 @@ class DeerFlowClient:
 
         Writes to extensions_config.json and reloads the cache.
 
+        Also publishes the shared MCP tools cache reset marker so peer Gateway
+        processes sharing the config directory retire their cached tools and
+        pooled sessions on their next lookup. A marker write failure is logged
+        and does not fail the already committed configuration update.
+
         Args:
             mcp_servers: Dict mapping server name to config dict.
                 Each value should contain keys like enabled, type, command, args, env, url, etc.
@@ -1587,6 +1592,7 @@ class DeerFlowClient:
             fail_mcp_reconciliation,
             finish_mcp_reconciliation,
             prepare_mcp_reconciliation,
+            publish_mcp_tools_cache_reset,
         )
 
         config_path = ExtensionsConfig.resolve_config_path()
@@ -1631,6 +1637,22 @@ class DeerFlowClient:
         if committed_failure is not None:
             _failed_pending, failure = committed_failure
             raise RuntimeError("MCP configuration was saved, but local cache reconciliation failed; retry or restart DeerFlow before relying on the changed server.") from failure
+
+        # Local reconciliation succeeded and the config is durable. Notify peer
+        # Gateway processes through the same shared marker the Gateway reset
+        # endpoint publishes; the helper also resets this process's cache so it
+        # adopts the new generation on its next lookup. A marker write failure
+        # is logged and swallowed, matching the durable-state contract of the
+        # update_skill path: it must not turn an applied config update into an
+        # error the caller would blindly retry.
+        try:
+            publish_mcp_tools_cache_reset()
+        except Exception:
+            logger.warning(
+                "MCP configuration was saved, but the shared MCP tools cache reset could not be published",
+                exc_info=True,
+            )
+
         return {"mcp_servers": {name: server.model_dump() for name, server in reloaded.mcp_servers.items()}}
 
     # ------------------------------------------------------------------

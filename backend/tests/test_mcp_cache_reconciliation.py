@@ -38,6 +38,7 @@ import json
 import logging
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -45,8 +46,9 @@ from fastapi import HTTPException
 import deerflow.mcp.cache as cache_module
 from app.gateway.routers import mcp as mcp_router
 from app.gateway.routers.mcp import McpServerStateUpdateRequest
-from deerflow.config.extensions_config import ExtensionsConfig, atomic_write_extensions_config, extensions_config_write_lock
+from deerflow.config.extensions_config import ExtensionsConfig, atomic_write_extensions_config, extensions_config_write_lock, reset_extensions_config
 from deerflow.config.file_signature import get_config_signature
+from deerflow.config.shared_reset_marker import SharedResetChange, SharedResetMarkerTracker
 from deerflow.mcp import session_pool as session_pool_module
 from deerflow.mcp.client import build_server_params, build_servers_config
 from deerflow.mcp.session_pool import (
@@ -2855,3 +2857,160 @@ async def test_metadata_change_reuses_b_and_keeps_a_session(reconciler, monkeypa
     assert _entry(pool, "A")[0] is session_a
     assert log["created"]["cmd-A"] == 1  # A's stdio process was not respawned
     assert session_pool_module.get_session_pool() is pool
+
+
+# ---------------------------------------------------------------------------
+# Embedded client MCP config updates publish the shared reset marker
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def embedded_client(monkeypatch):
+    """A ``DeerFlowClient`` on the same shared config directory as the cache."""
+    from deerflow.client import DeerFlowClient
+    from deerflow.config.database_config import DatabaseConfig
+
+    config = SimpleNamespace(database=DatabaseConfig(backend="memory"))
+    monkeypatch.setattr("deerflow.client.get_app_config", lambda: config)
+    reset_extensions_config()
+    try:
+        yield DeerFlowClient()
+    finally:
+        reset_extensions_config()
+
+
+def _snapshot_cache_process_state():
+    """Capture cache globals and the session-pool singleton as one process image."""
+    return (
+        {name: getattr(cache_module, name) for name in _TRACKED_GLOBALS},
+        session_pool_module.current_session_pool(),
+    )
+
+
+def _reset_cache_process_state():
+    """Install empty cache coordination state to simulate another process."""
+    cache_module._mcp_tools_cache = None
+    cache_module._cache_initialized = False
+    cache_module._server_tool_cache = {}
+    for name in (
+        "_config_path",
+        "_config_signature",
+        "_mcp_config_snapshot",
+        "_initialized_without_config",
+        "_cache_reset_marker_signature",
+        "_applied_mcp_revision",
+    ):
+        setattr(cache_module, name, None)
+    cache_module._init_lock = threading.RLock()
+    cache_module._init_condition = threading.Condition(cache_module._init_lock)
+    cache_module._initializing_generation = None
+    cache_module._cache_generation = 0
+    session_pool_module._pool = MCPSessionPool()
+
+
+def _restore_cache_process_state(state):
+    globals_snapshot, pool = state
+    for name, value in globals_snapshot.items():
+        setattr(cache_module, name, value)
+    session_pool_module._pool = pool
+
+
+@pytest.mark.asyncio
+async def test_update_mcp_config_publishes_shared_reset_marker_and_retires_peer_cache(reconciler, embedded_client, monkeypatch, tmp_path):
+    """An embedded-SDK config update notifies peers through the shared marker.
+
+    The peer process keeps its warm cache across the embedded client's write;
+    observing the new generation must force the conservative full retirement
+    (marker outranks selective config reconciliation), not leave its pool or
+    cached tools serving the previous configuration.
+    """
+    cfg = tmp_path / "extensions_config.json"
+    _write_config(cfg, {"A": _stdio("cmd-A1"), "B": _stdio("cmd-B1")})
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    marker_path = cache_module._cache_reset_marker_path(cfg)
+
+    _reset_cache_process_state()
+    pool = MCPSessionPool()
+    session_pool_module._pool = pool
+    _record_sessions(monkeypatch, _session_log())
+    _install_discovery(monkeypatch)
+    published = await cache_module.initialize_mcp_tools()
+    assert [tool.name for tool in published] == ["A", "B"]
+    peer_state = _snapshot_cache_process_state()
+    peer_tracker = SharedResetMarkerTracker(
+        cache_module.MCP_CACHE_RESET_MARKER,
+        resolve_config_path=lambda: cfg,
+        poll_interval_seconds=0,
+    )
+    assert peer_tracker.poll() is None
+    assert not marker_path.exists()
+
+    try:
+        _reset_cache_process_state()
+        result = embedded_client.update_mcp_config({"A": _stdio("cmd-A2"), "B": _stdio("cmd-B1")})
+    finally:
+        _restore_cache_process_state(peer_state)
+
+    assert set(result["mcp_servers"]) == {"A", "B"}
+    assert result["mcp_servers"]["A"]["command"] == "cmd-A2"
+    assert marker_path.exists(), "update_mcp_config must publish the shared MCP cache reset marker"
+    marker_payload = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert marker_payload["generation"]
+    assert peer_tracker.poll() == SharedResetChange(user_ids=None, generation=marker_payload["generation"])
+
+    assert cache_module.refresh_mcp_cache_if_active() is True
+    assert session_pool_module.get_session_pool() is not pool
+    assert pool._retired is True
+    assert cache_module._cache_initialized is False
+    assert cache_module._mcp_tools_cache is None
+    assert cache_module._applied_mcp_revision is None
+    assert cache_module._server_tool_cache == {}
+
+
+def test_update_mcp_config_publication_failure_keeps_the_applied_config(reconciler, embedded_client, monkeypatch, tmp_path, caplog):
+    """A marker that cannot be written must not turn an applied update into an error."""
+    cfg = tmp_path / "extensions_config.json"
+    _write_config(cfg, {})
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    marker_path = cache_module._cache_reset_marker_path(cfg)
+    publication_attempts: list[bool] = []
+
+    def _explode(*_args, **_kwargs):
+        publication_attempts.append(True)
+        raise OSError("marker write failed")
+
+    monkeypatch.setattr(cache_module, "publish_mcp_tools_cache_reset", _explode)
+
+    with caplog.at_level("WARNING", logger="deerflow.client"):
+        result = embedded_client.update_mcp_config({"A": _stdio("cmd-A")})
+
+    assert publication_attempts == [True], "the injected publication failure must fire"
+    assert result["mcp_servers"]["A"]["command"] == "cmd-A"
+    assert json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["A"]["command"] == "cmd-A"
+    assert cache_module._applied_mcp_revision is not None
+    assert not marker_path.exists()
+    assert [record.message for record in caplog.records if record.name == "deerflow.client"] == ["MCP configuration was saved, but the shared MCP tools cache reset could not be published"]
+
+
+def test_update_mcp_config_committed_failure_does_not_publish_shared_reset(reconciler, embedded_client, monkeypatch, tmp_path):
+    """The committed-failure path keeps its teardown contract and notifies nobody."""
+    cfg = tmp_path / "extensions_config.json"
+    _write_config(cfg, {"A": _stdio("cmd-A1")})
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    marker_path = cache_module._cache_reset_marker_path(cfg)
+    publication_attempts: list[bool] = []
+    monkeypatch.setattr(cache_module, "publish_mcp_tools_cache_reset", lambda: publication_attempts.append(True))
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("prepare failed")
+
+    monkeypatch.setattr(cache_module, "prepare_mcp_reconciliation", _boom)
+    embedded_client._agent_cache = object()
+
+    with pytest.raises(RuntimeError, match="saved, but local cache reconciliation failed"):
+        embedded_client.update_mcp_config({"A": _stdio("cmd-A2")})
+
+    assert json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["A"]["command"] == "cmd-A2"
+    assert embedded_client._agent_cache is None
+    assert publication_attempts == []
+    assert not marker_path.exists()
