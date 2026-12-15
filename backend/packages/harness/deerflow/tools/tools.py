@@ -176,6 +176,7 @@ def get_available_tools(
     chat_model: BaseChatModel | None = None,
     mcp_browser_user: str | None = None,
     mcp_user_id: str | None = None,
+    personal_mcp_user_id: str | None = None,
     mcp_discovery_status: dict[str, bool] | None = None,
     include_computer_tools: bool = False,
 ) -> list[BaseTool]:
@@ -202,6 +203,9 @@ def get_available_tools(
         scheduler_capability: Current-run host grant for conversation schedule
             management or own-schedule stopping. Omitted for embedded,
             bootstrap and subagent assembly.
+        mcp_user_id: Owner for deployment stdio mappings, including stored Batch owners.
+        personal_mcp_user_id: Caller for personal discovery. Keep the ambient
+            lookup for hosts that only supplied a deployment mapping owner.
         include_computer_tools: Assemble computer_* tools. Only the interactive
             lead assembly passes true; embedded, bootstrap, subagent and
             approval-escape callers keep the default.
@@ -344,7 +348,7 @@ def get_available_tools(
                 from deerflow.mcp.user_tools import get_user_mcp_tools
 
                 try:
-                    personal_tools, personal_config = get_user_mcp_tools(owner)
+                    personal_tools, personal_config = get_user_mcp_tools(personal_mcp_user_id)
                 except Exception as exc:
                     # Invalid personal credentials must neither be logged nor
                     # bypass explicit selection of the platform tools.

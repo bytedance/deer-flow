@@ -339,6 +339,33 @@ async def test_submit_defaults_only_the_limits_the_caller_omitted(overrides: dic
     assert (kwargs["max_live_items"], kwargs["max_running_items"]) == (live, running)
 
 
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+async def test_batch_storage_owner_does_not_select_a_personal_catalog(monkeypatch):
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.extensions_config import ExtensionsConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    request = _request()
+    batch = {"id": "batch", "user_id": request.user_id, "thread_id": request.thread_id, "execution_spec": request.execution_spec}
+    app = AppConfig(models=[], sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+    service = SubagentBatchService(repository=SimpleNamespace(), config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig(), app_config=app)
+    catalog_reads = []
+
+    def personal_config(owner):
+        catalog_reads.append(owner)
+        return ExtensionsConfig()
+
+    monkeypatch.setattr(ExtensionsConfig, "from_file", lambda *args, **kwargs: ExtensionsConfig())
+    monkeypatch.setattr("deerflow.mcp.user_tools.load_user_mcp_config", personal_config)
+    # Stop at the real lease check after off-loop tool assembly.
+    repository = SimpleNamespace(renew_item_lease=AsyncMock(return_value={"valid": False}))
+    lease = service_module.BatchItemLease(repository, item_id="item", owner="worker", seconds=30)
+    await service._execute_leased_item({"id": "item", "batch": batch}, lease)
+    repository.renew_item_lease.assert_awaited_once()
+    assert request.user_id not in catalog_reads
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("thread_incarnation", "expected_present"),

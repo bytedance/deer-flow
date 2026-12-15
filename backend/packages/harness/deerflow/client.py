@@ -68,7 +68,7 @@ from deerflow.runtime.checkpoint_mode import (
     inject_checkpoint_mode,
 )
 from deerflow.runtime.goal import DEFAULT_MAX_GOAL_CONTINUATIONS, build_goal_state, goal_thread_lock, read_thread_goal, write_thread_goal
-from deerflow.runtime.user_context import DEFAULT_USER_ID, get_current_user, get_effective_user_id, reset_current_user, resolve_config_owner, set_current_user
+from deerflow.runtime.user_context import DEFAULT_USER_ID, get_current_user, get_effective_user_id, reset_current_user, resolve_context_owner, set_current_user
 from deerflow.skills.describe import build_skill_search_setup
 from deerflow.skills.storage import get_or_new_user_skill_storage
 from deerflow.subagents.capacity import configure_subagent_execution_capacity
@@ -348,7 +348,7 @@ class DeerFlowClient:
 
         # The owner determines both the MCP catalog and the storage bucket.
         # The bucket alone cannot distinguish anonymous runs from a real default user.
-        owner = resolve_config_owner({"context": cfg})
+        owner = resolve_context_owner(cfg)
         effective_user_id = owner or DEFAULT_USER_ID
         agent_config = None
         if self._agent_name is not None:
@@ -634,6 +634,7 @@ class DeerFlowClient:
             groups=groups,
             chat_model=chat_model,
             mcp_user_id=mcp_user_id,
+            personal_mcp_user_id=mcp_user_id,
             mcp_discovery_status=mcp_discovery_status,
         )
 
@@ -1132,7 +1133,7 @@ class DeerFlowClient:
         deerflow_trace_id = ensure_trace_id()
         # Carry the caller across worker boundaries. Anonymous storage shares a
         # bucket with the user named "default", but their MCP catalogs differ.
-        context["user_id"] = resolve_config_owner({"context": context})
+        context["user_id"] = resolve_context_owner(context)
         effective_user_id = context["user_id"] or DEFAULT_USER_ID
         agent, effective_model_name = self._ensure_agent(config, context=context)
         configurable = config.get("configurable") or {}

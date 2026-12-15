@@ -1434,12 +1434,14 @@ class TestChat:
 
 class TestClientMcpSelection:
     @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("server_auth", [False, True])
     @pytest.mark.parametrize("owners", [(None, "default", None), ("default", None, "default"), ("alice", "bob", "alice")])
-    def test_direct_task_keeps_execution_owner_across_turns(self, mcp_client, monkeypatch, owners):
+    def test_direct_task_keeps_execution_owner_across_turns(self, mcp_client, monkeypatch, owners, server_auth):
         from importlib import import_module
 
         from langchain.agents import create_agent
         from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+        from langchain_core.runnables import RunnableLambda
 
         from deerflow.config.model_config import ModelConfig
         from deerflow.runtime.user_context import get_current_user, reset_current_user, set_current_user
@@ -1473,6 +1475,13 @@ class TestClientMcpSelection:
         monkeypatch.setattr(task_module, "SubagentExecutor", stop_before_launch)
         with patch("deerflow.client.create_chat_model", return_value=model):
             for owner in owners:
+                if server_auth:
+                    # The server identity takes precedence over ordinary arguments.
+                    options = {"user_id": "other"} if owner else {}
+                    invoke = RunnableLambda(lambda kwargs: list(client.stream("delegate", thread_id="shared", **kwargs)))
+                    with pytest.raises(RuntimeError, match="fixture stopped child launch"):
+                        invoke.invoke(options, config={"configurable": {"langgraph_auth_user_id": owner}})
+                    continue
                 options = {} if owner is None else {"user_id": owner}
                 stream = client.stream("delegate", thread_id="shared", **options)
                 next(stream)

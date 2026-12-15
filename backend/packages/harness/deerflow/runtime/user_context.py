@@ -241,11 +241,15 @@ def resolve_runtime_owner(runtime: object | None) -> str | None:
     if server_user_id:
         return server_user_id
 
+    return resolve_context_owner(getattr(runtime, "context", None))
+
+
+def resolve_context_owner(context: object | None) -> str | None:
+    """Capture the caller before a nested SDK graph replaces the active runnable config."""
     langgraph_user_id = _user_id_from_langgraph_auth()
     if langgraph_user_id:
         return langgraph_user_id
 
-    context = getattr(runtime, "context", None)
     if isinstance(context, Mapping):
         ctx_user_id = context.get("user_id")
         if ctx_user_id:

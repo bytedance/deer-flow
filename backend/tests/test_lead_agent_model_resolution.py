@@ -756,6 +756,7 @@ def test_make_lead_agent_reads_runtime_options_from_context(monkeypatch):
     }
     get_available_tools.assert_called_once_with(
         mcp_user_id=ANY,
+        personal_mcp_user_id=ANY,
         model_name="context-model",
         groups=None,
         subagent_enabled=True,
@@ -1667,6 +1668,7 @@ def test_scheduled_delegation_respects_agent_allowlist(monkeypatch, mcp_plugins,
 
     get_available_tools.assert_called_once_with(
         mcp_user_id="owner",
+        personal_mcp_user_id="owner",
         model_name="agent-model",
         groups=None,
         mcp_plugins=mcp_plugins,
