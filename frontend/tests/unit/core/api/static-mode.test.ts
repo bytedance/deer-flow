@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, rs } from "@rstest/core";
 
 import { listAgents } from "@/core/agents/api";
+import { getAPIClient } from "@/core/api/api-client";
 import { fetch as apiFetch } from "@/core/api/fetcher";
 import { staticCapabilityCatalog } from "@/core/capabilities/static";
 import {
@@ -168,6 +169,31 @@ describe("static website API requests", () => {
     expect(network).toHaveBeenCalledTimes(2);
   });
 
+  it("respects cancellation inherited from a Request before resolving a static response", async () => {
+    const controller = new AbortController();
+    const request = new Request("http://127.0.0.1:3000/api/features", {
+      signal: controller.signal,
+    });
+    controller.abort();
+
+    await expect(apiFetch(request)).rejects.toThrow();
+    expect(network).not.toHaveBeenCalled();
+  });
+
+  it("lets an init signal override an aborted Request in static mode", async () => {
+    const controller = new AbortController();
+    const override = new AbortController();
+    const request = new Request("http://127.0.0.1:3000/api/features", {
+      signal: controller.signal,
+    });
+    controller.abort();
+
+    expect((await apiFetch(request, { signal: override.signal })).status).toBe(
+      200,
+    );
+    expect(network).not.toHaveBeenCalled();
+  });
+
   it("uses the current browser origin for fixtures and respects cancellation", async () => {
     rs.stubEnv("HOSTNAME", "demo.internal");
     rs.stubEnv("PORT", "4000");
@@ -318,4 +344,38 @@ it("discovers newly cataloged business adapters without a provider allowlist", a
   } finally {
     staticCapabilityCatalog.pop();
   }
+});
+
+describe("static website LangGraph client", () => {
+  const demoThreadId = "21cfea46-34bd-4aa6-9e1f-3009452fbeb9";
+
+  it("reads /demo/threads directly for showcase (isMock=true) in static mode", async () => {
+    network.mockResolvedValueOnce(
+      Response.json({
+        values: { messages: [], title: "Demo Showcase" },
+        created_at: "2026-01-01T00:00:00Z",
+      }),
+    );
+
+    const history = await getAPIClient(true).threads.getHistory(demoThreadId);
+
+    expect(network).toHaveBeenCalledWith(
+      `/demo/threads/${demoThreadId}/thread.json`,
+    );
+    expect(history).toHaveLength(1);
+    expect(history[0]?.values).toMatchObject({ title: "Demo Showcase" });
+  });
+
+  it("keeps /mock/api routing for isMock=true when static website mode is off", async () => {
+    env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY = "false";
+    rs.stubGlobal("window", { location: { origin: "http://localhost:3000" } });
+    network.mockResolvedValueOnce(Response.json([]));
+
+    await getAPIClient(true).threads.getHistory(demoThreadId);
+
+    expect(network).toHaveBeenCalledWith(
+      `http://localhost:3000/mock/api/threads/${demoThreadId}/history`,
+      expect.anything(),
+    );
+  });
 });

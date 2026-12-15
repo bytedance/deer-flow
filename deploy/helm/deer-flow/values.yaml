@@ -22,6 +22,13 @@ image:
   gatewayImage: deer-flow-backend
   frontendImage: deer-flow-frontend
   provisionerImage: deer-flow-provisioner
+  # Optional per-image tags; empty uses `tag`. For an image you rebuild on top
+  # of a release (e.g. a backend with extra packages) while the others stay on
+  # the published release tag. Tags must be strings: quote a numeric tag in
+  # YAML ("20261118") or set it with --set-string.
+  gatewayTag: ""
+  frontendTag: ""
+  provisionerTag: ""
 
 # -- Gateway (backend) deployment.
 gateway:
@@ -32,9 +39,12 @@ gateway:
   # Redis stream bridge (sandbox ownership leases are inferred from it). The
   # chart also exports DEER_FLOW_MULTI_INSTANCE=true when replicas > 1 so the
   # Gateway's startup gate enforces those prerequisites instead of staying
-  # inert (its worker count only sees one Pod). Still single-instance: IM
-  # channels (every Pod connects to every platform -- keep replicas at 1
-  # while channels are enabled), the WeChat QR login, and browser tools.
+  # inert (its worker count only sees one Pod). IM channels follow
+  # `channels.leader_lease` in `config` (default `auto`, on with replicas > 1):
+  # one Pod holds each platform connection and another takes over when it
+  # dies; the startup gate refuses `enabled: false` while channels are enabled
+  # (see the chart README). Still single-instance: the WeChat QR login and
+  # browser tools.
   # Multi-node clusters also need `persistence.home.accessMode: ReadWriteMany`,
   # and `agent_storage.backend: db` keeps custom agents visible on every Pod.
   # Memory stays on that shared volume, but DeerMem's SQLite retrieval index is
@@ -58,6 +68,9 @@ gateway:
   # Rollout strategy. Surge-then-drain keeps one Pod serving while a peer
   # starts; with run-ownership heartbeats the new Pod leaves the old Pod's live
   # runs alone (their leases keep renewing) while the old Pod drains them.
+  # `type: Recreate` (e.g. a single gateway on a ReadWriteOnce home PVC that
+  # can't attach to two nodes) drops `rollingUpdate`, so setting the type alone
+  # is enough, also from a parent chart.
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -101,6 +114,20 @@ gateway:
     limits:
       cpu: "2"
       memory: 2Gi
+  # Init containers (init-home, init-extensions) that prepare the home volume
+  # before the gateway starts. Point `image` at a mirror if your nodes cannot
+  # pull from Docker Hub.
+  initContainers:
+    image:
+      repository: busybox
+      tag: "1.36"
+    resources:
+      requests:
+        cpu: 10m
+        memory: 16Mi
+      limits:
+        cpu: 100m
+        memory: 64Mi
 
 # -- Frontend (Next.js) deployment.
 frontend:
@@ -164,6 +191,7 @@ provisioner:
   # Rollout strategy. Surge-then-drain keeps one Pod answering sandbox calls
   # while a peer starts; a replica has nothing to hand over beyond its
   # in-flight requests, so the default termination grace period is enough.
+  # `type: Recreate` drops `rollingUpdate`, as for the gateway.
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -187,6 +215,16 @@ provisioner:
       memory: 512Mi
   # -- AIO-compatible sandbox container image used for sandbox Pods.
   sandboxImage: "enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest"
+  # -- Resource requests and limits for the sandbox container in each new Pod.
+  sandboxResources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+      ephemeral-storage: 500Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+      ephemeral-storage: 500Mi
   # -- Service type for per-sandbox Services. `ClusterIP` (default) exposes
   #    sandboxes only inside the cluster via Service DNS - correct for the
   #    in-cluster gateway and avoids binding the code-execution surface on
@@ -227,11 +265,15 @@ postgresql:
   image:
     repository: postgres
     tag: "16"
+    # Auto-detect official postgres:16 and numeric minor tags, including mirrors
+    # at <registry>/library/postgres. Set true for other compatible references
+    # or false to retain the image entrypoint. An explicit value overrides detection.
+    # useChartDataDirectory: true
   auth:
     database: deerflow
     username: deerflow
-    # -- Password auto-generated (32 chars, persisted across upgrades) when
-    #    empty. Ignored if existingSecret is set.
+    # -- Used when Helm cannot find an installed postgres-password. An empty
+    #    value generates a 32-character password. Ignored if existingSecret is set.
     password: ""
   # -- Use an existing Secret (key `database-url`, plus `postgres-password`
   #    in bundled mode) instead of generating one. Skips Secret creation.
@@ -256,6 +298,9 @@ postgresql:
     # -- Full DSN, e.g. postgresql://user:pass@host:5432/deerflow. Chart
     #    writes it into the Secret so it never touches the gateway env directly.
     databaseUrl: ""
+    # -- Optional non-secret revision for offline renderers. Bump it with every DSN change.
+    #    Leave empty for helm upgrade to track changes against the installed Secret.
+    rolloutRevision: ""
     # -- Secret you manage (key `database-url`). Use this with External Secrets
     #    / Vault / Sealed Secrets so the DSN never appears in values files.
     existingSecret: ""
@@ -322,6 +367,15 @@ skills:
   enabled: false
   existingClaim: ""
   configMap: ""
+  # -- Optional key-to-path mapping for skills.configMap. ConfigMap keys cannot
+  #    contain "/", so without items every key lands flat in /app/skills and no
+  #    skill directory (public/<name>/SKILL.md) can exist. Example:
+  #      configMapItems:
+  #        - key: my-skill.SKILL.md
+  #          path: public/my-skill/SKILL.md
+  #        - key: my-skill.helper.py
+  #          path: public/my-skill/helper.py
+  configMapItems: []
 
 # -- Provider/channel/search secrets injected as env vars into the gateway.
 #    Reference them from config.yaml as $VAR. Example:
@@ -338,7 +392,10 @@ existingSecret: ""
 #    DEER_FLOW_INTERNAL_AUTH_TOKEN, PROVISIONER_API_KEY (the shared gateway ->
 #    sandbox-provisioner key, required while `provisioner.enabled`) and, for
 #    more than one gateway instance, AUTH_JWT_SECRET (the session-cookie
-#    signing key every Pod must share).
+#    signing key every Pod must share). It should also hold
+#    DEER_FLOW_CREDENTIALS_KEY (the at-rest key for stored credentials, a
+#    Fernet key); a multi-instance gateway with channel_connections enabled
+#    refuses to start without it.
 existingAppSecret: ""
 
 # -- Ingress in front of nginx (port 2026). nginx preserves all internal routing.
@@ -361,7 +418,7 @@ ingress:
 # -- DeerFlow config.yaml content. Secrets MUST stay as $VAR references — never
 #    inline literal secret values here. The default enables provisioner sandbox.
 config: |
-  config_version: 58
+  config_version: 69
   log_level: info
   recursion_limit: 100
   max_recursion_limit: 1000
@@ -387,6 +444,9 @@ config: |
 
   sandbox:
     use: deerflow.community.aio_sandbox:AioSandboxProvider
+    prewarm: false
+    # Pending/ready-unused speculation per provider instance in each process.
+    prewarm_max_concurrent: 1
     provisioner_url: http://provisioner:8002
     # Sent as X-API-Key on every provisioner request. The chart injects the
     # generated `<release>-app` key into the gateway and provisioner Pods as

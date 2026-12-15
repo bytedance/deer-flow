@@ -1,6 +1,6 @@
 # 🦌 DeerFlow - 2.0
 
-[English](./README.md) | [中文](./README_zh.md) | [日本語](./README_ja.md) | [Français](./README_fr.md) | Русский | [Português](./README_pt.md)
+[English](./README.md) | [中文](./README_zh.md) | [日本語](./README_ja.md) | [Français](./README_fr.md) | Русский | [Português](./README_pt.md) | [한국어](./README_ko.md)
 
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](./backend/pyproject.toml)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?logo=node.js&logoColor=white)](./Makefile)
@@ -158,6 +158,14 @@ DeerFlow интегрирован с инструментарием для ум�
        model: claude-sonnet-4-6
        api_key: $OPPER_API_KEY
        base_url: https://api.opper.ai/v3/compat
+
+     - name: nvidia-nemotron-3.5-super-vl
+       display_name: Nemotron 3.5 Super VL 120B (NVIDIA NIM)
+       use: langchain_openai:ChatOpenAI
+       model: nvidia/nemotron-3.5-super-vl-120b-a12b
+       api_key: $NVIDIA_API_KEY
+       base_url: https://integrate.api.nvidia.com/v1
+       supports_vision: true
 
      - name: gpt-5-responses
        display_name: GPT-5 (Responses API)

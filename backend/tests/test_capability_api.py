@@ -95,6 +95,105 @@ def test_adapter_failure_is_isolated_and_lark_configured_is_not_verified(capabil
     assert client.get("/api/capabilities/installations/mcp").status_code == 200
 
 
+def test_computer_use_adapter_list_and_install_guards(monkeypatch):
+    from deerflow.computer.policy import ComputerBlocker
+    from deerflow.config.computer_use_config import ComputerLocalDriverConfig, ComputerUseConfig
+
+    current_config = SimpleNamespace(computer_use=ComputerUseConfig(enabled=False))
+    app = FastAPI()
+    app.dependency_overrides[get_config] = lambda: current_config
+
+    @app.middleware("http")
+    async def identity(request, call_next):
+        request.state.user = SimpleNamespace(id="admin-1", system_role=request.headers.get("test-role", "admin"))
+        return await call_next(request)
+
+    app.include_router(router.router)
+
+    status_obj = SimpleNamespace(
+        enabled=True,
+        backend="local_cua_driver",
+        installed=True,
+        ready=False,
+        blockers=(ComputerBlocker("LOCAL_APPS_NOT_CONFIGURED", "List the applications the agent may control in computer_use.local_driver.apps."),),
+        driver_version="0.68.0",
+        pinned_driver_version="0.68.0",
+        install_allowed=False,
+        install_refusal="AGENT_INSTALL_DISABLED",
+        permissions={"accessibility": None, "screen_recording": None},
+    )
+    status_calls: list[dict[str, object]] = []
+
+    def fake_status(cfg, *, probe_permissions=True):
+        status_calls.append({"probe_permissions": probe_permissions})
+        return status_obj
+
+    monkeypatch.setattr(capabilities, "computer_setup_status", fake_status)
+    install_calls = 0
+
+    def fake_install():
+        nonlocal install_calls
+        install_calls += 1
+        return SimpleNamespace(version="0.68.0")
+
+    monkeypatch.setattr(capabilities, "install_cua_driver", fake_install)
+
+    with TestClient(app) as client:
+        listed = client.get("/api/capabilities/installations/computer_use")
+        assert listed.status_code == 200
+        assert status_calls[-1] == {"probe_permissions": False}
+        item = listed.json()["items"][0]
+        assert item["id"] == "computer-use"
+        assert item["plugin_id"] == "computer-use"
+        assert item["adapter"] == "computer_use"
+        assert item["scope"] == "user"
+        assert item["installed"] is True
+        assert item["enabled"] is True
+        assert item["auth_status"] == "required"
+        assert item["health"] == "unknown"
+        assert item["description"] == "List the applications the agent may control in computer_use.local_driver.apps."
+        assert item["version"] == "0.68.0"
+
+        install_body = {"plugin_id": "computer-use", "name": "computer-use", "configuration": {}}
+
+        # Non-admin gets 403
+        assert client.post("/api/capabilities/installations", json=install_body, headers={"test-role": "user"}).status_code == 403
+
+        # 409 when disabled
+        resp_disabled = client.post("/api/capabilities/installations", json=install_body)
+        assert resp_disabled.status_code == 409
+        assert "disabled" in resp_disabled.json()["detail"].lower()
+
+        # 409 when remote backend
+        current_config.computer_use = ComputerUseConfig(enabled=True, backend="remote_cua")
+        resp_remote = client.post("/api/capabilities/installations", json=install_body)
+        assert resp_remote.status_code == 409
+        assert "remote" in resp_remote.json()["detail"].lower()
+
+        # 409 when local driver refused (e.g. auth not disabled / multi-user)
+        current_config.computer_use = ComputerUseConfig(enabled=True, backend="local_cua_driver", local_driver=ComputerLocalDriverConfig())
+        monkeypatch.setattr(capabilities, "local_driver_refusal", lambda _cfg: ComputerBlocker("LOCAL_MULTI_USER", "refused"))
+        resp_refused = client.post("/api/capabilities/installations", json=install_body)
+        assert resp_refused.status_code == 409
+        assert install_calls == 0
+
+        # 422 when platform is unsupported
+        monkeypatch.setattr(capabilities, "local_driver_refusal", lambda _cfg: None)
+
+        def fail_platform():
+            raise capabilities.CuaInstallError("UNSUPPORTED_PLATFORM", "unsupported")
+
+        monkeypatch.setattr(capabilities, "install_cua_driver", fail_platform)
+        resp_platform = client.post("/api/capabilities/installations", json=install_body)
+        assert resp_platform.status_code == 422
+
+        # Success calls installer once
+        monkeypatch.setattr(capabilities, "install_cua_driver", fake_install)
+        resp_ok = client.post("/api/capabilities/installations", json=install_body)
+        assert resp_ok.status_code == 200
+        assert install_calls == 1
+
+
 @pytest.mark.parametrize(
     "provider,credentials",
     [
@@ -249,7 +348,12 @@ def test_delete_recovers_multiple_legacy_identity_collisions(capability_client):
         before_raw = json.loads(path.read_text())
         assert client.delete(f"/api/mcp/config/servers/{removed}").status_code == 200
         del before_raw["mcpServers"][removed]
-        assert json.loads(path.read_text()) == before_raw
+        written = json.loads(path.read_text())
+        assert written["mcpServers"] == before_raw["mcpServers"]
+        assert written.get("skills") == before_raw.get("skills")
+        # The controlled writer commits the shared lifecycle ledger in the same write; every
+        # server here is HTTP, so there are no stdio entries and it stays empty.
+        assert written.get("mcpLifecycle") == {"version": 1, "servers": {}}
         items = client.get("/api/capabilities/installations/mcp").json()["items"]
         ambiguous = [item for item in items if not item["selectable"]]
         assert len(ambiguous) == {"unrelated": 4, "legacy-peer": 2, "pair-two-b": 0}[removed]

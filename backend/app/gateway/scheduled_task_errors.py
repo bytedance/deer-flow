@@ -34,6 +34,7 @@ SCHEDULER_UI_ERROR_CODES: frozenset[str] = frozenset(
         "invalid_goal",
         "goal_requires_fresh_thread",
         "invalid_stop_condition",
+        "invalid_notification_group",
         "invalid_max_runs",
         "end_at_in_past",
         "end_at_before_first_run",
@@ -117,10 +118,12 @@ def limits_exhausted_error(exc: Any) -> HTTPException:
 
 def repository_error(exc: Exception) -> HTTPException:
     """Map a scheduled-task repository exception to its coded error."""
-    from deerflow.persistence.scheduled_tasks import ActiveScheduledTaskMutationConflict, ScheduledTaskLimitsExhausted, ScheduledTaskQuotaExceeded
+    from deerflow.persistence.scheduled_tasks import ActiveScheduledTaskMutationConflict, ScheduledTaskChanged, ScheduledTaskLimitsExhausted, ScheduledTaskQuotaExceeded
 
     if isinstance(exc, ActiveScheduledTaskMutationConflict):
         return active_occurrence_error(exc.status)
+    if isinstance(exc, ScheduledTaskChanged):
+        return scheduler_error(409, "task_changed", str(exc))
     if isinstance(exc, ScheduledTaskQuotaExceeded):
         return scheduler_error(409, "task_quota_exceeded", str(exc), limit=20)
     if isinstance(exc, ScheduledTaskLimitsExhausted):

@@ -15,13 +15,16 @@ import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from ipaddress import IPv4Address, ip_address
 from urllib.parse import urlparse
 
 import httpx
 from langchain.tools import tool
 
+from deerflow.community.provider_credentials import resolve_api_key
+from deerflow.community.search_filters import domain_list, matches_domain_scope
+from deerflow.community.search_max_results import coerce_max_results
 from deerflow.community.search_time_range import SearchTimeRange
+from deerflow.community.url_safety import safe_public_result_url as _safe_public_url
 from deerflow.config import get_app_config
 
 logger = logging.getLogger(__name__)
@@ -43,24 +46,21 @@ def _get_api_key(tool_name: str, *, extras: Mapping[str, object] | None = None) 
     if extras is None:
         config = get_app_config().get_tool_config(tool_name)
         extras = config.model_extra if config is not None else {}
-    api_key = extras.get("api_key")
-    if isinstance(api_key, str) and api_key.strip():
-        return api_key.strip()
-    env_key = os.getenv("SERPER_API_KEY")
-    if isinstance(env_key, str) and env_key.strip():
-        return env_key.strip()
-    return None
+    return resolve_api_key(extras.get("api_key")) or resolve_api_key(os.getenv("SERPER_API_KEY"))
 
 
-def _coerce_max_results(value: object, default: int = 5, max_allowed: int = _SERPER_MAX_RESULTS) -> int:
-    """Coerce config/parameter input into a bounded positive result count."""
-    try:
-        count = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return default
-    if count <= 0:
-        return default
-    return min(count, max_allowed)
+def _count_for_request(value: object) -> int:
+    """Coerce ``max_results`` via the shared owner, then mirror Serper's clamp.
+
+    ``deerflow.community.search_max_results.coerce_max_results`` owns what
+    "invalid" means (booleans, non-integral floats and ``OverflowError`` all
+    fall back to the default); the 10-result cap stays here because clamping
+    policy is deliberately per-provider.
+    """
+    return min(
+        coerce_max_results(value, provider="Serper", logger=logger),
+        _SERPER_MAX_RESULTS,
+    )
 
 
 def _missing_key_error(query: str, tool_name: str) -> str:
@@ -89,7 +89,14 @@ def _response_items(data: dict, field: str, query: str) -> tuple[list[dict] | No
     if not isinstance(items, list):
         logger.error("Serper returned unexpected '%s' payload type: %s", field, type(items).__name__)
         return None, _unexpected_format_error(query)
-    return [item for item in items if isinstance(item, dict)], None
+    usable = [item for item in items if isinstance(item, dict)]
+    if items and not usable:
+        # Same containment rule as groundroute/tavily: a populated container
+        # holding nothing usable is malformed, not an empty search. Reporting
+        # "No results found" tells the agent the query matched nothing.
+        logger.error("Serper returned '%s' with no usable result objects", field)
+        return None, _unexpected_format_error(query)
+    return usable, None
 
 
 def _clean_query(query: str) -> str:
@@ -98,38 +105,6 @@ def _clean_query(query: str) -> str:
     if len(query) > 500:
         query = query[:500]
     return query
-
-
-def _normalize_domain(value: object) -> str:
-    """Accept DNS domains only, using Python's IDNA codec consistently."""
-    if not isinstance(value, str) or not value or value != value.strip():
-        raise ValueError("expected a domain string")
-    domain = value.removesuffix(".").lower()
-    try:
-        domain = domain.encode("idna").decode("ascii")
-        # Validate existing A-labels too (the encoder otherwise passes them through).
-        domain.encode("ascii").decode("idna")
-    except UnicodeError as exc:
-        raise ValueError("invalid IDNA domain") from exc
-    labels = domain.split(".")
-    if len(domain) > 253 or len(labels) < 2 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels):
-        raise ValueError("expected a DNS domain without scheme, port, path or operators")
-    try:
-        ip_address(domain)
-    except ValueError:
-        if _decode_ipv4(domain) is None:
-            return domain
-    raise ValueError("IP literals are not domains")
-
-
-def _domain_list(extra: dict, name: str) -> list[str]:
-    values = extra.get(name, [])
-    if not isinstance(values, list) or len(values) > 10:
-        raise ValueError(f"{name} must be a list of at most 10 domains")
-    try:
-        return list(dict.fromkeys(_normalize_domain(value) for value in values))
-    except ValueError as exc:
-        raise ValueError(f"Invalid {name}: {exc}") from exc
 
 
 def _domain_query(query: str, include: list[str], exclude: list[str]) -> str:
@@ -145,67 +120,6 @@ def _domain_query(query: str, include: list[str], exclude: list[str]) -> str:
     return scoped
 
 
-def _matches_domain_scope(value: object, include: list[str], exclude: list[str]) -> bool:
-    # This is source selection, not DNS resolution or a fetch permission check.
-    if not isinstance(value, str) or any(ord(char) <= 32 or ord(char) == 127 for char in value) or "\\" in value:
-        return False
-    try:
-        parsed = urlparse(value)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username is not None or parsed.password is not None:
-            return False
-        _ = parsed.port  # Reject malformed/out-of-range ports.
-        host = _normalize_domain(parsed.hostname)
-    except ValueError:
-        return False
-
-    def matches(domains: list[str]) -> bool:
-        return any(host == domain or host.endswith("." + domain) for domain in domains)
-
-    return not matches(exclude) and (not include or matches(include))
-
-
-def _decode_ipv4(host: str) -> IPv4Address | None:
-    """Decode obfuscated IPv4 literals that ``ip_address`` rejects.
-
-    Mirrors the permissive ``inet_aton`` parsing many HTTP clients use, so that
-    integer (``2130706433``), hex (``0x7f000001``) and octal (``0177.0.0.1``)
-    encodings of an address are recognized. Returns an ``IPv4Address`` when the
-    host decodes to one, otherwise ``None`` (e.g. real domains like
-    ``cafe.com`` fail to decode and are left for the caller to treat as a host).
-    """
-    parts = host.split(".")
-    if not 1 <= len(parts) <= 4:
-        return None
-
-    values: list[int] = []
-    for part in parts:
-        if not part:
-            return None
-        try:
-            if part.startswith(("0x", "0X")):
-                values.append(int(part, 16))
-            elif part.startswith("0") and len(part) > 1:
-                values.append(int(part, 8))
-            else:
-                values.append(int(part, 10))
-        except ValueError:
-            return None
-
-    *leading, last = values
-    for value in leading:
-        if not 0 <= value <= 0xFF:
-            return None
-    max_last = (1 << (8 * (4 - len(leading)))) - 1
-    if not 0 <= last <= max_last:
-        return None
-
-    result = 0
-    for value in leading:
-        result = (result << 8) | value
-    result = (result << (8 * (4 - len(leading)))) | last
-    return ip_address(result)
-
-
 def _is_url_present(value: object) -> bool:
     """Return ``True`` when *value* is a non-empty URL string.
 
@@ -214,44 +128,6 @@ def _is_url_present(value: object) -> bool:
     must stay empty rather than collapse onto its counterpart).
     """
     return isinstance(value, str) and bool(value.strip())
-
-
-def _safe_public_url(value: object) -> str:
-    """Return ``value`` only if it is a safe, public http(s) URL, else "".
-
-    This is a best-effort SSRF guard that rejects non-http(s) schemes,
-    ``localhost``, and private/non-global IP literals (including obfuscated
-    decimal/hex/octal encodings). It only inspects the URL string and cannot
-    catch public hostnames that resolve to internal IPs (e.g. DNS rebinding);
-    any consumer that actually downloads these URLs must re-validate the
-    resolved IP at fetch time.
-    """
-    if not isinstance(value, str):
-        return ""
-    url = value.strip()
-    try:
-        parsed = urlparse(url)
-    except ValueError:
-        return ""
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
-        return ""
-
-    # Strip a single trailing dot (FQDN root label). ``localhost.`` and
-    # ``127.0.0.1.`` resolve to loopback on common resolvers but would
-    # otherwise slip past the localhost/IP checks below.
-    host = parsed.hostname.lower().rstrip(".")
-    if not host:
-        return ""
-    if host == "localhost" or host.endswith(".localhost"):
-        return ""
-
-    try:
-        ip = ip_address(host)
-    except ValueError:
-        ip = _decode_ipv4(host)
-        if ip is None:
-            return url
-    return url if ip.is_global else ""
 
 
 def _retry_options(config) -> dict:
@@ -422,13 +298,13 @@ def web_search_tool(query: str, max_results: int = 5, time_range: SearchTimeRang
     config = get_app_config().get_tool_config("web_search")
     if config is not None and "max_results" in config.model_extra:
         max_results = config.model_extra.get("max_results", max_results)
-    max_results = _coerce_max_results(max_results)
+    max_results = _count_for_request(max_results)
     query = _clean_query(query)
 
     try:
         extra = config.model_extra if config is not None else {}
-        include = _domain_list(extra, "include_domains")
-        exclude = _domain_list(extra, "exclude_domains")
+        include = domain_list(extra, "include_domains")
+        exclude = domain_list(extra, "exclude_domains")
         search_query = _domain_query(query, include, exclude)
     except ValueError as exc:
         logger.error("Invalid Serper domain filters: %s", exc)
@@ -452,15 +328,15 @@ def web_search_tool(query: str, max_results: int = 5, time_range: SearchTimeRang
         return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
 
     if include or exclude:
-        organic = [result for result in organic if _matches_domain_scope(result.get("link"), include, exclude)]
+        organic = [result for result in organic if matches_domain_scope(result.get("link"), include, exclude)]
 
-    # Search result links are returned verbatim (not passed through
-    # _safe_public_url): they are surfaced as citations for the model to read,
-    # not fetched/downloaded by this tool, unlike image_search image URLs.
+    # Search result links go through _safe_public_url like image URLs, so a
+    # loopback or metadata-service address never reaches the model as a
+    # citation, even though this tool does not fetch it (#7036).
     normalized_results = [
         {
             "title": r.get("title", ""),
-            "url": r.get("link", ""),
+            "url": _safe_public_url(r.get("link")),
             "content": r.get("snippet", ""),
         }
         for r in organic[:max_results]
@@ -487,7 +363,7 @@ def image_search_tool(query: str, max_results: int = 5) -> str:
     config = get_app_config().get_tool_config("image_search")
     if config is not None and "max_results" in config.model_extra:
         max_results = config.model_extra.get("max_results", max_results)
-    max_results = _coerce_max_results(max_results)
+    max_results = _count_for_request(max_results)
     query = _clean_query(query)
 
     extra = config.model_extra if config is not None else {}
@@ -527,6 +403,7 @@ def image_search_tool(query: str, max_results: int = 5) -> str:
                 "title": r.get("title", ""),
                 "image_url": image_url,
                 "thumbnail_url": thumbnail_url,
+                "source_url": _safe_public_url(r.get("link")),
             }
         )
         if len(normalized_results) >= max_results:

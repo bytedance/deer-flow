@@ -1,12 +1,14 @@
 import asyncio
+import json
 import logging
 import tempfile
 from collections.abc import AsyncGenerator, Callable, Coroutine
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.datastructures import FormData, Headers, UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
@@ -39,8 +41,10 @@ from deerflow.config.extensions_config import (
 )
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.skills import Skill
+from deerflow.skills.diagnostics import SkillLoadDiagnostic
 from deerflow.skills.export import SkillExportError, build_skill_export, export_manifest
 from deerflow.skills.installer import SkillAlreadyExistsError, SkillSecurityScanError
+from deerflow.skills.mutation_lock import custom_skill_mutation
 from deerflow.skills.security_scanner import scan_skill_content
 from deerflow.skills.security_static_scanner import (
     StaticFinding,
@@ -50,6 +54,7 @@ from deerflow.skills.security_static_scanner import (
 )
 from deerflow.skills.storage import SkillStorage, get_or_new_user_skill_storage
 from deerflow.skills.types import SKILL_MD_FILE, SkillCategory
+from deerflow.utils.atomic_write import cleanup_failed_atomic_write
 from deerflow.utils.file_io import await_drained
 from deerflow.utils.thread_id import ThreadId
 
@@ -104,6 +109,10 @@ class SkillsListResponse(BaseModel):
     skills: list[SkillResponse]
 
 
+class SkillDiagnosticsResponse(BaseModel):
+    diagnostics: list[SkillLoadDiagnostic]
+
+
 class SkillUpdateRequest(BaseModel):
     """Request model for updating a skill."""
 
@@ -151,6 +160,26 @@ class CustomSkillHistoryResponse(BaseModel):
 class SkillRollbackRequest(BaseModel):
     history_index: int = Field(default=-1, description="History entry index to restore from, defaulting to the latest change.")
 
+    @field_validator("history_index", mode="before")
+    @classmethod
+    def reject_boolean_history_index(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("Boolean values are invalid for history_index")
+        return value
+
+
+# Custom-skill mutations (edit, delete, rollback) each span three steps —
+# read the content being replaced, write the new content, append the history
+# entry. Those steps must not interleave between two requests: a request that
+# reads its predecessor, loses the CPU, and writes later silently overwrites
+# the winner's revision while recording the stale predecessor in history,
+# making the overwritten revision unreachable by rollback. Running each
+# mutation's steps inside one worker-thread function does not make them a
+# critical section — two requests can both be inside their own workers — so
+# the cooperating mutation paths share a lock around the whole sequence.
+# That lock is deerflow.skills.mutation_lock.custom_skill_mutation, which the
+# agent's skill_manage tool holds as well.
+
 
 def _skill_to_response(skill: Skill) -> SkillResponse:
     """Convert a Skill object to a SkillResponse."""
@@ -177,7 +206,10 @@ async def _scan_static_skill_markdown_or_raise(skill_name: str, content: str, *,
         with tempfile.TemporaryDirectory() as tmp:
             skill_dir = Path(tmp) / skill_name
             skill_dir.mkdir(parents=True)
-            (skill_dir / SKILL_MD_FILE).write_text(content, encoding="utf-8")
+            # The static scan must see the bytes the caller submitted: on
+            # Windows a default text write stores CRLF, so the scan would judge
+            # text that never reaches the skill file.
+            (skill_dir / SKILL_MD_FILE).write_text(content, encoding="utf-8", newline="")
             return enforce_static_scan(skill_dir, skill_name=skill_name, app_config=app_config)
 
     try:
@@ -240,6 +272,20 @@ async def _publish_skills_cache_reset(user_id: str | None) -> str | None:
     return await asyncio.to_thread(publish_skills_cache_reset, user_id=user_id)
 
 
+def _assert_extensions_config_readable() -> None:
+    """Raise when the extensions config exists but cannot be read.
+
+    The storage layer fails closed on an unreadable config (every skill stays
+    listed, none is enabled), which keeps the runtime activation gate safe
+    without taking the listing down. The read surface must stay loud instead:
+    the ``enabled`` column it reports is derived from this config, so serving
+    a degraded list would present a broken deployment as a legitimately empty
+    one. The raised error reaches each handler's generic 500 branch, which
+    keeps the host path in the server log and out of the response body.
+    """
+    ExtensionsConfig.from_file()
+
+
 def _load_user_skills(config: AppConfig) -> list[Skill]:
     """Load every skill visible to the caller's storage, enabled or not.
 
@@ -249,11 +295,16 @@ def _load_user_skills(config: AppConfig) -> list[Skill]:
     each ``SKILL.md`` -- work that scales with the number of installed skills
     (#5747 moved the same call off the loop for ``get_custom_skill``).
     """
+    _assert_extensions_config_readable()
     return _get_user_skill_storage(config).load_skills(enabled_only=False)
 
 
 def _copy_uploaded_skill_archive(source: BinaryIO) -> Path:
-    """Copy an uploaded archive to a bounded temporary file off the event loop."""
+    """Copy an uploaded archive to a bounded temporary file off the event loop.
+
+    A size-limit or read failure is the error the caller sees. Removing the
+    partial temporary is best-effort and must not replace that error.
+    """
     destination: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(prefix="deerflow-skill-", suffix=".skill", delete=False) as target:
@@ -267,7 +318,7 @@ def _copy_uploaded_skill_archive(source: BinaryIO) -> Path:
         return destination
     except Exception:
         if destination is not None:
-            destination.unlink(missing_ok=True)
+            cleanup_failed_atomic_write(destination)
         raise
 
 
@@ -375,7 +426,7 @@ async def _filter_visible_skills(
         return skills
 
     try:
-        provider, principal = resolve_skill_authorization(user, is_internal=_is_internal_caller(request, user))
+        provider, principal = await asyncio.to_thread(resolve_skill_authorization, user, is_internal=_is_internal_caller(request, user))
     except _AuthorizationUnavailable as exc:
         return [] if exc.fail_closed else skills
 
@@ -414,7 +465,7 @@ async def list_skills(request: Request, config: AppConfig = Depends(get_config))
         skills = await asyncio.to_thread(_load_user_skills, config)
     except Exception as e:
         logger.error(f"Failed to load skills: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to load skills: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to load skills.") from e
 
     visible_skills = await _filter_visible_skills(request, config, skills)
 
@@ -484,10 +535,13 @@ async def upload_and_install_skill(
     except MultiPartException as e:
         raise HTTPException(status_code=400, detail=e.message) from e
     finally:
-        if form is not None:
-            await form.close()
+        # Discard before close. SpooledTemporaryFile.close can raise while
+        # flushing, which would mask the install outcome and skip the discard.
         if temporary_path is not None:
-            await asyncio.to_thread(temporary_path.unlink, missing_ok=True)
+            await asyncio.to_thread(cleanup_failed_atomic_write, temporary_path)
+        if form is not None:
+            with suppress(Exception):
+                await form.close()
 
 
 @router.post(
@@ -561,7 +615,22 @@ async def list_custom_skills(request: Request, config: AppConfig = Depends(get_c
         return SkillsListResponse(skills=[_skill_to_response(skill) for skill in visible_skills])
     except Exception as e:
         logger.error("Failed to list custom skills: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to list custom skills: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to list custom skills.") from e
+
+
+@router.get("/skills/diagnostics/custom", response_model=SkillDiagnosticsResponse, summary="List Owned Custom Skill YAML Errors")
+async def list_custom_skill_diagnostics(request: Request, response: Response, config: AppConfig = Depends(get_config)) -> SkillDiagnosticsResponse:
+    await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
+    response.headers["Cache-Control"] = "no-store"
+
+    def scan() -> list[SkillLoadDiagnostic]:
+        return _get_user_skill_storage(config).load_custom_skill_diagnostics()
+
+    try:
+        return SkillDiagnosticsResponse(diagnostics=await asyncio.to_thread(scan))
+    except Exception as exc:
+        logger.error("Failed to load custom skill diagnostics (%s)", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Failed to load custom skill diagnostics.") from exc
 
 
 @router.get("/skills/custom/{skill_name}/export-manifest", response_model=SkillExportManifestResponse, response_model_exclude_unset=True, summary="Preview Custom Skill Export")
@@ -658,26 +727,35 @@ async def update_custom_skill(skill_name: str, body: CustomSkillUpdateRequest, r
         scan = await scan_skill_content(body.content, executable=False, location=f"{skill_name}/{SKILL_MD_FILE}", app_config=config, static_findings=static_findings)
         if scan.decision == "block":
             raise HTTPException(status_code=400, detail=f"Security scan blocked the edit: {scan.reason}")
-        prev_content = await asyncio.to_thread(storage.read_custom_skill, skill_name)
 
         async def _persist_edit() -> None:
-            # The write and its history entry must settle together, and the
-            # prompt cache must not stay stale behind them: a cancelled caller
-            # drains the whole mutation tail instead of cutting it mid-sequence.
-            await asyncio.to_thread(storage.write_custom_skill, skill_name, SKILL_MD_FILE, body.content)
-            await asyncio.to_thread(
-                storage.append_history,
-                skill_name,
-                {
-                    "action": "human_edit",
-                    "author": "human",
-                    "thread_id": None,
-                    "file_path": SKILL_MD_FILE,
-                    "prev_content": prev_content,
-                    "new_content": body.content,
-                    "scanner": {"decision": scan.decision, "reason": scan.reason, "static_findings": static_findings},
-                },
-            )
+            def _write_and_record() -> None:
+                # The write and its history entry must settle together, and the
+                # prompt cache must not stay stale behind them: a cancelled caller
+                # drains the whole mutation tail instead of cutting it mid-sequence.
+                # The read → write → append sequence runs under the owning
+                # user's mutation lock so a concurrent edit cannot land between
+                # the predecessor read and the write: prev_content must record
+                # what this mutation actually overwrites, or the overwritten
+                # revision silently drops out of the history chain and becomes
+                # unreachable by rollback.
+                with custom_skill_mutation(storage):
+                    prev_content = storage.read_custom_skill(skill_name)
+                    storage.write_custom_skill(skill_name, SKILL_MD_FILE, body.content)
+                    storage.append_history(
+                        skill_name,
+                        {
+                            "action": "human_edit",
+                            "author": "human",
+                            "thread_id": None,
+                            "file_path": SKILL_MD_FILE,
+                            "prev_content": prev_content,
+                            "new_content": body.content,
+                            "scanner": {"decision": scan.decision, "reason": scan.reason, "static_findings": static_findings},
+                        },
+                    )
+
+            await asyncio.to_thread(_write_and_record)
             user_id = get_effective_user_id()
             await refresh_user_skills_system_prompt_cache_async(user_id)
             await _publish_skills_cache_reset(user_id)
@@ -700,6 +778,9 @@ async def delete_custom_skill(skill_name: str, request: Request, config: AppConf
     await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
     try:
         skill_name = skill_name.replace("\r\n", "").replace("\n", "")
+        # Reject a malformed name (400 below) before the drained tail: failing
+        # there first takes the owner's mutation lock and logs a caller error.
+        SkillStorage.validate_skill_name(skill_name)
         # A cold user-scoped storage resolves the project root and builds
         # absolute paths on construction: blocking filesystem IO.
         storage = await asyncio.to_thread(_get_user_skill_storage, config)
@@ -707,20 +788,25 @@ async def delete_custom_skill(skill_name: str, request: Request, config: AppConf
         async def _persist_delete() -> None:
             # Same cancellation contract as the edit and rollback tails: the
             # deletion and its history record settle before a cancelled caller
-            # unwinds, and the prompt cache reflects the removal.
-            await asyncio.to_thread(
-                storage.delete_custom_skill,
-                skill_name,
-                history_meta={
-                    "action": "human_delete",
-                    "author": "human",
-                    "thread_id": None,
-                    "file_path": SKILL_MD_FILE,
-                    "prev_content": None,
-                    "new_content": None,
-                    "scanner": {"decision": "allow", "reason": "Deletion requested."},
-                },
-            )
+            # unwinds, and the prompt cache reflects the removal. The deletion
+            # joins the owning user's mutation lock so it cannot interleave with
+            # a concurrent edit or rollback's read → write → append sequence.
+            def _delete_and_record() -> None:
+                with custom_skill_mutation(storage):
+                    storage.delete_custom_skill(
+                        skill_name,
+                        history_meta={
+                            "action": "human_delete",
+                            "author": "human",
+                            "thread_id": None,
+                            "file_path": SKILL_MD_FILE,
+                            "prev_content": None,
+                            "new_content": None,
+                            "scanner": {"decision": "allow", "reason": "Deletion requested."},
+                        },
+                    )
+
+            await asyncio.to_thread(_delete_and_record)
             user_id = get_effective_user_id()
             await refresh_user_skills_system_prompt_cache_async(user_id)
             await _publish_skills_cache_reset(user_id)
@@ -741,6 +827,15 @@ async def get_custom_skill_history(skill_name: str, request: Request, config: Ap
     await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
     try:
         skill_name = skill_name.replace("\r\n", "").replace("\n", "")
+        # A malformed name is a client error (400, as delete and rollback
+        # answer). Validate it here rather than with a handler-wide
+        # ``except ValueError``: a corrupt history file raises
+        # ``json.JSONDecodeError`` or ``UnicodeDecodeError``, both ValueErrors,
+        # and must stay a 500.
+        try:
+            SkillStorage.validate_skill_name(skill_name)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
         def _read_history() -> list[dict] | None:
             # Worker thread: storage construction, the existence probes, and the
@@ -788,34 +883,56 @@ async def rollback_custom_skill(skill_name: str, body: SkillRollbackRequest, req
         await asyncio.to_thread(storage.validate_skill_markdown_content, skill_name, target_content)
         static_findings = await _scan_static_skill_markdown_or_raise(skill_name, target_content, app_config=config)
         scan = await scan_skill_content(target_content, executable=False, location=f"{skill_name}/{SKILL_MD_FILE}", app_config=config, static_findings=static_findings)
+        from deerflow.skills.mutations.guard import read_optional_text
 
         def _read_current_content() -> str | None:
-            # Worker thread: the post-scan read of the file being replaced is
-            # blocking filesystem IO (#5747), same rule as the history read.
-            skill_file = storage.get_custom_skill_file(skill_name)
-            return skill_file.read_text(encoding="utf-8") if skill_file.exists() else None
+            # Called off-loop, inside the mutation critical section for writes.
+            # Preserve managed-owner readiness and projection-lock admission.
+            return read_optional_text(storage, storage.get_custom_skill_file(skill_name))
 
-        current_content = await asyncio.to_thread(_read_current_content)
-        history_entry = {
-            "action": "rollback",
-            "author": "human",
-            "thread_id": None,
-            "file_path": SKILL_MD_FILE,
-            "prev_content": current_content,
-            "new_content": target_content,
-            "rollback_from_ts": record.get("ts"),
-            "scanner": {"decision": scan.decision, "reason": scan.reason, "static_findings": static_findings},
-        }
         if scan.decision == "block":
-            await asyncio.to_thread(storage.append_history, skill_name, history_entry)
+            # The blocked path overwrites nothing, so the entry is purely
+            # informational and an early read is safe here.
+            blocked_entry = {
+                "action": "rollback",
+                "author": "human",
+                "thread_id": None,
+                "file_path": SKILL_MD_FILE,
+                "prev_content": await asyncio.to_thread(_read_current_content),
+                "new_content": target_content,
+                "rollback_from_ts": record.get("ts"),
+                "scanner": {"decision": scan.decision, "reason": scan.reason, "static_findings": static_findings},
+            }
+            await asyncio.to_thread(storage.append_history, skill_name, blocked_entry)
             raise HTTPException(status_code=400, detail=f"Rollback blocked by security scanner: {scan.reason}")
 
         async def _persist_rollback() -> None:
-            # The restore write and its history entry must settle together, and
-            # the prompt cache must reflect the restored content, before a
-            # cancelled caller unwinds.
-            await asyncio.to_thread(storage.write_custom_skill, skill_name, SKILL_MD_FILE, target_content)
-            await asyncio.to_thread(storage.append_history, skill_name, history_entry)
+            def _restore_and_record() -> None:
+                # The restore write and its history entry must settle together, and
+                # the prompt cache must reflect the restored content, before a
+                # cancelled caller unwinds. The read → write → append sequence runs
+                # under the owning user's mutation lock (same contract as the edit
+                # path): the recorded prev_content must be what this rollback
+                # actually overwrites, which requires that no concurrent mutation
+                # can land between the predecessor read and the write.
+                with custom_skill_mutation(storage):
+                    current_content = _read_current_content()
+                    storage.write_custom_skill(skill_name, SKILL_MD_FILE, target_content)
+                    storage.append_history(
+                        skill_name,
+                        {
+                            "action": "rollback",
+                            "author": "human",
+                            "thread_id": None,
+                            "file_path": SKILL_MD_FILE,
+                            "prev_content": current_content,
+                            "new_content": target_content,
+                            "rollback_from_ts": record.get("ts"),
+                            "scanner": {"decision": scan.decision, "reason": scan.reason, "static_findings": static_findings},
+                        },
+                    )
+
+            await asyncio.to_thread(_restore_and_record)
             user_id = get_effective_user_id()
             await refresh_user_skills_system_prompt_cache_async(user_id)
             await _publish_skills_cache_reset(user_id)
@@ -828,6 +945,12 @@ async def rollback_custom_skill(skill_name: str, body: SkillRollbackRequest, req
         raise HTTPException(status_code=400, detail="history_index is out of range")
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        # A corrupt (malformed JSON or non-UTF-8) history file is a server
+        # fault, not a bad request; both are ValueErrors, so they must be
+        # caught before the 400 mapping below.
+        logger.error("Failed to roll back custom skill %s: %s", skill_name, e, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to roll back custom skill: {str(e)}")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -864,7 +987,7 @@ async def get_skill(skill_name: str, request: Request, config: AppConfig = Depen
         raise
     except Exception as e:
         logger.error(f"Failed to get skill {skill_name}: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to get skill: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to get skill.") from e
 
 
 def _write_extensions_skill_state(
@@ -877,12 +1000,12 @@ def _write_extensions_skill_state(
     """Read-modify-write a skill's enabled state in the shared extensions_config.json.
 
     Blocking filesystem IO: always call this via ``asyncio.to_thread``. It takes
-    the public projection lock before the process-local and cross-process
-    extensions config locks. The first keeps the enabled-only view synchronized
-    across workers; the latter two prevent this router and the MCP router from
-    interleaving writes to the shared file. All locks are held by the worker, so
-    request cancellation cannot release them while the write or projection
-    rebuild is still running.
+    the same-name mutation fence before the public projection, process-local,
+    and cross-process extensions config locks. The projection lock keeps the
+    enabled-only view synchronized across workers; the latter two prevent this
+    router and the MCP router from interleaving writes to the shared file. All
+    locks are held by the worker, so request cancellation cannot release them
+    while the write or projection rebuild is still running.
     """
     from contextlib import nullcontext
 
@@ -893,10 +1016,12 @@ def _write_extensions_skill_state(
     projection_update = skill_projection_mutation(storage, "public", remove_names=removal_names) if rebuild_public_projection and isinstance(storage, LocalSkillStorage) else nullcontext()
     config_path = ExtensionsConfig.resolve_config_path()
     if config_path is None:
-        config_path = Path.cwd().parent / "extensions_config.json"
+        config_path = ExtensionsConfig.default_config_path()
         logger.info(f"No existing extensions config found. Creating new config at: {config_path}")
 
-    with projection_update:
+    from deerflow.skills.mutations.guard import managed_global_state_write
+
+    with managed_global_state_write(storage, skill_name), projection_update:
         with extensions_config_write_lock, extensions_config_file_lock(config_path):
             # The projection lock is cross-process, but the singleton cache is
             # not. Existing files are therefore re-read under the lock, raw, so

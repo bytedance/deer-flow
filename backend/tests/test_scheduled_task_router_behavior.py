@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,11 +12,12 @@ import httpx
 import pytest
 import pytest_asyncio
 from _router_auth_helpers import call_unwrapped, make_authed_test_app
-from _scheduled_rows import occurrence
+from _scheduled_rows import create_task, occurrence
 from fastapi import HTTPException
 
 from app.gateway.auth.models import User
-from app.gateway.auth_disabled import AUTH_SOURCE_SESSION
+from app.gateway.auth.repositories.sqlite import SQLiteUserRepository
+from app.gateway.auth_disabled import AUTH_SOURCE_AUTH_DISABLED, AUTH_SOURCE_INTERNAL, AUTH_SOURCE_PAT, AUTH_SOURCE_SESSION
 from app.gateway.routers import scheduled_tasks
 from app.scheduler.service import ScheduledTaskService
 from deerflow.config.database_config import DatabaseConfig
@@ -23,6 +25,7 @@ from deerflow.persistence.engine import close_engine, get_session_factory, init_
 from deerflow.persistence.scheduled_task_runs import ScheduledTaskRunRepository
 from deerflow.persistence.scheduled_task_runs.finalization import AGENT_STOP_LAST_ERROR_PREFIX
 from deerflow.persistence.scheduled_tasks import ScheduledTaskRepository
+from deerflow.persistence.scheduled_tasks.model import ScheduledTaskRow
 
 
 @pytest.fixture(autouse=True)
@@ -109,7 +112,7 @@ class _Repo:
             return None
         return item
 
-    async def update(self, task_id: str, *, user_id: str, updates, require_mutable: bool = False):
+    async def update(self, task_id: str, *, user_id: str, updates, require_mutable: bool = False, expected_schedule=None):
         item = await self.get(task_id, user_id=user_id)
         if item is None:
             return None
@@ -149,13 +152,6 @@ class _Repo:
         self.items.pop(task_id, None)
         return "deleted"
 
-    async def delete(self, task_id: str, *, user_id: str):
-        item = await self.get(task_id, user_id=user_id)
-        if item is None:
-            return False
-        self.items.pop(task_id, None)
-        return True
-
     async def list_by_task(self, task_id: str):
         return []
 
@@ -182,6 +178,8 @@ class _RunStore:
 
 
 class _Config:
+    sidebar_run_status = False
+
     def __init__(self, min_once_delay_seconds: int = 60) -> None:
         self.scheduler = SimpleNamespace(min_once_delay_seconds=min_once_delay_seconds)
 
@@ -1099,6 +1097,40 @@ def _create_request(**overrides):
     return scheduled_tasks.ScheduledTaskCreateRequest(**kwargs)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [{}, {"subagent_enabled": False}, {"subagent_enabled": True}])
+async def test_delegation_setting_create_patch_and_get(tmp_path, monkeypatch, options):
+    config = DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path))
+    await init_engine_from_config(config)
+    try:
+        repo = ScheduledTaskRepository(get_session_factory())
+        task = await _call_create(_create_request(**options), repo=repo)
+        assert task["subagent_enabled"] is options.get("subagent_enabled", False)
+        task_id = task["id"]
+
+        for enabled in (True, False):
+            body = scheduled_tasks.ScheduledTaskUpdateRequest(subagent_enabled=enabled)
+            assert (await _call_update(repo, task_id, body))["subagent_enabled"] is enabled
+            for unchanged in (
+                scheduled_tasks.ScheduledTaskUpdateRequest(title="Updated title"),
+                scheduled_tasks.ScheduledTaskUpdateRequest(subagent_enabled=None),
+            ):
+                assert (await _call_update(repo, task_id, unchanged))["subagent_enabled"] is enabled
+
+        await _call_update(repo, task_id, scheduled_tasks.ScheduledTaskUpdateRequest(subagent_enabled=True))
+    finally:
+        await close_engine()
+
+    await init_engine_from_config(config)
+    try:
+        monkeypatch.setattr(scheduled_tasks, "get_scheduled_task_repo", lambda _: ScheduledTaskRepository(get_session_factory()))
+        monkeypatch.setattr(scheduled_tasks, "get_optional_user_from_request", AsyncMock(return_value=SimpleNamespace(id="user-1")))
+        response = await call_unwrapped(scheduled_tasks.get_scheduled_task, task_id=task_id, request=SimpleNamespace())
+        assert response["subagent_enabled"] is True
+    finally:
+        await close_engine()
+
+
 async def _seed_task(repo: _Repo | ScheduledTaskRepository, **overrides):
     kwargs = {
         "task_id": "task-1",
@@ -1305,6 +1337,23 @@ async def test_create_invalid_assistant_id_is_rejected():
 
 
 @pytest.mark.asyncio
+async def test_create_unparsable_assistant_config_keeps_host_path_out_of_422(caplog):
+    config_file = "/srv/deer-flow/users/user-1/agents/broken-bot/config.yaml"
+    with patch(
+        "app.gateway.routers.scheduled_tasks.load_agent_config",
+        side_effect=ValueError(f"Failed to parse agent config {config_file}: mapping values are not allowed here"),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await _call_create(_create_request(assistant_id="broken-bot"))
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.detail == {
+        "code": "invalid_assistant",
+        "message": "Agent config for assistant_id 'broken-bot' could not be loaded",
+    }
+    assert config_file in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_update_custom_assistant_id_is_persisted():
     repo = _Repo()
     task = await repo.create(
@@ -1472,11 +1521,12 @@ async def http(tmp_path, monkeypatch):
         launches.append(kwargs)
         return {"run_id": f"run-{len(launches)}", "thread_id": kwargs["thread_id"]}
 
-    app = make_authed_test_app(user_factory=lambda: _OWNER, bind_current_user=True)
+    caller = SimpleNamespace(user=_OWNER, source=AUTH_SOURCE_SESSION)
+    app = make_authed_test_app(user_factory=lambda: caller.user, bind_current_user=True)
 
     @app.middleware("http")
     async def mark_session_source(request, call_next):
-        request.state.auth_source = AUTH_SOURCE_SESSION
+        request.state.auth_source = caller.source
         return await call_next(request)
 
     app.state.scheduled_task_repo = repo
@@ -1486,7 +1536,7 @@ async def http(tmp_path, monkeypatch):
     monkeypatch.setattr(scheduled_tasks, "get_config", lambda: _Config())
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url="http://lifecycle.test") as client:
-            yield SimpleNamespace(client=client, app=app, repo=repo, runs=run_repo, sf=sf, launches=launches)
+            yield SimpleNamespace(client=client, app=app, repo=repo, runs=run_repo, sf=sf, launches=launches, caller=caller)
     finally:
         await close_engine()
 
@@ -1521,6 +1571,228 @@ def _when(body):
 
 
 _CREATE = {"title": "Checklist", "prompt": "Check release-checklist.md.\nList the unchecked items.", "schedule_type": "interval", "schedule_spec": {"every_seconds": 3600}, "timezone": "UTC"}
+
+
+@pytest_asyncio.fixture
+async def admin_http(http, monkeypatch):
+    users = SQLiteUserRepository(http.sf)
+    await users.create_user(_OWNER)
+    admin = await users.create_user(User(email="operator@example.com", system_role="admin"))
+    http.caller.user = admin
+    monkeypatch.setattr(scheduled_tasks, "get_user_repository", lambda: users)
+    return http
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sidebar_enabled", [False, True])
+async def test_admin_can_inspect_and_pause_only_the_selected_owners_task(admin_http, caplog, monkeypatch, sidebar_enabled):
+    monkeypatch.setattr(_Config, "sidebar_run_status", sidebar_enabled)
+    env = admin_http
+    admin_id = str(env.caller.user.id)
+    await create_task(env.repo, "operators-task", user_id=admin_id)
+    await _seed(env.repo, "owners-task")
+    async with env.sf() as session:
+        session.add(occurrence("waiting", "owners-task", seq=1, status="queued", accounted=False))
+        await session.commit()
+
+    url = "/api/scheduled-tasks"
+    params = {"owner_user_id": OWNER}
+    caplog.set_level(logging.INFO, logger=scheduled_tasks.__name__)
+    personal = await env.client.get(url)
+    assert [row["id"] for row in personal.json()] == ["operators-task"]
+    assert "prompt" in personal.json()[0]
+    assert ("latest_occurrence_status" in personal.json()[0]) is sidebar_enabled
+    listed = await env.client.get(url, params=params)
+    detail = await env.client.get(f"{url}/owners-task", params=params)
+    assert listed.status_code == detail.status_code == 200
+    assert listed.json() == [detail.json()]
+    assert set(detail.json()) == {"id", "title", "status", "next_run_at", "active_run_status"}
+    assert detail.json()["id"] == "owners-task" and detail.json()["active_run_status"] == "queued"
+
+    wrong_owner = await env.client.post(f"{url}/operators-task/pause", params=params)
+    coded(wrong_owner, 404, "task_not_found")
+    paused = await env.client.post(f"{url}/owners-task/pause", params=params)
+    assert paused.status_code == 200
+    assert set(paused.json()) == set(detail.json())
+    assert paused.json()["status"] == "paused" and paused.json()["active_run_status"] is None
+    assert (await env.runs.list_by_task("owners-task"))[0]["status"] == "interrupted"
+    assert (await env.repo.get("operators-task", user_id=admin_id))["status"] == "enabled"
+    assert not env.launches
+    assert f"actor={admin_id} owner={OWNER}" in caplog.text
+    assert "status=200 pause_committed=True" in caplog.text
+    assert "status=404 pause_committed=False" in caplog.text
+    assert "Check release-checklist.md" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("role", "source"), [("user", AUTH_SOURCE_SESSION), ("guest", AUTH_SOURCE_SESSION), ("admin", AUTH_SOURCE_PAT), ("admin", AUTH_SOURCE_INTERNAL), ("admin", AUTH_SOURCE_AUTH_DISABLED)])
+async def test_owner_selection_requires_an_interactive_system_admin(http, role, source, monkeypatch):
+    http.caller.user = User(email="caller@example.com", system_role=role)
+    http.caller.source = source
+    lookup = AsyncMock()
+    monkeypatch.setattr(scheduled_tasks, "get_user_repository", lambda: SimpleNamespace(get_user_by_id=lookup))
+    await _seed(http.repo)
+    for method, suffix in [("GET", ""), ("GET", "/task-l"), ("POST", "/task-l/pause")]:
+        response = await http.client.request(method, "/api/scheduled-tasks" + suffix, params={"owner_user_id": OWNER})
+        assert response.status_code == 403
+    lookup.assert_not_awaited()
+    assert (await http.repo.get("task-l", user_id=OWNER))["status"] == "enabled"
+
+
+@pytest.mark.asyncio
+async def test_admin_scope_still_requires_route_permission(admin_http, monkeypatch):
+    monkeypatch.setattr("_router_auth_helpers._STUB_PERMISSIONS", ["threads:read"])
+    await _seed(admin_http.repo)
+    response = await admin_http.client.post("/api/scheduled-tasks/task-l/pause", params={"owner_user_id": OWNER})
+    assert response.status_code == 403
+    assert (await admin_http.repo.get("task-l", user_id=OWNER))["status"] == "enabled"
+
+
+@pytest.mark.asyncio
+async def test_owner_selector_validation_and_account_existence(admin_http):
+    client = admin_http.client
+    url = "/api/scheduled-tasks"
+    for value in ["", "unknown", "default"]:
+        coded(await client.get(url, params={"owner_user_id": value}), 422, "invalid_request")
+    coded(await client.get(url, params=[("owner_user_id", OWNER), ("owner_user_id", OWNER)]), 422, "invalid_request")
+    coded(await client.get(url, params={"owner_user_id": "00000000-0000-0000-0000-000000000001"}), 404, "task_not_found")
+    empty = await client.get(url, params={"owner_user_id": OWNER})
+    assert empty.status_code == 200 and empty.json() == []
+
+
+@pytest.mark.asyncio
+async def test_admin_can_inspect_disabled_owner_but_cannot_pause_launching_run(admin_http):
+    await SQLiteUserRepository(admin_http.sf).set_disabled(OWNER, True)
+    await _seed(admin_http.repo)
+    async with admin_http.sf() as session:
+        session.add(occurrence("starting", "task-l", seq=1, status="launching", accounted=False))
+        await session.commit()
+
+    url = "/api/scheduled-tasks/task-l"
+    params = {"owner_user_id": OWNER}
+    detail = await admin_http.client.get(url, params=params)
+    assert detail.status_code == 200 and detail.json()["active_run_status"] == "launching"
+    coded(await admin_http.client.post(f"{url}/pause", params=params), 409, "task_running")
+    assert (await admin_http.repo.get("task-l", user_id=OWNER))["status"] == "enabled"
+    assert (await admin_http.runs.list_by_task("task-l"))[0]["status"] == "launching"
+
+
+@pytest.mark.asyncio
+async def test_owner_lookup_failure_prevents_pause(admin_http, monkeypatch):
+    await _seed(admin_http.repo)
+    lookup = AsyncMock(side_effect=RuntimeError("unavailable"))
+    monkeypatch.setattr(scheduled_tasks, "get_user_repository", lambda: SimpleNamespace(get_user_by_id=lookup))
+    response = await admin_http.client.post("/api/scheduled-tasks/task-l/pause", params={"owner_user_id": OWNER})
+    coded(response, 503, "scheduler_unavailable")
+    assert (await admin_http.repo.get("task-l", user_id=OWNER))["status"] == "enabled"
+
+
+@pytest.mark.asyncio
+async def test_unsupported_owner_selector_cannot_update_delete_or_trigger_even_the_callers_own_task(admin_http):
+    admin_id = str(admin_http.caller.user.id)
+    await create_task(admin_http.repo, "personal", user_id=admin_id)
+    url = "/api/scheduled-tasks/personal"
+    for method, path, body in [("PATCH", url, {"title": "Changed"}), ("DELETE", url, None), ("POST", f"{url}/trigger", None), ("POST", f"{url}/resume", None)]:
+        response = await admin_http.client.request(method, path, params={"owner_user_id": OWNER}, json=body)
+        coded(response, 422, "invalid_request")
+    assert (await admin_http.repo.get("personal", user_id=admin_id))["title"] == "personal"
+    assert not admin_http.launches
+
+
+@pytest.fixture
+def fixed_schedule_clock(monkeypatch):
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 10, 22, tzinfo=UTC)
+
+    monkeypatch.setattr(scheduled_tasks, "datetime", FixedDatetime)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("clock", "utc_clock"),
+    [
+        ("09:30:00+08", "01:30:00"),
+        ("09:30:00,5+08", "01:30:00.500000"),
+        ("09:30.5+08", "01:30:00.500000"),
+        ("09:30:30+08:00:30", "01:30:00"),
+    ],
+)
+async def test_once_api_stores_explicit_instants_in_utc(http, fixed_schedule_clock, clock, utc_clock):
+    expected = f"2026-12-12T{utc_clock}+00:00"
+    fields = {"schedule_type": "once", "schedule_spec": {"run_at": f"2026-12-12T{clock}"}, "timezone": "Asia/Shanghai"}
+    response = await http.client.post("/api/scheduled-tasks", json={**_CREATE, **fields})
+    assert response.status_code == 200, response.text
+    task = response.json()
+    assert task["schedule_spec"]["run_at"] == task["next_run_at"] == expected
+    async with http.sf() as session:
+        assert (await session.get(ScheduledTaskRow, task["id"])).schedule_spec["run_at"] == expected
+    moved = await http.client.patch(f"/api/scheduled-tasks/{task['id']}", json={"timezone": "UTC"})
+    assert moved.json()["next_run_at"] == expected
+
+
+@pytest.mark.asyncio
+async def test_rescheduled_wall_time_follows_the_task_zone(http, fixed_schedule_clock):
+    task = await _seed(http.repo)
+    url = f"/api/scheduled-tasks/{task['id']}"
+    local = "2026-12-12T09:30:00.123456"
+    response = await http.client.patch(url, json={"schedule_type": "once", "schedule_spec": {"run_at": "2026-12-12T09:30,123456"}, "timezone": "Asia/Shanghai"})
+    assert response.status_code == 200, response.text
+    assert response.json()["schedule_spec"]["run_at"] == local
+    assert response.json()["next_run_at"] == "2026-12-12T01:30:00.123456+00:00"
+    async with http.sf() as session:
+        assert (await session.get(ScheduledTaskRow, task["id"])).schedule_spec["run_at"] == local
+    moved = await http.client.patch(url, json={"timezone": "UTC"})
+    assert moved.json()["next_run_at"] == local + "+00:00"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_list_projects_latest_occurrence_only_for_sidebar_opt_in(http, monkeypatch, enabled):
+    config = _Config()
+    config.sidebar_run_status = enabled
+    monkeypatch.setattr(scheduled_tasks, "get_config", lambda: config)
+    task = await _seed(http.repo)
+    async with http.sf.begin() as session:
+        session.add(occurrence("unchecked", task["id"], seq=1, status="unmet", error="evaluator_failed"))
+
+    response = await http.client.get("/api/scheduled-tasks")
+    assert response.status_code == 200, response.text
+    [listed] = response.json()
+    assert listed["id"] == task["id"]
+    assert listed["status"] == "enabled"
+    assert listed["active_run_status"] is None
+    if enabled:
+        assert listed["latest_occurrence_status"] == "unmet"
+        assert listed["latest_occurrence_created_at"] == "2026-10-01T01:01:00+00:00"
+        assert listed["latest_occurrence_goal_check_failed"] is True
+    else:
+        assert "latest_occurrence_status" not in listed
+        assert "latest_occurrence_created_at" not in listed
+        assert "latest_occurrence_goal_check_failed" not in listed
+
+
+@pytest.mark.asyncio
+async def test_legacy_once_reads_work_without_a_next_run_or_a_backfill(http):
+    raw = "20261212T093000+08"
+    expected = "2026-12-12T01:30:00+00:00"
+    for task_id, value in [("old", raw), ("invalid", "unparseable")]:
+        await _seed(http.repo, task_id=task_id)
+        async with http.sf.begin() as session:
+            row = await session.get(ScheduledTaskRow, task_id)
+            row.schedule_type = "once"
+            row.schedule_spec = {"run_at": value}
+            row.status = "completed"
+            row.next_run_at = None
+    url = "/api/scheduled-tasks/old"
+    listed = (await http.client.get("/api/scheduled-tasks")).json()
+    assert {task["id"]: task["schedule_spec"]["run_at"] for task in listed} == {"old": expected, "invalid": "unparseable"}
+    for response in [await http.client.get(url), await http.client.patch(url, json={"title": "Renamed"})]:
+        assert response.json()["schedule_spec"]["run_at"] == expected
+        assert response.json()["next_run_at"] is None
+    async with http.sf() as session:
+        assert (await session.get(ScheduledTaskRow, "old")).schedule_spec["run_at"] == raw
 
 
 @pytest.mark.asyncio
@@ -1715,6 +1987,114 @@ async def test_value_rules_are_coded_errors(http, extra, code, params):
 
 
 @pytest.mark.asyncio
+async def test_timezone_patch_cannot_restore_an_interval_spec_after_a_cron_edit(http, monkeypatch):
+    await _seed(http.repo, next_run_at=datetime.now(UTC) + timedelta(hours=1))
+    url = "/api/scheduled-tasks/task-l"
+    cron = {"cron": "0 9 * * *"}
+    update = http.repo.update
+
+    async def commit_cron_before_timezone(*args, **kwargs):
+        # The timezone PATCH has already validated against the interval schedule.
+        if kwargs["updates"].get("timezone") == "Asia/Shanghai":
+            changed = await http.client.patch(url, json={"schedule_type": "cron", "schedule_spec": cron})
+            assert changed.status_code == 200, changed.text
+        return await update(*args, **kwargs)
+
+    with monkeypatch.context() as race:
+        race.setattr(http.repo, "update", commit_cron_before_timezone)
+        response = await http.client.patch(url, json={"timezone": "Asia/Shanghai"})
+    coded(response, 409, "task_changed")
+
+    stored = (await http.client.get(url)).json()
+    assert (stored["schedule_type"], stored["schedule_spec"], stored["timezone"], stored["status"]) == ("cron", cron, "UTC", "enabled")
+    retry = await http.client.patch(url, json={"timezone": "Asia/Shanghai"})
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["schedule_spec"] == cron
+    assert _when(retry.json()).hour == 1  # 09:00 Asia/Shanghai
+
+
+@pytest.mark.asyncio
+async def test_timezone_patch_preserves_a_concurrently_selected_thread(http):
+    original = await _seed(http.repo, next_run_at=datetime.now(UTC) + timedelta(hours=1))
+    url = "/api/scheduled-tasks/task-l"
+    selected = await http.client.patch(url, json={"context_mode": "reuse_thread", "thread_id": "thread-1"})
+    assert selected.status_code == 200, selected.text
+
+    # The timezone PATCH read the task while it still used a fresh thread per run.
+    with patch.object(http.repo, "get", AsyncMock(return_value=original)):
+        updated = await http.client.patch(url, json={"timezone": "Asia/Shanghai"})
+    assert updated.status_code == 200, updated.text
+    saved = (await http.client.get(url)).json()
+    assert (saved["timezone"], saved["context_mode"], saved["thread_id"]) == ("Asia/Shanghai", "reuse_thread", "thread-1")
+    triggered = await http.client.post(f"{url}/trigger")
+    assert triggered.status_code == 200, triggered.text
+    assert http.launches[0]["thread_id"] == "thread-1"
+
+
+@pytest.mark.asyncio
+async def test_switching_to_fresh_thread_clears_the_selected_thread(http):
+    task = await _seed_task(http.repo, user_id=OWNER, context_mode="reuse_thread", thread_id="thread-1")
+    updated = await http.client.patch(f"/api/scheduled-tasks/{task['id']}", json={"context_mode": "fresh_thread_per_run"})
+    assert updated.status_code == 200, updated.text
+    assert (updated.json()["context_mode"], updated.json()["thread_id"]) == ("fresh_thread_per_run", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("first_field", "next_hours", "end_hours"), [("end_at", 1, 2), ("schedule_spec", 4, 6)])
+async def test_deadline_and_interval_edits_cannot_commit_incompatible_values(http, monkeypatch, fixed_schedule_clock, first_field, next_hours, end_hours):
+    now = scheduled_tasks.datetime.now(UTC)
+    await _seed(http.repo, next_run_at=now + timedelta(hours=1), end_at=now + timedelta(hours=6))
+    url = "/api/scheduled-tasks/task-l"
+    edits = {"end_at": (now + timedelta(hours=2)).isoformat(), "schedule_spec": {"every_seconds": 4 * 3600}}
+    first = {first_field: edits.pop(first_field)}
+    update = http.repo.update
+
+    async def commit_first_patch(*args, **kwargs):
+        # The outer PATCH has validated. Commit the other PATCH before it acquires the row lock.
+        monkeypatch.setattr(http.repo, "update", update)
+        committed = await http.client.patch(url, json=first)
+        assert committed.status_code == 200, committed.text
+        return await update(*args, **kwargs)
+
+    monkeypatch.setattr(http.repo, "update", commit_first_patch)
+    coded(await http.client.patch(url, json=edits), 409, "task_changed")
+    coded(await http.client.patch(url, json=edits), 422, "end_at_before_first_run")
+
+    stored = (await http.client.get(url)).json()
+    assert stored["status"] == "enabled"
+    assert stored["schedule_spec"] == {"every_seconds": next_hours * 3600}
+    assert _when(stored) == now + timedelta(hours=next_hours)
+    assert datetime.fromisoformat(stored["end_at"]) == now + timedelta(hours=end_hours)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap_first", [True, False], ids=["max-runs-first", "max-runs-last"])
+@pytest.mark.parametrize(
+    ("initial", "other_edit"),
+    [
+        ({}, {"schedule_spec": {"every_seconds": 1800}}),
+        ({"schedule_spec": {"every_seconds": 1800}, "end_at": datetime(2099, 1, 1, tzinfo=UTC)}, {"end_at": None}),
+    ],
+    ids=["change-interval", "clear-deadline"],
+)
+async def test_chat_created_task_cannot_lose_its_only_cap_on_a_stale_patch(http, fixed_schedule_clock, initial, other_edit, cap_first):
+    now = scheduled_tasks.datetime.now(UTC)
+    original = await _seed(http.repo, origin_thread_id="origin", max_runs=2, next_run_at=now + timedelta(minutes=30), **initial)
+    url = "/api/scheduled-tasks/task-l"
+    clear_cap = {"max_runs": None}
+    first, stale = (clear_cap, other_edit) if cap_first else (other_edit, clear_cap)
+    committed = await http.client.patch(url, json=first)
+    assert committed.status_code == 200, committed.text
+    saved = await http.repo.get("task-l", user_id=OWNER)
+
+    # The other PATCH read the task before the first edit committed.
+    with patch.object(http.repo, "get", AsyncMock(return_value=original)):
+        coded(await http.client.patch(url, json=stale), 409, "task_changed")
+    coded(await http.client.patch(url, json=stale), 422, "frequent_requires_limit")
+    assert await http.repo.get("task-l", user_id=OWNER) == saved
+
+
+@pytest.mark.asyncio
 async def test_patch_with_a_timezone_directory_name_is_invalid_timezone(http):
     created = (await http.client.post("/api/scheduled-tasks", json={**_CREATE, "schedule_type": "cron", "schedule_spec": {"cron": "0 9 * * *"}})).json()
     detail = coded(await http.client.patch(f"/api/scheduled-tasks/{created['id']}", json={"timezone": "Europe"}), 422, "invalid_timezone")
@@ -1728,6 +2108,31 @@ async def test_naive_end_at_is_wall_clock_time_in_the_task_timezone(http):
     assert datetime.fromisoformat(response.json()["end_at"]) == datetime(2030, 1, 1, 1, 0, tzinfo=UTC)
     patched = await http.client.patch(f"/api/scheduled-tasks/{response.json()['id']}", json={"end_at": "2030-06-01T18:30:00"})
     assert datetime.fromisoformat(patched.json()["end_at"]) == datetime(2030, 6, 1, 10, 30, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("operation", "field"), [("create", "run_at"), ("update", "run_at"), ("create", "end_at"), ("update", "end_at"), ("resume", "end_at")])
+async def test_http_rejects_nonexistent_local_time_without_writing(http, fixed_schedule_clock, operation, field):
+    wall_time = "2027-03-14T02:30:00"
+    fields = {"schedule_type": "once", "schedule_spec": {"run_at": wall_time}} if field == "run_at" else {"end_at": wall_time}
+    if operation == "create":
+        response = await http.client.post("/api/scheduled-tasks", json={**_CREATE, "timezone": "America/New_York", **fields})
+    else:
+        await _seed(http.repo, timezone="America/New_York", next_run_at=datetime(2026, 10, 23, tzinfo=UTC))
+        if operation == "resume":
+            await http.repo.update("task-l", user_id=OWNER, updates={"status": "paused"})
+        before = await http.repo.get("task-l", user_id=OWNER)
+        if operation == "update":
+            response = await http.client.patch("/api/scheduled-tasks/task-l", json=fields)
+        else:
+            response = await http.client.post("/api/scheduled-tasks/task-l/resume", json=fields)
+    detail = coded(response, 422, "invalid_schedule" if field == "run_at" else "invalid_request")
+    assert "does not exist" in detail["message"]
+    if operation == "create":
+        assert await http.repo.list_by_user(OWNER) == []
+    else:
+        assert await http.repo.get("task-l", user_id=OWNER) == before
+    assert http.launches == []
 
 
 @pytest.mark.asyncio
@@ -1799,12 +2204,14 @@ def test_is_scheduler_running_reads_the_service_of_this_process():
 
 @pytest.mark.asyncio
 async def test_trigger_reports_outcome_thread_and_an_already_waiting_run(http):
-    await _seed(http.repo, next_run_at=datetime.now(UTC) + timedelta(hours=1))
+    await _seed(http.repo, next_run_at=datetime.now(UTC) + timedelta(hours=1), subagent_enabled=True)
     launched = await http.client.post("/api/scheduled-tasks/task-l/trigger")
     assert launched.status_code == 200, launched.text
     body = launched.json()
     assert (body["id"], body["triggered"], body["outcome"], body["existing"]) == ("task-l", True, "launched", False)
     assert body["thread_id"] == http.launches[0]["thread_id"]
+    assert http.launches[0]["subagent_enabled"] is True
+    assert http.launches[0]["owner_user_id"] == OWNER
     await _seed(http.repo, "task-q", next_run_at=datetime.now(UTC) + timedelta(hours=1))
     async with http.sf() as session:
         session.add(occurrence("waiting", "task-q", seq=1, status="queued", accounted=False, thread_id="thread-waiting"))

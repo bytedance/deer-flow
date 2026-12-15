@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from uuid import uuid4
 
+import pytest
 from _router_auth_helpers import make_authed_test_app
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -50,14 +51,29 @@ class _FakeRepo:
         self.users[str(user.id)] = user
         return user
 
+    async def set_disabled(self, user_id: str, disabled: bool) -> User:
+        from app.gateway.auth.repositories.base import LastActiveAdminError, UserNotFoundError
+
+        user = self.users.get(user_id)
+        if user is None:
+            raise UserNotFoundError(f"User {user_id} no longer exists")
+        if disabled and not getattr(user, "disabled", False) and user.system_role == "admin":
+            if sum(1 for u in self.users.values() if u.system_role == "admin" and not getattr(u, "disabled", False)) <= 1:
+                raise LastActiveAdminError("cannot disable the last remaining active admin")
+        user.disabled = disabled
+        self.updates.append((user_id, f"disabled={disabled}"))
+        return user
+
     async def update_system_role(self, user_id: str, system_role: str) -> User:
         from app.gateway.auth.repositories.base import LastAdminRemainsError, UserNotFoundError
 
         user = self.users.get(user_id)
         if user is None:
             raise UserNotFoundError(f"User {user_id} no longer exists")
-        if user.system_role == "admin" and system_role != "admin":
-            if await self.count_admin_users() <= 1:
+        if user.system_role == "admin" and not user.disabled and system_role != "admin":
+            # Active admins only (disabled admins cannot authenticate).
+            active = sum(1 for u in self.users.values() if u.system_role == "admin" and not getattr(u, "disabled", False))
+            if active <= 1:
                 raise LastAdminRemainsError("cannot demote the last remaining admin")
         user.system_role = system_role
         self.updates.append((user_id, system_role))
@@ -303,3 +319,338 @@ def test_assignment_reaches_principal_permissions():
     principal = build_principal_from_context({"user_id": "u1", "user_role": "guest"}, default_role="user")
 
     assert principal.role == "guest"
+
+
+def test_admin_disables_and_reenables_account(monkeypatch):
+    admin = _make_user(system_role="admin")
+    target = _make_user(system_role="guest")
+    repo = _FakeRepo([admin, target])
+    client = _make_client(monkeypatch, caller=admin, repo=repo, roles={"admin", "user", "guest"})
+
+    disabled = client.patch(f"/api/v1/admin/users/{target.id}", json={"disabled": True})
+    assert disabled.status_code == 200
+    assert disabled.json()["disabled"] is True
+
+    reenabled = client.patch(f"/api/v1/admin/users/{target.id}", json={"disabled": False})
+    assert reenabled.status_code == 200
+    assert reenabled.json()["disabled"] is False
+
+
+def test_cannot_disable_last_active_admin(monkeypatch):
+    admin = _make_user(system_role="admin")
+    repo = _FakeRepo([admin])
+    client = _make_client(monkeypatch, caller=admin, repo=repo)
+
+    response = client.patch(f"/api/v1/admin/users/{admin.id}", json={"disabled": True})
+
+    assert response.status_code == 409
+    assert repo.users[str(admin.id)].disabled is False
+
+
+def test_empty_account_update_rejected(monkeypatch):
+    admin = _make_user(system_role="admin")
+    target = _make_user()
+    repo = _FakeRepo([admin, target])
+    client = _make_client(monkeypatch, caller=admin, repo=repo)
+
+    assert client.patch(f"/api/v1/admin/users/{target.id}", json={}).status_code == 422
+
+
+def test_combined_role_and_disable(monkeypatch):
+    admin = _make_user(system_role="admin")
+    other = _make_user(system_role="admin", email="b@example.com")
+    target = _make_user()
+    repo = _FakeRepo([admin, other, target])
+    client = _make_client(monkeypatch, caller=admin, repo=repo, roles={"admin", "user", "guest"})
+
+    response = client.patch(f"/api/v1/admin/users/{target.id}", json={"system_role": "guest", "disabled": True})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["system_role"] == "guest" and body["disabled"] is True
+
+
+def test_disable_then_demote_self_strands_no_admin(monkeypatch):
+    """[P1 regression] "Disable B, then demote self" and the combined
+    {system_role, disabled} self-update must both be rejected: the role
+    demotion counts ACTIVE admins only, so with B disabled the self-demotion
+    would strand zero usable management credentials."""
+    admin = _make_user(system_role="admin")
+    other = _make_user(system_role="admin", email="b@example.com")
+    repo = _FakeRepo([admin, other])
+    client = _make_client(monkeypatch, caller=admin, repo=repo, roles={"admin", "user"})
+
+    # Disable B first.
+    assert client.patch(f"/api/v1/admin/users/{other.id}", json={"disabled": True}).status_code == 200
+
+    # Self-demotion now strands: only A remains active.
+    demote = client.patch(f"/api/v1/admin/users/{admin.id}", json={"system_role": "user"})
+    assert demote.status_code == 409
+    assert repo.users[str(admin.id)].system_role == "admin"
+
+    # Combined self demote+disable has the same outcome (role write first,
+    # active-count guard fires).
+    combined = client.patch(f"/api/v1/admin/users/{admin.id}", json={"system_role": "user", "disabled": True})
+    assert combined.status_code == 409
+    assert repo.users[str(admin.id)].system_role == "admin"
+
+
+def test_shared_session_validator_verdicts():
+    """The one post-lookup verdict helper every JWT surface routes through."""
+    from types import SimpleNamespace as NS
+
+    from app.gateway.auth.errors import AuthErrorCode
+    from app.gateway.deps import validate_resolved_session_user
+
+    user = NS(token_version=3, disabled=False)
+    assert validate_resolved_session_user(user, NS(ver=3)) is None
+
+    stale = NS(token_version=4, disabled=False)
+    assert validate_resolved_session_user(stale, NS(ver=3)) is AuthErrorCode.TOKEN_INVALID
+
+    suspended = NS(token_version=3, disabled=True)
+    assert validate_resolved_session_user(suspended, NS(ver=3)) is AuthErrorCode.ACCOUNT_DISABLED
+
+
+def test_langgraph_authenticate_rejects_suspended_session():
+    """The standalone LangGraph authenticate callback rejects a still-valid
+    cookie whose account was suspended — admission, not just login."""
+    import asyncio
+    import tempfile
+
+    import pytest
+
+    from app.gateway.auth.jwt import create_access_token
+    from deerflow.persistence.engine import close_engine
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        repo = _make_sqlite_repo(tmpdir)
+
+        import app.gateway.deps as deps_module
+        from app.gateway import langgraph_auth
+
+        # Point the cached provider at THIS test's repo (module-level
+        # caches otherwise leak a previous test's closed engine), and put
+        # the previous values back afterwards so later tests that call
+        # get_local_provider() do not see this test's closed engine.
+        saved_repo = deps_module._cached_repo
+        saved_provider = deps_module._cached_local_provider
+        deps_module._cached_repo = repo
+        deps_module._cached_local_provider = None
+
+        async def _run():
+            user = await repo.create_user(User(email="lg@example.com", system_role="user"))
+            token = create_access_token(str(user.id), token_version=user.token_version)
+            await repo.set_disabled(str(user.id), True)
+
+            request = NS_stub_request(token)
+
+            with pytest.raises(langgraph_auth.Auth.exceptions.HTTPException) as exc_info:
+                await langgraph_auth.authenticate(request)
+            assert exc_info.value.status_code == 401
+            assert "disabled" in str(exc_info.value.detail).lower()
+
+        def NS_stub_request(token_value):
+            from types import SimpleNamespace as NS
+
+            return NS(cookies={"access_token": token_value}, headers={}, method="GET", url=NS(path="/"), client=NS(host="test"))
+
+        try:
+            asyncio.run(_run())
+        finally:
+            asyncio.run(close_engine())
+            deps_module._cached_repo = saved_repo
+            deps_module._cached_local_provider = saved_provider
+
+
+def test_browser_ws_authenticator_rejects_suspended_session():
+    """The WebSocket authenticator (browser streaming bypasses
+    AuthMiddleware) rejects a suspended account's still-valid cookie."""
+    import asyncio
+    import tempfile
+
+    from app.gateway.auth.jwt import create_access_token
+    from deerflow.persistence.engine import close_engine
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        repo = _make_sqlite_repo(tmpdir)
+
+        from types import SimpleNamespace as NS
+
+        import app.gateway.deps as deps_module
+        from app.gateway.stream_auth import _authenticate_ws
+
+        # Same cache hygiene as the authenticate test above: restore the
+        # module-level caches so this test's closed engine does not leak.
+        saved_repo = deps_module._cached_repo
+        saved_provider = deps_module._cached_local_provider
+        deps_module._cached_repo = repo
+        deps_module._cached_local_provider = None
+
+        async def _run():
+            user = await repo.create_user(User(email="ws@example.com", system_role="user"))
+            token = create_access_token(str(user.id), token_version=user.token_version)
+            websocket = NS(cookies={"access_token": token}, headers={})
+            authenticated = await _authenticate_ws(websocket)
+            assert authenticated is not None and authenticated.id == user.id
+
+            await repo.set_disabled(str(user.id), True)
+            assert await _authenticate_ws(websocket) is None
+
+        try:
+            asyncio.run(_run())
+        finally:
+            asyncio.run(close_engine())
+            deps_module._cached_repo = saved_repo
+            deps_module._cached_local_provider = saved_provider
+
+
+def test_repo_set_disabled_field_scoped_and_last_active_admin():
+    """Real-repo slice: set_disabled is a single-column write (role and
+    credentials untouched; the credential writer never touches lifecycle
+    state), and the last-ACTIVE-admin guard fires inside the serialized
+    write — a disabled admin does not count as active, and re-enabling is
+    always allowed."""
+    import asyncio
+    import tempfile
+
+    from app.gateway.auth.repositories.base import LastActiveAdminError
+    from deerflow.persistence.engine import close_engine
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        repo = _make_sqlite_repo(tmpdir)
+
+        async def _run():
+            first = await repo.create_user(User(email="a@example.com", system_role="admin", password_hash="h1"))
+            second = await repo.create_user(User(email="b@example.com", system_role="admin", password_hash="h2"))
+
+            disabled_first = await repo.set_disabled(str(first.id), True)
+            assert disabled_first.disabled is True
+            assert disabled_first.password_hash == "h1"
+            assert disabled_first.system_role == "admin"
+
+            # The credential writer never touches lifecycle state: a stale
+            # snapshot with disabled=False does not re-enable the account.
+            stale = User(id=first.id, email=first.email, password_hash="h3", system_role="admin")
+            after = await repo.update_user(stale)
+            assert after.password_hash == "h3"
+            assert after.disabled is True
+
+            # Only one ACTIVE admin remains: disabling it raises, row intact.
+            try:
+                await repo.set_disabled(str(second.id), True)
+            except LastActiveAdminError:
+                pass
+            else:
+                raise AssertionError("disabling the last active admin must raise")
+            assert (await repo.get_user_by_id(str(second.id))).disabled is False
+
+            restored = await repo.set_disabled(str(first.id), False)
+            assert restored.disabled is False
+
+            # The role-demotion guard counts ACTIVE admins only: disable
+            # one of two, then demoting the remaining active admin raises.
+            await repo.set_disabled(str(first.id), True)
+            from app.gateway.auth.repositories.base import LastAdminRemainsError as _LAR
+
+            try:
+                await repo.update_system_role(str(second.id), "user")
+            except _LAR:
+                pass
+            else:
+                raise AssertionError("demoting the last ACTIVE admin must raise")
+            assert (await repo.get_user_by_id(str(second.id))).system_role == "admin"
+
+        try:
+            asyncio.run(_run())
+        finally:
+            asyncio.run(close_engine())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["user", "guest"])
+@pytest.mark.parametrize("reenable", [False, True], ids=["keep-disabled", "reenable"])
+async def test_disabled_admin_can_be_demoted_with_one_active_admin(monkeypatch, tmp_path, role, reenable):
+    """Exercise HTTP writes against SQL, including combined role/enable updates."""
+    from httpx import ASGITransport, AsyncClient
+
+    from app.gateway.auth.repositories.sqlite import SQLiteUserRepository
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
+
+    await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path}/users.db", sqlite_dir=str(tmp_path))
+    try:
+        repo = SQLiteUserRepository(get_session_factory())
+        admin = await repo.create_user(User(email="active@example.com", system_role="admin"))
+        target = await repo.create_user(User(email="suspended@example.com", system_role="admin", password_hash="saved-hash", token_version=7, oauth_provider="github", oauth_id="saved-oauth-id"))
+        app = make_authed_test_app(user_factory=lambda: admin)
+        app.include_router(admin_users.router)
+        app.dependency_overrides[get_user_repository] = lambda: repo
+        monkeypatch.setattr(admin_users, "assignable_role_names", lambda: {"admin", "user", "guest"})
+        target_url = f"/api/v1/admin/users/{target.id}"
+        admin_url = f"/api/v1/admin/users/{admin.id}"
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            suspended = await client.patch(target_url, json={"disabled": True})
+            assert suspended.status_code == 200
+            before = await repo.get_user_by_id(str(target.id))
+            assert before is not None and before.disabled
+
+            # A disabled peer must never allow the sole active admin to demote.
+            blocked = await client.patch(admin_url, json={"system_role": role})
+            assert blocked.status_code == 409
+
+            body = {"system_role": role}
+            if reenable:
+                body["disabled"] = False
+            demoted = await client.patch(target_url, json=body)
+            assert demoted.status_code == 200, demoted.text
+            assert demoted.json()["system_role"] == role
+            assert demoted.json()["disabled"] is (not reenable)
+
+            stored = await repo.get_user_by_id(str(target.id))
+            assert stored is not None
+            assert stored.model_dump() == before.model_copy(update={"system_role": role, "disabled": not reenable}).model_dump()
+
+            if not reenable:
+                restored = await client.patch(target_url, json={"disabled": False})
+                assert restored.status_code == 200
+                assert restored.json()["system_role"] == role
+                assert restored.json()["disabled"] is False
+
+            # Restoring the demoted account adds no administrator; both guards remain.
+            assert (await client.patch(admin_url, json={"system_role": role})).status_code == 409
+            assert (await client.patch(admin_url, json={"disabled": True})).status_code == 409
+            remaining = await repo.get_user_by_id(str(admin.id))
+            assert remaining is not None and remaining.system_role == "admin" and not remaining.disabled
+    finally:
+        await close_engine()
+
+
+def test_disabled_account_rejected_at_login_and_flagged_for_resolvers():
+    """Password login never compares credentials for a disabled account,
+    and lookups return the flag so the JWT resolver can reject."""
+    import asyncio
+    import tempfile
+
+    from app.gateway.auth.local_provider import LocalAuthProvider
+    from deerflow.persistence.engine import close_engine
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        repo = _make_sqlite_repo(tmpdir)
+
+        async def _run():
+            from app.gateway.auth.password import hash_password
+
+            user = await repo.create_user(User(email="d@example.com", system_role="user", password_hash=hash_password("correct-horse")))
+            await repo.set_disabled(str(user.id), True)
+            provider = LocalAuthProvider(repository=repo)
+
+            # The CORRECT password: only the disabled gate can reject it.
+            assert await provider.authenticate({"email": "d@example.com", "password": "correct-horse"}) is None
+            fetched = await provider.get_user(str(user.id))
+            assert fetched is not None and fetched.disabled is True
+
+        try:
+            asyncio.run(_run())
+        finally:
+            asyncio.run(close_engine())

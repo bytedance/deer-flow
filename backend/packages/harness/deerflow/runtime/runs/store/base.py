@@ -15,7 +15,16 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from deerflow.runtime.runs.schemas import LatestRunStatus
 from deerflow.utils.time import coerce_iso
+
+SETTLED_TOKEN_RUN_STATUSES: tuple[str, ...] = (
+    "success",
+    "error",
+    "interrupted",
+    "timeout",
+    "waiting_for_input",
+)
 
 
 @dataclass(frozen=True)
@@ -85,6 +94,14 @@ def format_run_cursor_created_at(value: str) -> str:
     return dt.isoformat().replace("+00:00", "Z")
 
 
+def execution_created_at(value: object) -> str | None:
+    """UTC admission time for comparing the latest run with a schedule change."""
+    try:
+        return format_run_cursor_created_at(coerce_iso(value))
+    except (ValueError, OverflowError):
+        return None
+
+
 def parse_run_created_at(value: object) -> datetime:
     """Parse a stored run timestamp into an aware UTC datetime for keyset order."""
     iso = coerce_iso(value)
@@ -118,6 +135,46 @@ def run_is_before_cursor(
 
 
 class RunStore(abc.ABC):
+    supports_run_inputs = False
+
+    async def mutate_run_inputs(self, run_id, change, *, user_id=None, owner_worker_id=None):
+        """Atomically mutate a bounded input state with the current run row.
+
+        ``change`` is a synchronous host callback, never client-supplied code.
+        Serialize against status/cancellation; reject a foreign or expired owner.
+        """
+        raise NotImplementedError("Run inputs are unavailable in this store")
+
+    async def list_input_runs(self, thread_id, *, user_id=None, limit=10, ignore_scope_case=False):
+        """List runs with input receipts, newest first. None removes the limit.
+
+        Filesystem reconciliation can ignore ASCII case in path identifiers to
+        preserve receipts that alias the same directory on some volumes.
+        """
+        raise NotImplementedError("Run inputs are unavailable in this store")
+
+    async def latest_statuses(self, thread_ids: list[str], *, user_id: str) -> dict[str, LatestRunStatus]:
+        """Latest agent run per visible thread; optional for third-party stores."""
+        return {}
+
+    async def active_input_run(self, thread_id, *, user_id=None):
+        raise NotImplementedError("Run inputs are unavailable in this store")
+
+    # Explicit idempotency_key / idempotency_request keyword parameters each
+    # declare support for that field. An override accepting them only through
+    # **kwargs must opt in below and persist both the key and resume identity.
+    # The flag must be declared on the class that literally defines
+    # create_thread_operation_atomic: a flag-only child or mixin cannot opt in
+    # another class's method, and a new override cannot inherit a parent's opt-in.
+    # Inheriting the opted-in method unchanged preserves its capability.
+    supports_idempotency_request_kwargs = False
+
+    # Strict completion requires explicit require_terminal and owner_worker_id
+    # keywords, or this opt-in on the class defining update_run_completion.
+    # Inheriting that method preserves support; overriding it must opt in again.
+    # Accepting **kwargs alone never promises the atomic terminal/owner guards.
+    supports_terminal_completion_kwargs = False
+
     async def list_changed(
         self,
         *,
@@ -150,6 +207,8 @@ class RunStore(abc.ABC):
         owner_worker_id: str | None = None,
         lease_expires_at: str | None = None,
         idempotency_key: str | None = None,
+        evidence_origin: str = "unknown",
+        evidence_agent_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
     ) -> None:
         pass
@@ -224,21 +283,48 @@ class RunStore(abc.ABC):
         error: str | None = None,
         stop_reason: str | None = None,
         goal_verdict: dict[str, Any] | None = None,
+        owner_worker_id: str | None = None,
     ) -> bool | None:
         """Update a run status.
 
-        Returns ``False`` when the store can prove no row was updated. Older or
-        lightweight stores may return ``None`` when they cannot report rowcount.
+        With ``owner_worker_id``, atomically require that owner and an unexpired
+        lease. Return True only after this operation commits. False means no
+        update; None from legacy stores is unconfirmed in heartbeat mode.
         """
         pass
+
+    async def answer_approval(
+        self,
+        run_id: str,
+        *,
+        metadata: dict[str, Any],
+        answered_updated_at: str,
+        expected_request_id: str | None = None,
+    ) -> bool:
+        """Atomically answer one ``waiting_for_input`` run.
+
+        Implementations must condition the write on the row still being paused,
+        remove the consumed approval through *metadata*, and return ``True`` only
+        for the single winning transition. When supplied, *expected_request_id*
+        fences the transition to the exact validated pause. Legacy stores fail closed.
+        """
+        raise NotImplementedError("Store must implement atomic approval answering")
+
+    async def restore_approval(self, run_id: str, *, metadata: dict[str, Any], expected_updated_at: str) -> bool:
+        """Restore only the answered transition stamped with *expected_updated_at*."""
+        raise NotImplementedError("Store must implement conditional approval restoration")
 
     @abc.abstractmethod
     async def start_run(self, run_id: str) -> bool:
         """Atomically transition a pending run to running.
 
-        Returns ``False`` when the row is missing or no longer pending.
+        Returns ``False`` when the row is missing, no longer pending or retired.
         """
         pass
+
+    async def start_run_with_outcome(self, run_id: str, *, owner_worker_id: str | None) -> str | None:
+        """Return the status committed by this start, or None if another writer won."""
+        return "running" if await self.start_run(run_id) else None
 
     @abc.abstractmethod
     async def delete(self, run_id: str) -> None:
@@ -268,6 +354,8 @@ class RunStore(abc.ABC):
         run_id: str,
         *,
         status: str,
+        require_terminal: bool = False,
+        owner_worker_id: str | None = None,
         total_input_tokens: int = 0,
         total_output_tokens: int = 0,
         total_tokens: int = 0,
@@ -286,7 +374,9 @@ class RunStore(abc.ABC):
 
         Implementations must not replace a different terminal status. Returns
         ``False`` when the row is missing or already has a conflicting terminal
-        outcome.
+        outcome. With ``require_terminal``, require the exact requested terminal
+        status and owner atomically: metadata must not transition active rows or
+        change error/goal_verdict. Unsupported strict calls must fail closed.
         """
         pass
 
@@ -320,7 +410,12 @@ class RunStore(abc.ABC):
 
     @abc.abstractmethod
     async def aggregate_tokens_by_thread(self, thread_id: str, *, include_active: bool = False, user_id: str | None = None) -> dict[str, Any]:
-        """Aggregate token usage for completed runs in a thread.
+        """Aggregate token usage for settled runs in a thread.
+
+        Settled statuses (``success``, ``error``, ``interrupted``, ``timeout``,
+        ``waiting_for_input``) are always included; ``include_active=True``
+        additionally includes ``running`` progress snapshots (``pending`` runs
+        are excluded).
 
         Returns a dict with keys: total_tokens, total_input_tokens,
         total_output_tokens, total_runs, by_model (model_name → {tokens, runs}),
@@ -335,8 +430,14 @@ class RunStore(abc.ABC):
         *,
         owner_worker_id: str,
         lease_expires_at: str,
+        allow_interrupted: bool = False,
     ) -> bool:
-        """Renew the lease on an active run. Returns ``False`` when no row matched."""
+        """Renew only an active, owned, unexpired lease to a future deadline.
+
+        The explicit allow_interrupted option also permits an interrupted row
+        while its owning Worker finishes rollback. Never renew success/error.
+        Return False when no row satisfies these atomic conditions.
+        """
         pass
 
     async def renew_lease(
@@ -345,6 +446,7 @@ class RunStore(abc.ABC):
         *,
         owner_worker_id: str,
         lease_expires_at: str,
+        allow_interrupted: bool = False,
     ) -> LeaseRenewal:
         """Renew ownership and return any durable cancellation request.
 
@@ -352,12 +454,15 @@ class RunStore(abc.ABC):
         cancellation action, so third-party stores remain source-compatible
         without adding a background read. Stores that support multi-process
         cancellation must override this method to renew and observe the
-        request atomically.
+        request atomically, retaining the live-lease/owner conditions. The
+        allow_interrupted option must retain those predicates; unsupported
+        implementations fail closed rather than silently relaxing status guards.
         """
         renewed = await self.update_lease(
             run_id,
             owner_worker_id=owner_worker_id,
             lease_expires_at=lease_expires_at,
+            **({"allow_interrupted": True} if allow_interrupted else {}),
         )
         return LeaseRenewal(renewed=renewed)
 
@@ -369,6 +474,23 @@ class RunStore(abc.ABC):
         """
         raise NotImplementedError
 
+    async def merge_owned_metadata(
+        self,
+        run_id: str,
+        metadata: dict[str, Any],
+        *,
+        owner_worker_id: str,
+    ) -> bool:
+        """Merge top-level keys into an active run's metadata under a live owner lease.
+
+        Atomically require ``owner_worker_id``, an unexpired lease and a
+        ``pending``/``running`` row; change no other field. Return True only
+        after the write commits. False means a peer took over, the lease
+        expired or the run is no longer active. Legacy stores cannot enforce
+        these conditions and fail closed instead of writing a full snapshot.
+        """
+        raise NotImplementedError("Store must implement owner/lease-fenced metadata merge")
+
     async def finalize_if_not_cancelled(
         self,
         run_id: str,
@@ -377,12 +499,17 @@ class RunStore(abc.ABC):
         error: str | None = None,
         stop_reason: str | None = None,
         goal_verdict: dict[str, Any] | None = None,
+        owner_worker_id: str | None = None,
     ) -> StatusFinalization:
         """Atomically finalize an active run unless cancellation won.
 
-        The compatibility default is safe for stores that do not implement
-        durable cancellation.
+        With an owner, atomically require a live owner lease and return an
+        explicit commit acknowledgment. Rejection without cancel_action is final,
+        not permission to retry a weaker write. Exceptions/cancellation are unknown.
+        The legacy default cannot enforce this and rejects owned calls.
         """
+        if owner_worker_id is not None:
+            raise NotImplementedError("Store must implement owner/lease-fenced finalization")
         updated = await self.update_status(
             run_id,
             status,
@@ -390,7 +517,7 @@ class RunStore(abc.ABC):
             stop_reason=stop_reason,
             **({"goal_verdict": goal_verdict} if goal_verdict is not None else {}),
         )
-        return StatusFinalization(finalized=updated is not False)
+        return StatusFinalization(finalized=updated is True)
 
     @abc.abstractmethod
     async def claim_for_takeover(
@@ -443,6 +570,8 @@ class RunStore(abc.ABC):
         created_at: str | None = None,
         grace_seconds: int = 10,
         idempotency_key: str | None = None,
+        evidence_origin: str = "unknown",
+        evidence_agent_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Atomically create an active thread operation with cross-process uniqueness.

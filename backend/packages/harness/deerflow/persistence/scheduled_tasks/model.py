@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from sqlalchemy import JSON, BigInteger, DateTime, Integer, String, Text
+from sqlalchemy import JSON, BigInteger, Boolean, DateTime, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from deerflow.persistence.base import Base
@@ -19,11 +19,14 @@ class ScheduledTaskRow(Base):
     goal_objective: Mapped[str | None] = mapped_column(Text, nullable=True)
     # The user's normalized "stop when ..." rule; never part of ``prompt``.
     stop_condition: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Optional additional Feishu group; keep the reference after disconnection.
+    notification_group_connection_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     max_runs: Mapped[int | None] = mapped_column(Integer, nullable=True)
     end_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     standing_notes: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     context_mode: Mapped[str] = mapped_column(String(32), default="fresh_thread_per_run")
     assistant_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    subagent_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     title: Mapped[str] = mapped_column(String(255))
     prompt: Mapped[str] = mapped_column(Text)
     schedule_type: Mapped[str] = mapped_column(String(16))

@@ -8,6 +8,7 @@ import {
   fetchConversationReferencesCapability,
   fetchScheduledTasksFeature,
   fetchSubagentBatchesCapability,
+  fetchThreadActivityFeature,
 } from "@/core/features/api";
 
 const mockedFetch = rs.mocked(fetch);
@@ -101,6 +102,28 @@ describe("conversation references feature capability", () => {
   });
 });
 
+it.each([
+  ["missing", undefined, false],
+  ["disabled", false, false],
+  ["malformed", "true", false],
+  ["enabled", true, true],
+] as const)(
+  "reports sidebar run status independently of thread activity: %s",
+  async (_case, sidebar_run_status, enabled) => {
+    mockedFetch.mockResolvedValueOnce(
+      jsonResponse({
+        agents_api: { enabled: true },
+        thread_activity: { available: false },
+        sidebar_run_status,
+      }),
+    );
+    await expect(fetchThreadActivityFeature()).resolves.toEqual({
+      available: false,
+      sidebarRunStatus: enabled,
+    });
+  },
+);
+
 describe("scheduled tasks feature", () => {
   it("reads the scheduled_tasks block", async () => {
     mockedFetch.mockResolvedValueOnce(
@@ -110,6 +133,7 @@ describe("scheduled tasks feature", () => {
           available: true,
           running: false,
           tool_enabled: false,
+          group_notifications: true,
           min_interval_seconds: 30,
         },
       }),
@@ -118,6 +142,7 @@ describe("scheduled tasks feature", () => {
       available: true,
       running: false,
       toolEnabled: false,
+      groupNotifications: true,
       minIntervalSeconds: 30,
     });
   });
@@ -130,6 +155,7 @@ describe("scheduled tasks feature", () => {
       available: true,
       running: true,
       toolEnabled: false,
+      groupNotifications: false,
       minIntervalSeconds: 60,
     });
   });
@@ -138,13 +164,18 @@ describe("scheduled tasks feature", () => {
     mockedFetch.mockResolvedValueOnce(
       jsonResponse({
         agents_api: { enabled: true },
-        scheduled_tasks: { available: false, min_interval_seconds: "10" },
+        scheduled_tasks: {
+          available: false,
+          min_interval_seconds: "10",
+          group_notifications: "true",
+        },
       }),
     );
     await expect(fetchScheduledTasksFeature()).resolves.toEqual({
       available: false,
       running: true,
       toolEnabled: false,
+      groupNotifications: false,
       minIntervalSeconds: 60,
     });
   });

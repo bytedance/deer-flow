@@ -14,7 +14,6 @@ import logging
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import threading
@@ -22,10 +21,12 @@ import time
 import types
 
 import pytest
+from support.remote_search import RemoteSearchContract, remote_search_env
 
 from deerflow.community.tenki.provider import _BOOTSTRAP_TIMEOUT, TenkiSandboxProvider, _import_client
 from deerflow.community.tenki.sandbox import TenkiSandbox
 from deerflow.config.app_config import AppConfig
+from deerflow.sandbox.read_failure import ReadFailureText
 
 # ── Fake Tenki SDK ────────────────────────────────────────────────────
 
@@ -75,6 +76,8 @@ class _FakeFS:
 
     def __init__(self, owner: _FakeSandbox) -> None:
         self._owner = owner
+        self.read_bytes_calls: list[str] = []
+        self.read_text_calls: list[str] = []
 
     def _guard(self) -> None:
         if self._owner.fs_error is not None:
@@ -86,11 +89,13 @@ class _FakeFS:
 
     def read_bytes(self, path: str) -> bytes:
         self._guard()
+        self.read_bytes_calls.append(path)
         if path not in self._owner.files:
             raise _FakeMissingFileError(f"no such file or directory: {path}")
         return self._owner.files[path]
 
     def read_text(self, path: str, *, encoding: str = "utf-8") -> str:
+        self.read_text_calls.append(path)
         return self.read_bytes(path).decode(encoding, errors="replace")
 
     def read_stream(self, path: str, *, offset: int = 0, length: int = 0, chunk_bytes: int = 0):
@@ -533,7 +538,61 @@ def test_append_to_missing_file_creates_it() -> None:
 
 def test_read_missing_file_returns_error() -> None:
     box = TenkiSandbox("sb", _FakeSandbox())
-    assert box.read_file("/mnt/user-data/workspace/nope.txt").startswith("Error:")
+
+    content = box.read_file("/mnt/user-data/workspace/nope.txt")
+
+    assert content.startswith("Error:")
+    assert isinstance(content, ReadFailureText)
+
+
+def test_read_file_raises_on_non_utf8() -> None:
+    # The SDK's read_text decodes with errors="replace"; the adapter must ask
+    # the native fs for bytes and decode strictly so str_replace cannot write
+    # U+FFFD back.
+    fake = _FakeSandbox()
+    path = "/mnt/user-data/workspace/gbk.csv"
+    resolved = "/home/tenki/workspace/gbk.csv"
+    fake.files[resolved] = "省份,城市\n".encode("gbk")
+    box = TenkiSandbox("sb", fake)
+
+    with pytest.raises(UnicodeDecodeError):
+        box.read_file(path)
+
+    assert fake.fs.read_bytes_calls == [resolved]
+    assert fake.fs.read_text_calls == []
+
+
+def test_read_file_non_utf8_through_real_sdk() -> None:
+    # Optional-SDK contract: keep the real Tenki client and sandbox, and fake
+    # only the RPC transport. This runs when the tenki extra is installed and
+    # skips in the default offline CI.
+    pytest.importorskip("tenki_sandbox")
+    from tenki_sandbox._pb import pb
+    from tenki_sandbox.client import Client
+    from tenki_sandbox.models import SandboxInfo
+    from tenki_sandbox.sandbox import Sandbox
+
+    class FakeRPC:
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def create_session_credential(self, request):
+            return pb.CreateSessionCredentialResponse()
+
+        def read_file(self, request):
+            self.reads.append(request.path)
+            return pb.ReadFileResponse(content="省份,城市\n".encode("gbk"))
+
+        def close(self) -> None:
+            pass
+
+    rpc = FakeRPC()
+    box = TenkiSandbox("sb", Sandbox(Client(rpc=rpc), SandboxInfo(id="sb")))
+
+    with pytest.raises(UnicodeDecodeError):
+        box.read_file("/mnt/user-data/workspace/gbk.csv")
+
+    assert rpc.reads == ["/home/tenki/workspace/gbk.csv"]
 
 
 def test_read_file_supports_bounded_ranges() -> None:
@@ -625,6 +684,39 @@ def test_search_results_use_virtual_paths() -> None:
 
     # Results feed straight back into the file APIs.
     assert box.read_file(found[0]).startswith("def foo()")
+
+
+def test_access_control_path_maps_virtual_results_back_to_the_home() -> None:
+    """The disabled-skill filter compares against skills.container_path, which
+    uses the sandbox-internal home spelling, not the virtual prefix."""
+    box = TenkiSandbox("sb", _FakeSandbox())
+    home = box.artifact_root
+
+    assert box.resolve_access_control_path("/mnt/user-data/skills/public/demo/SKILL.md") == f"{home}/skills/public/demo/SKILL.md"
+    assert box.resolve_access_control_path(f"{home}/skills/public/demo/SKILL.md") == f"{home}/skills/public/demo/SKILL.md"
+    assert box.resolve_access_control_path("/mnt/skills/public/demo/SKILL.md") == "/mnt/skills/public/demo/SKILL.md"
+
+
+def test_disabled_skill_filter_resolves_the_tenki_virtual_alias(monkeypatch) -> None:
+    """The provider mapping and the tools filter must agree on the spelling:
+    a result reported under the virtual prefix is checked against the backing
+    home path the configured skills root uses."""
+    from deerflow.sandbox import tools as sandbox_tools
+
+    box = TenkiSandbox("sb", _FakeSandbox())
+    home = box.artifact_root
+    monkeypatch.setattr(sandbox_tools, "_get_skills_container_path", lambda: f"{home}/skills")
+    monkeypatch.setattr(sandbox_tools, "_is_disabled_skill_path", lambda path, user_id=None: "secret-skill" in path)
+
+    kept = sandbox_tools._drop_disabled_skill_paths(
+        [
+            "/mnt/user-data/skills/public/secret-skill/SKILL.md",
+            "/mnt/user-data/skills/public/open-skill/SKILL.md",
+        ],
+        sandbox=box,
+    )
+
+    assert kept == ["/mnt/user-data/skills/public/open-skill/SKILL.md"]
 
 
 def test_grep_glob_keeps_its_directory_prefix() -> None:
@@ -1112,6 +1204,29 @@ def test_reset_parks_running_for_later_cleanup(monkeypatch):
     assert active_box.is_closed
 
 
+def test_reset_parks_running_with_monotonic_timestamp_for_idle_cleanup(monkeypatch):
+    client = _FakeClient()
+    provider = _install(monkeypatch, client=client)
+    sid_active = provider.acquire("thread-active", user_id="u1")
+    active_box = provider._sandboxes[sid_active]
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(time, "time", lambda: 1_000_000.0)
+
+    provider.reset()
+    assert provider._sandboxes == {}
+    assert provider._warm_pool[sid_active] == (active_box, 100.0)
+
+    # Ten elapsed monotonic seconds exceed the configured timeout even though
+    # the wall clock moves backwards. This is the reset writer missed by #6996.
+    monkeypatch.setattr(time, "monotonic", lambda: 110.0)
+    monkeypatch.setattr(time, "time", lambda: -1_000_000.0)
+    provider._reap_expired_warm(idle_timeout=5)
+
+    assert sid_active not in provider._warm_pool
+    assert active_box.is_closed
+    provider.shutdown()
+
+
 def test_idle_reaper_destroys_expired_warm(monkeypatch):
     client = _FakeClient()
     monkeypatch.setattr(TenkiSandboxProvider, "IDLE_CHECK_INTERVAL", 0.1)
@@ -1119,7 +1234,7 @@ def test_idle_reaper_destroys_expired_warm(monkeypatch):
     sid = provider.acquire("thread-1", user_id="u1")
     provider.release(sid)
     warm_box = provider._warm_pool[sid][0]
-    provider._warm_pool[sid] = (warm_box, time.time() - 9999)
+    provider._warm_pool[sid] = (warm_box, time.monotonic() - 9999)
     time.sleep(0.3)
     assert sid not in provider._warm_pool
     assert warm_box.is_closed
@@ -1134,8 +1249,8 @@ def test_replica_enforcement_evicts_oldest_warm(monkeypatch):
     sid_b = provider.acquire("thread-b", user_id="u1")
     provider.release(sid_b)
     box_a = provider._warm_pool[sid_a][0]
-    provider._warm_pool[sid_a] = (box_a, time.time() - 100)
-    provider._warm_pool[sid_b] = (provider._warm_pool[sid_b][0], time.time())
+    provider._warm_pool[sid_a] = (box_a, time.monotonic() - 100)
+    provider._warm_pool[sid_b] = (provider._warm_pool[sid_b][0], time.monotonic())
     provider.acquire("thread-c", user_id="u1")
     assert sid_a not in provider._warm_pool
     assert box_a.is_closed
@@ -1274,27 +1389,10 @@ def test_list_dir_and_glob_preserve_trailing_space_in_filename() -> None:
 
 # ── Remote grep/glob failure contract against a real POSIX sh (#5376) ─────────
 
-_RS_POSIX = pytest.mark.skipif(
-    os.name == "nt" or any(shutil.which(tool) is None for tool in ("sh", "head", "grep", "find")),
-    reason="POSIX sh, head, grep and find required",
-)
-
-
-def _rs_env(tmp_path, failing: str | None = None) -> dict[str, str]:
-    env = os.environ.copy()
-    if failing is not None:
-        bin_dir = tmp_path / "fake-bin"
-        bin_dir.mkdir()
-        fake = bin_dir / failing
-        fake.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
-        fake.chmod(0o755)
-        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
-    return env
-
 
 def _rs_box(tmp_path, monkeypatch, failing: str | None = None) -> TenkiSandbox:
     box = TenkiSandbox("sb", _FakeSandbox())
-    shell_env = _rs_env(tmp_path, failing)
+    shell_env = remote_search_env(tmp_path, failing)
 
     def sh(script: str, env=None, timeout=None) -> _FakeResult:
         # ``sh -c`` (not ``-lc``) keeps a login profile from overriding the fake PATH.
@@ -1305,74 +1403,5 @@ def _rs_box(tmp_path, monkeypatch, failing: str | None = None) -> TenkiSandbox:
     return box
 
 
-def _rs_search(box, op: str, root: str):
-    return box.grep(root, "needle") if op == "grep" else box.glob(root, "**/*.py")
-
-
-@_RS_POSIX
-@pytest.mark.parametrize("op", ["grep", "glob"])
-def test_remote_search_missing_root_raises_file_not_found(tmp_path, monkeypatch, op) -> None:
-    with pytest.raises(FileNotFoundError):
-        _rs_search(_rs_box(tmp_path, monkeypatch), op, str(tmp_path / "missing"))
-
-
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "binary"), [("grep", "grep"), ("glob", "find")])
-def test_remote_search_missing_binary_raises_instead_of_no_matches(tmp_path, monkeypatch, op, binary) -> None:
-    with pytest.raises(OSError, match="exited with code 127"):
-        _rs_search(_rs_box(tmp_path, monkeypatch, failing=binary), op, str(tmp_path))
-
-
-@_RS_POSIX
-def test_remote_search_keeps_real_matches_and_genuine_no_match(tmp_path, monkeypatch) -> None:
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "app.py").write_text("def needle():\n", encoding="utf-8")
-    box = _rs_box(tmp_path, monkeypatch)
-
-    matches, _ = box.grep(str(tmp_path), "needle")
-    assert [(os.path.basename(m.path), m.line_number) for m in matches] == [("app.py", 1)]
-    assert box.grep(str(tmp_path), "zzz_nothing") == ([], False)
-    found, _ = box.glob(str(tmp_path), "**/*.py")
-    assert [os.path.basename(path) for path in found] == ["app.py"]
-    assert box.glob(str(tmp_path), "*.md") == ([], False)
-
-
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "entries", "truncated"), [("grep", 51, False), ("grep", 52, True), ("glob", 51, False), ("glob", 52, True)])
-def test_remote_search_reports_truncation_when_the_cap_hides_filtered_results(tmp_path, monkeypatch, op, entries, truncated) -> None:
-    # max_results=1 caps the raw stream at 51 lines, and every line falls outside
-    # the glob, so nothing survives the Python-side filter. Only the cap decides
-    # whether that empty result is complete; reporting it as such reads as "no
-    # matches" while an in-scope file may sit past the cap.
-    (tmp_path / "other").mkdir()
-    for index in range(entries):
-        (tmp_path / "other" / f"f{index}.js").write_text("needle\n", encoding="utf-8")
-    box = _rs_box(tmp_path, monkeypatch)
-
-    if op == "grep":
-        result = box.grep(str(tmp_path), "needle", glob="src/*.js", max_results=1)
-    else:
-        result = box.glob(str(tmp_path), "src/*.js", max_results=1)
-
-    assert result == ([], truncated)
-
-
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "entries", "truncated"), [("grep", 1, False), ("grep", 2, True), ("glob", 1, False), ("glob", 2, True)])
-def test_remote_search_exactly_full_is_not_truncated(tmp_path, monkeypatch, op, entries, truncated) -> None:
-    # max_results=1 over a tree holding one in-scope match is a complete result:
-    # the Python-side loop used to return on the max-th match without looking for
-    # one more, so an exhausted search over a one-match tree read as cut off. A
-    # second match keeps that report honest.
-    (tmp_path / "src").mkdir()
-    for index in range(entries):
-        (tmp_path / "src" / f"f{index}.js").write_text("needle\n", encoding="utf-8")
-    box = _rs_box(tmp_path, monkeypatch)
-
-    if op == "grep":
-        matches, reported = box.grep(str(tmp_path), "needle", glob="src/*.js", max_results=1)
-    else:
-        matches, reported = box.glob(str(tmp_path), "src/*.js", max_results=1)
-
-    assert len(matches) == 1
-    assert reported is truncated
+class TestRemoteSearch(RemoteSearchContract):
+    make_sandbox = staticmethod(_rs_box)

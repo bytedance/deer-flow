@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from types import SimpleNamespace
 from typing import get_type_hints
 
 import pytest
 from langchain.agents.middleware import AgentMiddleware
-from langchain.tools import ToolRuntime
+from langchain.tools import ToolRuntime, tool
 from langchain_core.messages import HumanMessage, ToolMessage
 from langgraph.graph import END
 from langgraph.prebuilt.tool_node import ToolCallRequest
@@ -16,15 +17,28 @@ from langgraph.types import Command, Overwrite
 from deerflow.agents.thread_state import ThreadState
 from deerflow.sandbox.exceptions import SandboxAuthorizationError, SandboxRuntimeError
 from deerflow.sandbox.lease import (
+    ensure_sandbox_lease_owner,
     get_sandbox_lease_manager,
+    register_sandbox_prewarm_cleanup,
     release_sandbox_execution_lease,
     release_sandbox_execution_lease_async,
 )
 from deerflow.sandbox.middleware import SandboxMiddleware, SandboxMiddlewareState
+from deerflow.sandbox.prewarm import should_prewarm_sandbox
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider, reset_sandbox_provider, set_sandbox_provider
 from deerflow.sandbox.search import GrepMatch
-from deerflow.sandbox.tools import ensure_sandbox_initialized, ls_tool
+from deerflow.sandbox.skill_view import (
+    SHARED_THREAD_SKILL_VIEW_KEY,
+    SHARED_THREAD_SKILL_VIEW_REVISION_KEY,
+    SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY,
+    SHARED_THREAD_SKILL_VIEW_STATE_KEY,
+    normalize_shared_thread_skill_view,
+    resolve_shared_thread_skill_view,
+    resolve_shared_thread_skill_view_snapshot,
+)
+from deerflow.sandbox.tools import ensure_sandbox_initialized, ensure_sandbox_initialized_async, ls_tool
+from deerflow.skills.projection import ThreadSkillViewRevision
 
 
 class _SyncProvider(SandboxProvider):
@@ -172,12 +186,204 @@ class _AsyncOnlyProvider(SandboxProvider):
         return None
 
 
+class _DelayedAsyncProvider(_AsyncOnlyProvider):
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.allow_finish = asyncio.Event()
+
+    async def acquire_async(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+        self.thread_ids.append(thread_id)
+        self.user_ids.append(user_id)
+        self.started.set()
+        await self.allow_finish.wait()
+        return "async-sandbox"
+
+
+def _aio_prewarm_config() -> SimpleNamespace:
+    return SimpleNamespace(sandbox=SimpleNamespace(prewarm=True, use="deerflow.community.aio_sandbox:AioSandboxProvider"))
+
+
 def test_sandbox_middleware_state_matches_thread_state_sandbox_field() -> None:
     """Middleware-local schema must not drift from ThreadState.sandbox."""
     middleware_hints = get_type_hints(SandboxMiddlewareState, include_extras=True)
     thread_hints = get_type_hints(ThreadState, include_extras=True)
 
     assert middleware_hints["sandbox"] == thread_hints["sandbox"]
+
+
+_TEST_REVISION = ThreadSkillViewRevision(("allowed",), "source-signature", "view-signature")
+
+
+class _SharedSkillViewMiddleware(SandboxMiddleware):
+    """Publish a fixed shared view without building a filesystem projection."""
+
+    def _prepare_projection_and_shared_view(self, thread_id, *, user_id):
+        return None, ("allowed",), _TEST_REVISION
+
+
+class _NoSharedSkillViewMiddleware(SandboxMiddleware):
+    """Model a run whose skill policy does not expose a shared thread view."""
+
+    def _prepare_projection_and_shared_view(self, thread_id, *, user_id):
+        return None, None, None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("async_hook", [False, True])
+async def test_before_agent_records_the_shared_skill_view_in_process_and_state(async_hook) -> None:
+    middleware = _SharedSkillViewMiddleware()
+    context = {"thread_id": "thread-shared-view", "user_id": "alice"}
+    runtime = Runtime(context=context)
+
+    update = await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)
+
+    assert update == {
+        SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("allowed",),
+        SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: _TEST_REVISION.to_json(),
+    }
+    assert context[SHARED_THREAD_SKILL_VIEW_KEY] == ("allowed",)
+    assert context[SHARED_THREAD_SKILL_VIEW_REVISION_KEY] == _TEST_REVISION
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("async_hook", [False, True])
+async def test_before_agent_clears_a_stale_shared_skill_view(async_hook) -> None:
+    middleware = _NoSharedSkillViewMiddleware()
+    context = {"thread_id": "thread-shared-view", "user_id": "alice", SHARED_THREAD_SKILL_VIEW_KEY: ("stale",), SHARED_THREAD_SKILL_VIEW_REVISION_KEY: _TEST_REVISION}
+    runtime = Runtime(context=context)
+    state = {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["stale"], SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: _TEST_REVISION.to_json()}
+
+    update = await middleware.abefore_agent(state, runtime) if async_hook else middleware.before_agent(state, runtime)
+
+    assert update == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: None, SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: None}
+    assert SHARED_THREAD_SKILL_VIEW_KEY not in context
+    assert SHARED_THREAD_SKILL_VIEW_REVISION_KEY not in context
+    # A thread without a recorded view keeps the hook a no-op.
+    assert (await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)) is None
+
+
+def test_before_agent_keeps_the_shared_skill_view_with_an_eager_sandbox_update(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _AgentSkillSyncProvider()
+    middleware = SandboxMiddleware(lazy_init=False, available_skills={"allowed"})
+    monkeypatch.setattr(middleware, "_prepare_agent_skill_projection", lambda *_args, **_kwargs: object())
+    set_sandbox_provider(provider)
+    try:
+        update = middleware.before_agent(
+            {},
+            Runtime(context={"thread_id": "thread-shared-view", "user_id": "alice"}),
+        )
+    finally:
+        reset_sandbox_provider()
+
+    assert update == {
+        "sandbox": {"sandbox_id": "sync-sandbox"},
+        SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("allowed",),
+    }
+
+
+def test_normalize_shared_skill_view_accepts_both_checkpoint_roundtrip_shapes() -> None:
+    assert normalize_shared_thread_skill_view(("a", "b")) == ("a", "b")
+    assert normalize_shared_thread_skill_view(["a", "b"]) == ("a", "b")
+    assert normalize_shared_thread_skill_view(()) == ()
+    assert normalize_shared_thread_skill_view([]) == ()
+
+
+@pytest.mark.parametrize("value", [None, "a", {"a": 1}, ["a", 1], [["a"]]])
+def test_normalize_shared_skill_view_rejects_values_that_are_not_skill_names(value) -> None:
+    assert normalize_shared_thread_skill_view(value) is None
+
+
+def test_resolve_shared_skill_view_prefers_the_live_context_and_falls_back_to_the_checkpoint() -> None:
+    state = {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["from-state"]}
+
+    assert resolve_shared_thread_skill_view({SHARED_THREAD_SKILL_VIEW_KEY: ("from-context",)}, state) == ("from-context",)
+    assert resolve_shared_thread_skill_view({}, state) == ("from-state",)
+    # An empty view is a real view (a lead with no skills), not an absent one.
+    assert resolve_shared_thread_skill_view({SHARED_THREAD_SKILL_VIEW_KEY: ()}, state) == ()
+    assert resolve_shared_thread_skill_view({SHARED_THREAD_SKILL_VIEW_KEY: "broken"}, state) == ("from-state",)
+    assert resolve_shared_thread_skill_view({}, {}) is None
+
+
+def test_resolve_shared_skill_view_keeps_names_and_revision_from_one_channel() -> None:
+    state = {
+        SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["from-state"],
+        SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: _TEST_REVISION.to_json(),
+    }
+
+    live = resolve_shared_thread_skill_view_snapshot({SHARED_THREAD_SKILL_VIEW_KEY: ("from-context",)}, state)
+    assert live is not None and live.skills == ("from-context",) and live.revision is None and live.from_checkpoint is False
+
+    checkpointed = resolve_shared_thread_skill_view_snapshot({}, state)
+    assert checkpointed is not None
+    assert checkpointed.skills == ("from-state",)
+    assert checkpointed.revision == _TEST_REVISION
+    assert checkpointed.from_checkpoint is True
+
+
+def test_shared_skill_view_survives_a_checkpointed_resume() -> None:
+    """A run continued from a checkpoint skips ``before_agent`` (the
+    coordination-worker path after a Gateway restart), so the view must ride
+    the checkpointed state channel into the resumed tool node."""
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    seen: list[tuple[object, object]] = []
+
+    @tool
+    def inspect_shared_view(runtime: ToolRuntime) -> str:
+        """Record the shared view the way task_tool resolves it."""
+        seen.append(
+            (
+                runtime.context.get(SHARED_THREAD_SKILL_VIEW_KEY),
+                resolve_shared_thread_skill_view_snapshot(runtime.context, runtime.state),
+            )
+        )
+        return "ok"
+
+    class FakeModel(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    agent = create_agent(
+        FakeModel(
+            responses=[
+                AIMessage(content="", tool_calls=[{"name": "inspect_shared_view", "args": {}, "id": "call-1"}]),
+                AIMessage(content="done"),
+            ]
+        ),
+        [inspect_shared_view],
+        middleware=[_SharedSkillViewMiddleware()],
+        state_schema=ThreadState,
+        checkpointer=InMemorySaver(),
+        interrupt_before=["tools"],
+    )
+    config = {"configurable": {"thread_id": "thread-resumed-view"}}
+
+    agent.invoke(
+        {"messages": [HumanMessage(content="go")]},
+        config,
+        context={"thread_id": "thread-resumed-view", "user_id": "alice"},
+    )
+    assert seen == []
+
+    # New process, fresh context, input=None: the continuation carries no view
+    # in process memory.
+    resumed_context = {"thread_id": "thread-resumed-view", "user_id": "alice"}
+    agent.invoke(None, config, context=resumed_context)
+
+    assert seen[0][0] is None
+    snapshot = seen[0][1]
+    assert snapshot is not None
+    assert snapshot.skills == ("allowed",)
+    assert snapshot.revision == _TEST_REVISION
+    assert snapshot.from_checkpoint is True
+    assert SHARED_THREAD_SKILL_VIEW_KEY not in resumed_context
+    values = agent.get_state(config).values
+    assert normalize_shared_thread_skill_view(values[SHARED_THREAD_SKILL_VIEW_STATE_KEY]) == ("allowed",)
+    assert values[SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY] == _TEST_REVISION.to_json()
 
 
 @pytest.mark.anyio
@@ -243,10 +449,13 @@ def test_explicit_skill_policy_eagerly_acquires_and_syncs_existing_thread(
     assert provider.skill_syncs == [("sync-sandbox", "thread-policy", "owner-policy", projection)]
 
 
+@pytest.mark.parametrize("lazy_projection", [False, True])
 def test_explicit_skill_policy_fails_closed_for_unsupported_provider(
     monkeypatch: pytest.MonkeyPatch,
+    lazy_projection: bool,
 ) -> None:
     provider = _SyncProvider()
+    provider.supports_lazy_agent_skill_isolation = lazy_projection
     middleware = SandboxMiddleware(lazy_init=True, available_skills={"allowed"})
     monkeypatch.setattr(
         middleware,
@@ -267,6 +476,149 @@ def test_explicit_skill_policy_fails_closed_for_unsupported_provider(
         reset_sandbox_provider()
 
     assert provider.thread_ids == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("async_hook", [False, True])
+async def test_fresh_skill_projection_defers_acquire_until_first_tool(monkeypatch, async_hook):
+    provider = _AgentSkillSyncProvider()
+    # Bind-mounted providers install the prepared projection during acquire.
+    provider.supports_lazy_agent_skill_isolation = True
+    projection = object()
+    middleware = SandboxMiddleware(available_skills={"allowed"})
+    prepared = []
+
+    def prepare(thread_id, *, user_id):
+        prepared.append((thread_id, user_id))
+        return projection
+
+    monkeypatch.setattr(middleware, "_prepare_agent_skill_projection", prepare)
+    context = {"thread_id": "thread-lazy-policy", "user_id": "owner-policy"}
+    set_sandbox_provider(provider)
+    try:
+        runtime = Runtime(context=context)
+        result = await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)
+        # No sandbox is bound yet, but the shared view is checkpointed for a
+        # resumed run.
+        assert result == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("allowed",)}
+        assert prepared == [("thread-lazy-policy", "owner-policy")]
+        assert provider.thread_ids == []
+        assert provider.skill_syncs == []
+        assert "sandbox_id" not in context
+
+        tool_runtime = ToolRuntime(state={}, context=context, config={}, stream_writer=lambda _: None, tools=[], tool_call_id="tool-1", store=None)
+        if async_hook:
+            sandbox = await ensure_sandbox_initialized_async(tool_runtime)
+        else:
+            sandbox = ensure_sandbox_initialized(tool_runtime)
+        assert sandbox is provider.sandbox
+        assert provider.thread_ids == ["thread-lazy-policy"]
+        assert provider.user_ids == ["owner-policy"]
+    finally:
+        reset_sandbox_provider()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("async_hook", [False, True])
+async def test_deferred_skill_projection_still_authorizes_first_tool(monkeypatch, async_hook):
+    provider = _AgentSkillSyncProvider()
+    provider.supports_lazy_agent_skill_isolation = True
+    middleware = SandboxMiddleware(available_skills=set())
+    monkeypatch.setattr(middleware, "_prepare_agent_skill_projection", lambda *_args, **_kwargs: object())
+
+    def deny(**_kwargs):
+        raise SandboxAuthorizationError("denied at first tool")
+
+    async def deny_async(**_kwargs):
+        deny()
+
+    monkeypatch.setattr("deerflow.sandbox.tools.authorize_sandbox_execution", deny)
+    monkeypatch.setattr("deerflow.sandbox.tools.authorize_sandbox_execution_async", deny_async)
+    context = {"thread_id": "thread-lazy-denied", "user_id": "owner-policy"}
+    set_sandbox_provider(provider)
+    try:
+        runtime = Runtime(context=context)
+        result = await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)
+        assert result == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ()}
+        tool_runtime = ToolRuntime(state={}, context=context, config={}, stream_writer=lambda _: None, tools=[], tool_call_id="tool-1", store=None)
+        with pytest.raises(SandboxAuthorizationError, match="denied at first tool"):
+            if async_hook:
+                await ensure_sandbox_initialized_async(tool_runtime)
+            else:
+                ensure_sandbox_initialized(tool_runtime)
+        assert provider.thread_ids == []
+    finally:
+        reset_sandbox_provider()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("async_hook", [False, True])
+@pytest.mark.parametrize("existing", ["checkpoint", "fork", "context", "empty-state", "eager", "upload"])
+async def test_skill_projection_keeps_eager_rebind_and_upload_sync(monkeypatch, async_hook, existing):
+    provider = _AgentSkillSyncProvider()
+    if existing != "upload":
+        provider.supports_lazy_agent_skill_isolation = True
+    projection = object()
+    middleware = SandboxMiddleware(lazy_init=existing != "eager", available_skills=set())
+    monkeypatch.setattr(middleware, "_prepare_agent_skill_projection", lambda *_args, **_kwargs: projection)
+    context = {"thread_id": "thread-policy", "user_id": "owner-policy"}
+    state = {}
+    if existing == "checkpoint":
+        state["sandbox"] = {"sandbox_id": "shared-view-sandbox"}
+    elif existing == "fork":
+        state["sandbox"] = Overwrite({"sandbox_id": "shared-view-sandbox"})
+    elif existing == "context":
+        context["sandbox_id"] = "shared-view-sandbox"
+    elif existing == "empty-state":
+        state["sandbox"] = {}
+    set_sandbox_provider(provider)
+    try:
+        runtime = Runtime(context=context)
+        result = await middleware.abefore_agent(state, runtime) if async_hook else middleware.before_agent(state, runtime)
+        assert result is not None
+        assert context["sandbox_id"] == "sync-sandbox"
+        assert provider.thread_ids == ["thread-policy"]
+        assert provider.skill_syncs == [("sync-sandbox", "thread-policy", "owner-policy", projection)]
+    finally:
+        reset_sandbox_provider()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("async_hook", [False, True])
+@pytest.mark.parametrize("existing", ["checkpoint", "fork", "context"])
+async def test_lazy_projection_existing_binding_still_fails_closed_on_deny(monkeypatch, async_hook, existing):
+    provider = _AgentSkillSyncProvider()
+    provider.supports_lazy_agent_skill_isolation = True
+    middleware = SandboxMiddleware(available_skills=set())
+    monkeypatch.setattr(middleware, "_prepare_agent_skill_projection", lambda *_args, **_kwargs: object())
+
+    def deny(**_kwargs):
+        raise SandboxAuthorizationError("denied before rebinding")
+
+    async def deny_async(**_kwargs):
+        deny()
+
+    monkeypatch.setattr("deerflow.sandbox.middleware.authorize_sandbox_execution", deny)
+    monkeypatch.setattr("deerflow.sandbox.middleware.authorize_sandbox_execution_async", deny_async)
+    context = {"thread_id": "thread-policy", "user_id": "owner-policy"}
+    state = {}
+    if existing == "context":
+        context["sandbox_id"] = "shared-view-sandbox"
+    else:
+        binding = {"sandbox_id": "shared-view-sandbox"}
+        state["sandbox"] = Overwrite(binding) if existing == "fork" else binding
+    set_sandbox_provider(provider)
+    try:
+        runtime = Runtime(context=context)
+        with pytest.raises(SandboxAuthorizationError, match="denied before rebinding"):
+            if async_hook:
+                await middleware.abefore_agent(state, runtime)
+            else:
+                middleware.before_agent(state, runtime)
+        assert provider.thread_ids == []
+        assert provider.skill_syncs == []
+    finally:
+        reset_sandbox_provider()
 
 
 def test_non_owner_skill_policy_preserves_lazy_init_without_projection_or_acquire(
@@ -440,6 +792,102 @@ async def test_default_lazy_tool_acquisition_uses_async_provider() -> None:
     assert provider.user_ids == ["owner-lazy"]
     assert runtime.state["sandbox"] == {"sandbox_id": "async-sandbox"}
     assert runtime.context["sandbox_id"] == "async-sandbox"
+
+
+@pytest.mark.anyio
+async def test_prewarm_overlaps_model_call_and_is_claimed_by_first_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _DelayedAsyncProvider()
+    monkeypatch.setattr("deerflow.sandbox.prewarm.get_app_config", _aio_prewarm_config)
+    set_sandbox_provider(provider)
+    context = {"thread_id": "thread-prewarm", "user_id": "owner-prewarm"}
+    ensure_sandbox_lease_owner(context)
+    runtime = Runtime(context=context)
+    tool_runtime = ToolRuntime(
+        state={},
+        context=context,
+        config={"configurable": {}},
+        stream_writer=lambda _: None,
+        tools=[],
+        tool_call_id="call-prewarm",
+        store=None,
+    )
+    try:
+        middleware = SandboxMiddleware()
+        register_sandbox_prewarm_cleanup(context)
+        await middleware.abefore_model({"messages": [HumanMessage(content="```sh\ngit status\n```")]}, runtime)
+        await asyncio.wait_for(provider.started.wait(), timeout=5)
+        tool_task = asyncio.create_task(ensure_sandbox_initialized_async(tool_runtime))
+        await asyncio.sleep(0)
+        assert provider.thread_ids == ["thread-prewarm"]
+        provider.allow_finish.set()
+        sandbox = await tool_task
+    finally:
+        provider.allow_finish.set()
+        await release_sandbox_execution_lease_async(context)
+        reset_sandbox_provider()
+
+    assert sandbox.id == "async-sandbox"
+    assert tool_runtime.state["sandbox"] == {"sandbox_id": "async-sandbox"}
+    assert provider.thread_ids == ["thread-prewarm"]
+
+
+@pytest.mark.anyio
+async def test_unused_prewarm_is_released_after_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _AsyncOnlyProvider()
+    monkeypatch.setattr("deerflow.sandbox.prewarm.get_app_config", _aio_prewarm_config)
+    set_sandbox_provider(provider)
+    runtime = Runtime(context={"thread_id": "thread-unused", "user_id": "owner-unused"})
+    ensure_sandbox_lease_owner(runtime.context)
+    try:
+        register_sandbox_prewarm_cleanup(runtime.context)
+        middleware = SandboxMiddleware()
+        await middleware.abefore_model({"messages": [HumanMessage(content="Traceback (most recent call last):")]}, runtime)
+        await runtime.context["__deerflow_sandbox_prewarm"].task
+        await middleware.aafter_agent({}, runtime)
+        assert provider.released_ids == ["async-sandbox"]
+    finally:
+        await release_sandbox_execution_lease_async(runtime.context)
+        reset_sandbox_provider()
+
+    assert provider.thread_ids == ["thread-unused"]
+    assert provider.released_ids == ["async-sandbox"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Please explain this concept.",
+        "The source file is interesting but no path or command is supplied.",
+    ],
+)
+@pytest.mark.anyio
+async def test_prewarm_skips_messages_without_structured_signal(monkeypatch: pytest.MonkeyPatch, content: str) -> None:
+    provider = _AsyncOnlyProvider()
+    monkeypatch.setattr("deerflow.sandbox.prewarm.get_app_config", _aio_prewarm_config)
+    set_sandbox_provider(provider)
+    runtime = Runtime(context={"thread_id": "thread-no-prewarm"})
+    ensure_sandbox_lease_owner(runtime.context)
+    try:
+        register_sandbox_prewarm_cleanup(runtime.context)
+        await SandboxMiddleware().abefore_model({"messages": [HumanMessage(content=content)]}, runtime)
+        await asyncio.sleep(0)
+    finally:
+        await release_sandbox_execution_lease_async(runtime.context)
+        reset_sandbox_provider()
+
+    assert provider.thread_ids == []
+
+
+def test_sandbox_config_prewarm_defaults_disabled_and_accepts_true() -> None:
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    assert SandboxConfig(use="test").prewarm is False
+    assert SandboxConfig(use="test", prewarm=True).prewarm is True
+
+
+@pytest.mark.parametrize("content", ["Review /mnt/user-data/workspace/app.py", r"Open C:\\work\\app.py"])
+def test_prewarm_recognizes_unambiguous_unix_and_windows_paths(content: str) -> None:
+    assert should_prewarm_sandbox({"messages": [HumanMessage(content=content)]}) is True
 
 
 @pytest.mark.anyio

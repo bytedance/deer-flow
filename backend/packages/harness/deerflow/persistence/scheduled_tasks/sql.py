@@ -11,15 +11,25 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
-from deerflow.persistence.scheduled_task_runs.finalization import FinalizationObserver, automatic_runs_used, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker, utc
+from deerflow.persistence.scheduled_task_runs.finalization import CHECK_FAILURE_CODES, FinalizationObserver, automatic_runs_used, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker, utc
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
-from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project
+from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, run_metadata_links_occurrence, run_metadata_matches_occurrence
 from deerflow.persistence.scheduled_tasks.model import ACTIVE_RUN_STATUSES, LIVE_TASK_STATUSES, ONCE_TASK_STATUS_BY_RUN_STATUS, TERMINAL_RUN_STATUSES, TERMINAL_TASK_STATUSES, ScheduledTaskRow
-from deerflow.scheduler.host_notes import RUN_ERROR_END_REACHED
+from deerflow.runtime.events.terminal import RecoveryTerminalPublisher, RecoveryTerminalTarget
+from deerflow.scheduler.host_notes import RUN_ERROR_END_REACHED, RUN_ERROR_INTERRUPTED
+from deerflow.scheduler.schedules import canonical_once_run_at
 from deerflow.utils.goal_objective import normalize_goal_objective
 from deerflow.utils.time import coerce_iso
 
 logger = logging.getLogger(__name__)
+
+_TERMINAL_DURABLE_RUN_STATUSES = frozenset({"success", "error", "timeout", "interrupted"})
+
+
+def _canonical_schedule_spec(schedule_type: str, spec: dict[str, Any]) -> dict[str, Any]:
+    if schedule_type == "once" and isinstance(spec, dict) and "run_at" in spec:
+        return {**spec, "run_at": canonical_once_run_at(spec["run_at"])}
+    return spec
 
 
 class ScheduledTaskQuotaExceeded(ValueError):
@@ -50,6 +60,10 @@ class ActiveScheduledTaskMutationConflict(Exception):
     def __init__(self, status: str) -> None:
         self.status = status
         super().__init__(f"scheduled task has an active {status} occurrence")
+
+
+class ScheduledTaskChanged(ValueError):
+    """The schedule or limits used to validate a task edit have changed."""
 
 
 def _lease_is_alive(lease_expires_at: datetime | None, *, now: datetime, grace_seconds: int = 0) -> bool:
@@ -89,10 +103,16 @@ class ScheduledTaskRepository:
         session_factory: async_sessionmaker[AsyncSession],
         *,
         run_repository: RunRepository | None = None,
+        recovery_terminal_publisher: RecoveryTerminalPublisher | None = None,
     ) -> None:
         self._sf = session_factory
         self._run_repository = run_repository or RunRepository(session_factory)
+        self._recovery_terminal_publisher = recovery_terminal_publisher
         self._finalization_observer: FinalizationObserver | None = None
+        # ``once`` parents whose startup reconciliation failed. No later
+        # single-instance poll calls ``cancel_stuck_once_tasks`` again, so the
+        # service retries these exact task ids.
+        self._startup_once_pending: list[str] = []
 
     def set_finalization_observer(self, callback: FinalizationObserver | None) -> None:
         self._finalization_observer = callback
@@ -100,6 +120,8 @@ class ScheduledTaskRepository:
     @staticmethod
     def _row_to_dict(row: ScheduledTaskRow) -> dict[str, Any]:
         data = row.to_dict(exclude={"last_occurrence_seq", "unmet_streak_after_seq"})
+        data["subagent_enabled"] = row.subagent_enabled is True
+        data["schedule_spec"] = _canonical_schedule_spec(row.schedule_type, row.schedule_spec)
         for key in _TIMESTAMP_KEYS:
             if data.get(key) is not None:
                 data[key] = coerce_iso(data[key])
@@ -149,6 +171,8 @@ class ScheduledTaskRepository:
         end_at: datetime | str | None = None,
         standing_notes: list[str] | None = None,
         stop_condition: str | None = None,
+        notification_group_connection_id: str | None = None,
+        subagent_enabled: bool = False,
     ) -> dict[str, Any]:
         if goal_objective is not None:
             normalize_goal_objective(goal_objective)
@@ -166,15 +190,17 @@ class ScheduledTaskRepository:
             origin_thread_id=origin_thread_id,
             goal_objective=goal_objective,
             stop_condition=stop_condition,
+            notification_group_connection_id=notification_group_connection_id,
             max_runs=max_runs,
             end_at=_coerce_datetime(end_at),
             standing_notes=list(standing_notes) if standing_notes is not None else None,
             context_mode=context_mode,
             assistant_id=assistant_id,
+            subagent_enabled=subagent_enabled,
             title=title,
             prompt=prompt,
             schedule_type=schedule_type,
-            schedule_spec=schedule_spec,
+            schedule_spec=_canonical_schedule_spec(schedule_type, schedule_spec),
             timezone=timezone,
             next_run_at=next_run_at,
             created_at=now,
@@ -202,11 +228,35 @@ class ScheduledTaskRepository:
             row = await session.get(ScheduledTaskRow, task_id)
             return self._row_to_dict(row) if row is not None else None
 
-    async def list_by_user(self, user_id: str) -> list[dict[str, Any]]:
+    async def list_by_user(self, user_id: str, *, include_latest_occurrence: bool = True) -> list[dict[str, Any]]:
         stmt = select(ScheduledTaskRow).where(ScheduledTaskRow.user_id == user_id).order_by(ScheduledTaskRow.created_at.desc(), ScheduledTaskRow.id.desc())
+        if not include_latest_occurrence:
+            async with self._sf() as session:
+                return [self._row_to_dict(row) for row in await session.scalars(stmt)]
+
+        # A recurring task stays enabled between occurrences, even after a
+        # failure. Read the newest outcome and its timestamp from the same
+        # occurrence, including rows that failed before launch.
+        latest_occurrence_id = (
+            select(ScheduledTaskRunRow.id)
+            .where(ScheduledTaskRunRow.task_id == ScheduledTaskRow.id)
+            .order_by(ScheduledTaskRunRow.occurrence_seq.desc().nulls_last(), ScheduledTaskRunRow.created_at.desc(), ScheduledTaskRunRow.id.desc())
+            .limit(1)
+            .correlate(ScheduledTaskRow)
+            .scalar_subquery()
+        )
+        stmt = stmt.add_columns(ScheduledTaskRunRow.status, ScheduledTaskRunRow.created_at, ScheduledTaskRunRow.error).outerjoin_from(ScheduledTaskRow, ScheduledTaskRunRow, ScheduledTaskRunRow.id == latest_occurrence_id)
         async with self._sf() as session:
             result = await session.execute(stmt)
-            return [self._row_to_dict(row) for row in result.scalars()]
+            return [
+                {
+                    **self._row_to_dict(row),
+                    "latest_occurrence_status": status,
+                    "latest_occurrence_created_at": coerce_iso(created_at) if created_at is not None else None,
+                    "latest_occurrence_goal_check_failed": status == "unmet" and error in CHECK_FAILURE_CODES,
+                }
+                for row, status, created_at, error in result
+            ]
 
     async def get_active_run_status(self, task_id: str) -> str | None:
         stmt = (
@@ -309,7 +359,12 @@ class ScheduledTaskRepository:
         error: str,
         now: datetime,
     ) -> str:
-        """Delete a task only before queue execution begins."""
+        """Delete a task only before queue execution begins.
+
+        This is the repository's only delete. Occurrences carry no foreign key
+        to their task, so a plain row delete would also remove a task whose
+        occurrence is already launching or running.
+        """
         async with self._sf() as session:
             task = await self._lock_task(session, task_id)
             if task is None or task.user_id != user_id:
@@ -350,6 +405,7 @@ class ScheduledTaskRepository:
         user_id: str,
         updates: dict[str, Any],
         require_mutable: bool = False,
+        expected_schedule: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         if updates.get("goal_objective") is not None:
             normalize_goal_objective(updates["goal_objective"])
@@ -365,7 +421,8 @@ class ScheduledTaskRepository:
                     quota_transition = True
             definition_changed = bool({"context_mode", "goal_objective", "prompt", "stop_condition"} & updates.keys())
             reactivation_requested = updates.get("status") == "enabled"
-            row = await self._lock_task(session, task_id) if require_mutable or quota_transition or definition_changed or reactivation_requested else await session.get(ScheduledTaskRow, task_id)
+            lock_required = require_mutable or expected_schedule is not None or quota_transition or definition_changed or reactivation_requested
+            row = await self._lock_task(session, task_id) if lock_required else await session.get(ScheduledTaskRow, task_id)
             if row is None or row.user_id != user_id:
                 return None
             reactivating = reactivation_requested and row.status != "enabled"
@@ -394,8 +451,16 @@ class ScheduledTaskRepository:
                 if active_status is not None:
                     await session.rollback()
                     raise ActiveScheduledTaskMutationConflict(active_status)
+            if expected_schedule is not None:
+                # PATCH and resume validate the cadence, next occurrence and limits before taking this lock.
+                # Compare the same canonical values returned by get(), including legacy once schedules.
+                current = self._row_to_dict(row)
+                if any(current[key] != expected_schedule[key] for key in ("schedule_type", "schedule_spec", "timezone", "status", "next_run_at", "end_at", "max_runs")):
+                    raise ScheduledTaskChanged("Scheduled task changed during validation. Refresh and try again.")
             for key, value in updates.items():
                 if hasattr(row, key):
+                    if key == "schedule_spec":
+                        value = _canonical_schedule_spec(updates.get("schedule_type", row.schedule_type), value)
                     # Callers pass timestamps back in the serialized form
                     # ``_row_to_dict`` returned (the PATCH route reuses an
                     # interval task's ``next_run_at`` unchanged); bind datetimes.
@@ -423,15 +488,6 @@ class ScheduledTaskRepository:
             await session.commit()
             await session.refresh(row)
             return self._row_to_dict(row)
-
-    async def delete(self, task_id: str, *, user_id: str) -> bool:
-        async with self._sf() as session:
-            row = await session.get(ScheduledTaskRow, task_id)
-            if row is None or row.user_id != user_id:
-                return False
-            await session.delete(row)
-            await session.commit()
-            return True
 
     async def claim_due_tasks(
         self,
@@ -648,6 +704,78 @@ class ScheduledTaskRepository:
             accepted = await finalize_occurrence(session, task, occurrence, status=status, error=error, finished_at=finished_at, run_id=run_id, goal_verdict=goal_verdict, observer=self._finalization_observer)
             await session.commit()
             return accepted
+
+    async def reconcile_terminal_runs(self, *, now: datetime, limit: int = 100) -> int:
+        """Finalize running occurrences whose durable run already finished.
+
+        A completion hook can fail after the durable run committed its terminal
+        status, leaving the occurrence in ``running`` until a restart. This
+        non-destructive pass only consumes already-terminal ``runs`` rows; it
+        never takes over, interrupts, or otherwise touches a live run.
+
+        Each candidate commits in its own transaction. A poisoned occurrence
+        (for example, the same observer/database failure that made the sweep
+        necessary) rolls back only its own savepoint, is logged, and cannot
+        prevent later candidates from finalizing or the rest of the poller from
+        running.
+        """
+        async with self._sf() as session:
+            candidates = list(
+                (
+                    await session.execute(
+                        select(ScheduledTaskRunRow.id, ScheduledTaskRunRow.task_id)
+                        .join(RunRow, RunRow.run_id == ScheduledTaskRunRow.run_id)
+                        .where(
+                            ScheduledTaskRunRow.status == "running",
+                            ScheduledTaskRunRow.run_id.is_not(None),
+                            RunRow.status.in_(tuple(_TERMINAL_DURABLE_RUN_STATUSES)),
+                            RunRow.operation_kind == "run",
+                        )
+                        .order_by(ScheduledTaskRunRow.created_at.asc(), ScheduledTaskRunRow.id.asc())
+                        .limit(limit)
+                    )
+                ).all()
+            )
+        finalized = 0
+        for occurrence_id, task_id in candidates:
+            try:
+                async with self._sf() as session:
+                    task = await self._lock_task(session, task_id)
+                    occurrence = await session.get(ScheduledTaskRunRow, occurrence_id, with_for_update=True)
+                    if occurrence is None or occurrence.task_id != task_id or occurrence.status != "running" or occurrence.run_id is None:
+                        continue
+                    run = await session.get(RunRow, occurrence.run_id)
+                    if run is None or run.status not in _TERMINAL_DURABLE_RUN_STATUSES or run.operation_kind != "run":
+                        continue
+                    metadata = run.metadata_json if isinstance(run.metadata_json, dict) else {}
+                    if metadata.get("scheduled_task_id") != task_id or metadata.get("scheduled_task_run_id") != occurrence_id:
+                        continue
+                    if run.status == "success":
+                        status, error = "success", None
+                    elif run.status == "interrupted":
+                        status, error = "interrupted", run.error or RUN_ERROR_INTERRUPTED
+                    else:
+                        status, error = "failed", run.error
+                    accepted = await finalize_occurrence(
+                        session,
+                        task,
+                        occurrence,
+                        status=status,
+                        error=error,
+                        finished_at=now,
+                        run_id=run.run_id,
+                        goal_verdict=run.goal_verdict,
+                        observer=self._finalization_observer,
+                    )
+                    await session.commit()
+                    if accepted:
+                        finalized += 1
+            except Exception:
+                logger.exception(
+                    "Failed to reconcile scheduled occurrence %s from its terminal run; leaving it for the next poll",
+                    occurrence_id,
+                )
+        return finalized
 
     async def claim_dispatch_lease(
         self,
@@ -905,33 +1033,72 @@ class ScheduledTaskRepository:
         )
         async with self._sf() as session:
             task_ids = list((await session.execute(stmt)).scalars())
-            if not task_ids:
-                return 0
-            now = datetime.now(UTC)
-            reconciled = 0
-            for task_id in task_ids:
-                # Row lock (no SQLite writer emulation, so the race regressions
-                # can still commit concurrently): on Postgres this serialises
-                # against admission, which locks the parent before inserting a
-                # queued occurrence, so no live row can appear between the
-                # probe below and this commit.
-                task_row = await session.get(ScheduledTaskRow, task_id, with_for_update=True)
-                if task_row is None or task_row.status != "running" or task_row.lease_expires_at is not None:
-                    continue
-                run_row = await self._fetch_latest_run(session, task_id)
-                if await self._has_active_occurrence(session, task_id):
-                    # The live row is the newest admission whatever its clock or
-                    # sequence; its own completion, or a later pass once it is
-                    # terminal, owns the parent.
-                    continue
-                if run_row is not None and not can_project(task_row, run_row):
-                    # Same eligibility rule as every other parent write: a row
-                    # that cannot project leaves the parent untouched.
-                    continue
-                if self._finalise_once_task_from_run(task_row, run_row, error=error, now=now):
-                    reconciled += 1
-            await session.commit()
-            return reconciled
+        now = datetime.now(UTC)
+        reconciled, failed = await self._cancel_stuck_once_task_ids(task_ids, error=error, now=now, phase="at startup")
+        # Single-instance startup is the only pass that repairs these tasks; a
+        # task whose repair failed stays running with no lease, which neither
+        # terminal-run reconciliation nor admission revisits.
+        self._startup_once_pending = failed
+        return reconciled
+
+    async def retry_pending_startup_once_tasks(self, *, error: str, now: datetime) -> int:
+        """Retry the stuck ``once`` tasks whose startup reconciliation failed.
+
+        Only ids that failed at startup are revisited. The per-row lock and
+        status checks skip a task another pass already finalised, so the retry
+        cannot touch live work.
+        """
+        pending = list(self._startup_once_pending)
+        if not pending:
+            return 0
+        reconciled, failed = await self._cancel_stuck_once_task_ids(pending, error=error, now=now, phase="on startup retry")
+        self._startup_once_pending = failed
+        return reconciled
+
+    async def _cancel_stuck_once_task_ids(self, task_ids: list[str], *, error: str, now: datetime, phase: str) -> tuple[int, list[str]]:
+        reconciled = 0
+        failed: list[str] = []
+        for task_id in task_ids:
+            try:
+                async with self._sf() as session:
+                    # Row lock (no SQLite writer emulation, so the race
+                    # regressions can still commit concurrently): on Postgres
+                    # this serialises against admission, which locks the parent
+                    # before inserting a queued occurrence, so no live row can
+                    # appear between the probe below and this commit.
+                    task_row = await session.get(ScheduledTaskRow, task_id, with_for_update=True)
+                    if task_row is None or task_row.status != "running" or task_row.lease_expires_at is not None:
+                        await session.rollback()
+                        continue
+                    run_row = await self._fetch_latest_run(session, task_id)
+                    if await self._has_active_occurrence(session, task_id):
+                        # The live row is the newest admission whatever its clock
+                        # or sequence; its own completion, or a later pass once it
+                        # is terminal, owns the parent.
+                        await session.rollback()
+                        continue
+                    if run_row is not None and not can_project(task_row, run_row):
+                        # Same eligibility rule as every other parent write: a
+                        # row that cannot project leaves the parent untouched.
+                        await session.rollback()
+                        continue
+                    finalised = self._finalise_once_task_from_run(task_row, run_row, error=error, now=now)
+                    await session.commit()
+                    if finalised:
+                        # Count only durably committed work: a commit failure is
+                        # contained below and must not be logged as reconciled.
+                        reconciled += 1
+            except Exception:
+                # The per-row session above rolls back this task only. A damaged
+                # occurrence must not abort the startup sweep or leave every
+                # other stuck once task unreconciled.
+                failed.append(task_id)
+                logger.exception(
+                    "Failed to reconcile stuck once task %s %s; continuing with the remaining tasks",
+                    task_id,
+                    phase,
+                )
+        return reconciled, failed
 
     async def reconcile_stuck_once_tasks(
         self,
@@ -941,6 +1108,34 @@ class ScheduledTaskRepository:
         lease_grace_seconds: int = 10,
     ) -> int:
         """Cancel once tasks only after their underlying run is no longer live."""
+        recovery_targets: list[RecoveryTerminalTarget] = []
+        try:
+            return await self._reconcile_stuck_once_tasks(
+                error=error,
+                now=now,
+                lease_grace_seconds=lease_grace_seconds,
+                recovery_targets=recovery_targets,
+            )
+        finally:
+            if self._recovery_terminal_publisher is not None:
+                for target in recovery_targets:
+                    confirmation = await self._recovery_terminal_publisher.publish(target)
+                    if not confirmation.confirmed:
+                        logger.warning(
+                            "Scheduled recovery terminal publication for run %s returned %s",
+                            target.run_id,
+                            confirmation.value,
+                            extra={"run_id": target.run_id, "recovery_path": "reconcile_stuck_once_tasks", "confirmation": confirmation.value},
+                        )
+
+    async def _reconcile_stuck_once_tasks(
+        self,
+        *,
+        error: str,
+        now: datetime,
+        lease_grace_seconds: int,
+        recovery_targets: list[RecoveryTerminalTarget],
+    ) -> int:
         async with self._sf() as session:
             result = await session.execute(
                 select(ScheduledTaskRow.id).where(
@@ -949,71 +1144,119 @@ class ScheduledTaskRepository:
                 )
             )
             task_ids = list(result.scalars())
-            cancelled = 0
-            for task_id in task_ids:
-                task = await session.get(ScheduledTaskRow, task_id, with_for_update=True)
-                if task is None or task.status != "running":
-                    continue
-                if _lease_is_alive(task.lease_expires_at, now=now, grace_seconds=0):
-                    continue
-                run_result = await session.execute(
-                    select(ScheduledTaskRunRow)
-                    .where(
-                        ScheduledTaskRunRow.task_id == task.id,
-                        ScheduledTaskRunRow.status.in_(("queued", "launching", "running")),
-                    )
-                    .order_by(ScheduledTaskRunRow.created_at.desc())
-                    .limit(1)
-                )
-                task_run = run_result.scalars().first()
-                candidate = await self._find_underlying_run(session, task_run, task)
-                if candidate is not None and candidate.status in {"pending", "running"}:
-                    if _lease_is_alive(candidate.lease_expires_at, now=now, grace_seconds=lease_grace_seconds):
+        cancelled = 0
+        for task_id in task_ids:
+            try:
+                async with self._sf() as session:
+                    task = await session.get(ScheduledTaskRow, task_id, with_for_update=True)
+                    if task is None or task.status != "running":
+                        await session.rollback()
                         continue
-                    # Run takeover commits the durable RunRow in its own short
-                    # transaction.  Its occurrence projection may remain active
-                    # until reconcile_active_runs runs, so this pass can defer the
-                    # parent and let the next poll finish task bookkeeping.
-                    claimed = await self._run_repository.claim_for_takeover(
-                        candidate.run_id,
-                        grace_seconds=lease_grace_seconds,
-                        error=error,
-                        stop_reason="scheduled_task_orphan_recovered",
+                    if _lease_is_alive(task.lease_expires_at, now=now, grace_seconds=0):
+                        await session.rollback()
+                        continue
+                    run_result = await session.execute(
+                        select(ScheduledTaskRunRow)
+                        .where(
+                            ScheduledTaskRunRow.task_id == task.id,
+                            ScheduledTaskRunRow.status.in_(("queued", "launching", "running")),
+                        )
+                        .order_by(ScheduledTaskRunRow.created_at.desc())
+                        .limit(1)
                     )
-                    if not claimed:
-                        refreshed = await self._run_repository.get(candidate.run_id, user_id=None)
-                        if refreshed is not None and refreshed.get("status") in {"pending", "running"}:
+                    task_run = run_result.scalars().first()
+                    candidate = await self._find_underlying_run(session, task_run, task)
+                    if candidate is not None and candidate.status in {"pending", "running"}:
+                        if _lease_is_alive(candidate.lease_expires_at, now=now, grace_seconds=lease_grace_seconds):
+                            await session.rollback()
                             continue
-                # Finalise from the latest scheduled_task_run (unconditional lookup).
-                # Filtering by terminal status only could exclude a newer skipped
-                # or active row, causing us to finalise based on an older run.
-                run_row = await self._fetch_latest_run(session, task.id)
-                if await self._has_active_occurrence(session, task.id):
-                    # Any live occurrence, sequenced or not, is the newest
-                    # admission; reconcile_active_runs terminalises it once its
-                    # durable run is gone and the next pass finalises the parent.
-                    continue
-                if run_row is not None and not can_project(task, run_row):
-                    # Same eligibility rule as every other parent write.
-                    continue
-                if self._finalise_once_task_from_run(task, run_row, error=error, now=now):
-                    cancelled += 1
-            await session.commit()
-            return cancelled
+                        # Run takeover commits the durable RunRow in its own short
+                        # transaction.  Its occurrence projection may remain active
+                        # until reconcile_active_runs runs, so this pass can defer
+                        # the parent and let the next poll finish task bookkeeping.
+                        claimed = await self._run_repository.claim_for_takeover(
+                            candidate.run_id,
+                            grace_seconds=lease_grace_seconds,
+                            error=error,
+                            stop_reason="scheduled_task_orphan_recovered",
+                        )
+                        if claimed and self._recovery_terminal_publisher is not None:
+                            target = self._recovery_terminal_publisher.authorize_takeover(
+                                claimed=claimed,
+                                thread_id=candidate.thread_id,
+                                run_id=candidate.run_id,
+                                user_id=candidate.user_id,
+                                operation_kind=candidate.operation_kind,
+                                run_incarnation=candidate.run_incarnation,
+                                retention_revision=candidate.evidence_retention_revision,
+                            )
+                            if target is not None:
+                                recovery_targets.append(target)
+                        if not claimed:
+                            refreshed = await self._run_repository.get(candidate.run_id, user_id=None)
+                            if refreshed is not None and refreshed.get("status") in {"pending", "running"}:
+                                await session.rollback()
+                                continue
+                    # Finalise from the latest scheduled_task_run (unconditional lookup).
+                    # Filtering by terminal status only could exclude a newer skipped
+                    # or active row, causing us to finalise based on an older run.
+                    run_row = await self._fetch_latest_run(session, task.id)
+                    if await self._has_active_occurrence(session, task.id):
+                        # Any live occurrence, sequenced or not, is the newest
+                        # admission; reconcile_active_runs terminalises it once its
+                        # durable run is gone and the next pass finalises the parent.
+                        await session.rollback()
+                        continue
+                    if run_row is not None and not can_project(task, run_row):
+                        # Same eligibility rule as every other parent write.
+                        await session.rollback()
+                        continue
+                    finalised = self._finalise_once_task_from_run(task, run_row, error=error, now=now)
+                    await session.commit()
+                    if finalised:
+                        # Count only durably committed work; a failed commit is
+                        # contained by the handler below.
+                        cancelled += 1
+            except Exception:
+                # The per-row session above rolls back this task only. Keep the
+                # remaining tasks eligible for this pass instead of letting one
+                # damaged occurrence block every stuck once task.
+                logger.exception(
+                    "Failed to reconcile stuck once task %s; continuing with the remaining tasks",
+                    task_id,
+                )
+        return cancelled
 
     @staticmethod
     async def _find_underlying_run(session: AsyncSession, task_run: ScheduledTaskRunRow | None, task: ScheduledTaskRow) -> RunRow | None:
-        run_ids = [candidate for candidate in (task_run.run_id if task_run is not None else None, task.last_run_id) if candidate]
-        for run_id in dict.fromkeys(run_ids):
-            candidate = await session.get(RunRow, run_id)
-            if candidate is None:
-                continue
-            linked_task_run_id = (candidate.metadata_json or {}).get("scheduled_task_run_id")
-            if task_run is None or linked_task_run_id is None or linked_task_run_id == task_run.id:
+        if task_run is None:
+            # No occurrence row to match: the parent's latest run is the only
+            # link available, then the run tagged with this task.
+            if task.last_run_id:
+                candidate = await session.get(RunRow, task.last_run_id)
+                if candidate is not None:
+                    return candidate
+            result = await session.execute(select(RunRow).where(RunRow.metadata_json["scheduled_task_id"].as_string() == task.id).order_by(RunRow.created_at.desc()).limit(1))
+            return result.scalars().first()
+        # A run recorded directly on the occurrence is authoritative when its
+        # stored link agrees with this occurrence.
+        if task_run.run_id:
+            candidate = await session.get(RunRow, task_run.run_id)
+            if candidate is not None and run_metadata_matches_occurrence(candidate.metadata_json, task_run.id):
                 return candidate
-
-        metadata_filter = RunRow.metadata_json["scheduled_task_id"].as_string() == task.id
-        if task_run is not None:
-            metadata_filter = RunRow.metadata_json["scheduled_task_run_id"].as_string() == task_run.id
-        result = await session.execute(select(RunRow).where(metadata_filter).order_by(RunRow.created_at.desc()).limit(1))
-        return result.scalars().first()
+        # A parent ``last_run_id`` is a hint: a recurring task can still carry
+        # the previous occurrence's run while the new occurrence's durable run
+        # is committed but not yet recorded. The exact occurrence match must
+        # outrank that unverified fallback.
+        result = await session.execute(select(RunRow).where(RunRow.metadata_json["scheduled_task_run_id"].as_string() == task_run.id).order_by(RunRow.created_at.desc()).limit(1))
+        exact = result.scalars().first()
+        if exact is not None:
+            return exact
+        # ``last_run_id`` predates this occurrence, so it is only usable when
+        # its metadata names this occurrence. An unverifiable hint must not
+        # finalize a new occurrence from the previous run's outcome.
+        if task.last_run_id and task.last_run_id != task_run.run_id:
+            candidate = await session.get(RunRow, task.last_run_id)
+            if candidate is not None and run_metadata_links_occurrence(candidate.metadata_json, task_run.id):
+                return candidate
+        return None

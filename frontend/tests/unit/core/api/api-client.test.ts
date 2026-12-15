@@ -899,7 +899,115 @@ test("recovers a join stream gap from durable state and resumes after the retain
   expect(new Headers(recoveryRequests[1]?.headers).get("Last-Event-ID")).toBe(
     "3-0",
   );
+  expect(sessionStorage.getItem("lg:stream:thread-1")).toBe("run-1");
 });
+
+test.each([
+  ["initial", "another run"],
+  ["join", "another run"],
+  ["initial", "the same run"],
+  ["join", "the same run"],
+])(
+  "handles %s stream gap recovery when %s claims the reconnect pointer",
+  async (kind, claimant) => {
+    const sessionStorage = makeSessionStorage();
+    const threadId = "thread-gap-pointer";
+    const runId = "run-gap-pointer";
+    const claimedRunId = claimant === "the same run" ? runId : "run-newer";
+    const key = "lg:stream:" + threadId;
+    sessionStorage.setItem(key, runId);
+    const gap = {
+      code: "stream_replay_gap",
+      run_id: runId,
+      requested_event_id: "1-0",
+      earliest_available_event_id: "2-0",
+      latest_available_event_id: "3-0",
+      recovery: "reload_durable_state",
+    };
+    let startStateRead: () => void = () => undefined;
+    let finishStateRead: (response: Response) => void = () => undefined;
+    const stateReadStarted = new Promise<void>((resolve) => {
+      startStateRead = resolve;
+    });
+    const stateResponse = new Promise<Response>((resolve) => {
+      finishStateRead = resolve;
+    });
+    const recoveryHeaders: Headers[] = [];
+    const fetchFn = rs.fn(async (url: string | URL, init?: RequestInit) => {
+      const path = String(url);
+      if (path.endsWith("/runs/" + runId)) {
+        return new Response(JSON.stringify({ status: "running" }));
+      }
+      if (path.endsWith("/threads/" + threadId + "/state")) {
+        startStateRead();
+        return stateResponse;
+      }
+      if (
+        path.endsWith("/runs/stream") ||
+        (path.includes("/runs/" + runId + "/stream") &&
+          !new Headers(init?.headers).has("Last-Event-ID"))
+      ) {
+        return makeSSEResponse(
+          "event: gap\ndata: " + JSON.stringify(gap) + "\n\n",
+          {
+            "Content-Location": "/threads/" + threadId + "/runs/" + runId,
+          },
+        );
+      }
+      if (path.includes("/runs/" + runId + "/stream")) {
+        recoveryHeaders.push(new Headers(init?.headers));
+        return makeSSEResponse("event: end\ndata: null\n\n");
+      }
+      throw new Error("Unexpected request: " + path);
+    });
+    rs.stubGlobal("window", {
+      location: { origin: "http://localhost:2026" },
+      sessionStorage,
+    });
+    rs.stubGlobal("fetch", fetchFn);
+
+    const client = getAPIClient(true);
+    const stream =
+      kind === "initial"
+        ? client.runs.stream(threadId, "lead_agent", {})
+        : client.runs.joinStream(threadId, runId);
+    await expect(stream.next()).resolves.toEqual({
+      done: false,
+      value: { event: "custom", data: { type: "stream_replay_gap", ...gap } },
+    });
+    expect(sessionStorage.getItem(key)).toBeNull();
+
+    const snapshot = stream.next();
+    await stateReadStarted;
+    sessionStorage.setItem(key, claimedRunId);
+    sessionStorage.setItem.mockClear();
+    sessionStorage.removeItem.mockClear();
+    finishStateRead(new Response(JSON.stringify({ values: { messages: [] } })));
+
+    await expect(snapshot).resolves.toEqual({
+      done: false,
+      value: { event: "values", data: { messages: [] } },
+    });
+    await expect(stream.next()).resolves.toEqual({
+      done: false,
+      value: { event: "end", data: null },
+    });
+    expect(recoveryHeaders).toHaveLength(1);
+    expect(recoveryHeaders[0]?.get("Last-Event-ID")).toBe("3-0");
+    expect(sessionStorage.getItem(key)).toBe(claimedRunId);
+    if (claimedRunId === runId) {
+      expect(sessionStorage.setItem).toHaveBeenCalledTimes(1);
+      expect(sessionStorage.setItem).toHaveBeenCalledWith(key, runId);
+    } else {
+      expect(sessionStorage.setItem).not.toHaveBeenCalled();
+    }
+    expect(sessionStorage.removeItem).not.toHaveBeenCalled();
+    await expect(stream.next()).resolves.toEqual({
+      done: true,
+      value: undefined,
+    });
+  },
+);
 
 test("recovers a gap emitted by the initial run stream", async () => {
   const sessionStorage = makeSessionStorage();
@@ -945,7 +1053,18 @@ test("recovers a gap emitted by the initial run stream", async () => {
   for await (const entry of getAPIClient(true).runs.stream(
     "thread-2",
     "lead_agent",
-    { streamResumable: true },
+    {
+      input: {
+        messages: [
+          {
+            id: "human-2",
+            type: "human",
+            content: "Question awaiting checkpoint",
+          },
+        ],
+      },
+      streamResumable: true,
+    },
   )) {
     received.push(entry);
   }
@@ -957,11 +1076,21 @@ test("recovers a gap emitted by the initial run stream", async () => {
     },
     {
       event: "values",
-      data: { messages: [{ type: "ai", content: "checkpoint" }] },
+      data: {
+        messages: [
+          { type: "ai", content: "checkpoint" },
+          {
+            id: "human-2",
+            type: "human",
+            content: "Question awaiting checkpoint",
+          },
+        ],
+      },
     },
     { event: "end", data: null },
   ]);
   expect(recoveryHeaders[0]?.get("Last-Event-ID")).toBe("5-0");
+  expect(sessionStorage.getItem("lg:stream:thread-2")).toBe("run-2");
 });
 
 test("recovers from stream replay gap with null retained bounds", async () => {
@@ -1250,4 +1379,209 @@ test("short-circuits reconnect to an interrupted (user-cancelled) run", async ()
 
   expect(fetchFn).toHaveBeenCalledTimes(1);
   expect(sessionStorage.removeItem).toHaveBeenCalledWith("lg:stream:thread-1");
+});
+
+test.each(["initial", "join"] as const)(
+  "rejects replay gaps for another run on the %s stream",
+  async (source) => {
+    const sessionStorage = makeSessionStorage();
+    sessionStorage.setItem("lg:stream:thread-guard", "run-newer");
+    sessionStorage.removeItem.mockClear();
+    sessionStorage.setItem.mockClear();
+    const gap = {
+      code: "stream_replay_gap",
+      run_id: "run-other",
+      requested_event_id: "1-0",
+      earliest_available_event_id: "2-0",
+      latest_available_event_id: "3-0",
+      recovery: "reload_durable_state",
+    };
+    const fetchFn = rs.fn(async (url: string | URL) => {
+      const path = new URL(url.toString()).pathname;
+      if (path.endsWith("/runs/run-guard")) {
+        return new Response(JSON.stringify({ status: "running" }));
+      }
+      if (
+        path.endsWith("/runs/stream") ||
+        path.endsWith("/runs/run-guard/stream")
+      ) {
+        return makeSSEResponse(`event: gap\ndata: ${JSON.stringify(gap)}\n\n`, {
+          "Content-Location": "/threads/thread-guard/runs/run-guard",
+        });
+      }
+      return new Response(JSON.stringify({ values: { messages: [] } }));
+    });
+    rs.stubGlobal("window", {
+      location: { origin: "http://localhost:2026" },
+      sessionStorage,
+    });
+    rs.stubGlobal("fetch", fetchFn);
+
+    const client = getAPIClient(true);
+    const stream =
+      source === "initial"
+        ? client.runs.stream("thread-guard", "lead_agent", {})
+        : client.runs.joinStream("thread-guard", "run-guard");
+
+    await expect(stream.next()).rejects.toThrow(
+      "Stream replay gap does not match the active thread run.",
+    );
+    expect(fetchFn).toHaveBeenCalledTimes(source === "initial" ? 1 : 2);
+    expect(sessionStorage.getItem("lg:stream:thread-guard")).toBe("run-newer");
+    expect(sessionStorage.removeItem).not.toHaveBeenCalled();
+    expect(sessionStorage.setItem).not.toHaveBeenCalled();
+  },
+);
+
+test.each(["initial", "join"] as const)(
+  "propagates cancellation during %s stream gap recovery without rejoining",
+  async (source) => {
+    const sessionStorage = makeSessionStorage();
+    sessionStorage.setItem("lg:stream:thread-abort", "run-abort");
+    sessionStorage.setItem.mockClear();
+    const controller = new AbortController();
+    const abortError = new DOMException(
+      "AbortError: Recovery cancelled",
+      "AbortError",
+    );
+    const gap = {
+      code: "stream_replay_gap",
+      run_id: "run-abort",
+      requested_event_id: "1-0",
+      earliest_available_event_id: "2-0",
+      latest_available_event_id: "3-0",
+      recovery: "reload_durable_state",
+    };
+    const fetchFn = rs.fn(async (url: string | URL, init?: RequestInit) => {
+      const path = new URL(url.toString()).pathname;
+      if (path.endsWith("/runs/run-abort")) {
+        return new Response(JSON.stringify({ status: "running" }));
+      }
+      if (
+        path.endsWith("/runs/stream") ||
+        path.endsWith("/runs/run-abort/stream")
+      ) {
+        return makeSSEResponse(`event: gap\ndata: ${JSON.stringify(gap)}\n\n`, {
+          "Content-Location": "/threads/thread-abort/runs/run-abort",
+        });
+      }
+      if (path.endsWith("/threads/thread-abort/state")) {
+        expect(init?.signal).toBe(controller.signal);
+        controller.abort();
+        throw abortError;
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    });
+    rs.stubGlobal("window", {
+      location: { origin: "http://localhost:2026" },
+      sessionStorage,
+    });
+    rs.stubGlobal("fetch", fetchFn);
+
+    const client = getAPIClient(true);
+    const options = { signal: controller.signal };
+    const stream =
+      source === "initial"
+        ? client.runs.stream("thread-abort", "lead_agent", options)
+        : client.runs.joinStream("thread-abort", "run-abort", options);
+
+    await expect(stream.next()).resolves.toMatchObject({
+      done: false,
+      value: { event: "custom", data: { type: "stream_replay_gap", ...gap } },
+    });
+    await expect(stream.next()).rejects.toBe(abortError);
+    expect(fetchFn).toHaveBeenCalledTimes(source === "initial" ? 2 : 3);
+    expect(sessionStorage.getItem("lg:stream:thread-abort")).toBeNull();
+    expect(sessionStorage.setItem).not.toHaveBeenCalled();
+  },
+);
+
+test("sends the Gateway session with every LangGraph request", async () => {
+  // A direct Gateway URL is cross-origin, and the browser drops the session
+  // cookie unless the request asks for credentials. The SDK never does, so
+  // every request (including stream recovery GETs) must get it from the hook.
+  const encoder = new TextEncoder();
+  let interruptStream: (() => void) | undefined;
+  const interruptedBody = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(
+        encoder.encode("id: 1-0\nevent: custom\ndata: {}\n\n"),
+      );
+      interruptStream = () => {
+        controller.error(new TypeError("connection interrupted"));
+      };
+    },
+  });
+  const requests: Array<{
+    method: string;
+    path: string;
+    credentials: RequestCredentials | undefined;
+    csrf: string | null;
+  }> = [];
+  const fetchFn = rs.fn(async (url: string | URL, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    const path = new URL(url).pathname.replace("/mock/api", "");
+    requests.push({
+      method,
+      path,
+      credentials: init?.credentials,
+      csrf: new Headers(init?.headers).get("X-CSRF-Token"),
+    });
+    if (path === "/threads/t-session/runs/stream") {
+      return new Response(interruptedBody, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream",
+          "Content-Location": "/threads/t-session/runs/r-session",
+          Location: "/threads/t-session/runs/r-session/stream",
+        },
+      });
+    }
+    if (path.endsWith("/stream")) {
+      return makeSSEResponse("id: 2-0\nevent: end\ndata: null\n\n");
+    }
+    if (path === "/threads/t-session/runs/r-session") {
+      return Response.json({ run_id: "r-session", status: "running" });
+    }
+    return Response.json([]);
+  });
+  rs.stubGlobal("window", {
+    location: { origin: "http://localhost:2026" },
+    sessionStorage: makeSessionStorage(),
+  });
+  rs.stubGlobal("document", { cookie: "csrf_token=csrf-session" });
+  rs.stubGlobal("fetch", fetchFn);
+  rs.stubGlobal("setTimeout", (callback: () => void) => {
+    callback();
+    return 0;
+  });
+
+  const client = getAPIClient(true);
+  await client.threads.search({ limit: 1 });
+  await client.threads.getHistory("t-session");
+  for await (const entry of client.runs.stream("t-session", "lead_agent", {
+    input: { messages: [] },
+  })) {
+    if ("id" in entry && entry.id === "1-0") {
+      interruptStream?.();
+    }
+  }
+  for await (const entry of client.runs.joinStream("t-session", "r-session")) {
+    void entry;
+  }
+  await client.runs.cancel("t-session", "r-session");
+
+  expect(requests.map(({ method, path }) => `${method} ${path}`)).toEqual([
+    "POST /threads/search",
+    "POST /threads/t-session/history",
+    "POST /threads/t-session/runs/stream",
+    "GET /threads/t-session/runs/r-session/stream",
+    "GET /threads/t-session/runs/r-session",
+    "GET /threads/t-session/runs/r-session/stream",
+    "POST /threads/t-session/runs/r-session/cancel",
+  ]);
+  for (const request of requests) {
+    expect(request.credentials).toBe("include");
+    expect(request.csrf).toBe(request.method === "GET" ? null : "csrf-session");
+  }
 });

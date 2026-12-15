@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -12,8 +13,11 @@ from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from app.gateway.deps import require_admin_user
+from app.gateway.mcp_oauth_tokens import forget_unconfigured_mcp_oauth_tokens
 from app.gateway.persistent_writes import run_drained_write
+from app.gateway.secret_masking import MASKED_VALUE, mask_secret_values, normalize_config_key
 from deerflow.config.extensions_config import (
+    MCP_CODE_INJECTING_ENV_VARS,
     ExtensionsConfig,
     McpRoutingConfig,
     McpTaskToolsetConfig,
@@ -25,11 +29,20 @@ from deerflow.config.extensions_config import (
     normalize_mcp_transport_alias,
     read_raw_extensions_config,
     reload_extensions_config,
+    validate_mcp_credential_env_var,
     validate_raw_extensions_config,
 )
-from deerflow.config.runtime_paths import project_root
 from deerflow.constants import DEFAULT_MCP_SESSION_INIT_TIMEOUT
-from deerflow.mcp.cache import publish_mcp_tools_cache_reset, reset_mcp_tools_cache
+from deerflow.mcp.cache import (
+    McpReconciliationPending,
+    fail_mcp_reconciliation,
+    finish_mcp_reconciliation,
+    prepare_mcp_reconciliation,
+    publish_mcp_tools_cache_reset,
+    reset_mcp_tools_cache,  # noqa: F401 - retained module attribute for compatibility/tests
+)
+from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
+from deerflow.mcp.tasks.runtime import McpTaskConfigurationError, validate_mcp_task_config_snapshot
 from deerflow.utils.file_io import await_drained
 
 logger = logging.getLogger(__name__)
@@ -309,56 +322,13 @@ _EXEC_ARGS_OUTSIDE_PACKAGE_LAUNCHERS = frozenset({"-p"})
 # new single-letter entry above cannot forget its clustered spelling.
 _CLUSTERED_EXEC_LETTERS = frozenset(flag[1] for flag in _ARBITRARY_EXEC_ARGS | _EXEC_ARGS_OUTSIDE_PACKAGE_LAUNCHERS if len(flag) == 2 and flag.startswith("-"))
 
-# Environment variables that inject code into a process at startup, which is
-# the same bypass as an exec flag by another name.
-#
-# `PYTHONPATH` matters most: `site` imports `sitecustomize.py` from any
-# `sys.path` entry before the tool's entry point runs, so a caller-controlled
-# directory is code execution under `uvx` -- on the *default* allowlist.
-# `PYTHONSTARTUP` is inert for the non-interactive launchers in scope and is
-# kept only as belt-and-braces for an operator who allowlists a REPL.
-#
-# Known residual, accepted. Every entry below executes code *unconditionally*
-# at process startup. Caller-controlled *search paths* are a different, weaker
-# shape -- they reach code only if the process happens to load a name the
-# caller can shadow -- and they stay out:
-#
-#   `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` run a shadowed library's constructor,
-#   and native-dependency servers legitimately set them.
-#
-#   `NODE_PATH` is narrower still, and not for the reason it first looks like.
-#   Node searches it *after* the local `node_modules` chain -- the resolver
-#   unshifts the requiring module's own paths ahead of it -- so it cannot
-#   shadow an installed dependency, and ESM `import` ignores it entirely. It
-#   can only supply a CJS module that would otherwise fail to resolve, i.e. an
-#   optional `try { require(...) } catch {}` dependency absent from the install.
-#
-# Adding them would make the "unconditional" rule above untrue, and a
-# defense-in-depth list that grows because each entry was cheap is how it ends
-# up mistaken for a boundary. A denylist is not what makes MCP registration
-# safe for an untrusted admin anyway.
-_CODE_INJECTING_ENV_VARS = frozenset(
-    {
-        "BASH_ENV",
-        "DYLD_INSERT_LIBRARIES",
-        "ENV",
-        "LD_AUDIT",
-        "LD_PRELOAD",
-        "NODE_OPTIONS",
-        "PERL5OPT",
-        "PYTHONHOME",
-        "PYTHONPATH",
-        "PYTHONSTARTUP",
-        "RUBYOPT",
-    }
-)
-
 
 class McpUserScopedAuthConfigResponse(BaseModel):
     """Per-user credential injection configuration for an MCP server."""
 
     enabled: bool = Field(default=True, description="Whether user-scoped credential injection is enabled")
     header: str = Field(default="Authorization", description="HTTP header to set with the resolved user credential")
+    env_var: str | None = Field(default=None, description="Environment variable receiving the user's credential for a stdio MCP server")
     users: dict[str, str] = Field(default_factory=dict, description="Map of DeerFlow user id to credential header value")
     on_missing: Literal["deny", "passthrough"] = Field(default="deny", description="Behavior when the calling user has no mapped credential")
     # Mirror the harness-side McpUserScopedAuthConfig (extra="allow"): without
@@ -375,6 +345,11 @@ class McpUserScopedAuthConfigResponse(BaseModel):
         if not value.strip():
             raise ValueError("user_auth.header must not be empty")
         return value
+
+    @field_validator("env_var")
+    @classmethod
+    def _validate_env_var(cls, value: str | None) -> str | None:
+        return validate_mcp_credential_env_var(value)
 
 
 class McpContextHeadersConfigResponse(BaseModel):
@@ -440,14 +415,18 @@ class McpServerConfigResponse(BaseModel):
     """Response model for MCP server configuration."""
 
     enabled: bool = Field(default=True, description="Whether this MCP server is enabled")
-    type: str = Field(default="stdio", description="Transport type: 'stdio', 'sse', or 'http'")
+    type: str = Field(
+        default="stdio",
+        description="Transport type: 'stdio', 'sse', or 'http'. Values are case-insensitive and surrounding whitespace is ignored; 'streamable_http', 'streamable-http' and 'streamablehttp' are accepted as aliases for 'http'.",
+    )
     command: str | None = Field(default=None, description="Command to execute to start the MCP server (for stdio type)")
     args: list[str] = Field(default_factory=list, description="Arguments to pass to the command (for stdio type)")
     env: dict[str, str] = Field(default_factory=dict, description="Environment variables for the MCP server")
     url: str | None = Field(default=None, description="URL of the MCP server (for sse or http type)")
     headers: dict[str, str] = Field(default_factory=dict, description="HTTP headers to send (for sse or http type)")
     oauth: McpOAuthConfigResponse | None = Field(default=None, description="OAuth configuration for MCP HTTP/SSE servers")
-    user_auth: McpUserScopedAuthConfigResponse | None = Field(default=None, description="Per-user credential injection for MCP HTTP/SSE servers")
+    agent_auth: bool = Field(default=False, description="Require an administrator-granted agent credential on this deployment HTTP server")
+    user_auth: McpUserScopedAuthConfigResponse | None = Field(default=None, description="Per-user credential injection for HTTP/SSE headers or stdio child-process environment variables")
     headers_from_context: McpContextHeadersConfigResponse | None = Field(default=None, description="Per-request credential injection for MCP HTTP/SSE servers: map header names to config.context.secrets keys")
     description: str = Field(default="", description="Human-readable description of what this MCP server provides")
     routing: McpRoutingConfig = Field(default_factory=McpRoutingConfig, description="Soft routing hints for tools from this MCP server")
@@ -542,29 +521,19 @@ class McpCacheResetResponse(BaseModel):
     message: str = Field(description="Human-readable reset status")
 
 
-_MASKED_VALUE = "***"
+_MASKED_VALUE = MASKED_VALUE
 _SENSITIVE_EXTRA_KEY_RE = re.compile(
     r"(^|_)(api_key|apikey|access_key|private_key|client_secret|secret|token|password|passwd|credential|credentials|authorization|bearer)(_|$)",
     re.IGNORECASE,
 )
 
 
-def _normalize_config_key(key: str) -> str:
-    with_boundaries = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", key)
-    with_boundaries = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", with_boundaries)
-    return re.sub(r"[^a-z0-9]+", "_", with_boundaries.lower()).strip("_")
-
-
 def _is_sensitive_extra_key(key: str) -> bool:
-    return bool(_SENSITIVE_EXTRA_KEY_RE.search(_normalize_config_key(key)))
+    return bool(_SENSITIVE_EXTRA_KEY_RE.search(normalize_config_key(key)))
 
 
 def _mask_sensitive_extra_value(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {key: _MASKED_VALUE if _is_sensitive_extra_key(str(key)) else _mask_sensitive_extra_value(nested) for key, nested in value.items()}
-    if isinstance(value, list):
-        return [_mask_sensitive_extra_value(item) for item in value]
-    return value
+    return mask_secret_values(value, _is_sensitive_extra_key)
 
 
 def _contains_masked_sensitive_extra_value(key: str, value: Any) -> bool:
@@ -820,7 +789,7 @@ def _validate_mcp_update_request(
                 )
 
         for env_name in server.env:
-            if env_name.strip().upper() in _CODE_INJECTING_ENV_VARS:
+            if env_name.strip().upper() in MCP_CODE_INJECTING_ENV_VARS:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=(f"MCP server '{name}' sets environment variable '{env_name}', which would run arbitrary code at process startup."),
@@ -1019,9 +988,9 @@ def _merge_preserving_secrets(
             # inherits omitted sub-fields under the legacy bulk PUT contract.
             effective: dict[str, Any] = {}
             if base is not None:
-                effective.update({name: getattr(base, name) for name in ("enabled", "header", "users", "on_missing")})
+                effective.update({name: getattr(base, name) for name in ("enabled", "header", "env_var", "users", "on_missing")})
                 effective.update(base_extra)
-            for name in ("enabled", "header", "on_missing"):
+            for name in ("enabled", "header", "env_var", "on_missing"):
                 if name in set_fields:
                     effective[name] = getattr(incoming_ua, name)
             effective.update(merged_extra)
@@ -1105,6 +1074,9 @@ def _merge_preserving_secrets(
     }
     if preserve_omitted_fields and "user_auth" not in incoming.model_fields_set:
         update["user_auth"] = existing.user_auth
+    # Changing an ordinary field must not silently remove credential enforcement.
+    if "agent_auth" not in incoming.model_fields_set:
+        update["agent_auth"] = existing.agent_auth
     if preserve_omitted_fields and "headers_from_context" not in incoming.model_fields_set:
         update["headers_from_context"] = existing.headers_from_context
     if preserve_omitted_fields and "routing" not in incoming.model_fields_set:
@@ -1129,6 +1101,8 @@ def _merge_preserving_secrets(
     # it and silently detach an Agent's capability selection.
     if isinstance(existing_extra.get("capability"), dict):
         update["capability"] = existing_extra["capability"]
+    if "user_oauth" not in incoming_extra and "user_oauth" in existing_extra:
+        update["user_oauth"] = existing_extra["user_oauth"]
     merged = incoming.model_copy(update=update)
     _ensure_no_masked_secrets(merged)
     return merged
@@ -1190,33 +1164,93 @@ def _mcp_server_response_from_raw(server_name: str, raw_server: Any) -> McpServe
         _raise_invalid_mcp_configuration(f"mcpServers.{server_name}: {_validation_error_summary(exc)}", cause=exc)
 
 
-def _validate_extensions_config_candidate(raw_data: dict, *, check_installation_ids: bool = True) -> None:
+def _validate_extensions_config_candidate(raw_data: dict, *, check_installation_ids: bool = True) -> ExtensionsConfig:
     """Reject a runtime-invalid candidate without changing its placeholders."""
     from deerflow.capabilities.runtime import ambiguous_installation_ids
 
     try:
-        validate_raw_extensions_config(raw_data)
+        candidate = validate_raw_extensions_config(raw_data)
     except ValidationError as exc:
         _raise_invalid_mcp_configuration(_validation_error_summary(exc), cause=exc)
     if check_installation_ids and ambiguous_installation_ids(_raw_mcp_servers(raw_data)):
         _raise_invalid_mcp_configuration("Duplicate MCP installation IDs; remove conflicting entries or assign unique capability IDs in the deployment configuration")
+    try:
+        validate_mcp_task_config_snapshot(candidate)
+    except McpTaskConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return candidate
+
+
+class _McpCommittedReconciliationError(RuntimeError):
+    """A committed config could not install its local binding fence."""
+
+    def __init__(self, pending: McpReconciliationPending) -> None:
+        super().__init__("MCP configuration was saved, but local cache reconciliation failed")
+        self.pending = pending
+
+
+def _commit_mcp_config_write(
+    config_path: Path,
+    raw_data: dict,
+    *,
+    previous_raw: dict,
+    check_installation_ids: bool = True,
+) -> McpReconciliationPending:
+    """Persist one validated candidate and install its committed binding fence.
+
+    ``previous_raw`` is the raw pre-mutation snapshot and is required: a
+    controlled MCP write must never be able to silently skip the lifecycle
+    generation update by omitting it.
+
+    Must be called while the extensions-config write and file locks are held.
+    The parsed candidate and the bytes on disk therefore describe the same
+    transition even if another writer is waiting to re-add an identical server.
+    """
+    candidate = _validate_extensions_config_candidate(
+        raw_data,
+        check_installation_ids=check_installation_ids,
+    )
+    raw_data[LIFECYCLE_KEY] = plan_mcp_lifecycle(previous_raw, raw_data, candidate_config=candidate)
+    # Re-parse so the committed fence sees the ledger we just wrote.
+    candidate = validate_raw_extensions_config(raw_data)
+    atomic_write_extensions_config(config_path, raw_data)
+    # Disabled servers keep their stored OAuth tokens; removed ones cannot use them again.
+    forget_unconfigured_mcp_oauth_tokens(None, candidate.mcp_servers.keys())
+    try:
+        reload_extensions_config()
+        return prepare_mcp_reconciliation(candidate, config_path=config_path)
+    except Exception as exc:
+        # The file is already committed. Detach local state under the cache
+        # condition here; the worker's outer drained wrapper closes the pool
+        # after this critical section has released the config locks.
+        raise _McpCommittedReconciliationError(fail_mcp_reconciliation(exc)) from exc
 
 
 async def _run_drained_mcp_apply[**P, T](action: str, apply: Callable[P, T], /, *args: P.args) -> T:
-    """Run one MCP config read-modify-write drained, then publish the tools-cache reset.
+    """Run one MCP config mutation drained across caller cancellation.
 
-    A cancelled caller must not detach from the worker holding the
-    extensions-config locks, and the tools-cache reset must not be skipped
-    behind an already-settled write. Caller-facing ``HTTPException`` contracts
-    re-raise unlogged while the caller is still connected.
+    The worker installs the committed transition while the extensions-config
+    locks are held, then finishes teardown after those locks are released.
+    ``await_drained`` keeps both phases attached to the request even when the
+    client disconnects. Caller-facing ``HTTPException`` contracts and committed
+    reconciliation failures already logged by the recovery layer re-raise
+    unlogged through the persistence helper.
     """
 
-    async def _apply_and_publish() -> T:
-        reloaded_servers = await run_drained_write(action, apply, (HTTPException,), *args)
-        reset_mcp_tools_cache()
-        return reloaded_servers
+    async def _apply_and_finish() -> T:
+        try:
+            return await run_drained_write(action, apply, (HTTPException, _McpCommittedReconciliationError), *args)
+        except _McpCommittedReconciliationError as exc:
+            # The write landed, but local state was only detached. Finish the
+            # conservative teardown outside the config locks, then report the
+            # uncertain outcome instead of returning success.
+            await asyncio.to_thread(finish_mcp_reconciliation, exc.pending)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=("MCP configuration was saved, but local cache reconciliation failed; retry or restart DeerFlow before relying on the changed server."),
+            ) from exc
 
-    return await await_drained(_apply_and_publish())
+    return await await_drained(_apply_and_finish())
 
 
 def _apply_mcp_config_update(body: McpConfigUpdateRequest) -> dict:
@@ -1232,7 +1266,7 @@ def _apply_mcp_config_update(body: McpConfigUpdateRequest) -> dict:
     # same sidecar path for the complete read-modify-write cycle.
     config_path = ExtensionsConfig.resolve_config_path()
     if config_path is None:
-        config_path = project_root() / "extensions_config.json"
+        config_path = ExtensionsConfig.default_config_path()
         logger.info(f"No existing extensions config found. Creating new config at: {config_path}")
 
     with extensions_config_write_lock, extensions_config_file_lock(config_path):
@@ -1272,16 +1306,17 @@ def _apply_mcp_config_update(body: McpConfigUpdateRequest) -> dict:
             raw_skills = {name: {"enabled": skill.enabled} for name, skill in current_config.skills.items()}
         config_data["skills"] = raw_skills
 
-        _validate_extensions_config_candidate(config_data)
-        atomic_write_extensions_config(config_path, config_data)
+        pending = _commit_mcp_config_write(config_path, config_data, previous_raw=copy.deepcopy(raw_data))
 
+    try:
         logger.info(f"MCP configuration updated and saved to: {config_path}")
+        committed = _mcp_server_responses_from_committed_raw(config_data)
+        from app.gateway.computer_capability import warn_raw_cua_driver_mcp
 
-        # Reload the Gateway configuration and update the global cache. The
-        # agent runtime lives in Gateway, so this keeps API reads and tool
-        # execution aligned after extensions_config.json changes.
-        reload_extensions_config()
-        return _mcp_server_responses_from_raw(config_data)
+        warn_raw_cua_driver_mcp(committed, source="api")
+        return committed
+    finally:
+        finish_mcp_reconciliation(pending)
 
 
 def _apply_mcp_server_state_update(body: McpServerStateUpdateRequest) -> dict:
@@ -1301,6 +1336,7 @@ def _apply_mcp_server_state_update(body: McpServerStateUpdateRequest) -> dict:
             )
 
         raw_data = _load_raw_extensions_config(config_path, create=False)
+        previous_raw = copy.deepcopy(raw_data)
         raw_servers = _raw_mcp_servers(raw_data)
         if body.server_name not in raw_servers:
             raise HTTPException(
@@ -1318,12 +1354,18 @@ def _apply_mcp_server_state_update(body: McpServerStateUpdateRequest) -> dict:
             )
 
         raw_server["enabled"] = body.enabled
-        _validate_extensions_config_candidate(raw_data)
-        atomic_write_extensions_config(config_path, raw_data)
+        pending = _commit_mcp_config_write(config_path, raw_data, previous_raw=previous_raw)
 
+    try:
         logger.info("MCP server %s enabled state updated to %s", body.server_name, body.enabled)
-        reload_extensions_config()
-        return _mcp_server_responses_from_raw(raw_data)
+        committed = _mcp_server_responses_from_committed_raw(raw_data)
+        if body.enabled and body.server_name in committed:
+            from app.gateway.computer_capability import warn_raw_cua_driver_mcp
+
+            warn_raw_cua_driver_mcp({body.server_name: committed[body.server_name]}, source="api")
+        return committed
+    finally:
+        finish_mcp_reconciliation(pending)
 
 
 def _mcp_config_path(*, create: bool) -> Path:
@@ -1331,7 +1373,7 @@ def _mcp_config_path(*, create: bool) -> Path:
     config_path = ExtensionsConfig.resolve_config_path()
     if config_path is None:
         if create:
-            config_path = project_root() / "extensions_config.json"
+            config_path = ExtensionsConfig.default_config_path()
             logger.info("No existing extensions config found. Creating new config at: %s", config_path)
         else:
             raise HTTPException(
@@ -1367,6 +1409,18 @@ def _mcp_server_responses_from_raw(raw_data: dict) -> dict[str, McpServerConfigR
     return {name: _mcp_server_response_from_raw(name, server) for name, server in _raw_mcp_servers(raw_data).items()}
 
 
+def _mcp_server_responses_from_committed_raw(raw_data: dict) -> dict[str, McpServerConfigResponse]:
+    """Build a committed write's response without exposing conversion errors."""
+    try:
+        return _mcp_server_responses_from_raw(raw_data)
+    except Exception as exc:
+        logger.error("MCP configuration was saved, but response construction failed (%s)", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="MCP configuration was saved, but constructing the response failed; retry or inspect Gateway logs.",
+        ) from exc
+
+
 def _load_raw_mcp_server_responses() -> dict[str, McpServerConfigResponse]:
     """Read editable MCP server definitions under the shared config lock."""
     config_path = ExtensionsConfig.resolve_config_path()
@@ -1390,6 +1444,7 @@ def _apply_mcp_servers_create(body: McpConfigUpdateRequest) -> dict:
     config_path = _mcp_config_path(create=True)
     with extensions_config_write_lock, extensions_config_file_lock(config_path):
         raw_data = _load_raw_extensions_config(config_path, create=True)
+        previous_raw = copy.deepcopy(raw_data)
         raw_servers = _raw_mcp_servers(raw_data)
         duplicate = next((name for name in body.mcp_servers if name in raw_servers), None)
         if duplicate is not None:
@@ -1403,12 +1458,17 @@ def _apply_mcp_servers_create(body: McpConfigUpdateRequest) -> dict:
             raw_servers[name] = incoming.model_dump()
         raw_data["mcpServers"] = raw_servers
         _ensure_skills_key(raw_data)
-        _validate_extensions_config_candidate(raw_data)
-        atomic_write_extensions_config(config_path, raw_data)
+        pending = _commit_mcp_config_write(config_path, raw_data, previous_raw=previous_raw)
 
+    try:
         logger.info("Added MCP servers: %s", ", ".join(body.mcp_servers))
-        reload_extensions_config()
-        return _mcp_server_responses_from_raw(raw_data)
+        committed = _mcp_server_responses_from_committed_raw(raw_data)
+        from app.gateway.computer_capability import warn_raw_cua_driver_mcp
+
+        warn_raw_cua_driver_mcp({name: committed[name] for name in body.mcp_servers if name in committed}, source="api")
+        return committed
+    finally:
+        finish_mcp_reconciliation(pending)
 
 
 def _apply_mcp_server_config_update(body: McpServerConfigUpdateRequest) -> dict:
@@ -1416,6 +1476,7 @@ def _apply_mcp_server_config_update(body: McpServerConfigUpdateRequest) -> dict:
     config_path = _mcp_config_path(create=False)
     with extensions_config_write_lock, extensions_config_file_lock(config_path):
         raw_data = _load_raw_extensions_config(config_path, create=False)
+        previous_raw = copy.deepcopy(raw_data)
         raw_servers = _raw_mcp_servers(raw_data)
         if body.server_name not in raw_servers:
             raise HTTPException(
@@ -1432,12 +1493,18 @@ def _apply_mcp_server_config_update(body: McpServerConfigUpdateRequest) -> dict:
         _ensure_no_masked_secrets(merged)
         raw_servers[body.server_name] = merged.model_dump()
         raw_data["mcpServers"] = raw_servers
-        _validate_extensions_config_candidate(raw_data)
-        atomic_write_extensions_config(config_path, raw_data)
+        pending = _commit_mcp_config_write(config_path, raw_data, previous_raw=previous_raw)
 
+    try:
         logger.info("Updated MCP server: %s", body.server_name)
-        reload_extensions_config()
-        return _mcp_server_responses_from_raw(raw_data)
+        committed = _mcp_server_responses_from_committed_raw(raw_data)
+        if body.server_name in committed:
+            from app.gateway.computer_capability import warn_raw_cua_driver_mcp
+
+            warn_raw_cua_driver_mcp({body.server_name: committed[body.server_name]}, source="api")
+        return committed
+    finally:
+        finish_mcp_reconciliation(pending)
 
 
 def _apply_mcp_server_delete(server_name: str) -> dict:
@@ -1445,6 +1512,7 @@ def _apply_mcp_server_delete(server_name: str) -> dict:
     config_path = _mcp_config_path(create=False)
     with extensions_config_write_lock, extensions_config_file_lock(config_path):
         raw_data = _load_raw_extensions_config(config_path, create=False)
+        previous_raw = copy.deepcopy(raw_data)
         raw_servers = _raw_mcp_servers(raw_data)
         if server_name not in raw_servers:
             raise HTTPException(
@@ -1456,12 +1524,18 @@ def _apply_mcp_server_delete(server_name: str) -> dict:
         raw_data["mcpServers"] = raw_servers
         # Removal cannot introduce an ID collision; permit incremental recovery
         # even when another legacy collision pair remains. Keep schema validation.
-        _validate_extensions_config_candidate(raw_data, check_installation_ids=False)
-        atomic_write_extensions_config(config_path, raw_data)
+        pending = _commit_mcp_config_write(
+            config_path,
+            raw_data,
+            previous_raw=previous_raw,
+            check_installation_ids=False,
+        )
 
+    try:
         logger.info("Deleted MCP server: %s", server_name)
-        reload_extensions_config()
-        return _mcp_server_responses_from_raw(raw_data)
+        return _mcp_server_responses_from_committed_raw(raw_data)
+    finally:
+        finish_mcp_reconciliation(pending)
 
 
 @router.post(
@@ -1549,7 +1623,7 @@ async def update_mcp_configuration(request: Request, body: McpConfigUpdateReques
         raise
     except Exception as e:
         logger.error(f"Failed to update MCP configuration: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to update MCP configuration: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to update MCP configuration")
 
 
 @router.post(
@@ -1571,7 +1645,7 @@ async def create_mcp_servers(request: Request, body: McpConfigUpdateRequest) -> 
         raise
     except Exception as e:
         logger.error("Failed to add MCP servers: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to add MCP servers: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to add MCP servers")
 
 
 @router.put(
@@ -1596,7 +1670,7 @@ async def update_mcp_server(request: Request, body: McpServerConfigUpdateRequest
         raise
     except Exception as e:
         logger.error("Failed to update MCP server %s: %s", body.server_name, e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to update MCP server: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to update MCP server")
 
 
 @router.delete(
@@ -1617,7 +1691,7 @@ async def delete_mcp_server(request: Request, server_name: str) -> McpConfigResp
         raise
     except Exception as e:
         logger.error("Failed to delete MCP server %s: %s", server_name, e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to delete MCP server: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to delete MCP server")
 
 
 @router.patch(
@@ -1638,4 +1712,4 @@ async def update_mcp_server_state(request: Request, body: McpServerStateUpdateRe
         raise
     except Exception as e:
         logger.error("Failed to update MCP server %s state: %s", body.server_name, e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to update MCP server state: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to update MCP server state")

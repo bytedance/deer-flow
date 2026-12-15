@@ -1,7 +1,6 @@
 import {
   useQuery,
   useQueryClient,
-  type InfiniteData,
   type QueryClient,
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef } from "react";
@@ -9,11 +8,14 @@ import { useCallback, useEffect, useRef } from "react";
 import { GatewayApiError, throwGatewayApiError } from "@/core/api/errors";
 import { fetch } from "@/core/api/fetcher";
 import { getBackendBaseURL } from "@/core/config";
+import { COORDINATION_TASKS_QUERY_KEY } from "@/core/coordination/hooks";
 import { useThreadActivityFeature } from "@/core/features/hooks";
 
 import {
   INFINITE_THREADS_QUERY_KEY_PREFIX,
   mapInfiniteThreadsCache,
+  threadHistoryQueryKey,
+  type InfiniteThreadsData,
 } from "./hooks";
 import { isThreadOriginKind, type ThreadOriginKind } from "./origin";
 import type { AgentThread } from "./types";
@@ -192,13 +194,39 @@ export function applyThreadActivity(
   state: ThreadActivityState,
   response: ThreadActivityResponse,
 ): ThreadActivityOutcome {
+  const isWorker = (entry: ThreadActivityEntry) =>
+    entry.thread_id.startsWith("coord-worker-") &&
+    entry.origin_kind === "extension";
+  const workersChanged = response.threads.some(isWorker);
+  if (workersChanged || response.truncated) {
+    void queryClient.invalidateQueries({
+      queryKey: COORDINATION_TASKS_QUERY_KEY,
+    });
+  }
+  for (const entry of response.threads) {
+    if (isWorker(entry) || entry.origin_kind === "coordination_wakeup") {
+      void queryClient.invalidateQueries({
+        queryKey: ["thread", entry.thread_id],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["thread", "metadata", entry.thread_id],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: threadHistoryQueryKey(entry.thread_id),
+      });
+    }
+  }
   if (state.cursor === null) {
     state.cursor = response.cursor;
     state.readVersion = Math.max(state.readVersion ?? 0, response.read_version);
     // The lists loaded on their own, possibly before a run this seed already
     // counts; later polls start after it, so refresh them once now.
-    invalidateThreadLists(queryClient);
-    return { seeded: true, threads: true, scheduledTasks: false };
+    const threads =
+      !workersChanged ||
+      response.truncated ||
+      response.threads.some((entry) => !isWorker(entry));
+    if (threads) invalidateThreadLists(queryClient);
+    return { seeded: true, threads, scheduledTasks: false };
   }
   // Defensive: an older backend may still list interactive (null-origin) rows.
   const relevant = response.threads.filter(
@@ -210,7 +238,10 @@ export function applyThreadActivity(
   state.cursor = response.cursor || state.cursor;
   state.readVersion = Math.max(state.readVersion ?? 0, response.read_version);
 
-  const threads = relevant.length > 0 || response.truncated || readChanged;
+  const threads =
+    relevant.some((entry) => !isWorker(entry)) ||
+    response.truncated ||
+    readChanged;
   if (threads) {
     invalidateThreadLists(queryClient);
   }
@@ -311,10 +342,10 @@ export function cachedThreadUnread(
       data.forEach(visit);
     }
   }
-  for (const [, data] of queryClient.getQueriesData<
-    InfiniteData<AgentThread[]>
-  >({ queryKey: INFINITE_THREADS_QUERY_KEY_PREFIX })) {
-    data?.pages.forEach((page) => page.forEach(visit));
+  for (const [, data] of queryClient.getQueriesData<InfiniteThreadsData>({
+    queryKey: INFINITE_THREADS_QUERY_KEY_PREFIX,
+  })) {
+    data?.pages.forEach((page) => page.threads.forEach(visit));
   }
   return known;
 }
@@ -333,7 +364,7 @@ export function setThreadUnreadInCaches(
     { queryKey: THREAD_SEARCH_QUERY_KEY, exact: false },
     (data) => (Array.isArray(data) ? data.map(patch) : data),
   );
-  queryClient.setQueriesData<InfiniteData<AgentThread[]>>(
+  queryClient.setQueriesData<InfiniteThreadsData>(
     { queryKey: INFINITE_THREADS_QUERY_KEY_PREFIX, exact: false },
     (data) => mapInfiniteThreadsCache(data, patch),
   );

@@ -1,3 +1,7 @@
+import type { Message } from "@langchain/langgraph-sdk";
+
+import { getToolCalls } from "@/core/messages/tool-calls";
+
 import { extractTextFromMessage, type MessageGroup } from "../messages/utils";
 
 import { resolveSubtaskDescription } from "./presentation";
@@ -11,6 +15,32 @@ import type { Subtask } from "./types";
 export interface RenderedSubtasks {
   tasks: Map<string, Subtask>;
   updates: Array<Partial<Subtask> & { id: string }>;
+}
+
+/** Only this group's matching result after the task invocation supplies evidence. */
+export function findSubtaskResultMessage(
+  group: MessageGroup,
+  taskId: string,
+): Message | undefined {
+  if (group.type !== "assistant:subagent") return undefined;
+  let invoked = false;
+  for (const message of group.messages) {
+    if (
+      message.type === "ai" &&
+      getToolCalls(message).some(
+        (call) => call.name === "task" && call.id === taskId,
+      )
+    )
+      invoked = true;
+    if (
+      invoked &&
+      message.type === "tool" &&
+      message.name === "task" &&
+      message.tool_call_id === taskId
+    )
+      return message;
+  }
+  return undefined;
 }
 
 export function resolveRenderedSubtask(
@@ -62,7 +92,7 @@ export function collectRenderedSubtasks(
 
     for (const message of group.messages) {
       if (message.type === "ai") {
-        for (const toolCall of message.tool_calls ?? []) {
+        for (const toolCall of getToolCalls(message)) {
           if (toolCall.name !== "task" || !toolCall.id) {
             continue;
           }
@@ -71,15 +101,17 @@ export function collectRenderedSubtasks(
             group.messages,
             groupIsLoading,
           );
+          // Persisted or mid-stream calls can arrive without an args object.
+          const args = (toolCall.args ?? {}) as Record<string, unknown>;
           const task: Subtask = {
             id: toolCall.id,
-            subagent_type: toolCall.args.subagent_type,
+            subagent_type: args.subagent_type as string,
             description: resolveSubtaskDescription(
-              toolCall.args.description,
-              toolCall.args.prompt,
+              args.description,
+              args.prompt,
               subtaskLabel,
             ),
-            prompt: toolCall.args.prompt,
+            prompt: args.prompt as string,
             status,
             ...(status === "failed" ? { error: failedLabel } : {}),
           };
@@ -90,6 +122,7 @@ export function collectRenderedSubtasks(
       }
 
       if (message.type === "tool" && message.tool_call_id) {
+        if (message.additional_kwargs?.subagent_pending === true) continue;
         const update = {
           id: message.tool_call_id,
           ...parseSubtaskResult(

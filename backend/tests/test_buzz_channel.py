@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import time
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
@@ -13,10 +14,9 @@ pytest.importorskip("coincurve")
 from app.channels import buzz_nostr
 from app.channels.base import Channel
 from app.channels.buzz import EDIT_MAX_BYTES, MAX_CACHED_CHANNELS, MAX_CHANNEL_SUBSCRIPTIONS, MAX_RESUBSCRIBE_ATTEMPTS, MEMBERSHIP_LOOKBACK_SECONDS, BuzzChannel, _chunk_text
-from app.channels.manager import CHANNEL_CAPABILITIES
+from app.channels.catalog import CHANNEL_DEFINITIONS
 from app.channels.message_bus import InboundMessage, InboundMessageType, InboundQueueFullError, MessageBus, OutboundMessage
-from app.channels.run_policy import CHANNEL_RUN_POLICY
-from app.channels.service import _CHANNEL_CREDENTIAL_KEYS, _CHANNEL_REGISTRY
+from deerflow.persistence.channel_connections.sql import BindingConfirmation
 
 SK3_HEX = "0000000000000000000000000000000000000000000000000000000000000003"
 PK3_HEX = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
@@ -44,9 +44,13 @@ def _channel(**overrides) -> BuzzChannel:
 
 
 def test_registered_in_framework_registries():
-    assert _CHANNEL_REGISTRY["buzz"] == "app.channels.buzz:BuzzChannel"
-    assert _CHANNEL_CREDENTIAL_KEYS["buzz"] == ["private_key"]
-    assert CHANNEL_CAPABILITIES["buzz"] == {"supports_streaming": True, "proactive_notifications": False}
+    from app.channels.manager import CHANNEL_RUN_POLICY
+
+    definition = CHANNEL_DEFINITIONS["buzz"]
+    assert definition.adapter == "app.channels.buzz:BuzzChannel"
+    assert definition.supports_streaming is True
+    assert definition.proactive_notifications is False
+    assert definition.proactive_group_notifications is False
     policy = CHANNEL_RUN_POLICY["buzz"]
     assert policy.serialize_thread_runs is True and policy.requires_bound_identity is False
 
@@ -61,6 +65,78 @@ def test_config_parsing_normalizes_allowlist_and_defaults():
     assert ch._allowed_users == {OWNER}
     assert ch._require_mention is True and ch._mention_free == {CHANNEL}
     assert ch._relay_url == "wss://buzz.example.com"
+
+
+def test_config_mention_free_channel_accepts_a_single_id():
+    """One UUID, quoted or unquoted, is one entry -- not the characters of it.
+
+    A scalar was iterated as if it were a list, so the exemption matched nothing:
+    the channel the operator just made mention-free kept requiring a mention, which
+    looks exactly like a deaf bot. Discord documents and parses the same shape.
+    """
+    assert _channel(mention_free_channels=CHANNEL)._mention_free == frozenset({CHANNEL})
+    assert _channel(mention_free_channels=f"  {CHANNEL}  ")._mention_free == frozenset({CHANNEL})
+    assert CHANNEL in _channel(mention_free_channels=CHANNEL)._mention_free
+
+
+def test_config_mention_free_channel_accepts_a_non_string_scalar():
+    """An unquoted value YAML typed as a number must not abort channel setup."""
+    assert _channel(mention_free_channels=136852)._mention_free == frozenset({"136852"})
+
+
+def test_config_mention_free_channel_empty_shapes_mean_no_exemption():
+    for value in (None, "", "   ", [], frozenset()):
+        assert _channel(mention_free_channels=value)._mention_free == frozenset()
+
+
+def test_config_mention_free_channel_keeps_list_entries_verbatim():
+    ch = _channel(mention_free_channels=[CHANNEL, f" {CHANNEL_B} ", ""])
+    assert ch._mention_free == frozenset({CHANNEL, CHANNEL_B})
+
+
+def test_config_mention_free_channel_scalar_with_separators_warns(caplog):
+    """A comma/space-joined scalar is one literal id, and says so rather than going quiet."""
+    with caplog.at_level(logging.WARNING, logger="app.channels.buzz"):
+        ch = _channel(mention_free_channels=f"{CHANNEL}, {CHANNEL_B}")
+    assert ch._mention_free == frozenset({f"{CHANNEL}, {CHANNEL_B}"})
+    assert "treating it as one literal channel id" in caplog.text
+
+
+def test_config_allowed_users_accepts_a_single_scalar_pubkey():
+    """One pubkey scalar is one member entry -- not the characters of it.
+
+    An ``allowed_users: $BUZZ_OWNER_PUBKEY`` style reference resolves to a
+    scalar string. Iterating it character by character fed each character to
+    ``parse_pubkey``, whose first non-hex character raised and aborted channel
+    construction. Sibling channels (QQ #6730, Discord) already treat a scalar
+    as a single entry.
+    """
+    assert _channel(allowed_users=OWNER)._allowed_users == frozenset({OWNER})
+    assert _channel(allowed_users=f"  {OWNER}  ")._allowed_users == frozenset({OWNER})
+
+
+def test_config_allowed_users_accepts_a_non_string_scalar_without_crashing():
+    """An unquoted scalar YAML typed as a number must not abort channel setup.
+
+    An int is not iterable, so constructing the channel raised
+    ``TypeError: 'int' object is not iterable``; the value is not a usable
+    pubkey, so the deny-by-default allowlist stays empty.
+    """
+    assert _channel(allowed_users=123)._allowed_users == frozenset()
+
+
+def test_config_allowed_users_drops_invalid_entries_with_a_warning(caplog):
+    """A mix of valid and unusable entries keeps the valid ones, fail-closed."""
+    with caplog.at_level(logging.WARNING, logger="app.channels.buzz"):
+        ch = _channel(allowed_users=[OWNER, "not-a-pubkey", 42])
+    assert ch._allowed_users == frozenset({OWNER})
+    assert "Ignoring allowed_users entry" in caplog.text
+
+
+def test_config_allowed_users_empty_shapes_still_deny_by_default():
+    """Unset, blank and empty shapes keep the empty allowlist (deny all)."""
+    for value in (None, "", "   ", [], frozenset()):
+        assert _channel(allowed_users=value)._allowed_users == frozenset()
 
 
 def test_config_rejects_non_websocket_relay_url():
@@ -261,7 +337,7 @@ def test_mention_free_channel_and_thread_follow_pass_without_mention():
     assert len(captured) == 1
 
     class FakeStore:
-        def get_thread_id(self, channel_name, chat_id, topic_id=None):
+        async def get_thread_id(self, channel_name, chat_id, topic_id=None):
             return "thread-1" if topic_id == "aa" * 32 else None
 
     ch2, captured2 = _started()
@@ -291,35 +367,26 @@ def test_auth_frame_records_challenge_and_meta_defaults_fail_closed():
 
 
 class FakeConnectionRepo:
-    """Minimal test double for ChannelConnectionRepository: consume, upsert, and lookup.
+    """Track confirmed connections and their workspace-scoped identity."""
 
-    The lookup half was added for the review finding that the `/connect` bind was
-    write-only, so it stores what `upsert_connection` wrote under the same
-    (provider, external_account_id, workspace_id) identity the real repository keys
-    on -- a lookup with the wrong workspace therefore misses, exactly as it would
-    against SQL.
-    """
-
-    def __init__(self, *, states=None, raise_on_consume=False):
+    def __init__(self, *, states=None, raise_on_confirm=False):
         self._states = dict(states or {})
-        self._raise_on_consume = raise_on_consume
+        self._raise_on_confirm = raise_on_confirm
         self._connections: dict[tuple, dict] = {}
         self.upserts = []
         self.lookups = []
 
-    async def consume_oauth_state(self, *, provider, state, now=None):
-        if self._raise_on_consume:
+    async def confirm_binding(self, *, state, **kwargs):
+        if self._raise_on_confirm:
             raise RuntimeError("boom")
         owner_user_id = self._states.pop(state, None)
         if owner_user_id is None:
             return None
-        return {"owner_user_id": owner_user_id, "provider": provider, "requested_scopes": [], "metadata": {}, "redirect_after": None}
-
-    async def upsert_connection(self, **kwargs):
-        self.upserts.append(kwargs)
-        connection = {"id": f"conn-{len(self.upserts)}", **kwargs}
+        values = {"owner_user_id": owner_user_id, "status": "connected", **kwargs}
+        self.upserts.append(values)
+        connection = {"id": f"conn-{len(self.upserts)}", **values}
         self._connections[(kwargs["provider"], kwargs["external_account_id"], kwargs.get("workspace_id"))] = connection
-        return connection
+        return BindingConfirmation(owner_user_id, connection["id"])
 
     async def find_connection_by_external_identity(self, *, provider, external_account_id, workspace_id=None):
         self.lookups.append({"provider": provider, "external_account_id": external_account_id, "workspace_id": workspace_id})
@@ -334,12 +401,14 @@ def test_connect_code_binds_and_never_publishes_even_for_unauthorized_author():
     must bind via the connection repo and never reach _publish as a chat message."""
     repo = FakeConnectionRepo(states={"tok-1": "owner-xyz"})
     ch, captured = _started(connection_repo=repo)
-    _dispatch(ch, _event(sk=SK_OUTSIDER, content="/connect tok-1", mentions=()))
+    event = _event(sk=SK_OUTSIDER, content="/connect tok-1", mentions=())
+    _dispatch(ch, event)
     assert captured == []
     assert len(repo.upserts) == 1
     assert repo.upserts[0]["owner_user_id"] == "owner-xyz"
     assert repo.upserts[0]["external_account_id"] == OUTSIDER
     assert repo.upserts[0]["provider"] == "buzz"
+    assert repo.upserts[0]["platform_event_id"] == event["id"]
 
 
 def test_connect_code_invalid_never_publishes_and_does_not_bind():
@@ -354,7 +423,7 @@ def test_connect_code_invalid_never_publishes_and_does_not_bind():
 def test_connect_code_repo_error_never_publishes_and_does_not_crash():
     """A connection-repo failure while binding must be swallowed, not crash the read loop,
     and must still never fall through to publish."""
-    repo = FakeConnectionRepo(raise_on_consume=True)
+    repo = FakeConnectionRepo(raise_on_confirm=True)
     ch, captured = _started(connection_repo=repo)
     _dispatch(ch, _event(sk=SK_OUTSIDER, content="/connect tok-1", mentions=()))
     assert captured == []
@@ -586,18 +655,26 @@ def test_stream_target_cleared_when_overflow_chunk_send_fails(monkeypatch):
 # -- never be reported as a failed bind -------------------------------------------
 
 
-def test_connect_success_sends_confirmation_reply():
-    repo = FakeConnectionRepo(states={"tok-conf": "owner-conf"})
-    ch, captured = _started(connection_repo=repo)
-    transport = FakeTransport()
-    ch._transport = transport
-    _dispatch(ch, _event(sk=SK_NEWCOMER, content="/connect tok-conf", mentions=()))
-    events = _events_of(transport)
-    assert len(events) == 1
-    assert events[0]["kind"] == 9
-    assert events[0]["content"] == "Buzz connected to DeerFlow."
-    assert ["p", NEWCOMER] in events[0]["tags"]
-    assert captured == []  # still never published as a chat message
+@pytest.mark.anyio
+async def test_connect_redelivery_uses_the_receipt_with_an_empty_seen_cache(sql_connection_repo):
+    await sql_connection_repo.create_oauth_state(owner_user_id="owner-conf", provider="buzz", state="tok-conf", expires_at=datetime.now(UTC) + timedelta(minutes=5))
+    event = _event(sk=SK_NEWCOMER, content="/connect tok-conf", mentions=())
+    frame = json.dumps(["EVENT", "sub1", event])
+
+    # Each delivery starts with an empty relay-event cache. Both adapters share the SQL receipt.
+    for expected in ("Buzz connected to DeerFlow.", "Buzz connection request was already processed."):
+        ch, captured = _started(connection_repo=sql_connection_repo)
+        transport = FakeTransport()
+        ch._transport = transport
+        await ch.handle_relay_frame(frame)
+        (reply,) = _events_of(transport)
+        assert reply["kind"] == 9
+        assert reply["content"] == expected
+        assert ["p", NEWCOMER] in reply["tags"]
+        assert captured == []
+
+    (connection,) = await sql_connection_repo.list_connections("owner-conf")
+    assert connection["external_account_id"] == NEWCOMER
 
 
 def test_connect_invalid_code_sends_error_reply():
@@ -611,7 +688,7 @@ def test_connect_invalid_code_sends_error_reply():
 
 
 def test_connect_repo_error_sends_error_reply_and_does_not_crash():
-    repo = FakeConnectionRepo(raise_on_consume=True)
+    repo = FakeConnectionRepo(raise_on_confirm=True)
     ch, captured = _started(connection_repo=repo)
     transport = FakeTransport()
     ch._transport = transport
@@ -620,11 +697,31 @@ def test_connect_repo_error_sends_error_reply_and_does_not_crash():
     assert event["content"] == "Buzz connection could not be completed from this message."
 
 
+@pytest.mark.parametrize(
+    ("repo_kwargs", "expected"),
+    [
+        ({"states": {"tok-1": "owner-zh"}}, "Buzz 已连接到 DeerFlow。"),
+        ({}, "Buzz 绑定码无效或已过期。"),
+        ({"raise_on_confirm": True}, "无法通过这条消息完成 Buzz 绑定。"),
+    ],
+)
+def test_connect_replies_use_the_configured_language(repo_kwargs, expected):
+    # No user_preferences store here, so every reply uses channel_connections.notification_locale.
+    from app.channels.reply_locale import ReplyLocaleResolver
+
+    ch, _ = _started(connection_repo=FakeConnectionRepo(**repo_kwargs), reply_locale=ReplyLocaleResolver(default_locale="zh-CN"))
+    transport = FakeTransport()
+    ch._transport = transport
+    _dispatch(ch, _event(sk=SK_NEWCOMER, content="/connect tok-1", mentions=()))
+    (event,) = _events_of(transport)
+    assert event["content"] == expected
+
+
 def test_connect_success_survives_a_failed_confirmation_send(caplog):
     """CRITICAL (Task 4 review carry-forward pitfall): a failure to SEND the
     confirmation for an otherwise-successful bind must never be reported or
     logged as a bind failure. ch._transport is left unset (None) so the reply
-    attempt raises, but the bind itself (consume_oauth_state + upsert_connection)
+    attempt raises, but the binding confirmation
     must still go through, and only a distinctly-worded send-failure warning may
     be logged -- never "failed to bind"."""
     repo = FakeConnectionRepo(states={"tok-fail-send": "owner-fail-send"})
@@ -831,9 +928,10 @@ def test_channel_connections_config_knows_buzz():
 def test_browser_provider_wiring_for_buzz():
     from app.gateway.routers import channel_connections as cc
 
-    assert cc._PROVIDER_META["buzz"] == {"display_name": "Buzz", "auth_mode": "binding_code"}
-    assert {f["name"] for f in cc._CREDENTIAL_FIELDS["buzz"]} == {"relay_url", "private_key"}
-    assert cc._RUNTIME_REQUIREMENTS["buzz"] == ("relay_url", "private_key")
+    fields = cc._credential_fields("buzz")
+    assert {field.name: field.type for field in fields} == {"relay_url": "text", "private_key": "password"}
+    assert cc._runtime_channel_configured("buzz", {"buzz": {"enabled": True, "private_key": "fixture", "relay_url": "wss://buzz.example.com"}})
+    assert not cc._runtime_channel_configured("buzz", {"buzz": {"enabled": True, "private_key": "fixture"}})
 
 
 # -- FINAL REVIEW FINDING 1 (Critical): the resubscribe cursor is peer-controlled --
@@ -956,14 +1054,12 @@ async def test_bound_pubkey_unmentioned_reply_follows_a_thread_the_manager_mappe
     bound authors and their unmentioned follow-ups were silently dropped. Driven
     through the real manager, JSON store, and SQL repository (bound via a real
     ``/connect``) so the write and read sides cannot drift apart."""
-    from datetime import UTC, datetime, timedelta
-
     from app.channels.manager import ChannelManager
-    from app.channels.store import ChannelStore
+    from app.channels.store import JsonChannelStore
 
     repo = sql_connection_repo
     await repo.create_oauth_state(owner_user_id="owner-bound", provider="buzz", state="tok-bind", expires_at=datetime.now(UTC) + timedelta(minutes=10))
-    store = ChannelStore(tmp_path / "store.json")
+    store = JsonChannelStore(tmp_path / "store.json")
     ch, captured = _started(connection_repo=repo, channel_store=store)
     ch._transport = FakeTransport()
     manager = ChannelManager(bus=ch.bus, store=store, connection_repo=repo)
@@ -977,8 +1073,9 @@ async def test_bound_pubkey_unmentioned_reply_follows_a_thread_the_manager_mappe
     assert len(captured) == 1 and captured[0].owner_user_id == "owner-bound"
     connection_id = captured[0].connection_id
     assert connection_id
+    assert await repo.get_binding_connection_id(owner_user_id="owner-bound", provider="buzz", attempt_id=repo.hash_state("tok-bind")) == connection_id
     await manager._store_thread_id(captured[0], "thread-1")
-    assert store.get_thread_id("buzz", CHANNEL, topic_id=root) is None  # the manager wrote the repo only
+    assert await store.get_thread_id("buzz", CHANNEL, topic_id=root) is None  # the manager wrote the repo only
 
     await dispatch(_event(sk=SK_OWNER, content="follow-up", mentions=(), reply_to=root, created_at=1700000300))
     assert len(captured) == 2
@@ -995,7 +1092,7 @@ def test_bound_pubkey_thread_follow_ignores_a_json_mapping_the_manager_would_not
     the bind state, so "the bot stopped following my replies" stays triageable."""
 
     class JsonStoreWithMapping:
-        def get_thread_id(self, channel_name, chat_id, topic_id=None):
+        async def get_thread_id(self, channel_name, chat_id, topic_id=None):
             return "legacy-thread"
 
     repo = FakeConnectionRepo(states={"tok-bind": "owner-bound"})
@@ -1507,6 +1604,10 @@ def test_session_end_drops_chat_subscription_bookkeeping():
     asyncio.run(ch._session(ws))
     assert ch._chat_subscriptions == set()
     assert ch._transport is None
+    # Backlog page cursors are per-socket too: a new socket must not think an
+    # unfinished walk from a dead one is still in flight.
+    assert ch._backlog_pages == {} and ch._backlog_floor == {}
+    assert ch._page_seen == {} and ch._page_oldest == {}
 
 
 # -- RESILIENCE REVIEW: a CLOSED subscription must not deafen the connector --------
@@ -2109,3 +2210,295 @@ def test_ordinary_replies_that_merely_mention_the_words_are_still_published():
     ch._transport = transport
     asyncio.run(ch.send(_outbound(ch, "I stored that in memory and in the durable context data.", is_final=True)))
     assert len(_events_of(transport)) == 1
+
+
+# -- BACKLOG PAGING: a saturated history page must not skip the OLDEST messages ----
+#
+# buzz-relay serves stored events NEWEST-FIRST and caps a single subscription at
+# RELAY_HISTORY_LIMIT (2000). A channel that banked more than the cap across one
+# disconnect therefore had its OLDEST unread events neither sent nor marked: the
+# live page delivered the newest 2000, the watermark advanced past them, and the
+# rest were silently lost. The fix is additive -- the saturated live page's EOSE
+# drives a descending `until` walk on SEPARATE `buzz-backlog-<channel>` sub ids
+# until a page comes back under the cap or reaches the `since` the live REQ was
+# sent with. The live subscription, its filter, and the watermark are never
+# touched, so a failed walk can only ever leave the pre-existing behaviour.
+
+
+def test_saturated_live_page_walks_back_and_delivers_the_previously_skipped_event(monkeypatch):
+    """A page at the cap pages back, and the older message it fetches is delivered.
+
+    Both halves of the fix in one shot: the saturated live page issues a
+    descending `until` backlog query on its own sub id (windowed to the boundary
+    second, floored at the live REQ's `since`), and the event that query returns
+    -- older than anything the live page carried -- reaches publish instead of
+    being skipped. The live REQ itself is never re-issued or altered.
+    """
+    monkeypatch.setattr("app.channels.buzz.RELAY_HISTORY_LIMIT", 2, raising=False)
+    ch, captured = _started()
+    transport = FakeTransport()
+    ch._transport = transport
+    ch._seen_created_at[CHANNEL] = 1700000000  # an established cursor: the walk's `since` floor
+
+    asyncio.run(ch._ensure_chat_subscription(CHANNEL))
+    live_sub = f"buzz-chat-{CHANNEL}"
+    assert _reqs_by_sub(transport)[live_sub] == [{"kinds": [9], "#h": [CHANNEL], "since": 1700000000}]
+
+    # The live page comes back at exactly the cap, newest-first.
+    newest = _event(created_at=1700000300)
+    boundary = _event(created_at=1700000200)
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EVENT", live_sub, newest])))
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EVENT", live_sub, boundary])))
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EOSE", live_sub])))
+
+    # Saturated -> one descending backlog REQ on a SEPARATE sub id, `until`
+    # INCLUSIVE on the boundary second and floored at the live REQ's `since`.
+    backlog_sub = f"buzz-backlog-{CHANNEL}"
+    assert _reqs_by_sub(transport)[backlog_sub] == [{"kinds": [9], "#h": [CHANNEL], "until": 1700000200, "since": 1700000000}]
+    # ... and the live REQ was neither re-issued nor rewritten: the walk is additive.
+    assert len(_reqs_by_sub(transport)[live_sub]) == 1
+
+    # The previously-skipped older message arrives on the backlog page.
+    skipped = _event(created_at=1700000100)
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EVENT", backlog_sub, skipped])))
+    assert [m.metadata["event_id"] for m in captured] == [newest["id"], boundary["id"], skipped["id"]]
+
+    # A page under the cap ends the walk: state cleared, bounded sub closed.
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EOSE", backlog_sub])))
+    assert CHANNEL not in ch._backlog_pages and CHANNEL not in ch._backlog_floor
+    assert backlog_sub in _closed_subs(transport)
+
+
+def test_a_live_page_under_the_cap_ends_the_walk_with_no_extra_traffic(monkeypatch):
+    """A page below the cap proves the history is exhausted: no backlog query at all."""
+    monkeypatch.setattr("app.channels.buzz.RELAY_HISTORY_LIMIT", 2, raising=False)
+    ch, _ = _started()
+    transport = FakeTransport()
+    ch._transport = transport
+    ch._seen_created_at[CHANNEL] = 1700000000
+
+    asyncio.run(ch._ensure_chat_subscription(CHANNEL))
+    live_sub = f"buzz-chat-{CHANNEL}"
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EVENT", live_sub, _event(created_at=1700000200)])))
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EOSE", live_sub])))
+
+    assert not [f for f in transport.sent if f[0] == "REQ" and str(f[1]).startswith("buzz-backlog-")]
+    assert CHANNEL not in ch._backlog_pages
+
+
+def test_backlog_walk_stops_when_the_page_reaches_the_live_since_floor(monkeypatch):
+    """A saturated backlog page that touches the floor ends the walk -- nothing older exists."""
+    monkeypatch.setattr("app.channels.buzz.RELAY_HISTORY_LIMIT", 2, raising=False)
+    ch, _ = _started()
+    transport = FakeTransport()
+    ch._transport = transport
+    ch._seen_created_at[CHANNEL] = 1700000200  # the floor the walk must stop at
+
+    asyncio.run(ch._ensure_chat_subscription(CHANNEL))
+    live_sub = f"buzz-chat-{CHANNEL}"
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EVENT", live_sub, _event(created_at=1700000400)])))
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EVENT", live_sub, _event(created_at=1700000300)])))
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EOSE", live_sub])))
+    backlog_sub = f"buzz-backlog-{CHANNEL}"
+    assert len(_reqs_for(transport, backlog_sub)) == 1
+
+    # The backlog page is saturated too, but its oldest lands ON the floor.
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EVENT", backlog_sub, _event(created_at=1700000300)])))
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EVENT", backlog_sub, _event(created_at=1700000200)])))
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EOSE", backlog_sub])))
+
+    # Reached the floor: no further page, state cleared, bounded sub closed.
+    assert len(_reqs_for(transport, backlog_sub)) == 1
+    assert CHANNEL not in ch._backlog_pages and CHANNEL not in ch._backlog_floor
+    assert backlog_sub in _closed_subs(transport)
+
+
+def test_backlog_walk_is_bounded_by_max_pages_and_says_what_it_dropped(monkeypatch, caplog):
+    """A real walk that never reaches its floor is bounded; the bound is logged, not silent.
+
+    A relay that keeps answering "saturated" while the walk advances towards an
+    ever-lower ``until`` could otherwise be paged forever. With a floor present the
+    walk still needs a hard cap; hitting it ends the walk and names the oldest
+    ``created_at`` that was not fetched, so a truncated walk never reads as a
+    complete one.
+    """
+    monkeypatch.setattr("app.channels.buzz.RELAY_HISTORY_LIMIT", 1, raising=False)
+    monkeypatch.setattr("app.channels.buzz.MAX_BACKLOG_PAGES", 2, raising=False)
+    caplog.set_level(logging.WARNING)
+    ch, _ = _started()
+    transport = FakeTransport()
+    ch._transport = transport
+    # A floor exists, but every page stays above it: only MAX_BACKLOG_PAGES stops the walk.
+    ch._seen_created_at[CHANNEL] = 1700000000
+
+    asyncio.run(ch._ensure_chat_subscription(CHANNEL))
+    live_sub = f"buzz-chat-{CHANNEL}"
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EVENT", live_sub, _event(created_at=1700000500)])))
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EOSE", live_sub])))
+
+    backlog_sub = f"buzz-backlog-{CHANNEL}"
+    for created_at in (1700000400, 1700000300):  # pages 1 and 2, each saturated, never reaching the floor
+        asyncio.run(ch.handle_relay_frame(json.dumps(["EVENT", backlog_sub, _event(created_at=created_at)])))
+        asyncio.run(ch.handle_relay_frame(json.dumps(["EOSE", backlog_sub])))
+
+    # Exactly two pages were issued; the bound stopped a third.
+    assert len(_reqs_for(transport, backlog_sub)) == 2
+    assert any("stopped paging" in r.getMessage() for r in caplog.records)
+    assert CHANNEL not in ch._backlog_pages and CHANNEL not in ch._backlog_floor
+    assert backlog_sub in _closed_subs(transport)
+
+
+def test_no_floor_first_connect_never_walks_the_backlog(monkeypatch):
+    """A saturated page with NO floor is left alone: first connect keeps its old shape.
+
+    Without a stored watermark there is nothing for the walk to stop at, so paging
+    would fetch up to MAX_BACKLOG_PAGES * RELAY_HISTORY_LIMIT events on a channel's
+    FIRST connect -- a large multiple of the newest-2000 replay the relay already
+    sends. The walk is skipped instead, and the saturated page's own events are still
+    delivered exactly as before.
+    """
+    monkeypatch.setattr("app.channels.buzz.RELAY_HISTORY_LIMIT", 1, raising=False)
+    ch, captured = _started()
+    transport = FakeTransport()
+    ch._transport = transport
+    # No watermark -> floor is None -> no walk.
+
+    asyncio.run(ch._ensure_chat_subscription(CHANNEL))
+    live_sub = f"buzz-chat-{CHANNEL}"
+    only = _event(created_at=1700000500)
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EVENT", live_sub, only])))
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EOSE", live_sub])))
+
+    # The live page was saturated (it hit the cap), but no backlog page was opened ...
+    assert not [f for f in transport.sent if f[0] == "REQ" and str(f[1]).startswith("buzz-backlog-")]
+    assert CHANNEL not in ch._backlog_pages and CHANNEL not in ch._backlog_floor
+    # ... and its own events still reached publish, so first-connect delivery is unchanged.
+    assert [m.metadata["event_id"] for m in captured] == [only["id"]]
+
+
+@pytest.mark.parametrize("reason", ["error: gone", "auth-required: authenticate first"])
+def test_a_closed_backlog_page_only_drops_the_walk_and_never_touches_the_live_subscription(monkeypatch, reason):
+    """A relay CLOSED for a backlog page is best effort: the live subscription survives."""
+    monkeypatch.setattr("app.channels.buzz.RELAY_HISTORY_LIMIT", 1, raising=False)
+    ch, _ = _started()
+    transport = FakeTransport()
+    ch._transport = transport
+    ch._seen_created_at[CHANNEL] = 1700000000  # a floor, so the saturated live page does open a walk
+
+    asyncio.run(ch._ensure_chat_subscription(CHANNEL))
+    live_sub = f"buzz-chat-{CHANNEL}"
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EVENT", live_sub, _event(created_at=1700000500)])))
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EOSE", live_sub])))
+    backlog_sub = f"buzz-backlog-{CHANNEL}"
+    assert len(_reqs_for(transport, backlog_sub)) == 1
+
+    asyncio.run(ch.handle_relay_frame(json.dumps(["CLOSED", backlog_sub, reason])))
+
+    # The walk state is dropped, but the channel stays subscribed and is NOT
+    # re-subscribed (a backlog close is not a chat-subscription outage).
+    assert CHANNEL not in ch._backlog_pages and CHANNEL not in ch._backlog_floor
+    assert CHANNEL not in ch._backlog_until
+    assert CHANNEL in ch._chat_subscriptions
+    assert len(_reqs_by_sub(transport)[live_sub]) == 1
+
+
+def test_reopening_the_live_subscription_closes_an_in_flight_backlog_page(monkeypatch):
+    """A transient close mid-walk re-opens the live sub and must not orphan the page.
+
+    The live REQ's window is what the walk pages against; when the relay closes the
+    live subscription the walk is superseded, so re-opening it closes the bounded
+    backlog page instead of leaving an orphaned subscription on the relay.
+    """
+    monkeypatch.setattr("app.channels.buzz.RELAY_HISTORY_LIMIT", 1, raising=False)
+    ch, _ = _started()
+    transport = FakeTransport()
+    ch._transport = transport
+    ch._seen_created_at[CHANNEL] = 1700000000  # a floor, so the saturated live page does open a walk
+
+    asyncio.run(ch._ensure_chat_subscription(CHANNEL))
+    live_sub = f"buzz-chat-{CHANNEL}"
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EVENT", live_sub, _event(created_at=1700000500)])))
+    asyncio.run(ch.handle_relay_frame(json.dumps(["EOSE", live_sub])))
+    backlog_sub = f"buzz-backlog-{CHANNEL}"
+    assert len(_reqs_for(transport, backlog_sub)) == 1
+    assert CHANNEL in ch._backlog_pages
+
+    # The relay transiently closes the live subscription while that page is open.
+    asyncio.run(ch.handle_relay_frame(json.dumps(["CLOSED", live_sub, "error: hiccup"])))
+
+    # The live REQ is re-issued, and the superseded backlog page is closed, not left open.
+    assert len(_reqs_for(transport, live_sub)) == 2
+    assert backlog_sub in _closed_subs(transport)
+    assert CHANNEL not in ch._backlog_pages
+    # ... and the new live REQ starts a fresh window, keyed to the current cursor.
+    assert ch._backlog_floor[CHANNEL] == 1700000500
+
+
+async def _open_backlog_walk(monkeypatch):
+    monkeypatch.setattr("app.channels.buzz.RELAY_HISTORY_LIMIT", 2)
+    ch, captured = _started()
+    transport = FakeTransport()
+    ch._transport = transport
+    ch._seen_created_at[CHANNEL] = 1700000000
+    await ch._ensure_chat_subscription(CHANNEL)
+    live_sub = ch._chat_sub_id(CHANNEL)
+    for created_at in (1700000500, 1700000400):
+        await ch.handle_relay_frame(json.dumps(["EVENT", live_sub, _event(created_at=created_at)]))
+    await ch.handle_relay_frame(json.dumps(["EOSE", live_sub]))
+    return ch, transport, captured
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["membership", "restricted", "pre-auth"])
+async def test_channel_access_ending_closes_backlog_and_ignores_stale_frames(monkeypatch, ending):
+    ch, transport, captured = await _open_backlog_walk(monkeypatch)
+    await ch._ensure_chat_subscription(CHANNEL_B)
+    other_live_sub = ch._chat_sub_id(CHANNEL_B)
+    backlog_sub = ch._backlog_sub_id(CHANNEL)
+    live_sub = ch._chat_sub_id(CHANNEL)
+    if ending == "membership":
+        await ch.handle_relay_frame(json.dumps(["EVENT", "buzz-membership", _membership_event(buzz_nostr.KIND_MEMBER_REMOVED)]))
+        assert live_sub in _closed_subs(transport)
+    else:
+        reason = "restricted: not a member" if ending == "restricted" else "auth-required: authenticate first"
+        await ch.handle_relay_frame(json.dumps(["CLOSED", live_sub, reason]))
+    assert backlog_sub in _closed_subs(transport)
+    assert CHANNEL not in ch._chat_subscriptions
+    assert CHANNEL_B in ch._chat_subscriptions
+    assert other_live_sub not in _closed_subs(transport)
+    assert other_live_sub in ch._page_seen
+    assert CHANNEL not in ch._backlog_pages and CHANNEL not in ch._backlog_floor
+    assert live_sub not in ch._page_seen and backlog_sub not in ch._page_seen
+    assert live_sub not in ch._page_oldest and backlog_sub not in ch._page_oldest
+    assert CHANNEL not in ch._backlog_until
+    before = len(captured)
+    for created_at in (1700000300, 1700000200):
+        await ch.handle_relay_frame(json.dumps(["EVENT", backlog_sub, _event(created_at=created_at)]))
+    for sub_id in (backlog_sub, live_sub):
+        await ch.handle_relay_frame(json.dumps(["EOSE", sub_id]))
+    assert len(captured) == before
+    assert len(_reqs_for(transport, backlog_sub)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("created_at", [1700000400, 1700000450])
+async def test_backlog_without_timestamp_progress_stops_and_warns(monkeypatch, caplog, created_at):
+    ch, transport, _ = await _open_backlog_walk(monkeypatch)
+    backlog_sub = ch._backlog_sub_id(CHANNEL)
+    caplog.set_level(logging.WARNING, logger="app.channels.buzz")
+    # Equal timestamps saturate the inclusive boundary; newer timestamps violate
+    # the requested window. Neither response can advance a descending walk.
+    for i in range(2):
+        event = _event(created_at=created_at, content=f"@DeerFlow tied {i}")
+        await ch.handle_relay_frame(json.dumps(["EVENT", backlog_sub, event]))
+    await ch.handle_relay_frame(json.dumps(["EOSE", backlog_sub]))
+    assert len(_reqs_for(transport, backlog_sub)) == 1
+    assert backlog_sub in _closed_subs(transport)
+    assert CHANNEL in ch._chat_subscriptions
+    assert CHANNEL not in ch._backlog_pages and CHANNEL not in ch._backlog_until
+    assert "no timestamp progress" in caplog.text
+    assert "1700000400" in caplog.text
+    # Late EOSE/events must not restart a finished walk.
+    await ch.handle_relay_frame(json.dumps(["EVENT", backlog_sub, _event(created_at=1700000300)]))
+    await ch.handle_relay_frame(json.dumps(["EOSE", backlog_sub]))
+    assert len(_reqs_for(transport, backlog_sub)) == 1

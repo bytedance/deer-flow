@@ -25,11 +25,13 @@ import threading
 from typing import TYPE_CHECKING, TypeVar
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
+from deerflow.sandbox.download import DEFAULT_DOWNLOAD_LIMIT as _MAX_DOWNLOAD_SIZE
+from deerflow.sandbox.download import download_limit
 from deerflow.sandbox.read_file_contract import split_file_lines
 from deerflow.sandbox.remote_list_dir import parse_remote_list_dir_output, remote_list_dir_command
 from deerflow.sandbox.remote_search import parse_remote_search_output, remote_search_command
 from deerflow.sandbox.sandbox import Sandbox, _validate_extra_env
-from deerflow.sandbox.search import GrepMatch, path_matches, should_ignore_path_under_root, truncate_line
+from deerflow.sandbox.search import GrepMatch, is_user_data_path, path_matches, should_ignore_path_under_root, truncate_line
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -40,11 +42,14 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-_MAX_DOWNLOAD_SIZE = 100 * 1024 * 1024  # 100 MB
 # One base64 chunk stays well under Linux MAX_ARG_STRLEN (128 KiB per argv entry),
 # and 60000 is a multiple of 4 so each chunk is a self-contained base64 unit whose
 # decoded bytes concatenate losslessly.
 _B64_CHUNK = 60000
+
+# base64 output is wrapped, so strip its whitespace in one translate pass. A
+# split()/join() pair would allocate one Python string per line of a large log.
+_B64_WHITESPACE = str.maketrans("", "", " \t\r\n")
 
 
 class BoxliteBox(Sandbox):
@@ -63,6 +68,10 @@ class BoxliteBox(Sandbox):
     #: Every call is a fresh ``sh -lc`` exec in the box — no shell state
     #: survives into the next command.
     persistent_shell_sessions = False
+    artifact_root = "/mnt/user-data"
+    #: ``read_file`` raises on a failed read, so every string it returns is
+    #: file content, even when that content starts with ``"Error:"``.
+    marks_read_failures = True
 
     TERMINAL_ERROR_MARKERS = (
         "vsock",
@@ -189,6 +198,8 @@ class BoxliteBox(Sandbox):
         command timeout inside the VM, and the event-loop bridge receives the
         same value so ``run_coroutine_threadsafe(...).result(timeout)`` cannot
         block the caller forever if the SDK future itself never resolves.
+        The bridge deadline produces exit code 124. SDK wait failures returned
+        as ``ExecResult(exit_code=-1)`` retain -1 if they reach us first.
         """
         _validate_extra_env(env)  # POSIX env-var key rule; raises ValueError on a bad key
         if self.is_closed:
@@ -196,6 +207,12 @@ class BoxliteBox(Sandbox):
         merged_env = {**self._default_env, **(env or {})} or None
         try:
             result = self._exec("sh", "-lc", command, env=merged_env, timeout=timeout)
+        except TimeoutError:
+            # The loop bridge raises builtin TimeoutError on its deadline.
+            # SimpleBox.exec converts SDK wait failures to exit_code=-1;
+            # those returned results use the nonzero-exit branch below.
+            # Match Local/AIO/Tenki's marker for the bridge timeout outcome.
+            return "Error: command timed out\nExit Code: 124"
         except Exception as e:
             logger.error("Failed to execute command in BoxLite box %s: %s", self.id, e)
             return f"Error: {e}"
@@ -221,14 +238,7 @@ class BoxliteBox(Sandbox):
         end_line: int | None = None,
     ) -> str:
         resolved = self._resolve_path(path)
-        try:
-            r = self._exec("cat", "--", resolved)
-        except Exception as e:
-            logger.error("read_file %s failed: %s", resolved, e)
-            return f"Error: {e}"
-        if r.exit_code not in (0, None):
-            return f"Error: {(r.stderr or '').strip() or 'cannot read file'}"
-        content = r.stdout or ""
+        content = self._read_text(resolved)
         if start_line is None and end_line is None:
             return content
         lines = split_file_lines(content)
@@ -237,6 +247,69 @@ class BoxliteBox(Sandbox):
         start = max(start_line or 1, 1)
         end = max(end_line, 0) if end_line is not None else len(lines)
         return "\n".join(lines[start - 1 : end])
+
+    def _read_text(self, resolved: str) -> str:
+        try:
+            # Base64 keeps the bytes intact: SimpleBox.exec decodes stdout with
+            # errors="replace", so a plain cat would already carry U+FFFD here.
+            result = self._exec("base64", "--", resolved)
+        except Exception:
+            # A missing command can surface as "not found", an execvp ENOENT,
+            # or an errno tuple. Do not classify from the message: cat is safe
+            # for valid UTF-8, and its failure classifies the file below.
+            return self._read_text_via_cat(resolved)
+
+        if result.exit_code not in (0, None):
+            return self._read_text_via_cat(resolved)
+
+        try:
+            data = base64.b64decode((result.stdout or "").translate(_B64_WHITESPACE), validate=True)
+        except Exception as exc:
+            raise OSError(errno.EIO, f"cannot decode base64 read of '{resolved}'") from exc
+        # Strict decode: a UnicodeDecodeError must reach the tool layer and the
+        # read-before-write gate instead of becoming a lossy "Error: ..." string.
+        return data.decode("utf-8")
+
+    def _read_text_via_cat(self, resolved: str) -> str:
+        """Read when the image has no base64 command."""
+        try:
+            result = self._exec("cat", "--", resolved)
+        except Exception as exc:
+            raise self._read_failure(resolved, str(exc)) from exc
+        if result.exit_code not in (0, None):
+            raise self._read_failure(resolved, (result.stderr or "").strip())
+        text = result.stdout or ""
+        if "\N{REPLACEMENT CHARACTER}" in text:
+            # SimpleBox.exec already decoded stdout with errors="replace", so a
+            # replacement character means the original bytes were not UTF-8.
+            # shortcut: a valid UTF-8 file literally containing U+FFFD is also
+            # rejected; upgrade when the image guarantees a byte-faithful tool.
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "file is not valid UTF-8; base64 is unavailable in this image")
+        return text
+
+    def _read_failure(self, resolved: str, detail: str) -> Exception:
+        """Classify a failed read so the write gate can allow creation but not overwrite."""
+        text = (detail or "").strip()
+        # A filename can contain a diagnostic phrase, e.g. "Permission denied.log":
+        # drop the echoed path before matching so a missing file still probes.
+        diagnostic = text.replace(resolved, "") if resolved else text
+        lowered = diagnostic.lower()
+        if "permission denied" in lowered:
+            return PermissionError(errno.EACCES, text or "permission denied", resolved)
+        if "is a directory" in lowered:
+            return IsADirectoryError(errno.EISDIR, text or "is a directory", resolved)
+        # "No such file or directory" can describe the command (execvp) rather
+        # than the file, so probe before allowing the gate to create it.
+        if self._path_missing(resolved):
+            return FileNotFoundError(resolved)
+        return OSError(errno.EIO, text or f"cannot read '{resolved}'", resolved)
+
+    def _path_missing(self, resolved: str) -> bool:
+        try:
+            probe = self._sh(f"test -e {shlex.quote(resolved)}")
+        except Exception:
+            return False
+        return probe.exit_code == 1
 
     def write_file(self, path: str, content: str, append: bool = False) -> None:
         self._write_bytes(self._resolve_path(path), content.encode("utf-8"), append=append)
@@ -267,36 +340,37 @@ class BoxliteBox(Sandbox):
                 raise OSError(f"write '{resolved}' failed: {(r.stderr or '').strip()}")
             first = False
 
-    def download_file(self, path: str) -> bytes:
+    def download_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
+        limit = download_limit(max_bytes, _MAX_DOWNLOAD_SIZE)
         normalized = self._guard_traversal(path)
         stripped = normalized.lstrip("/")
         allowed = VIRTUAL_PATH_PREFIX.lstrip("/")
         if stripped != allowed and not stripped.startswith(f"{allowed}/"):
             raise PermissionError(f"Access denied: path must be under '{VIRTUAL_PATH_PREFIX}': '{path}'")
 
-        # Enforce the size cap before buffering the whole payload.
-        size_r = self._sh(f"wc -c < {shlex.quote(normalized)}")
-        if size_r.exit_code not in (0, None):
-            raise OSError(f"cannot read '{path}' from box: {(size_r.stderr or '').strip() or 'not found'}")
-        try:
-            size = int((size_r.stdout or "0").strip() or "0")
-        except ValueError:
-            size = 0
-        if size > _MAX_DOWNLOAD_SIZE:
-            raise OSError(errno.EFBIG, f"File exceeds maximum download size of {_MAX_DOWNLOAD_SIZE} bytes", path)
-
-        r = self._sh(f"base64 {shlex.quote(normalized)}")
+        # Limit the remote read itself, including a one-byte overflow probe.
+        # sh lacks pipefail: encode head's status with the payload so base64
+        # success cannot hide a missing file or a partial read failure.
+        script = f"{{ head -c {limit + 1} {shlex.quote(normalized)}; printf '\\n__DF_READ_STATUS__:%s\\n' \"$?\"; }} | base64"
+        r = self._sh(script)
         if r.exit_code not in (0, None):
             raise OSError(f"cannot read '{path}' from box: {(r.stderr or '').strip()}")
         try:
-            return base64.b64decode("".join((r.stdout or "").split()))
+            decoded = base64.b64decode("".join((r.stdout or "").split()), validate=True)
         except Exception as e:
             raise OSError(f"failed to decode '{path}' from box: {e}") from e
+        data, marker, status = decoded.rpartition(b"\n__DF_READ_STATUS__:")
+        if not marker or status != b"0\n":
+            raise OSError(f"cannot read '{path}' from box: {(r.stderr or '').strip() or 'incomplete read'}")
+        if len(data) > limit:
+            raise OSError(errno.EFBIG, f"File exceeds maximum download size of {limit} bytes", path)
+        return data
 
     def list_dir(self, path: str, max_depth: int = 2) -> list[str]:
         resolved = self._resolve_path(path)
-        r = self._sh(remote_list_dir_command(resolved, max_depth))
-        return parse_remote_list_dir_output(r.stdout, resolved, pipeline_exit_code=r.exit_code)
+        user_data = is_user_data_path(resolved)
+        r = self._sh(remote_list_dir_command(resolved, max_depth, user_data=user_data))
+        return parse_remote_list_dir_output(r.stdout, resolved, pipeline_exit_code=r.exit_code, user_data=user_data)
 
     def glob(
         self,
@@ -319,11 +393,13 @@ class BoxliteBox(Sandbox):
         matches: list[str] = []
         root = resolved.rstrip("/") or "/"
         root_prefix = root if root == "/" else f"{root}/"
-        for entry in output.text.splitlines():
+        user_data = is_user_data_path(root)
+        # Records are LF-delimited; other splitlines() boundaries can be path characters.
+        for entry in output.text.split("\n"):
             # Do NOT strip: trailing whitespace can be part of the filename.
             if not entry or (entry != root and not entry.startswith(root_prefix)):
                 continue
-            if should_ignore_path_under_root(entry, root):
+            if should_ignore_path_under_root(entry, root, glob=pattern, user_data=user_data):
                 continue
             rel_path = entry[len(root) :].lstrip("/")
             if not rel_path:
@@ -371,9 +447,11 @@ class BoxliteBox(Sandbox):
 
         root = resolved.rstrip("/") or "/"
         root_prefix = root if root == "/" else f"{root}/"
+        user_data = is_user_data_path(root)
         matches: list[GrepMatch] = []
         truncated = output.truncated
-        for raw in output.text.splitlines():
+        # Keep non-LF separators inside filenames and matched text intact.
+        for raw in output.text.split("\n"):
             try:
                 file_path, line_no_str, line_text = raw.split(":", 2)
             except ValueError:
@@ -382,7 +460,7 @@ class BoxliteBox(Sandbox):
                 line_number = int(line_no_str)
             except ValueError:
                 continue
-            if should_ignore_path_under_root(file_path, root):
+            if should_ignore_path_under_root(file_path, root, glob=glob, user_data=user_data):
                 continue
             if glob is not None:
                 # Match the caller's real directory scope: a pattern like

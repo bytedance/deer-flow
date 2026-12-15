@@ -5,10 +5,20 @@ the originating conversation or current occurrence. Neither persisted messages
 nor tool arguments can supply that authority.
 """
 
+from dataclasses import dataclass
 from typing import Any, Final, Literal, Protocol
 
 SCHEDULER_CAPABILITY_CONTEXT_KEY: Final[str] = "__scheduler_capability"
 SchedulerCapabilityMode = Literal["interactive", "scheduled"]
+
+
+@dataclass(frozen=True)
+class ScheduledLaunchClaim:
+    """The occurrence and lease generation granted to one scheduler launch."""
+
+    occurrence_id: str
+    lease_owner: str
+    attempt_count: int
 
 
 class SchedulerRunCapability(Protocol):

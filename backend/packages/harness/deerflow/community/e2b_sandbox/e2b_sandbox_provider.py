@@ -45,6 +45,7 @@ import os
 import posixpath
 import shlex
 import signal
+import stat
 import threading
 import time
 import uuid
@@ -67,7 +68,7 @@ from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError
 from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.sandbox import Sandbox
-from deerflow.sandbox.sandbox_provider import SandboxProvider
+from deerflow.sandbox.sandbox_provider import SandboxProvider, host_owns_sandbox_shutdown
 
 from ..aio_sandbox.ownership import (
     OwnershipBackendError,
@@ -122,6 +123,18 @@ _MOUNT_PASS_DEADLINE_SECONDS = 120
 
 class _E2BMaintenanceShutdownTimeout(RuntimeError):
     """A bounded maintenance-worker join did not prove worker termination."""
+
+
+class _ThreadResourceRestoreError(RuntimeError):
+    """A fresh VM cannot be used until persisted thread files are restored."""
+
+
+class _ThreadResourceRestoreLimitError(_ThreadResourceRestoreError):
+    """Persisted data exceeds a capacity cap; unchanged retries cannot succeed."""
+
+
+class _MountTreeLimitExceeded(ValueError):
+    """A source tree exceeds a per-file or per-tree capacity cap."""
 
 
 # Recursive skill projection replacement must never target an operating-system
@@ -196,6 +209,10 @@ def _validate_skills_reset_root(container_path: str, *, home_dir: str) -> str:
 
 class _MountPassLimitExceeded(Exception):
     """Stop the current mount upload pass at its aggregate resource limit."""
+
+
+class _MountPassCapacityExceeded(_MountPassLimitExceeded):
+    """A mount upload pass exceeds its file or byte cap, rather than its deadline."""
 
 
 @dataclass(frozen=True)
@@ -322,6 +339,10 @@ class E2BSandboxProvider(SandboxProvider):
         # IDs currently reconnecting or stopping. This grants one retry owner
         # to each tombstone and prevents a second call from freeing its slot.
         self._evictions_in_progress: set[str] = set()
+        # Last eviction attempt per id, so one unkillable tombstone cannot keep
+        # taking the turn while other warm entries stay unexamined.
+        self._eviction_attempts: dict[str, int] = {}
+        self._eviction_attempt_seq = 0
         # Remote IDs that are between tracked lifecycle states. Shutdown uses
         # this set to retain cleanup visibility during remote calls.
         self._remote_ops_in_progress: set[str] = set()
@@ -346,11 +367,7 @@ class E2BSandboxProvider(SandboxProvider):
         self._owner_id = generate_owner_id()
 
         self._config = self._load_config()
-        acquire_workers = max(4, min(32, self._capacity_limit() + 1))
-        self._acquire_executor = ThreadPoolExecutor(
-            max_workers=acquire_workers,
-            thread_name_prefix="e2b-sandbox-acquire",
-        )
+        self._start_executors()
         self._ownership_config = resolve_ownership_config(
             self._config.get("ownership"),
             stream_bridge=self._config.get("stream_bridge"),
@@ -359,16 +376,38 @@ class E2BSandboxProvider(SandboxProvider):
             self._ownership_config,
             owner_id=self._owner_id,
         )
-        self._deployment_capacity = make_e2b_capacity_store(
-            self._ownership_config,
-            hard_limit=self._capacity_limit(),
-        )
+        try:
+            self._deployment_capacity = make_e2b_capacity_store(
+                self._ownership_config,
+                hard_limit=self._capacity_limit(),
+            )
+        except Exception:
+            # Cluster discovery can fail after the lease client has already connected.
+            self._ownership.close()
+            raise
         if not self._ownership.supports_cross_process:
             logger.warning("E2B sandbox ownership is process-local. Multi-worker gateways must configure sandbox.ownership.type: redis for safe reconciliation.")
 
         atexit.register(self._shutdown_at_exit)
-        self._register_signal_handlers()
+        self._register_or_defer_signal_handlers()
         self._start_maintenance_threads()
+
+    def _start_executors(self) -> None:
+        """Create the pools that run blocking acquires off the event loop.
+
+        A cold caller parked in the capacity wait keeps its worker until a slot
+        frees, so reuse gets its own pool: a thread that already owns a live VM
+        must never queue behind callers waiting for capacity.
+        """
+        acquire_workers = max(4, min(32, self._capacity_limit() + 1))
+        self._acquire_executor = ThreadPoolExecutor(
+            max_workers=acquire_workers,
+            thread_name_prefix="e2b-sandbox-acquire",
+        )
+        self._reuse_executor = ThreadPoolExecutor(
+            max_workers=max(2, min(8, acquire_workers)),
+            thread_name_prefix="e2b-sandbox-reuse",
+        )
 
     def _load_config(self) -> dict[str, Any]:
         """Read e2b options off ``SandboxConfig`` (``extra="allow"``)."""
@@ -431,7 +470,9 @@ class E2BSandboxProvider(SandboxProvider):
             "acquire_timeout": acquire_timeout,
             "burst_limit": burst_limit,
             "mounts": _opt("mounts") or [],
-            "environment": self._resolve_env_vars(_opt("environment") or {}),
+            # $VARS in config.yaml are already resolved by AppConfig.resolve_env_variables;
+            # resolving again would rewrite a secret that itself starts with $.
+            "environment": dict(_opt("environment") or {}),
             "ownership": _opt("ownership"),
             "stream_bridge": getattr(app_config, "stream_bridge", None),
             "reconciliation_interval_seconds": max(
@@ -460,16 +501,6 @@ class E2BSandboxProvider(SandboxProvider):
             ),
             "mount_upload_deadline_seconds": self._resolve_mount_upload_deadline(_opt),
         }
-
-    @staticmethod
-    def _resolve_env_vars(env_config: dict[str, str]) -> dict[str, str]:
-        resolved: dict[str, str] = {}
-        for key, value in env_config.items():
-            if isinstance(value, str) and value.startswith("$"):
-                resolved[key] = os.environ.get(value[1:], "")
-            else:
-                resolved[key] = "" if value is None else str(value)
-        return resolved
 
     @staticmethod
     def _resolve_mount_upload_deadline(_opt: Callable[[str, Any], Any]) -> int:
@@ -575,7 +606,10 @@ class E2BSandboxProvider(SandboxProvider):
                 signal.signal(signum, signal.SIG_DFL)
                 signal.raise_signal(signum)
 
-        for sig_name in ("SIGTERM", "SIGINT", "SIGHUP"):
+        # A host that owns shutdown (the Gateway lifespan) drains runs before
+        # tearing sandboxes down; SIGHUP keeps the fallback uvicorn lacks.
+        sig_names = ("SIGHUP",) if host_owns_sandbox_shutdown() else ("SIGTERM", "SIGINT", "SIGHUP")
+        for sig_name in sig_names:
             sig = getattr(signal, sig_name, None)
             if sig is None:
                 continue
@@ -612,6 +646,11 @@ class E2BSandboxProvider(SandboxProvider):
     async def acquire_async(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
         effective_user_id = self._effective_acquire_user_id(user_id)
         loop = asyncio.get_running_loop()
+        if thread_id:
+            reuse = partial(self._reuse_existing_sandbox, thread_id, user_id=effective_user_id)
+            reused = await loop.run_in_executor(self._reuse_executor, reuse)
+            if reused is not None:
+                return reused
         acquire = partial(self.acquire, thread_id, user_id=effective_user_id)
         return await loop.run_in_executor(self._acquire_executor, acquire)
 
@@ -620,20 +659,37 @@ class E2BSandboxProvider(SandboxProvider):
         # Recheck admission after the wait and before any cache/reclaim path.
         self._raise_if_shutting_down()
         if thread_id:
-            cached = self._reuse_in_process_sandbox(thread_id, user_id=user_id)
-            if cached is not None:
-                return cached
+            reused = self._reuse_locked(thread_id, user_id=user_id)
+            if reused is not None:
+                return reused
 
-        if thread_id:
-            reclaimed = self._reclaim_warm_pool_sandbox(thread_id, user_id=user_id)
-            if reclaimed is not None:
-                return reclaimed
-
-        if thread_id:
             discovered = self._discover_remote_sandbox(thread_id, user_id=user_id)
             if discovered is not None:
                 return discovered
         return self._create_sandbox(thread_id, user_id=user_id)
+
+    def _reuse_locked(self, thread_id: str, *, user_id: str) -> str | None:
+        """Reuse a live or warm VM; the caller holds the thread's serializer."""
+        cached = self._reuse_in_process_sandbox(thread_id, user_id=user_id)
+        if cached is not None:
+            return cached
+        return self._reclaim_warm_pool_sandbox(thread_id, user_id=user_id)
+
+    def _reuse_existing_sandbox(self, thread_id: str, *, user_id: str) -> str | None:
+        """Serve this thread from a live or warm VM, or report that it has none.
+
+        Runs on the reuse pool, so it never waits for a cold caller's capacity
+        slot.  The probe does not wait for the thread's serializer either: a
+        cold acquire for the same key holds it through its capacity wait, and
+        queueing reuse callers behind that wait would fill the reuse pool and
+        starve unrelated threads.  A busy key therefore reports no reuse, and
+        its caller joins the normal acquire queue.
+        """
+        with self._acquire_serializer.try_hold(self._thread_key(thread_id, user_id)) as held:
+            if not held:
+                return None
+            self._raise_if_shutting_down()
+            return self._reuse_locked(thread_id, user_id=user_id)
 
     def _reuse_in_process_sandbox(self, thread_id: str, *, user_id: str) -> str | None:
         key = self._thread_key(thread_id, user_id)
@@ -662,6 +718,9 @@ class E2BSandboxProvider(SandboxProvider):
                 self._sandboxes.pop(sid, None)
                 self._thread_sandboxes.pop(key, None)
             self._forget_mount_result(sid)
+            # The lease renewer would otherwise keep re-claiming this lease
+            # until shutdown: no later path sees the ID again.
+            self._release_ownership(sid)
             try:
                 sandbox.close()
             except Exception:
@@ -736,6 +795,8 @@ class E2BSandboxProvider(SandboxProvider):
                 target_id,
             )
             self._forget_mount_result(target_id)
+            # The warm entry's lease would outlive it; see the in-process reuse path.
+            self._release_ownership(target_id)
             self._complete_transition_remote_op(target_id, remote_destroyed=True)
             return None
 
@@ -1362,6 +1423,10 @@ class E2BSandboxProvider(SandboxProvider):
         mount_result: MountUploadResult | None = None
         try:
             mount_result = self._apply_mounts(client, user_id=user_id, thread_id=thread_id)
+        except _ThreadResourceRestoreError:
+            remote_destroyed = self._discard_unusable_sandbox(client, sandbox_id)
+            self._complete_reserved_remote_op(sandbox_id, remote_destroyed=remote_destroyed)
+            raise
         except Exception as e:
             logger.warning("Failed to apply some mounts to e2b sandbox %s: %s", sandbox_id, e)
 
@@ -1649,9 +1714,9 @@ class E2BSandboxProvider(SandboxProvider):
         idle_timeout = float(self._config["idle_timeout"])
         if idle_timeout <= 0:
             return
-        now_wall = time.time()
+        now_monotonic = time.monotonic()
         with self._lock:
-            expired = [(sandbox_id, entry) for sandbox_id, entry in self._warm_pool.items() if now_wall - entry[1] >= idle_timeout]
+            expired = [(sandbox_id, entry) for sandbox_id, entry in self._warm_pool.items() if now_monotonic - entry[1] >= idle_timeout]
         for sandbox_id, entry in expired:
             with self._sandbox_lifecycle(sandbox_id):
                 with self._lock:
@@ -2028,21 +2093,23 @@ class E2BSandboxProvider(SandboxProvider):
             self._bootstrap_sandbox_paths(client)
         except Exception as e:
             logger.exception("Failed to bootstrap e2b sandbox %s. Discarding the unusable sandbox.", sandbox_id)
-            remote_destroyed = False
-            if self._claim_ownership(sandbox_id, for_destroy=True):
-                kill_error = self._kill_client(client)
-                remote_destroyed = kill_error is None
-                if kill_error:
-                    logger.warning("Failed to kill e2b sandbox %s after bootstrap failure: %s", sandbox_id, kill_error)
-                self._release_ownership(sandbox_id)
-            else:
-                logger.info(
-                    "Not killing E2B sandbox %s after bootstrap failure because a peer owns it",
-                    sandbox_id,
-                )
-            self._safe_close_client(client)
+            remote_destroyed = self._discard_unusable_sandbox(client, sandbox_id)
             return e, remote_destroyed
         return None, True
+
+    def _discard_unusable_sandbox(self, client: E2BClientSandbox, sandbox_id: str) -> bool:
+        """Clean up failed initialization using the existing ownership fence."""
+        remote_destroyed = False
+        if self._claim_ownership(sandbox_id, for_destroy=True):
+            kill_error = self._kill_client(client)
+            remote_destroyed = kill_error is None
+            if kill_error:
+                logger.warning("Failed to kill e2b sandbox %s after initialization failure: %s", sandbox_id, kill_error)
+            self._release_ownership(sandbox_id)
+        else:
+            logger.info("Not killing E2B sandbox %s after initialization failure because a peer owns it", sandbox_id)
+        self._safe_close_client(client)
+        return remote_destroyed
 
     def _bootstrap_sandbox_paths(self, client: E2BClientSandbox) -> None:
         """Materialise DeerFlow's virtual path layout inside the e2b VM.
@@ -2154,6 +2221,47 @@ class E2BSandboxProvider(SandboxProvider):
             logger.warning("Could not ensure skills projection for user %s: %s", user_id, exc, exc_info=True)
             return []
 
+    def _restore_thread_resources(self, client: E2BClientSandbox, *, thread_id: str, user_id: str, budget: _MountUploadBudget) -> None:
+        """Hydrate only fresh VMs from Gateway-visible, owner-scoped paths."""
+        from deerflow.config.paths import get_paths
+
+        paths = get_paths()
+        home_dir = self._config["home_dir"].rstrip("/") or DEFAULT_E2B_HOME_DIR
+        sources = [
+            (paths.sandbox_work_dir(thread_id, user_id=user_id), "workspace", False),
+            (paths.sandbox_uploads_dir(thread_id, user_id=user_id), "uploads", False),
+            (paths.sandbox_outputs_dir(thread_id, user_id=user_id), "outputs", False),
+            (paths.acp_workspace_dir(thread_id, user_id=user_id), "acp-workspace", True),
+        ]
+        for source, subdir, read_only in sources:
+            try:
+                budget.check_deadline()
+                # Reject linked roots/ancestors: a thread resource must never read
+                # another owner's directory or arbitrary Gateway files.
+                for part in (source, *source.parents):
+                    if part == paths.base_dir:
+                        break
+                    if part.is_symlink():
+                        raise ValueError("Thread resource directory must not be a symlink")
+                try:
+                    mode = source.stat().st_mode
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISDIR(mode):
+                    raise ValueError("Thread resource path must be a directory")
+                self._upload_tree(client, source, f"{home_dir}/{subdir}", read_only, budget=budget, thread_resource=True)
+            except (_MountTreeLimitExceeded, _MountPassCapacityExceeded) as exc:
+                raise _ThreadResourceRestoreLimitError(
+                    f"Failed to restore persisted thread resources: tree={subdir}; {exc}. "
+                    "Operator action required: archive or remove unneeded files from the persisted thread directories "
+                    "to fit the stated limit before retrying. Retrying unchanged data will fail again."
+                ) from exc
+            except Exception as exc:
+                # Exception text can contain host paths or SDK details. Keep those
+                # in the operator log, while exposing the tree and cause category.
+                reason = str(exc) if isinstance(exc, _MountPassLimitExceeded) else type(exc).__name__
+                raise _ThreadResourceRestoreError(f"Failed to restore persisted thread resources: tree={subdir}; {reason}. See Gateway logs for the underlying cause.") from exc
+
     def _apply_mounts(
         self,
         client: E2BClientSandbox,
@@ -2182,6 +2290,22 @@ class E2BSandboxProvider(SandboxProvider):
             )
 
         effective_user_id = user_id or get_effective_user_id()
+        # Required files go first and share the creation upload budget with
+        # optional skills/mounts. Never hand out a partially restored VM.
+        if thread_id is not None:
+            try:
+                self._restore_thread_resources(client, thread_id=thread_id, user_id=effective_user_id, budget=budget)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to restore persisted thread resources for user=%s thread=%s: %s",
+                    effective_user_id,
+                    thread_id,
+                    exc,
+                    exc_info=True,
+                )
+                if isinstance(exc, _ThreadResourceRestoreError):
+                    raise
+                raise _ThreadResourceRestoreError(f"Failed to restore persisted thread resources to e2b sandbox: {type(exc).__name__}. See Gateway logs for the underlying cause.") from exc
         projection_mounts = self._skill_projection_mounts(effective_user_id, thread_id) if thread_id is not None else self._skill_projection_mounts(effective_user_id)
         configured_mounts = self._config.get("mounts") or []
         skills_root = self._config["skills_container_path"]
@@ -2634,6 +2758,7 @@ class E2BSandboxProvider(SandboxProvider):
         read_only: bool,
         *,
         budget: _MountUploadBudget | None = None,
+        thread_resource: bool = False,
     ) -> None:
         """Recursively upload ``src`` into ``dest_dir`` inside the sandbox."""
         started_at = time.monotonic()
@@ -2646,17 +2771,37 @@ class E2BSandboxProvider(SandboxProvider):
             if budget is not None:
                 budget.check_deadline()
             file_size = path.stat().st_size
+            display_path = path.relative_to(src) if thread_resource else path
+            display_source = "thread resource tree" if thread_resource else str(src)
             if file_size > _MAX_MOUNT_FILE_SIZE:
-                raise ValueError(f"Mount file {path} is {file_size} bytes and exceeds the {_MAX_MOUNT_FILE_SIZE}-byte file limit")
+                raise _MountTreeLimitExceeded(f"Mount file {display_path} is {file_size} bytes and exceeds the {_MAX_MOUNT_FILE_SIZE}-byte file limit")
             if len(files) >= _MAX_MOUNT_FILES:
-                raise ValueError(f"Mount {src} contains more than {_MAX_MOUNT_FILES} files and exceeds the {_MAX_MOUNT_FILES}-file limit")
+                raise _MountTreeLimitExceeded(f"Mount {display_source} contains more than {_MAX_MOUNT_FILES} files and exceeds the {_MAX_MOUNT_FILES}-file limit")
             total_size += file_size
             if total_size > _MAX_MOUNT_TOTAL_SIZE:
-                raise ValueError(f"Mount {src} is at least {total_size} bytes and exceeds the {_MAX_MOUNT_TOTAL_SIZE}-byte total limit")
+                raise _MountTreeLimitExceeded(f"Mount {display_source} is at least {total_size} bytes and exceeds the {_MAX_MOUNT_TOTAL_SIZE}-byte total limit")
             files.append((path, target, file_size))
 
         if source_is_file:
             add_file(src, f"{dest_dir}/{src.name}")
+        elif thread_resource:
+            from deerflow.uploads.manager import is_upload_staging_file
+
+            def scan_error(error: OSError) -> None:
+                raise error
+
+            for directory, dirnames, filenames in os.walk(src, followlinks=False, onerror=scan_error):
+                if budget is not None:
+                    budget.check_deadline()
+                parent = Path(directory)
+                dirnames[:] = [name for name in dirnames if not (parent / name).is_symlink()]
+                for name in filenames:
+                    path = parent / name
+                    if is_upload_staging_file(name) or name.endswith(".e2bsync.tmp"):
+                        continue
+                    if not stat.S_ISREG(path.lstat().st_mode):
+                        continue
+                    add_file(path, f"{dest_dir}/{path.relative_to(src).as_posix()}")
         else:
             for path in src.rglob("*"):
                 if budget is not None:
@@ -2671,9 +2816,9 @@ class E2BSandboxProvider(SandboxProvider):
                 if budget is not None:
                     budget.check_deadline()
                 if budget is not None and budget.attempted_files >= _MAX_MOUNT_PASS_FILES:
-                    raise _MountPassLimitExceeded(f"file count cap {_MAX_MOUNT_PASS_FILES}")
+                    raise _MountPassCapacityExceeded(f"mount upload pass file count cap {_MAX_MOUNT_PASS_FILES}")
                 if budget is not None and budget.attempted_bytes + expected_size > _MAX_MOUNT_PASS_TOTAL_BYTES:
-                    raise _MountPassLimitExceeded(f"total byte budget {_MAX_MOUNT_PASS_TOTAL_BYTES}")
+                    raise _MountPassCapacityExceeded(f"mount upload pass total byte budget {_MAX_MOUNT_PASS_TOTAL_BYTES}")
                 try:
                     make_dir = getattr(client.files, "make_dir", None)
                     if callable(make_dir):
@@ -2682,7 +2827,16 @@ class E2BSandboxProvider(SandboxProvider):
                             make_dir(parent)
                 except Exception:
                     pass
-                with path.open("rb") as fh:
+                if thread_resource:
+                    if path.is_symlink() or not path.resolve().is_relative_to(src.resolve()):
+                        raise ValueError("Thread resource changed to a symlink during upload")
+                    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+                    stream = os.fdopen(fd, "rb")
+                else:
+                    stream = path.open("rb")
+                with stream as fh:
+                    if thread_resource and not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                        raise ValueError("Thread resource is no longer a regular file")
                     actual_size = os.fstat(fh.fileno()).st_size
                     if actual_size != expected_size:
                         raise ValueError(f"Mount file {path} changed during upload preflight")
@@ -2712,24 +2866,46 @@ class E2BSandboxProvider(SandboxProvider):
             elapsed_ms,
         )
 
+    def _eviction_turn_locked(self, sandbox_id: str) -> int:
+        """Return an entry's place in the eviction rotation, joining new entries last.
+
+        A warm entry that was never attempted must not outrank a tombstone that
+        still waits for its retry: under create/release churn a steady supply of
+        fresh entries would otherwise keep the pending tombstone from ever being
+        examined, and its transitioning slot stays charged.
+        """
+        seq = self._eviction_attempts.get(sandbox_id)
+        if seq is None:
+            seq = self._eviction_attempt_seq
+            self._eviction_attempts[sandbox_id] = seq
+            self._eviction_attempt_seq += 1
+        return seq
+
     def _evict_oldest_warm(self) -> str | None:
-        """Evict the oldest warm entry, holding a transitioning slot.
+        """Evict the warm entry that has waited longest for an attempt.
 
         The warm entry is popped and a transitioning slot is taken.  The slot
-        stays occupied until the control plane confirms the VM is gone.
+        stays occupied until the control plane confirms the VM is gone.  A
+        tombstone whose destruction is still unconfirmed keeps its slot, but it
+        does not keep taking the turn: the least recently attempted candidate
+        wins, so every other warm entry is examined before one is retried.
         """
         with self._lock:
-            retryable = self._eviction_tombstones - self._evictions_in_progress
-            if retryable:
-                evict_id = next(iter(retryable))
-                self._evictions_in_progress.add(evict_id)
-            elif self._warm_pool:
-                evict_id, (_, _) = self._warm_pool.popitem(last=False)
-                self._eviction_tombstones.add(evict_id)
-                self._evictions_in_progress.add(evict_id)
-                self._begin_transition_locked()
-            else:
+            live = set(self._warm_pool) | self._eviction_tombstones
+            if len(self._eviction_attempts) > len(live):
+                self._eviction_attempts = {sid: seq for sid, seq in self._eviction_attempts.items() if sid in live}
+            candidates = [(self._eviction_turn_locked(sid), rank, sid) for rank, sid in enumerate(self._warm_pool) if sid not in self._evictions_in_progress]
+            candidates.extend((self._eviction_turn_locked(sid), len(self._warm_pool), sid) for sid in self._eviction_tombstones - self._evictions_in_progress)
+            if not candidates:
                 return None
+            _, _, evict_id = min(candidates)
+            self._eviction_attempts[evict_id] = self._eviction_attempt_seq
+            self._eviction_attempt_seq += 1
+            if evict_id in self._warm_pool:
+                del self._warm_pool[evict_id]
+                self._eviction_tombstones.add(evict_id)
+                self._begin_transition_locked()
+            self._evictions_in_progress.add(evict_id)
 
         if not self._claim_ownership(evict_id, for_destroy=True):
             logger.info("Deferring warm-pool eviction for %s because a peer owns it", evict_id)
@@ -2892,7 +3068,7 @@ class E2BSandboxProvider(SandboxProvider):
             with self._lock:
                 should_kill = self._shutdown_called
                 if not should_kill:
-                    self._warm_pool[sandbox_id] = (seed or "", time.time())
+                    self._warm_pool[sandbox_id] = (seed or "", time.monotonic())
                     self._warm_pool.move_to_end(sandbox_id)
                     self._end_transition_locked()
                     transition_slot_held = False
@@ -3001,6 +3177,7 @@ class E2BSandboxProvider(SandboxProvider):
             self._warm_pool.clear()
             self._eviction_tombstones.clear()
             self._evictions_in_progress.clear()
+            self._eviction_attempts.clear()
             self._remote_ops_in_progress.clear()
             self._unowned_remote_ops_in_progress.clear()
             self._thread_sandboxes.clear()
@@ -3012,9 +3189,10 @@ class E2BSandboxProvider(SandboxProvider):
             self._transitioning_slots = 0
             self._capacity_cond.notify_all()
 
-        executor = getattr(self, "_acquire_executor", None)
-        if executor is not None:
-            executor.shutdown(wait=False, cancel_futures=True)
+        for name in ("_acquire_executor", "_reuse_executor"):
+            executor = getattr(self, name, None)
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
 
         logger.info(
             "Shutting down E2BSandboxProvider: %d active + %d warm sandboxes",

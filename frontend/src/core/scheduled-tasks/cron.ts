@@ -121,11 +121,41 @@ export function clampIntervalAmount(
   return Math.min(Math.max(min, Math.trunc(amount)), maxIntervalAmount(unit));
 }
 
-export function hasScheduleSpec(spec: {
-  cron?: unknown;
-  run_at?: unknown;
-  every_seconds?: unknown;
-}): boolean {
+export type ScheduleSpec = {
+  cron?: string;
+  run_at?: string;
+  every_seconds?: number;
+};
+
+/** Extract the field for the stored kind. An empty result needs a replacement. */
+export function storedScheduleSpec(
+  task: Pick<ScheduledTask, "schedule_type" | "schedule_spec">,
+): ScheduleSpec {
+  const spec = task.schedule_spec;
+  if (!spec || typeof spec !== "object") return {};
+  switch (task.schedule_type) {
+    case "cron":
+      return "cron" in spec && typeof spec.cron === "string"
+        ? { cron: spec.cron }
+        : {};
+    case "once":
+      return "run_at" in spec && typeof spec.run_at === "string"
+        ? { run_at: spec.run_at }
+        : {};
+    case "interval": {
+      const seconds = "every_seconds" in spec ? spec.every_seconds : undefined;
+      return typeof seconds === "number" &&
+        Number.isInteger(seconds) &&
+        seconds > 0
+        ? { every_seconds: seconds }
+        : {};
+    }
+    default:
+      return {};
+  }
+}
+
+export function hasScheduleSpec(spec: ScheduleSpec): boolean {
   if (typeof spec.cron === "string" && spec.cron.trim()) {
     return true;
   }
@@ -239,6 +269,12 @@ function isStar(field: string): boolean {
   return field === "*";
 }
 
+function cronNumber(field: string, min: number, max: number): number | null {
+  if (!/^\d+$/.test(field)) return null;
+  const value = Number(field);
+  return value >= min && value <= max ? value : null;
+}
+
 function isSimpleDowList(field: string): boolean {
   return field.split(",").every((tok) => /^[0-7]$/.test(tok));
 }
@@ -258,26 +294,23 @@ export function parseCron(cron: string): {
   const domF = fields[2]!;
   const monF = fields[3]!;
   const dowF = fields[4]!;
-  const numMinute = /^\d+$/.test(mF);
-  const numHour = /^\d+$/.test(hF);
-  const numDom = /^\d+$/.test(domF);
+  const minute = cronNumber(mF, 0, 59);
+  const hour = cronNumber(hF, 0, 23);
+  const dayOfMonth = cronNumber(domF, 1, 31);
   const stars = isStar(domF) && isStar(monF);
 
   // hourly: "M * * * *"
-  if (numMinute && isStar(hF) && stars && isStar(dowF)) {
-    return { preset: "hourly", parts: { minute: Number(mF) } };
+  if (minute !== null && isStar(hF) && stars && isStar(dowF)) {
+    return { preset: "hourly", parts: { minute } };
   }
   // daily: "M H * * *"
-  if (numMinute && numHour && stars && isStar(dowF)) {
-    return {
-      preset: "daily",
-      parts: { minute: Number(mF), hour: Number(hF) },
-    };
+  if (minute !== null && hour !== null && stars && isStar(dowF)) {
+    return { preset: "daily", parts: { minute, hour } };
   }
   // weekly: "M H * * DOW" (simple comma list of single digits only)
   if (
-    numMinute &&
-    numHour &&
+    minute !== null &&
+    hour !== null &&
     isStar(domF) &&
     isStar(monF) &&
     !isStar(dowF) &&
@@ -291,15 +324,21 @@ export function parseCron(cron: string): {
     if (ordered.length > 0) {
       return {
         preset: "weekly",
-        parts: { minute: Number(mF), hour: Number(hF), weekdays: ordered },
+        parts: { minute, hour, weekdays: ordered },
       };
     }
   }
   // monthly: "M H DOM * *"
-  if (numMinute && numHour && numDom && isStar(monF) && isStar(dowF)) {
+  if (
+    minute !== null &&
+    hour !== null &&
+    dayOfMonth !== null &&
+    isStar(monF) &&
+    isStar(dowF)
+  ) {
     return {
       preset: "monthly",
-      parts: { minute: Number(mF), hour: Number(hF), dayOfMonth: Number(domF) },
+      parts: { minute, hour, dayOfMonth },
     };
   }
   return { preset: "custom", parts: { raw: expr } };
@@ -395,13 +434,14 @@ function parseDisplayCron(cron: string): {
   }
   const fields = cron.split(/\s+/);
   const [m, h, dom, mon, dow] = fields;
+  if (fields.length !== 5 || !m || !h || !dow) {
+    return parsed;
+  }
+  const minute = cronNumber(m, 0, 59);
+  const hour = cronNumber(h, 0, 23);
   if (
-    fields.length !== 5 ||
-    !m ||
-    !h ||
-    !dow ||
-    !/^\d+$/.test(m) ||
-    !/^\d+$/.test(h) ||
+    minute === null ||
+    hour === null ||
     dom !== "*" ||
     mon !== "*" ||
     !/^[0-7](-[0-7])?(,[0-7](-[0-7])?)*$/.test(dow)
@@ -422,8 +462,8 @@ function parseDisplayCron(cron: string): {
   return {
     preset: "weekly",
     parts: {
-      minute: Number(m),
-      hour: Number(h),
+      minute,
+      hour,
       weekdays: orderedWeekdays([...days]),
     },
   };
@@ -461,7 +501,10 @@ export function describeTaskSchedule(
     ? "zh"
     : "en";
   const zh = lang === "zh";
-  const spec = task.schedule_spec;
+  const spec = storedScheduleSpec(task);
+  if (!hasScheduleSpec(spec)) {
+    return { text: zh ? "无效的执行计划" : "Invalid schedule", raw: null };
+  }
   const timezone = displayTimeZone(task);
 
   if (task.schedule_type === "interval") {
@@ -542,8 +585,9 @@ export function describeTaskSchedule(
 
 /**
  * Convert a datetime-local wall value (interpreted in `timezone`) to a UTC ISO
- * string. The backend's `datetime.fromisoformat` treats naive strings as UTC,
- * so we must submit an explicit offset. DST-safe via Intl.
+ * string. Match the scheduler's ZoneInfo(fold=0) reading: use the first
+ * occurrence of a repeated time and the pre-transition offset for a skipped
+ * time. Form validation rejects skipped times separately.
  */
 export function zonedLocalToUtcIso(
   localValue: string,
@@ -553,19 +597,20 @@ export function zonedLocalToUtcIso(
   const [y, mo, d] = (date ?? "").split("-").map(Number);
   const [h, mi] = (time ?? "00:00").split(":").map(Number);
   const refMs = Date.UTC(y ?? 1970, (mo ?? 1) - 1, d ?? 1, h ?? 0, mi ?? 0);
-  // The offset at the wall-time-as-UTC instant is stale when a DST transition
-  // sits between that instant and the real one (e.g. "03:30" the morning of
-  // spring-forward resolves with the pre-transition offset, firing an hour
-  // late and breaking the round-trip with `utcToZonedLocalInput`). Resolve
-  // once, then re-derive the offset at the candidate instant; one correction
-  // converges for real timezones.
-  let offsetMs = tzOffsetMs(timezone, new Date(refMs));
-  let utcMs = refMs - offsetMs;
-  const correctedOffsetMs = tzOffsetMs(timezone, new Date(utcMs));
-  if (correctedOffsetMs !== offsetMs) {
-    offsetMs = correctedOffsetMs;
-    utcMs = refMs - offsetMs;
-  }
+  // Look on both sides of a possible transition, including half-hour shifts
+  // and a skipped calendar day. Iterating one offset guess can oscillate in
+  // a gap or settle on the second occurrence of a repeated time.
+  const dayMs = 24 * 60 * 60 * 1000;
+  const before = tzOffsetMs(timezone, new Date(refMs - dayMs));
+  const after = tzOffsetMs(timezone, new Date(refMs + dayMs));
+  const candidates = [...new Set([refMs - before, refMs - after])].sort(
+    (a, b) => a - b,
+  );
+  const utcMs =
+    candidates.find(
+      (candidate) =>
+        candidate + tzOffsetMs(timezone, new Date(candidate)) === refMs,
+    ) ?? Math.max(...candidates);
   const utc = new Date(utcMs);
   return `${utc.getUTCFullYear()}-${pad2(utc.getUTCMonth() + 1)}-${pad2(
     utc.getUTCDate(),
@@ -595,19 +640,48 @@ export function utcToZonedLocalInput(iso: string, timezone: string): string {
  * `run_at` as the agent sent it, usually a wall-clock time with no offset
  * ("2026-10-07T09:00:00") meant in the task's zone, the same way the server
  * reads it; reading it with `new Date()` would use the viewer's zone instead.
- * A value with an offset is already an instant and is returned unchanged.
+ * A value with an offset is already an instant. Hour-only offsets are expanded
+ * to ±HH:00 for browser parsing; other explicit offsets are returned unchanged.
+ * A bare date ("2026-10-07") is midnight in the task's zone, as the server's
+ * `datetime.fromisoformat` reads it; it is matched first because its trailing
+ * "-07" would otherwise pass for a UTC offset.
  */
 export function onceRunAtInstant(runAt: string, timezone: string): string {
   const value = runAt.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    try {
+      return zonedLocalToUtcIso(`${value}T00:00`, timezone || "UTC");
+    } catch {
+      return value;
+    }
+  }
+  // Reuse the local timestamp grammar for Python's optional minutes/seconds and
+  // comma fractions. Browsers need explicit seconds and offset minutes.
+  const local =
+    /^(\d{4}-\d{2}-\d{2})[T ](\d{2}(?::\d{2})?)(?::([0-5]\d))?([.,]\d+)?([+-]\d{2})?$/i.exec(
+      value,
+    );
+  const wallMinute = local ? String(local[2]).padEnd(5, ":00") : "";
+  if (local?.[5]) {
+    return `${local[1]}T${wallMinute}:${local[3] ?? "00"}${local[4]?.replace(",", ".") ?? ""}${local[5]}:00`;
+  }
   if (!value || /(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(value)) {
     return value;
   }
-  const local = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/.exec(value);
   if (!local) {
     return value;
   }
   try {
-    return zonedLocalToUtcIso(`${local[1]}T${local[2]}`, timezone || "UTC");
+    const minute = zonedLocalToUtcIso(
+      `${local[1]}T${wallMinute}`,
+      timezone || "UTC",
+    );
+    // Offset selection uses the wall minute; retain the stored sub-minute
+    // precision rather than rounding API/chat-created execution times down.
+    return minute.replace(
+      /:00\+00:00$/,
+      `:${local[3] ?? "00"}${local[4]?.replace(",", ".") ?? ""}+00:00`,
+    );
   } catch {
     return value;
   }

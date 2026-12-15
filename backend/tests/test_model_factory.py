@@ -13,6 +13,7 @@ from deerflow.config.model_config import ModelConfig
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.models import factory as factory_module
 from deerflow.models import openai_codex_provider as codex_provider_module
+from deerflow.models.openai_response import GuardedChatOpenAI
 from deerflow.models.reasoning import resolve_reasoning_contract
 from deerflow.reflection import resolve_class
 
@@ -117,6 +118,19 @@ def test_uses_first_model_when_name_is_none(monkeypatch):
 
     # resolve_class is called — if we reach here without ValueError, the correct model was used
     assert FakeChatModel.captured_kwargs.get("model") == "alpha"
+
+
+def test_legacy_chatopenai_config_uses_empty_choice_guard():
+    config = _make_app_config([_make_model("alpha")])
+
+    model = factory_module.create_chat_model(
+        name="alpha",
+        app_config=config,
+        attach_tracing=False,
+        api_key="sk-test",
+    )
+
+    assert isinstance(model, GuardedChatOpenAI)
 
 
 def test_raises_when_model_not_found(monkeypatch):
@@ -433,6 +447,46 @@ def test_legacy_non_mapping_template_values_are_forwarded_not_rejected(monkeypat
     factory_module.create_chat_model(name="legacy-glm", thinking_enabled=True)
 
     assert captured["extra_body"] == expected_extra_body
+
+
+@pytest.mark.parametrize(
+    ("thinking_enabled", "when_thinking_enabled", "expected"),
+    [
+        (False, {"extra_body": None, "thinking": {"type": "enabled"}}, {"thinking": {"type": "disabled"}}),
+        (True, {"extra_body": None, "thinking": {"type": "enabled"}}, {"extra_body": None, "thinking": {"type": "enabled"}}),
+        (False, {"extra_body": None}, {}),
+        (False, {"thinking": None}, {}),
+        (False, {"extra_body": {"thinking": None}}, {}),
+        (True, {"extra_body": {"thinking": None}}, {"extra_body": {"thinking": None}}),
+        (False, {"extra_body": {"thinking": None}, "thinking": {"type": "enabled"}}, {"thinking": {"type": "disabled"}}),
+        (
+            False,
+            {"extra_body": {"thinking": None, "chat_template_kwargs": {"enable_thinking": True}}},
+            {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}},
+        ),
+    ],
+    ids=["thinking-off", "thinking-on", "extra-body-null", "thinking-null", "nested-null-off", "nested-null-on", "nested-null-native-fallback", "nested-null-vllm-fallback"],
+)
+def test_legacy_null_template_values_build_on_both_thinking_paths(monkeypatch, thinking_enabled, when_thinking_enabled, expected):
+    """A template key left blank in ``config.yaml`` (``extra_body:``, ``thinking:``) loads as an
+    explicit ``None`` — and ``dict.get(key, {})`` only defaults an *absent* key. The legacy
+    disable path therefore called ``.get`` on ``None`` and every ``create_chat_model`` for the
+    profile crashed with ``AttributeError`` — on the default ``thinking_enabled=False`` path,
+    i.e. title generation, summarization, subagent and lead-agent builds. A null template
+    value must fall through the disable-path dialect heuristics like an absent one, as the
+    guarded sibling accesses (``_infer_dialect``, the contract path) already do, while the
+    enable path keeps forwarding the template unchanged."""
+    model = _make_model("legacy-null", supports_thinking=True, when_thinking_enabled=when_thinking_enabled)
+    captured: dict = {}
+    _patch_factory(monkeypatch, _make_app_config([model]), model_class=_capturing_class(FakeChatModel, captured))
+
+    factory_module.create_chat_model(name="legacy-null", thinking_enabled=thinking_enabled)
+
+    for key in ("extra_body", "thinking"):
+        if key in expected:
+            assert captured[key] == expected[key]
+        else:
+            assert key not in captured
 
 
 @pytest.mark.parametrize("thinking_enabled", [True, False], ids=["thinking-on", "thinking-off"])
@@ -2322,6 +2376,40 @@ def test_contract_dialect_auto_infers_disable_payload_from_when_thinking_enabled
     assert "reasoning_effort" not in captured
 
 
+@pytest.mark.parametrize(
+    ("reasoning", "thinking_enabled", "expected"),
+    [
+        ({"thinking": "optional"}, True, {"extra_body": "oops"}),
+        ({"thinking": "optional"}, False, {}),
+        ({"thinking": "optional", "dialect": "anthropic"}, True, {"thinking": {"type": "enabled"}, "extra_body": "oops"}),
+        ({"thinking": "optional", "dialect": "anthropic"}, False, {"thinking": {"type": "disabled"}}),
+    ],
+    ids=["auto-thinking-on", "auto-thinking-off", "anthropic-thinking-on", "anthropic-thinking-off"],
+)
+def test_contract_non_mapping_template_values_build_on_both_thinking_paths(monkeypatch, reasoning, thinking_enabled, expected):
+    """``ModelConfig.when_thinking_enabled`` is ``dict | None`` with unvalidated nested values,
+    so a truthy non-mapping ``extra_body`` loads fine from ``config.yaml`` — and the contract
+    path read it unconditionally: the ``dialect: auto`` inference and the shared
+    ``chat_template_kwargs`` lookup both called ``.get`` on it, so every ``create_chat_model``
+    for the profile crashed with ``AttributeError`` on both thinking directions. The legacy
+    path forwards the identical template unchanged
+    (``test_legacy_non_mapping_template_values_are_forwarded_not_rejected``); the contract
+    path must likewise build, treating the value as absent for its dialect heuristics (the
+    way the existing ``isinstance`` guards treat null template values) while the enable
+    direction still forwards it like any other template value."""
+    model = _contract_model(reasoning=reasoning, when_thinking_enabled={"extra_body": "oops"})
+    captured: dict = {}
+    _patch_factory(monkeypatch, _make_app_config([model]), model_class=_capturing_class(FakeChatModel, captured))
+
+    factory_module.create_chat_model(name="contract-model", thinking_enabled=thinking_enabled)
+
+    for key in ("extra_body", "thinking"):
+        if key in expected:
+            assert captured[key] == expected[key], f"non-mapping template value broke the {key} payload"
+        else:
+            assert key not in captured, f"non-mapping template value leaked an unexpected {key} payload"
+
+
 @pytest.mark.parametrize(("thinking_enabled", "expected"), [(True, True), (False, False)])
 def test_contract_dialect_vllm_synthesizes_chat_template_kwargs(monkeypatch, thinking_enabled, expected):
     model = _contract_model(reasoning={"thinking": "optional", "dialect": "vllm_chat_template"})
@@ -2512,3 +2600,452 @@ def test_legacy_profiles_are_untouched_by_the_contract_machinery(monkeypatch):
 
     assert captured["extra_body"] == {"thinking": {"type": "disabled"}}
     assert captured["reasoning_effort"] == "minimal"
+
+
+# ---------------------------------------------------------------------------
+# gpt-6 → OpenAI Responses API default routing (issue #6841)
+# ---------------------------------------------------------------------------
+
+
+def test_gpt6_model_routes_through_responses_api_by_default(monkeypatch):
+    """A gpt-6 model configured with ``langchain_openai:ChatOpenAI`` must receive
+    ``use_responses_api=true`` + ``output_version=responses/v1`` by default, so
+    tool use goes through ``/v1/responses`` instead of the chat-completions
+    endpoint that OpenAI rejects for the gpt-6 family (locked
+    langchain-openai==1.2.1 has no gpt-6 routing branch).
+    """
+    from langchain_openai import ChatOpenAI
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+
+    model = _make_model("gpt-6.1-sol", use="langchain_openai:ChatOpenAI")
+    cfg = _make_app_config([model])
+
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
+    factory_module.create_chat_model(name="gpt-6.1-sol")
+
+    assert captured.get("use_responses_api") is True
+    assert captured.get("output_version") == "responses/v1"
+
+
+def test_gpt6_explicit_responses_config_not_overridden(monkeypatch):
+    """If the operator already set ``use_responses_api``/``output_version`` on a
+    gpt-6 model, the factory must not clobber the explicit value.
+    """
+    from langchain_openai import ChatOpenAI
+
+    model = ModelConfig(
+        name="gpt-6-custom",
+        display_name="GPT-6 custom",
+        description=None,
+        use="langchain_openai:ChatOpenAI",
+        model="gpt-6.1-sol",
+        use_responses_api=False,  # operator deliberately opted out
+        output_version=None,
+    )
+    cfg = _make_app_config([model])
+
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
+    factory_module.create_chat_model(name="gpt-6-custom")
+
+    assert captured.get("use_responses_api") is False
+    assert captured.get("output_version") is None
+
+
+def test_non_gpt6_openai_model_not_rerouted(monkeypatch):
+    """The default must not fire for non-gpt-6 OpenAI models (gpt-4o, gpt-5, …),
+    which keep their historical chat-completions routing.
+    """
+    from langchain_openai import ChatOpenAI
+
+    model = _make_model("gpt-4o", use="langchain_openai:ChatOpenAI")
+    cfg = _make_app_config([model])
+
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
+    factory_module.create_chat_model(name="gpt-4o")
+
+    assert captured.get("use_responses_api") is None
+    assert captured.get("output_version") is None
+
+
+def test_gpt6_custom_base_url_not_rerouted(monkeypatch):
+    """A gpt-6 model pointed at an OpenAI-compatible gateway/proxy via ``base_url``
+    must not be silently re-pointed at ``/responses`` — many gateways (LiteLLM,
+    vLLM, one-api, …) do not implement it, so the operator owns routing there.
+    """
+    from langchain_openai import ChatOpenAI
+
+    model = ModelConfig(
+        name="gpt-6-gateway",
+        display_name="GPT-6 via gateway",
+        description=None,
+        use="langchain_openai:ChatOpenAI",
+        model="gpt-6.1-sol",
+        base_url="https://my-gateway.example.com/v1",
+    )
+    cfg = _make_app_config([model])
+
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
+    factory_module.create_chat_model(name="gpt-6-gateway")
+
+    assert captured.get("use_responses_api") is None
+    assert captured.get("output_version") is None
+
+
+def test_gpt6_openai_api_base_alias_not_rerouted(monkeypatch):
+    """The legacy ``openai_api_base`` alias is treated like a custom endpoint:
+    after ``_normalize_openai_base_url`` it is the canonical key the gate reads.
+    """
+    from langchain_openai import ChatOpenAI
+
+    model = ModelConfig(
+        name="gpt-6-alias",
+        display_name="GPT-6 alias endpoint",
+        description=None,
+        use="langchain_openai:ChatOpenAI",
+        model="gpt-6.1-sol",
+        openai_api_base="https://my-gateway.example.com/v1",
+    )
+    cfg = _make_app_config([model])
+
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
+    factory_module.create_chat_model(name="gpt-6-alias")
+
+    assert captured.get("use_responses_api") is None
+    assert captured.get("output_version") is None
+
+
+def test_gpt6_azure_not_rerouted(monkeypatch):
+    """``AzureChatOpenAI`` is a ``BaseChatOpenAI`` subclass, but Azure's Responses
+    API additionally requires ``api-version >= 2025-04-01-preview``; an Azure
+    gpt-6 deployment must not be silently flipped.
+    """
+    from langchain_openai import AzureChatOpenAI
+
+    model = ModelConfig(
+        name="gpt-6-azure",
+        display_name="GPT-6 Azure",
+        description=None,
+        use="langchain_openai:AzureChatOpenAI",
+        model="gpt-6.1-sol",
+        azure_endpoint="https://example.openai.azure.com/",
+        azure_deployment="gpt-6-deploy",
+        api_version="2024-02-01",
+    )
+    cfg = _make_app_config([model])
+
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(AzureChatOpenAI, captured))
+    factory_module.create_chat_model(name="gpt-6-azure")
+
+    assert captured.get("use_responses_api") is None
+    assert captured.get("output_version") is None
+
+
+def test_gpt6_output_version_only_still_routes(monkeypatch):
+    """An operator who pinned only ``output_version`` (implying Responses
+    formatting) without ``use_responses_api`` must still get Responses routing —
+    otherwise gpt-6 stays on /v1/chat/completions and the issue #6841 400s
+    silently reappear. The explicit ``output_version`` is preserved.
+    """
+    from langchain_openai import ChatOpenAI
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+
+    model = ModelConfig(
+        name="gpt-6-output-version",
+        display_name="GPT-6 pinned output version",
+        description=None,
+        use="langchain_openai:ChatOpenAI",
+        model="gpt-6.1-sol",
+        output_version="responses/v1",
+    )
+    cfg = _make_app_config([model])
+
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
+    factory_module.create_chat_model(name="gpt-6-output-version")
+
+    assert captured.get("use_responses_api") is True
+    assert captured.get("output_version") == "responses/v1"
+
+
+@pytest.mark.parametrize("endpoint_env", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
+def test_gpt6_env_var_base_url_not_rerouted(monkeypatch, endpoint_env):
+    """A gpt-6 model with no ``base_url`` in settings but a gateway wired purely
+    via either supported endpoint env var must not be re-pointed at ``/responses``.
+    Clear both variables first so each case exercises its own gate.
+    """
+    from langchain_openai import ChatOpenAI
+
+    model = _make_model("gpt-6.1-sol", use="langchain_openai:ChatOpenAI")
+    cfg = _make_app_config([model])
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setenv(endpoint_env, "https://env-gateway.example.com/v1")
+
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
+    factory_module.create_chat_model(name="gpt-6.1-sol")
+
+    assert captured.get("use_responses_api") is None
+    assert captured.get("output_version") is None
+
+
+def test_gpt6_explicit_responses_config_wins_on_custom_endpoint(monkeypatch):
+    """An explicit ``use_responses_api`` is the operator's routing decision and
+    must win even on a custom endpoint: the explicit-key check precedes the
+    endpoint gate, so a ``base_url``-configured gpt-6 model keeps its explicit
+    value instead of being silently left on default chat-completions routing.
+    """
+    from langchain_openai import ChatOpenAI
+
+    model = ModelConfig(
+        name="gpt-6-gateway-explicit",
+        display_name="GPT-6 gateway with explicit routing",
+        description=None,
+        use="langchain_openai:ChatOpenAI",
+        model="gpt-6.1-sol",
+        base_url="https://my-gateway.example.com/v1",
+        use_responses_api=True,
+        output_version="responses/v1",
+    )
+    cfg = _make_app_config([model])
+
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
+    factory_module.create_chat_model(name="gpt-6-gateway-explicit")
+
+    assert captured.get("use_responses_api") is True
+    assert captured.get("output_version") == "responses/v1"
+
+
+@pytest.mark.parametrize(
+    ("extra_fields", "env_vars", "call_kwargs"),
+    [
+        ({}, {}, {}),
+        ({"base_url": "https://api.openai.com/v1/", "use_responses_api": True}, {}, {}),
+        ({"base_url": "HTTPS://API.OPENAI.COM:443/v1/", "use_responses_api": True}, {}, {}),
+        ({"openai_api_base": "https://api.openai.com/v1", "use_responses_api": True}, {}, {}),
+        ({"base_url": "https://api.openai.com/v1", "openai_api_base": "https://proxy.example.com/v1", "use_responses_api": True}, {}, {}),
+        ({"use_responses_api": True}, {"OPENAI_BASE_URL": "https://api.openai.com/v1/"}, {}),
+        ({"use_responses_api": True}, {"OPENAI_API_BASE": "https://api.openai.com/v1", "OPENAI_BASE_URL": "https://proxy.example.com/v1"}, {}),
+        ({"base_url": "https://api.openai.com/v1", "output_version": "responses/v1"}, {}, {}),
+        ({"base_url": "https://api.openai.com/v1"}, {}, {"reasoning": {"effort": "medium"}}),
+    ],
+    ids=[
+        "omitted_base_url",
+        "trailing_slash",
+        "case_and_default_port",
+        "openai_api_base_alias",
+        "base_url_overrides_openai_api_base",
+        "official_env_var",
+        "openai_api_base_env_precedence",
+        "implicit_responses_output_version",
+        "implicit_responses_reasoning_dict",
+    ],
+)
+def test_gpt6_official_openai_routes_strip_sampling_parameters(monkeypatch, extra_fields, env_vars, call_kwargs):
+    """Official OpenAI GPT-6 configs must strip unsupported sampling params on Responses routes,
+    not only managed presets with an exact literal ``https://api.openai.com/v1`` ``base_url``.
+    """
+    import json
+
+    import httpx
+    from langchain_core.messages import HumanMessage
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    for key, value in env_vars.items():
+        monkeypatch.setenv(key, value)
+
+    model = ModelConfig(
+        name="gpt-6-official",
+        display_name="GPT-6 official",
+        description=None,
+        use="langchain_openai:ChatOpenAI",
+        model="gpt-6.1-sol",
+        api_key="offline-test-key",
+        temperature=0.7,
+        top_p=0.9,
+        top_logprobs=3,
+        **extra_fields,
+    )
+    cfg = _make_app_config([model])
+
+    bodies: list[dict] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 1,
+                "model": "gpt-6.1-sol",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                    }
+                ],
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        client = factory_module.create_chat_model(
+            name="gpt-6-official",
+            app_config=cfg,
+            attach_tracing=False,
+            http_client=http_client,
+            max_retries=0,
+            **call_kwargs,
+        )
+        client.invoke([HumanMessage("hi")])
+
+    assert len(bodies) == 1
+    assert "input" in bodies[0]
+    for key in ("temperature", "top_p", "top_logprobs"):
+        assert key not in bodies[0]
+
+
+def test_gpt6_official_openai_keeps_sampling_when_reasoning_effort_is_none(monkeypatch):
+    """Official GPT-6 models allow sampling params when ``reasoning_effort`` is explicitly ``none``."""
+    from langchain_openai import ChatOpenAI
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+
+    model = ModelConfig(
+        name="gpt-6-no-reasoning",
+        display_name="GPT-6 no reasoning",
+        description=None,
+        use="langchain_openai:ChatOpenAI",
+        model="gpt-6-sol",
+        supports_reasoning_effort=True,
+        temperature=0.4,
+        top_p=0.8,
+        top_logprobs=2,
+        reasoning_effort="none",
+    )
+    cfg = _make_app_config([model])
+
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
+    factory_module.create_chat_model(name="gpt-6-no-reasoning")
+
+    assert captured.get("use_responses_api") is True
+    assert captured.get("temperature") == 0.4
+    assert captured.get("top_p") == 0.8
+    assert captured.get("top_logprobs") == 2
+
+    # Native Responses reasoning dict {"effort": "none"} must also preserve sampling params.
+    dict_model = ModelConfig(
+        name="gpt-6-no-reasoning-dict",
+        display_name="GPT-6 no reasoning dict",
+        description=None,
+        use="langchain_openai:ChatOpenAI",
+        model="gpt-6-sol",
+        temperature=0.4,
+        top_p=0.8,
+        top_logprobs=2,
+    )
+    captured.clear()
+    _patch_factory(monkeypatch, _make_app_config([dict_model]), model_class=_capturing_class(ChatOpenAI, captured))
+    factory_module.create_chat_model(name="gpt-6-no-reasoning-dict", reasoning={"effort": "none"})
+    assert captured.get("temperature") == 0.4
+    assert captured.get("top_p") == 0.8
+    assert captured.get("top_logprobs") == 2
+
+
+@pytest.mark.parametrize(
+    ("use_class", "extra_fields", "env_vars"),
+    [
+        ("langchain_openai:ChatOpenAI", {"base_url": "https://my-gateway.example.com/v1", "use_responses_api": True}, {}),
+        ("langchain_openai:ChatOpenAI", {"use_responses_api": True}, {"OPENAI_BASE_URL": "https://env-gateway.example.com/v1"}),
+        ("langchain_openai:ChatOpenAI", {"use_responses_api": True}, {"OPENAI_API_BASE": "https://env-gateway.example.com/v1"}),
+        ("langchain_openai:AzureChatOpenAI", {"azure_endpoint": "https://example.openai.azure.com/", "azure_deployment": "gpt-6-deploy", "api_version": "2025-04-01-preview", "use_responses_api": True}, {}),
+    ],
+    ids=["custom_base_url", "custom_env_openai_base_url", "custom_env_openai_api_base", "azure_openai"],
+)
+def test_gpt6_non_official_endpoints_keep_sampling_parameters(monkeypatch, use_class, extra_fields, env_vars):
+    """Custom gateways and Azure deployments must not have sampling params stripped."""
+    from langchain_openai import AzureChatOpenAI, ChatOpenAI
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    for key, value in env_vars.items():
+        monkeypatch.setenv(key, value)
+
+    model = ModelConfig(
+        name="gpt-6-non-official",
+        display_name="GPT-6 non-official",
+        description=None,
+        use=use_class,
+        model="gpt-6.1-sol",
+        temperature=0.4,
+        top_p=0.8,
+        top_logprobs=2,
+        **extra_fields,
+    )
+    cfg = _make_app_config([model])
+
+    target_cls = AzureChatOpenAI if use_class.endswith("AzureChatOpenAI") else ChatOpenAI
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(target_cls, captured))
+    factory_module.create_chat_model(name="gpt-6-non-official")
+
+    assert captured.get("temperature") == 0.4
+    assert captured.get("top_p") == 0.8
+    assert captured.get("top_logprobs") == 2
+
+
+@pytest.mark.parametrize(
+    ("extra_fields", "call_kwargs"),
+    [
+        ({"base_url": "https://api.openai.com/v1", "output_version": "responses/v1", "use_responses_api": False}, {}),
+        ({"base_url": "https://api.openai.com/v1", "use_responses_api": False}, {"reasoning": {"effort": "medium"}}),
+    ],
+    ids=["explicit_false_with_output_version", "explicit_false_with_reasoning_dict"],
+)
+def test_gpt6_explicit_use_responses_api_false_keeps_sampling_parameters(monkeypatch, extra_fields, call_kwargs):
+    """Explicit ``use_responses_api=False`` must stay on Chat Completions and keep sampling params."""
+    from langchain_openai import ChatOpenAI
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+
+    model = ModelConfig(
+        name="gpt-6-opt-out",
+        display_name="GPT-6 opt-out",
+        description=None,
+        use="langchain_openai:ChatOpenAI",
+        model="gpt-6.1-sol",
+        temperature=0.4,
+        top_p=0.8,
+        top_logprobs=2,
+        **extra_fields,
+    )
+    cfg = _make_app_config([model])
+
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
+    factory_module.create_chat_model(name="gpt-6-opt-out", **call_kwargs)
+
+    assert captured.get("use_responses_api") is False
+    assert captured.get("temperature") == 0.4
+    assert captured.get("top_p") == 0.8
+    assert captured.get("top_logprobs") == 2

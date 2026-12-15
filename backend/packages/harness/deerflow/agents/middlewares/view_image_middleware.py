@@ -14,14 +14,14 @@ from langchain.agents.middleware.types import ModelCallResult, ModelRequest, Mod
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 
 from deerflow.agents.thread_state import ThreadState
+from deerflow.config.paths import VIRTUAL_PATH_PREFIX, current_thread_file_path, thread_directory_name, thread_id_from_directory
+from deerflow.sandbox.download import MAX_IMAGE_BYTES as _MAX_IMAGE_BYTES
 from deerflow.sandbox.lease import run_sync_lifecycle_operation
 
 logger = logging.getLogger(__name__)
 
-# Mirror the tool-side size cap as a defense-in-depth check. The tool
-# enforces this at write time; the middleware re-checks at read time in
-# case the file grew between view and injection.
-_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+_MAX_CONTEXT_IMAGES = 4
+_MAX_CONTEXT_BASE64_BYTES = 28 * 1024 * 1024
 _IMAGE_CONTEXT_MESSAGE_ID_PREFIX = "view-image-context:"
 _IMAGE_CONTEXT_MESSAGE_MARKER_KEY = "deerflow_view_image_context"
 
@@ -37,7 +37,7 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
     1. Wraps each LLM call
     2. Checks if the last assistant message contains view_image tool calls
     3. Verifies all tool calls in that message have been completed (have corresponding ToolMessages)
-    4. If conditions are met, appends a human message with all viewed image details (including base64 data)
+    4. If conditions are met, appends a human message with recent viewed image details (including base64 data)
     5. Hands the augmented request to the model so it can see and analyze the images
 
     This enables the LLM to automatically receive and analyze images that were loaded via view_image tool,
@@ -52,6 +52,30 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
     """
 
     state_schema = ViewImageMiddlewareState
+
+    def __init__(
+        self,
+        *,
+        max_injected_images: int = 4,
+        max_injected_total_chars: int = 32_000_000,
+    ) -> None:
+        """Bound the per-request image context injected after view_image rounds.
+
+        ``viewed_images`` only grows (#6825): every model call that follows a
+        ``view_image`` round re-encodes and re-sends every entry ever viewed,
+        so a long PDF-inspection thread pushes the request body past provider
+        limits (e.g. Anthropic's 32 MB) even though each single image is
+        capped. A request admits at most four images and 28 MiB of base64.
+        These knobs may further cap how many images and how much payload
+        (in data-url characters) may be injected per model call; admission
+        runs newest-first so the most recently viewed images survive, and
+        over-budget entries keep their text bullet with a placeholder, so
+        nothing silently disappears. The 32M-character default keeps a single
+        max-size image injectable (20 MiB source -> ~27 MB base64) while
+        bounding accumulation below typical provider request limits.
+        """
+        self._max_injected_images = max(1, int(max_injected_images))
+        self._max_injected_total_chars = max(1, int(max_injected_total_chars))
 
     @staticmethod
     def _is_image_context_message(message: object) -> bool:
@@ -266,7 +290,7 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
                     if host_data_url is not None:
                         return host_data_url
                 try:
-                    image_bytes = sandbox.download_file(image_path)
+                    image_bytes = sandbox.download_file(image_path, max_bytes=_MAX_IMAGE_BYTES)
                 except Exception:
                     logger.warning(
                         "Failed to recover viewed image %s from replacement sandbox %s",
@@ -289,7 +313,7 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
                 return None
 
             try:
-                image_bytes = sandbox.download_file(image_path)
+                image_bytes = sandbox.download_file(image_path, max_bytes=_MAX_IMAGE_BYTES)
             except Exception:
                 logger.warning("Failed to read viewed image %s from sandbox %s", image_path, sandbox_id, exc_info=True)
                 return None
@@ -314,14 +338,25 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         state: ViewImageMiddlewareState,
         *,
         host_path_allowed: Callable[[str, str], bool] | None = None,
+        resolve_host_path: Callable[[str, str, str | None], str | None] | None = None,
     ) -> list[str | dict]:
-        """Create a formatted message with all viewed image details.
+        """Create bounded image context, prioritizing the most recently viewed paths.
 
         Reads image files on-demand from the active sandbox when available and
         encodes them as base64 for the model. The base64 data is NOT persisted in
         state -- only lightweight metadata (path, mime_type, size, digest, and
         source sandbox id when applicable) is stored in ``viewed_images``,
         avoiding large duplicate payloads across every checkpoint (see #4138).
+
+        Content blocks are emitted oldest-first, but budget admission itself
+        runs newest-first (reversed insertion order) so the most recently
+        viewed images survive the caps (see #6825); an entry over budget keeps
+        its text bullet plus a placeholder instead of its base64 payload.
+
+        ``resolve_host_path`` hands each entry's recorded host path to a
+        request-scoped resolver that may rebind it to this run's own copy; when
+        it declines, no host copy is read. The plain ``host_path_allowed``
+        predicate stays for callers that only need a yes/no decision.
 
         Args:
             state: Current state containing viewed_images
@@ -334,41 +369,81 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
             # Return a properly formatted text block, not a plain string array
             return [{"type": "text", "text": "No images have been viewed."}]
 
-        # Build the message with image information
+        # Select newest first so older entries cannot consume the budget before
+        # the image that triggered this model call. Preserve chronological
+        # output and the upstream per-image omission placeholders.
         content_blocks: list[str | dict] = [{"type": "text", "text": "Here are the images you've viewed:"}]
-
-        for image_path, image_data in viewed_images.items():
+        selected: list[list[dict]] = []
+        encoded_bytes = 0
+        admitted_chars = 0
+        attempted_images = 0
+        omitted = 0
+        for image_path, image_data in reversed(list(viewed_images.items())):
             mime_type = image_data.get("mime_type", "unknown")
             actual_path = image_data.get("actual_path", "")
+            if isinstance(actual_path, str) and isinstance(image_path, str) and image_path.startswith(VIRTUAL_PATH_PREFIX + "/"):
+                actual_path = current_thread_file_path(actual_path, image_path[len(VIRTUAL_PATH_PREFIX) + 1 :])
             expected_size = image_data.get("size", 0)
             expected_sha256 = image_data.get("sha256")
+            validated_sha256 = expected_sha256 if isinstance(expected_sha256, str) else None
             source_sandbox_id = image_data.get("source_sandbox_id")
             blob_ref = image_data.get("blob_ref")
 
-            # Add text description
-            content_blocks.append({"type": "text", "text": f"\n- **{image_path}** ({mime_type})"})
+            estimated_bytes = 4 * ((expected_size + 2) // 3) if isinstance(expected_size, int) and expected_size >= 0 else _MAX_CONTEXT_BASE64_BYTES + 1
+            estimated_chars = estimated_bytes + len(f"data:{mime_type};base64,")
+            blocks = [{"type": "text", "text": f"\n- **{image_path}** ({mime_type})"}]
+            # Failed reads also consume slots, bounding potentially remote read attempts.
+            if attempted_images >= min(_MAX_CONTEXT_IMAGES, self._max_injected_images) or encoded_bytes + estimated_bytes > _MAX_CONTEXT_BASE64_BYTES or admitted_chars + estimated_chars > self._max_injected_total_chars:
+                omitted += 1
+                blocks.append({"type": "text", "text": "  (omitted: image injection budget reached; call view_image again to re-view this image)"})
+                selected.append(blocks)
+                continue
+            attempted_images += 1
+            admitted_chars += estimated_chars
+
+            # Resolve only admitted entries: an entry the budget already dropped
+            # must not even trigger a path resolution (see #6825).
+            # A resolver rebinds an inherited host path to this run's own copy of
+            # the same virtual path, so the read below never touches another
+            # thread's file. Without one, keep the plain allow/deny decision.
+            resolved_actual_path = actual_path
+            allow_host_copy = False
+            if resolve_host_path is not None:
+                candidate_path = resolve_host_path(image_path, actual_path, validated_sha256)
+                if candidate_path is not None:
+                    resolved_actual_path = candidate_path
+                    allow_host_copy = True
+            elif host_path_allowed is not None:
+                allow_host_copy = host_path_allowed(image_path, actual_path)
 
             # Read the image file on-demand and encode as base64 for the model
             data_url = self._read_image_as_data_url(
                 state,
                 image_path,
-                actual_path,
+                resolved_actual_path,
                 mime_type,
                 expected_size,
-                expected_sha256 if isinstance(expected_sha256, str) else None,
+                validated_sha256,
                 source_sandbox_id if isinstance(source_sandbox_id, str) else None,
                 blob_ref if isinstance(blob_ref, Mapping) else None,
-                allow_host_copy=host_path_allowed(image_path, actual_path) if host_path_allowed is not None else False,
+                allow_host_copy=allow_host_copy,
             )
             if data_url:
-                content_blocks.append(
+                encoded_bytes += estimated_bytes
+                blocks.append(
                     {
                         "type": "image_url",
                         "image_url": {"url": data_url},
                     }
                 )
             else:
-                content_blocks.append({"type": "text", "text": f"  (file unavailable or changed: {image_path})"})
+                blocks.append({"type": "text", "text": f"  (file unavailable or changed: {image_path})"})
+            selected.append(blocks)
+
+        if omitted:
+            content_blocks.append({"type": "text", "text": f"Omitted viewed images: {omitted}. Call view_image again to inspect a specific image."})
+        for blocks in reversed(selected):
+            content_blocks.extend(blocks)
 
         return content_blocks
 
@@ -430,16 +505,32 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         context = getattr(request.runtime, "context", None)
         return context if isinstance(context, Mapping) else {}
 
+    @staticmethod
+    def _is_valid_sha256(value: object) -> bool:
+        """Return whether *value* is a lowercase hex SHA-256 digest."""
+        return isinstance(value, str) and len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
+
     @classmethod
-    def _host_path_matches_request(cls, request: ModelRequest, image_path: str, actual_path: str) -> bool:
-        """Bind a stored host copy to the authenticated run's user and thread."""
-        from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
+    def _expected_host_path_for_request(cls, request: ModelRequest, image_path: str) -> tuple[str, str, tuple[str, ...], Path] | None:
+        """Resolve the host copy this run owns for one virtual image path.
+
+        Returns ``(user_id, thread_id, relative_parts, expected_path)`` or None
+        when the path is not an image path this run may read. The expected path
+        is always inside this user's and thread's own mount root, so a caller
+        can never be pointed at another thread's mount.
+        """
+        from deerflow.config.paths import get_paths
         from deerflow.runtime.user_context import resolve_runtime_user_id
         from deerflow.sandbox.tools import resolve_and_validate_user_data_path, validate_local_tool_path
         from deerflow.tools.builtins.view_image_tool import _is_allowed_image_virtual_path
 
-        if not isinstance(image_path, str) or not isinstance(actual_path, str) or not _is_allowed_image_virtual_path(image_path):
-            return False
+        if not isinstance(image_path, str) or not _is_allowed_image_virtual_path(image_path):
+            return None
+
+        relative = image_path.removeprefix(f"{VIRTUAL_PATH_PREFIX}/")
+        relative_parts = tuple(relative.split("/"))
+        if len(relative_parts) < 2 or any(part in {"", ".", ".."} for part in relative_parts):
+            return None
 
         from langgraph.config import get_config
 
@@ -450,10 +541,10 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         except RuntimeError:
             configured_thread_id = None
         if configured_thread_id and context_thread_id and configured_thread_id != context_thread_id:
-            return False
+            return None
         thread_id = configured_thread_id or context_thread_id
         if not isinstance(thread_id, str) or not thread_id:
-            return False
+            return None
 
         try:
             user_id = resolve_runtime_user_id(request.runtime)
@@ -461,20 +552,99 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
             if isinstance(thread_data, Mapping):
                 # ThreadDataMiddleware may use a custom Paths base. Bind its
                 # selected root to this run before using it to resolve a host copy.
-                root_name = image_path.removeprefix(f"{VIRTUAL_PATH_PREFIX}/").split("/", 1)[0]
+                root_name = relative_parts[0]
                 root_path = thread_data.get(f"{root_name}_path")
                 if not isinstance(root_path, str) or not root_path:
-                    return False
+                    return None
                 root = Path(root_path).resolve()
-                if root.parts[-6:] != ("users", user_id, "threads", thread_id, "user-data", root_name):
-                    return False
+                if root.parts[-6:] != ("users", user_id, "threads", thread_directory_name(thread_id), "user-data", root_name):
+                    return None
                 validate_local_tool_path(image_path, thread_data, read_only=True)
                 expected_path = Path(resolve_and_validate_user_data_path(image_path, thread_data))
+                expected_path.relative_to(root)
             else:
-                expected_path = get_paths().resolve_virtual_path(thread_id, image_path, user_id=user_id)
-            return Path(actual_path).resolve() == expected_path
-        except (OSError, PermissionError, TypeError, ValueError):
-            return False
+                paths = get_paths()
+                root = (paths.sandbox_user_data_dir(thread_id, user_id=user_id) / relative_parts[0]).resolve()
+                expected_path = paths.resolve_virtual_path(thread_id, image_path, user_id=user_id)
+                expected_path.relative_to(root)
+            return user_id, thread_id, relative_parts, expected_path
+        except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+            # RuntimeError: Path.resolve() reports a symlink loop that way.
+            return None
+
+    @classmethod
+    def _resolve_host_path_for_request(
+        cls,
+        request: ModelRequest,
+        image_path: str,
+        actual_path: str,
+        *,
+        expected_sha256: str | None = None,
+    ) -> str | None:
+        """Return the host path this request may read for one viewed image.
+
+        The stored ``actual_path`` is bound to the current run's user, thread and
+        mount root. A branch/fork inherits ``viewed_images`` from its parent
+        thread, so the recorded path names the parent's copy of the same virtual
+        path; that copy is rebound to the branch's own copy -- but only when the
+        checkpoint recorded a digest, which the read then verifies byte for byte.
+        Legacy metadata without a digest keeps its no-fallback invariant.
+
+        The stored path itself is never returned: only ``expected_path`` is, so
+        the caller opens this thread's own file and can never be steered into
+        another thread's or user's copy.
+        """
+        if not isinstance(actual_path, str) or not actual_path:
+            return None
+
+        expected = cls._expected_host_path_for_request(request, image_path)
+        if expected is None:
+            return None
+
+        user_id, thread_id, relative_parts, expected_path = expected
+        try:
+            normalized_actual = current_thread_file_path(actual_path, "/".join(relative_parts))
+            stored_path = Path(normalized_actual).resolve()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return None
+        if stored_path == expected_path:
+            return str(expected_path)
+
+        # A literal backslash is only unsafe for the rebind below, which rebuilds
+        # the parts against another thread's root; POSIX stores such a name as
+        # one component and the same-thread copy above is already confined.
+        if any("\\" in part for part in relative_parts):
+            return None
+
+        # Controlled rebind: same storage root, same ``users/<user>/threads``
+        # directory, only the thread directory segment may differ.
+        if not cls._is_valid_sha256(expected_sha256):
+            return None
+
+        suffix = ("user-data", *relative_parts)
+        expected_parts = expected_path.parts
+        stored_parts = stored_path.parts
+        if len(expected_parts) < len(suffix) + 4 or len(stored_parts) < len(suffix) + 4:
+            return None
+        if expected_parts[-len(suffix) :] != suffix or stored_parts[-len(suffix) :] != suffix:
+            return None
+
+        expected_prefix = expected_parts[: -len(suffix)]
+        stored_prefix = stored_parts[: -len(suffix)]
+        if expected_prefix[-4:] != ("users", user_id, "threads", thread_directory_name(thread_id)):
+            return None
+        if stored_prefix[:-1] != expected_prefix[:-1]:
+            return None
+        try:
+            thread_id_from_directory(stored_prefix[-1])
+        except ValueError:
+            return None
+        return str(expected_path)
+
+    @classmethod
+    def _host_path_matches_request(cls, request: ModelRequest, image_path: str, actual_path: str) -> bool:
+        """Bind a stored host copy to the authenticated run's user and thread."""
+        return cls._resolve_host_path_for_request(request, image_path, actual_path) is not None
 
     def _image_injection_plan(self, request: ModelRequest) -> tuple[list[AnyMessage], bool, bool]:
         """Share message cleanup and read eligibility across sync/async paths."""
@@ -529,7 +699,7 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         # messages) even though it never leaves this request.
         image_content = self._create_image_details_message(
             request.state or {},
-            host_path_allowed=lambda image_path, actual_path: self._host_path_matches_request(request, image_path, actual_path),
+            resolve_host_path=lambda image_path, actual_path, expected_sha256: self._resolve_host_path_for_request(request, image_path, actual_path, expected_sha256=expected_sha256),
         )
         logger.debug("Injecting image details message with images into the model request")
 

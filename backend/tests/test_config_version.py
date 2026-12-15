@@ -302,6 +302,7 @@ def test_version_41_tools_only_ragflow_config_enables_knowledge_capability(tmp_p
     assert upgraded["tools"][0]["base_url"] == "http://legacy-ragflow:9380"
 
 
+@pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")
 def test_version_45_tools_only_ragflow_config_runs_knowledge_migration(tmp_path):
     """The knowledge migration must run for configs at the former base version."""
     import subprocess
@@ -351,6 +352,7 @@ def test_version_45_tools_only_ragflow_config_runs_knowledge_migration(tmp_path)
     assert upgraded["tools"][0]["base_url"] == "http://legacy-ragflow:9380"
 
 
+@pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")
 def test_version_45_tools_only_lightrag_config_keeps_knowledge_tool_available(tmp_path):
     """Upgrading a configured LightRAG provider must enable the new knowledge gate."""
     import subprocess
@@ -408,6 +410,7 @@ def test_version_45_tools_only_lightrag_config_keeps_knowledge_tool_available(tm
     assert "knowledge_search" in {tool.name for tool in tools}
 
 
+@pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")
 def test_version_45_lightrag_config_preserves_explicit_disabled_gate(tmp_path):
     """Migration must not override an operator's explicit knowledge gate value."""
     import subprocess
@@ -472,6 +475,34 @@ def _merge_missing(target: dict, source: dict) -> None:
             target[key] = copy.deepcopy(value)
         elif isinstance(value, dict) and isinstance(target[key], dict):
             _merge_missing(target[key], value)
+
+
+@pytest.mark.parametrize(
+    ("provider", "legacy_opt_in", "warns"),
+    [
+        ("deerflow.sandbox.local:LocalSandboxProvider", True, True),
+        ("deerflow.sandbox.local.local_sandbox_provider:LocalSandboxProvider", "$ENABLE_LEGACY_BASH", True),
+        ("deerflow.sandbox.local:LocalSandboxProvider", False, False),
+        ("deerflow.community.aio_sandbox:AioSandboxProvider", True, False),
+    ],
+)
+def test_load_config_warns_only_for_legacy_local_bash(tmp_path, monkeypatch, caplog, provider, legacy_opt_in, warns):
+    monkeypatch.setenv("ENABLE_LEGACY_BASH", "true")
+    extensions_path = tmp_path / "extensions_config.json"
+    extensions_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions_path))
+    config_path = _make_config_files(
+        tmp_path,
+        {"config_version": 67, "sandbox": {"use": provider, "allow_host_bash": legacy_opt_in}},
+        _load_repo_example(),
+    )
+
+    config = AppConfig.from_file(str(config_path))
+
+    assert config.sandbox.use == provider
+    assert ("allow_host_bash" in caplog.text) is warns
+    assert ("isolated sandbox provider" in caplog.text) is warns
+    assert "outdated" in caplog.text
 
 
 def test_security_fail_closed_bumped_config_version():
@@ -653,7 +684,7 @@ def _run_config_upgrade_in_checkout(checkout: Path, **env_overrides: str):
     shutil.copy2(repo_root / "scripts" / "config-upgrade.sh", checkout / "scripts" / "config-upgrade.sh")
     shutil.copy2(repo_root / "config.example.yaml", checkout / "config.example.yaml")
 
-    env = {key: value for key, value in os.environ.items() if key not in {"DEER_FLOW_CONFIG_PATH", "DEER_FLOW_PROJECT_ROOT"}}
+    env = {key: value for key, value in os.environ.items() if key not in {"DEER_FLOW_CONFIG_PATH", "DEER_FLOW_PROJECT_ROOT", "DEER_FLOW_ENV_FILE"}}
     env["UV_PROJECT"] = str(repo_root / "backend")
     env.update(env_overrides)
     return subprocess.run(
@@ -776,3 +807,130 @@ def test_config_upgrade_creates_checkout_config_when_none_exists(tmp_path):
 
     assert "creating from example" in result.stdout
     assert (checkout / "config.yaml").read_bytes() == (checkout / "config.example.yaml").read_bytes()
+
+
+def test_config_upgrade_feeds_inline_python_on_stdin():
+    """The upgrade script must not pass its inline Python via a `python -c` argv payload.
+
+    On Windows setups where python/uv resolve through shim layers that reparse
+    arguments with cmd.exe (e.g. pyenv-win), multi-line argv payloads get
+    mangled mid-flight (observed as `IndentationError: unexpected indent` on
+    `|| goto :error`) and `make dev` fails before the Gateway starts. Feeding
+    the payload on stdin is safe across every spawn chain.
+    """
+    repo_root = Path(__file__).resolve().parents[2]
+    script = (repo_root / "scripts" / "config-upgrade.sh").read_text(encoding="utf-8")
+    assert 'python -c "' not in script
+    assert script.count("<<'DEERFLOW_UPGRADE_PY'") == 2
+
+
+@pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")
+def test_config_upgrade_honors_deer_flow_env_file_over_checkout_dotenv(tmp_path):
+    """An explicit DEER_FLOW_ENV_FILE selection must win over the checkout .env.
+
+    The Gateway loads the selected env file and upgrades the config it points
+    at; this script must not pre-load the checkout .env first, or its values
+    would shadow the selected file's (load_dotenv uses override=False).
+    """
+    checkout = tmp_path / "checkout"
+    live = tmp_path / "live" / "config.yaml"
+    other = tmp_path / "other" / "config.yaml"
+    _write_outdated_config(checkout / "config.yaml")
+    _write_outdated_config(live)
+    _write_outdated_config(other)
+    (checkout / ".env").write_text(f"DEER_FLOW_CONFIG_PATH={other}\n", encoding="utf-8")
+    stage = checkout / "stage.env"
+    stage.write_text(f"DEER_FLOW_CONFIG_PATH={live}\n", encoding="utf-8")
+
+    result = _run_config_upgrade_in_checkout(checkout, DEER_FLOW_ENV_FILE=str(stage))
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    assert yaml.safe_load(live.read_text(encoding="utf-8"))["config_version"] > 1
+    assert yaml.safe_load(other.read_text(encoding="utf-8"))["config_version"] == 1
+
+
+@pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")
+def test_config_upgrade_checkout_helper_ignores_inherited_env_file(tmp_path, monkeypatch):
+    """A developer's exported selector must not redirect a fixture's upgrade."""
+    checkout = tmp_path / "checkout"
+    _write_outdated_config(checkout / "config.yaml")
+    developer_config = tmp_path / "developer" / "config.yaml"
+    developer_text = _write_outdated_config(developer_config)
+    developer_env = tmp_path / "developer.env"
+    developer_env.write_text(f"DEER_FLOW_CONFIG_PATH={developer_config}\n", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_ENV_FILE", str(developer_env))
+
+    result = _run_config_upgrade_in_checkout(checkout)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    assert developer_config.read_text(encoding="utf-8") == developer_text
+    assert not developer_config.with_suffix(".yaml.bak").exists()
+    expected_version = yaml.safe_load((checkout / "config.example.yaml").read_text(encoding="utf-8"))["config_version"]
+    assert yaml.safe_load((checkout / "config.yaml").read_text(encoding="utf-8"))["config_version"] == expected_version
+
+
+@pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")
+def test_config_upgrade_skips_index_resolution_under_restricting_mirror(tmp_path):
+    """Config upgrade must use the installed environment without querying uv package indexes."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    requests_seen: list[str] = []
+
+    class _RestrictingMirrorHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requests_seen.append(self.path)
+            self.send_response(403)
+            self.end_headers()
+            try:
+                self.wfile.write(b"Forbidden")
+            except OSError:
+                pass
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+        def handle_error(self, request: object, client_address: object) -> None:
+            return
+
+    server = _QuietThreadingHTTPServer(("127.0.0.1", 0), _RestrictingMirrorHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        mirror_url = f"http://127.0.0.1:{server.server_address[1]}/simple"
+        checkout = tmp_path / "checkout"
+        _write_outdated_config(checkout / "config.yaml")
+
+        result = _run_config_upgrade_in_checkout(
+            checkout,
+            UV_DEFAULT_INDEX=mirror_url,
+            UV_INDEX_URL=mirror_url,
+            UV_INDEX=mirror_url,
+            UV_EXTRA_INDEX_URL=mirror_url,
+            UV_CACHE_DIR=str(tmp_path / "uv-cache"),
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+        expected_version = yaml.safe_load((checkout / "config.example.yaml").read_text(encoding="utf-8"))["config_version"]
+        upgraded = yaml.safe_load((checkout / "config.yaml").read_text(encoding="utf-8"))
+        assert upgraded["config_version"] == expected_version
+        assert requests_seen == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")
+def test_config_upgrade_fails_loudly_when_backend_environment_is_missing(tmp_path):
+    """Standalone config-upgrade must fail and keep config untouched when the backend venv is absent."""
+    checkout = tmp_path / "checkout"
+    checkout_text = _write_outdated_config(checkout / "config.yaml")
+
+    result = _run_config_upgrade_in_checkout(
+        checkout,
+        UV_PROJECT_ENVIRONMENT=str(tmp_path / "missing-venv"),
+    )
+    assert result.returncode != 0
+    assert (checkout / "config.yaml").read_text(encoding="utf-8") == checkout_text

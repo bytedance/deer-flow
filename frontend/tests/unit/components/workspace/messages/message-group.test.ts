@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, rs } from "@rstest/core";
 import { createElement, type ComponentProps } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
+import { MessageArtifactPathsContext } from "@/components/workspace/messages/markdown-link";
 import {
   MessageGroup,
   scheduleToolLabel,
@@ -37,6 +38,333 @@ afterEach(() => {
 });
 
 describe("MessageGroup", () => {
+  it("renders each assistant turn's result when provider tool-call ids repeat", () => {
+    const messages: Message[] = ["first", "second"].flatMap((turn) => [
+      {
+        id: `assistant-${turn}`,
+        type: "ai",
+        content: "",
+        tool_calls: [
+          {
+            id: "call_0",
+            name: "web_fetch",
+            args: { url: `https://example.com/${turn}` },
+          },
+        ],
+      } as Message,
+      {
+        id: `result-${turn}`,
+        type: "tool",
+        name: "web_fetch",
+        tool_call_id: "call_0",
+        content: `# ${turn} fetched title\n\n${turn} result`,
+      } as Message,
+    ]);
+
+    expect(renderGroup(messages.slice(0, 2))).toContain("first fetched title");
+    // Earlier tool steps are collapsed by default; the current card must show
+    // its own result rather than borrowing the first call's fetched title.
+    const html = renderGroup(messages);
+    expect(html).toContain("second fetched title");
+    expect(html).not.toContain("first fetched title");
+  });
+
+  it("resolves relative artifact links in chain-of-thought assistant text", () => {
+    const html = renderGroup(
+      [
+        {
+          id: "ai-1",
+          type: "ai",
+          content: "Inspect the [report](report.md).",
+        } as Message,
+      ],
+      { isLoading: true, threadId: "thread-1" },
+      ["/mnt/user-data/outputs/report.md"],
+    );
+
+    expect(html).toContain(
+      'href="/api/threads/thread-1/artifacts/mnt/user-data/outputs/report.md"',
+    );
+  });
+
+  it.each(["array", "webz"])(
+    "retains valid search links when %s results contain malformed entries",
+    (shape) => {
+      const results = [
+        { title: "First source", url: "https://example.com/first" },
+        null,
+        "not a result",
+        { title: { text: "Invalid title" }, url: "https://example.com/bad" },
+        { title: "Invalid URL", url: 42 },
+        { url: "https://example.com/missing-title" },
+        { title: "Missing URL" },
+        { title: "Last source", url: "https://example.com/last" },
+        { title: "Unsafe source", url: "javascript:alert(1)" },
+      ];
+      const payload =
+        shape === "webz"
+          ? { query: "news", returned_results: results.length, results }
+          : results;
+      const html = renderToolCall(
+        "web_search",
+        { query: "news" },
+        JSON.stringify(payload),
+      );
+      expect(html).toContain('href="https://example.com/first"');
+      expect(html).toContain('href="https://example.com/last"');
+      expect(anchorCount(html)).toBe(2);
+      expect(unsafeMarkerCount(html)).toBe(1);
+      expect(html).not.toContain("Invalid title");
+    },
+  );
+
+  it.each(["array", "webz"])(
+    "renders source details from a %s search response",
+    (shape) => {
+      const results = [
+        {
+          title: "Renewable energy news",
+          url: "https://example.com/news",
+          content: "CONTENT_ONLY",
+          published_at: "2026-09-20T12:00:00Z",
+          source: { domain: "example.com", language: "english", country: "US" },
+        },
+      ];
+      const payload =
+        shape === "webz"
+          ? { query: "renewable energy", returned_results: 1, results }
+          : results;
+      const html = renderToolCall(
+        "web_search",
+        { query: "renewable energy" },
+        JSON.stringify(payload),
+      );
+      expect(html).toContain('href="https://example.com/news"');
+      expect(html).toContain(">Renewable energy news</a>");
+      expect(html).toContain('<bdi dir="ltr"');
+      expect(html).toContain(">https://example.com/news</bdi>");
+      expect(html).toContain("CONTENT_ONLY");
+      expect(anchorCount(html)).toBe(1);
+    },
+  );
+
+  it.each([
+    {
+      name: "prefers snippet when both fields are present",
+      fields: { snippet: "SNIPPET_ONLY", content: "CONTENT_ONLY" },
+      expected: "SNIPPET_ONLY",
+      rejected: "CONTENT_ONLY",
+    },
+    {
+      name: "falls back from blank snippet to content",
+      fields: { snippet: " \n ", content: "CONTENT_ONLY" },
+      expected: "CONTENT_ONLY",
+    },
+    {
+      name: "falls back from non-string snippet to content",
+      fields: { snippet: { text: "invalid" }, content: "CONTENT_ONLY" },
+      expected: "CONTENT_ONLY",
+    },
+  ])("selects the display summary: $name", ({ fields, expected, rejected }) => {
+    const html = renderToolCall(
+      "web_search",
+      { query: "news" },
+      JSON.stringify([
+        { title: "Source", url: "https://example.com/source", ...fields },
+      ]),
+    );
+
+    expect(html).toContain(expected);
+    if (rejected) {
+      expect(html).not.toContain(rejected);
+    }
+  });
+
+  it.each(["snippet", "content"])(
+    "bounds the rendered summary from %s",
+    (field) => {
+      const summary = `${"s".repeat(1_100)}TAIL_ONLY`;
+      const html = renderToolCall(
+        "web_search",
+        { query: "news" },
+        JSON.stringify([
+          {
+            title: "Long source",
+            url: "https://example.com/long",
+            [field]: summary,
+          },
+        ]),
+      );
+
+      expect(html).toContain(`${"s".repeat(999)}…`);
+      expect(html).not.toContain("TAIL_ONLY");
+    },
+  );
+
+  it.each(["snippet", "content"])(
+    "trims the selected %s summary before bounding it",
+    (field) => {
+      const html = renderToolCall(
+        "web_search",
+        { query: "news" },
+        JSON.stringify([
+          {
+            title: "Whitespace source",
+            url: "https://example.com/whitespace",
+            [field]: `${" ".repeat(1_000)}Visible summary`,
+          },
+        ]),
+      );
+
+      expect(html).toContain(">Visible summary</div>");
+    },
+  );
+
+  it.each(["snippet", "content"])(
+    "does not split a surrogate pair when bounding %s",
+    (field) => {
+      const html = renderToolCall(
+        "web_search",
+        { query: "news" },
+        JSON.stringify([
+          {
+            title: "Unicode source",
+            url: "https://example.com/unicode",
+            [field]: `${"s".repeat(998)}🌍 end`,
+          },
+        ]),
+      );
+
+      expect(html).toContain(`${"s".repeat(998)}…</div>`);
+      expect(html).not.toContain("🌍");
+    },
+  );
+
+  it("keeps source details when both summary fields are invalid", () => {
+    const html = renderToolCall(
+      "web_search",
+      { query: "news" },
+      JSON.stringify([
+        {
+          title: "Source without summary",
+          url: "https://example.com/source",
+          snippet: { text: "invalid" },
+          content: ["invalid"],
+        },
+      ]),
+    );
+
+    expect(html).toContain("Source without summary");
+    expect(html).toContain(">https://example.com/source</bdi>");
+    expect(html).not.toContain("[object Object]");
+    expect(anchorCount(html)).toBe(1);
+  });
+
+  it("keeps duplicate URLs as separate ordered source rows", () => {
+    const html = renderToolCall(
+      "web_search",
+      { query: "news" },
+      JSON.stringify([
+        {
+          title: "First source",
+          url: "https://example.com/shared",
+          snippet: "FIRST_SNIPPET",
+        },
+        {
+          title: "Second source",
+          url: "https://example.com/shared",
+          snippet: "SECOND_SNIPPET",
+        },
+      ]),
+    );
+
+    const rows = html.match(/<li\b[^>]*>[\s\S]*?<\/li>/g) ?? [];
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain("First source");
+    expect(rows[0]).toContain("FIRST_SNIPPET");
+    expect(rows[0]).not.toContain("SECOND_SNIPPET");
+    expect(rows[1]).toContain("Second source");
+    expect(rows[1]).toContain("SECOND_SNIPPET");
+    expect(rows[1]).not.toContain("FIRST_SNIPPET");
+  });
+
+  it("renders summary markup as plain text", () => {
+    const html = renderToolCall(
+      "web_search",
+      { query: "news" },
+      JSON.stringify([
+        {
+          title: "Plain text source",
+          url: "https://example.com/source",
+          snippet: "<b>SNIPPET_ONLY</b>",
+        },
+      ]),
+    );
+
+    expect(html).toContain("&lt;b&gt;SNIPPET_ONLY&lt;/b&gt;");
+    expect(html).not.toContain("<b>SNIPPET_ONLY</b>");
+  });
+
+  it("isolates URL text and percent-encodes bidi controls without changing the href", () => {
+    const rawUrl =
+      "https://example.com/\u061Ca\u200Eb\u200Fc\u202Ad\u202Be\u202Cf\u202Dg\u202Eh\u2066i\u2067j\u2068k\u2069l";
+    const html = renderToolCall(
+      "web_search",
+      { query: "news" },
+      JSON.stringify([
+        { title: "Bidi source", url: rawUrl, snippet: "SNIPPET_ONLY" },
+      ]),
+    );
+
+    expect(html).toContain(`href="${rawUrl}"`);
+    expect(html).toContain('<bdi dir="ltr"');
+    expect(html).toContain(
+      ">https://example.com/%D8%9Ca%E2%80%8Eb%E2%80%8Fc%E2%80%AAd%E2%80%ABe%E2%80%ACf%E2%80%ADg%E2%80%AEh%E2%81%A6i%E2%81%A7j%E2%81%A8k%E2%81%A9l</bdi>",
+    );
+    expect(anchorCount(html)).toBe(1);
+  });
+
+  it("keeps unsafe links blocked inside a Webz response envelope", () => {
+    const html = renderToolCall(
+      "web_search",
+      { query: "news" },
+      JSON.stringify({
+        query: "news",
+        returned_results: 1,
+        results: [
+          {
+            title: "Unsafe source",
+            url: "javascript:alert(1)",
+            content: "",
+            published_at: "",
+            source: {},
+          },
+        ],
+      }),
+    );
+    expect(unsafeMarkerCount(html)).toBe(1);
+    expect(anchorCount(html)).toBe(0);
+  });
+
+  it.each([
+    null,
+    { results: null },
+    { results: {} },
+    { error: "Webz request failed" },
+    { results: [] },
+  ])(
+    "renders a search step without links for an empty or invalid envelope %j",
+    (payload) => {
+      const html = renderToolCall(
+        "web_search",
+        { query: "news" },
+        JSON.stringify(payload),
+      );
+      expect(html).toContain("news");
+      expect(anchorCount(html)).toBe(0);
+    },
+  );
+
   it("renders unresolved streaming assistant text before a tool call arrives", () => {
     const html = renderGroup(
       [
@@ -534,13 +862,27 @@ describe("scheduler tool steps", () => {
   ] as const;
 
   it.each(actions)("labels schedule_task %s in en and zh", (action, en, zh) => {
-    expect(
-      scheduleToolLabel("schedule_task", { action }, undefined, enUS),
-    ).toBe(en);
-    expect(
-      scheduleToolLabel("schedule_task", { action }, undefined, zhCN),
-    ).toBe(zh);
+    expect(scheduleToolLabel("schedule_task", { action }, {}, enUS)).toBe(en);
+    expect(scheduleToolLabel("schedule_task", { action }, {}, zhCN)).toBe(zh);
   });
+
+  it.each([undefined, ""])(
+    "does not announce a completed operation for %j",
+    (result) => {
+      expect(
+        scheduleToolLabel("schedule_task", { action: "create" }, result, enUS),
+      ).toBe("Scheduled task operation");
+      expect(
+        scheduleToolLabel("schedule_task", { action: "create" }, result, zhCN),
+      ).toBe("定时任务操作");
+      expect(scheduleToolLabel("stop_scheduled_task", {}, result, enUS)).toBe(
+        "Pause this scheduled task",
+      );
+      expect(scheduleToolLabel("stop_scheduled_task", {}, result, zhCN)).toBe(
+        "暂停此定时任务",
+      );
+    },
+  );
 
   it("labels a coded error result as a failed change", () => {
     const error = { error: "Ask which timezone", code: "timezone_required" };
@@ -562,20 +904,15 @@ describe("scheduler tool steps", () => {
       "定时任务操作没有成功",
     );
     expect(
-      scheduleToolLabel(
-        "schedule_task",
-        { action: "toString" },
-        undefined,
-        enUS,
-      ),
+      scheduleToolLabel("schedule_task", { action: "toString" }, {}, enUS),
     ).toBe("Managed scheduled tasks");
   });
 
   it("labels the self-stop and ignores other tools", () => {
-    expect(scheduleToolLabel("stop_scheduled_task", {}, undefined, enUS)).toBe(
+    expect(scheduleToolLabel("stop_scheduled_task", {}, {}, enUS)).toBe(
       "Paused this scheduled task (takes effect when this run ends)",
     );
-    expect(scheduleToolLabel("stop_scheduled_task", {}, undefined, zhCN)).toBe(
+    expect(scheduleToolLabel("stop_scheduled_task", {}, {}, zhCN)).toBe(
       "已暂停此定时任务（本次运行结束后生效）",
     );
     expect(scheduleToolLabel("bash", {}, undefined, enUS)).toBeNull();
@@ -701,6 +1038,42 @@ describe("MessageGroup tool links", () => {
     expect(html).not.toContain("<a");
   });
 
+  // A tool's schema can make a display arg an object or an array (rich text,
+  // for example), and the call stays in the thread history, so a throw here
+  // would break the thread on every reload.
+  it.each([
+    ["mcp_lookup", "description", "Use &quot;mcp_lookup&quot; tool"],
+    ["ls", "description", "List folder"],
+    ["ls", "path", "Inspect"],
+    ["read_file", "description", "Read file"],
+    ["read_file", "path", "Inspect"],
+    ["write_file", "description", "Write file"],
+    ["str_replace", "description", "Write file"],
+    ["bash", "description", "Execute command"],
+    ["bash", "command", "Inspect"],
+  ])("renders a %s step whose %s arg is not a string", (name, key, label) => {
+    for (const value of [
+      { text: "Roadmap" },
+      [{ type: "text", text: { content: "Roadmap" } }],
+    ]) {
+      const html = renderToolCall(name, {
+        description: "Inspect",
+        path: "/mnt/user-data/workspace",
+        command: "ls",
+        [key]: value,
+      });
+
+      expect(html).toContain(label);
+      expect(html).not.toContain("Roadmap");
+    }
+  });
+
+  it("labels a generic step with an empty description by its tool name", () => {
+    const html = renderToolCall("mcp_lookup", { description: "" });
+
+    expect(html).toContain("Use &quot;mcp_lookup&quot; tool");
+  });
+
   // Persisted or mid-stream tool calls can arrive without an args object;
   // every specialized branch reads args, so none may throw on its absence.
   it.each([
@@ -732,6 +1105,30 @@ describe("MessageGroup tool links", () => {
 
       expect(render).not.toThrow();
     }
+  });
+  it("renders nothing when all tool calls are promoted background-task receipts", () => {
+    const html = renderGroup([
+      {
+        id: "ai-1",
+        type: "ai",
+        content: "",
+        tool_calls: [{ id: "call-1", name: "start_background_task", args: {} }],
+      } as Message,
+      {
+        id: "tool-1",
+        type: "tool",
+        name: "start_background_task",
+        tool_call_id: "call-1",
+        content: JSON.stringify({ task_id: "task-1" }),
+        additional_kwargs: {
+          background_task_id: "task-1",
+          background_task_title: "Worker A",
+          background_task_status: "running",
+        },
+      } as Message,
+    ]);
+
+    expect(html).toBe("");
   });
 });
 
@@ -780,7 +1177,9 @@ function expectRenderedInOrder(html: string, needles: string[]) {
 function renderGroup(
   messages: Message[],
   props: Omit<ComponentProps<typeof MessageGroup>, "messages"> = {},
+  artifactPaths: readonly string[] | null = null,
 ) {
+  const group = createElement(MessageGroup, { ...props, messages });
   return renderToStaticMarkup(
     createElement(
       I18nContext.Provider,
@@ -791,7 +1190,13 @@ function renderGroup(
           t: enUS,
         },
       },
-      createElement(MessageGroup, { ...props, messages }),
+      artifactPaths === null
+        ? group
+        : createElement(
+            MessageArtifactPathsContext.Provider,
+            { value: artifactPaths },
+            group,
+          ),
     ),
   );
 }

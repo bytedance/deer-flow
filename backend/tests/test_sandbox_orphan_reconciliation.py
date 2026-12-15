@@ -454,6 +454,8 @@ def _make_provider_for_reconciliation(tmp_path=None, *, worker_id: str = "worker
         "replicas": 3,
     }
     provider._backend = MagicMock()
+    provider._backend.is_alive.return_value = True
+    provider._backend.probe_instance.return_value = "gone"
     provider._owner_id = worker_id
     provider._ownership_config = SandboxOwnershipConfig()
     if store is None:
@@ -745,12 +747,12 @@ def test_idle_reap_does_not_destroy_peer_owned_warm_entry():
     worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
     worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
     worker_b._config["idle_timeout"] = 60
-    now = time.time()
+    now = time.monotonic()
     info = SandboxInfo(
         sandbox_id="a99c8444",
         sandbox_url="http://localhost:8080",
         container_name="deer-flow-sandbox-a99c8444",
-        created_at=now - 50,
+        created_at=time.time() - 50,
     )
     # Simulate the bad old path: B already has it in warm (or adopted wrongly).
     worker_b._warm_pool["a99c8444"] = (info, now - 61)
@@ -791,7 +793,7 @@ def test_multi_worker_release_then_peer_reconcile_cannot_kill():
     worker_a._backend = backend
     worker_a._config["idle_timeout"] = 60
     # A released to warm and holds the lease.
-    worker_a._warm_pool[sid] = (info, time.time())
+    worker_a._warm_pool[sid] = (info, time.monotonic())
     worker_a._publish_ownership(sid)
 
     worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
@@ -801,7 +803,7 @@ def test_multi_worker_release_then_peer_reconcile_cannot_kill():
     assert sid not in worker_b._warm_pool
 
     # Even if B somehow had it warm, reap must refuse.
-    worker_b._warm_pool[sid] = (info, time.time() - 61)
+    worker_b._warm_pool[sid] = (info, time.monotonic() - 61)
     worker_b._reap_expired_warm(idle_timeout=60)
     assert sid not in destroyed
     assert sid in running
@@ -1013,7 +1015,7 @@ def test_renewal_keeps_the_sandbox_when_the_store_cannot_answer():
     worker._sandboxes["live02"] = sandbox
     worker._sandbox_infos["live02"] = info
     worker._thread_sandboxes[("u1", "t1")] = "live02"
-    worker._warm_pool["warm02"] = (info, time.time())
+    worker._warm_pool["warm02"] = (info, time.monotonic())
 
     worker._renew_owned_leases()
 
@@ -1161,7 +1163,7 @@ def test_renewal_covers_warm_entries_not_just_active():
         created_at=time.time(),
     )
     worker._sandboxes["active01"] = MagicMock()
-    worker._warm_pool["warm01"] = (info, time.time())
+    worker._warm_pool["warm01"] = (info, time.monotonic())
     worker._publish_ownership("active01")
     worker._publish_ownership("warm01")
 
@@ -1189,7 +1191,7 @@ def test_renewal_does_not_forget_a_warm_entry_mid_teardown():
         container_name="deer-flow-sandbox-warm-stop",
         created_at=time.time(),
     )
-    worker._warm_pool["warm-stop"] = (info, time.time())
+    worker._warm_pool["warm-stop"] = (info, time.monotonic())
     worker._publish_ownership("warm-stop")
 
     stop_started = threading.Event()
@@ -1250,7 +1252,7 @@ def test_lost_lease_drops_sandbox_without_destroying_container():
     worker_a._sandboxes["moved01"] = sandbox
     worker_a._sandbox_infos["moved01"] = info
     worker_a._thread_sandboxes[("u1", "t1")] = "moved01"
-    worker_a._last_activity["moved01"] = time.time()
+    worker_a._last_activity["moved01"] = time.monotonic()
     worker_a._publish_ownership("moved01")
 
     # The thread's next turn routes to B, which takes over ownership.
@@ -1583,7 +1585,7 @@ def test_teardown_marker_is_held_for_a_stop_that_outlives_the_lease_ttl():
         release_stop.wait(timeout=5)
 
     worker_a._backend.destroy = MagicMock(side_effect=slow_destroy)
-    worker_a._warm_pool["doomed1"] = (info, time.time())
+    worker_a._warm_pool["doomed1"] = (info, time.monotonic())
 
     reaper = threading.Thread(
         target=lambda: worker_a._destroy_warm_entry("doomed1", info, reason="idle_timeout", still_reapable=lambda: True),
@@ -1608,18 +1610,8 @@ def test_teardown_marker_is_held_for_a_stop_that_outlives_the_lease_ttl():
     assert worker_b._ownership.take("doomed1") is True
 
 
-def test_unhealthy_drop_holds_the_teardown_marker_for_its_stop():
-    """The third `del:`-marked stop path needs the same hold as the other two.
-
-    `_drop_unhealthy_sandbox` claims for destroy and then blocks on the backend
-    stop exactly like `_destroy_warm_entry` and `destroy()`. Its sibling test
-    `test_unhealthy_sandbox_owned_by_peer_is_not_destroyed` pins the *gate* — a
-    peer-owned container is not stopped — but never lets the marker **expire**
-    during an in-flight stop, which is the same blind spot that hid this window
-    on the other two paths. It untracks before claiming, so `_renew_owned_leases`
-    cannot see the id either: nothing refreshes the marker unless the stop holds
-    it.
-    """
+def test_unhealthy_drop_holds_the_teardown_marker_for_its_stop(tmp_path):
+    """An ownership heartbeat must cover physical retirement of a failed generation."""
     from deerflow.config.sandbox_config import SandboxOwnershipConfig
 
     lease_ttl = 0.15
@@ -1634,6 +1626,13 @@ def test_unhealthy_drop_holds_the_teardown_marker_for_its_stop():
         created_at=time.time(),
     )
 
+    from deerflow.community.aio_sandbox.quarantine import SandboxQuarantine
+
+    worker_a._quarantine = SandboxQuarantine(tmp_path, "test")
+    info.container_id = "old-generation"
+    worker_a._backend.probe_instance.return_value = "stopped"
+    worker_a._backend.inspect_runtime.return_value = info
+    worker_a._backend.is_absent.side_effect = [False, True]
     stop_entered = threading.Event()
     release_stop = threading.Event()
 
@@ -1857,7 +1856,7 @@ def test_teardown_release_waits_for_the_heartbeat_to_exit():
         assert blocking.heartbeat_blocked.wait(timeout=5), "the heartbeat never issued a refresh claim"
 
     worker_a._backend.destroy = MagicMock(side_effect=slow_destroy)
-    worker_a._warm_pool["defer1"] = (info, time.time())
+    worker_a._warm_pool["defer1"] = (info, time.monotonic())
 
     reaper = threading.Thread(
         target=lambda: worker_a._destroy_warm_entry("defer1", info, reason="idle_timeout", still_reapable=lambda: True),
@@ -1900,7 +1899,7 @@ def test_evict_keeps_the_warm_entry_when_the_claim_is_refused():
         container_name="deer-flow-sandbox-peer01",
         created_at=time.time(),
     )
-    worker_a._warm_pool["peer01"] = (info, time.time() - 5)
+    worker_a._warm_pool["peer01"] = (info, time.monotonic() - 5)
     # A peer owns it, so A's eviction claim is refused.
     worker_b._publish_ownership("peer01")
 
@@ -1929,7 +1928,7 @@ def test_reclaim_drops_a_container_a_peer_is_destroying():
         container_name="deer-flow-sandbox-dying02",
         created_at=time.time(),
     )
-    worker_a._warm_pool["dying02"] = (info, time.time())
+    worker_a._warm_pool["dying02"] = (info, time.monotonic())
     worker_a._check_tracked_sandbox_alive = MagicMock(return_value=True)
 
     # B's reaper marks the teardown; its stop is in flight.
@@ -1987,9 +1986,9 @@ def test_shutdown_does_not_stop_a_peers_warm_container():
     mine = SandboxInfo(sandbox_id="mine01", sandbox_url="http://localhost:8080", container_name="c-mine01", created_at=time.time())
     theirs = SandboxInfo(sandbox_id="peer02", sandbox_url="http://localhost:8081", container_name="c-peer02", created_at=time.time())
 
-    worker_a._warm_pool["mine01"] = (mine, time.time())
+    worker_a._warm_pool["mine01"] = (mine, time.monotonic())
     worker_a._publish_ownership("mine01")
-    worker_a._warm_pool["peer02"] = (theirs, time.time())
+    worker_a._warm_pool["peer02"] = (theirs, time.monotonic())
     worker_b._publish_ownership("peer02")  # a live peer owns this one
 
     worker_a.shutdown()
@@ -2018,7 +2017,7 @@ def test_teardown_heartbeat_stops_when_the_stop_returns():
         container_name="deer-flow-sandbox-doomed2",
         created_at=time.time(),
     )
-    worker_a._warm_pool["doomed2"] = (info, time.time())
+    worker_a._warm_pool["doomed2"] = (info, time.monotonic())
 
     assert worker_a._destroy_warm_entry("doomed2", info, reason="idle_timeout", still_reapable=lambda: True) is True
 
@@ -2097,7 +2096,7 @@ def test_refused_idle_destroy_keeps_the_warm_entry():
         container_name="deer-flow-sandbox-warmpeer",
         created_at=time.time(),
     )
-    worker_a._warm_pool["warmpeer"] = (info, time.time() - 999)
+    worker_a._warm_pool["warmpeer"] = (info, time.monotonic() - 999)
     worker_b._publish_ownership("warmpeer")
 
     worker_a._reap_expired_warm(idle_timeout=60)
@@ -2121,7 +2120,10 @@ def test_unhealthy_sandbox_owned_by_peer_is_not_destroyed():
     worker_a._sandbox_infos["sick01"] = info
     worker_b._publish_ownership("sick01")
 
-    worker_a._drop_unhealthy_sandbox("sick01", "failed health check")
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    with pytest.raises(SandboxRecoveryDeferredError):
+        worker_a._drop_unhealthy_sandbox("sick01", "failed health check")
 
     worker_a._backend.destroy.assert_not_called()
     assert shared.owner("sick01") == "worker-b"
@@ -2247,7 +2249,7 @@ def _active_sandbox(provider, sandbox_id, info, *, thread_key=("u", "t1")):
 
     provider._sandboxes[sandbox_id] = AioSandbox(id=sandbox_id, base_url=info.sandbox_url)
     provider._sandbox_infos[sandbox_id] = info
-    provider._last_activity[sandbox_id] = time.time()
+    provider._last_activity[sandbox_id] = time.monotonic()
     provider._thread_sandboxes[thread_key] = sandbox_id
     provider._backend.is_alive.return_value = True
 
@@ -2327,7 +2329,7 @@ def test_warm_reaper_does_not_stop_a_container_this_instance_just_reclaimed(reas
     provider._ownership = gate
     info = _info("warm1")
     # Old enough for the idle reaper; the only entry, so also the eviction pick.
-    provider._warm_pool["warm1"] = (info, time.time() - 10_000)
+    provider._warm_pool["warm1"] = (info, time.monotonic() - 10_000)
     provider._ownership._inner.take("warm1")
 
     reap = provider._evict_oldest_warm if reap_name == "_evict_oldest_warm" else lambda: provider._reap_expired_warm(600)
@@ -2359,7 +2361,7 @@ def test_idle_destroy_does_not_stop_a_container_this_instance_just_reused():
     provider._ownership = gate
     info = _info("idle1")
     _active_sandbox(provider, "idle1", info)
-    provider._last_activity["idle1"] = 0.0  # long idle
+    provider._last_activity["idle1"] = time.monotonic() - 10_000  # long idle
     provider._ownership._inner.take("idle1")
 
     handed_out = _run_reap_vs_promote(
@@ -2386,7 +2388,7 @@ def test_reuse_does_not_return_a_sandbox_reserved_during_its_health_check():
     provider._ownership = gate
     info = _info("idlerace")
     _active_sandbox(provider, "idlerace", info)
-    provider._last_activity["idlerace"] = 0.0
+    provider._last_activity["idlerace"] = time.monotonic() - 10_000
     provider._ownership._inner.take("idlerace")
 
     health_started, let_health_finish = threading.Event(), threading.Event()
@@ -2466,23 +2468,14 @@ def test_discovery_does_not_install_a_sandbox_reserved_while_publishing():
 
 
 def test_unhealthy_drop_refuses_discovery_of_the_container_it_is_stopping():
-    """`_drop_unhealthy_sandbox` untracks first, so discovery is its open window.
-
-    Once the maps are cleared, an acquire misses both caches and falls through to
-    backend discovery, which finds the still-running container. `take()` only
-    refuses a `del:` lease, and this path's claim has not run yet — so without a
-    local reservation the acquire is handed a container this instance is about
-    to stop.
-    """
+    """A discovery cannot republish a generation while a health-based teardown is claiming it."""
     provider = _make_provider_for_reconciliation()
     info = _info("sick1")
     _active_sandbox(provider, "sick1", info)
     provider._ownership.take("sick1")
     # Block at the claim, not at the stop: after the claim the `del:` marker is
     # already published and the store refuses the take by itself, so gating any
-    # later would pass without the reservation existing at all. The window that
-    # needs the reservation is untrack -> claim, where the lease still says
-    # `own:us` and `take()` succeeds.
+    # later would pass without the local reservation.
     gate = _GateOnClaim(provider._ownership)
     provider._ownership = gate
 
@@ -2622,14 +2615,14 @@ def test_idle_destroy_skips_a_sandbox_re_acquired_after_the_idle_snapshot():
     provider = _make_provider_for_reconciliation()
     info = _info("idle2")
     _active_sandbox(provider, "idle2", info)
-    provider._last_activity["idle2"] = 0.0
+    provider._last_activity["idle2"] = time.monotonic() - 10_000
     provider._ownership.take("idle2")
 
     real_destroy_tracked = provider._destroy_tracked
 
     def turn_lands_first(sandbox_id, **kwargs):
         # A turn arrives between the idle snapshot and the reservation.
-        provider._last_activity[sandbox_id] = time.time()
+        provider._last_activity[sandbox_id] = time.monotonic()
         return real_destroy_tracked(sandbox_id, **kwargs)
 
     provider._destroy_tracked = turn_lands_first
@@ -2780,16 +2773,7 @@ def test_reuse_falls_through_when_its_entry_is_dropped_while_publishing():
 
 
 def test_reconcile_does_not_adopt_a_container_this_instance_is_tearing_down():
-    """Adoption is a promote, so it needs the same reservation check as the rest.
-
-    `_drop_unhealthy_sandbox` untracks before it claims, so in that window the
-    container is running, untracked, and still carries our own `own:` lease —
-    exactly the shape this loop adopts. Neither guard in the loop excludes it:
-    the claim succeeds because the lease is ours, and on the `memory` store the
-    recovery grace is skipped outright (`supports_cross_process = False`), so
-    nothing stands in the way at all. Adopting parks a container in the warm pool
-    moments before its stop lands, leaving a dead entry for the next reclaim.
-    """
+    """The active entry must not be adopted into the warm pool during retirement."""
     provider = _make_provider_for_reconciliation()
     info = _info("reap1")
     _active_sandbox(provider, "reap1", info)
@@ -2810,7 +2794,7 @@ def test_reconcile_does_not_adopt_a_container_this_instance_is_tearing_down():
     reaper.start()
     try:
         assert at_claim.wait(timeout=5), "the drop never reached its claim"
-        # Untracked, still running, and the `del:` marker is not written yet.
+        # The runtime is still present and the teardown lease is not written yet.
         provider._reconcile_orphans()
         assert "reap1" not in provider._warm_pool, "reconcile adopted a container this instance is stopping"
     finally:
@@ -2829,7 +2813,7 @@ def test_teardown_reservation_is_cleared_once_the_stop_returns():
     """
     provider = _make_provider_for_reconciliation()
     info = _info("cleared")
-    provider._warm_pool["cleared"] = (info, time.time() - 10_000)
+    provider._warm_pool["cleared"] = (info, time.monotonic() - 10_000)
     provider._ownership.take("cleared")
 
     assert provider._destroy_warm_entry("cleared", info, reason="idle_timeout", still_reapable=lambda: True) is True
@@ -2849,7 +2833,7 @@ def test_reclaim_does_not_hand_out_a_container_a_reaper_is_stopping():
     """
     provider = _make_provider_for_reconciliation()
     info = _info("handout")
-    provider._warm_pool["handout"] = (info, time.time() - 10_000)
+    provider._warm_pool["handout"] = (info, time.monotonic() - 10_000)
     provider._ownership.take("handout")
 
     # Park reclaim between its `take()` and its install.
@@ -2899,7 +2883,7 @@ def test_warm_entry_is_removed_before_its_teardown_reservation_is_released():
     """
     provider = _make_provider_for_reconciliation()
     info = _info("ordered")
-    provider._warm_pool["ordered"] = (info, time.time() - 10_000)
+    provider._warm_pool["ordered"] = (info, time.monotonic() - 10_000)
     provider._ownership.take("ordered")
 
     observed = {}
@@ -2927,7 +2911,7 @@ def test_reclaim_short_circuits_a_reserved_entry_without_touching_the_backend():
     """
     provider = _make_provider_for_reconciliation()
     info = _info("shortcut")
-    provider._warm_pool["shortcut"] = (info, time.time())
+    provider._warm_pool["shortcut"] = (info, time.monotonic())
     provider._ownership = MagicMock(wraps=provider._ownership)
     with provider._lock:
         provider._local_teardown.add("shortcut")
@@ -2977,7 +2961,7 @@ def test_registering_a_sandbox_clears_any_stale_warm_entry(register):
     """
     provider = _make_provider_for_reconciliation()
     info = _info("stale")
-    provider._warm_pool["stale"] = (info, time.time())
+    provider._warm_pool["stale"] = (info, time.monotonic())
 
     if register == "discovered":
         provider._register_discovered_sandbox("t1", info, user_id="u")

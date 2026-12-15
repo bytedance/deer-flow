@@ -46,6 +46,7 @@ import {
   onceRunAtInstant,
   parseCron,
   serializeCron,
+  storedScheduleSpec,
   utcToZonedLocalInput,
 } from "@/core/scheduled-tasks/cron";
 import { browserTimeZone } from "@/core/scheduled-tasks/format";
@@ -57,6 +58,7 @@ import { RECIPES, type Recipe } from "@/core/scheduled-tasks/recipes";
 import type { ScheduledTask } from "@/core/scheduled-tasks/types";
 import { cn } from "@/lib/utils";
 
+import { NotificationGroupSelect } from "./notification-group";
 import { DEFAULT_ASSISTANT_ID, fill, isFrequentSchedule } from "./shared";
 
 export type TaskFormMode = "create" | "edit" | "duplicate";
@@ -83,6 +85,7 @@ export type TaskFormState = {
   assistantId: string;
   contextMode: ContextMode;
   chatId: string;
+  notificationGroupConnectionId: string;
 };
 
 const DEFAULT_SCHEDULE: ScheduleValue = {
@@ -92,19 +95,9 @@ const DEFAULT_SCHEDULE: ScheduleValue = {
 };
 
 function scheduleOf(task: ScheduledTask): ScheduleValue {
-  const spec = task.schedule_spec as {
-    cron?: unknown;
-    run_at?: unknown;
-    every_seconds?: unknown;
-  };
   return {
     schedule_type: task.schedule_type,
-    schedule_spec: {
-      cron: typeof spec.cron === "string" ? spec.cron : undefined,
-      run_at: typeof spec.run_at === "string" ? spec.run_at : undefined,
-      every_seconds:
-        typeof spec.every_seconds === "number" ? spec.every_seconds : undefined,
-    },
+    schedule_spec: storedScheduleSpec(task),
     timezone: task.timezone || browserTimeZone(),
   };
 }
@@ -133,6 +126,7 @@ export function initialFormState(
         assistantId: DEFAULT_ASSISTANT_ID,
         contextMode: "fresh_thread_per_run",
         chatId: "",
+        notificationGroupConnectionId: "",
       },
       endAtDropped: false,
     };
@@ -160,6 +154,8 @@ export function initialFormState(
       assistantId: task.assistant_id ?? DEFAULT_ASSISTANT_ID,
       contextMode: task.context_mode,
       chatId: task.thread_id ?? "",
+      notificationGroupConnectionId:
+        task.notification_group_connection_id ?? "",
     },
     endAtDropped: endAtPassed,
   };
@@ -168,7 +164,8 @@ export function initialFormState(
 function sameSchedule(task: ScheduledTask, value: ScheduleValue): boolean {
   if (task.schedule_type !== value.schedule_type) return false;
   if ((task.timezone || "UTC") !== (value.timezone || "UTC")) return false;
-  const spec = task.schedule_spec;
+  const spec = storedScheduleSpec(task);
+  if (!hasScheduleSpec(spec)) return false;
   const next = value.schedule_spec;
   switch (value.schedule_type) {
     case "once":
@@ -269,6 +266,10 @@ export function createPayload(
   if (valid.endAt) payload.end_at = valid.endAt;
   const stop = normalizeText(state.stopCondition);
   if (stop) payload.stop_condition = stop;
+  if (state.notificationGroupConnectionId) {
+    payload.notification_group_connection_id =
+      state.notificationGroupConnectionId;
+  }
   return payload;
 }
 
@@ -318,6 +319,10 @@ export function updatePayload(
       ? task.end_at != null
       : !task.end_at || minute(valid.endAt) !== minute(task.end_at);
   if (endChanged) updates.end_at = valid.endAt;
+  const notificationGroup = state.notificationGroupConnectionId || null;
+  if (notificationGroup !== (task.notification_group_connection_id ?? null)) {
+    updates.notification_group_connection_id = notificationGroup;
+  }
   return updates;
 }
 
@@ -669,6 +674,12 @@ function TaskForm({
             {st.form.frequentNeedsCap}
           </p>
         )}
+
+        <NotificationGroupSelect
+          id={id("notification-group")}
+          value={state.notificationGroupConnectionId}
+          onChange={(value) => set("notificationGroupConnectionId", value)}
+        />
 
         <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
           <CollapsibleTrigger asChild>

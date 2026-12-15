@@ -4,20 +4,33 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from langchain.tools import ToolRuntime
+from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode
 from langgraph.types import Overwrite
 
-from deerflow.sandbox.exceptions import SandboxNotFoundError
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message, tool_result_for_model
+from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxNotFoundError
 from deerflow.sandbox.lease import SANDBOX_LEASE_OWNER_CONTEXT_KEY, get_sandbox_lease_manager
+from deerflow.sandbox.recovery import SandboxInstanceRef
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider, reset_sandbox_provider, set_sandbox_provider
 from deerflow.sandbox.search import GrepMatch
 from deerflow.sandbox.tools import (
     _run_sync_tool_after_async_sandbox_init,
+    bash_tool,
     ensure_sandbox_initialized,
     ensure_sandbox_initialized_async,
+    glob_tool,
+    grep_tool,
+    ls_tool,
+    read_file_tool,
+    str_replace_tool,
+    write_file_tool,
 )
 
 
@@ -142,6 +155,56 @@ def _make_runtime(state: dict) -> ToolRuntime:
         tool_call_id="call-1",
         store=None,
     )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("tool", "args", "reason", "explanation"),
+    [
+        (bash_tool, {"command": "echo test"}, "capacity", "sandbox pool is busy"),
+        (ls_tool, {"path": "/mnt/user-data/workspace"}, "capacity", "sandbox pool is busy"),
+        (glob_tool, {"path": "/mnt/user-data/workspace", "pattern": "*.txt"}, "capacity", "sandbox pool is busy"),
+        (grep_tool, {"path": "/mnt/user-data/workspace", "pattern": "test"}, "capacity", "sandbox pool is busy"),
+        (read_file_tool, {"path": "/mnt/user-data/workspace/note.txt"}, "capacity", "sandbox pool is busy"),
+        (str_replace_tool, {"path": "/mnt/user-data/workspace/note.txt", "old_str": "a", "new_str": "b"}, "capacity", "sandbox pool is busy"),
+        (write_file_tool, {"path": "/mnt/user-data/workspace/note.txt", "content": "note"}, "shutdown", "provider is shutting down"),
+        (ls_tool, {"path": "/mnt/user-data/workspace"}, "capacity_backend", "sandbox capacity service is unavailable"),
+        (ls_tool, {"path": "/mnt/user-data/workspace"}, "capacity_initializing", "sandbox capacity service is initializing"),
+        (ls_tool, {"path": "/mnt/user-data/workspace"}, "other", "capacity is temporarily unavailable"),
+    ],
+    ids=["bash", "ls", "glob", "grep", "read-file", "str-replace", "write-file", "backend-unavailable", "initializing", "other-reason"],
+)
+async def test_capacity_rejection_reaches_the_model(tool, args, reason, explanation, asynchronous, monkeypatch):
+    error = SandboxCapacityExceededError(replicas=2, retry_after_seconds=17, reason=reason)
+    provider = _FallthroughProvider()
+    acquire = AsyncMock(side_effect=error) if asynchronous else Mock(side_effect=error)
+    monkeypatch.setattr(provider, "acquire_async" if asynchronous else "acquire", acquire)
+    graph = StateGraph(MessagesState).add_node("tools", ToolNode([tool])).add_edge(START, "tools").compile()
+    inputs = {"messages": [AIMessage(content="", tool_calls=[{"name": tool.name, "args": args, "id": "call-1"}])]}
+    config = {"configurable": {"thread_id": "capacity-test"}}
+
+    set_sandbox_provider(provider)
+    try:
+        result = await graph.ainvoke(inputs, config) if asynchronous else await asyncio.to_thread(graph.invoke, inputs, config)
+    finally:
+        reset_sandbox_provider()
+
+    acquire.assert_called_once()
+    if asynchronous:
+        acquire.assert_awaited_once()
+    message = result["messages"][-1]
+    assert isinstance(message, ToolMessage)
+    assert (message.tool_call_id, message.name, message.status) == ("call-1", tool.name, "error")
+    meta = normalize_tool_message(message).additional_kwargs[TOOL_META_KEY]
+    assert meta["error_type"] == "capacity"
+    assert meta["recommended_next_action"] == "retry_later"
+    assert meta["retry_after_seconds"] == 17
+    assert meta["recoverable_by_model"] is True
+    model_message = tool_result_for_model(message)
+    assert explanation in model_message.content
+    assert "17 seconds" in model_message.content
+    assert "tell the user" in model_message.content
 
 
 def test_post_acquire_lookup_failure_unwinds_sync_execution_lease() -> None:
@@ -560,4 +623,90 @@ async def test_cancelled_async_tool_drains_worker_before_execution_lease_cleanup
     finally:
         allow_worker.set()
         await asyncio.to_thread(worker_finished.wait, 2)
+        reset_sandbox_provider()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_checkpoint_without_owner_acquires_and_cleans_its_exact_client(asynchronous):
+    class InstanceProvider(_RecordingProvider):
+        supports_instance_recovery = True
+
+        def __init__(self):
+            super().__init__()
+            self.lookups = []
+            self.released_refs = []
+
+        def get(self, sandbox_id):
+            return self.sandbox if sandbox_id == self.sandbox.id else None
+
+        def get_scoped(self, sandbox_id, *, thread_id, user_id):
+            self.lookups.append((sandbox_id, thread_id, user_id))
+            return None  # The checkpoint ID came from another user's sandbox.
+
+        def acquire_instance(self, thread_id=None, *, user_id=None):
+            assert (thread_id, user_id) == ("thread", "user")
+            return SandboxInstanceRef(self.sandbox.id, self.sandbox)
+
+        async def acquire_instance_async(self, thread_id=None, *, user_id=None):
+            return self.acquire_instance(thread_id, user_id=user_id)
+
+        def release_instance(self, ref):
+            self.released_refs.append(ref)
+
+    provider = InstanceProvider()
+    set_sandbox_provider(provider)
+    try:
+        runtime = _make_runtime({"sandbox": {"sandbox_id": "foreign"}})
+        runtime.context.update(thread_id="thread", user_id="user")
+        client = await ensure_sandbox_initialized_async(runtime) if asynchronous else ensure_sandbox_initialized(runtime)
+        owner = runtime.context[SANDBOX_LEASE_OWNER_CONTEXT_KEY]
+        assert client is provider.sandbox
+        assert provider.lookups == [("foreign", "thread", "user")]
+        assert runtime.state["sandbox"] == {"sandbox_id": client.id}
+
+        # Existing context and checkpoint carry a string id but the holder also
+        # retains the old client, including after its provider publishes a successor.
+        provider.sandbox = type(client)(client.id)
+        manager = get_sandbox_lease_manager(provider)
+        await manager.release_async(owner)
+        assert provider.released_refs == [SandboxInstanceRef(client.id, client)]
+        assert client.released_scopes == [owner]
+        assert provider.sandbox.released_scopes == []
+        assert provider.released == []
+    finally:
+        reset_sandbox_provider()
+
+
+@pytest.mark.anyio
+async def test_async_tool_worker_uses_the_client_admitted_for_this_operation():
+    from deerflow.sandbox.tools import _run_sync_tool_after_async_sandbox_init
+
+    class InstanceProvider(_RecordingProvider):
+        supports_instance_recovery = True
+
+        def get_scoped(self, sandbox_id, *, thread_id, user_id):
+            return self.get(sandbox_id)
+
+        def release_instance(self, ref):
+            self.released.append(ref)
+
+    provider = InstanceProvider()
+    set_sandbox_provider(provider)
+    old = provider.sandbox
+    replacement = type(old)(old.id)
+    runtime = _make_runtime({"sandbox": {"sandbox_id": "parent-sandbox"}})
+    runtime.context.update(thread_id="thread", user_id="user")
+
+    def worker(call_runtime):
+        # The provider has published another generation while the asynchronously
+        # admitted operation was still waiting for its worker thread.
+        provider.sandbox = replacement
+        assert ensure_sandbox_initialized(call_runtime) is old
+        return "ok"
+
+    try:
+        assert await _run_sync_tool_after_async_sandbox_init(worker, runtime) == "ok"
+        assert await ensure_sandbox_initialized_async(runtime) is replacement
+    finally:
         reset_sandbox_provider()

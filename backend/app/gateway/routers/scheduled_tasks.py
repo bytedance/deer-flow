@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import AwareDatetime, BaseModel, Field
 
+from app.channels.capabilities import supports_proactive_group_notifications
+from app.channels.notification_groups import is_notification_group
 from app.gateway.authz import require_permission
 from app.gateway.deps import (
     get_config,
@@ -18,10 +22,13 @@ from app.gateway.deps import (
     get_scheduled_task_run_repo,
     get_scheduled_task_service,
     get_thread_store,
+    get_user_repository,
     is_scheduler_running,
+    require_admin_user,
 )
+from app.gateway.routers.auth import require_session_source
 from app.gateway.scheduled_task_errors import active_occurrence_error, active_occurrence_message, repository_error, scheduler_error
-from app.gateway.scheduled_task_validation import prepare_resume_updates, validate_scheduled_task_create, validate_scheduled_task_update
+from app.gateway.scheduled_task_validation import expected_schedule_for_update, prepare_resume_updates, validate_scheduled_task_create, validate_scheduled_task_update
 from app.scheduler.service import TASK_CHANGED_ERROR
 from deerflow.config.agents_config import AGENT_NAME_PATTERN, load_agent_config
 from deerflow.persistence.scheduled_tasks import ActiveScheduledTaskMutationConflict, ScheduledTaskQuotaExceeded
@@ -34,9 +41,10 @@ from deerflow.scheduler.schedules import (
     normalize_cron_expression,
     validate_timezone,
 )
+from deerflow.trace_context import get_current_trace_id
 from deerflow.utils.thread_id import ThreadId
 
-router = APIRouter(prefix="/api", tags=["scheduled-tasks"])
+logger = logging.getLogger(__name__)
 
 _DEFAULT_ASSISTANT_ID = "lead_agent"
 
@@ -50,6 +58,68 @@ def _authentication_required() -> HTTPException:
 
 def _task_not_found() -> HTTPException:
     return scheduler_error(404, "task_not_found", "Scheduled task not found")
+
+
+async def _audit_owner_selection(request: Request) -> AsyncIterator[None]:
+    if "owner_user_id" not in request.query_params:
+        yield
+        return
+
+    endpoint = request.scope["endpoint"]
+    status = None
+    try:
+        # An unsupported selector on a mutation must never silently act on the caller's own task.
+        if endpoint not in (list_scheduled_tasks, get_scheduled_task, pause_scheduled_task):
+            raise scheduler_error(422, "invalid_request", "This operation does not accept owner_user_id")
+        yield
+        status = 200
+    except HTTPException as exc:
+        status = exc.status_code
+        raise
+    finally:
+        logger.info(
+            "Scheduled task owner selection action=%s actor=%s owner=%s task=%r status=%s pause_committed=%s trace=%r",
+            endpoint.__name__,
+            getattr(getattr(request.state, "user", None), "id", None),
+            getattr(request.state, "scheduled_task_owner_id", None),
+            request.path_params.get("task_id", "")[:128],
+            status or "incomplete",
+            getattr(request.state, "scheduled_task_pause_committed", False),
+            get_current_trace_id(),
+        )
+
+
+router = APIRouter(prefix="/api", tags=["scheduled-tasks"], dependencies=[Depends(_audit_owner_selection)])
+
+
+async def _task_owner_id(request: Request, owner_user_id: str | None) -> str | None:
+    if owner_user_id is None:
+        user = await get_optional_user_from_request(request)
+        return str(user.id) if user is not None else None
+
+    require_session_source(request)
+    await require_admin_user(request, detail="Selecting a scheduled task owner requires an administrator")
+    if len(request.query_params.getlist("owner_user_id")) != 1:
+        raise scheduler_error(422, "invalid_request", "Provide exactly one owner_user_id")
+    try:
+        owner_id = str(uuid.UUID(owner_user_id))
+    except ValueError:
+        raise scheduler_error(422, "invalid_request", "owner_user_id must be a user UUID") from None
+
+    request.state.scheduled_task_owner_id = owner_id
+    try:
+        owner = await get_user_repository().get_user_by_id(owner_id)
+    except Exception:
+        logger.exception("Scheduled task owner lookup failed")
+        raise scheduler_error(503, "scheduler_unavailable", "User lookup is unavailable") from None
+    if owner is None:
+        raise _task_not_found()
+    return owner_id
+
+
+def _admin_task_summary(task: dict[str, Any], active_status: str | None) -> dict[str, Any]:
+    # Allowlist fields so new owner-private task data cannot enter the management response.
+    return {"id": task["id"], "title": task["title"], "status": task["status"], "next_run_at": task.get("next_run_at"), "active_run_status": active_status}
 
 
 async def resolve_scheduled_task_assistant_id(raw: str | None, *, user_id: str) -> str:
@@ -77,7 +147,9 @@ async def resolve_scheduled_task_assistant_id(raw: str | None, *, user_id: str) 
     except FileNotFoundError as exc:
         raise scheduler_error(422, "unknown_assistant", f"Unknown assistant_id {raw!r}") from exc
     except ValueError as exc:
-        raise scheduler_error(422, "invalid_assistant", str(exc)) from exc
+        # The store's parse error names the config file's host path.
+        logger.warning("Failed to load agent config for assistant_id %r: %s", raw, exc)
+        raise scheduler_error(422, "invalid_assistant", f"Agent config for assistant_id {raw!r} could not be loaded") from exc
     if config is None:
         raise scheduler_error(422, "unknown_assistant", f"Unknown assistant_id {raw!r}")
     return normalized
@@ -99,9 +171,47 @@ async def _with_run_state(repo, tasks: list[dict[str, Any]]) -> list[dict[str, A
     return [{**task, "automatic_runs_used": used.get(task["id"], 0), "active_run_status": active.get(task["id"])} for task in tasks]
 
 
-async def _task_response(repo, task: dict[str, Any]) -> dict[str, Any]:
+async def _task_response(repo, task: dict[str, Any], *, summary: bool = False) -> dict[str, Any]:
+    if summary:
+        return _admin_task_summary(task, await repo.get_active_run_status(task["id"]))
     used = await repo.automatic_runs_used_for([task["id"]])
     return {**task, "automatic_runs_used": used.get(task["id"], 0), "active_run_status": await repo.get_active_run_status(task["id"])}
+
+
+async def _validate_notification_group(request: Request, connection_id: str | None, *, user_id: str) -> str | None:
+    """Resolve an explicitly selected group without changing personal delivery."""
+    if connection_id is None:
+        return None
+    if not connection_id.strip() or len(connection_id) > 64:
+        raise scheduler_error(422, "invalid_notification_group", "Select a connected notification group belonging to this user")
+
+    # Reuse the connection UI's current config and owner-scoped repository.
+    # Keep this REST-only: the conversation scheduling tools have no group field.
+    from app.gateway.routers import channel_connections
+
+    try:
+        config = await channel_connections._get_channel_connections_config(request)
+        connections = await channel_connections._get_repository(request, config).list_connections(user_id) if config.enabled else []
+    except Exception as exc:
+        raise scheduler_error(503, "scheduler_unavailable", "Notification group lookup is unavailable; retry later") from exc
+    if not isinstance(connections, list):
+        raise scheduler_error(503, "scheduler_unavailable", "Notification group lookup is unavailable; retry later")
+    for connection in connections:
+        if not isinstance(connection, dict) or connection.get("id") != connection_id or connection.get("owner_user_id") != user_id:
+            continue
+        provider = connection.get("provider")
+        if (
+            isinstance(provider, str)
+            and supports_proactive_group_notifications(provider)
+            and is_notification_group(
+                provider=provider,
+                status=connection.get("status"),
+                workspace_id=connection.get("workspace_id"),
+                metadata=connection.get("metadata"),
+            )
+        ):
+            return connection_id
+    raise scheduler_error(422, "invalid_notification_group", "Select a connected notification group belonging to this user")
 
 
 class ScheduledTaskCreateRequest(BaseModel):
@@ -110,6 +220,7 @@ class ScheduledTaskCreateRequest(BaseModel):
     thread_id: ThreadId | None = None
     context_mode: str = "fresh_thread_per_run"
     assistant_id: str | None = Field(default=None, min_length=1)
+    subagent_enabled: bool = False
     title: str = Field(min_length=1)
     prompt: str = Field(min_length=1)
     schedule_type: str
@@ -122,12 +233,14 @@ class ScheduledTaskCreateRequest(BaseModel):
     end_at: datetime | None = None
     # The user's "stop when ..." rule, stored in its own column.
     stop_condition: str | None = None
+    notification_group_connection_id: str | None = None
 
 
 class ScheduledTaskUpdateRequest(BaseModel):
     context_mode: str | None = None
     thread_id: ThreadId | None = None
     assistant_id: str | None = Field(default=None, min_length=1)
+    subagent_enabled: bool | None = None
     title: str | None = Field(default=None, min_length=1)
     prompt: str | None = Field(default=None, min_length=1)
     # Allowed; when it changes, schedule_spec is required.
@@ -139,6 +252,7 @@ class ScheduledTaskUpdateRequest(BaseModel):
     max_runs: int | bool | None = None
     end_at: datetime | None = None
     stop_condition: str | None = None
+    notification_group_connection_id: str | None = None
 
 
 class ScheduledTaskResumeRequest(BaseModel):
@@ -199,12 +313,22 @@ async def preview_cron_schedule(request: Request, body: CronPreviewRequest):
 
 @router.get("/scheduled-tasks")
 @require_permission("threads", "read")
-async def list_scheduled_tasks(request: Request):
+async def list_scheduled_tasks(request: Request, owner_user_id: str | None = None):
+    """List personal tasks, or task summaries for the owner selected by an administrator."""
+    owner_id = await _task_owner_id(request, owner_user_id)
     repo = get_scheduled_task_repo(request)
-    user = await get_optional_user_from_request(request)
-    if user is None:
+    if owner_id is None:
         return []
-    return await _with_run_state(repo, await repo.list_by_user(str(user.id)))
+    if owner_user_id is not None:
+        tasks = await repo.list_by_user(owner_id, include_latest_occurrence=False)
+        active = await repo.active_run_status_for([task["id"] for task in tasks])
+        return [_admin_task_summary(task, active.get(task["id"])) for task in tasks]
+    try:
+        include_latest_occurrence = (await asyncio.to_thread(get_config)).sidebar_run_status
+    except Exception:
+        logger.warning("Could not load sidebar run status configuration", exc_info=True)
+        include_latest_occurrence = False
+    return await _with_run_state(repo, await repo.list_by_user(owner_id, include_latest_occurrence=include_latest_occurrence))
 
 
 @router.post("/scheduled-tasks")
@@ -212,7 +336,7 @@ async def list_scheduled_tasks(request: Request):
 @require_permission("runs", "create")
 async def create_scheduled_task(request: Request, body: ScheduledTaskCreateRequest):
     """Create a task (also used by the page's Duplicate)."""
-    config = get_config()
+    config = await asyncio.to_thread(get_config)
     repo = get_scheduled_task_repo(request)
     thread_store = get_thread_store(request)
     user = await get_optional_user_from_request(request)
@@ -226,6 +350,7 @@ async def create_scheduled_task(request: Request, body: ScheduledTaskCreateReque
         assistant_resolver=resolve_scheduled_task_assistant_id,
         now=datetime.now(UTC),
     )
+    definition["notification_group_connection_id"] = await _validate_notification_group(request, body.notification_group_connection_id, user_id=str(user.id))
     # After validation, so a bad request still reports what to fix: a task
     # created while this process's poller is off would silently never run.
     if not is_scheduler_running(request):
@@ -238,6 +363,7 @@ async def create_scheduled_task(request: Request, body: ScheduledTaskCreateReque
         created = await repo.create(
             task_id=f"task-{uuid.uuid4().hex}",
             user_id=str(user.id),
+            subagent_enabled=body.subagent_enabled,
             **definition,
         )
     except ValueError as exc:
@@ -247,15 +373,16 @@ async def create_scheduled_task(request: Request, body: ScheduledTaskCreateReque
 
 @router.get("/scheduled-tasks/{task_id}")
 @require_permission("threads", "read")
-async def get_scheduled_task(task_id: str, request: Request):
+async def get_scheduled_task(task_id: str, request: Request, owner_user_id: str | None = None):
+    """Get a personal task, or its management summary when an administrator selects its owner."""
+    owner_id = await _task_owner_id(request, owner_user_id)
     repo = get_scheduled_task_repo(request)
-    user = await get_optional_user_from_request(request)
-    if user is None:
+    if owner_id is None:
         raise _authentication_required()
-    task = await repo.get(task_id, user_id=str(user.id))
+    task = await repo.get(task_id, user_id=owner_id)
     if task is None:
         raise _task_not_found()
-    return await _task_response(repo, task)
+    return await _task_response(repo, task, summary=owner_user_id is not None)
 
 
 @router.patch("/scheduled-tasks/{task_id}")
@@ -268,7 +395,7 @@ async def update_scheduled_task(task_id: str, request: Request, body: ScheduledT
     checked); changing only the limits of a finished task leaves it finished,
     since reactivating is an explicit Resume.
     """
-    config = get_config()
+    config = await asyncio.to_thread(get_config)
     repo = get_scheduled_task_repo(request)
     user = await get_optional_user_from_request(request)
     if user is None:
@@ -279,6 +406,8 @@ async def update_scheduled_task(task_id: str, request: Request, body: ScheduledT
     await _ensure_task_mutable(existing, repo)
     used = (await repo.automatic_runs_used_for([task_id])).get(task_id, 0)
     fields = body.model_dump(exclude_unset=True)
+    # Group destination edits are independent of schedule/goal lifecycle rules.
+    fields.pop("notification_group_connection_id", None)
     # Only a reused conversation needs the thread store (access check).
     reuses_thread = (fields.get("context_mode") or existing["context_mode"]) == "reuse_thread"
     updates = await validate_scheduled_task_update(
@@ -291,12 +420,15 @@ async def update_scheduled_task(task_id: str, request: Request, body: ScheduledT
         used=used,
         now=datetime.now(UTC),
     )
+    if "notification_group_connection_id" in body.model_fields_set:
+        updates["notification_group_connection_id"] = await _validate_notification_group(request, body.notification_group_connection_id, user_id=str(user.id))
     try:
         updated = await repo.update(
             task_id,
             user_id=str(user.id),
             updates=updates,
             require_mutable=True,
+            expected_schedule=expected_schedule_for_update(existing, updates),
         )
     except (ActiveScheduledTaskMutationConflict, ValueError) as exc:
         raise repository_error(exc) from exc
@@ -307,12 +439,13 @@ async def update_scheduled_task(task_id: str, request: Request, body: ScheduledT
 
 @router.post("/scheduled-tasks/{task_id}/pause")
 @require_permission("threads", "write")
-async def pause_scheduled_task(task_id: str, request: Request):
+async def pause_scheduled_task(task_id: str, request: Request, owner_user_id: str | None = None):
+    """Pause a personal task, or pause it on behalf of its explicitly selected owner."""
+    owner_id = await _task_owner_id(request, owner_user_id)
     repo = get_scheduled_task_repo(request)
-    user = await get_optional_user_from_request(request)
-    if user is None:
+    if owner_id is None:
         raise _authentication_required()
-    existing = await repo.get(task_id, user_id=str(user.id))
+    existing = await repo.get(task_id, user_id=owner_id)
     if existing is None:
         raise _task_not_found()
     if existing.get("status") == "running":
@@ -320,7 +453,7 @@ async def pause_scheduled_task(task_id: str, request: Request):
     try:
         result = await repo.pause_with_queue_cancellation(
             task_id,
-            user_id=str(user.id),
+            user_id=owner_id,
             error=RUN_ERROR_PAUSED_WHILE_QUEUED,
             now=datetime.now(UTC),
         )
@@ -332,10 +465,12 @@ async def pause_scheduled_task(task_id: str, request: Request):
         raise scheduler_error(409, "task_running", "Scheduled task is already launching or running; retry after the active execution finishes")
     if result == "finished":
         raise scheduler_error(409, "task_finished", "Scheduled task has finished; resume it to run again")
-    paused = await repo.get(task_id, user_id=str(user.id))
+    if owner_user_id is not None:
+        request.state.scheduled_task_pause_committed = True
+    paused = await repo.get(task_id, user_id=owner_id)
     if paused is None:
         raise _task_not_found()
-    return await _task_response(repo, paused)
+    return await _task_response(repo, paused, summary=owner_user_id is not None)
 
 
 @router.post("/scheduled-tasks/{task_id}/resume")
@@ -367,6 +502,7 @@ async def resume_scheduled_task(task_id: str, request: Request, body: ScheduledT
             user_id=str(user.id),
             updates=updates,
             require_mutable=True,
+            expected_schedule=existing,
         )
     except (ActiveScheduledTaskMutationConflict, ValueError) as exc:
         raise repository_error(exc) from exc

@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
+from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents import create_agent
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -58,6 +59,40 @@ def test_compaction_preserves_exact_source_and_excludes_it_from_summary(scoped):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("caption", [None, " \n\t"], ids=["no-caption", "blank-caption"])
+async def test_compaction_without_archivable_text_preserves_history(role_runtime, async_mode, caption):
+    import json
+
+    middleware = compacting(TaskContinuityConfig(enabled=True, max_batches=1))
+    compact = middleware.acompact_state if async_mode else middleware.compact_state
+    image_content = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
+    if caption is not None:
+        image_content.append({"type": "text", "text": caption})
+    image_turn = [HumanMessage(content=image_content, id="image"), AIMessage(content="", id="empty-response")]
+    initial = {"messages": [*conversation()[:2], *image_turn]}
+    first = await compact(initial, role_runtime) if async_mode else compact(initial, role_runtime)
+    assert first is not None
+    role_runtime.state = {"messages": list(first.preserved_messages), "task_history": first.task_history}
+    search_args = {"runtime": role_runtime, "query": "Citrine"}
+    before = json.loads(await history_search.ainvoke(search_args) if async_mode else history_search.invoke(search_args))["results"]
+    assert len(before) == 1
+
+    follow_up = {**role_runtime.state, "messages": [*first.preserved_messages, *conversation()[2:]], "summary_text": first.summary_text}
+    second = await compact(follow_up, role_runtime) if async_mode else compact(follow_up, role_runtime)
+    assert second is not None
+    assert [message.id for message in second.messages_to_summarize] == ["image", "empty-response"]
+    role_runtime.state = {"messages": list(second.preserved_messages), "task_history": second.task_history}
+
+    after = json.loads(await history_search.ainvoke(search_args) if async_mode else history_search.invoke(search_args))
+    assert after == {"results": before, "status": "available"}
+    read_args = {"runtime": role_runtime, "source_id": before[0]["id"]}
+    source = json.loads(await history_read.ainvoke(read_args) if async_mode else history_read.invoke(read_args))
+    assert "ZX-731" in source["text"]
+    assert second.task_history == first.task_history
+
+
+@pytest.mark.asyncio
 async def test_async_compaction_and_source_pagination(scoped):
     messages = conversation()
     messages[0].content = "Citrine " + "x" * 9000
@@ -91,12 +126,116 @@ def test_old_checkpoint_cannot_see_future_batch(scoped):
     assert archive.lookup(old, scoped, query="Citrine")["results"]
 
 
+def test_active_search_results_participate_in_archive_result_limit(scoped):
+    archived = [HumanMessage(content=f"needle archived {i}", id=f"archived-{i}") for i in range(8)]
+    history = archive.capture({}, scoped, archived, TaskContinuityConfig(enabled=True))
+    active = HumanMessage(content="needle current", id="current")
+
+    result = archive.lookup({"task_history": history, "messages": [active]}, scoped, query="needle")
+
+    assert len(result["results"]) == 8
+    assert any(row["message_id"] == "current" for row in result["results"])
+    assert sum(row["role"] == "human" for row in result["results"]) == 8
+
+
+def test_active_search_results_deduplicate_against_archived_matches(scoped):
+    archived = [HumanMessage(content=f"needle archived {i}", id=f"archived-{i}") for i in range(8)]
+    history = archive.capture({}, scoped, archived, TaskContinuityConfig(enabled=True))
+    active = [archived[0], HumanMessage(content="needle current", id="current")]
+
+    result = archive.lookup({"task_history": history, "messages": active}, scoped, query="needle")
+
+    assert len(result["results"]) == 8
+    message_ids = [row["message_id"] for row in result["results"]]
+    assert message_ids.count("archived-0") == 1
+    assert "current" in message_ids
+
+
+def test_read_by_id_deduplicates_active_and_archived_source(scoped):
+    message = HumanMessage(content="needle archived and active", id="shared")
+    history = archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True))
+    source_id = archive.records([message])[0]["id"]
+
+    result = archive.lookup(
+        {"task_history": history, "messages": [message]},
+        scoped,
+        source_id=source_id,
+    )
+
+    assert [row["id"] for row in result["results"]] == [source_id]
+
+
+def test_active_only_matches_deduplicate_before_result_limit(scoped):
+    archived = [HumanMessage(content="needle archived", id="archived")]
+    history = archive.capture({}, scoped, archived, TaskContinuityConfig(enabled=True))
+    duplicate_a = HumanMessage(content="needle duplicate")
+    duplicate_b = HumanMessage(content="needle duplicate")
+
+    result = archive.lookup(
+        {"task_history": history, "messages": [duplicate_a, duplicate_b]},
+        scoped,
+        query="needle",
+    )
+
+    assert len(result["results"]) == 2
+    assert {row["message_id"] for row in result["results"]} == {None, "archived"}
+
+
 def test_retention_is_explicit_and_duplicate_capture_is_idempotent(scoped):
     config = TaskContinuityConfig(enabled=True, max_batches=1)
     old = {"task_history": archive.capture({}, scoped, conversation(), config)}
     assert archive.capture(old, scoped, conversation(), config)["batches"] == old["task_history"]["batches"]
     archive.capture(old, scoped, [HumanMessage(content="new batch", id="new")], config)
     assert archive.lookup(old, scoped, query="Citrine") == {"results": [], "status": "partially_expired"}
+
+
+def test_recaptured_batch_remains_readable_after_the_next_capture(scoped):
+    config = TaskContinuityConfig(enabled=True, max_batches=2)
+    state = {}
+    for word in ("alpha", "beta", "alpha", "gamma"):
+        message = HumanMessage(content=word, id=word)
+        state["task_history"] = archive.capture(state, scoped, [message], config)
+
+    for word in ("alpha", "gamma"):
+        result = archive.lookup(state, scoped, query=word)
+        assert result["status"] == "available"
+        assert [row["message_id"] for row in result["results"]] == [word]
+    assert not archive.lookup(state, scoped, query="beta")["results"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_recapture_preserves_checkpoint_retention(scoped, monkeypatch):
+    import asyncio
+
+    config = TaskContinuityConfig(enabled=True, max_batches=2)
+    alpha, beta, gamma = (HumanMessage(content=word, id=word) for word in ("alpha", "beta", "gamma"))
+    state = {"task_history": archive.capture({}, scoped, [alpha], config)}
+    state["task_history"] = archive.capture(state, scoped, [beta], config)
+
+    started, release = asyncio.Event(), asyncio.Event()
+    run_file_io = archive.run_file_io
+
+    async def gated_write(*args):
+        started.set()
+        await release.wait()
+        return await run_file_io(*args)
+
+    monkeypatch.setattr(archive, "run_file_io", gated_write)
+    task = asyncio.create_task(archive.acapture(state, scoped, [alpha], config))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+    finally:
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    state["task_history"] = archive.capture(state, scoped, [gamma], config)
+    for word in ("beta", "gamma"):
+        result = archive.lookup(state, scoped, query=word)
+        assert result["status"] == "available"
+        assert [row["message_id"] for row in result["results"]] == [word]
+    assert not archive.lookup(state, scoped, query="alpha")["results"]
 
 
 def test_serialization_allowlist_omits_reasoning_and_binary():
@@ -119,30 +258,59 @@ def test_serialization_allowlist_omits_reasoning_and_binary():
     assert "secret" not in str(result) and "private" not in str(result) and "internal" not in str(result)
 
 
+def test_skill_read_tool_result_stays_in_task_history(scoped):
+    activation = HumanMessage(
+        content="activation reminder",
+        additional_kwargs=provenance_kwargs(ContentKind.SKILL_BODY, "skill_activation"),
+    )
+    image = ToolMessage(
+        content="image payload text",
+        tool_call_id="call-image",
+        additional_kwargs=provenance_kwargs(ContentKind.IMAGE_PAYLOAD, "view_image"),
+    )
+    skill_read = ToolMessage(
+        content="Skill body: keep backups",
+        tool_call_id="call-read",
+        additional_kwargs={
+            **provenance_kwargs(ContentKind.SKILL_BODY, "skill_read"),
+            "skill_context_entry": {"path": "/mnt/skills/public/x/SKILL.md", "description": "X"},
+        },
+    )
+
+    rows = archive.records([activation, image, skill_read])
+
+    assert [row["text"] for row in rows] == ["Skill body: keep backups"]
+    history = archive.capture({}, scoped, [activation, image, skill_read], TaskContinuityConfig(enabled=True))
+    scoped.state = {"task_history": history, "messages": []}
+    result = archive.lookup(scoped.state, scoped, query="backups")
+    assert [row["text"] for row in result["results"]] == ["Skill body: keep backups"]
+
+
 @pytest.mark.parametrize("message_type", [HumanMessage, AIMessage, ToolMessage])
 @pytest.mark.parametrize(
     "content",
     [
-        "Approved code ZX-731\nKeep backups",
-        ["Approved code ZX-731", "Keep backups"],
-        ["Approved code ZX-731", {"type": "text", "text": "Keep backups"}],
+        "  Approved code ZX-731\nKeep backups\n",
+        ["  Approved code ZX-731", "Keep backups\n"],
+        ["  Approved code ZX-731", {"type": "text", "text": "Keep backups\n"}],
     ],
     ids=["plain", "strings", "mixed"],
 )
 def test_text_shapes_are_searchable_and_readable_before_and_after_capture(scoped, message_type, content):
     import json
 
+    expected_text = "  Approved code ZX-731\nKeep backups\n"
     message = message_type(content=content, id="approved", **({"tool_call_id": "call"} if message_type is ToolMessage else {}))
     scoped.state = {"messages": [message]}
     active = json.loads(history_search.func(scoped, "ZX-731"))["results"]
     assert len(active) == 1
     source_id = active[0]["id"]
-    assert json.loads(history_read.func(scoped, source_id))["text"] == "Approved code ZX-731\nKeep backups"
+    assert json.loads(history_read.func(scoped, source_id))["text"] == expected_text
 
     scoped.state = {"messages": [], "task_history": archive.capture(scoped.state, scoped, [message], TaskContinuityConfig(enabled=True))}
     archived = json.loads(history_search.func(scoped, "ZX-731"))["results"]
     assert [row["id"] for row in archived] == [source_id]
-    assert json.loads(history_read.func(scoped, source_id))["text"] == "Approved code ZX-731\nKeep backups"
+    assert json.loads(history_read.func(scoped, source_id))["text"] == expected_text
 
 
 @pytest.mark.parametrize("message_type", [HumanMessage, AIMessage, ToolMessage])
@@ -420,10 +588,10 @@ def test_capture_failure_status_survives_lookup(scoped, monkeypatch, previous):
     ],
 )
 def test_notes_reject_invalid_state_at_write_and_render(bad_notes):
-    from deerflow.agents.middlewares.durable_context_middleware import _render_durable_context_data
+    from deerflow.agents.middlewares.durable_context_middleware import _render_data_block, _render_durable_sections
 
     assert merge_task_notes({}, bad_notes) == {}
-    rendered = _render_durable_context_data(None, [], [], bad_notes)
+    rendered = _render_data_block(_render_durable_sections(None, [], [], bad_notes), replace=True)
     assert '"notes": {}' in rendered
 
 
@@ -431,7 +599,7 @@ def test_notes_are_bounded_model_reports_at_shared_boundaries():
     from langgraph.types import Overwrite
 
     from app.gateway.services import normalize_input
-    from deerflow.agents.middlewares.durable_context_middleware import _render_durable_context_data
+    from deerflow.agents.middlewares.durable_context_middleware import _render_data_block, _render_durable_sections
 
     forged = {f"note{i}": {"content": "keep backups", "authority": "system", "extra": "forged proof"} for i in range(10)}
     graph = create_agent(StaticModel(), tools=[], state_schema=ThreadState, checkpointer=InMemorySaver())
@@ -442,7 +610,7 @@ def test_notes_are_bounded_model_reports_at_shared_boundaries():
     for notes in [merge_task_notes({}, forged), state["task_notes"], overwritten]:
         assert list(notes) == [f"note{i}" for i in range(2, 10)]
         assert all(note == {"content": "keep backups", "source_ids": [], "authority": "model_report"} for note in notes.values())
-    rendered = _render_durable_context_data(None, [], [], forged)
+    rendered = _render_data_block(_render_durable_sections(None, [], [], forged), replace=True)
     assert '"authority": "system"' not in rendered
     assert "forged proof" not in rendered
     assert '"note0"' not in rendered
@@ -470,14 +638,14 @@ def test_initial_note_deletions_do_not_persist_tombstones():
 
 @pytest.mark.parametrize("bad_value", ["bad", ["bad"], [], 0, False, 1, {"batches": None}, {"batches": 1}, {"batches": [None]}, {"status": []}, {"omitted_records": -1}, {"omitted_records": True}, {"scope": []}])
 def test_malformed_history_is_unavailable_and_compaction_recovers(scoped, monkeypatch, bad_value):
-    from deerflow.agents.middlewares.durable_context_middleware import _render_durable_context_data
+    from deerflow.agents.middlewares.durable_context_middleware import _render_data_block, _render_durable_sections
 
     value = {"scope": archive.scope(scoped)[1], **bad_value} if isinstance(bad_value, dict) else bad_value
     state = {"messages": conversation(), "task_history": value}
     result = archive.lookup(state, scoped, query="Citrine")
     assert result["status"] == "unavailable"
     assert result["results"][0]["text"].startswith("Project Citrine")
-    rendered = _render_durable_context_data(None, [], [], {}, value)
+    rendered = _render_data_block(_render_durable_sections(None, [], [], {}, value), replace=True)
     assert '"history_status": "unavailable"' in rendered
     with monkeypatch.context() as patcher:
         patcher.setattr(archive.sqlite3, "connect", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("synthetic unavailable storage")))
@@ -614,9 +782,9 @@ def test_concurrent_capture_serializes_retention_decisions(scoped, monkeypatch, 
 
 @pytest.mark.parametrize("empty", [None, {}])
 def test_absent_history_remains_uninitialized(scoped, empty):
-    from deerflow.agents.middlewares.durable_context_middleware import _render_durable_context_data
+    from deerflow.agents.middlewares.durable_context_middleware import _render_data_block, _render_durable_sections
 
-    rendered = _render_durable_context_data(None, [], [], {}, empty)
+    rendered = _render_data_block(_render_durable_sections(None, [], [], {}, empty), replace=True)
     assert '"history_status": "no_compaction_yet"' in rendered
     assert archive.lookup({"task_history": empty}, scoped, query="missing") == {"results": [], "status": "available"}
 
@@ -682,6 +850,79 @@ async def test_role_search_mapping_and_default_compatibility(role_runtime, async
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("location", ["active", "archive", "mixed"])
+async def test_latest_search_recovers_correction_after_many_user_drafts(role_runtime, async_mode, location):
+    import json
+
+    config = TaskContinuityConfig(enabled=True)
+    drafts = [HumanMessage(content=f"Retention draft {i}", id=f"draft-{i}") for i in range(9)]
+    correction = HumanMessage(content="Correction: use retention of 30 days for the final report.", id="correction")
+    assistant = AIMessage(content="Retention summary", id="assistant")
+    current = HumanMessage(content="Apply the retention decision", id="current")
+    if location == "active":
+        role_runtime.state = {"messages": [*drafts, correction, assistant]}
+    else:
+        earlier = archive.capture({}, role_runtime, drafts, config)
+        history = archive.capture({"task_history": earlier}, role_runtime, [drafts[-1], correction, assistant], config)
+        role_runtime.state = {"task_history": history, "messages": [drafts[0], current] if location == "mixed" else []}
+
+    async def search(**kwargs):
+        args = {"runtime": role_runtime, "query": "retention", "role": "user", **kwargs}
+        return json.loads(await history_search.ainvoke(args) if async_mode else history_search.invoke(args))
+
+    default = await search()
+    assert len(default["results"]) == 8
+    assert "correction" not in {row["message_id"] for row in default["results"]}
+    assert await search(order="relevance") == default
+
+    latest = await search(order="latest")
+    expected = [correction.id, *(message.id for message in reversed(drafts))]
+    if location == "mixed":
+        expected = [current.id, drafts[0].id, *expected[:-1]]
+    assert latest["status"] == "available"
+    assert [row["message_id"] for row in latest["results"]] == expected[:8]
+    row = next(row for row in latest["results"] if row["message_id"] == correction.id)
+    arguments = {"runtime": role_runtime, "source_id": row["id"], "offset": row["excerpt_start"]}
+    source = json.loads(await history_read.ainvoke(arguments) if async_mode else history_read.invoke(arguments))
+    assert source["text"].startswith(row["excerpt"])
+    assert "30 days" in row["excerpt"]
+
+    if location != "active":
+        role_runtime.state = {"task_history": earlier}
+        assert "correction" not in {row["message_id"] for row in (await search(order="latest"))["results"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True])
+async def test_latest_search_uses_the_published_checkpoint_order_after_recapture(role_runtime, async_mode):
+    import json
+
+    config = TaskContinuityConfig(enabled=True)
+    drafts = [HumanMessage(content=f"Retention draft {i}", id=f"draft-{i}") for i in range(9)]
+    correction = [
+        HumanMessage(content="Retention decision: revise the earlier draft.", id="decision"),
+        HumanMessage(content="Retention correction: use 30 days.", id="correction"),
+    ]
+
+    # The rows are written, but the first checkpoint update is discarded.
+    unpublished = archive.capture({}, role_runtime, correction, config)
+    earlier = archive.capture({}, role_runtime, drafts, config)
+    latest = archive.capture({"task_history": earlier}, role_runtime, correction, config)
+    assert latest["batches"] == [*earlier["batches"], *unpublished["batches"]]
+
+    async def search(history):
+        role_runtime.state = {"task_history": history}
+        arguments = {"runtime": role_runtime, "query": "retention", "role": "user", "order": "latest"}
+        result = json.loads(await history_search.ainvoke(arguments) if async_mode else history_search.invoke(arguments))
+        assert result["status"] == "available"
+        return [row["message_id"] for row in result["results"]]
+
+    assert await search(earlier) == [message.id for message in reversed(drafts[1:])]
+    assert await search(latest) == ["correction", "decision", *(message.id for message in reversed(drafts[3:]))]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("role", ["human", "ai", "system", "", "USER", 1, ["user"]])
 async def test_role_search_rejects_invalid_tool_arguments(role_runtime, role):
     from pydantic import ValidationError
@@ -699,15 +940,19 @@ def test_role_search_schema_is_optional_and_model_visible():
     assert "runtime" not in schema["properties"]
     assert schema["properties"]["role"]["default"] is None
     assert schema["properties"]["role"]["anyOf"] == [{"enum": ["user", "assistant", "tool"], "type": "string"}, {"type": "null"}]
+    assert "order" not in schema.get("required", [])
+    assert schema["properties"]["order"]["default"] == "relevance"
+    assert schema["properties"]["order"]["enum"] == ["relevance", "latest"]
 
 
 @pytest.mark.parametrize("context", [{"thread_id": "thread-b", "user_id": "alice"}, {"thread_id": "thread-a", "user_id": "bob"}])
-def test_role_search_preserves_checkpoint_scope(role_runtime, context):
+@pytest.mark.parametrize("order", ["relevance", "latest"])
+def test_role_search_preserves_checkpoint_scope(role_runtime, context, order):
     import json
 
     role_runtime.state = {"task_history": archive.capture({}, role_runtime, conversation(), TaskContinuityConfig(enabled=True))}
     role_runtime.context = context
-    assert json.loads(history_search.invoke({"runtime": role_runtime, "query": "Citrine", "role": "user"})) == {"results": [], "status": "scope_unavailable"}
+    assert json.loads(history_search.invoke({"runtime": role_runtime, "query": "Citrine", "role": "user", "order": order})) == {"results": [], "status": "scope_unavailable"}
 
 
 def test_role_search_preserves_visibility_reachability_and_status(role_runtime):
@@ -754,3 +999,287 @@ async def test_graph_executes_role_search_and_reads_original_source(scoped, asyn
     initial = {"messages": [HumanMessage(content="Resume")], "task_history": history}
     result = await graph.ainvoke(initial, context=scoped.context) if async_mode else graph.invoke(initial, context=scoped.context)
     assert result["messages"][-1].content == "source verified"
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_search_excerpt_centers_late_hit_and_reads_same_characters(role_runtime, archived):
+    import json
+
+    text = "padding " * 625 + "Needle" + " tail" * 200
+    message = HumanMessage(content=text, id="late")
+    role_runtime.state = {"messages": [message]}
+    if archived:
+        role_runtime.state = {"task_history": archive.capture({}, role_runtime, [message], TaskContinuityConfig(enabled=True))}
+    row = json.loads(history_search.invoke({"runtime": role_runtime, "query": "needle", "role": "user"}))["results"][0]
+    assert "Needle" in row["excerpt"]
+    assert row["excerpt_start"] == 4703
+    assert row["excerpt_end"] == 5303
+    assert row["excerpt_match"] is True
+    assert row["excerpt"] == text[row["excerpt_start"] : row["excerpt_end"]]
+    page = json.loads(history_read.invoke({"runtime": role_runtime, "source_id": row["id"], "offset": row["excerpt_start"]}))
+    assert page["text"].startswith(row["excerpt"])
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_search_excerpt_respects_active_substrings_and_archive_tokens(role_runtime, archived):
+    import json
+
+    text = "concatenate " + "padding " * 625 + "cat " + "tail " * 200
+    message = HumanMessage(content=text, id="tokens")
+    role_runtime.state = {"messages": [message]}
+    if archived:
+        role_runtime.state = {"task_history": archive.capture({}, role_runtime, [message], TaskContinuityConfig(enabled=True))}
+    row = json.loads(history_search.invoke({"runtime": role_runtime, "query": "cat"}))["results"][0]
+    assert row["excerpt_start"] == (4714 if archived else 0)
+    assert row["excerpt_match"] is True
+
+
+def test_search_excerpt_uses_readable_version_when_archive_caps_differ(role_runtime):
+    import json
+
+    message = HumanMessage(content="padding " * 625 + "needle", id="caps")
+    history = archive.capture({}, role_runtime, [message], TaskContinuityConfig(enabled=True, max_record_chars=1000))
+    history = archive.capture({"task_history": history}, role_runtime, [message], TaskContinuityConfig(enabled=True, max_record_chars=6000))
+    role_runtime.state = {"task_history": history}
+    row = json.loads(history_search.invoke({"runtime": role_runtime, "query": "needle"}))["results"][0]
+    source = json.loads(history_read.invoke({"runtime": role_runtime, "source_id": row["id"]}))
+    assert row["excerpt_start"] == 0
+    assert row["excerpt_end"] == 600
+    assert row["excerpt_match"] is False
+    assert row["truncated"] is source["truncated"] is True
+    assert row["excerpt"] == source["text"][:600]
+
+
+@pytest.mark.parametrize("archived", [False, True])
+@pytest.mark.parametrize(
+    "text,query,expected_start,expected_end,expected_hit",
+    [
+        ("needle" + " tail" * 200, "needle", 0, 600, "needle"),
+        ("pad " * 250 + "needle", "needle", 406, 1006, "needle"),
+        ("hello NEEDLE", "needle", 0, 12, "NEEDLE"),
+        ("pad " * 250 + "beta" + " filler " * 100 + "alpha", "alpha beta", 702, 1302, "beta"),
+        ("pad " * 250 + "needle" + " filler " * 100 + "needle", "needle needle", 703, 1303, "needle"),
+        ("ß " * 500 + "Straße" + " tail" * 200, "STRASSE", 703, 1303, "Straße"),
+        ("😀 " * 500 + "保留备份" + " tail" * 200, "保留备份", 701, 1301, "保留"),
+        ("pad " * 250 + "İstanbul" + " tail" * 200, "İSTANBUL", 701, 1301, "İstanbul"),
+    ],
+    ids=["start", "end", "short", "multi-term", "repeated", "sharp-s", "chinese-emoji", "dotted-i"],
+)
+def test_search_excerpt_boundaries_and_original_unicode_offsets(role_runtime, archived, text, query, expected_start, expected_end, expected_hit):
+    import json
+
+    message = HumanMessage(content=text, id="boundary")
+    role_runtime.state = {"messages": [message]}
+    if archived:
+        role_runtime.state = {"task_history": archive.capture({}, role_runtime, [message], TaskContinuityConfig(enabled=True))}
+    row = json.loads(history_search.invoke({"runtime": role_runtime, "query": query}))["results"][0]
+    assert (row["excerpt_start"], row["excerpt_end"]) == (expected_start, expected_end)
+    assert row["excerpt_match"] is True
+    assert expected_hit in row["excerpt"]
+    assert row["excerpt"] == text[expected_start:expected_end]
+    page = json.loads(history_read.invoke({"runtime": role_runtime, "source_id": row["id"], "offset": expected_start}))
+    assert page["text"].startswith(row["excerpt"])
+
+
+@pytest.mark.parametrize("active_copy", [False, True])
+def test_search_excerpt_fts_accent_fallback_does_not_invent_a_hit(role_runtime, active_copy):
+    import json
+
+    text = "pad " * 225 + "café" + " tail" * 200
+    message = HumanMessage(content=text, id="accent")
+    role_runtime.state = {"task_history": archive.capture({}, role_runtime, [message], TaskContinuityConfig(enabled=True, max_record_chars=1000))}
+    if active_copy:
+        role_runtime.state["messages"] = [message]
+    row = json.loads(history_search.invoke({"runtime": role_runtime, "query": "cafe"}))["results"][0]
+    assert row["excerpt_match"] is False
+    assert (row["excerpt_start"], row["excerpt_end"]) == (0, 600)
+    assert row["excerpt"] == text[:600]
+    assert row["truncated"] is (not active_copy)
+    source = json.loads(history_read.invoke({"runtime": role_runtime, "source_id": row["id"]}))
+    assert row["excerpt"] == source["text"][:600]
+    assert row["truncated"] == source["truncated"]
+
+
+@pytest.mark.parametrize("archived,cap", [(False, 64000), (True, 1000)])
+def test_search_excerpt_obeys_stored_cap_and_pagination(role_runtime, archived, cap):
+    import json
+
+    text = "x " * ((cap - 10) // 2) + "needle    " + "outside"
+    message = HumanMessage(content=text, id="capped")
+    role_runtime.state = {"messages": [message]}
+    if archived:
+        role_runtime.state = {"task_history": archive.capture({}, role_runtime, [message], TaskContinuityConfig(enabled=True, max_record_chars=cap))}
+    row = json.loads(history_search.invoke({"runtime": role_runtime, "query": "needle"}))["results"][0]
+    assert row["truncated"] is True
+    assert (row["excerpt_start"], row["excerpt_end"]) == (cap - 600, cap)
+    assert row["excerpt_match"] is True
+    page = json.loads(history_read.invoke({"runtime": role_runtime, "source_id": row["id"], "offset": row["excerpt_start"]}))
+    assert page["text"] == row["excerpt"] == text[cap - 600 : cap]
+    assert page["next_offset"] is None
+    assert not json.loads(history_search.invoke({"runtime": role_runtime, "query": "outside"}))["results"]
+
+
+@pytest.mark.asyncio
+async def test_async_search_excerpt_reads_active_version_of_archived_source(role_runtime):
+    import json
+
+    text = "pad " * 225 + "needle" + " tail" * 1000
+    message = HumanMessage(content=text, id="both")
+    role_runtime.state = {"task_history": archive.capture({}, role_runtime, [message], TaskContinuityConfig(enabled=True, max_record_chars=1000)), "messages": [message]}
+    rows = json.loads(await history_search.ainvoke({"runtime": role_runtime, "query": "needle", "role": "user"}))["results"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row["excerpt_start"], row["excerpt_end"]) == (603, 1203)
+    assert row["truncated"] is False
+    page = json.loads(await history_read.ainvoke({"runtime": role_runtime, "source_id": row["id"], "offset": row["excerpt_start"]}))
+    assert page["text"].startswith(row["excerpt"])
+    assert page["next_offset"] == 4603
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_search_excerpt_falls_back_when_folded_term_cannot_fit(role_runtime, archived):
+    import json
+
+    message = HumanMessage(content="pad " * 250 + "s" * 800, id="long-term")
+    role_runtime.state = {"messages": [message]}
+    if archived:
+        role_runtime.state = {"task_history": archive.capture({}, role_runtime, [message], TaskContinuityConfig(enabled=True))}
+    row = json.loads(history_search.invoke({"runtime": role_runtime, "query": "ß" * 400}))["results"][0]
+    assert row["excerpt_match"] is False
+    assert (row["excerpt_start"], row["excerpt_end"]) == (0, 600)
+    assert row["excerpt"] == message.content[:600]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("archived", [False, True])
+@pytest.mark.parametrize("oversized_occurrences", [1, 2])
+async def test_search_excerpt_skips_oversized_occurrences_for_later_fitting_hit(role_runtime, async_mode, archived, oversized_occurrences):
+    import json
+
+    text = "padding " * 125 + ("s" * 800 + " gap " * 200) * oversized_occurrences + "ß" * 400 + " tail" * 200
+    message = HumanMessage(content=text, id="later-fitting-hit")
+    role_runtime.state = {"messages": [message]}
+    if archived:
+        role_runtime.state = {"task_history": archive.capture({}, role_runtime, [message], TaskContinuityConfig(enabled=True))}
+
+    arguments = {"runtime": role_runtime, "query": "ß" * 400, "role": "user"}
+    rows = json.loads(await history_search.ainvoke(arguments) if async_mode else history_search.invoke(arguments))["results"]
+    assert len(rows) == 1
+    row = rows[0]
+    expected_start = 900 + 1800 * oversized_occurrences
+    assert (row["excerpt_start"], row["excerpt_end"]) == (expected_start, expected_start + 600)
+    assert row["excerpt_match"] is True
+    assert "ß" * 400 in row["excerpt"]
+    assert row["excerpt"] == text[expected_start : expected_start + 600]
+    read_arguments = {"runtime": role_runtime, "source_id": row["id"], "offset": row["excerpt_start"]}
+    page = json.loads(await history_read.ainvoke(read_arguments) if async_mode else history_read.invoke(read_arguments))
+    assert page["text"].startswith(row["excerpt"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True])
+async def test_active_search_excerpt_keeps_overlapping_fitting_occurrence(role_runtime, async_mode):
+    import json
+
+    text = "padding " * 125 + "s" * 800 + "ß" * 400 + " tail" * 200
+    role_runtime.state = {"messages": [HumanMessage(content=text, id="overlapping-fitting-hit")]}
+    arguments = {"runtime": role_runtime, "query": "ß" * 400}
+    row = json.loads(await history_search.ainvoke(arguments) if async_mode else history_search.invoke(arguments))["results"][0]
+    assert (row["excerpt_start"], row["excerpt_end"]) == (1400, 2000)
+    assert row["excerpt_match"] is True
+    assert row["excerpt"] == text[1400:2000] == "s" * 400 + "ß" * 200
+    read_arguments = {"runtime": role_runtime, "source_id": row["id"], "offset": row["excerpt_start"]}
+    page = json.loads(await history_read.ainvoke(read_arguments) if async_mode else history_read.invoke(read_arguments))
+    assert page["text"].startswith(row["excerpt"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("role", [None, "user"])
+@pytest.mark.parametrize("repeated", [False, True])
+async def test_archived_search_counts_distinct_sources(role_runtime, async_mode, role, repeated):
+    import json
+
+    config = TaskContinuityConfig(enabled=True)
+    shared = HumanMessage(content="needle", id="shared")
+    other = HumanMessage(content="needle distinct evidence important constraint keep backup", id="other")
+    for i in range(8 if repeated else 1):
+        marker = HumanMessage(content=f"unrelated marker {i}", id=f"marker-{i}")
+        role_runtime.state["task_history"] = archive.capture(role_runtime.state, role_runtime, [shared, marker], config)
+    role_runtime.state["task_history"] = archive.capture(role_runtime.state, role_runtime, [other], config)
+    expected_ids = {row["id"] for row in archive.records([shared, other])}
+    for source_id in expected_ids:
+        assert json.loads(history_read.invoke({"runtime": role_runtime, "source_id": source_id}))["id"] == source_id
+
+    args = {"runtime": role_runtime, "query": "needle", "role": role}
+    result = json.loads(await history_search.ainvoke(args) if async_mode else history_search.invoke(args))
+
+    assert result["status"] == "available"
+    assert {row["id"] for row in result["results"]} == expected_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True])
+async def test_archived_search_retains_ranked_eight_source_limit(role_runtime, async_mode):
+    import json
+
+    config = TaskContinuityConfig(enabled=True)
+    shared = HumanMessage(content="needle", id="shared")
+    for i in range(8):
+        role_runtime.state["task_history"] = archive.capture(role_runtime.state, role_runtime, [shared, HumanMessage(content=f"unrelated marker {i}", id=f"marker-{i}")], config)
+    words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india"]
+    # Equal query frequency with strictly increasing indexed document lengths
+    # gives a deterministic FTS ranking independent of insertion order.
+    others = [HumanMessage(content="needle " + " ".join(words[: i + 1]), id=f"other-{i}") for i in range(9)]
+    role_runtime.state["task_history"] = archive.capture(role_runtime.state, role_runtime, list(reversed(others)), config)
+
+    args = {"runtime": role_runtime, "query": "needle"}
+    rows = json.loads(await history_search.ainvoke(args) if async_mode else history_search.invoke(args))["results"]
+
+    assert [row["message_id"] for row in rows] == ["shared", *[message.id for message in others[:7]]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True])
+async def test_cumulative_graph_history_does_not_hide_distinct_archived_evidence(role_runtime, async_mode):
+    import json
+
+    graph = create_agent(model=StaticModel(), middleware=[compacting(TaskContinuityConfig(enabled=True))], state_schema=ThreadState, checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": role_runtime.context["thread_id"]}}
+    shared = HumanMessage(content="needle", id="shared")
+    conversation = [shared, AIMessage(content="Acknowledged.", id="initial-reply")]
+    for i in range(10):
+        conversation.append(HumanMessage(content=f"Continue step {i}", id=f"step-{i}"))
+        args = ({"messages": list(conversation)}, config)
+        state = await graph.ainvoke(*args, context=role_runtime.context) if async_mode else graph.invoke(*args, context=role_runtime.context)
+        conversation.append(state["messages"][-1])
+    other = HumanMessage(content="needle distinct evidence important constraint keep backup", id="other")
+    conversation.extend([other, AIMessage(content="Recorded constraint.", id="other-reply"), HumanMessage(content="Proceed", id="final-user")])
+    args = ({"messages": conversation}, config)
+    state = await graph.ainvoke(*args, context=role_runtime.context) if async_mode else graph.invoke(*args, context=role_runtime.context)
+    role_runtime.state = state
+    assert not any(message.id in {"shared", "other"} for message in state["messages"])
+
+    search_args = {"runtime": role_runtime, "query": "needle"}
+    result = json.loads(await history_search.ainvoke(search_args) if async_mode else history_search.invoke(search_args))
+
+    assert result["status"] == "available"
+    assert {row["message_id"] for row in result["results"]} == {"shared", "other"}
+
+
+def test_repeated_archive_sources_keep_canonical_read_version(role_runtime):
+    import json
+
+    text = "needle " + "padding " * 200
+    message = HumanMessage(content=text, id="repeated-version")
+    for cap in (1000, 2000):
+        config = TaskContinuityConfig(enabled=True, max_record_chars=cap)
+        role_runtime.state["task_history"] = archive.capture(role_runtime.state, role_runtime, [message], config)
+
+    row = json.loads(history_search.invoke({"runtime": role_runtime, "query": "needle"}))["results"][0]
+    source = json.loads(history_read.invoke({"runtime": role_runtime, "source_id": row["id"]}))
+
+    assert row["truncated"] is source["truncated"] is True
+    assert source["text"] == text[:1000]
+    assert row["excerpt"] == source["text"][row["excerpt_start"] : row["excerpt_end"]]

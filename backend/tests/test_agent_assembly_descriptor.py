@@ -8,6 +8,7 @@ observation point.
 
 from pathlib import Path
 
+import pytest
 from deerflow_extension_api import AgentAssemblyDescriptor, MiddlewareDescriptor, ToolDescriptor
 
 
@@ -740,6 +741,28 @@ class TestSkillCatalogHashesContent:
         assert before.fingerprint != after.fingerprint
         assert before.enabled_skills == after.enabled_skills  # the catalog's visible identity is unchanged
 
+    def test_a_bom_does_not_change_the_fingerprint(self, tmp_path):
+        """A BOM is the editor's, not the skill's.
+
+        ``_skill_content_hash`` digests the body ``SkillActivationMiddleware``
+        injects — its docstring says so and points at ``_read_skill_content`` —
+        and the middleware reads that file ``utf-8-sig``. The two must therefore
+        agree for a SKILL.md a Windows editor saved with a BOM, or the descriptor
+        would fingerprint content the agent never receives.
+        """
+        skill_dir = tmp_path / "my-skill"
+        skill_dir.mkdir()
+        skill = self._skill(skill_dir)
+        body = "---\nname: my-skill\n---\nSame instructions.\n"
+
+        (skill_dir / "SKILL.md").write_text(body, encoding="utf-8")
+        without_bom = self._build([skill])
+
+        (skill_dir / "SKILL.md").write_text("\ufeff" + body, encoding="utf-8")
+        with_bom = self._build([skill])
+
+        assert with_bom.fingerprint == without_bom.fingerprint
+
     def test_required_secrets_flag_changes_the_fingerprint(self):
         from deerflow.skills.types import SecretRequirement
 
@@ -843,3 +866,42 @@ class TestProjectDocumentToolRegistration:
         )
         tool_names = {getattr(tool, "name", None) for tool in assembly.graph["tools"]}
         assert {"list_project_documents", "read_project_document"} <= tool_names
+
+
+@pytest.mark.parametrize("section", ["metadata", "configurable"])
+def test_coordination_turns_limit_nested_dispatch_tools(monkeypatch, section):
+    from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
+
+    from deerflow import coordination_runtime
+    from deerflow.agents.lead_agent.agent import assemble_lead_agent
+    from deerflow.subagents import batch_runtime
+
+    app_config = TestLeadAgentAssembly._isolate_from_the_ambient_config(monkeypatch)
+    monkeypatch.setattr(coordination_runtime, "_runtime", object())
+    monkeypatch.setattr(batch_runtime, "_submitter", object())
+
+    def assemble(thread_id, origin=None, *, worker=False):
+        config = {
+            "configurable": {"thread_id": thread_id, "subagent_enabled": True, coordination_runtime.COORDINATION_WORKER_CONTEXT_KEY: True},
+            "context": {AGENT_RUNS_CONTEXT_KEY: object()},
+        }
+        if worker:
+            config["context"][coordination_runtime.COORDINATION_WORKER_CONTEXT_KEY] = True
+        if origin is not None:
+            config.setdefault(section, {})["deerflow_origin"] = {"kind": origin}
+        graph = assemble_lead_agent(config, app_config=app_config).graph
+        return {tool.name for tool in graph["tools"]}, graph["system_prompt"]
+
+    ordinary, _ = assemble("coord-worker-meeting")
+    batch_tools = {"batch_task", "batch_status", "cancel_batch", "read_batch_result"}
+    worker_tools = {"start_background_task", "send_task_followup", "get_background_task", "cancel_background_task"}
+    assert {"task", *batch_tools, *worker_tools} <= ordinary
+
+    worker, prompt = assemble("coord-worker-example", worker=True)
+    assert "task" in worker
+    assert not worker & (worker_tools | batch_tools)
+    assert "batch_task" not in prompt
+
+    wakeup, prompt = assemble("parent", "coordination_wakeup")
+    assert not wakeup & {"task", *batch_tools, *worker_tools}
+    assert "batch_task" not in prompt
