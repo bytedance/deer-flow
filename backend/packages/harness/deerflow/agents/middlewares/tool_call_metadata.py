@@ -84,7 +84,7 @@ def _sync_content_tool_call_blocks(content: Any, retained_calls: list[dict[str, 
     return content if len(synced) == len(content) else synced
 
 
-def _without_response_chain_id(metadata: dict[str, Any]) -> dict[str, Any]:
+def without_response_chain_id(metadata: dict[str, Any]) -> dict[str, Any]:
     """Drop an OpenAI Responses ``resp_`` id so follow-up calls replay history instead of chaining."""
     response_id = metadata.get("id")
     if isinstance(response_id, str) and response_id.startswith("resp_"):
@@ -142,7 +142,7 @@ def clone_ai_message_with_tool_calls(
     if not tool_calls and response_metadata.get("finish_reason") == "tool_calls":
         response_metadata["finish_reason"] = "stop"
     if tool_calls_changed or raw_tool_calls_changed or content_changed:
-        response_metadata = _without_response_chain_id(response_metadata)
+        response_metadata = without_response_chain_id(response_metadata)
     update["response_metadata"] = response_metadata
 
     return message.model_copy(update=update)
