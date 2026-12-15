@@ -1397,7 +1397,8 @@ def _build_pod(
     # Record what was trimmed so an operator can see why fewer variables than
     # configured reach the Pod, including direct callers that bypass the
     # Gateway trim. Key names only, never values.
-    logger.info(
+    logger.log(
+        logging.INFO if dropped_keys else logging.DEBUG,
         "sandbox.provision_requested stage=provisioner env.count=%d env.applied=%d dropped_keys=%s keys_hash=%s",
         len(environment or {}),
         len(applied_keys),

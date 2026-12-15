@@ -139,7 +139,7 @@ def _is_usable_sandbox_url(url: str) -> bool:
     return True
 
 
-def operator_provisioner_environment(environment: Mapping[str, str] | None) -> dict[str, str]:
+def operator_provisioner_environment(environment: Mapping[str, str] | None, *, stage: str = "backend") -> dict[str, str]:
     """Return the ``sandbox.environment`` entries that actually reach the provisioner.
 
     Keys the provider fills from dedicated request fields are dropped here, so
@@ -152,8 +152,12 @@ def operator_provisioner_environment(environment: Mapping[str, str] | None) -> d
     # configured reach the Pod. Key names only, never values: these entries
     # commonly carry credentials.
     dropped_keys = sorted(name for name in (environment or {}) if name in PROVISIONER_OWNED_ENVIRONMENT_KEYS)
-    logger.info(
-        "sandbox.provision_requested stage=gateway env.count=%d env.applied=%d dropped_keys=%s keys_hash=%s",
+    # INFO only when something was actually trimmed; a clean pass on every
+    # sandbox create would drown the signal.
+    logger.log(
+        logging.INFO if dropped_keys else logging.DEBUG,
+        "sandbox.provision_requested stage=%s env.count=%d env.applied=%d dropped_keys=%s keys_hash=%s",
+        stage,
         len(environment or {}),
         len(forwarded),
         ",".join(dropped_keys),
@@ -305,7 +309,7 @@ class RemoteSandboxBackend(SandboxBackend):
         self._max_shell_sessions = max_shell_sessions
         self._max_bash_sessions = max_bash_sessions
         self._required_shell_sessions = max(required_shell_sessions, max_shell_sessions or 0)
-        self._environment = operator_provisioner_environment(environment)
+        self._environment = operator_provisioner_environment(environment, stage="backend")
         check_provisioner_environment(self._environment)
 
     @property
