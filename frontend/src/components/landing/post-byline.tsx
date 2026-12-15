@@ -60,7 +60,7 @@ export function PostByline({ authors }: { authors: BlogAuthor[] }) {
           <span
             key={`${index}-${name}`}
             className={cn(
-              "relative flex min-w-0 items-center gap-2",
+              "text-primary relative flex min-w-0 items-center gap-2",
               multiple ? "min-h-11 sm:min-h-7" : "flex-wrap gap-x-5",
             )}
           >
@@ -77,7 +77,7 @@ export function PostByline({ authors }: { authors: BlogAuthor[] }) {
                 href={url}
                 rel="author noopener noreferrer"
                 target="_blank"
-                className="inline-flex min-w-0 items-center gap-0.5 font-medium text-[var(--df-accent)] underline-offset-4 hover:underline"
+                className="inline-flex min-w-0 items-center gap-0.5 font-medium underline-offset-4 hover:underline"
               >
                 <span className="wrap-anywhere">{name}</span>
                 <ArrowUpRight className="size-3.5 shrink-0" aria-hidden />
