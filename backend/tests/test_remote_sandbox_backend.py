@@ -1411,3 +1411,17 @@ def test_provisioner_create_omits_environment_when_unconfigured(monkeypatch):
 
     backend._provisioner_create("thread-1", "abc123")
     assert "environment" not in seen
+
+
+def test_remote_instance_token_is_ephemeral_and_bound_to_https_origin(monkeypatch):
+    origin = "https://provisioner:18110"
+    backend = RemoteSandboxBackend(origin)
+    token = "a" * 64
+    payload = {"sandbox_id": "abc", "sandbox_url": origin + "/instances/one", "sandbox_token": token}
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: _StubResponse(payload=payload))
+    info = backend.discover("abc")
+    assert info.request_headers == {"X-Sandbox-Token": token}
+    assert token not in repr(info) and token not in str(info.to_dict())
+    payload["sandbox_url"] = "https://other/instances/one"
+    with pytest.raises(ValueError, match="token"):
+        backend._sandbox_info(payload, "abc")

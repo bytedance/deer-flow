@@ -337,7 +337,15 @@ class RemoteSandboxBackend(SandboxBackend):
         bash_replacement = check_bash_capacity and self._requires_bash_capacity_replacement(payload)
         broker = payload.get("lark_cli_broker")
         generation = payload.get("container_id")
+        headers = {}
+        if "sandbox_token" in payload:
+            token = payload["sandbox_token"]
+            target = urlsplit(payload["sandbox_url"])
+            if target.scheme != "https" or target.netloc != urlsplit(self._provisioner_url).netloc or not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token):
+                raise ValueError("Invalid sandbox token or origin")
+            headers["X-Sandbox-Token"] = token
         return SandboxInfo(
+            request_headers=headers,
             sandbox_id=sandbox_id,
             sandbox_url=payload["sandbox_url"],
             container_id=generation if isinstance(generation, str) and generation else None,

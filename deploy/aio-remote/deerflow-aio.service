@@ -1,0 +1,12 @@
+[Unit]
+Description=DeerFlow AIO Docker provisioner
+
+[Service]
+WorkingDirectory=%h/deerflow-aio
+ExecStart=/usr/bin/python3 docker_provisioner.py
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

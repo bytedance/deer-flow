@@ -1,0 +1,25 @@
+name: deerflow-aio
+services:
+  provisioner:
+    build: ../../docker/provisioner
+    restart: unless-stopped
+    ports:
+      - "192.168.1.202:18090:8002"
+    volumes:
+      - type: bind
+        source: ${AIO_KUBECONFIG:?Set AIO_KUBECONFIG}
+        target: /root/.kube/config
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      PROVISIONER_API_KEY: ${PROVISIONER_API_KEY:?Set PROVISIONER_API_KEY}
+      NODE_HOST: 192.168.1.202
+      SANDBOX_SERVICE_TYPE: NodePort
+      DEER_FLOW_HOST_BASE_DIR: ${AIO_DATA_ROOT:?Set AIO_DATA_ROOT}
+      THREADS_HOST_PATH: ${AIO_DATA_ROOT:?Set AIO_DATA_ROOT}/threads
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8002/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
