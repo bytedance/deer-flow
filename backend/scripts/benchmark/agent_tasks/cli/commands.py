@@ -110,6 +110,13 @@ def grade(args: argparse.Namespace) -> int:
 
             before = _grade_file_id(path)
             _, summary = core.grade_with_summary(args.out, tasks_dir=args.tasks, progress=None if args.json else lambda event: show_grade_progress(display, event))
+
+        for stray in summary.stray_directories:
+            diagnostic(plain(f"ignored {stray}: not a trial directory (trials/<task>/<arm>/<repetition>)"))
+        if not summary.found:
+            return _refuse(f"{args.out} holds no trial, so nothing was graded and grades.jsonl was not changed. Pass the output directory of a run (run EXPERIMENT --out DIR).")
+        print(json.dumps(summary.data(), indent=2) if args.json else render_grade(summary, args.verbose))
+        return 0
     except KeyboardInterrupt:
         # A signal can arrive after the atomic rename but before the writer returns.
         try:
@@ -117,18 +124,11 @@ def grade(args: argparse.Namespace) -> int:
         except OSError:
             diagnostic("Grade interrupted. Could not check grades.jsonl. Run grade again.")
         else:
-            diagnostic("Grade interrupted. grades.jsonl was replaced." if changed else "Grade interrupted. grades.jsonl was not changed.")
+            diagnostic("Grade interrupted. grades.jsonl was written." if changed else "Grade interrupted. grades.jsonl was not changed.")
         return 130
     except (OSError, RuntimeError) as error:
         diagnostic(plain(f"error: grade failed: {error}"))
         return 1
-
-    for stray in summary.stray_directories:
-        diagnostic(plain(f"ignored {stray}: not a trial directory (trials/<task>/<arm>/<repetition>)"))
-    if not summary.found:
-        return _refuse(f"{args.out} holds no trial, so nothing was graded and grades.jsonl was not changed. Pass the output directory of a run (run EXPERIMENT --out DIR).")
-    print(json.dumps(summary.data(), indent=2) if args.json else render_grade(summary, args.verbose))
-    return 0
 
 
 def report(args: argparse.Namespace) -> int:

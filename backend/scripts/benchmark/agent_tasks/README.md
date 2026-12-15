@@ -93,6 +93,13 @@ stderr, with a running counter in a terminal and a short stage log in a pipe.
 The summary on stdout shows how many trials were planned and found, the
 verdicts by arm and how many checks passed on scored trials. A budget stop
 still gets a verdict. Blocked trials and evaluation errors are unscored.
+
+`Found` counts all trial directories, including those with a broken seal.
+With a plan, the summary matches each directory by task, arm and repetition.
+It shows `Missing` for planned trials without a directory and `Not in plan`
+for extra directories, omitting each count when it is zero. An extra directory
+can make `Found` equal `Planned` even when a planned trial is missing.
+
 The evidence line counts trials that passed seal and identity checks. A trial
 can pass both and still lack enough evidence to score. Without a plan the
 grader uses the task library and cannot verify the run.
@@ -106,7 +113,8 @@ beside the grader source before comparing the arms.
 `grade DIR --json` prints one summary without progress. It cannot be combined
 with `--verbose`. The top-level keys are
 
-- `experiment`, `out`, `grades_file`, `has_plan`, `planned`, `found`
+- `experiment`, `out`, `grades_file`, `has_plan`, `planned`, `found`,
+  `missing`, `unplanned` (directories outside the plan)
 - `passed`, `failed`, `unscored`, `arms`, `checks_passed`, `checks_run`
 - `verified`, `unverified` (counts by verification failure flag)
 - `grader_source` (`staged`, `override` or `library`), `tasks_dir`,
@@ -114,13 +122,16 @@ with `--verbose`. The top-level keys are
 - `issues` (all failed or unscored trials, including failed check IDs, flags
   and directories) and `stray_directories`.
 
-Without a plan, `experiment`, `planned` and `verified` are `null`. Ignored
-directories are also named on stderr. Exit 0 means `grades.jsonl` was written,
-even when every trial was unscored. Exit 1 signals a grading failure. Invalid
-usage or input exits with 2. A missing or non-directory run path, a run
-without trial directories or an invalid `--tasks` directory leaves any prior
-grades intact. An interrupt exits with 130. Grades are replaced atomically at
-the end, so an interrupt before replacement leaves them unchanged.
+Without a plan, `experiment`, `planned`, `missing`, `unplanned` and
+`verified` are `null`. Ignored directories are also named on stderr.
+
+Exit 0 means `grades.jsonl` was written, even when every trial was unscored.
+Exit 1 signals a grading failure. Invalid usage or input exits with 2.
+A missing or non-directory run path, a run without trial directories or an
+invalid `--tasks` directory leaves any prior grades intact. An interrupt exits
+with 130. Grades are replaced atomically at the end, so an interrupt before
+replacement leaves them unchanged. If you interrupt the summary, the command
+tells you that it wrote `grades.jsonl`.
 
 ### Credentials and isolation
 

@@ -47,6 +47,8 @@ class GradeSummary:
     has_plan: bool
     planned: int | None
     found: int
+    missing: int | None
+    unplanned: int | None
     verified: int | None
     unverified: dict[str, int]
     grader_source: str
@@ -88,15 +90,19 @@ def summarize_grades(
     tasks_dir: Path | None,
     strays: list[Path],
     unverified: dict[str, int],
+    planned_found: int,
 ) -> GradeSummary:
     arms = PLANNED_ARMS if plan else ()
+    planned = len(plan.tasks) * len(arms) * plan.trials if plan else None
     summary = GradeSummary(
         experiment=plan.name if plan else None,
         out=str(out),
         grades_file=str(out / GRADES_FILE),
         has_plan=plan is not None,
-        planned=len(plan.tasks) * len(arms) * plan.trials if plan else None,
+        planned=planned,
         found=len(grades),
+        missing=planned - planned_found if planned is not None else None,
+        unplanned=len(grades) - planned_found if plan else None,
         verified=len(grades) - sum(unverified.values()) if plan else None,
         unverified=unverified,
         grader_source="override" if tasks_dir else "staged" if plan else "library",

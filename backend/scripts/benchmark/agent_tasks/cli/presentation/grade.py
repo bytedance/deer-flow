@@ -90,11 +90,16 @@ def _describe(issue: GradeIssue, verbose: bool) -> str:
 def render_grade(summary: GradeSummary, verbose: bool) -> str:
     name = plain(summary.experiment) if summary.experiment is not None else "No plan"
     planned = str(summary.planned) if summary.has_plan else "N/A"
+    coverage = f"  Planned  {planned}  |  Found  {summary.found}"
+    if summary.missing:
+        coverage += f"  |  Missing  {summary.missing}"
+    if summary.unplanned:
+        coverage += f"  |  Not in plan  {summary.unplanned}"
     rows = [[arm, str(g.passed), str(g.failed), str(g.blocked), str(g.eval_error)] for arm, g in summary.arms.items()]
     lines = [
         f"{title('Grade complete')}  {name}  |  {summary.found} trial{'s' if summary.found != 1 else ''}",
         f"  {summary.passed} passed  |  {summary.failed} failed  |  {summary.unscored} unscored",
-        f"  Planned  {planned}  |  Found  {summary.found}",
+        coverage,
         "",
         table(["Arm", "Passed", "Failed", "Blocked", "Eval error"], rows),
         "",

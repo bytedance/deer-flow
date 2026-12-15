@@ -555,10 +555,14 @@ def grade_with_summary(
     cache: dict[str, _LoadedTask] = {}
     grades: list[GradeRecord] = []
     unverified: dict[str, int] = {}
+    planned_found = 0
     with TemporaryDirectory(prefix="agent-task-graders-") as private:
         for current, bundle in enumerate(trials, 1):
             directory = bundle.directory
             task, arm, rep = _directory_key(directory)
+            # A planned directory is present even when the seal or record is unreadable.
+            if experiment and task in experiment.tasks and arm in PLANNED_ARMS and 1 <= rep <= experiment.trials:
+                planned_found += 1
             emit(progress, "grade_trial", name=name, current=current, total=total, task_id=task, arm=arm, rep=rep)
             digest = None
             verified = False
@@ -592,7 +596,7 @@ def grade_with_summary(
             for grade in grades:
                 if grade.task_id in changed and grade.triage in ("behavior", "budget"):
                     grade.flags.append("task_changed_during_grading")
-    summary = summarize_grades(out, grades, experiment, tasks_dir, strays, unverified)
+    summary = summarize_grades(out, grades, experiment, tasks_dir, strays, unverified, planned_found)
     if grades or write_empty:
         emit(progress, "grade_saving", name=name, current=total, total=total)
         write_jsonl(out / GRADES_FILE, grades)
