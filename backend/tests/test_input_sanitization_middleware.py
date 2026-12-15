@@ -453,6 +453,21 @@ def test_genuine_user_message_false_for_legacy_summary_message():
     assert not is_genuine_user_message(msg)
 
 
+@pytest.mark.parametrize("hint_name", ["progress_hint", "loop_warning", "budget_warning"])
+def test_genuine_user_message_false_for_transient_synthetic_hint(hint_name):
+    assert not is_genuine_user_message(HumanMessage(content="framework hint", name=hint_name))
+
+
+def test_genuine_user_message_keeps_caller_message_with_hint_name():
+    msg = HumanMessage(
+        content="caller text",
+        name="progress_hint",
+        additional_kwargs={UNTRUSTED_INPUT_KEY: True},
+    )
+    assert is_genuine_user_message(msg)
+    assert requires_input_sanitization(msg)
+
+
 # ---------------------------------------------------------------------------
 # wrap_model_call — clean input
 # ---------------------------------------------------------------------------

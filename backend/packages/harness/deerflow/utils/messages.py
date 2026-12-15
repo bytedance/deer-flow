@@ -12,6 +12,11 @@ _UPLOAD_PREAMBLE = re.compile(r"<(current_uploads|uploaded_files)>[\s\S]*?</\1>\
 SUMMARY_MESSAGE_NAME = "summary"
 SUBAGENT_RESULT_MESSAGE_NAME = "subagent-result"
 
+#: Names of transient HumanMessages a middleware appends to one model request
+#: (progress, loop and budget hints). They never enter graph state, so helpers
+#: that also inspect request copies must not mistake them for caller input.
+SYNTHETIC_HINT_MESSAGE_NAMES = frozenset({"progress_hint", "loop_warning", "budget_warning"})
+
 #: Server-owned mark the Gateway stamps on an untrusted caller's message when it
 #: carries a framework marker (``hide_from_ui``, a ``summary`` name) that would
 #: otherwise make the input guardrail skip it.  The marker keeps doing its
@@ -288,15 +293,37 @@ def restore_original_human_message(message: HumanMessage) -> HumanMessage:
     )
 
 
-def is_real_user_message(message: object) -> bool:
-    """Return whether ``message`` is a real user-authored HumanMessage.
+def is_synthetic_hint_message(message: object) -> bool:
+    """Return whether *message* is a transient framework hint for one model call.
 
-    Middleware-injected hidden HumanMessages and summarization markers should not
-    drive user-intent features such as slash-skill activation or MCP routing.
+    A caller-supplied message may carry one of these names; the Gateway marks
+    such content with :data:`UNTRUSTED_INPUT_KEY` (or sanitization frames it
+    with :data:`ORIGINAL_USER_CONTENT_KEY`), and that is caller input, not a
+    framework hint.
     """
     if not isinstance(message, HumanMessage):
         return False
-    if message.name == SUMMARY_MESSAGE_NAME:
+    if getattr(message, "name", None) not in SYNTHETIC_HINT_MESSAGE_NAMES:
+        return False
+    additional_kwargs = getattr(message, "additional_kwargs", None)
+    if isinstance(additional_kwargs, Mapping):
+        if additional_kwargs.get(UNTRUSTED_INPUT_KEY) is True:
+            return False
+        if isinstance(additional_kwargs.get(ORIGINAL_USER_CONTENT_KEY), str):
+            return False
+    return True
+
+
+def is_real_user_message(message: object) -> bool:
+    """Return whether ``message`` is a real user-authored HumanMessage.
+
+    Middleware-injected hidden HumanMessages, transient synthetic hints and
+    summarization markers should not drive user-intent features such as
+    slash-skill activation or MCP routing.
+    """
+    if not isinstance(message, HumanMessage):
+        return False
+    if message.name == SUMMARY_MESSAGE_NAME or is_synthetic_hint_message(message):
         return False
     if message.additional_kwargs.get("hide_from_ui"):
         return False
