@@ -1182,6 +1182,39 @@ def test_before_agent_applies_network_approval_to_same_sandbox() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("async_hook", [False, True])
+async def test_network_approval_that_cannot_be_applied_fails_closed(async_hook) -> None:
+    provider = _NetworkPolicyProvider()
+    provider.decide_network_policy_request = lambda sandbox_id, request_id, decision: False  # type: ignore[method-assign]
+    response = HumanMessage(
+        content="Allow network access for 5 minutes",
+        additional_kwargs={
+            "hide_from_ui": True,
+            "human_input_response": {
+                "version": 1,
+                "kind": "human_input_response",
+                "source": "sandbox_network",
+                "request_id": "req-1",
+                "response_kind": "option",
+                "option_id": "allow_temporary",
+                "value": "Allow network access for 5 minutes",
+            },
+        },
+    )
+    state = {"sandbox": {"sandbox_id": "existing"}, "messages": [response]}
+    middleware = SandboxMiddleware()
+    set_sandbox_provider(provider)
+    try:
+        with pytest.raises(SandboxRuntimeError):
+            if async_hook:
+                await middleware.abefore_agent(state, Runtime(context={"thread_id": "thread-1"}))
+            else:
+                middleware.before_agent(state, Runtime(context={"thread_id": "thread-1"}))
+    finally:
+        reset_sandbox_provider()
+
+
+@pytest.mark.anyio
 async def test_abefore_agent_drains_started_network_approval_across_cancellation() -> None:
     provider = _NetworkPolicyProvider()
     started = threading.Event()

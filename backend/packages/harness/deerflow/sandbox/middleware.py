@@ -535,7 +535,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         if provider.sandbox_network_mode() != "allowlist":
             return
         if not provider.decide_network_policy_request(sandbox_id, response["request_id"], decision):
-            raise SandboxRuntimeError("The sandbox network approval is stale or does not belong to this sandbox")
+            raise SandboxRuntimeError("The sandbox network approval could not be applied: it is stale, does not belong to this sandbox, or the sandbox control plane is unavailable")
         applied.add(marker)
 
     @override
