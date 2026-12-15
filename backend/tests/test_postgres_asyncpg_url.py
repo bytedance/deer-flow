@@ -88,6 +88,14 @@ def test_asyncpg_url_rejects_other_drivers(scheme):
         normalize_asyncpg_url(f"{scheme}://user:password@localhost/test")
 
 
+@pytest.mark.parametrize("query", ["connect_timeout=5s", "connect_timeout=", "connect_timeout=5&connect_timeout=10"])
+def test_direct_engine_rejects_invalid_connect_timeout(query):
+    from deerflow.persistence.postgres_url import with_asyncpg_options
+
+    with pytest.raises(ValueError, match="connect_timeout"):
+        with_asyncpg_options(f"postgresql+asyncpg://localhost/test?{query}")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("name", "expected_name", "value", "timeout"),
@@ -119,6 +127,7 @@ async def test_libpq_options_reach_asyncpg_with_schema_and_command_timeout(monke
     ("option", "overrides", "expected"),
     [
         ("application_name=web+app", {}, {"server_settings": {"application_name": "web+app"}}),
+        ("application_name=web", {"server_settings": None}, {"server_settings": {"application_name": "web"}}),
         ("connect_timeout=5", {}, {"timeout": 5}),
         ("application_name=web&connect_timeout=5", {"server_settings": {"application_name": "worker"}, "timeout": 3}, {}),
     ],
@@ -132,7 +141,7 @@ async def test_direct_engine_translates_libpq_options(monkeypatch, option, overr
     try:
         with pytest.raises(ConnectionRefusedError):
             await engine.connect()
-        connect.assert_awaited_once_with(host="localhost", database="test", **overrides, **expected)
+        connect.assert_awaited_once_with(host="localhost", database="test", **(overrides | expected))
     finally:
         await engine.dispose()
 
