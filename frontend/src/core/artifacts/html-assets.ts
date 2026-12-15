@@ -8,6 +8,11 @@ const MAX_CSS_DEPTH = 8;
 const MAX_INLINE_BYTES = 24 * 1024 * 1024;
 const EMPTY_RESOURCE = "data:,";
 
+// WHATWG URLs trim ASCII controls/spaces, not Unicode whitespace such as NBSP.
+function trimURLWhitespace(value: string) {
+  return value.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "");
+}
+
 /** Locate CSS URL tokens without treating comments or ordinary strings as URLs. */
 async function rewriteCss(
   css: string,
@@ -154,6 +159,7 @@ export async function prepareHtmlPreview(
   let totalBytes = 0;
   let failedResources = 0;
   let inlineBytes = 0;
+  let preserveLocalFragments = false;
 
   function inline(value: string) {
     inlineBytes += value.length;
@@ -185,31 +191,47 @@ export async function prepareHtmlPreview(
   }
 
   async function resource(
+    ...args: Parameters<typeof prepareResource>
+  ): Promise<string> {
+    return (await prepareResource(...args)).url;
+  }
+
+  async function prepareResource(
     value: string,
     base: string,
     stylesheet = false,
     depth = 0,
     resolveRelative = false,
     integrity?: string,
-  ): Promise<string> {
-    if (!value || value.startsWith("#")) return value;
+  ): Promise<{ url: string; browserLoaded: boolean }> {
+    if (!value || trimURLWhitespace(value).startsWith("#"))
+      return { url: value, browserLoaded: true };
     let target: URL | null;
     try {
       target = localUrl(value, base);
     } catch {
-      return value;
+      return { url: value, browserLoaded: true };
     }
     if (!target) {
       // An inlined stylesheet has no original URL of its own. Keep resources
       // outside the allowed route browser-loaded at their original location.
-      return resolveRelative ? new URL(value, base).href : value;
+      return {
+        url:
+          resolveRelative || preserveLocalFragments
+            ? new URL(value, base).href
+            : value,
+        browserLoaded: true,
+      };
     }
     const fragment = target.hash;
     target.hash = "";
     const key = `${stylesheet ? "css:" : "asset:"}${target.href}:${integrity ?? ""}`;
     const cached = resources.get(key);
     if (cached !== undefined)
-      return inline(cached + (cached === EMPTY_RESOURCE ? "" : fragment));
+      return {
+        url: inline(cached + (cached === EMPTY_RESOURCE ? "" : fragment)),
+        browserLoaded: false,
+      };
     if (
       loading.has(key) ||
       resources.size + loading.size >= MAX_RESOURCES ||
@@ -219,7 +241,7 @@ export async function prepareHtmlPreview(
       depth > MAX_CSS_DEPTH
     ) {
       failedResources++;
-      return EMPTY_RESOURCE;
+      return { url: EMPTY_RESOURCE, browserLoaded: false };
     }
     loading.add(key);
     try {
@@ -263,12 +285,12 @@ export async function prepareHtmlPreview(
       controller.signal.throwIfAborted();
       const url = previewDataUrl(await blob.arrayBuffer(), blob.type);
       resources.set(key, url);
-      return inline(url + fragment);
+      return { url: inline(url + fragment), browserLoaded: false };
     } catch (error) {
       if (signal?.aborted) throw error;
       failedResources++;
       resources.set(key, EMPTY_RESOURCE);
-      return EMPTY_RESOURCE;
+      return { url: EMPTY_RESOURCE, browserLoaded: false };
     } finally {
       loading.delete(key);
     }
@@ -276,17 +298,36 @@ export async function prepareHtmlPreview(
 
   try {
     const document = new DOMParser().parseFromString(content, "text/html");
-    const base = new URL(
-      document.querySelector("base[href]")?.getAttribute("href") ?? source.href,
-      source.href,
-    ).href;
+    const baseElement = document.querySelector("base[href]");
+    preserveLocalFragments = baseElement?.getAttribute("href")?.trim() === "";
+    let base = source.href;
+    if (baseElement) {
+      try {
+        base = new URL(baseElement.getAttribute("href")!, source.href).href;
+      } catch {
+        // An invalid base falls back to the document URL in the browser.
+      }
+    }
+    if (preserveLocalFragments) {
+      // Keep native fragment navigation, including reports that disable scripts.
+      // Other hyperlinks need an absolute destination in the opaque preview.
+      for (const link of document.querySelectorAll("a[href], area[href]")) {
+        const href = link.getAttribute("href")!;
+        if (trimURLWhitespace(href).startsWith("#")) continue;
+        try {
+          link.setAttribute("href", new URL(href, base).href);
+        } catch {
+          // Leave malformed destinations for the browser to reject.
+        }
+      }
+    }
     for (const element of document.querySelectorAll(
       "[src], [srcset], [poster], link[href], style, [style]",
     )) {
       for (const attribute of ["src", "poster"]) {
         const value = element.getAttribute(attribute);
         if (value && element.tagName !== "IFRAME") {
-          const rewritten = await resource(
+          const rewritten = await prepareResource(
             value,
             base,
             false,
@@ -294,8 +335,8 @@ export async function prepareHtmlPreview(
             false,
             element.getAttribute("integrity") ?? undefined,
           );
-          element.setAttribute(attribute, rewritten);
-          if (rewritten !== value) element.removeAttribute("integrity");
+          element.setAttribute(attribute, rewritten.url);
+          if (!rewritten.browserLoaded) element.removeAttribute("integrity");
         }
       }
       const srcset = element.getAttribute("srcset");
@@ -314,7 +355,7 @@ export async function prepareHtmlPreview(
       ) {
         const value = element.getAttribute("href");
         if (value) {
-          const rewritten = await resource(
+          const rewritten = await prepareResource(
             value,
             base,
             true,
@@ -322,9 +363,9 @@ export async function prepareHtmlPreview(
             false,
             element.getAttribute("integrity") ?? undefined,
           );
-          element.setAttribute("href", rewritten);
+          element.setAttribute("href", rewritten.url);
           // Fetch checked the original bytes. Rewritten CSS has a new hash.
-          if (rewritten !== value) element.removeAttribute("integrity");
+          if (!rewritten.browserLoaded) element.removeAttribute("integrity");
         }
       }
       if (element.localName === "style")
@@ -341,6 +382,9 @@ export async function prepareHtmlPreview(
           ),
         );
     }
+    // The opaque preview has no artifact URL of its own. Preserve the report's
+    // base after inlining assets to avoid starting duplicate stylesheet loads.
+    if (!preserveLocalFragments) baseElement?.setAttribute("href", base);
     signal?.throwIfAborted();
     return {
       content: appendHtmlPreviewBaseHref(

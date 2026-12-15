@@ -6,7 +6,6 @@ import {
   ArrowUpRight,
   BookOpen,
   GitFork,
-  Star,
   Terminal,
 } from "lucide-react";
 import Link from "next/link";
@@ -16,6 +15,7 @@ import { env } from "@/env";
 import { cn } from "@/lib/utils";
 
 import { ArchitectureDiagram } from "./architecture-diagram";
+import { LANDING_CONTAINER } from "./section";
 
 export type HeroLocale = "en-US" | "zh-CN";
 
@@ -47,7 +47,7 @@ const HERO_COPY: Record<HeroLocale, HeroCopy> = {
     description:
       "Orchestrate multi-LLM routing, thread-isolated sandboxes, persistent memory, parallel subagents, progressive skills, and MCP tools in one extensible LangGraph runtime.",
     partnership: "In partnership with",
-    starsLabel: "GitHub Stars",
+    starsLabel: "Stars",
     forksLabel: "Forks",
     getStarted: "Get Started",
     quickStart: "Quick Start",
@@ -59,7 +59,7 @@ const HERO_COPY: Record<HeroLocale, HeroCopy> = {
     description:
       "在一个可扩展的 LangGraph 运行时中统一编排多模型路由、线程隔离沙箱、长期记忆、并行子智能体、渐进式技能与 MCP 工具。",
     partnership: "技术合作",
-    starsLabel: "GitHub Stars",
+    starsLabel: "Stars",
     forksLabel: "Forks",
     getStarted: "立即开始",
     quickStart: "快速上手",
@@ -67,6 +67,12 @@ const HERO_COPY: Record<HeroLocale, HeroCopy> = {
     openSource: "开源仓库",
   },
 };
+
+const HERO_PILL =
+  "group focus-visible:ring-ring/50 inline-flex h-9 shrink-0 items-center gap-2 rounded-full border border-[var(--df-border)] bg-[var(--df-panel)] px-3.5 text-xs font-medium whitespace-nowrap text-[var(--df-text-soft)] transition-colors duration-150 hover:border-[var(--df-accent)] hover:text-[var(--df-ink)] focus-visible:ring-2 focus-visible:outline-none";
+
+const HERO_PILL_COUNT =
+  "font-mono font-semibold text-[var(--df-ink)] tabular-nums transition-colors group-hover:text-[var(--df-accent)]";
 
 function isValidCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -129,10 +135,10 @@ export function Hero({ className, locale = "en-US" }: HeroProps) {
         className="landing-dot-bg pointer-events-none absolute inset-0 z-0 [background-image:radial-gradient(var(--df-dot,rgba(22,22,20,0.11))_1px,transparent_1px)] [mask-image:radial-gradient(ellipse_78%_72%_at_50%_42%,#000_45%,transparent_100%)] [background-size:24px_24px]"
       />
 
-      <div className="relative z-10 mx-auto w-full max-w-[1440px] px-4 sm:px-8 lg:px-12 xl:px-16">
-        <div className="grid grid-cols-1 items-center gap-10 lg:grid-cols-12 xl:gap-12">
+      <div className={cn(LANDING_CONTAINER, "relative z-10")}>
+        <div className="grid grid-cols-1 items-center gap-12 xl:grid-cols-[minmax(0,6fr)_minmax(0,7fr)]">
           {/* Left column: editorial positioning, entry CTAs, live repo stats */}
-          <div className="flex min-w-0 flex-col items-start text-left lg:col-span-5">
+          <div className="flex max-w-2xl min-w-0 flex-col items-start text-left xl:max-w-none">
             <div className="inline-flex max-w-full items-center gap-2 rounded-full border border-[var(--df-border)] bg-[var(--df-panel)] px-3 py-1 font-mono text-[11px] font-medium tracking-[0.14em] text-[var(--df-text-soft)] uppercase shadow-[0_1px_2px_var(--df-shadow)]">
               <span
                 aria-hidden="true"
@@ -170,10 +176,10 @@ export function Hero({ className, locale = "en-US" }: HeroProps) {
             </p>
 
             {/* Action cluster: distinctive rounded-full primary CTA + calm secondary links */}
-            <div className="mt-7 flex w-full flex-wrap items-center gap-2.5 sm:gap-3">
+            <div className="mt-8 grid w-full grid-cols-2 gap-3 sm:flex sm:flex-wrap sm:items-center">
               <Link
                 href="/workspace"
-                className="focus-visible:ring-ring/50 inline-flex min-h-11 items-center justify-center gap-2 rounded-full bg-[var(--df-cta)] px-5 text-sm font-medium whitespace-nowrap text-[var(--df-cta-fg)] shadow-[0_6px_18px_-6px_color-mix(in_srgb,var(--df-cta)_65%,transparent)] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[var(--df-cta-hover)] focus-visible:ring-2 focus-visible:outline-none sm:px-6"
+                className="focus-visible:ring-ring/50 col-span-2 inline-flex min-h-11 items-center justify-center gap-2 rounded-full bg-[var(--df-cta)] px-5 text-sm font-medium whitespace-nowrap text-[var(--df-cta-fg)] shadow-[0_6px_18px_-6px_color-mix(in_srgb,var(--df-cta)_65%,transparent)] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[var(--df-cta-hover)] focus-visible:ring-2 focus-visible:outline-none sm:px-6"
               >
                 <span>{copy.getStarted}</span>
                 <ArrowRight className="size-4 shrink-0" aria-hidden="true" />
@@ -194,94 +200,88 @@ export function Hero({ className, locale = "en-US" }: HeroProps) {
                 <BookOpen className="size-4 shrink-0" aria-hidden="true" />
                 <span>{copy.docs}</span>
               </Link>
-
-              <a
-                href="https://github.com/bytedance/deer-flow"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="focus-visible:ring-ring/50 inline-flex min-h-11 items-center justify-center gap-2 rounded-full border border-[var(--df-border-strong)] bg-[var(--df-panel)]/90 px-4 text-sm font-medium whitespace-nowrap text-[var(--df-ink)] transition-colors duration-150 hover:border-[var(--df-accent)] hover:bg-[var(--df-accent-soft,rgba(28,93,74,0.09))] hover:text-[var(--df-accent)] focus-visible:ring-2 focus-visible:outline-none sm:px-5"
-              >
-                <GitHubLogoIcon
-                  className="size-4 shrink-0"
-                  aria-hidden="true"
-                />
-                <span>{copy.openSource}</span>
-              </a>
             </div>
 
-            {/* Live GitHub stats & optional static-demo partnership strip */}
-            {(hasMetrics || isStaticWebsite) && (
-              <div className="mt-8 flex w-full flex-wrap items-center gap-x-4 gap-y-2.5 border-t border-[var(--df-border)] pt-5">
-                {hasMetrics && (
-                  <div
-                    data-testid="hero-github-metrics"
-                    className="flex flex-wrap items-center gap-2.5"
-                  >
-                    {stats.stars !== null && (
-                      <a
-                        href="https://github.com/bytedance/deer-flow"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        title={stats.stars.toLocaleString("en-US")}
-                        className="group focus-visible:ring-ring/50 inline-flex min-h-9 items-center gap-2 rounded-full border border-[var(--df-border)] bg-[var(--df-bg-soft)] px-3 py-1 font-mono text-xs transition-colors duration-150 hover:border-[var(--df-accent)] focus-visible:ring-2 focus-visible:outline-none"
-                      >
-                        <Star
-                          className="size-3.5 text-[var(--df-accent)]"
-                          aria-hidden="true"
-                        />
-                        <span className="font-semibold text-[var(--df-ink)] tabular-nums transition-colors group-hover:text-[var(--df-accent)]">
-                          {formatMetricCount(stats.stars)}
-                        </span>
-                        <span className="text-[var(--df-muted-fg)]">
-                          {copy.starsLabel}
-                        </span>
-                      </a>
-                    )}
+            {/* Repository links, live GitHub stats & optional partnership */}
+            <div className="mt-8 flex w-full flex-wrap items-center gap-2.5 border-t border-[var(--df-border)] pt-6">
+              {hasMetrics ? (
+                <div
+                  data-testid="hero-github-metrics"
+                  className="flex flex-wrap items-center gap-2.5"
+                >
+                  {stats.stars !== null && (
+                    <a
+                      href="https://github.com/bytedance/deer-flow"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={`${stats.stars.toLocaleString("en-US")} GitHub stars`}
+                      className={HERO_PILL}
+                    >
+                      <GitHubLogoIcon
+                        className="size-3.5 shrink-0 text-[var(--df-ink)]"
+                        aria-hidden="true"
+                      />
+                      <span className={HERO_PILL_COUNT}>
+                        {formatMetricCount(stats.stars)}
+                      </span>
+                      <span>{copy.starsLabel}</span>
+                    </a>
+                  )}
 
-                    {stats.forks !== null && (
-                      <a
-                        href="https://github.com/bytedance/deer-flow/forks"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        title={stats.forks.toLocaleString("en-US")}
-                        className="group focus-visible:ring-ring/50 inline-flex min-h-9 items-center gap-2 rounded-full border border-[var(--df-border)] bg-[var(--df-bg-soft)] px-3 py-1 font-mono text-xs transition-colors duration-150 hover:border-[var(--df-accent)] focus-visible:ring-2 focus-visible:outline-none"
-                      >
-                        <GitFork
-                          className="size-3.5 text-[var(--df-accent)]"
-                          aria-hidden="true"
-                        />
-                        <span className="font-semibold text-[var(--df-ink)] tabular-nums transition-colors group-hover:text-[var(--df-accent)]">
-                          {formatMetricCount(stats.forks)}
-                        </span>
-                        <span className="text-[var(--df-muted-fg)]">
-                          {copy.forksLabel}
-                        </span>
-                      </a>
-                    )}
-                  </div>
-                )}
+                  {stats.forks !== null && (
+                    <a
+                      href="https://github.com/bytedance/deer-flow/forks"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={`${stats.forks.toLocaleString("en-US")} forks`}
+                      className={HERO_PILL}
+                    >
+                      <GitFork
+                        className="size-3.5 shrink-0 text-[var(--df-accent)]"
+                        aria-hidden="true"
+                      />
+                      <span className={HERO_PILL_COUNT}>
+                        {formatMetricCount(stats.forks)}
+                      </span>
+                      <span>{copy.forksLabel}</span>
+                    </a>
+                  )}
+                </div>
+              ) : (
+                <a
+                  href="https://github.com/bytedance/deer-flow"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={HERO_PILL}
+                >
+                  <GitHubLogoIcon
+                    className="size-3.5 shrink-0 text-[var(--df-ink)]"
+                    aria-hidden="true"
+                  />
+                  <span>{copy.openSource}</span>
+                </a>
+              )}
 
-                {isStaticWebsite && (
-                  <a
-                    href="https://byteplus.com"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="focus-visible:ring-ring/50 inline-flex min-h-9 items-center gap-2 rounded-full border border-[var(--df-border)] bg-[var(--df-panel)] px-3 py-1 text-xs font-medium text-[var(--df-text-soft)] transition-colors duration-150 hover:border-[var(--df-accent)] hover:text-[var(--df-ink)] focus-visible:ring-2 focus-visible:outline-none"
-                  >
-                    <span>{copy.partnership}</span>
-                    <BytePlusIcon className="h-3.5 w-auto" />
-                    <ArrowUpRight
-                      className="size-3.5 opacity-70"
-                      aria-hidden="true"
-                    />
-                  </a>
-                )}
-              </div>
-            )}
+              {isStaticWebsite && (
+                <a
+                  href="https://byteplus.com"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={HERO_PILL}
+                >
+                  <span>{copy.partnership}</span>
+                  <BytePlusIcon className="h-3.5 w-auto shrink-0 text-[var(--df-ink)]" />
+                  <ArrowUpRight
+                    className="size-3.5 shrink-0 opacity-70"
+                    aria-hidden="true"
+                  />
+                </a>
+              )}
+            </div>
           </div>
 
           {/* Right column: Interactive 3-tier Agent Harness Blueprint */}
-          <div className="w-full min-w-0 lg:col-span-7">
+          <div className="w-full min-w-0">
             <ArchitectureDiagram locale={locale} />
           </div>
         </div>

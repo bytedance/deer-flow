@@ -11,6 +11,15 @@ DEFAULT_SKILLS_CONTAINER_PATH = "/mnt/skills"
 # one string so the wording cannot drift out of sync with the guard.
 WRITE_ELISION_PLACEHOLDER_TEMPLATE = "[content elided: {chars} chars; this write_file call succeeded and the file was read or modified again afterwards, so the on-disk file is the current version; call read_file on its path to see it]"
 
+# Framework-owned placeholder the read-before-write gate substitutes for the
+# payload of a call it just blocked, in the model-bound request only. Same
+# imitation hazard as the tool-output placeholder above, and the same consequence
+# if the model copies it back: a real deliverable replaced by one line of
+# framework text (issue #8832). It lives here rather than beside the middleware
+# that renders it because the write tools must reject it too, and importing the
+# middleware from the sandbox package would be circular.
+READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE = "[payload elided: {chars} chars; this {tool_name} call was blocked by the read-before-write gate and nothing was written]"
+
 # Host-only per-run capability. Keep this dependency-free: the runtime worker
 # must not initialize the tool/subagent packages while importing this key.
 CONVERSATION_READER_CONTEXT_KEY = "__conversation_reader"
@@ -84,3 +93,10 @@ RUN_EVENT_CATEGORY_MAX_LENGTH = 16
 # event identity also lives here rather than in the runtime event catalog.
 WORKSPACE_CHANGES_EVENT_TYPE = "workspace_changes"
 WORKSPACE_CHANGES_EVENT_CATEGORY = "workspace"
+
+# Run-event store backend names. The core builds the built-ins itself; any
+# other name matching the pattern is an extension-provided store. Config
+# validation, the registry and the store factory share these so they cannot
+# drift.
+BUILTIN_RUN_EVENT_BACKENDS = ("memory", "db", "jsonl")
+RUN_EVENTS_BACKEND_PATTERN = r"^[a-z][a-z0-9_-]{0,63}$"

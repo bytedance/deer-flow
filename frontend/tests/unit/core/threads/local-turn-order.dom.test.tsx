@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 
+import { readConversationReferences } from "@/core/conversation-references/metadata";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 import { isHiddenFromUIMessage } from "@/core/messages/utils";
@@ -256,6 +257,31 @@ async function submitVisibleTurn(
   expect(submittedInput?.messages.at(-1)?.id).toBe(submittedId);
   return submittedId!;
 }
+
+test("aligns the submitted worker span with the trimmed message", async () => {
+  const { result } = await renderSeededThread();
+  const reference = {
+    task_id: "build",
+    title: "Build",
+    mention_spans: [{ start: 5, end: 11 }],
+  };
+  await act(async () => {
+    await result.current.sendMessage(
+      "thread-1",
+      { files: [], text: "  🦌 @Build  " },
+      undefined,
+      { additionalKwargs: { worker_references: [reference] } },
+    );
+  });
+  const submitCalls = streamMockState.submit.mock.calls as unknown as Array<
+    [{ messages: Message[] }]
+  >;
+  const submitted = submitCalls.at(-1)?.[0].messages.at(-1);
+  expect(submitted?.content).toEqual([{ type: "text", text: "🦌 @Build" }]);
+  expect(submitted?.additional_kwargs?.worker_references).toEqual([
+    { ...reference, mention_spans: [{ start: 3, end: 9 }] },
+  ]);
+});
 
 test("keeps early streamed steps behind a local user message after finish", async () => {
   const { useThreadStream } = await import("@/core/threads/hooks");
@@ -947,8 +973,12 @@ test("releases the in-flight turn state when the submit fails", async () => {
   ]);
 });
 
-test("anchors an edit-regenerate replay on the replacement human identity", async () => {
-  const threadHuman = humanMessage("srv-h1", "Original question");
+test("anchors an unchanged edit replay without carrying over conversation references", async () => {
+  const replayContext = { skill_references: ["research"] };
+  const threadHuman = humanMessage("srv-h1", "Original question", {
+    ...replayContext,
+    conversation_references: [{ thread_id: "source-thread", title: "Source" }],
+  });
   const threadAnswer = aiMessage("srv-a1", "Original answer");
   const rows = [
     historyRow(1, "run-1", threadHuman),
@@ -956,10 +986,20 @@ test("anchors an edit-regenerate replay on the replacement human identity", asyn
   ];
   streamMockState.messages = [threadHuman, threadAnswer];
 
-  const replacementHuman = humanMessage("repl-h1", "Edited question");
-  rs.stubGlobal("fetch", async (input: unknown, _init?: RequestInit) => {
+  const replacementHuman = humanMessage(
+    "repl-h1",
+    "Original question",
+    replayContext,
+  );
+  rs.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
     const url = String(input);
     if (url.includes("/runs/edit-regenerate/prepare")) {
+      expect(init?.body).toBe(
+        JSON.stringify({
+          human_message_id: "srv-h1",
+          replacement_text: "Original question",
+        }),
+      );
       return new Response(
         JSON.stringify({
           input: { messages: [replacementHuman] },
@@ -989,7 +1029,10 @@ test("anchors an edit-regenerate replay on the replacement human identity", asyn
   const { rerender, result } = renderHook(
     () =>
       useThreadStream({
-        context: DEFAULT_LOCAL_SETTINGS.context,
+        context: {
+          ...DEFAULT_LOCAL_SETTINGS.context,
+          conversation_references: ["source-thread"],
+        },
         isMock: false,
         threadId: "thread-1",
       }),
@@ -1005,15 +1048,29 @@ test("anchors an edit-regenerate replay on the replacement human identity", asyn
     await result.current.editAndRegenerateMessage(
       "thread-1",
       "srv-h1",
-      "Edited question",
+      "Original question",
     );
   });
+
+  expect(streamMockState.submit).toHaveBeenCalledExactlyOnceWith(
+    { messages: [replacementHuman] },
+    expect.objectContaining({
+      context: expect.not.objectContaining({
+        conversation_references: expect.anything(),
+      }),
+    }),
+  );
 
   // The superseded turn is masked; the replacement human from the prepare
   // response is shown optimistically with its server-assigned identity.
   expect(visibleMessageIds(result.current.thread.messages)).toEqual([
     "repl-h1",
   ]);
+  const optimistic = result.current.thread.messages.find(
+    (message) => message.id === "repl-h1",
+  );
+  expect(optimistic?.additional_kwargs).toEqual(replayContext);
+  expect(readConversationReferences(optimistic?.additional_kwargs)).toEqual([]);
 
   // The replay's first step arrives before the replacement human echo: the
   // replay anchors on the prepare identity, not on any older human.
@@ -1033,7 +1090,8 @@ test("anchors an edit-regenerate replay on the replacement human identity", asyn
   const serverReplacement = {
     id: "repl-h1__user",
     type: "human",
-    content: "Edited question",
+    content: "Original question",
+    additional_kwargs: replayContext,
     run_id: "run-2",
   } as Message;
   streamMockState.messages = [replayStep, serverReplacement];
@@ -1044,7 +1102,70 @@ test("anchors an edit-regenerate replay on the replacement human identity", asyn
     "repl-h1__user",
     "repl-step",
   ]);
+  const persisted = result.current.thread.messages.find(
+    (message) => message.id === "repl-h1__user",
+  );
+  expect(persisted?.additional_kwargs?.skill_references).toEqual(["research"]);
+  expect(readConversationReferences(persisted?.additional_kwargs)).toEqual([]);
 });
+
+test.each([
+  { workerReferences: undefined },
+  { workerReferences: [] },
+  {
+    workerReferences: [
+      {
+        task_id: "build",
+        title: "Build",
+        mention_spans: [{ start: 15, end: 21 }],
+      },
+    ],
+  },
+])(
+  "sends the edit's selected worker references ($workerReferences)",
+  async ({ workerReferences }) => {
+    const { result } = await renderSeededThread();
+    const prepare = rs.fn();
+    const fetchHistory = globalThis.fetch;
+    rs.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          typeof input !== "string" ||
+          !input.endsWith("/runs/edit-regenerate/prepare")
+        ) {
+          return fetchHistory(input, init);
+        }
+        if (typeof init?.body !== "string")
+          throw new Error("Expected a JSON body");
+        prepare(JSON.parse(init.body));
+        return Response.json(
+          { detail: "Test stops after prepare" },
+          { status: 409 },
+        );
+      },
+    );
+
+    await act(async () => {
+      expect(
+        await result.current.editAndRegenerateMessage(
+          "thread-1",
+          "recent-human",
+          "Only summarize @Build",
+          undefined,
+          workerReferences,
+        ),
+      ).toBe(false);
+    });
+    expect(prepare).toHaveBeenCalledExactlyOnceWith({
+      human_message_id: "recent-human",
+      replacement_text: "Only summarize @Build",
+      ...(workerReferences === undefined
+        ? {}
+        : { worker_references: workerReferences }),
+    });
+  },
+);
 
 test("drops the local turn anchor after a stream replay gap", async () => {
   const rows = seededHistoryRows();

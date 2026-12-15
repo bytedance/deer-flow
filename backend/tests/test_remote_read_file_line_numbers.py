@@ -10,6 +10,7 @@ file than the one the marker pointed at.
 
 from __future__ import annotations
 
+import base64
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,24 +33,33 @@ _CONTINUE = re.compile(r"Continue with start_line=(\d+)")
 def _remote_sandbox(name: str, monkeypatch: pytest.MonkeyPatch, remote_files: dict[str, Path]):
     """Map POSIX sandbox paths to native host files in the fake transport."""
 
+    def read_bytes(path: str) -> bytes:
+        return remote_files[path].read_bytes()
+
     def read_text(path: str) -> str:
-        return remote_files[path].read_bytes().decode("utf-8")
+        return read_bytes(path).decode("utf-8")
 
     if name == "e2b":
         from deerflow.community.e2b_sandbox.e2b_sandbox import E2BSandbox
 
-        return E2BSandbox("line-contract", SimpleNamespace(files=SimpleNamespace(read=lambda path, **_kwargs: read_text(path))))
+        # read_file asks for format="bytes"; returning a str would not exercise
+        # the adapter's strict decode.
+        return E2BSandbox("line-contract", SimpleNamespace(files=SimpleNamespace(read=lambda path, **_kwargs: read_bytes(path))))
     if name == "boxlite":
         from deerflow.community.boxlite.box import BoxliteBox
 
         sandbox = BoxliteBox("line-contract", SimpleNamespace(), run=None)
-        monkeypatch.setattr(sandbox, "_exec", lambda *argv: SimpleNamespace(exit_code=0, stdout=read_text(argv[-1]), stderr=""))
+        monkeypatch.setattr(
+            sandbox,
+            "_exec",
+            lambda *argv: SimpleNamespace(exit_code=0, stdout=base64.b64encode(read_bytes(argv[-1])).decode("ascii"), stderr=""),
+        )
         return sandbox
     if name == "tenki":
         from deerflow.community.tenki.sandbox import TenkiSandbox
 
         sandbox = TenkiSandbox("line-contract", SimpleNamespace())
-        monkeypatch.setattr(sandbox, "_fs_op", lambda op: op(SimpleNamespace(read_text=read_text)))
+        monkeypatch.setattr(sandbox, "_fs_op", lambda op: op(SimpleNamespace(read_text=read_text, read_bytes=read_bytes)))
         return sandbox
     if name == "opensandbox":
         from deerflow.community.opensandbox.sandbox import OpenSandboxSandbox

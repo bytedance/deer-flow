@@ -115,7 +115,7 @@ export function CommunitySection({
             {copy.pitch}
           </p>
 
-          <div className="mt-7 flex flex-wrap items-center gap-3">
+          <div className="mt-7 grid grid-cols-1 gap-3 sm:max-w-lg sm:grid-cols-2">
             <a
               href="https://github.com/bytedance/deer-flow"
               target="_blank"

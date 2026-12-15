@@ -15,6 +15,7 @@ from requests.exceptions import Timeout as RequestsTimeout
 from app.channels.base import Channel, ChannelUnavailable
 from app.channels.feishu import FeishuChannel
 from app.channels.message_bus import MessageBus
+from deerflow.persistence.channel_connections.sql import BindingConfirmation
 
 
 @pytest.fixture
@@ -101,7 +102,10 @@ async def test_group_notification_binding_lookup_failure_parks(channel):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["success", "rejected", "exception"])
 async def test_group_binding_reads_name_offloop_without_blocking_binding_on_failure(channel, outcome):
-    channel._connection_repo = SimpleNamespace(consume_oauth_state=AsyncMock(return_value={"owner_user_id": "owner-1"}), upsert_connection=AsyncMock())
+    channel._connection_repo = SimpleNamespace(
+        get_pending_binding_metadata=AsyncMock(return_value={}),
+        confirm_binding=AsyncMock(return_value=BindingConfirmation("owner-1", "binding-1")),
+    )
     channel._reply_card = AsyncMock()
     loop_thread = threading.get_ident()
     worker_threads = []
@@ -115,22 +119,11 @@ async def test_group_binding_reads_name_offloop_without_blocking_binding_on_fail
 
     channel._api_client.im.v1.chat.get.side_effect = get_name
     assert await channel._bind_connection_from_connect_code(message_id="om_bind", chat_id="oc_group", user_id="ou_bound_user", code="connect-code", chat_type="group")
-    binding = channel._connection_repo.upsert_connection.call_args.kwargs
+    binding = channel._connection_repo.confirm_binding.call_args.kwargs
     assert worker_threads and worker_threads != [loop_thread]
     assert binding.get("workspace_name") == ("Release team" if outcome == "success" else None)
     assert binding["metadata"]["chat_type"] == "group"
     assert binding["metadata"]["chat_id"] == "oc_group"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("chat_type,expected", [("group", "Release team"), ("p2p", None)])
-async def test_owner_chosen_group_name_is_consumed_only_for_group_binding(channel, chat_type, expected):
-    channel._connection_repo = SimpleNamespace(consume_oauth_state=AsyncMock(return_value={"owner_user_id": "owner-1", "metadata": {"notification_group_name": "Release team"}}), upsert_connection=AsyncMock())
-    channel._reply_card = AsyncMock()
-    channel._get_group_name = AsyncMock()
-    await channel._bind_connection_from_connect_code(message_id="om_bind", chat_id="oc_group", user_id="ou_bound_user", code="connect-code", chat_type=chat_type)
-    assert channel._connection_repo.upsert_connection.await_args.kwargs["workspace_name"] == expected
-    channel._get_group_name.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -215,16 +208,21 @@ async def test_owner_notification_parks_on_binding_lookup_error(channel):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("chat_type", ["p2p", "group", None])
 async def test_binding_records_chat_type_from_inbound_event(channel, chat_type):
-    channel._connection_repo = SimpleNamespace(consume_oauth_state=AsyncMock(return_value={"owner_user_id": "owner-1"}), upsert_connection=AsyncMock())
+    channel._connection_repo = SimpleNamespace(
+        get_pending_binding_metadata=AsyncMock(return_value=None),
+        confirm_binding=AsyncMock(return_value=BindingConfirmation("owner-1", "binding-1")),
+    )
     channel._reply_card = AsyncMock()
 
     assert await channel._bind_connection_from_connect_code(message_id="om_bind", chat_id="oc_bound", user_id="ou_bound_user", code="connect-code", chat_type=chat_type)
 
-    binding = channel._connection_repo.upsert_connection.call_args.kwargs
-    assert binding["owner_user_id"] == "owner-1"
+    binding = channel._connection_repo.confirm_binding.call_args.kwargs
+    assert binding["state"] == "connect-code"
     assert binding["external_account_id"] == "ou_bound_user"
     assert binding["workspace_id"] == "oc_bound"
+    assert binding["platform_event_id"] == "om_bind"
     assert binding["metadata"] == {"chat_id": "oc_bound", "message_id": "om_bind", "chat_type": chat_type}
+    channel._api_client.im.v1.chat.get.assert_not_called()
 
 
 @pytest.mark.asyncio

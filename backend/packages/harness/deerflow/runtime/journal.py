@@ -61,7 +61,7 @@ _LEGACY_SUMMARY_MESSAGE_NAME = "summary"
 # lease-loss close cannot hang forever on an uncooperative backend. This is a
 # bound on waiting, not proof the underlying I/O stopped.
 _WRITE_SETTLE_TIMEOUT_SECONDS = 5.0
-_PERSISTED_HIDDEN_HUMAN_INPUT_RESPONSE_SOURCES = frozenset({"ask_clarification", "sandbox_network"})
+_PERSISTED_HIDDEN_HUMAN_INPUT_RESPONSE_SOURCES = frozenset({"ask_clarification", "sandbox_network", "computer_takeover"})
 _MAX_RUN_SKILL_SNAPSHOTS = 64
 
 
@@ -547,7 +547,7 @@ class RunJournal(BaseCallbackHandler):
         tags: list[str] | None = None,
         **kwargs: Any,
     ) -> None:
-        """Capture consumed tool results and the first user-visible prompt.
+        """Capture consumed tool results, the first prompt and this run's Steer inputs.
 
         This is also the canonical place to extract the first human message:
         messages are fully structured here, it fires only on real LLM calls,
@@ -593,7 +593,10 @@ class RunJournal(BaseCallbackHandler):
             for batch in messages:
                 for m in batch:
                     input_id = m.additional_kwargs.get("run_input_id")
-                    if input_id and input_id not in self._captured_run_inputs and isinstance(m, HumanMessage):
+                    # Checkpoints retain earlier Steer inputs, but request IDs are run-local.
+                    if not input_id or m.additional_kwargs.get("run_id") != self.run_id:
+                        continue
+                    if isinstance(m, HumanMessage) and input_id not in self._captured_run_inputs:
                         persisted = restore_original_human_message(m)
                         self._put(event_type=LLM_HUMAN_INPUT_EVENT.event_type, category=LLM_HUMAN_INPUT_EVENT.category, content=persisted.model_dump(), metadata={"caller": caller})
                         self._record_message_summary(persisted, caller=caller)

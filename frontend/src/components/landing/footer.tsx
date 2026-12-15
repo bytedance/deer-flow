@@ -13,6 +13,8 @@ import {
 } from "@/core/i18n/landing";
 import { cn } from "@/lib/utils";
 
+import { LANDING_CONTAINER } from "./section";
+
 export type FooterProps = {
   className?: string;
   locale?: LandingLocale;
@@ -231,7 +233,7 @@ export function Footer({ className, locale }: FooterProps) {
         className,
       )}
     >
-      <div className="mx-auto max-w-[1280px] px-4 sm:px-8 lg:px-12">
+      <div className={LANDING_CONTAINER}>
         {/* Tier 1: Brand mission + inline quick-start card */}
         <div className="grid grid-cols-1 gap-8 border-b border-[var(--df-border)] pb-12 lg:grid-cols-12 lg:items-center lg:gap-10">
           <div className="flex flex-col gap-4 lg:col-span-6">

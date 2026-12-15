@@ -1,5 +1,7 @@
 import type { LucideIcon } from "lucide-react";
 
+import type { ThreadExecutionStatus } from "@/core/threads/types";
+
 export interface Translations {
   sharing: {
     title: string;
@@ -531,6 +533,14 @@ export interface Translations {
     mentionSearch: string;
     mentionSkills: string;
     mentionFiles: string;
+    mentionWorkers: string;
+    mentionWorkersLimit: string;
+    referencedWorkers: string;
+    reselectEditedWorkers: string;
+    removeEditedWorker: (name: string) => string;
+    addEditedWorker: (name: string) => string;
+    addEditedWorkerAt: (name: string, occurrence: number) => string;
+    keepWorkerMentionsAsText: string;
     mentionExtensions: string;
     mentionExtensionsLimit: string;
     mentionConversations: string;
@@ -562,6 +572,7 @@ export interface Translations {
     inputPolishing: string;
     inputPolishNoChanges: string;
     inputPolishFailed: string;
+    inputPolishReferenceMismatch: string;
     inputPolishUndo: string;
     inputPolishCancel: string;
     voiceInputStartLabel: string;
@@ -715,6 +726,40 @@ export interface Translations {
     scheduledTasks: string;
     agentsDisabledTooltip: string;
     channels: string;
+  };
+  coordinationTasks: {
+    referenceInChat: string;
+    referenceWorker: (title: string) => string;
+    relations: string;
+    previous: string;
+    waiting: string;
+    view: string;
+    cancel: string;
+    expand: string;
+    back: string;
+    switchWorker: string;
+    artifacts: string;
+    needsApproval: string;
+    authorizationRequired: string;
+    authorizationExpired: string;
+    renewAuthorization: string;
+    followUp: string;
+    replyToWorker: string;
+    replyPlaceholder: string;
+    continueWorker: string;
+    sendingReopensWorker: string;
+    textOnly: string;
+    loadFailed: string;
+    actionFailed: string;
+    retry: string;
+    status: {
+      queued: string;
+      running: string;
+      succeeded: string;
+      failed: string;
+      cancelling: string;
+      cancelled: string;
+    };
   };
   // Sidebar projects section
   projects: {
@@ -1514,6 +1559,10 @@ export interface Translations {
 
   // Chats
   chats: {
+    runStatus: Record<
+      Exclude<ThreadExecutionStatus, "stopped"> | "scheduled",
+      string
+    >;
     deleteChat: string;
     deleteConfirm: (title: string) => string;
     deleteFailed: string;
@@ -1605,7 +1654,18 @@ export interface Translations {
     connect: string;
     modify: string;
     reconnect: string;
-    disconnect: string;
+    addConnection: string;
+    reconnectForNotifications: string;
+    unlinkMyAccount: string;
+    accountUnlinked: string;
+    channelAdministration: string;
+    disableChannel: string;
+    disableTitle: (name: string) => string;
+    disableDescription: (name: string) => string;
+    adminSetupRequired: string;
+    providerListUnavailable: string;
+    connectionListUnavailable: string;
+    runtimeSaved: string;
     connected: string;
     notConnected: string;
     pending: string;
@@ -1679,6 +1739,7 @@ export interface Translations {
       copyFailed: string;
       expiresAt: (time: string) => string;
       waiting: (provider: string) => string;
+      checkConnections: string;
       connected: (provider: string) => string;
       done: string;
       expired: string;
@@ -1690,7 +1751,6 @@ export interface Translations {
     saveAndConnect: string;
     saveChanges: string;
     descriptions: Record<string, string>;
-    connectedAs: (name: string) => string;
     /** Whether scheduled-task updates reach this app (one muted line on the provider card). */
     scheduledUpdates: {
       supported: string;
@@ -1883,6 +1943,32 @@ export interface Translations {
     label: string;
     title: string;
     badgeAriaLabel: (percentage: string) => string;
+    breakdownTitle: string;
+    ringAriaLabel: (percentage: string) => string;
+    ringAriaLabelNoWindow: (tokens: string) => string;
+    ringAriaLabelEmpty: string;
+    usedOfWindow: (used: string, total: string) => string;
+    usedOnly: (used: string) => string;
+    remaining: (remaining: string) => string;
+    shareOfWindow: string;
+    shareOfUsed: string;
+    empty: string;
+    categories: {
+      systemPrompt: string;
+      tools: string;
+      skills: string;
+      memoryContext: string;
+      conversation: string;
+    };
+    subcategories: {
+      builtinTools: string;
+      mcpTools: string;
+      memory: string;
+      taskState: string;
+      otherInjection: string;
+      conversationMessages: string;
+      toolResults: string;
+    };
   };
 
   // Shortcuts

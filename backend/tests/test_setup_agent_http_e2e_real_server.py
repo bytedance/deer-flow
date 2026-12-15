@@ -324,3 +324,55 @@ def test_real_http_create_agent_lands_in_authenticated_user_dir(
 
         # The smoking-gun assertion: the agent must NOT have landed in default/
         assert not default_dir.exists(), f"REGRESSION: agent landed under users/default/{agent_name} instead of the authenticated user. Default-dir contents: {list(default_dir.rglob('*')) if default_dir.exists() else 'n/a'}"
+
+
+@pytest.mark.no_auto_user
+def test_real_http_only_an_admin_can_replace_the_default_agent_soul(
+    isolated_app: Any,
+    isolated_deer_flow_home: Path,
+):
+    """A bootstrap run without ``agent_name`` makes setup_agent write the
+    shared ``{base_dir}/SOUL.md`` that every user's default agent reads. A
+    regular user's request is refused before a run starts; the admin's lands."""
+    import uuid as _uuid
+
+    from starlette.testclient import TestClient
+
+    global_soul = isolated_deer_flow_home / "SOUL.md"
+
+    def bootstrap_default_agent(client: Any) -> tuple[int, str]:
+        csrf_token = client.cookies.get("csrf_token")
+        thread_id = str(_uuid.uuid4())
+        created = client.post("/api/threads", json={"thread_id": thread_id, "metadata": {}}, headers={"X-CSRF-Token": csrf_token})
+        assert created.status_code == 200, created.text
+        body = {
+            "assistant_id": "lead_agent",
+            "input": {"messages": [{"role": "user", "content": "Set up the default agent."}]},
+            "context": {"is_bootstrap": True, "mode": "flash"},
+            "stream_mode": ["values"],
+        }
+        with client.stream("POST", f"/api/threads/{thread_id}/runs/stream", json=body, headers={"X-CSRF-Token": csrf_token}) as resp:
+            return resp.status_code, _drain_stream(resp)
+
+    with (
+        patch("deerflow.agents.lead_agent.agent.create_chat_model", new=_build_fake_create_chat_model("the default agent")),
+        TestClient(isolated_app) as client,
+    ):
+        admin = client.post("/api/v1/auth/initialize", json={"email": "admin@example.com", "password": "very-strong-password-123"})
+        assert admin.status_code == 201, admin.text
+        admin_cookies = dict(client.cookies)
+
+        client.cookies.clear()
+        user = client.post("/api/v1/auth/register", json={"email": "member@example.com", "password": "very-strong-password-123"})
+        assert user.status_code == 201, user.text
+        assert user.json()["system_role"] == "user"
+        status, text = bootstrap_default_agent(client)
+        assert status == 403, text
+        assert not global_soul.exists()
+
+        client.cookies.clear()
+        client.cookies.update(admin_cookies)
+        status, text = bootstrap_default_agent(client)
+        assert status == 200, text
+        assert _wait_for_file(global_soul, timeout=15.0)
+        assert "the default agent" in global_soul.read_text()

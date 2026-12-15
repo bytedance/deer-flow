@@ -48,6 +48,41 @@ An edit replay that pauses for tool approval stays the current attempt: the edit
 remains in thread state and replaces the source turn in history. Only a failed,
 timed-out or cancelled attempt restores the pre-edit checkpoint; once the pause is
 answered, the resume run is an ordinary run and its failure keeps the edit.
+Replay source lookup excludes failed edit attempts and superseded runs before
+counting messages in the history window. The prepare response for an unchanged
+Edit & Rerun carries the current title and the source message's files, quoted
+messages, skill references, extension mentions, and knowledge scope.
+Regenerate and Edit & Rerun preserve inline images and document attachments.
+An unchanged edit retains interleaved captions, including their surrounding
+whitespace. Replay and history restoration use saved user text to recognize
+current and legacy upload preambles and distinguish captions from document
+bodies. The model request frames captions and plaintext documents in place.
+History retains their original text and attachment order.
+When replay replaces the text of a mixed-content message, the replacement
+occupies the first text position.
+Conversation references are per send. Regenerate and
+Edit & Rerun omit the source message's conversation chips, and the run can read
+referenced conversations only when its request attaches them explicitly.
+A changed prompt can receive a new title when its replay base is untitled.
+A stopped turn is editable when its owner-scoped run journal shows a terminal
+assistant text reply and no pending clarification, even if the reply has yet to
+reach a checkpoint.
+When the prompt changed, the edited message copies its uploaded files and
+quoted-message context from the source message. Its @ selections,
+`skill_references` and `extension_mentions`, are copied only while their
+"@label" text is still in the replacement text: the composer sends each
+selection as metadata and shows it as that text, so the edit box shows the
+selection as text and deleting the text drops it. The "@" must
+start a mention under the composer's picker rule, optionally inside Markdown
+emphasis, strikethrough or code markers such as "**@label**", so "@label" inside
+an email address or URL does not keep a selection, and "@label" followed by a letter,
+mark, number, "_" or "-" is a longer word unless that text closes the opening
+markers, as in "_@label_". As when the composer restores labels,
+the longest label is matched first, so "@Alice Chen" does not also keep a
+selection labeled "Alice". Selections that share a label, such as two members
+shown as "Release / Alice", cannot be told apart in plain text: they are kept
+only while the edited text still has every "@label" the source text had, and are
+all dropped otherwise. Other metadata is not copied.
 
 A branch reserves the child thread and creates its ownership record before
 writing its replay base and head. The gateway checks the child reservation

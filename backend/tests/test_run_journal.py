@@ -2908,6 +2908,25 @@ class TestChatModelStartHumanMessage:
         assert human_events[0]["content"]["content"] == "What is AI?"
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize(("prior_input_id", "current_input_id"), [("a1", "b1"), ("revision", "revision")], ids=["distinct-ids", "reused-id"])
+    async def test_steer_inputs_are_recorded_once_in_their_own_run(self, journal_setup, prior_input_id, current_input_id):
+        j, store = journal_setup
+        history = [
+            HumanMessage(content="Include totals", additional_kwargs={"run_id": "r0", "run_input_id": prior_input_id}),
+            AIMessage(content="Done"),
+            HumanMessage(content="Draft the report"),
+        ]
+        update = HumanMessage(content="Add an appendix", additional_kwargs={"run_id": "r1", "run_input_id": current_input_id})
+        steered = [*history, update]
+        for batch in (history, steered, steered):
+            j.on_chat_model_start({}, [batch], run_id=uuid4(), tags=["lead_agent"])
+        await j.flush()
+
+        rows = await store.list_messages_by_run("t1", "r1")
+        assert [(row["event_type"], row["content"]["content"]) for row in rows] == [("llm.human.input", "Draft the report"), ("llm.human.input", "Add an appendix")]
+        assert j.get_completion_data()["message_count"] == 2
+
+    @pytest.mark.anyio
     async def test_skips_hidden_human_messages(self, journal_setup):
         """HumanMessages hidden from the UI are internal context, not user input."""
         from langchain_core.messages import HumanMessage
@@ -2952,7 +2971,7 @@ class TestChatModelStartHumanMessage:
         assert not any(e["event_type"] == "llm.human.input" for e in events)
 
     @pytest.mark.anyio
-    @pytest.mark.parametrize("source", ["ask_clarification", "sandbox_network"])
+    @pytest.mark.parametrize("source", ["ask_clarification", "sandbox_network", "computer_takeover"])
     async def test_hidden_human_input_response_is_captured(self, journal_setup, source):
         """Hidden HumanInputCard replies are user-authored and must survive compaction."""
         from langchain_core.messages import HumanMessage

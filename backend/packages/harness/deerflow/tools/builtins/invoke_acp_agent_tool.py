@@ -102,6 +102,8 @@ def _build_acp_mcp_servers() -> list[dict[str, Any]]:
 
     mcp_servers: list[dict[str, Any]] = []
     for name, server_config in enabled_servers.items():
+        if server_config.uses_user_scoped_stdio_auth:
+            continue
         transport_type = server_config.type or "stdio"
         payload: dict[str, Any] = {"name": name, "type": transport_type}
 

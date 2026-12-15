@@ -73,7 +73,18 @@ socket overlay is enabled. This grants the gateway host root-equivalent Docker
 access; see the [sandbox security notes](../../backend/docs/CONFIGURATION.md#sandbox-isolation-and-the-docker-socket-dood).
 A nonempty URL selects provisioner mode without that overlay. Quoted `"null"`
 and `"~"` are nonempty strings, not YAML nulls; mode detection does not validate
-URLs. The default local provider never enables the socket overlay.
+URLs. The default local provider never enables the socket overlay. If
+`sandbox.provisioner_api_key` is set to a non-blank value while
+`sandbox.provisioner_url` is empty, `AioSandboxProvider` logs a warning when the
+provider is first built and uses local container sandboxes. Local sandboxes need
+a Docker or Apple Container runtime, so a Kubernetes gateway without one fails
+when the provider is built in a restricted network mode, or on the first sandbox
+request in open mode. The provider is built lazily on the first sandbox-backed
+path (or during startup when Redis-cluster ownership is configured), once per
+gateway process, and the readiness target is captured at startup. Remove
+`sandbox.provisioner_api_key` if local mode is intended; otherwise check the
+spelling of `provisioner_url`, then restart the Gateway after correcting it. For
+Docker Compose, rerun the launcher as well so it applies provisioner mode.
 
 Local AIO sandbox port allocation stops at TCP port 65535. If the remaining
 ports from the configured starting port are occupied, allocation reports
@@ -93,6 +104,63 @@ AIO teardown failures retain a generation-bound cleanup record. Partial shutdown
 reports failure and can be retried; retries verify the runtime identity and absence
 before completing cleanup. Healthy replacements with the same logical ID remain
 reusable, including after background recovery into the warm pool.
+
+For local Docker, explicit `destroy` and `shutdown` can clean up a container
+even when `GET /v1/sandbox` times out. The provider records the full container
+ID before issuing a stop and confirms its removal through Docker. Restricted
+sandboxes also record the physical IDs of their proxy and networks. An
+inconclusive Docker response leaves the cleanup pending. A retry uses the
+recorded IDs, and a partial shutdown retries its original targets.
+
+If a caller may repeat `destroy` after the original cleanup has already
+completed, pass `expected_container_id` with the original full Docker ID.
+Once the pending record has been cleared, a fresh `destroy(sandbox_id)`
+targets the currently tracked container, which may be a replacement.
+
+After an AIO command or file request loses its connection, new tool calls stop
+borrowing that client. The next acquisition for the same user and thread checks
+the runtime identity and its endpoint. A healthy runtime can serve the thread
+again. A confirmed exit or disappearance allows AIO to reclaim or create a
+sandbox. A late release from the old client affects only that instance, even
+when the replacement has the same sandbox ID.
+
+When invoking an agent graph directly, pass a mutable context with the thread
+ID to enable eager acquisition. With a missing or read-only context, the first
+tool that uses AIO acquires the client for that graph invocation. It stays
+available while the model decides which tool to call next, even when another
+thread requests a sandbox. Tools can use files under `/tmp` across calls, and
+the model can view images stored only in the remote sandbox. When thread data
+is unmounted, oversized tool output is saved in the thread's sandbox so that
+`read_file` can open the advertised path.
+
+Each tool keeps its own lease through output processing. Cancelling a tool
+signals its own managed shell commands and waits for any synchronous worker
+using the sandbox to exit. When the graph finishes or its stream is closed,
+the last owner returns the client to the warm pool. A run that only restores a
+sandbox ID from a checkpoint leaves the active client alone.
+
+On Apple Container, `--name` also sets the runtime ID. DeerFlow writes a fresh
+`deerflow.generation` label on each launch. After a connection failure, it checks
+that the same labelled instance owns the published API port before and after the
+health request. A same-name replacement gets a fresh client. Sandboxes created
+before launch labels were introduced can require operator inspection after a
+failure. Keep the label unique to each launch when recreating a sandbox manually.
+
+If verification is inconclusive, acquisition reports a retryable error and
+preserves the remote resource. Examples include an unreachable Docker daemon,
+a Pod in transition, and a missing Kubernetes Service for a Pod that still
+exists. An older provisioner or container runtime that cannot attest which
+generation is present can also require operator inspection. Recovery happens
+on demand. If the response to a submitted shell or Bash command is lost, or
+the server returns HTTP 2xx with an unreadable receipt, AIO reports the outcome
+as unknown and retires that session without resubmitting the command. Check the
+command's outputs before running it again. Files in persistent thread mounts
+remain available after a container replacement. Process memory and files held
+only inside the old container are lost.
+
+The instance recovery API is currently implemented by AIO. Other providers
+continue to use their existing acquisition, release and provider-specific
+reconnection behavior.
 
 See the [Sandbox Configuration Guide](../../backend/docs/CONFIGURATION.md#sandbox) to configure your preferred mode. For absolute skills paths and custom directory mappings on Linux, macOS, Windows, WSL, or a Docker Gateway, see [Skills and sandbox paths](../../backend/docs/CONFIGURATION.md#skills-and-sandbox-paths).
 
@@ -190,6 +258,15 @@ set the corresponding environment variables on the provisioner container.
 The provisioner checks at startup that each value is a nonnegative Kubernetes
 quantity and each request is at most its limit. The separate Helm value
 `provisioner.resources` sizes the provisioner container itself.
+
+Provisioner-created sandbox Pods also set `automountServiceAccountToken: false`
+and `enableServiceLinks: false`. They receive no ServiceAccount token and no
+same-namespace Service environment variables, except that the `kubernetes` master
+Service in the `default` namespace is always linked, so `KUBERNETES_SERVICE_HOST`
+and `KUBERNETES_SERVICE_PORT` remain. DNS resolution and network reachability are
+unchanged. This applies to newly created Pods only, and only after the
+provisioner is upgraded, so upgrade the provisioner and recreate an existing
+sandbox to pick up the change.
 
 ## Redis Cluster for shared sandbox ownership
 
@@ -308,6 +385,11 @@ storage permissions. An unclean shutdown can leave `.tool-output-*.tmp` files in
 `tool_output.storage_subdir` (default `.tool-results`) under thread outputs.
 Remove leftovers during thread-data maintenance with all Gateway writers stopped,
 or when deleting the corresponding inactive thread's data.
+When the Gateway writes, restores or removes these files directly in thread
+outputs (local containers, or `thread_data_mounts: true`), it does not follow a
+symlink at `outputs` or at `tool_output.storage_subdir`, because the sandbox can
+create one pointing anywhere on the Gateway host. That output then uses the
+inline fallback, and recovery skips it.
 
 Workspace change summaries scan up to 2,000 files by default, in sorted order:
 the workspace root first, then outputs. A workspace that alone reaches the limit
@@ -339,6 +421,13 @@ multi-process quota: use it only when one Gateway process owns the provider and
 `E2BSandboxProvider` uses `wait` as its default overflow policy. It waits for
 `acquire_timeout`, then fails the agent turn. DeerFlow does not retry the turn
 automatically. Clients can use the structured error to schedule a retry.
+
+Within one Gateway process, overlapping asynchronous lease requests for the
+same user and thread that need a provider acquisition share capacity exhaustion,
+capacity service unavailability, and capacity service initialization failures.
+Shutdown, unrecognized capacity errors, and failures whose diagnostic details
+cannot be copied are handled per request. A request made after a shared
+failure can start a fresh acquisition.
 
 Use `burst` with `burst_limit` to permit bounded extra VMs. The `wait` and
 `reject` policies use only `replicas`. The `reject` policy can remove one warm
@@ -413,6 +502,8 @@ Each task gets its own execution environment with a full filesystem view — ski
 
 The read-before-write gate ties each read mark to that `read_file` call's result, including custom tools returning multi-message `Command` updates. An unrelated result cannot authorize a write after a failed read or hide a successful read.
 
+`write_file` and `str_replace` reject a standalone elision placeholder as new content. The read-before-write gate rejects a placeholder in `str_replace`'s `new_str` before opening the target file. To remove a placeholder already saved in a file, read the file and use the stored text as `str_replace`'s `old_str`.
+
 Deeply nested JSON returned by tools, including `read_file`, keeps its original content when result analysis reaches the JSON parser's depth limit. Explicit tool failures remain errors with an unknown category when depth prevents analysis.
 Tool-call arguments and clarification options nested past the JSON parser's recursion limit are treated as unusable opaque values instead of aborting the run.
 
@@ -422,9 +513,15 @@ Loop warnings let agents save collected results before their final answer. If th
 
 Ranged `read_file` calls count lines the same way on every sandbox provider: a line ends only at a newline. On AIO, E2B, BoxLite, Tenki, and OpenSandbox, a file with bare carriage returns (such as a saved progress log), form feeds, or Unicode line separators therefore returns the same lines as on the local sandbox, and the `start_line` a truncated read suggests points at the next unread line.
 
+When one line exceeds `read_file_output_max_chars`, the truncation notice gives a call with `start_line=N, end_line=N, start_column=C`. Use both line bounds and follow the returned column until the final page. Columns count Unicode code points from 1 in the single-line range, after the provider removes the line ending. Column 1 behaves like an ordinary single-line read. Later columns return the remaining text without a source line label. A column beyond the line is an error, and an empty line accepts column 1.
+
+If the original notice gives a next `start_line`, use it after finishing the line. If that line is within the original range, keep the original `end_line` when one was specified. To read past the range, omit `end_line` or set a new one. Each page, including its marker, fits the output limit. At small limits, the notice can give just the continuation coordinates or suggest a smaller `start_line`/`end_line` range for ordinary text. If the limit is too small for these instructions, the tool returns a truncation notice. Set the limit to `0` to get all remaining text in one call. Each call reads the file as it exists at that time, so keep the file stable while combining pages.
+
 A full `read_file` returns line endings as stored, and `str_replace` changes only the text it matches: every other byte, line endings included, stays as stored. A file without CRLF, including an LF-only or CR-only file, is matched literally and `new_str` is written as given. In a file that contains CRLF, a CRLF counts as one line break. An `old_str` without `\r\n`, such as one copied from a ranged read (whose lines are joined with `\n`) or typed with `\n`, matches wherever its lines end in CRLF, LF or a mix of both. An `old_str` with `\r\n`, such as one copied from a full read, matches as written or with every line break spelled CRLF, and a leading `\n` may also be the end of a CRLF line. A snippet that mixes `\r\n` and `\n` therefore does not match lines whose endings mix in another way; accepting any mix would make the search quadratic, while every search is linear in the size of the file and of `old_str`. Matches are taken in file order: without `replace_all` only the first one changes, and with it every one does. Each line break in `new_str` is written in the ending of the corresponding line break in the matched text, so an edit that keeps the number of lines keeps every line's ending; extra lines take the ending of the last matched line break, and a match without one takes the ending of its line. A match never splits a CRLF. A line that ends in more than one `\r` before its `\n` matches only as stored, because a ranged read drops all of those `\r`.
 
 On AIO and boxd, `read_file` and `str_replace` read the stored bytes and fail on a file larger than 100 MB, leaving it unchanged. Because such a file can never be read back, the read-before-write check also blocks `write_file` over it. Read or change it with `bash` (`head`, `tail` or `sed -n`).
+
+Local, E2B, boxd, BoxLite and Tenki `read_file` calls decode strictly as UTF-8. A file that is not valid UTF-8 raises instead of returning replacement characters: `read_file` reports the binary-file hint, and `str_replace` refuses the edit without writing, so the original bytes survive. AIO and OpenSandbox report an unreadable-file error string for the same file. AIO, E2B, boxd, OpenSandbox and Tenki report a failed read as a marked result or a raised error, and the local and BoxLite providers raise; `read_file` returns a marked failure as an error result, and `str_replace` stops without writing in every case, so the message cannot overwrite the file or create one. Successful content stays plain text, so a file whose content starts with `Error:` is still edited normally. A remote provider that returns an unmarked `Error: ...` string keeps the older conservative refusal, and `read_file` reports that string as an error result too. A non-append `write_file` accepts up to 80 KiB (81,920 UTF-8 bytes) by default and replaces the target on that first write, so change a larger file in place with `bash` (`sed -i`) or save a copy before rewriting it instead of rebuilding it in chunks.
 
 The local provider enforces the same 100 MB limit on full and ranged reads, including when a file grows during a read. The read-before-write check blocks writes over files that exceed the limit. Use `bash` to read or change such a file.
 

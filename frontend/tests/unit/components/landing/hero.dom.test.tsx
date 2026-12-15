@@ -289,7 +289,7 @@ describe("landing Hero", () => {
     render(<Hero />);
 
     await screen.findByText("850");
-    expect(screen.getByText("GitHub Stars")).toBeTruthy();
+    expect(screen.getByText("Stars")).toBeTruthy();
     expect(screen.queryByText("Forks")).toBeNull();
 
     cleanup();
@@ -304,5 +304,8 @@ describe("landing Hero", () => {
       await Promise.resolve();
     });
     expect(screen.queryByTestId("hero-github-metrics")).toBeNull();
+    expect(
+      screen.getByRole("link", { name: "Open Source" }).getAttribute("href"),
+    ).toBe("https://github.com/bytedance/deer-flow");
   });
 });
