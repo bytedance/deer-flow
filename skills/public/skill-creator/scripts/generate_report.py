@@ -309,7 +309,7 @@ def main():
     args = parser.parse_args()
 
     if args.input == "-":
-        data = json.loads(sys.stdin.read().lstrip("\ufeff"))
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
     else:
         data = json.loads(Path(args.input).read_text(encoding="utf-8-sig"))
 

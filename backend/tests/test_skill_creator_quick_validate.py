@@ -440,7 +440,10 @@ def test_generate_report_cli_accepts_bom_prefixed_input(tmp_path: Path, monkeypa
     generate_report.main()
     assert capsys.readouterr().out.strip() == "<html>report</html>"
 
-    monkeypatch.setattr(sys, "stdin", io.StringIO("\ufeff" + json.dumps({"history": []})))
+    # Use a non-UTF-8 text wrapper around the real bytes, like a Windows
+    # console stream: the CLI must read bytes and decode UTF-8 explicitly.
+    stdin_payload = b"\xef\xbb\xbf" + json.dumps({"history": []}).encode("utf-8")
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(stdin_payload), encoding="cp1252"))
     monkeypatch.setattr(sys, "argv", ["generate_report.py", "-"])
     generate_report.main()
     assert capsys.readouterr().out.strip() == "<html>report</html>"
