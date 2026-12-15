@@ -14,7 +14,7 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command, Overwrite
 
-from deerflow.agents.human_input import read_human_input_response
+from deerflow.agents.human_input import extract_unanswered_human_input_request, read_human_input_response
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.thread_state import SandboxStateField, ThreadDataStateField
 from deerflow.authz.sandbox_authz import (
@@ -63,6 +63,19 @@ _NETWORK_POLICY_DECISIONS = frozenset({"deny", "allow_temporary", "allow_sandbox
 
 def _network_approval_is_non_interactive(context: Mapping[str, object]) -> bool:
     return not resolve_run_interaction_policy({"context": context}).allows_clarification
+
+
+def _result_asks_for_human_input(result: ToolMessage | Command) -> bool:
+    """Whether the tool result already carries an unanswered human-input request."""
+    if isinstance(result, ToolMessage):
+        messages: list[Any] = [result]
+    elif isinstance(result, Command):
+        update = result.update
+        raw_messages = update.get("messages") if isinstance(update, dict) else None
+        messages = list(raw_messages) if isinstance(raw_messages, list) else []
+    else:
+        return False
+    return extract_unanswered_human_input_request(messages) is not None
 
 
 class SandboxMiddlewareState(AgentState):
@@ -535,7 +548,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         if provider.sandbox_network_mode() != "allowlist":
             return
         if not provider.decide_network_policy_request(sandbox_id, response["request_id"], decision):
-            raise SandboxRuntimeError("The sandbox network approval could not be applied: it is stale, does not belong to this sandbox, or the sandbox control plane is unavailable")
+            raise SandboxRuntimeError("The sandbox network decision could not be confirmed: it may be stale, may already have taken effect, or the sandbox control plane may be unavailable")
         applied.add(marker)
 
     @override
@@ -816,6 +829,10 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                 if not await provider.deny_pending_network_policy_events_async(sandbox_id):
                     logger.warning("Failed to drain sandbox network policy events for non-interactive sandbox %s", sandbox_id)
                 return result
+            if _result_asks_for_human_input(result):
+                # Keep the queued denial pending so a later poll can surface it
+                # without overwriting this clarification's card.
+                return result
             events = await provider.consume_network_policy_events_async(sandbox_id)
             return self._network_approval_result(request, result, sandbox_id, events)
 
@@ -836,6 +853,10 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         if _network_approval_is_non_interactive(context) or context.get("is_subagent"):
             if not provider.deny_pending_network_policy_events(sandbox_id):
                 logger.warning("Failed to drain sandbox network policy events for non-interactive sandbox %s", sandbox_id)
+            return result
+        if _result_asks_for_human_input(result):
+            # Keep the queued denial pending so a later poll can surface it
+            # without overwriting this clarification's card.
             return result
         events = provider.consume_network_policy_events(sandbox_id)
         return self._network_approval_result(request, result, sandbox_id, events)

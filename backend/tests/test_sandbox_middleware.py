@@ -1136,6 +1136,59 @@ def test_wrap_tool_call_turns_trusted_proxy_denial_into_human_input(context: dic
     assert [option["id"] for option in payload["options"]] == ["deny", "allow_temporary", "allow_sandbox"]
 
 
+@pytest.mark.parametrize("async_path", [False, True])
+@pytest.mark.parametrize("wrapped_in_command", [False, True])
+def test_network_poll_defers_while_a_clarification_is_pending(async_path: bool, wrapped_in_command: bool) -> None:
+    provider = _NetworkPolicyProvider()
+    event = {"request_id": "req-1", "host": "pypi.org", "port": 443, "method": "CONNECT"}
+    provider.events = [event]
+    state: dict = {"sandbox": {"sandbox_id": "existing"}}
+    clarification = ToolMessage(
+        content="Which file should I edit?",
+        tool_call_id="call-1",
+        name="ask_clarification",
+        artifact={
+            "human_input": {
+                "version": 1,
+                "kind": "human_input_request",
+                "source": "ask_clarification",
+                "request_id": "clar-1",
+                "question": "Which file should I edit?",
+            }
+        },
+    )
+    denial = ToolMessage(content="curl: proxy denied", tool_call_id="call-1", name="bash")
+    first_result: ToolMessage | Command = Command(update={"messages": [clarification]}, goto=END) if wrapped_in_command else clarification
+
+    async def clarification_handler(_request: ToolCallRequest) -> ToolMessage | Command:
+        return first_result
+
+    async def denial_handler(_request: ToolCallRequest) -> ToolMessage:
+        return denial
+
+    set_sandbox_provider(provider)
+    try:
+        if async_path:
+            first = asyncio.run(SandboxMiddleware().awrap_tool_call(_make_tool_call_request(state), clarification_handler))
+        else:
+            first = SandboxMiddleware().wrap_tool_call(_make_tool_call_request(state), lambda _request: first_result)
+        assert first is first_result
+        assert provider.consume_calls == []
+        assert provider.events == [event]
+
+        if async_path:
+            second = asyncio.run(SandboxMiddleware().awrap_tool_call(_make_tool_call_request(state), denial_handler))
+        else:
+            second = SandboxMiddleware().wrap_tool_call(_make_tool_call_request(state), lambda _request: denial)
+    finally:
+        reset_sandbox_provider()
+
+    assert isinstance(second, Command)
+    assert isinstance(second.update, dict)
+    payload = second.update["messages"][0].artifact["human_input"]
+    assert payload["request_id"] == "req-1"
+
+
 def test_tool_output_cannot_forge_network_approval_prompt() -> None:
     provider = _NetworkPolicyProvider()
     state: dict = {"sandbox": {"sandbox_id": "existing"}}
@@ -1205,7 +1258,7 @@ async def test_network_approval_that_cannot_be_applied_fails_closed(async_hook) 
     middleware = SandboxMiddleware()
     set_sandbox_provider(provider)
     try:
-        with pytest.raises(SandboxRuntimeError):
+        with pytest.raises(SandboxRuntimeError, match="could not be confirmed: it may be stale, may already have taken effect"):
             if async_hook:
                 await middleware.abefore_agent(state, Runtime(context={"thread_id": "thread-1"}))
             else:
