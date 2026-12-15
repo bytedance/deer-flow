@@ -3,6 +3,7 @@
 import {
   closestCenter,
   DndContext,
+  KeyboardCode,
   KeyboardSensor,
   PointerSensor,
   useDndContext,
@@ -17,6 +18,8 @@ import {
   type DragEndEvent,
   type DragOverEvent,
   type DragStartEvent,
+  type KeyboardCoordinateGetter,
+  type Modifier,
   type Over,
   type ScreenReaderInstructions,
   type UniqueIdentifier,
@@ -233,6 +236,73 @@ export const groupBoundedCollision: CollisionDetection = (args) => {
   return [{ id: target.id, data: { gapIndex } }];
 };
 
+/** Locks dragged rows to the vertical axis in this single-column list. */
+export const restrictToVerticalAxis: Modifier = ({ transform }) => ({
+  ...transform,
+  x: 0,
+});
+
+const DRAG_MODIFIERS: Modifier[] = [restrictToVerticalAxis];
+
+/**
+ * Keyboard coordinate getter for this single-column vertical list.
+ *
+ * `sortableKeyboardCoordinates` treats the padded group `<ul>` containers
+ * (whose left edge sits 4px left of every row) as valid ArrowLeft targets and
+ * jumps to a container's top, moving rows across unrelated positions. Restrict
+ * keyboard movement to Up/Down, and omit a group container while it has rows so
+ * ArrowUp from the first row cannot jump onto the group's padding above New
+ * chat (and ArrowDown into a populated More group lands directly on its first
+ * row). An empty group keeps its container target so keyboard users can still
+ * move entries into it.
+ */
+const HORIZONTAL_KEYS = new Set<string>([
+  KeyboardCode.Left,
+  KeyboardCode.Right,
+]);
+const VERTICAL_KEYS = new Set<string>([KeyboardCode.Up, KeyboardCode.Down]);
+
+export const verticalSortableKeyboardCoordinates: KeyboardCoordinateGetter = (
+  event,
+  args,
+) => {
+  if (HORIZONTAL_KEYS.has(event.code)) {
+    event.preventDefault();
+    return undefined;
+  }
+  if (!VERTICAL_KEYS.has(event.code)) {
+    return undefined;
+  }
+  const { droppableContainers } = args.context;
+  const enabled = droppableContainers.getEnabled();
+  const populatedGroups = new Set<string>();
+  for (const container of enabled) {
+    const group = container.data.current?.group;
+    if (group === "primary" || group === "more") {
+      populatedGroups.add(group);
+    }
+  }
+  const filteredContainers = new Proxy(droppableContainers, {
+    get(target, prop) {
+      if (prop === "getEnabled") {
+        return () =>
+          enabled.filter(
+            (container) => !populatedGroups.has(String(container.id)),
+          );
+      }
+      const value: unknown = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return sortableKeyboardCoordinates(event, {
+    ...args,
+    context: {
+      ...args.context,
+      droppableContainers: filteredContainers,
+    },
+  });
+};
+
 /**
  * Joins the ids an element points at with `aria-describedby`, dropping empty
  * entries so a caller without one does not render an empty attribute.
@@ -344,7 +414,7 @@ function SortableRow({
     <>
       <Icon
         className={cn(
-          "size-4",
+          "size-4 shrink-0",
           disabled ? "text-muted-foreground/50" : "text-muted-foreground",
         )}
       />
@@ -438,11 +508,13 @@ function LockedRow({ item }: { item: NavItemDefinition }) {
   const Icon = item.icon;
   return (
     <li className="text-muted-foreground flex items-center gap-2 rounded-md border border-dashed px-2 py-1.5">
-      <LockIcon className="size-4" aria-hidden />
-      <Icon className="size-4" />
-      <span className="flex-1 truncate text-sm">{item.label(t)}</span>
+      <LockIcon className="size-4 shrink-0" aria-hidden />
+      <Icon className="size-4 shrink-0" />
+      <span className="shrink-0 text-sm">{item.label(t)}</span>
       {item.fixedPosition === "first" && (
-        <span className="text-xs">{t.sidebar.pinnedHint}</span>
+        <span className="min-w-0 flex-1 text-right text-xs">
+          {t.sidebar.pinnedHint}
+        </span>
       )}
     </li>
   );
@@ -582,7 +654,7 @@ function CustomizeDialogBody({
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
     useSensor(KeyboardSensor, {
-      coordinateGetter: sortableKeyboardCoordinates,
+      coordinateGetter: verticalSortableKeyboardCoordinates,
     }),
   );
 
@@ -796,11 +868,12 @@ function CustomizeDialogBody({
       {/* The scrollport is the list body, not the dialog, so the shared close
           button stays put while the rows scroll. */}
       <div
-        className="min-h-0 flex-1 overflow-y-auto"
+        className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
         data-slot="customize-scroll"
       >
         <DndContext
           sensors={sensors}
+          modifiers={DRAG_MODIFIERS}
           collisionDetection={groupBoundedCollision}
           accessibility={dragAccessibility}
           onDragStart={handleDragStart}

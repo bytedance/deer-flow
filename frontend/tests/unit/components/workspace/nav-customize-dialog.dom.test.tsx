@@ -1,3 +1,4 @@
+import { KeyboardCode } from "@dnd-kit/core";
 import { afterEach, beforeEach, expect, rs, test } from "@rstest/core";
 import {
   cleanup,
@@ -51,6 +52,7 @@ rs.mock("@/core/settings/hooks", () => ({
 import {
   groupBoundedCollision,
   NavCustomizeDialog,
+  verticalSortableKeyboardCoordinates,
 } from "@/components/workspace/nav-customize-dialog";
 import type { Translations } from "@/core/i18n";
 import { enUS } from "@/core/i18n/locales/en-US";
@@ -59,6 +61,7 @@ import { zhCN } from "@/core/i18n/locales/zh-CN";
 import {
   type CollisionArgs,
   droppable,
+  keyboardArgs,
   rect,
 } from "./nav-customize-dialog.collision-helpers";
 
@@ -358,4 +361,59 @@ test("cancels a pointer release above a scrolled dialog's clipped group", () => 
     // scrollport must not survive into the next one.
     scrollport.remove();
   }
+});
+
+test("omits populated group containers on ArrowUp and ArrowDown while keeping empty groups", () => {
+  const key = (code: string) =>
+    ({ code, preventDefault: rs.fn() }) as unknown as KeyboardEvent;
+
+  // ArrowUp on the first row of a populated primary group must not jump onto
+  // `primary`'s padding above New chat.
+  expect(
+    verticalSortableKeyboardCoordinates(
+      key(KeyboardCode.Up),
+      keyboardArgs({
+        activeId: "search",
+        primaryRows: ["search", "chats"],
+        moreRows: [],
+      }),
+    ),
+  ).toBeUndefined();
+
+  // ArrowDown from the last row of primary lands on an empty More group.
+  expect(
+    verticalSortableKeyboardCoordinates(
+      key(KeyboardCode.Down),
+      keyboardArgs({
+        activeId: "chats",
+        primaryRows: ["search", "chats"],
+        moreRows: [],
+      }),
+    ),
+  ).toEqual({ x: 401, y: 282 });
+
+  // ArrowDown into a populated More group lands directly on its first row
+  // instead of stopping 4px early on the group's padding.
+  expect(
+    verticalSortableKeyboardCoordinates(
+      key(KeyboardCode.Down),
+      keyboardArgs({
+        activeId: "chats",
+        primaryRows: ["search", "chats"],
+        moreRows: ["usage", "agents"],
+      }),
+    ),
+  ).toEqual({ x: 405, y: 286 });
+
+  // ArrowUp from the first row of More lands on an empty primary group.
+  expect(
+    verticalSortableKeyboardCoordinates(
+      key(KeyboardCode.Up),
+      keyboardArgs({
+        activeId: "usage",
+        primaryRows: [],
+        moreRows: ["usage"],
+      }),
+    ),
+  ).toEqual({ x: 401, y: 100 });
 });

@@ -1,5 +1,5 @@
-import { closestCenter } from "@dnd-kit/core";
-import { expect, test } from "@rstest/core";
+import { closestCenter, KeyboardCode } from "@dnd-kit/core";
+import { expect, rs, test } from "@rstest/core";
 
 import {
   buildDragAccessibility,
@@ -7,6 +7,8 @@ import {
   groupBoundedCollision,
   mergeDescriptionIds,
   navDragLabel,
+  restrictToVerticalAxis,
+  verticalSortableKeyboardCoordinates,
 } from "@/components/workspace/nav-customize-dialog";
 import { zhCN } from "@/core/i18n/locales/zh-CN";
 import { moveNavItem } from "@/core/settings/nav-layout";
@@ -14,6 +16,7 @@ import { moveNavItem } from "@/core/settings/nav-layout";
 import {
   collisionArgs,
   droppable,
+  keyboardArgs,
   menuCollisionArgs,
   rect,
   twoRowCollisionArgs,
@@ -306,4 +309,41 @@ test("resolves a cross-group gap slot excluding the dragged row", () => {
   const collisions = groupBoundedCollision(args);
   expect(collisions.map((collision) => collision.id)).toEqual(["capabilities"]);
   expect(collisionGapIndex(collisions)).toBe(1);
+});
+
+function keyEvent(code: string) {
+  const preventDefault = rs.fn();
+  return {
+    event: { code, preventDefault } as unknown as KeyboardEvent,
+    preventDefault,
+  };
+}
+
+test("ignores ArrowLeft and ArrowRight even when padded groups sit to the left", () => {
+  const primaryRows = [
+    "search",
+    "chats",
+    "agents",
+    "scheduled-tasks",
+    "usage",
+    "capabilities",
+  ];
+  for (const activeId of ["chats", "usage"]) {
+    for (const code of [KeyboardCode.Left, KeyboardCode.Right]) {
+      const { event, preventDefault } = keyEvent(code);
+      const next = verticalSortableKeyboardCoordinates(
+        event,
+        keyboardArgs({ activeId, primaryRows, moreRows: [] }),
+      );
+      expect(next).toBeUndefined();
+      expect(preventDefault).toHaveBeenCalledTimes(1);
+    }
+  }
+});
+
+test("restricts dragged row transforms to the vertical axis", () => {
+  const result = restrictToVerticalAxis({
+    transform: { x: 120, y: 48, scaleX: 1, scaleY: 1 },
+  } as Parameters<typeof restrictToVerticalAxis>[0]);
+  expect(result).toEqual({ x: 0, y: 48, scaleX: 1, scaleY: 1 });
 });

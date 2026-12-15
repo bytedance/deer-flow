@@ -33,6 +33,7 @@ import { useNavLayout } from "@/core/settings/hooks";
 import { resolveNavLayout, type NavLayout } from "@/core/settings/nav-layout";
 
 import { NAV_ITEMS, type NavItemDefinition } from "./nav-registry";
+import { useWorkspaceSidebarExpanded } from "./workspace-sidebar-frame";
 
 // The drag-and-drop dialog pulls in @dnd-kit; keep it out of the first paint.
 const NavCustomizeDialog = dynamic(
@@ -56,6 +57,7 @@ interface NavItemButtonProps {
   item: NavItemDefinition;
   pathname: string;
   disabled: boolean;
+  tooltipSide: "top" | "right";
   onSearch: () => void;
 }
 
@@ -63,6 +65,7 @@ function NavItemButton({
   item,
   pathname,
   disabled,
+  tooltipSide,
   onSearch,
 }: NavItemButtonProps) {
   const { t } = useI18n();
@@ -111,7 +114,13 @@ function NavItemButton({
             </span>
           </span>
         </TooltipTrigger>
-        <TooltipContent side="right">{reason}</TooltipContent>
+        <TooltipContent
+          side={tooltipSide}
+          collisionPadding={8}
+          className="pointer-events-none"
+        >
+          {reason}
+        </TooltipContent>
       </Tooltip>
     );
   }
@@ -130,12 +139,14 @@ function MoreNavItem({
   item,
   disabled,
   active,
+  tooltipSide,
   onSearch,
   onNavigate,
 }: {
   item: NavItemDefinition;
   disabled: boolean;
   active: boolean;
+  tooltipSide: "top" | "right";
   onSearch: () => void;
   onNavigate: () => void;
 }) {
@@ -165,7 +176,13 @@ function MoreNavItem({
             </span>
           </DropdownMenuItem>
         </TooltipTrigger>
-        <TooltipContent side="right">{reason}</TooltipContent>
+        <TooltipContent
+          side={tooltipSide}
+          collisionPadding={8}
+          className="pointer-events-none"
+        >
+          {reason}
+        </TooltipContent>
       </Tooltip>
     );
   }
@@ -216,7 +233,18 @@ export function WorkspaceNavChatList({
   const { t } = useI18n();
   const pathname = usePathname();
   const gate = useNavGateContext();
-  const { setOpenMobile } = useSidebar();
+  const { isMobile, setOpenMobile } = useSidebar();
+  const isSidebarOpen = useWorkspaceSidebarExpanded();
+  // The expanded mobile drawer spans most of the viewport width, leaving too
+  // little horizontal room for a right-hand popover; open below (or flip above)
+  // there while keeping the right-hand placement for desktop and the icon rail.
+  const inMobileDrawer = isMobile && isSidebarOpen;
+  const menuSide = inMobileDrawer ? "bottom" : "right";
+  const navTooltipSide = inMobileDrawer ? "top" : "right";
+  // Inside the More dropdown on mobile (whether opened from the drawer or the
+  // icon rail), the w-56 menu leaves too little room on the right for a
+  // side="right" tooltip.
+  const moreTooltipSide = isMobile ? "top" : "right";
   const navLayout = useNavLayout(initialNavLayout);
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const moreButtonRef = useRef<HTMLButtonElement>(null);
@@ -243,6 +271,7 @@ export function WorkspaceNavChatList({
                   item={item}
                   pathname={pathname}
                   disabled={item.isDisabled?.(gate) === true}
+                  tooltipSide={navTooltipSide}
                   onSearch={openSearch}
                 />
               </SidebarMenuItem>
@@ -259,7 +288,12 @@ export function WorkspaceNavChatList({
                   <span>{t.sidebar.more}</span>
                 </SidebarMenuButton>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" side="right" className="w-56">
+              <DropdownMenuContent
+                align="start"
+                side={menuSide}
+                collisionPadding={8}
+                className="w-56 max-w-[calc(100vw-1rem)]"
+              >
                 {more.length > 0 && (
                   <>
                     <DropdownMenuLabel>{t.sidebar.moreGroup}</DropdownMenuLabel>
@@ -272,6 +306,7 @@ export function WorkspaceNavChatList({
                           item.target.kind === "link" &&
                           item.target.matches(pathname)
                         }
+                        tooltipSide={moreTooltipSide}
                         onSearch={openSearch}
                         onNavigate={() => setOpenMobile(false)}
                       />

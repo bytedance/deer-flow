@@ -537,11 +537,20 @@ test.describe("sidebar customization", () => {
     await expect(navButtons(page).first()).toContainText("Search");
 
     const dialog = await openCustomizeDialog(page);
+    const primaryGroup = dialog.locator('[data-group="primary"]');
+    const chatsRow = primaryGroup
+      .getByRole("listitem")
+      .filter({ hasText: "Chats" });
+    const usageRow = primaryGroup
+      .getByRole("listitem")
+      .filter({ hasText: "Token usage" });
     const handle = dialog.getByRole("button", { name: "Reorder Chats" });
+    const chatsRowBox = await chatsRow.boundingBox();
+    const usageRowBox = await usageRow.boundingBox();
     const handleBox = await handle.boundingBox();
     const dialogBox = await dialog.boundingBox();
     const moreBox = await dialog.locator('[data-group="more"]').boundingBox();
-    if (!handleBox || !dialogBox || !moreBox)
+    if (!chatsRowBox || !usageRowBox || !handleBox || !dialogBox || !moreBox)
       throw new Error("drag source, dialog or More group is not visible");
 
     await page.mouse.move(
@@ -554,6 +563,23 @@ test.describe("sidebar customization", () => {
       handleBox.y + handleBox.height / 2 + 12,
       { steps: 4 },
     );
+    // Drag diagonally to the right over Token usage (still inside primary so
+    // the sortable transform is active): the row must move vertically while
+    // staying locked to the vertical axis with no horizontal overflow.
+    await page.mouse.move(
+      usageRowBox.x + usageRowBox.width - 12,
+      usageRowBox.y + usageRowBox.height / 2,
+      { steps: 8 },
+    );
+    const draggedBox = await chatsRow.boundingBox();
+    if (!draggedBox) throw new Error("dragged row is not visible");
+    expect(Math.abs(draggedBox.x - chatsRowBox.x)).toBeLessThanOrEqual(1);
+    expect(draggedBox.y).toBeGreaterThan(chatsRowBox.y + 40);
+    const horizontalOverflow = await customizeScroll(dialog).evaluate(
+      (element) => element.scrollWidth - element.clientWidth,
+    );
+    expect(horizontalOverflow).toBeLessThanOrEqual(0);
+
     // Release on the dialog padding to the right of both groups, at the
     // height of More: the nearest droppable would take the row without the
     // group-bounded collision check.
@@ -778,36 +804,156 @@ test.describe("sidebar customization", () => {
     ).toBeVisible();
   });
 
-  test("opens the customization dialog from the mobile drawer", async ({
+  test("opens the customization dialog from the mobile drawer with More menu inside the viewport", async ({
     page,
   }) => {
-    await page.setViewportSize({ width: 390, height: 844 });
+    await seedLayout(page, LAYOUTS.usageInMore);
+    mockLangGraphAPI(page, { threads: [] });
+
+    for (const viewport of [
+      { width: 390, height: 844 },
+      { width: 320, height: 640 },
+    ]) {
+      await page.setViewportSize(viewport);
+      await page.goto("/workspace/chats/new");
+
+      const drawer = page.locator(
+        "[data-mobile='true'][data-sidebar='sidebar']",
+      );
+      const toggle = page.getByRole("button", {
+        name: "Toggle Sidebar",
+        exact: true,
+      });
+      // The trigger is server-rendered, so a click before hydration does
+      // nothing. Retry until the drawer actually opens.
+      await expect(async () => {
+        if (!(await drawer.isVisible())) {
+          await toggle.click();
+        }
+        await expect(drawer).toBeVisible({ timeout: 1_000 });
+      }).toPass({ timeout: 15_000 });
+      await expect(
+        drawer.getByRole("link", { name: "Chats", exact: true }),
+      ).toBeVisible();
+
+      await drawer.getByRole("button", { name: "More", exact: true }).click();
+      const menu = page.getByRole("menu");
+      await expect(menu).toBeVisible();
+      await menu.evaluate(async (element) => {
+        await Promise.allSettled(
+          element
+            .getAnimations({ subtree: true })
+            .map((animation) => animation.finished),
+        );
+      });
+      const menuBox = await menu.boundingBox();
+      if (!menuBox) throw new Error("More dropdown menu is not visible");
+      expect(menuBox.x).toBeGreaterThanOrEqual(0);
+      expect(menuBox.x + menuBox.width).toBeLessThanOrEqual(viewport.width);
+      expect(menuBox.y).toBeGreaterThanOrEqual(0);
+      expect(menuBox.y + menuBox.height).toBeLessThanOrEqual(viewport.height);
+
+      // Both a collapsed entry label and Customize menu must fit completely
+      // inside the narrow viewport rather than being clipped past the right edge.
+      for (const name of ["Token usage", "Customize menu"]) {
+        const item = menu.getByRole("menuitem", { name });
+        await expect(item).toBeVisible();
+        const labelBox = await item.locator("span").boundingBox();
+        if (!labelBox) throw new Error(`${name} label is not visible`);
+        expect(labelBox.x).toBeGreaterThanOrEqual(0);
+        expect(labelBox.x + labelBox.width).toBeLessThanOrEqual(viewport.width);
+      }
+
+      await menu.getByRole("menuitem", { name: "Customize menu" }).click();
+
+      const dialog = customizeDialog(page);
+      await expect(dialog).toBeVisible();
+      await dialog.evaluate(async (element) => {
+        await Promise.allSettled(
+          element
+            .getAnimations({ subtree: true })
+            .map((animation) => animation.finished),
+        );
+      });
+      const dialogBox = await dialog.boundingBox();
+      if (!dialogBox) throw new Error("Customize dialog is not visible");
+      expect(dialogBox.x).toBeGreaterThanOrEqual(0);
+      expect(dialogBox.x + dialogBox.width).toBeLessThanOrEqual(viewport.width);
+      await expect(dialog.getByText("New chat", { exact: true })).toBeVisible();
+      await expect(dialog.getByText("Chats", { exact: true })).toBeVisible();
+
+      await dialog.getByRole("button", { name: "Close" }).click();
+      await expect(customizeDialog(page)).toHaveCount(0);
+    }
+  });
+
+  test("ignores horizontal arrow keys and upward jumps past the first row during keyboard drag", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1200, height: 900 });
     mockLangGraphAPI(page, { threads: [] });
     await page.goto("/workspace/chats/new");
+    await expect(navButtons(page).first()).toContainText("Search");
 
-    const drawer = page.locator("[data-mobile='true'][data-sidebar='sidebar']");
-    const toggle = page.getByRole("button", {
-      name: "Toggle Sidebar",
-      exact: true,
-    });
-    // The trigger is server-rendered, so a click before hydration does
-    // nothing. Retry until the drawer actually opens.
-    await expect(async () => {
-      if (!(await drawer.isVisible())) {
-        await toggle.click();
+    const dialog = await openCustomizeDialog(page);
+    const announcement = (text: string) =>
+      page.locator('[aria-live], [role="status"]').filter({ hasText: text });
+
+    const expectedPrimary = [
+      "Search",
+      "Chats",
+      "Agents",
+      "Scheduled tasks",
+      "Token usage",
+      "Capability Center",
+      "More",
+    ];
+
+    // Both Chats (near the top) and Token usage (near the bottom) previously
+    // jumped to unrelated positions when pressing ArrowLeft because the padded
+    // group containers sat 4px left of every row. Run ArrowLeft and ArrowRight
+    // in separate drop cycles so symmetric movement cannot cancel itself out.
+    for (const label of ["Chats", "Token usage"]) {
+      const handle = dialog.getByRole("button", { name: `Reorder ${label}` });
+      for (const key of ["ArrowLeft", "ArrowRight"] as const) {
+        await handle.focus();
+        await page.keyboard.press("Space");
+        await expect(
+          announcement(`Picked up ${label}.`).first(),
+        ).toBeAttached();
+        await page.evaluate(
+          () => new Promise((resolve) => setTimeout(resolve, 0)),
+        );
+        await page.keyboard.press(key);
+        await page.keyboard.press("Space");
+        await expect(
+          announcement(`Dropped ${label} in its original position.`).first(),
+        ).toBeAttached();
       }
-      await expect(drawer).toBeVisible({ timeout: 1_000 });
-    }).toPass({ timeout: 15_000 });
+    }
+
+    // Pressing ArrowUp on the first configurable row must also leave it first
+    // instead of targeting the enclosing group's padding above New chat.
+    const searchHandle = dialog.getByRole("button", { name: "Reorder Search" });
+    await searchHandle.focus();
+    await page.keyboard.press("Space");
+    await expect(announcement("Picked up Search.").first()).toBeAttached();
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    await page.keyboard.press("ArrowUp");
+    await page.keyboard.press("Space");
     await expect(
-      drawer.getByRole("link", { name: "Chats", exact: true }),
-    ).toBeVisible();
+      announcement("Dropped Search in its original position.").first(),
+    ).toBeAttached();
 
-    await drawer.getByRole("button", { name: "More", exact: true }).click();
-    await page.getByRole("menuitem", { name: "Customize menu" }).click();
+    await expect(dialog.locator('[data-group="more"]')).toContainText(
+      "Drag entries here to hide them under More.",
+    );
 
-    const dialog = customizeDialog(page);
-    await expect(dialog).toBeVisible();
-    await expect(dialog.getByText("Chats", { exact: true })).toBeVisible();
+    await dialog.getByRole("button", { name: "Close" }).click();
+    await expect(customizeDialog(page)).toHaveCount(0);
+    await page.reload();
+    await expect(navButtons(page).first()).toContainText("Search");
+    expect(await navLabels(page)).toEqual(expectedPrimary);
   });
 
   test("applies another tab's layout change after cancelling a keyboard drag", async ({
@@ -1093,8 +1239,28 @@ test.describe("sidebar customization", () => {
       );
       expect(hitsMore).toBe(true);
 
+      const moreBox = await moreButton.boundingBox();
+      if (!moreBox) throw new Error("More button is not visible");
+
       await moreButton.tap();
-      const customizeItem = page.getByRole("menuitem", {
+      const menu = page.getByRole("menu");
+      await expect(menu).toBeVisible();
+      // Wait for the menu's open slide/zoom animation to settle, then verify it
+      // opens to the right of the icon rail button and stays inside 740x360.
+      await expect
+        .poll(async () => {
+          const box = await menu.boundingBox();
+          if (!box) return false;
+          return (
+            box.x >= moreBox.x + moreBox.width &&
+            box.x + box.width <= 740 &&
+            box.y >= 0 &&
+            box.y + box.height <= 360
+          );
+        })
+        .toBe(true);
+
+      const customizeItem = menu.getByRole("menuitem", {
         name: "Customize menu",
       });
       await expect(customizeItem).toBeVisible();
