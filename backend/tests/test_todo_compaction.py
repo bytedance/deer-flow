@@ -13,16 +13,15 @@ from pydantic import PrivateAttr
 
 from deerflow.agents.middlewares.dynamic_context_middleware import _DYNAMIC_CONTEXT_REMINDER_KEY
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
-from deerflow.agents.middlewares.todo_middleware import TODO_REMINDER_MESSAGE_NAME, TodoMiddleware
+from deerflow.agents.middlewares.todo_middleware import TODO_REMINDER_MESSAGE_NAME, TodoMiddleware, _build_todo_reminder
 from deerflow.agents.thread_state import ThreadState
 
 
 def _reminder(msg_id: str) -> HumanMessage:
-    return HumanMessage(
-        id=msg_id,
-        name=TODO_REMINDER_MESSAGE_NAME,
-        content="STALE TODO: [pending] Inspect the Gateway routes",
-        additional_kwargs={"hide_from_ui": True},
+    return _build_todo_reminder(
+        "STALE TODO: [pending] Inspect the Gateway routes",
+        edited_after_write=False,
+        message_id=msg_id,
     )
 
 
@@ -80,6 +79,35 @@ async def test_compaction_excludes_todo_reminders_from_summary_and_retained_cont
     assert "Gateway routes" in str(call)
     assert events[0].messages_to_summarize == result.messages_to_summarize
     assert events[0].preserved_messages == result.preserved_messages
+    assert state == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_compaction_preserves_caller_text_named_todo_reminder(asynchronous):
+    middleware = _middleware(trigger=4)
+    messages = [
+        SystemMessage(content="Document the project accurately.", id="system"),
+        HumanMessage(content="First question", id="old-user-1"),
+        AIMessage(content="First answer", id="old-ai-1"),
+        HumanMessage(content="Second question", id="old-user-2"),
+        AIMessage(content="Second answer", id="old-ai-2"),
+        HumanMessage(
+            content="Please keep this request",
+            id="caller-request",
+            name=TODO_REMINDER_MESSAGE_NAME,
+        ),
+    ]
+    state = {"messages": messages}
+    original = deepcopy(state)
+    runtime = SimpleNamespace(context={"thread_id": "docs", "run_id": "docs-run"})
+
+    result = await middleware.acompact_state(state, runtime) if asynchronous else middleware.compact_state(state, runtime)
+
+    assert result is not None
+    assert result.preserved_messages[-1].id == "caller-request"
+    assert result.preserved_messages[-1].content == "Please keep this request"
+    assert all(message.id != "caller-request" for message in result.messages_to_summarize)
     assert state == original
 
 

@@ -246,6 +246,20 @@ def _find_legacy_todo_reminder(messages: list[Any]) -> HumanMessage | None:
     return None
 
 
+def is_todo_reminder_message(message: object) -> bool:
+    """Return True only for a todo reminder this middleware rendered.
+
+    Recognizes the provenance-stamped current format and the pre-stamp legacy
+    rendering. Caller-supplied messages that merely reuse the name or the
+    hidden flag are conversation history, not snapshots of ``state["todos"]``.
+    """
+    if not isinstance(message, HumanMessage):
+        return False
+    if getattr(message, "name", None) != TODO_REMINDER_MESSAGE_NAME:
+        return False
+    return _find_todo_reminder([message]) is not None or _find_legacy_todo_reminder([message]) is not None
+
+
 def _usable_todos(state: ThreadState) -> list[Mapping[str, Any]]:
     """Return the stored todo entries this middleware can render.
 
