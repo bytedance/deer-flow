@@ -2549,18 +2549,46 @@ class LocalContainerBackend(SandboxBackend):
             elif "not found" not in stderr.lower():
                 logger.warning("Failed to remove sandbox network %s: %s", identifier, stderr)
 
+    def _run_proxy_policy_command(self, sandbox_id: str, proxy_name: str, subcommand: str, *args: str) -> subprocess.CompletedProcess[str] | None:
+        """Run one proxy control command, returning None when the call raises.
+
+        Timeouts, launch failures and invalid arguments degrade to None so the
+        policy helpers keep the same failure contract as a non-zero exit code.
+        """
+        try:
+            return subprocess.run(
+                ["docker", "exec", proxy_name, "python", _NETWORK_PROXY_CONTAINER_SCRIPT, subcommand, *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+        except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+            # TimeoutExpired embeds the full command line in its message,
+            # including the request id, so only its class is logged. OSError
+            # and ValueError messages describe the failure without the argv.
+            # ValueError covers a client-supplied request id with a NUL byte,
+            # which subprocess.run rejects before starting docker.
+            if isinstance(exc, subprocess.TimeoutExpired):
+                detail = type(exc).__name__
+            else:
+                detail = f"{type(exc).__name__}: {exc}"
+            logger.warning(
+                "Sandbox network proxy command %s failed for %s: %s",
+                subcommand,
+                sandbox_id,
+                detail,
+            )
+            return None
+
     def consume_network_policy_events(self, sandbox_id: str) -> list[dict[str, object]]:
         if self._network_mode != "allowlist" or self._network_config.get("approval", "prompt") != "prompt":
             return []
         proxy_name, _ = self._resource_names(sandbox_id)
-        result = subprocess.run(
-            ["docker", "exec", proxy_name, "python", _NETWORK_PROXY_CONTAINER_SCRIPT, "pending"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-        )
+        result = self._run_proxy_policy_command(sandbox_id, proxy_name, "pending")
+        if result is None:
+            return []
         if result.returncode != 0:
             logger.warning("Failed to read sandbox network policy events for %s: %s", sandbox_id, result.stderr.strip())
             return []
@@ -2576,14 +2604,9 @@ class LocalContainerBackend(SandboxBackend):
         if self._network_mode != "allowlist" or self._network_config.get("approval", "prompt") != "prompt":
             return True
         proxy_name, _ = self._resource_names(sandbox_id)
-        result = subprocess.run(
-            ["docker", "exec", proxy_name, "python", _NETWORK_PROXY_CONTAINER_SCRIPT, "deny-pending"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-        )
+        result = self._run_proxy_policy_command(sandbox_id, proxy_name, "deny-pending")
+        if result is None:
+            return False
         if result.returncode != 0:
             logger.warning("Failed to deny pending sandbox network policy events for %s: %s", sandbox_id, result.stderr.strip())
             return False
@@ -2594,25 +2617,9 @@ class LocalContainerBackend(SandboxBackend):
             return False
         proxy_name, _ = self._resource_names(sandbox_id)
         ttl = int(self._network_config.get("temporary_grant_ttl", 300))
-        result = subprocess.run(
-            [
-                "docker",
-                "exec",
-                proxy_name,
-                "python",
-                _NETWORK_PROXY_CONTAINER_SCRIPT,
-                "decide",
-                request_id,
-                decision,
-                "--ttl",
-                str(ttl),
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-        )
+        result = self._run_proxy_policy_command(sandbox_id, proxy_name, "decide", request_id, decision, "--ttl", str(ttl))
+        if result is None:
+            return False
         return result.returncode == 0
 
     def _inspect_container_entries(self, container_names: list[str], *, timeout: float = 15, runtime_identity: bool = True, by_id: bool = False) -> dict[str, dict]:
