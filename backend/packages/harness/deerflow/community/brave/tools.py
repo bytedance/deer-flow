@@ -13,11 +13,13 @@ giving structured results, authenticated quota, and a documented SLA.
 import json
 import logging
 import os
+from collections.abc import Mapping
 
 import httpx
 from langchain.tools import tool
 
 from deerflow.community.provider_credentials import resolve_api_key
+from deerflow.community.search_filters import domain_list, matches_domain_scope
 from deerflow.community.search_time_range import BRAVE_FRESHNESS_BY_TIME_RANGE, SearchTimeRange
 from deerflow.community.url_safety import safe_public_result_url as _safe_public_url
 from deerflow.config import get_app_config
@@ -34,9 +36,11 @@ _BRAVE_IMAGE_MAX_COUNT = 200
 _api_key_warned: set[str] = set()
 
 
-def _get_api_key(tool_name: str = "web_search") -> str | None:
-    config = get_app_config().get_tool_config(tool_name)
-    configured = resolve_api_key((config.model_extra or {}).get("api_key")) if config is not None else None
+def _get_api_key(tool_name: str = "web_search", *, extras: Mapping[str, object] | None = None) -> str | None:
+    if extras is None:
+        config = get_app_config().get_tool_config(tool_name)
+        extras = (config.model_extra or {}) if config is not None else {}
+    configured = resolve_api_key(extras.get("api_key"))
     return configured or resolve_api_key(os.getenv("BRAVE_SEARCH_API_KEY"))
 
 
@@ -132,13 +136,21 @@ def web_search_tool(query: str, max_results: int = 5, time_range: SearchTimeRang
         time_range: Optional relative publication/update window. Use only when the request requires recent results.
     """
     config = get_app_config().get_tool_config("web_search")
-    if config is not None and "max_results" in (config.model_extra or {}):
-        max_results = config.model_extra["max_results"]
+    extra = (config.model_extra or {}) if config is not None else {}
+    if "max_results" in extra:
+        max_results = extra["max_results"]
 
     count = _coerce_max_results(max_results, max_allowed=_BRAVE_WEB_MAX_COUNT)
     query = _clean_query(query)
 
-    api_key = _get_api_key("web_search")
+    try:
+        include = domain_list(extra, "include_domains")
+        exclude = domain_list(extra, "exclude_domains")
+    except ValueError as exc:
+        logger.error("Invalid Brave Search domain filters: %s", exc)
+        return json.dumps({"error": str(exc), "query": query}, ensure_ascii=False)
+
+    api_key = _get_api_key("web_search", extras=extra)
     if not api_key:
         return _missing_key_error(query, "web_search")
 
@@ -163,7 +175,16 @@ def web_search_tool(query: str, max_results: int = 5, time_range: SearchTimeRang
         logger.error("Brave Search returned unexpected 'web.results' payload type: %s", type(web_results).__name__)
         return _unexpected_format_error(query)
     if not web_results:
-        return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
+        if not (include or exclude):
+            return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
+        usable_results: list[dict] = []
+    else:
+        usable_results = [r for r in web_results if isinstance(r, dict)]
+        if not usable_results:
+            logger.error("Brave Search returned 'web.results' with no usable result objects")
+            return _unexpected_format_error(query)
+        if include or exclude:
+            usable_results = [r for r in usable_results if matches_domain_scope(r.get("url"), include, exclude)]
 
     normalized_results = [
         {
@@ -171,12 +192,8 @@ def web_search_tool(query: str, max_results: int = 5, time_range: SearchTimeRang
             "url": _safe_public_url(r.get("url")),
             "content": r.get("description", ""),
         }
-        for r in web_results
-        if isinstance(r, dict)
+        for r in usable_results
     ]
-    if not normalized_results:
-        logger.error("Brave Search returned 'web.results' with no usable result objects")
-        return _unexpected_format_error(query)
 
     output = {
         "query": query,

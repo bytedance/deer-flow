@@ -16,10 +16,10 @@ def normalize_domain(value: object) -> str:
     """Accept DNS domains only, using IDNA2008 with UTS #46 mapping."""
     if not isinstance(value, str) or not value or value != value.strip():
         raise ValueError("expected a domain string")
-    domain = value.removesuffix(".")
     try:
         # UTS #46 mapping is context-sensitive; do not lowercase before it.
-        domain = idna.uts46_remap(domain)
+        # Strip one root dot after UTS #46 maps Unicode full stops (e.g. U+3002) to '.'.
+        domain = idna.uts46_remap(value).removesuffix(".")
         # Keep legacy DNS validation for ordinary ASCII labels. IDNA2008 owns
         # Unicode labels and validates existing A-labels.
         domain = ".".join(idna.encode(label).decode("ascii") if not label.isascii() or label.startswith("xn--") else label for label in domain.split(".")).lower()

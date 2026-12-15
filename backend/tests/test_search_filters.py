@@ -10,7 +10,13 @@ from deerflow.community.search_filters import domain_list, matches_domain_scope,
     [
         ("EXAMPLE.com", "example.com"),
         ("example.com.", "example.com"),
+        ("example.com。", "example.com"),
         ("bücher.de", "xn--bcher-kva.de"),
+        ("bücher.de.", "xn--bcher-kva.de"),
+        ("bücher.de。", "xn--bcher-kva.de"),
+        ("bücher.de．", "xn--bcher-kva.de"),
+        ("bücher.de｡", "xn--bcher-kva.de"),
+        ("bücher。de。", "xn--bcher-kva.de"),
         ("xn--bcher-kva.de", "xn--bcher-kva.de"),
         ("straße.example", "xn--strae-oqa.example"),
         ("xn--strae-oqa.example", "xn--strae-oqa.example"),
@@ -25,7 +31,7 @@ def test_normalize_domain_canonicalizes_dns_names(value: str, expected: str) -> 
 
 
 def test_domain_list_deduplicates_after_normalization() -> None:
-    extra = {"include_domains": ["EXAMPLE.com", "example.com.", "bücher.de", "xn--bcher-kva.de"]}
+    extra = {"include_domains": ["EXAMPLE.com", "example.com.", "bücher.de", "bücher.de.", "bücher.de。", "xn--bcher-kva.de"]}
     assert domain_list(extra, "include_domains") == ["example.com", "xn--bcher-kva.de"]
     assert domain_list({}, "include_domains") == []
     assert domain_list({"include_domains": []}, "include_domains") == []
@@ -54,10 +60,17 @@ def test_domain_list_enforces_limit_before_deduplication() -> None:
         "*.example.com",
         "user@example.com",
         "127.0.0.1",
+        "127.0.0.1。",
         "0177.0.0.1",
         "0x7f.0.0.1",
         "localhost",
+        ".",
+        "。",
         "example.com..",
+        "bücher.de..",
+        "bücher.de。。",
+        "bücher.de.。",
+        "bücher.de。.",
         "xn--.com",
         "a" * 63 + "." + "b" * 63 + "." + "c" * 63 + "." + "d" * 62,
     ],
@@ -96,6 +109,12 @@ def test_scope_matches_idna_hosts() -> None:
     include = domain_list({"include_domains": ["bücher.de"]}, "include_domains")
     assert matches_domain_scope("https://bücher.de/a", include, [])
     assert matches_domain_scope("https://xn--bcher-kva.de/a", include, [])
+
+    include_with_root_dot = domain_list({"include_domains": ["bücher.de。"]}, "include_domains")
+    assert include_with_root_dot == ["xn--bcher-kva.de"]
+    assert matches_domain_scope("https://bücher.de/a", include_with_root_dot, [])
+    assert matches_domain_scope("https://xn--bcher-kva.de/a", include_with_root_dot, [])
+    assert matches_domain_scope("https://bücher.de。/a", include_with_root_dot, [])
 
     include = domain_list({"include_domains": ["straße.example"]}, "include_domains")
     assert matches_domain_scope("https://straße.example/a", include, [])

@@ -2,7 +2,7 @@
 
 The census covers only ``community/*/tools.py``. It proves delegation and the
 absence of local copies in those files, not arbitrary helper modules or dynamic
-code. Runtime behavior remains covered by the DDG and Serper behavioral suites.
+code. Runtime behavior remains covered by the Brave, DDG, and Serper behavioral suites.
 """
 
 import ast
@@ -14,7 +14,7 @@ from deerflow.community.ddg_search import tools as ddg_search_tools
 
 COMMUNITY_ROOT = Path(ddg_search_tools.__file__).resolve().parent.parent
 SHARED_OWNER_MODULE = "deerflow.community.search_filters"
-SHARED_OWNER_PROVIDERS = {"ddg_search", "serper"}
+SHARED_OWNER_PROVIDERS = {"brave", "ddg_search", "serper"}
 PUBLIC_HELPERS = {"normalize_domain", "domain_list", "matches_domain_scope"}
 REQUIRED_REFERENCES = {"domain_list", "matches_domain_scope"}
 REQUIRED_FIELDS = {"include_domains", "exclude_domains"}
