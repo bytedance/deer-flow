@@ -11,6 +11,20 @@ def _output_directory(value: str) -> Path:
     return Path(value).resolve()
 
 
+GRADE_EPILOG = """examples:
+  grade DIR              verdicts by arm and up to five failed or unscored trials
+  grade DIR --verbose    every failed or unscored trial with its check diagnostics
+  grade DIR --json       the summary as one JSON document
+  grade DIR --tasks T    grade with the tasks in T, for checks fixed after the run
+
+exit codes:
+  0    grades.jsonl was written, whatever the verdicts
+  1    failed while reading the evidence or writing grades.jsonl
+  2    wrong input: DIR is not a directory or holds no trial, --tasks is not a
+       directory, or experiment.json cannot be read as a plan; nothing was written
+  130  interrupted; the message says whether grades.jsonl was written
+"""
+
 REPORT_EPILOG = """examples:
   report DIR              summary of the comparison and every caveat
   report DIR --verbose    the summary with the per-task comparison, excluded pairs and rejected rows
@@ -53,20 +67,10 @@ def build_parser() -> argparse.ArgumentParser:
         "grade",
         help="Grade collected evidence; no Gateway and no model call",
         description="Verify and grade collected trials offline. Follow progress on stderr and read verdicts on stdout.",
+        epilog=GRADE_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""Examples
-  %(prog)s /tmp/agent-tasks-smoke
-  %(prog)s /tmp/agent-tasks-smoke --verbose
-  %(prog)s /tmp/agent-tasks-smoke --json
-  %(prog)s /tmp/agent-tasks-smoke --tasks fixed-tasks
-
-Exit codes
-  0    Grades written, regardless of trial verdicts
-  1    Grading failed
-  2    Invalid usage or missing input
-  130  Interrupted""",
     )
-    grade.add_argument("out", type=_output_directory, metavar="DIR", help="Output directory from run")
+    grade.add_argument("out", type=_output_directory, metavar="DIR", help="The output directory of a run")
     modes = grade.add_mutually_exclusive_group()
     modes.add_argument("--json", action="store_true", help="Print one JSON summary without progress messages")
     modes.add_argument("--verbose", action="store_true", help="List every failed or unscored trial, check diagnostics and changed grader digests")
@@ -88,8 +92,8 @@ Exit codes
     )
     report.add_argument("out", type=_output_directory, metavar="DIR", help="The output directory of a run, after grade")
     output = report.add_mutually_exclusive_group()
-    output.add_argument("--verbose", action="store_true", help="Extend the summary: per-task comparison, every excluded pair and every caveat")
-    output.add_argument("--markdown", action="store_true", help="Print report.md without progress messages, as report printed before it had a summary")
+    output.add_argument("--verbose", action="store_true", help="Extend the summary: per-task comparison, every excluded pair and the rejected grade rows")
+    output.add_argument("--markdown", action="store_true", help="Print report.md without progress messages (the former default output)")
     output.add_argument("--json", action="store_true", help="Print report.json as written, without progress messages")
     report.set_defaults(handler=commands.report)
 
