@@ -489,9 +489,17 @@ Snapshots preserve whole excerpts, not freshly fetched provider content. They in
 
 Explicitly enabled nested `task` delegation propagates omitted opaque source IDs in its captured artifact. Each outer report filters and deduplicates those IDs, and independently captured evidence can restore an omitted source. The durable snapshot publishes only the final count. Legacy task artifacts without omission IDs cannot reconstruct earlier forwarding losses; unknown prose citations are not treated as captured evidence.
 
+During a graceful shutdown, the worker returns claimed items that have not attempted a durable dispatch or started execution to the queue without using a retry, provided it still owns their leases. Items with a dispatch attempt or started execution keep their attempts.
+
 Under the default `retry` policy, if an item's final lease expires after exhausting the retry budget, the batch reaches a terminal state once all items are terminal: `failed` when none succeeded, or `completed` when at least one succeeded. The item remains `failed` in both cases so partial results stay visible.
 
 Paused batches also reconcile expired attempts after a worker exits. Retryable items remain queued until you resume the batch. Under the default policy, exhausted attempts become failed and can be retried individually. Resuming a conservative batch preserves unknown outcomes.
+
+Under the default `retry` policy, a provider outage or rate limit returns the item to
+`pending` so another ready item can run. After the delay, it still needs a
+free slot in `max_live_items`. An attempt counts toward `max_attempts` if a
+tool ran, even if the tool raised an error after writing data. A call rejected
+before execution leaves the attempt refundable.
 
 Durable batches also pause automatically after three consecutive item attempts
 end with a framework-classified provider-unavailable error (transient, busy, or

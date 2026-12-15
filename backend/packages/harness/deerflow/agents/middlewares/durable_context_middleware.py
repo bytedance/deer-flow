@@ -579,6 +579,10 @@ def _close_delegations_left_by_earlier_runs(messages: list[AnyMessage], existing
     metadata. A crash between the tools checkpoint and the next capture leaves
     such an entry in_progress, and no later window re-reads that reply.
     """
+    candidates = [entry for entry in existing if isinstance(entry, dict) and entry.get("status") == "in_progress" and entry.get("run_id") not in (None, run_id)]
+    if not candidates:
+        return []
+
     history = messages[:opening_index]
     # (dispatch message id, call id) -> whether that response's call was answered.
     dispatch_answered = {(occurrence.message.id, occurrence.call_id): occurrence.result is not None for occurrence in pair_tool_call_results(history) if isinstance(occurrence.message.id, str) and occurrence.message.id}
@@ -600,13 +604,9 @@ def _close_delegations_left_by_earlier_runs(messages: list[AnyMessage], existing
             replied_ids.add(tool_call_id)
 
     closed = []
-    for entry in existing:
-        if not isinstance(entry, dict) or entry.get("status") != "in_progress":
-            continue
+    for entry in candidates:
         entry_run_id = entry.get("run_id")
         entry_id = entry.get("id")
-        if entry_run_id in (None, run_id):
-            continue
         dispatch_id = entry.get("dispatch_message_id")
         paired = dispatch_answered.get((dispatch_id, entry_id)) if dispatch_id else None
         if paired:

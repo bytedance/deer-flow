@@ -58,6 +58,8 @@ class SubagentBatchItemRow(Base):
     attempt_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     dispatch_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     retry_generation: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    provider_retries: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    not_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     lease_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

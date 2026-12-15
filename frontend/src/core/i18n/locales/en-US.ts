@@ -80,7 +80,7 @@ export const enUS: Translations = {
     models: "Usage by model",
     noUsage: "No usage recorded in this period.",
     unknown: "Unknown",
-    timezoneNote: "Daily buckets use your browser's current UTC offset.",
+    timezoneNote: "Daily totals use your browser’s local time zone.",
     date: "Date",
     model: "Model",
     noModels: "No model usage recorded in this period.",
@@ -616,9 +616,20 @@ export const enUS: Translations = {
   // Input Box
   inputBox: {
     mentionPicker: "Add a reference",
-    mentionSearch: "Search skills, project files, conversations and plugins",
+    mentionSearch:
+      "Search skills, workers, project files, conversations and plugins",
     mentionSkills: "Skills",
     mentionFiles: "Project files",
+    mentionWorkers: "Background workers",
+    mentionWorkersLimit: "Select up to 8 worker references.",
+    referencedWorkers: "Referenced workers",
+    reselectEditedWorkers:
+      "Choose which workers the remaining mentions refer to.",
+    removeEditedWorker: (name) => `Remove reference to ${name}`,
+    addEditedWorker: (name) => `Reference ${name}`,
+    addEditedWorkerAt: (name, occurrence) =>
+      `Reference ${name} at mention ${occurrence}`,
+    keepWorkerMentionsAsText: "Keep unassigned mentions as text",
     mentionExtensions: "Plugins",
     mentionExtensionsLimit: "Select up to 16 plugin references.",
     mentionConversations: "Conversations",
@@ -654,6 +665,8 @@ export const enUS: Translations = {
     inputPolishing: "Polishing input...",
     inputPolishNoChanges: "This input is already clear.",
     inputPolishFailed: "Failed to polish input.",
+    inputPolishReferenceMismatch:
+      "Input Polish could not match the selected references to the rewrite.",
     inputPolishUndo: "Undo polish",
     inputPolishCancel: "Cancel polishing",
     voiceInputStartLabel: "Dictate with voice",
@@ -912,6 +925,41 @@ export const enUS: Translations = {
         documents > 0
           ? `Knowledge: ${datasets} ${datasets === 1 ? "base" : "bases"}, ${documents} ${documents === 1 ? "file" : "files"}`
           : `Knowledge: ${datasets} ${datasets === 1 ? "base" : "bases"}`,
+    },
+  },
+  coordinationTasks: {
+    referenceInChat: "Reference in main chat",
+    referenceWorker: (title: string) => `Reference ${title} in main chat`,
+    relations: "Session relations",
+    previous: "Previous agents",
+    waiting: "Waiting for input",
+    view: "View",
+    cancel: "Cancel worker",
+    expand: "Open full conversation",
+    back: "Back to parent conversation",
+    switchWorker: "Switch worker",
+    artifacts: "Artifacts",
+    needsApproval: "Review the tool approval above to continue.",
+    authorizationRequired: "Authorization expired",
+    authorizationExpired: "This worker’s authorization has expired.",
+    renewAuthorization: "Renew authorization",
+    followUp: "Message this worker",
+    replyToWorker: "Reply to worker",
+    replyPlaceholder: "Type your reply…",
+    continueWorker: "Continue this worker",
+    sendingReopensWorker: "Sending will reopen this worker",
+    textOnly:
+      "Workers accept text only. Remove attachments and references to send.",
+    loadFailed: "Could not load this worker.",
+    actionFailed: "Could not update this worker.",
+    retry: "Retry",
+    status: {
+      queued: "Queued",
+      running: "Running",
+      succeeded: "Completed",
+      failed: "Failed",
+      cancelling: "Cancelling",
+      cancelled: "Cancelled",
     },
   },
   // Sidebar projects section
@@ -2246,6 +2294,35 @@ export const enUS: Translations = {
     title: "Context window",
     badgeAriaLabel: (percentage: string) =>
       `Context window ${percentage}% full`,
+    breakdownTitle: "Context composition",
+    ringAriaLabel: (percentage: string) =>
+      `Context composition, ${percentage}% of the window used`,
+    ringAriaLabelNoWindow: (tokens: string) =>
+      `Context composition, ${tokens} ${tokens === "1" ? "token" : "tokens"} used`,
+    ringAriaLabelEmpty: "Context composition, no data yet",
+    usedOfWindow: (used: string, total: string) => `${used} of ${total} used`,
+    usedOnly: (used: string) =>
+      `${used} ${used === "1" ? "token" : "tokens"} used`,
+    remaining: (remaining: string) => `${remaining} remaining`,
+    shareOfWindow: "Share of the context window",
+    shareOfUsed: "Share of the tokens used",
+    empty: "No composition data yet. Send a message and it will be captured.",
+    categories: {
+      systemPrompt: "System prompt",
+      tools: "Tools",
+      skills: "Skills",
+      memoryContext: "Memory & context",
+      conversation: "Conversation",
+    },
+    subcategories: {
+      builtinTools: "Built-in",
+      mcpTools: "MCP",
+      memory: "Memory",
+      taskState: "Task state",
+      otherInjection: "System extras",
+      conversationMessages: "Messages",
+      toolResults: "Tool results",
+    },
   },
 
   // Shortcuts

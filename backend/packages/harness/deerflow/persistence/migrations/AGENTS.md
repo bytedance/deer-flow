@@ -56,7 +56,7 @@ Set `TEST_POSTGRES_URI` to run the same cases against PostgreSQL. Test both
 - **Downgrade is refused once the forward policy is active.** Dispose the
   migration engine on refusal as well.
 - **Stop batch workers during the recovery metadata upgrade.** Revision
-  `0067_batch_recovery` follows the upstream head in one linear step and leaves
+  `0069_batch_recovery` follows the upstream head in one linear step and leaves
   legacy policy and attempt fields nullable. A NULL policy retains retries.
   Check active conservative batches and unknown outcomes before any downgrade
   DDL or version update, so refusal preserves a single bootstrappable head.
