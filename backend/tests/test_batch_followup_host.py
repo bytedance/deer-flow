@@ -526,8 +526,9 @@ async def test_worker_wakes_the_same_waiting_goal_and_accounts_once(batch_host, 
     from app.gateway import services
     from deerflow.agents.thread_state import ThreadState
     from deerflow.runtime.goal import build_goal_state, write_thread_goal
+    from deerflow.subagents.batch_runtime import BatchSubmitRequest
 
-    controller, batch, _, runs, state, _ = batch_host
+    controller, batch, repo, runs, state, _ = batch_host
     goal = build_goal_state("Finish the requested work", max_continuations=2)
     goal["last_evaluation"] = {"blocker": "external_wait", "stand_down_reason": "blocked:external_wait"}
     await write_thread_goal(state.checkpointer, batch["thread_id"], goal)
@@ -538,15 +539,34 @@ async def test_worker_wakes_the_same_waiting_goal_and_accounts_once(batch_host, 
 
     async def answer(values):
         observed.append(values["goal"]["continuation_count"])
-        if tool_only:
-            call_id = f"status-{len(observed)}"
-            call = AIMessage(content="", tool_calls=[{"name": "status", "args": {}, "id": call_id}])
-            return {"messages": [call, ToolMessage(content="Source read", name="status", tool_call_id=call_id)]}
+        if tool_only and len(observed) == 1:
+            (source,) = await state.run_manager.list_by_thread(batch["thread_id"], user_id=batch["user_id"], limit=1)
+            await state.subagent_batch_service.submit(
+                BatchSubmitRequest(
+                    batch["user_id"],
+                    batch["thread_id"],
+                    source.run_id,
+                    "second",
+                    "second",
+                    "Second batch",
+                    "general-purpose",
+                    [{"key": "b", "prompt": "Read B"}],
+                    1,
+                    1,
+                    {"thread_incarnation": batch["continuation"]["thread_incarnation"]},
+                    continuation="Combine results",
+                    continuation_authority=runs,
+                    continuation_context={"goal": batch["continuation"]["goal"]},
+                )
+            )
+            call_id = f"batch-{len(observed)}"
+            call = AIMessage(content="", tool_calls=[{"name": "batch_task", "args": {}, "id": call_id}])
+            return {"messages": [call, ToolMessage(content="Second batch submitted", name="batch_task", tool_call_id=call_id)]}
         return {"messages": [AIMessage(content="The requested work is finished.")]}
 
     async def evaluated(*args, **kwargs):
         evaluations.append(True)
-        if tool_only:
+        if tool_only and len(observed) == 1:
             return {"satisfied": False, "blocker": "goal_not_met_yet", "reason": "Summary missing"}
         return {"satisfied": True, "blocker": "none", "reason": "The controlled work finished"}
 
@@ -565,13 +585,31 @@ async def test_worker_wakes_the_same_waiting_goal_and_accounts_once(batch_host, 
         assert not evaluations
         goal = result["values"]["goal"]
         assert goal["continuation_count"] == 1
-        assert goal["last_evaluation"]["stand_down_reason"] == "no_durable_end_of_turn"
+        assert goal["last_evaluation"]["blocker"] == "external_wait"
+        assert goal["last_evaluation"]["stand_down_reason"] == "blocked:external_wait"
     else:
         assert result["values"]["goal_outcome"]["status"] == "achieved"
         assert result["values"]["goal_outcome"]["continuation_count"] == 1
     assert observed == [1]
     assert await controller.dispatch(batch) == launched
     assert observed == [1]
+
+    if tool_only:
+        (item,) = await repo.claim_items(now=datetime.now(UTC), lease_owner="worker", lease_seconds=120, limit=1)
+        assert await finish(repo, item)
+        (second,) = await repo.claim_continuations(now=datetime.now(UTC), lease_owner="second-worker", lease_seconds=120)
+        followup = await controller.dispatch(second)
+        assert followup["status"] == "dispatched"
+        assert followup["run_id"] != launched["run_id"]
+        record = await state.run_manager.get(followup["run_id"], user_id=batch["user_id"])
+        await asyncio.wait_for(asyncio.shield(record.task), timeout=5)
+        assert observed == [1, 2]
+        assert evaluations == [True]
+        result = await runs.get_state(thread_id=batch["thread_id"])
+        assert result["values"]["goal_outcome"]["status"] == "achieved"
+        assert result["values"]["goal_outcome"]["continuation_count"] == 2
+        assert await controller.dispatch(second) == followup
+        assert observed == [1, 2]
 
 
 @pytest.mark.asyncio

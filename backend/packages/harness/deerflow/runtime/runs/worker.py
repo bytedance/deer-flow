@@ -3313,14 +3313,26 @@ async def _prepare_goal_continuation_input(
             return None
 
         if not _has_durable_goal_turn_receipt(checkpoint_tuple, messages):
+            # A tool-only batch wake can itself submit the next batch. Keep waiting
+            # for its result without evaluating a reply from before this wake.
+            previous = goal.get("last_evaluation") or {}
+            waiting = (
+                goal.get("last_batch_wakeup_run_id") == run_id
+                and previous.get("blocker") == "external_wait"
+                and previous.get("stand_down_reason") == "blocked:external_wait"
+                and checkpoint_id_before is not None
+                and not getattr(checkpoint_tuple, "pending_writes", None)
+                and bool(messages)
+                and _message_type(messages[-1]) == "tool"
+            )
             evaluation = GoalEvaluation(
                 satisfied=False,
-                blocker="run_failed",
-                reason="No durable assistant end-of-turn receipt was available.",
+                blocker="external_wait" if waiting else "run_failed",
+                reason="The batch wake ended with a tool result and no assistant reply." if waiting else "No durable assistant end-of-turn receipt was available.",
                 evidence_summary="",
             )
             no_progress_count = compute_no_progress_count(goal, evaluation, evidence_signature=evidence_signature, operation_progress=operation_progress)
-            await _persist(goal, evaluation, no_progress_count, stand_down_reason="no_durable_end_of_turn")
+            await _persist(goal, evaluation, no_progress_count, stand_down_reason="blocked:external_wait" if waiting else "no_durable_end_of_turn")
             return None
 
         if abort_event is not None and abort_event.is_set():

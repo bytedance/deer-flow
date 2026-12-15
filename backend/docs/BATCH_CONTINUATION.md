@@ -54,7 +54,9 @@ wake a Goal.
 
 A batch wake-up starts a new Goal turn. If it ends with only a tool result,
 the worker skips evaluation and spends no additional continuation allowance.
-An assistant reply from before the wait cannot satisfy this turn.
+The Goal remains in `external_wait` so another completed batch for the same
+Goal can wake it within the remaining budget. An assistant reply from before
+the wait cannot satisfy this turn.
 
 ## Authority, cancellation and recovery
 
