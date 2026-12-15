@@ -1565,9 +1565,13 @@ Content-Type: multipart/form-data
 
 **Supported Document Formats** (converted to Markdown only when automatic conversion is enabled):
 - PDF (`.pdf`)
-- PowerPoint (`.ppt`, `.pptx`)
+- PowerPoint (`.pptx`)
 - Excel (`.xls`, `.xlsx`)
-- Word (`.doc`, `.docx`)
+- Word (`.docx`)
+
+Legacy binary `.doc` / `.ppt` uploads are stored as original files but are not
+converted to Markdown. Convert them to `.docx` / `.pptx` first, or use a
+document-conversion extension.
 
 #### List Uploaded Files
 
