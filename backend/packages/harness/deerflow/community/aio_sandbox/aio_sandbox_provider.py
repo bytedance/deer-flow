@@ -381,7 +381,10 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 max_shell_sessions=self._config.get("max_shell_sessions"),
                 max_bash_sessions=self._config.get("max_bash_sessions", 50),
                 required_shell_sessions=self._config.get("required_shell_sessions", 0),
-                environment=self._config.get("environment"),
+                # Operator map only: capacity defaults injected into
+                # "environment" travel via the dedicated fields above and
+                # must not be counted as dropped operator entries.
+                environment=self._config.get("operator_environment", self._config.get("environment")),
             )
 
         logger.info("Using local container sandbox backend")
@@ -415,6 +418,12 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         # $VARS in config.yaml are already resolved by AppConfig.resolve_env_variables;
         # resolving again would rewrite a secret that itself starts with $.
         environment = dict(sandbox_config.environment or {})
+        # Snapshot before the provider-generated capacity defaults below are
+        # injected: the remote backend counts/dropped-keys must describe what
+        # the operator configured, not defaults the provider added itself
+        # (otherwise every normal provisioning request logs dropped
+        # AIO_BASH_MAX_SESSIONS/MAX_SHELL_SESSIONS at INFO).
+        operator_environment = dict(environment)
         command_timeout = self._positive_float(
             "bash_command_timeout",
             getattr(sandbox_config, "bash_command_timeout", None),
@@ -455,6 +464,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             "mounts": sandbox_config.mounts or [],
             "thread_data_mounts": getattr(sandbox_config, "thread_data_mounts", None),
             "environment": environment,
+            "operator_environment": operator_environment,
             "max_shell_sessions": max_shell_sessions,
             "max_bash_sessions": max_bash_sessions,
             "required_shell_sessions": required_shell_sessions,
