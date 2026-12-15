@@ -1240,7 +1240,7 @@ def get_cached_mcp_tools(*, discovery_status: McpDiscoveryStatus | None = None, 
             return []
         # Snapshot the actual wrappers' bindings under the publication lock.
         if discovery_status is not None and selected_servers:
-            if selected_servers.isdisjoint(_server_tool_cache):
+            if not selected_servers.issubset(_server_tool_cache):
                 discovery_status["complete"] = False
             else:
                 discovery_status["bindings"] = tuple(entry.result.binding for name, entry in _server_tool_cache.items() if name in selected_servers and entry.result.binding is not None)
@@ -1263,7 +1263,7 @@ def get_cached_mcp_tools(*, discovery_status: McpDiscoveryStatus | None = None, 
             if _cache_initialized:
                 # Only a new lookup can retry a missing selection. Waiters
                 # and concurrent readers keep using the published results.
-                if not first_lookup or _initializing_generation is not None or not selected_servers or not selected_servers.isdisjoint(_server_tool_cache):
+                if not first_lookup or _initializing_generation is not None or not selected_servers or selected_servers.issubset(_server_tool_cache):
                     return published_tools()
                 retry_catalog = _mcp_tools_cache
 

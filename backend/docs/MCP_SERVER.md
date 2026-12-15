@@ -108,7 +108,7 @@ invalidates a graph built with static tools. This includes changes to
 `$VAR` values made inside the embedded process. A shared MCP cache reset
 also refreshes the graph. If another client retires a stdio binding, the
 next turn rebuilds the affected graph even if the original settings have
-been restored. If discovery fails for every selected deployment server,
+been restored. If discovery fails for any selected deployment server,
 the next turn retries discovery. With a partial deployment catalog, the
 client retries only missing servers in that selection and keeps healthy
 tools available. Without a published catalog, initialization discovers

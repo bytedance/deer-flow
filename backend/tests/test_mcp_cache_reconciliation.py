@@ -1384,11 +1384,11 @@ def test_partial_catalog_stays_available_during_retry(tmp_path, monkeypatch, rec
     agent_mcp_transport.before_list = pause_discovery
     retry_status, peer_status = {"complete": True}, {"complete": True}
     with ThreadPoolExecutor(max_workers=2) as pool:
-        retry = pool.submit(cache_module.get_cached_mcp_tools, selected_servers={"work"}, discovery_status=retry_status)
+        retry = pool.submit(cache_module.get_cached_mcp_tools, selected_servers={"work", "other"}, discovery_status=retry_status)
         try:
             assert started.wait(10)
             assert pool.submit(cache_module.get_cached_mcp_tools).result(timeout=5) is initial
-            peer = pool.submit(cache_module.get_cached_mcp_tools, selected_servers={"work"}, discovery_status=peer_status)
+            peer = pool.submit(cache_module.get_cached_mcp_tools, selected_servers={"work", "other"}, discovery_status=peer_status)
             assert peer.result(timeout=5) is initial
         finally:
             release.set()

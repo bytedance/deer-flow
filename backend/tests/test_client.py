@@ -1836,37 +1836,40 @@ class TestClientMcpSelection:
         assert len(agent_mcp_transport.discoveries) == 3
 
     @pytest.mark.no_auto_user
-    @pytest.mark.parametrize("selected", ["mapped", "work"])
+    @pytest.mark.parametrize("selected", [["mapped"], ["work"], ["work", "other"]])
     def test_graph_retries_only_when_selected_deployment_discovery_fails(self, offline_client, agent_mcp_transport, discovery_session, bound_catalogs, selected):
         client, path = offline_client
         directory = path.parent / "users" / "alice" / "agents" / "researcher"
         directory.mkdir(parents=True)
-        (directory / "config.yaml").write_text(json.dumps({"name": "researcher", "mcp_plugins": [selected]}), encoding="utf-8", newline="\n")
+        (directory / "config.yaml").write_text(json.dumps({"name": "researcher", "mcp_plugins": selected}), encoding="utf-8", newline="\n")
         client._agent_name = "researcher"
         servers = {
             "work": {"type": "http", "url": "https://mcp.example", "capability": {"id": "work"}},
             "mapped": {"type": "stdio", "command": "fixture", "capability": {"id": "mapped"}, "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture"}}},
         }
-        if selected == "work":
-            # A healthy unselected server publishes a partial deployment cache.
-            servers["other"] = {"type": "sse", "url": "https://mcp.example/other"}
+        if "work" in selected:
+            # A healthy sibling publishes a partial catalog whether selected or not.
+            servers["other"] = {"type": "sse", "url": "https://mcp.example/other", "capability": {"id": "other"}}
             servers["unselected"] = {"type": "http", "url": "https://mcp.example/unused"}
         path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
         agent_mcp_transport.fail_discovery = True
         client.chat("unavailable", user_id="alice")
-        assert len(agent_mcp_transport.discoveries) == (2 if selected == "work" else 1)
-        assert (client._agent is None) == (selected == "work")
-        if selected == "work":
+        assert len(agent_mcp_transport.discoveries) == (2 if "work" in selected else 1)
+        expected = {f"{name}_search" for name in selected}
+        available = {f"{name}_search" for name in servers}
+        assert bound_catalogs[-1] & available == expected - {"work_search"}
+        if "work" in selected:
             from deerflow.mcp.cache import get_cached_mcp_tools
 
             assert [tool.name for tool in get_cached_mcp_tools()] == ["other_search"]
         agent_mcp_transport.fail_discovery = False
         client.chat("recovered", user_id="alice")
-        assert f"{selected}_search" in bound_catalogs[-1]
+        assert bound_catalogs[-1] & available == expected
+        recovered = client._agent
         client.chat("cached", user_id="alice")
-        assert bound_catalogs[-1] & {f"{name}_search" for name in servers} == {f"{selected}_search"}
-        assert len(agent_mcp_transport.discoveries) == (3 if selected == "work" else 1)
-        assert client._agent is not None
+        assert bound_catalogs[-1] & available == expected
+        assert len(agent_mcp_transport.discoveries) == (3 if "work" in selected else 1)
+        assert recovered is not None and client._agent is recovered
 
     @pytest.mark.no_auto_user
     def test_host_tools_survive_cache_reuse_and_owner_changes(self, offline_client, bound_catalogs):
