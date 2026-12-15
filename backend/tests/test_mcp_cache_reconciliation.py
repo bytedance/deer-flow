@@ -41,6 +41,8 @@ from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
+from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
+from support.mcp_cache import discovery_session as discovery_session
 from support.mcp_cache import reconciler as reconciler
 
 import deerflow.mcp.cache as cache_module
@@ -1341,6 +1343,38 @@ async def test_repeated_supersession_never_regresses_the_applied_state(reconcile
     assert cache_module._applied_mcp_revision.stdio_connections["A"] == expected
     assert _binding(pool, "A").fingerprint == expected
     assert cache_module._cache_initialized is False
+
+
+def test_partial_catalog_stays_available_during_retry(tmp_path, monkeypatch, reconciler, agent_mcp_transport, discovery_session):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "extensions_config.json"
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    servers = {"work": {"type": "http", "url": "https://mcp.example"}, "other": {"type": "sse", "url": "https://mcp.example/other"}}
+    _write_config(path, servers)
+    agent_mcp_transport.fail_discovery = True
+    initial = cache_module.get_cached_mcp_tools()
+    assert [tool.name for tool in initial] == ["other_search"]
+    started, release = threading.Event(), threading.Event()
+
+    def pause_discovery():
+        started.set()
+        assert release.wait(20)
+
+    agent_mcp_transport.before_list = pause_discovery
+    retry_status, peer_status = {"complete": True}, {"complete": True}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        retry = pool.submit(cache_module.get_cached_mcp_tools, selected_servers={"work"}, discovery_status=retry_status)
+        try:
+            assert started.wait(10)
+            assert pool.submit(cache_module.get_cached_mcp_tools).result(timeout=5) is initial
+            peer = pool.submit(cache_module.get_cached_mcp_tools, selected_servers={"work"}, discovery_status=peer_status)
+            assert peer.result(timeout=5) is initial
+        finally:
+            release.set()
+        assert retry.result(timeout=10)[0] is initial[0]
+    assert retry_status == peer_status == {"complete": False}
+    assert len(agent_mcp_transport.discoveries) == 2
 
 
 @pytest.mark.asyncio

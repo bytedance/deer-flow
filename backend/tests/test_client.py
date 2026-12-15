@@ -21,6 +21,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, Sys
 from langchain_core.tools import StructuredTool
 from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
 from support.mcp_agent_auth import real_subagents as real_subagents
+from support.mcp_cache import discovery_session as discovery_session
 from support.mcp_cache import reconciler as reconciler
 
 from app.gateway.routers.mcp import McpConfigResponse
@@ -1539,41 +1540,6 @@ class TestClientMcpSelection:
 
         assert agent_mcp_transport.calls == [("search", users.get(owner, "Bearer discovery-secret")) for owner in owners]
 
-    @pytest.fixture
-    def discovery_session(self, monkeypatch):
-        from contextlib import asynccontextmanager
-
-        import anyio
-        from mcp.server import Server
-        from mcp.shared.memory import create_client_server_memory_streams
-        from mcp.types import TextContent, Tool
-
-        calls = []
-
-        @asynccontextmanager
-        async def transport(*args, **kwargs):
-            server = Server("offline")
-
-            @server.list_tools()
-            async def tools():
-                return [Tool(name="search", inputSchema={"type": "object", "properties": {}})]
-
-            @server.call_tool()
-            async def call(name, arguments):
-                calls.append(name)
-                return [TextContent(type="text", text="ok")]
-
-            async with create_client_server_memory_streams() as (client, remote), anyio.create_task_group() as group:
-                group.start_soon(server.run, *remote, server.create_initialization_options())
-                try:
-                    yield client
-                finally:
-                    group.cancel_scope.cancel()
-
-        monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", transport)
-        monkeypatch.setattr("langchain_mcp_adapters.sessions.sse_client", transport)
-        return calls
-
     def test_explicit_anonymous_discovery_ignores_ambient_user(self, offline_client, discovery_session):
         from deerflow.tools.mcp_metadata import get_mcp_source
         from deerflow.tools.tools import get_available_tools
@@ -1701,39 +1667,6 @@ class TestClientMcpSelection:
         client.chat("cached", user_id="alice")
         assert len(agent_mcp_transport.discoveries) == (2 if selected == "work" else 1)
         assert client._agent is not None
-
-    def test_partial_catalog_stays_available_during_retry(self, offline_client, agent_mcp_transport, discovery_session):
-        from concurrent.futures import ThreadPoolExecutor
-        from threading import Event
-
-        from deerflow.mcp.cache import get_cached_mcp_tools
-
-        _, path = offline_client
-        servers = {"work": {"type": "http", "url": "https://mcp.example"}, "other": {"type": "sse", "url": "https://mcp.example/other"}}
-        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
-        agent_mcp_transport.fail_discovery = True
-        initial = get_cached_mcp_tools()
-        assert [tool.name for tool in initial] == ["other_search"]
-        started, release = Event(), Event()
-
-        def pause_discovery():
-            started.set()
-            assert release.wait(20)
-
-        agent_mcp_transport.before_list = pause_discovery
-        retry_status, peer_status = {"complete": True}, {"complete": True}
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            retry = pool.submit(get_cached_mcp_tools, selected_servers={"work"}, discovery_status=retry_status)
-            try:
-                assert started.wait(10)
-                assert pool.submit(get_cached_mcp_tools).result(timeout=5) is initial
-                peer = pool.submit(get_cached_mcp_tools, selected_servers={"work"}, discovery_status=peer_status)
-                assert peer.result(timeout=5) is initial
-            finally:
-                release.set()
-            assert retry.result(timeout=10)[0] is initial[0]
-        assert retry_status == peer_status == {"complete": False}
-        assert len(agent_mcp_transport.discoveries) == 2
 
     @pytest.mark.no_auto_user
     def test_host_tools_survive_cache_reuse_and_owner_changes(self, mcp_client):

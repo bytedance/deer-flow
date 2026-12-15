@@ -37,3 +37,39 @@ def reconciler(monkeypatch):
         pool = session_pool_module.reset_session_pool()
         if pool is not None:
             pool.close_all_sync()
+
+
+@pytest.fixture
+def discovery_session(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    import anyio
+    from mcp.server import Server
+    from mcp.shared.memory import create_client_server_memory_streams
+    from mcp.types import TextContent, Tool
+
+    calls = []
+
+    @asynccontextmanager
+    async def transport(*args, **kwargs):
+        server = Server("offline")
+
+        @server.list_tools()
+        async def tools():
+            return [Tool(name="search", inputSchema={"type": "object", "properties": {}})]
+
+        @server.call_tool()
+        async def call(name, arguments):
+            calls.append(name)
+            return [TextContent(type="text", text="ok")]
+
+        async with create_client_server_memory_streams() as (client, remote), anyio.create_task_group() as group:
+            group.start_soon(server.run, *remote, server.create_initialization_options())
+            try:
+                yield client
+            finally:
+                group.cancel_scope.cancel()
+
+    monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", transport)
+    monkeypatch.setattr("langchain_mcp_adapters.sessions.sse_client", transport)
+    return calls
