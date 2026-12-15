@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
 from pathlib import Path
@@ -862,6 +863,62 @@ async def test_record_workspace_changes_uses_cached_baseline_for_modified_diff(t
     assert "-old" in diff
     assert "+new" in diff
     assert not text_cache_dir.exists()
+
+
+@pytest.mark.anyio
+async def test_record_workspace_changes_reloads_text_for_late_changes(tmp_path, monkeypatch):
+    from deerflow.config import paths as paths_module
+
+    monkeypatch.setattr(paths_module, "_paths", Paths(tmp_path))
+    user_id = get_effective_user_id()
+    paths_module.get_paths().ensure_thread_dirs("thread-1", user_id=user_id)
+    workspace = paths_module.get_paths().sandbox_work_dir("thread-1", user_id=user_id)
+    (workspace / "edit.txt").write_text("old\n", encoding="utf-8")
+    (workspace / "unchanged.txt").write_text("keep\n", encoding="utf-8")
+    before = await capture_workspace_snapshot("thread-1", user_id=user_id)
+
+    first_text_scan_started = threading.Event()
+    finish_first_text_scan = threading.Event()
+    real_scan = recorder.scan_workspace_roots
+    text_scan_count = 0
+
+    def _pause_first_text_scan(*args, **kwargs):
+        nonlocal text_scan_count
+        if kwargs.get("include_text"):
+            text_scan_count += 1
+            if text_scan_count == 1:
+                first_text_scan_started.set()
+                if not finish_first_text_scan.wait(timeout=5):
+                    raise TimeoutError("test did not release the first text scan")
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(recorder, "scan_workspace_roots", _pause_first_text_scan)
+    store = MemoryRunEventStore()
+    recording = asyncio.create_task(record_workspace_changes(store, "thread-1", "run-1", before, user_id=user_id))
+    try:
+        assert await asyncio.to_thread(first_text_scan_started.wait, 5)
+        (workspace / "edit.txt").write_text("new\n", encoding="utf-8")
+        finish_first_text_scan.set()
+        await recording
+    finally:
+        finish_first_text_scan.set()
+        if not recording.done():
+            recording.cancel()
+            try:
+                await recording
+            except asyncio.CancelledError:
+                pass
+
+    events = await store.list_events("thread-1", "run-1", event_types=["workspace_changes"])
+    assert len(events) == 1
+    payload = events[0]["metadata"]["workspace_changes"]
+    assert [file["path"] for file in payload["files"]] == ["/mnt/user-data/workspace/edit.txt"]
+    change = payload["files"][0]
+    assert change["status"] == "modified"
+    assert "-old" in change["diff"]
+    assert "+new" in change["diff"]
+    assert change["additions"] == 1
+    assert change["deletions"] == 1
 
 
 @pytest.mark.anyio

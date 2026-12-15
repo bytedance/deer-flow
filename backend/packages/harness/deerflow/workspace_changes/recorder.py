@@ -231,14 +231,30 @@ async def record_workspace_changes(
             extra_excluded_dir_names=extra_excluded_dir_names,
         )
         changed_paths = get_changed_paths(before, after_metadata)
-        after = await asyncio.to_thread(
-            scan_workspace_roots,
-            roots,
-            limits=limits,
-            include_text=True,
-            text_paths=changed_paths,
-            extra_excluded_dir_names=extra_excluded_dir_names,
-        )
+        # An edit between scans can add a path that was not selected for text.
+        # Retry with the expanded selection, then bound continuous writers with
+        # one full-text scan instead of selecting text forever.
+        for _ in range(2):
+            after = await asyncio.to_thread(
+                scan_workspace_roots,
+                roots,
+                limits=limits,
+                include_text=True,
+                text_paths=changed_paths,
+                extra_excluded_dir_names=extra_excluded_dir_names,
+            )
+            current_paths = get_changed_paths(before, after)
+            if current_paths <= changed_paths:
+                break
+            changed_paths = current_paths
+        else:
+            after = await asyncio.to_thread(
+                scan_workspace_roots,
+                roots,
+                limits=limits,
+                include_text=True,
+                extra_excluded_dir_names=extra_excluded_dir_names,
+            )
         # The diff reads cached baseline texts and runs difflib over every
         # changed file, so it runs in a worker. That worker reads the cache the
         # finally below removes: a cancelled diff drains first.
