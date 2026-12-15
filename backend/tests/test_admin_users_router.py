@@ -98,6 +98,7 @@ def test_non_admin_cannot_list_or_assign(monkeypatch):
     repo = _FakeRepo([_make_user()])
     client = _make_client(monkeypatch, caller=_make_user(), repo=repo)
 
+    assert client.get("/api/v1/admin/users/roles").status_code == 403
     assert client.get("/api/v1/admin/users").status_code == 403
     assert _patch(client, _make_user(), "guest").status_code == 403
     assert repo.updates == []
@@ -120,6 +121,7 @@ def test_assigns_configured_custom_role(monkeypatch):
     repo = _FakeRepo([admin, target])
     client = _make_client(monkeypatch, caller=admin, repo=repo, roles={"admin", "user", "guest"})
 
+    assert client.get("/api/v1/admin/users/roles").json() == ["admin", "guest", "user"]
     response = _patch(client, target, "guest")
 
     assert response.status_code == 200

@@ -7,6 +7,8 @@ import { Button } from "@/components/ui/button";
 import { GatewayApiError } from "@/core/api/errors";
 import {
   loadAdminUsers,
+  loadAssignableRoles,
+  type UserAccountUpdate,
   updateUserAccount,
   type AdminUser,
 } from "@/core/auth/admin-users";
@@ -16,11 +18,6 @@ import { isStaticWebsiteOnly } from "@/core/static-mode";
 
 import { SettingsSection } from "./settings-section";
 
-/**
- * Admin-only user management (RFC #4063 gap 3): list every account and
- * suspend/restore it. Role is displayed read-only — role assignment stays
- * an operator/API concern in this slice.
- */
 export function UserSettingsPage() {
   const { user } = useAuth();
   const { t } = useI18n();
@@ -34,14 +31,25 @@ export function UserSettingsPage() {
     queryFn: ({ signal }) => loadAdminUsers(signal),
     enabled: canManage,
   });
+  const roles = useQuery({
+    queryKey: ["admin-roles", user?.id],
+    queryFn: ({ signal }) => loadAssignableRoles(signal),
+    enabled: canManage,
+  });
+  const [saved, setSaved] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function toggleDisabled(target: AdminUser) {
+  async function save(target: AdminUser, update: UserAccountUpdate) {
+    setSaved(null);
     setPending(true);
     setError(null);
     try {
-      await updateUserAccount(target.id, { disabled: !target.disabled });
+      const updated = await updateUserAccount(target.id, update);
+      client.setQueryData<AdminUser[]>(["admin-users", user?.id], (rows) =>
+        rows?.map((row) => (row.id === updated.id ? updated : row)),
+      );
+      if (update.system_role) setSaved(target.id);
       await client.invalidateQueries({ queryKey: ["admin-users"] });
     } catch (err) {
       // The Gateway's own detail text (the last-active-admin 409 in
@@ -67,12 +75,21 @@ export function UserSettingsPage() {
           <div className="flex gap-2">
             <Button
               variant="outline"
-              disabled={users.isFetching}
-              onClick={() => void users.refetch()}
+              disabled={pending || users.isFetching || roles.isFetching}
+              onClick={() => {
+                setError(null);
+                void users.refetch();
+                void roles.refetch();
+              }}
             >
               {text.reload}
             </Button>
           </div>
+          {roles.error && !users.error && (
+            <p role="alert" className="text-destructive text-sm">
+              {text.rolesFailed}
+            </p>
+          )}
           {users.isLoading && <p role="status">{text.loading}</p>}
           {(users.error ?? error) && (
             // One region, one verdict: a failed list load outranks a stale
@@ -89,25 +106,89 @@ export function UserSettingsPage() {
                 key={row.id}
                 className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4"
               >
-                <div>
+                <div className="min-w-0 break-all">
                   <p className="font-medium">{row.email}</p>
                   <p className="text-muted-foreground text-sm">
                     {text.role}: {row.system_role} ·{" "}
                     {row.disabled ? text.disabled : text.active}
                   </p>
                 </div>
-                <Button
-                  variant="outline"
-                  disabled={pending}
-                  onClick={() => void toggleDisabled(row)}
-                >
-                  {row.disabled ? text.enable : text.disable}
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {row.id !== user?.id && roles.data && !roles.error && (
+                    <RoleEditor
+                      key={row.system_role}
+                      row={row}
+                      roles={roles.data}
+                      pending={pending}
+                      saved={saved === row.id}
+                      onSave={(role) => void save(row, { system_role: role })}
+                    />
+                  )}
+                  <Button
+                    variant="outline"
+                    disabled={pending}
+                    onClick={() => void save(row, { disabled: !row.disabled })}
+                  >
+                    {row.disabled ? text.enable : text.disable}
+                  </Button>
+                </div>
               </li>
             ))}
           </ul>
         </div>
       )}
     </SettingsSection>
+  );
+}
+
+function RoleEditor({
+  row,
+  roles,
+  pending,
+  saved,
+  onSave,
+}: {
+  row: AdminUser;
+  roles: string[];
+  pending: boolean;
+  saved: boolean;
+  onSave: (role: string) => void;
+}) {
+  const { t } = useI18n();
+  const text = t.settings.users;
+  const [role, setRole] = useState(row.system_role);
+  const options = roles.includes(role) ? roles : [role, ...roles];
+  return (
+    <>
+      <select
+        className="border-input bg-background text-foreground focus-visible:ring-ring h-9 max-w-full rounded-md border px-2 text-sm focus-visible:ring-2"
+        aria-label={text.role + " · " + row.email}
+        disabled={pending}
+        value={role}
+        onChange={(event) => setRole(event.target.value)}
+      >
+        {options.map((value) => (
+          <option key={value} value={value} disabled={!roles.includes(value)}>
+            {Object.hasOwn(text.roleNames, value)
+              ? text.roleNames[value] + " (" + value + ")"
+              : value}
+          </option>
+        ))}
+      </select>
+      {role !== row.system_role ? (
+        <Button
+          disabled={pending || !roles.includes(role)}
+          onClick={() => onSave(role)}
+        >
+          {text.saveRole}
+        </Button>
+      ) : (
+        saved && (
+          <span role="status" className="text-muted-foreground text-sm">
+            {text.roleSaved}
+          </span>
+        )
+      )}
+    </>
   );
 }

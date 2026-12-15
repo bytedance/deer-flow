@@ -14,6 +14,7 @@ import { GatewayApiError } from "@/core/api/errors";
 import type * as AdminUsers from "@/core/auth/admin-users";
 import {
   loadAdminUsers,
+  loadAssignableRoles,
   updateUserAccount,
   type AdminUser,
 } from "@/core/auth/admin-users";
@@ -26,6 +27,7 @@ rs.mock("@/core/i18n/hooks", () => ({ useI18n: () => ({ t: enUS }) }));
 rs.mock("@/core/auth/admin-users", () => ({
   ...(rs.requireActual<typeof AdminUsers>("@/core/auth/admin-users") as object),
   loadAdminUsers: rs.fn(),
+  loadAssignableRoles: rs.fn(),
   updateUserAccount: rs.fn(),
 }));
 rs.mock("@/core/static-mode", () => ({ isStaticWebsiteOnly: rs.fn() }));
@@ -71,6 +73,7 @@ beforeEach(() => {
   // Seed the static-mode gate per test so a `true` override cannot leak into
   // the next case via a surviving mock implementation.
   rs.mocked(isStaticWebsiteOnly).mockReturnValue(false);
+  rs.mocked(loadAssignableRoles).mockResolvedValue(["admin", "user", "sales"]);
   rs.mocked(loadAdminUsers).mockResolvedValue([admin, suspended, legacyRow]);
 });
 afterEach(() => {
@@ -93,6 +96,7 @@ function mount() {
 test("non-admin sees the admin-only note and loads nothing", () => {
   rs.mocked(useAuth).mockReturnValue(auth("user"));
   mount();
+  expect(loadAssignableRoles).not.toHaveBeenCalled();
   expect(screen.getByText(enUS.settings.users.adminOnly)).toBeTruthy();
   expect(loadAdminUsers).not.toHaveBeenCalled();
 });
@@ -102,11 +106,12 @@ test("static-website demo shows the admin-only note and loads nothing", () => {
   // the doomed /api/v1/admin/users query.
   rs.mocked(isStaticWebsiteOnly).mockReturnValue(true);
   mount();
+  expect(loadAssignableRoles).not.toHaveBeenCalled();
   expect(screen.getByText(enUS.settings.users.adminOnly)).toBeTruthy();
   expect(loadAdminUsers).not.toHaveBeenCalled();
 });
 
-test("lists email, read-only role, and disabled state per account", async () => {
+test("lists email, current role, and disabled state per account", async () => {
   mount();
   await screen.findByText("admin@example.com");
 
@@ -217,4 +222,22 @@ test("a failed load shows one alert with the localized copy", async () => {
   expect(await screen.findByRole("alert")).toBeTruthy();
   expect(screen.getByText(enUS.settings.users.failed)).toBeTruthy();
   expect(screen.queryByText("gateway down")).toBeNull();
+});
+
+test("only saves a selected role on explicit action for another account", async () => {
+  const updated = { ...legacyRow, system_role: "sales" };
+  rs.mocked(updateUserAccount).mockResolvedValueOnce(updated);
+  mount();
+  const select = await screen.findByRole("combobox", {
+    name: /legacy@example/,
+  });
+  expect(within(rowFor(admin.email)).queryByRole("combobox")).toBeNull();
+  fireEvent.change(select, { target: { value: "sales" } });
+  expect(updateUserAccount).not.toHaveBeenCalled();
+  rs.mocked(loadAdminUsers).mockResolvedValue([admin, suspended, updated]);
+  fireEvent.click(screen.getByRole("button", { name: "Save role" }));
+  await screen.findByText("Role saved");
+  expect(updateUserAccount).toHaveBeenCalledWith(legacyRow.id, {
+    system_role: "sales",
+  });
 });

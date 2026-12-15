@@ -2378,9 +2378,13 @@ export const enUS: Translations = {
         "Invalid model configuration. Check the provider, model ID and advanced settings.",
     },
     users: {
+      saveRole: "Save role",
+      rolesFailed: "Could not load roles. Reload to try again.",
+      roleSaved: "Role saved",
+      roleNames: {},
       title: "User management",
       description:
-        "Suspend or restore sign-in for accounts on this deployment. A disabled account is rejected by every authentication surface; its active sessions end immediately.",
+        "Assign roles to other users or suspend and restore sign-in. A disabled account is rejected by every authentication surface; its active sessions end immediately.",
       adminOnly:
         "Only administrators can manage users. This feature is unavailable in demos.",
       loading: "Loading users…",

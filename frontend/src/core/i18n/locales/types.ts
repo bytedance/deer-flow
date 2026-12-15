@@ -2022,6 +2022,10 @@ export interface Translations {
       invalidModel: string;
     };
     users: {
+      saveRole: string;
+      rolesFailed: string;
+      roleSaved: string;
+      roleNames: Record<string, string>;
       title: string;
       description: string;
       adminOnly: string;

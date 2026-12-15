@@ -64,3 +64,8 @@ export const updateUserAccount = (
   request(`/${encodeURIComponent(userId)}`, "PATCH", update).then((data) =>
     userSchema.parse(data),
   );
+
+export const loadAssignableRoles = (signal?: AbortSignal): Promise<string[]> =>
+  request("/roles", "GET", undefined, signal).then((data) =>
+    z.array(z.string().min(1)).parse(data),
+  );

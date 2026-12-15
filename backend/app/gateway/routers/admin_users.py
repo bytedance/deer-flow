@@ -15,6 +15,7 @@ runtime provider decisions remain the single enforcement points.
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -64,6 +65,14 @@ async def list_users(request: Request, repository: SQLiteUserRepository = Depend
     return [_to_response(user) for user in users]
 
 
+@router.get("/roles")
+async def list_assignable_roles(request: Request) -> list[str]:
+    """Return roles that fit the account update contract."""
+    await require_admin_user(request, detail="role listing requires an admin credential")
+    roles = await asyncio.to_thread(assignable_role_names)
+    return sorted(role for role in roles if len(role) <= 16)
+
+
 @router.patch("/{user_id}")
 async def update_user_account(
     request: Request,
@@ -89,7 +98,7 @@ async def update_user_account(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="nothing to update: provide system_role and/or disabled")
 
     if update.system_role is not None:
-        assignable = assignable_role_names()
+        assignable = await asyncio.to_thread(assignable_role_names)
         if update.system_role not in assignable:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
