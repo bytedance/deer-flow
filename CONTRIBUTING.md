@@ -2,6 +2,21 @@
 
 Thank you for your interest in contributing to DeerFlow! This guide will help you set up your development environment and understand our development workflow.
 
+## Propose a new extension
+
+1. Open an [Extension proposal](https://github.com/bytedance/deer-flow/issues/new?template=extension-proposal.yml) issue with the use case, proposed design, DeerFlow integration and maintenance plan.
+2. Discuss scope and compatibility with the community. If the extension needs a
+   reusable host hook, discuss that change as part of the proposal.
+3. Develop the package and its tests in an independent repository after the
+   discussion. You can request hosting under the [deer-flow organization](https://github.com/deer-flow)
+   or host the repository yourself. For organization-hosted extensions, the
+   community can help create the repository and set up and maintain its
+   integration CI and release workflows through
+   [deer-flow-devops](https://github.com/deer-flow/deer-flow-devops).
+
+See the [Extension guide](examples/README.md) for the package contract, validation
+commands and links to published extensions.
+
 ## Development Environment Setup
 
 We offer two development environments. **Docker is recommended** for the most consistent and hassle-free experience.
@@ -320,6 +335,14 @@ Nginx (port 2026) ← Unified entry point
    git push origin feature/your-feature-name
    ```
 
+Please don't include changes to `CHANGELOG.md` or `CHANGELOG_zh.md` in your
+pull request. Maintainers add the changelog entry at merge time: this keeps
+the Unreleased section's structure and entry ordering consistent and its
+English and Chinese files in sync, and it avoids conflicts with other
+in-flight merges, where the Unreleased section changes frequently. If your
+PR touches the changelog, a reviewer will ask you to drop that hunk — the
+rest of the PR is unaffected.
+
 ## AI assistance disclosure
 
 DeerFlow is an AI project and we welcome AI-assisted contributions. To help
@@ -338,7 +361,11 @@ before review.
 ## Testing
 
 ```bash
-# Default backend tests (four parallel shards; excludes live and blocking-I/O tests)
+# Public skill scripts (from the repository root)
+python -m pip install -r tests/skills/requirements.txt
+python -m pytest tests/skills -q
+
+# Default backend tests (eight parallel shards matching CI; excludes live, blocking-I/O, bundled-extension and benchmark tests)
 cd backend
 make test
 
@@ -347,6 +374,12 @@ make test TEST_JOBS=1
 
 # Strict blocking-I/O tests
 make test-blocking-io
+
+# Behavior suites of the bundled extension examples
+make test-bundled-extensions
+
+# Offline tests for benchmark scripts
+make test-benchmark
 
 # Live DeerFlowClient integration tests (explicit opt-in)
 # Requires a valid root config.yaml and API credentials.
@@ -371,13 +404,163 @@ local sandboxes, artifacts, and files. It is never run by the default backend
 test command or CI. Direct pytest invocations of `tests/test_client_live.py`
 must also set `DEER_FLOW_RUN_LIVE_TESTS=1`.
 
+### Auditing backend tests
+
+Review one behavior across all the suites that exercise it. Start from
+the base commit, record the selected pytest IDs, failures, skips and timings,
+and keep the same environment for the comparison. Count setup and teardown
+when looking for savings. Record existing failures separately.
+
+Read the assertions and fixtures for each test or parameter row. Use these
+decisions in the [PR test footprint](.github/pull_request_template.md#test-footprint).
+
+| Decision | When to use it | Evidence to include |
+| --- | --- | --- |
+| **R** Retain | A distinct input, boundary, side effect or past bug is protected. | Name the check and the regression it catches. |
+| **F** Fix | A weak assertion can pass with the wrong result. | Show a faulty result that now fails and a passing control. |
+| **C** Consolidate | Several tests exercise the same behavior. | Move each distinct check first. Map the old IDs to the surviving IDs. |
+| **D** Delete | An exact duplicate remains covered elsewhere or the behavior was retired. | Identify the surviving assertion and its failure proof, or link the change that removed the contract. |
+
+For example, a helper returning an empty string for an empty list and an HTTP
+handler returning that string can protect different boundaries. Keep both when
+breaking the handler alone would leave the helper test green.
+
+1. Run the affected suites on both revisions, including the destination of
+   moved cases. Compare the actual executed production lines and branch exits
+   by file. Investigate every loss, even if the total percentage improved.
+2. In a disposable checkout, introduce a targeted fault such as returning
+   `"[]"` for an empty list. Check the old and surviving tests fail on the
+   intended assertion, then pass with the correct behavior. Keep the case if
+   the evidence is inconclusive. A skipped test cannot prove equivalence.
+3. Run all non-live backend suites on both revisions. In addition to
+   `make test`, run `make test-blocking-io`, `make test-bundled-extensions`
+   and `make test-benchmark`. Account for every changed ID and skip, including
+   cases added upstream. Update affected `backend/.test_durations` keys and
+   preserve unrelated timings.
+4. In the PR, report test and support line changes, timing conditions and
+   remaining gaps. Have a reviewer verify the mapping before merging.
+
+For the focused comparison in step 1, set `--source` to the module or package
+under review. The example below covers message serialization in `deerflow.client`.
+Run it from `backend/` on both revisions with the same source and test paths.
+Keep both JSON reports outside the checkout.
+
+```bash
+report_dir=$(mktemp -d)
+PYTHONPATH=. uv run --with coverage python -m coverage run --branch \
+  --data-file="$report_dir/.coverage" \
+  --source=deerflow.client \
+  -m pytest -q tests/test_serialize_message_content.py
+uv run --with coverage python -m coverage json --data-file="$report_dir/.coverage" -o "$report_dir/coverage.json"
+```
+
+Compare `executed_lines` and `executed_branches` for each file in the reports.
+If the behavior crosses package boundaries, repeat the comparison on both
+revisions with a broader scope such as
+`--source=app,packages/harness/deerflow,packages/extension-api/deerflow_extension_api`.
+Run the full suites in step 3 without tracing so instrumentation does not
+affect timing assertions.
+
 ### PR Regression Checks
 
-Every pull request triggers the following CI workflows:
+Pull requests trigger the following CI workflows:
 
-- **Backend unit tests** — [.github/workflows/backend-unit-tests.yml](.github/workflows/backend-unit-tests.yml)
-- **Frontend unit tests** — [.github/workflows/frontend-unit-tests.yml](.github/workflows/frontend-unit-tests.yml)
+- **Backend unit tests** — [.github/workflows/backend-unit-tests.yml](.github/workflows/backend-unit-tests.yml) (skipped only when every changed file is one the backend suite never reads)
+- **Bundled extension tests** — [.github/workflows/bundled-extension-tests.yml](.github/workflows/bundled-extension-tests.yml) (triggered by example packages, `backend/packages/**`, `backend/app/gateway/**` and the marked test modules)
+- **Frontend unit tests** — [.github/workflows/frontend-unit-tests.yml](.github/workflows/frontend-unit-tests.yml) (run when `frontend/` or a file it reads changes)
 - **Frontend E2E tests** — [.github/workflows/e2e-tests.yml](.github/workflows/e2e-tests.yml) (triggered only when `frontend/` files change)
+
+Workflows that skip draft PRs use a separate concurrency group for drafts.
+Approval can release a draft run after the PR is ready for review. Keeping
+those runs separate prevents a skipped draft from cancelling the ready checks.
+New commits to a ready PR still cancel superseded runs.
+
+[scripts/ci_changed_scopes.py](scripts/ci_changed_scopes.py) holds the path rules
+for the unit test and lint workflows. Pushes to `main` and changes under
+`.github/` run every scope. When a test starts reading a file outside its own
+tree, add that path to the script. On every pull request, the
+`frontend-scope-reads` lint job flags literal references outside the frontend
+scope, including paths based on `import.meta.url`. The backend guard in
+`backend/tests/test_ci_changed_scopes.py` flags frontend paths that would skip
+the backend suite, including paths built from module-level Python constants.
+
+The browser E2E and full-stack replay jobs use the official Playwright image,
+which includes Chromium and its system libraries. When upgrading the locked
+Playwright version, update the image tags in both browser workflows to match.
+Each job launches Chromium before running tests; auth recovery tests run only
+after that browser readiness check succeeds.
+These containers use uv-managed Python instead of the host's Python tool cache,
+so the interpreter's OpenSSL libraries match its runtime. Backend dependency
+setup also verifies SSL and SQLite imports before launching fixture gateways.
+
+### Test and diagnostics notes
+
+Backend `make test` runs eight duration-balanced shards concurrently (matching CI) and reports
+failure if any shard fails. Use `make test TEST_JOBS=1` to run the shards sequentially.
+It excludes live external-API, blocking-I/O and bundled-extension coverage.
+
+To try assigning whole files before collection, run `make test TEST_SPLIT=files`
+from `backend/` or enable **Assign whole files before pytest collection** in a manual
+**Unit Tests** workflow run. Each worker uses the same read-only `.test_durations`
+baseline and estimates new files at the median measured file duration. Compare
+the slowest shard and the full set of outcomes on the same commit. Push and PR
+runs continue to balance individual cases.
+
+The [Maintain backend test durations](.github/workflows/backend-test-durations.yml)
+workflow checks `main` every Monday at 03:17 UTC. It measures the suite when
+more than 5% of collected cases lack a timing, when no commit has rewritten at
+least half of the baseline in 30 days, or when the slowest test step exceeds
+the fastest by more than 20% in each of the last three successful **Unit Tests**
+push runs on `main`. The comparison excludes setup and queue time.
+
+Scheduled refreshes upload the results as an artifact only. To measure on demand,
+run the workflow on upstream `main`. Manual runs also default to an artifact.
+Every job checks out the triggering commit. All three samples must pass and match
+the independent collection before the workflow computes per-test medians and
+estimates the new shard loads. Rerun failed jobs to replace missing samples.
+The estimates exclude collection and runner overhead.
+
+To publish, select **Open a draft refresh PR** on a manual run. This option
+skips measurement if a refresh PR is already open. If `main` advances during
+measurement, publication stops. Start a new run on `main` to measure the new commit.
+Only the publication job can write to the repository. It needs permission for
+GitHub Actions to create pull requests. The `backend-durations` artifact is
+available for seven days and includes `durations.json` and a `report.md` with
+the measured commit. If PR creation is disabled, use `durations.json` as
+`backend/.test_durations` in a PR against that revision.
+
+Run `cd backend && make test-blocking-io` for strict blocking-I/O checks.
+Maintainers can run the real `DeerFlowClient` suite with `cd backend && make test-live`.
+This command requires a valid root `config.yaml` and API credentials.
+It can incur API costs and create local sandboxes, artifacts, or files.
+Direct pytest runs additionally require `DEER_FLOW_RUN_LIVE_TESTS=1`.
+
+Bundled extension examples keep their behavior suites in `backend/tests/` under
+the `bundled_extension` pytest marker. The core shards exclude them so an
+optional example cannot fail an unrelated core PR, and a separate CI workflow
+runs them when an example, the public extension contract or the bundled tests
+change. Run `cd backend && make test-bundled-extensions` to exercise them
+locally. Tests that validate a host mechanism — loading, registration, the
+public extension API and authorization — stay in the core shards even when an
+example package is the payload. The host/extension compatibility checks (an
+extension requiring a newer API than the host provides, authorization of
+contributed routes) live in `backend/tests/test_extension_host_contracts.py` so
+a broken compatibility guarantee fails core CI.
+
+Regression coverage includes Docker sandbox mode detection and provisioner kubeconfig-path handling tests in `backend/tests/`.
+Backend blocking-IO diagnostics are available from the repository root with
+`make detect-blocking-io`: it statically scans backend business code for
+blocking IO that may run on the backend event loop, prints a concise summary,
+and writes complete JSON findings to `.deer-flow/blocking-io-findings.json`.
+The JSON includes compact review records with `priority`, `location`,
+`blocking_call`, `event_loop_exposure`, `reason`, and `code`.
+Gateway artifact serving now forces active web content types (`text/html` and XML documents such as `.xml`, `.xhtml`, and `.svg`) to download as attachments instead of inline rendering, reducing XSS risk for generated artifacts.
+
+Frontend route asset budgets can be checked with `cd frontend && pnpm
+perf:check`. The command measures `/login` from a normal production build, then
+performs a production static-demo build for the fixture-backed workspace routes.
+It measures the unique JavaScript and CSS referenced by representative routes
+and writes the detailed result to `.next/performance-results.json`.
 
 ## Code Style
 
@@ -388,7 +571,7 @@ Every pull request triggers the following CI workflows:
 ## Documentation
 
 - [Configuration Guide](backend/docs/CONFIGURATION.md) - Setup and configuration
-- [Architecture Overview](backend/CLAUDE.md) - Technical architecture
+- [Architecture Overview](docs/ARCHITECTURE.md) - Technical architecture
 - [MCP Setup Guide](backend/docs/MCP_SERVER.md) - Model Context Protocol configuration
 
 ## Troubleshooting Bundle

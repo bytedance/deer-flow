@@ -40,11 +40,13 @@ class _FakeRunManager:
         store,
         run_ownership_config=None,
         event_store=None,
+        recovery_terminal_publisher=None,
         on_orphans_recovered=None,
     ):
         self.store = store
         self.run_ownership_config = run_ownership_config
         self.event_store = event_store
+        self.recovery_terminal_publisher = recovery_terminal_publisher
         self.on_orphans_recovered = on_orphans_recovered
         self.reconcile_calls: list[dict] = []
         self.list_by_thread_calls: list[dict] = []
@@ -311,7 +313,7 @@ async def test_sqlite_runtime_reconciles_orphaned_runs_on_startup(monkeypatch):
     monkeypatch.setattr(checkpointer_module, "make_checkpointer", lambda _config: _fake_context(object()))
     monkeypatch.setattr(runtime_module, "make_store", lambda _config: _fake_context(object()))
     monkeypatch.setattr(thread_meta_module, "make_thread_store", lambda _sf, _store: thread_store)
-    monkeypatch.setattr(event_store_module, "make_run_event_store", lambda _config: object())
+    monkeypatch.setattr(event_store_module, "make_run_event_store", lambda _config, **_kwargs: object())
     monkeypatch.setattr(gateway_deps, "RunManager", _FakeRunManager)
 
     async with gateway_deps.langgraph_runtime(app, config):
@@ -322,6 +324,7 @@ async def test_sqlite_runtime_reconciles_orphaned_runs_on_startup(monkeypatch):
     assert _FakeRunManager.instances[0].reconcile_calls
     assert _FakeRunManager.instances[0].reconcile_calls[0]["error"]
     assert _FakeRunManager.instances[0].reconcile_calls[0]["stop_reason"] == runtime_module.ORPHAN_RECOVERY_STOP_REASON
+    assert _FakeRunManager.instances[0].recovery_terminal_publisher is app.state.recovery_terminal_publisher
     assert _FakeRunManager.instances[0].list_by_thread_calls == [{"thread_id": "thread-1", "user_id": None, "limit": 1}]
     assert thread_store.status_updates == [("thread-1", "error", None)]
     assert stream_bridge.publish_end_calls == ["run-1"]
@@ -346,6 +349,8 @@ async def test_sql_runtime_shares_run_repository_with_scheduler(monkeypatch):
     # This test asserts repository identity, not SQL startup/recovery. Its
     # session factory is intentionally an opaque sentinel, not a usable DB.
     monkeypatch.setattr("deerflow.extensions.host_capabilities.HostCapabilities.start", noop)
+    monkeypatch.setattr("deerflow.persistence.run.producer.validate_producer_fencing", noop)
+    monkeypatch.setattr("deerflow.persistence.thread_meta.directory_upgrade.upgrade_user_thread_directories", noop)
     monkeypatch.setattr(engine_module, "init_engine_from_config", noop)
     monkeypatch.setattr(engine_module, "get_session_factory", lambda: session_factory)
     monkeypatch.setattr(engine_module, "close_engine", noop)
@@ -353,12 +358,15 @@ async def test_sql_runtime_shares_run_repository_with_scheduler(monkeypatch):
     monkeypatch.setattr(checkpointer_module, "make_checkpointer", lambda _config: _fake_context(object()))
     monkeypatch.setattr(runtime_module, "make_store", lambda _config: _fake_context(object()))
     monkeypatch.setattr(thread_meta_module, "make_thread_store", lambda _sf, _store: _FakeThreadStore())
-    monkeypatch.setattr(event_store_module, "make_run_event_store", lambda _config: object())
+    monkeypatch.setattr(event_store_module, "make_run_event_store", lambda _config, **_kwargs: object())
     monkeypatch.setattr(gateway_deps, "RunManager", _FakeRunManager)
 
     async with gateway_deps.langgraph_runtime(app, config):
         assert app.state.scheduled_task_repo._run_repository is app.state.run_store
         assert app.state.scheduled_task_run_repo._run_repository is app.state.run_store
+        assert app.state.scheduled_task_repo._recovery_terminal_publisher is app.state.recovery_terminal_publisher
+        assert app.state.scheduled_task_run_repo._recovery_terminal_publisher is app.state.recovery_terminal_publisher
+        assert _FakeRunManager.instances[-1].recovery_terminal_publisher is app.state.recovery_terminal_publisher
 
 
 @pytest.mark.anyio
@@ -389,7 +397,7 @@ async def test_sqlite_runtime_does_not_mark_thread_error_when_newer_run_is_succe
     monkeypatch.setattr(checkpointer_module, "make_checkpointer", lambda _config: _fake_context(object()))
     monkeypatch.setattr(runtime_module, "make_store", lambda _config: _fake_context(object()))
     monkeypatch.setattr(thread_meta_module, "make_thread_store", lambda _sf, _store: thread_store)
-    monkeypatch.setattr(event_store_module, "make_run_event_store", lambda _config: object())
+    monkeypatch.setattr(event_store_module, "make_run_event_store", lambda _config, **_kwargs: object())
     monkeypatch.setattr(gateway_deps, "RunManager", _FakeRunManager)
 
     async with gateway_deps.langgraph_runtime(app, config):
@@ -401,3 +409,110 @@ async def test_sqlite_runtime_does_not_mark_thread_error_when_newer_run_is_succe
     assert thread_store.status_updates == []
     assert stream_bridge.publish_end_calls == ["old-running"]
     assert stream_bridge.cleanup_calls == [("old-running", 60.0)]
+
+
+@pytest.mark.anyio
+async def test_recovered_stream_end_retry_does_not_recreate_stream_cleaned_during_delay():
+    stream_bridge = _RetryingRecoveredStreamBridge()
+
+    cleanups = await gateway_deps._publish_recovered_run_stream_end(
+        stream_bridge,
+        [SimpleNamespace(run_id="run-1", thread_id="thread-1")],
+        cleanup_delay=0,
+    )
+    # Model another owner/retention cleanup winning before the delayed retry.
+    stream_bridge._existing_streams.clear()
+    await asyncio.gather(*(task for _run_id, task in cleanups))
+
+    assert stream_bridge.publish_attempts == 1
+    assert stream_bridge.publish_end_calls == []
+    assert stream_bridge.cleanup_calls == []
+    assert stream_bridge.expired_producer_cleanup_calls == ["run-1"]
+
+
+def _patch_startup_to_event_store(monkeypatch):
+    """Stub everything langgraph_runtime builds before the run-event store."""
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    _FakeRunManager.instances.clear()
+    _FakeRunManager.recovered_runs = []
+    monkeypatch.setattr(engine_module, "init_engine_from_config", noop)
+    monkeypatch.setattr(engine_module, "get_session_factory", lambda: None)
+    monkeypatch.setattr(engine_module, "close_engine", noop)
+    monkeypatch.setattr(runtime_module, "make_stream_bridge", lambda _config: _fake_context(_FakeStreamBridge()))
+    monkeypatch.setattr(checkpointer_module, "make_checkpointer", lambda _config: _fake_context(object()))
+    monkeypatch.setattr(runtime_module, "make_store", lambda _config: _fake_context(object()))
+    monkeypatch.setattr(thread_meta_module, "make_thread_store", lambda _sf, _store: _FakeThreadStore())
+    monkeypatch.setattr(gateway_deps, "RunManager", _FakeRunManager)
+
+
+def _startup_config(backend: str):
+    from deerflow.config.run_events_config import RunEventsConfig
+
+    return SimpleNamespace(
+        database=SimpleNamespace(backend="memory", checkpoint_channel_mode="full", checkpoint_delta=SimpleNamespace(snapshot_frequency=10)),
+        run_events=RunEventsConfig(backend=backend),
+        stream_bridge=SimpleNamespace(recovered_stream_cleanup_delay_seconds=60.0),
+    )
+
+
+@pytest.mark.anyio
+async def test_startup_fails_for_unknown_backend(monkeypatch):
+    from deerflow.extensions import EMPTY_EXTENSIONS
+
+    _patch_startup_to_event_store(monkeypatch)
+    app = FastAPI()
+    app.state.extensions = EMPTY_EXTENSIONS
+    app.state.extension_diagnostics = []
+
+    with pytest.raises(RuntimeError, match="run_events.backend 'custom'") as exc_info:
+        async with gateway_deps.langgraph_runtime(app, _startup_config("custom")):
+            pytest.fail("startup must not serve with an unresolved run-event backend")
+    assert "memory" in str(exc_info.value)
+    assert not hasattr(app.state, "run_event_store")
+    assert _FakeRunManager.instances == []
+
+
+@pytest.mark.anyio
+async def test_startup_names_the_extension_whose_store_factory_raised(monkeypatch):
+    from deerflow.extensions.registry import ExtensionRegistry
+
+    def factory(_config):
+        raise ConnectionError("node unreachable")
+
+    _patch_startup_to_event_store(monkeypatch)
+    registry = ExtensionRegistry()
+    with registry.attributed_to("custom_ext:install"):
+        registry.run_event_store("custom", factory)
+    app = FastAPI()
+    app.state.extensions = registry.build()
+    app.state.extension_diagnostics = []
+
+    with pytest.raises(RuntimeError, match="Gateway startup stopped: .*custom_ext:install failed: node unreachable"):
+        async with gateway_deps.langgraph_runtime(app, _startup_config("custom")):
+            pytest.fail("startup must not serve when the store factory failed")
+    assert not hasattr(app.state, "run_event_store")
+
+
+@pytest.mark.anyio
+async def test_startup_fails_when_optional_provider_plugin_failed(monkeypatch):
+    from deerflow.extensions import load_extensions
+    from deerflow.extensions.loader import ExtensionSpec
+
+    _patch_startup_to_event_store(monkeypatch)
+    # An optional (required: false) plugin that fails to load is skipped with a
+    # diagnostic; the backend it would have provided must not fall back.
+    loaded, diagnostics = load_extensions([ExtensionSpec(use="missing_custom_provider_pkg:install")])
+    app = FastAPI()
+    app.state.extensions = loaded
+    app.state.extension_diagnostics = diagnostics
+
+    with pytest.raises(RuntimeError) as exc_info:
+        async with gateway_deps.langgraph_runtime(app, _startup_config("custom")):
+            pytest.fail("startup must not serve with an unresolved run-event backend")
+    message = str(exc_info.value)
+    assert "'custom'" in message
+    assert "missing_custom_provider_pkg:install" in message
+    assert not hasattr(app.state, "run_event_store")

@@ -109,18 +109,37 @@ def get_changed_paths(before: WorkspaceSnapshot, after: WorkspaceSnapshot) -> se
     return changed
 
 
+#: Virtual prefix of the outputs workspace root. Shared with ``recorder.py`` so
+#: the delivery filter below cannot silently drift from the scanner's paths.
+OUTPUTS_VIRTUAL_PREFIX = "/mnt/user-data/outputs"
+
+
+def _is_hidden_output_path(path: str) -> bool:
+    """Whether any segment below the outputs root starts with a dot.
+
+    Scheduled tasks and agents keep working state under outputs (a cursor or
+    state JSON, a ``.work/`` scratch tree). Those files are not deliverables, so
+    they must not make an otherwise finished run fail delivery verification.
+    """
+    prefix = f"{OUTPUTS_VIRTUAL_PREFIX}/"
+    if not path.startswith(prefix):
+        return False
+    return any(segment.startswith(".") for segment in path[len(prefix) :].split("/") if segment)
+
+
 def get_changed_output_paths(before: WorkspaceSnapshot, after: WorkspaceSnapshot) -> list[str]:
     """Return regular output changes established by the bounded snapshots.
 
     Paths absent from a truncated before snapshot are omitted, including
     genuinely new files; modifications observed in both snapshots are retained.
-    The worker's delivery check relies on this list and is skipped when it is
-    empty, so an empty result does not prove that the run produced no outputs.
+    Hidden paths are working state, not deliverables. The worker's delivery
+    check relies on this list and is skipped when it is empty, so an empty
+    result does not prove that the run produced no outputs.
     """
     paths: list[str] = []
     for path in sorted(get_changed_paths(before, after)):
         snapshot = after.files.get(path)
-        if snapshot is not None and snapshot.root == "outputs" and not snapshot.symlink:
+        if snapshot is not None and snapshot.root == "outputs" and not snapshot.symlink and not _is_hidden_output_path(path):
             paths.append(path)
     return paths
 
@@ -146,6 +165,18 @@ def _status(
 
 
 def _same_file(before_file: FileSnapshot, after_file: FileSnapshot) -> bool:
+    # Symlink snapshots never populate sha256, and a retargeted link (or a
+    # regular-file/symlink swap) can keep the same size and mtime, so link
+    # status and target must be compared before the size/mtime fallback
+    # (#8550). A symlink's content is its target: same target = unchanged.
+    # When neither side has a recorded target, compare metadata so a recreated
+    # link with different size or mtime is still detected.
+    if before_file.symlink or after_file.symlink:
+        if before_file.symlink != after_file.symlink:
+            return False
+        if before_file.symlink_target is not None or after_file.symlink_target is not None:
+            return before_file.symlink_target == after_file.symlink_target
+        return before_file.size == after_file.size and before_file.mtime_ns == after_file.mtime_ns
     if before_file.sha256 is not None and after_file.sha256 is not None:
         return before_file.sha256 == after_file.sha256
     return before_file.size == after_file.size and before_file.mtime_ns == after_file.mtime_ns

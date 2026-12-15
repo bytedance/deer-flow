@@ -3,9 +3,11 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+import deerflow.runtime.events.terminal as terminal_module
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
 from deerflow.persistence.run import RunRepository
+from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.scheduled_task_runs import (
     ActiveScheduledRunConflict,
     ScheduledTaskAdmissionRejected,
@@ -15,6 +17,8 @@ from deerflow.persistence.scheduled_task_runs.finalization import AGENT_STOP_LAS
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
 from deerflow.persistence.scheduled_tasks import ActiveScheduledTaskMutationConflict, ScheduledTaskRepository
 from deerflow.persistence.scheduled_tasks.model import ScheduledTaskRow
+from deerflow.runtime.events.store.db import DbRunEventStore
+from deerflow.runtime.events.terminal import RecoveryTerminalPublisher
 
 
 @pytest.mark.asyncio
@@ -566,6 +570,9 @@ async def test_lease_aware_recovery_uses_parent_last_run_when_row_link_is_missin
             status="running",
             owner_worker_id="worker-a",
             lease_expires_at=(now + timedelta(seconds=60)).isoformat(),
+            # A parent hint is usable only when its metadata names this
+            # occurrence; the row's own run_id link is what went missing.
+            metadata={"scheduled_task_run_id": "task-run-missing-link"},
         )
 
         assert await task_run_repo.reconcile_active_runs(error="restart", now=now) == 0
@@ -1284,10 +1291,25 @@ async def test_active_run_status_for_reports_running_recurring_tasks_in_one_quer
 
     sf, tasks, _runs = await _sql_repos(tmp_path)
     try:
-        for task_id in ("task-running", "task-queued", "task-idle"):
+        for task_id in ("task-running", "task-queued", "task-idle", "new", "interrupted", "failed-before-launch", "goal-unchecked", "goal-unmet"):
             await create_task(tasks, task_id)
+        await create_task(tasks, "foreign", user_id="another")
+        # The newest sequence wins even if the earlier row has a later timestamp.
+        earlier = occurrence("early", "task-idle", seq=1, status="unmet", error="evaluator_failed")
+        earlier.created_at += timedelta(days=1)
         async with sf() as session:
-            session.add_all([occurrence("r", "task-running", seq=1, status="running"), occurrence("q", "task-queued", seq=1, status="queued", accounted=False), occurrence("i", "task-idle", seq=1)])
+            session.add_all(
+                [
+                    occurrence("r", "task-running", seq=1, status="running"),
+                    occurrence("q", "task-queued", seq=1, status="queued", accounted=False),
+                    earlier,
+                    occurrence("i", "task-idle", seq=2),
+                    occurrence("stop", "interrupted", seq=1, status="interrupted"),
+                    occurrence("rejected", "failed-before-launch", seq=1, status="failed", accounted=False),
+                    occurrence("unchecked", "goal-unchecked", seq=1, status="unmet", error="evaluator_failed"),
+                    occurrence("unmet", "goal-unmet", seq=1, status="unmet", error="no_progress_detected"),
+                ]
+            )
             await session.commit()
         # A recurring task's own status stays "enabled" while its occurrence runs.
         assert (await tasks.get("task-running", user_id="user-1"))["status"] == "enabled"
@@ -1297,10 +1319,35 @@ async def test_active_run_status_for_reports_running_recurring_tasks_in_one_quer
         event.listen(sync_engine, "before_cursor_execute", listener)
         try:
             result = await tasks.active_run_status_for(["task-running", "task-queued", "task-idle"])
+            assert result == {"task-running": "running", "task-queued": "queued"}
+            assert len([statement for statement in statements if "scheduled_task_runs" in statement]) == 1
+            statements.clear()
+            listed = await tasks.list_by_user("user-1")
         finally:
             event.remove(sync_engine, "before_cursor_execute", listener)
-        assert result == {"task-running": "running", "task-queued": "queued"}
-        assert len([statement for statement in statements if "scheduled_task_runs" in statement]) == 1
+        # The list includes the latest occurrence, even when launch failed.
+        by_id = {row["id"]: row for row in listed}
+        assert {task_id: row["latest_occurrence_status"] for task_id, row in by_id.items()} == {
+            "task-running": "running",
+            "task-queued": "queued",
+            "task-idle": "success",
+            "new": None,
+            "interrupted": "interrupted",
+            "failed-before-launch": "failed",
+            "goal-unchecked": "unmet",
+            "goal-unmet": "unmet",
+        }
+        assert [row["id"] for row in listed if row["latest_occurrence_goal_check_failed"]] == ["goal-unchecked"]
+        assert len(statements) == 1
+        assert by_id["task-idle"]["latest_occurrence_created_at"] == "2026-10-01T01:02:00+00:00"
+        assert by_id["new"]["latest_occurrence_created_at"] is None
+        assert by_id["failed-before-launch"]["latest_occurrence_created_at"] == "2026-10-01T01:01:00+00:00"
+
+        await tasks.update("task-idle", user_id="user-1", updates={"title": "Renamed task"})
+        renamed = next(row for row in await tasks.list_by_user("user-1") if row["id"] == "task-idle")
+        assert renamed["title"] == "Renamed task"
+        assert renamed["latest_occurrence_status"] == "success"
+        assert renamed["latest_occurrence_created_at"] == by_id["task-idle"]["latest_occurrence_created_at"]
     finally:
         await close_engine()
 
@@ -1439,5 +1486,390 @@ async def test_pausing_a_finished_task_reports_finished(tmp_path, terminal):
         before = await tasks.update("task-1", user_id="user-1", updates={"status": terminal})
         assert await tasks.pause_with_queue_cancellation("task-1", user_id="user-1", error="pause", now=datetime.now(UTC)) == "finished"
         assert await tasks.get("task-1", user_id="user-1") == before
+    finally:
+        await close_engine()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovery_path", ["once", "active"])
+async def test_scheduler_recovery_claim_backfills_error_terminal(tmp_path, recovery_path):
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    try:
+        sf = get_session_factory()
+        assert sf is not None
+        event_store = DbRunEventStore(sf)
+        run_repo = RunRepository(sf)
+        publisher = RecoveryTerminalPublisher(event_store, run_repo)
+        task_repo = ScheduledTaskRepository(sf, run_repository=run_repo, recovery_terminal_publisher=publisher)
+        task_run_repo = ScheduledTaskRunRepository(sf, run_repository=run_repo, recovery_terminal_publisher=publisher)
+        now = datetime.now(UTC)
+        run_id, thread_id = f"run-{recovery_path}", f"thread-{recovery_path}"
+
+        if recovery_path == "once":
+            await task_repo.create(
+                task_id="task-once-terminal",
+                user_id="user-1",
+                thread_id=None,
+                context_mode="fresh_thread_per_run",
+                assistant_id="lead_agent",
+                title="once terminal",
+                prompt="p",
+                schedule_type="once",
+                schedule_spec={"run_at": now.isoformat()},
+                timezone="UTC",
+                next_run_at=None,
+            )
+            await task_repo.update("task-once-terminal", user_id="user-1", updates={"status": "running", "last_run_id": run_id})
+            await run_repo.put(
+                run_id,
+                thread_id=thread_id,
+                user_id="user-1",
+                status="running",
+                owner_worker_id="dead-owner",
+                lease_expires_at=(now - timedelta(seconds=60)).isoformat(),
+            )
+            reconciled = await task_repo.reconcile_stuck_once_tasks(error="restart", now=now)
+        else:
+            await task_repo.create(
+                task_id="task-active-terminal",
+                user_id="user-1",
+                thread_id=None,
+                context_mode="fresh_thread_per_run",
+                assistant_id="lead_agent",
+                title="active terminal",
+                prompt="p",
+                schedule_type="cron",
+                schedule_spec={"cron": "* * * * *"},
+                timezone="UTC",
+                next_run_at=None,
+            )
+            await task_run_repo.create(
+                run_record_id="task-run-active-terminal",
+                task_id="task-active-terminal",
+                thread_id=thread_id,
+                scheduled_for=now,
+                trigger="scheduled",
+                status="running",
+            )
+            await task_run_repo.update_status("task-run-active-terminal", status="running", run_id=run_id)
+            await run_repo.put(
+                run_id,
+                thread_id=thread_id,
+                user_id="user-1",
+                status="running",
+                metadata={"scheduled_task_id": "task-active-terminal", "scheduled_task_run_id": "task-run-active-terminal"},
+                owner_worker_id="dead-owner",
+                lease_expires_at=(now - timedelta(seconds=60)).isoformat(),
+            )
+            reconciled = await task_run_repo.reconcile_active_runs(error="restart", now=now)
+
+        assert reconciled == 1
+        row = await run_repo.get(run_id, user_id="user-1")
+        assert row is not None
+        assert row["status"] == "error"
+        assert row["evidence_seal_state"] == "partial"
+        delivery = await event_store.list_events(thread_id, run_id, event_types=["run.delivery"], user_id=None)
+        terminal = await event_store.list_events(thread_id, run_id, event_types=["run.terminal"], user_id=None)
+        assert len(delivery) == 1
+        assert len(terminal) == 1
+        assert delivery[0]["seq"] < terminal[0]["seq"]
+        assert terminal[0]["content"] == {"status": "error"}
+        assert terminal[0]["metadata"]["protocol_version"] == 1
+        assert terminal[0]["metadata"]["recovered"] is True
+    finally:
+        await close_engine()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publisher_failure", [False, True])
+async def test_scheduler_outer_transaction_failure_still_publishes_committed_claim(tmp_path, monkeypatch, publisher_failure, caplog):
+    import logging
+
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    try:
+        sf = get_session_factory()
+        assert sf is not None
+        event_store = DbRunEventStore(sf)
+        run_repo = RunRepository(sf)
+        publisher = RecoveryTerminalPublisher(event_store, run_repo)
+        task_repo = ScheduledTaskRepository(sf, run_repository=run_repo, recovery_terminal_publisher=publisher)
+        now = datetime.now(UTC)
+        run_id, thread_id = "run-outer-rollback", "thread-outer-rollback"
+        await task_repo.create(
+            task_id="task-outer-rollback",
+            user_id="user-1",
+            thread_id=None,
+            context_mode="fresh_thread_per_run",
+            assistant_id="lead_agent",
+            title="outer rollback",
+            prompt="p",
+            schedule_type="once",
+            schedule_spec={"run_at": now.isoformat()},
+            timezone="UTC",
+            next_run_at=None,
+        )
+        await task_repo.update("task-outer-rollback", user_id="user-1", updates={"status": "running", "last_run_id": run_id})
+        task = await task_repo.get("task-outer-rollback", user_id="user-1")
+        assert task is not None and task["status"] == "running"
+        await run_repo.put(
+            run_id,
+            thread_id=thread_id,
+            user_id="user-1",
+            status="running",
+            owner_worker_id="dead-owner",
+            lease_expires_at=(now - timedelta(seconds=60)).isoformat(),
+        )
+
+        def fail_after_claim(*args, **kwargs):
+            raise RuntimeError("scheduler outer transaction failed")
+
+        if publisher_failure:
+
+            async def fail_confirmation(*args, **kwargs):
+                raise RuntimeError("unexpected confirmation failure")
+
+            monkeypatch.setattr(terminal_module, "confirm_terminal_event", fail_confirmation)
+        monkeypatch.setattr(ScheduledTaskRepository, "_finalise_once_task_from_run", fail_after_claim)
+        with caplog.at_level(logging.ERROR):
+            cancelled = await asyncio.wait_for(task_repo.reconcile_stuck_once_tasks(error="restart", now=now), timeout=5)
+
+        # One occurrence's failure is contained: the pass returns, the parent
+        # stays running, and the takeover that already committed is published.
+        assert cancelled == 0
+        assert "Failed to reconcile stuck once task task-outer-rollback" in caplog.text
+
+        row = await run_repo.get(run_id, user_id="user-1")
+        assert row is not None
+        assert row["status"] == "error"
+        task = await task_repo.get("task-outer-rollback", user_id="user-1")
+        assert task is not None and task["status"] == "running"
+        terminal = await event_store.list_events(thread_id, run_id, event_types=["run.terminal"], user_id=None)
+        if publisher_failure:
+            assert terminal == []
+        else:
+            assert len(terminal) == 1
+            assert terminal[0]["metadata"]["recovered"] is True
+    finally:
+        await close_engine()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_recovery_event_failure_preserves_committed_state(tmp_path, monkeypatch):
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    try:
+        sf = get_session_factory()
+        assert sf is not None
+        event_store = DbRunEventStore(sf)
+        run_repo = RunRepository(sf)
+        publisher = RecoveryTerminalPublisher(event_store, run_repo)
+        task_repo = ScheduledTaskRepository(sf, run_repository=run_repo, recovery_terminal_publisher=publisher)
+        now = datetime.now(UTC)
+        run_id, thread_id = "run-event-failure", "thread-event-failure"
+        await task_repo.create(
+            task_id="task-event-failure",
+            user_id="user-1",
+            thread_id=None,
+            context_mode="fresh_thread_per_run",
+            assistant_id="lead_agent",
+            title="event failure",
+            prompt="p",
+            schedule_type="once",
+            schedule_spec={"run_at": now.isoformat()},
+            timezone="UTC",
+            next_run_at=None,
+        )
+        await task_repo.update("task-event-failure", user_id="user-1", updates={"status": "running", "last_run_id": run_id})
+        task = await task_repo.get("task-event-failure", user_id="user-1")
+        assert task is not None and task["status"] == "running"
+        await run_repo.put(
+            run_id,
+            thread_id=thread_id,
+            user_id="user-1",
+            status="running",
+            owner_worker_id="dead-owner",
+            lease_expires_at=(now - timedelta(seconds=60)).isoformat(),
+        )
+        original = event_store.put_if_absent
+        attempts = []
+
+        async def fail_terminal(**kwargs):
+            if kwargs["event_type"] == "run.terminal":
+                attempts.append(kwargs)
+                raise OSError("terminal event unavailable")
+            return await original(**kwargs)
+
+        monkeypatch.setattr(event_store, "put_if_absent", fail_terminal)
+
+        assert await task_repo.reconcile_stuck_once_tasks(error="restart", now=now) == 1
+
+        assert len(attempts) == 2
+        row = await run_repo.get(run_id, user_id="user-1")
+        assert row is not None and row["status"] == "error"
+        task = await task_repo.get("task-event-failure", user_id="user-1")
+        assert task is not None and task["status"] == "cancelled"
+        assert await event_store.list_events(thread_id, run_id, event_types=["run.terminal"], user_id=None) == []
+    finally:
+        await close_engine()
+
+
+@pytest.mark.asyncio
+async def test_cancel_stuck_once_tasks_isolates_a_damaged_task(tmp_path, caplog, monkeypatch):
+    import logging
+
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    try:
+        sf = get_session_factory()
+        assert sf is not None
+        repo = ScheduledTaskRepository(sf)
+        for task_id in ("task-aaa-poisoned", "task-zzz-healthy"):
+            await repo.create(
+                task_id=task_id,
+                user_id="user-1",
+                thread_id=None,
+                context_mode="fresh_thread_per_run",
+                assistant_id="lead_agent",
+                title=task_id,
+                prompt="p",
+                schedule_type="once",
+                schedule_spec={"run_at": "2026-12-01T01:00:00+00:00"},
+                timezone="UTC",
+                next_run_at=None,
+            )
+            await repo.update(task_id, user_id="user-1", updates={"status": "running"})
+
+        original = repo._finalise_once_task_from_run
+
+        def poisoned(task_row, run_row, *, error, now):
+            if task_row.id == "task-aaa-poisoned":
+                raise RuntimeError("poisoned once finalisation")
+            return original(task_row, run_row, error=error, now=now)
+
+        monkeypatch.setattr(repo, "_finalise_once_task_from_run", poisoned)
+
+        with caplog.at_level(logging.ERROR):
+            cancelled = await repo.cancel_stuck_once_tasks(error="restart")
+
+        assert cancelled == 1
+        by_id = {task["id"]: task for task in await repo.list_by_user("user-1")}
+        assert by_id["task-zzz-healthy"]["status"] == "cancelled"
+        assert by_id["task-aaa-poisoned"]["status"] == "running"
+        assert "Failed to reconcile stuck once task task-aaa-poisoned at startup" in caplog.text
+    finally:
+        await close_engine()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_stuck_once_tasks_isolates_a_damaged_occurrence(tmp_path):
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    try:
+        sf = get_session_factory()
+        assert sf is not None
+        task_repo = ScheduledTaskRepository(sf)
+        run_repo = ScheduledTaskRunRepository(sf)
+        now = datetime.now(UTC)
+        for task_id in ("task-aaa-poisoned", "task-zzz-healthy"):
+            await task_repo.create(
+                task_id=task_id,
+                user_id="user-1",
+                thread_id=None,
+                context_mode="fresh_thread_per_run",
+                assistant_id="lead_agent",
+                title=task_id,
+                prompt="p",
+                schedule_type="once",
+                schedule_spec={"run_at": "2026-12-01T01:00:00+00:00"},
+                timezone="UTC",
+                next_run_at=None,
+            )
+            await task_repo.update(task_id, user_id="user-1", updates={"status": "running"})
+            await run_repo.create(
+                run_record_id=f"occurrence-{task_id}",
+                task_id=task_id,
+                thread_id=f"thread-{task_id}",
+                scheduled_for=now,
+                trigger="manual",
+                status="running",
+            )
+            await run_repo.update_status(f"occurrence-{task_id}", status="running", run_id=f"run-{task_id}")
+        async with sf() as session:
+            session.add(
+                RunRow(
+                    run_id="run-task-aaa-poisoned",
+                    thread_id="thread-task-aaa-poisoned",
+                    user_id="user-1",
+                    status="running",
+                    metadata_json=[{"scheduled_task_run_id": "occurrence-task-aaa-poisoned"}],
+                )
+            )
+            session.add(
+                RunRow(
+                    run_id="run-task-zzz-healthy",
+                    thread_id="thread-task-zzz-healthy",
+                    user_id="user-1",
+                    status="success",
+                    metadata_json={"scheduled_task_id": "task-zzz-healthy", "scheduled_task_run_id": "occurrence-task-zzz-healthy"},
+                )
+            )
+            await session.commit()
+        await run_repo.update_status("occurrence-task-zzz-healthy", status="success", run_id="run-task-zzz-healthy")
+
+        cancelled = await task_repo.reconcile_stuck_once_tasks(error="restart", now=now, lease_grace_seconds=10)
+
+        assert cancelled == 1
+        healthy = await task_repo.get("task-zzz-healthy", user_id="user-1")
+        poisoned = await task_repo.get("task-aaa-poisoned", user_id="user-1")
+        assert healthy is not None and healthy["status"] == "completed"
+        assert poisoned is not None and poisoned["status"] == "running"
+    finally:
+        await close_engine()
+
+
+@pytest.mark.asyncio
+async def test_cancel_stuck_once_tasks_retries_a_task_whose_startup_repair_failed(tmp_path, caplog, monkeypatch):
+    import logging
+
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    try:
+        sf = get_session_factory()
+        assert sf is not None
+        repo = ScheduledTaskRepository(sf)
+        for task_id in ("task-aaa-poisoned", "task-zzz-healthy"):
+            await repo.create(
+                task_id=task_id,
+                user_id="user-1",
+                thread_id=None,
+                context_mode="fresh_thread_per_run",
+                assistant_id="lead_agent",
+                title=task_id,
+                prompt="p",
+                schedule_type="once",
+                schedule_spec={"run_at": "2026-12-01T01:00:00+00:00"},
+                timezone="UTC",
+                next_run_at=None,
+            )
+            await repo.update(task_id, user_id="user-1", updates={"status": "running"})
+
+        original = repo._finalise_once_task_from_run
+
+        def poisoned(task_row, run_row, *, error, now):
+            if task_row.id == "task-aaa-poisoned":
+                raise RuntimeError("poisoned once finalisation")
+            return original(task_row, run_row, error=error, now=now)
+
+        monkeypatch.setattr(repo, "_finalise_once_task_from_run", poisoned)
+        with caplog.at_level(logging.ERROR):
+            assert await repo.cancel_stuck_once_tasks(error="restart") == 1
+        by_id = {task["id"]: task for task in await repo.list_by_user("user-1")}
+        assert by_id["task-zzz-healthy"]["status"] == "cancelled"
+        assert by_id["task-aaa-poisoned"]["status"] == "running"
+
+        monkeypatch.setattr(repo, "_finalise_once_task_from_run", original)
+        retried = await repo.retry_pending_startup_once_tasks(error="restart", now=datetime.now(UTC))
+
+        assert retried == 1
+        by_id = {task["id"]: task for task in await repo.list_by_user("user-1")}
+        assert by_id["task-aaa-poisoned"]["status"] == "cancelled"
+        # A repaired task is no longer retried.
+        assert await repo.retry_pending_startup_once_tasks(error="restart", now=datetime.now(UTC)) == 0
     finally:
         await close_engine()

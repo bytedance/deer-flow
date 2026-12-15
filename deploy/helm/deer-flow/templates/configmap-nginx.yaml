@@ -59,12 +59,6 @@ data:
             server frontend:3000;
             keepalive 32;
         }
-        {{- if .Values.provisioner.enabled }}
-        upstream provisioner_upstream {
-            server provisioner:8002;
-            keepalive 16;
-        }
-        {{- end }}
 
         server {
             listen 2026 default_server;
@@ -183,8 +177,23 @@ data:
                 proxy_set_header X-Real-IP $remote_addr;
                 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
                 proxy_set_header X-Forwarded-Proto $forwarded_proto;
-                client_max_body_size 100M;
+                # Gateway counts file bytes only; leave room for multipart framing.
+                # If uploads.* is raised, raise this ceiling in all maintained nginx configs.
+                client_max_body_size 101M;
                 proxy_request_buffering off;
+            }
+
+            # Allow multipart framing beyond the 100 MiB of queued attachments.
+            location ~ ^/api/threads/[^/]+/runs/[^/]+/inputs$ {
+                proxy_pass http://gateway_upstream;
+                proxy_http_version 1.1;
+                proxy_set_header Host $http_host;
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto $forwarded_proto;
+                client_max_body_size 101M;
+                proxy_request_buffering off;
+                proxy_read_timeout 600s;
             }
 
             # Project documents — multipart upload plus the promote/attach/content/
@@ -199,7 +208,9 @@ data:
                 proxy_set_header X-Real-IP $remote_addr;
                 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
                 proxy_set_header X-Forwarded-Proto $forwarded_proto;
-                client_max_body_size 100M;
+                # Gateway counts file bytes only; leave room for multipart framing.
+                # If uploads.* is raised, raise this ceiling in all maintained nginx configs.
+                client_max_body_size 101M;
                 proxy_request_buffering off;
                 proxy_read_timeout 600s;
             }
@@ -208,6 +219,24 @@ data:
             # generic /api/threads regex so the handshake reaches Gateway with
             # the upgrade headers intact.
             location ~ ^/api/threads/[^/]+/browser/stream {
+                proxy_pass http://gateway_upstream;
+                proxy_http_version 1.1;
+                proxy_set_header Host $http_host;
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto $forwarded_proto;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection 'upgrade';
+                proxy_cache_bypass $http_upgrade;
+
+                # Allow quiet streams; connection and send timeouts use nginx defaults.
+                proxy_read_timeout 600s;
+            }
+
+            # Computer Use stream is a WebSocket upgrade. Match it before the
+            # generic /api/threads regex so the handshake reaches Gateway with
+            # the upgrade headers intact.
+            location ~ ^/api/threads/[^/]+/computer/stream {
                 proxy_pass http://gateway_upstream;
                 proxy_http_version 1.1;
                 proxy_set_header Host $http_host;
@@ -271,19 +300,18 @@ data:
                 proxy_set_header X-Forwarded-Proto $forwarded_proto;
             }
 
-            # Provisioner (sandbox management). Omitted when the provisioner is
-            # disabled; /api/sandboxes then falls through to the catch-all /api/
-            # below and the gateway answers (404 / "sandbox not configured").
-            {{- if .Values.provisioner.enabled }}
-            location /api/sandboxes {
-                proxy_pass http://provisioner_upstream;
+            # Audio recordings must reach the Gateway's bounded streaming reader.
+            location = /api/voice-input/transcribe {
+                proxy_pass http://gateway_upstream;
                 proxy_http_version 1.1;
                 proxy_set_header Host $http_host;
                 proxy_set_header X-Real-IP $remote_addr;
                 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
                 proxy_set_header X-Forwarded-Proto $forwarded_proto;
+                client_max_body_size 25M;
+                proxy_request_buffering off;
+                proxy_read_timeout 150s;
             }
-            {{- end }}
 
             # Catch-all for other /api/ routes (e.g. /api/v1/auth/*).
             location /api/ {

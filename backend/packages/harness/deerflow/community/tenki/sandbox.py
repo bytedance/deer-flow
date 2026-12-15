@@ -31,11 +31,12 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.sandbox.download import DEFAULT_DOWNLOAD_LIMIT as _MAX_DOWNLOAD_SIZE
 from deerflow.sandbox.download import download_limit, read_download_stream
+from deerflow.sandbox.read_failure import ReadFailureText
 from deerflow.sandbox.read_file_contract import split_file_lines
 from deerflow.sandbox.remote_list_dir import parse_remote_list_dir_output, remote_list_dir_command
 from deerflow.sandbox.remote_search import parse_remote_search_output, remote_search_command
 from deerflow.sandbox.sandbox import Sandbox, _validate_extra_env
-from deerflow.sandbox.search import GrepMatch, path_matches, should_ignore_path_under_root, truncate_line
+from deerflow.sandbox.search import GrepMatch, is_user_data_path, path_matches, should_ignore_path_under_root, truncate_line
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -96,6 +97,7 @@ class TenkiSandbox(Sandbox):
     #: Every call is a fresh ``sh -lc`` exec in the sandbox — no shell state
     #: survives into the next command.
     persistent_shell_sessions = False
+    marks_read_failures = True
 
     def __init__(
         self,
@@ -133,24 +135,25 @@ class TenkiSandbox(Sandbox):
     def close(self) -> None:
         """Terminate the underlying Tenki session (idempotent).
 
-        The microVM is terminated *first*; the adapter is only marked closed once
-        the session is actually gone, so a failed termination stays retryable
-        instead of silently leaking a running (billed) sandbox. A terminal
-        session error means it is already gone, which counts as closed; anything
-        else is raised so the caller can retry or alert.
+        Mark closed only after the termination RPC is accepted or the service
+        confirms the session is already gone. This does not wait for physical
+        VM termination. Ambiguous transport failures stay retryable instead of
+        silently abandoning a possibly running (billed) sandbox.
+        Holding the adapter lock across the RPC serializes close attempts;
+        other operations checking this lock wait for that network call too.
         """
         with self._lock:
             if self._closed:
                 return
-            sandbox = self._sandbox
-        try:
-            sandbox.close()
-        except Exception as e:
-            if not self._is_terminal_failure(e):
-                logger.error("Error terminating Tenki sandbox %s: %s", self.id, e)
-                raise
-            logger.info("Tenki sandbox %s was already gone at close: %s", self.id, e)
-        with self._lock:
+            try:
+                self._sandbox.close()
+            except Exception as e:
+                # A broken transport can make an operational handle unusable
+                # without confirming that the termination RPC was accepted.
+                if type(e).__name__ not in {"SessionTerminatedError", "SessionNotFoundError"}:
+                    logger.error("Error terminating Tenki sandbox %s: %s", self.id, e)
+                    raise
+                logger.info("Tenki sandbox %s was already gone at close: %s", self.id, e)
             self._closed = True
 
     # ── bridge helpers ──────────────────────────────────────────────────
@@ -220,6 +223,10 @@ class TenkiSandbox(Sandbox):
                 raise PermissionError(f"Access denied: path traversal detected in '{path}'")
         return normalized
 
+    @property
+    def artifact_root(self) -> str:
+        return self._home_dir
+
     def _resolve_path(self, path: str) -> str:
         """Map DeerFlow virtual paths into the writable sandbox home dir.
 
@@ -245,6 +252,15 @@ class TenkiSandbox(Sandbox):
         if resolved.startswith(f"{self._home_dir}/"):
             return f"{VIRTUAL_PATH_PREFIX}/{resolved[len(self._home_dir) :].lstrip('/')}"
         return resolved
+
+    def resolve_access_control_path(self, path: str) -> str:
+        """Map a reported virtual path back under ``home_dir`` for access checks.
+
+        ``skills.container_path`` is the sandbox-internal spelling (for example
+        ``/home/tenki/skills``), so the disabled-skill filter must see those
+        paths in that form rather than under ``VIRTUAL_PATH_PREFIX``.
+        """
+        return self._resolve_path(path)
 
     # ── command execution ───────────────────────────────────────────────
 
@@ -295,10 +311,17 @@ class TenkiSandbox(Sandbox):
     ) -> str:
         resolved = self._resolve_path(path)
         try:
-            content = self._fs_op(lambda fs: fs.read_text(resolved))
+            # read_bytes + strict decode instead of the SDK's read_text, which
+            # decodes with errors="replace" and would leak U+FFFD into an edit.
+            # Decoding outside _fs_op keeps a decode failure from being
+            # classified as a terminal sandbox failure.
+            data = self._fs_op(lambda fs: fs.read_bytes(resolved))
+            content = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise
         except Exception as e:
             logger.error("read_file %s failed: %s", resolved, e)
-            return f"Error: {e}"
+            return ReadFailureText(f"Error: {e}")
         if start_line is None and end_line is None:
             return content
         lines = split_file_lines(content or "")
@@ -382,12 +405,15 @@ class TenkiSandbox(Sandbox):
             raise OSError(f"cannot read '{path}' from sandbox: {e}") from e
 
     def list_dir(self, path: str, max_depth: int = 2) -> list[str]:
+        # Label before the rewrite: home_dir can also hold non-user-data trees.
+        user_data = is_user_data_path(path)
         resolved = self._resolve_path(path)
-        r = self._sh(remote_list_dir_command(resolved, max_depth))
+        r = self._sh(remote_list_dir_command(resolved, max_depth, user_data=user_data))
         entries = parse_remote_list_dir_output(
             r.stdout_text or "",
             resolved,
             pipeline_exit_code=getattr(r, "exit_code", None),
+            user_data=user_data,
         )
         return [self._virtual_path(line) for line in entries]
 
@@ -399,6 +425,8 @@ class TenkiSandbox(Sandbox):
         include_dirs: bool = False,
         max_results: int = 200,
     ) -> tuple[list[str], bool]:
+        # Label before the rewrite: home_dir can also hold non-user-data trees.
+        user_data = is_user_data_path(path)
         resolved = self._resolve_path(path)
         types = ("f", "d") if include_dirs else ("f",)
         type_expr = " -o ".join(f"-type {t}" for t in types)
@@ -417,7 +445,7 @@ class TenkiSandbox(Sandbox):
             # Do NOT strip: trailing whitespace can be part of the filename.
             if not entry or (entry != root and not entry.startswith(root_prefix)):
                 continue
-            if should_ignore_path_under_root(entry, root):
+            if should_ignore_path_under_root(entry, root, glob=pattern, user_data=user_data):
                 continue
             rel_path = entry[len(root) :].lstrip("/")
             if not rel_path:
@@ -448,6 +476,8 @@ class TenkiSandbox(Sandbox):
         if not literal:
             re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
 
+        # Label before the rewrite: home_dir can also hold non-user-data trees.
+        user_data = is_user_data_path(path)
         resolved = self._resolve_path(path)
         # busybox+GNU-portable flags: -r recursive, -H always print the filename
         # (without it, grep -r on a path that resolves to a single file prints
@@ -479,7 +509,7 @@ class TenkiSandbox(Sandbox):
                 line_number = int(line_no_str)
             except ValueError:
                 continue
-            if should_ignore_path_under_root(file_path, root):
+            if should_ignore_path_under_root(file_path, root, glob=glob, user_data=user_data):
                 continue
             if glob is not None:
                 # Match the caller's real directory scope: a pattern like

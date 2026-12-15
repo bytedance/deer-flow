@@ -1,21 +1,22 @@
-# DuckDuckGo Search
+# DuckDuckGo search (`deerflow/community/ddg_search/`)
 
-`web_search` distinguishes a search that matched nothing from one that never
-ran. `_search_text` returns `[]` only for a genuinely empty result set, which
-`ddgs` reports as `DDGSException("No results found.")`, and raises
-`DDGSearchError` for every execution failure: rate limits, timeouts, blocked
-HTML (vqd extraction), SDK errors, and the missing `ddgs` dependency. Building
-the client is part of the boundary too: keep `DDGS(timeout=30)` inside the
-`try` so proxy or client-setup failures surface as the same structured error
-instead of escaping raw.
-`web_search_tool` answers a failure with
-`{"error": "DuckDuckGo search failed: <exception type>: <message>", "query": ...}`
-and keeps `{"error": "No results found", "query": ...}` for the empty result.
-Keep the exception type and message in the error text: `tool_result_meta`
-classifies on it, and an outage downgraded to "No results found" reads as
-`no_results` (rewrite the query) instead of transient or config recovery.
+Shared provider rules are in the [community guide](../AGENTS.md).
 
-`tests/test_ddg_search_tools.py` exercises the real tool by patching
-`sys.modules["ddgs"]` with a fake `DDGS` whose `__init__` or `text()` raises -
-never the normalizer or the tool's final output. Keep the SDK's "No results
-found." sentinel mapped back to the empty-search response.
+- **A search that matched nothing differs from a search that never ran.** Keep
+  three states distinct: `_search_text` failures return a structured error;
+  without domain filters, an empty upstream result returns `No results found`;
+  with either domain filter enabled, an empty upstream result or a fully
+  filtered result set returns a successful empty envelope. The exact SDK
+  "No results found." sentinel becomes an empty list inside `_search_text`;
+  rate limits, timeouts, blocked HTML, other SDK errors and a missing `ddgs`
+  package remain errors.
+- **Keep the exception type and message in the error text.** The tool-result
+  classifier reads them. An outage reported as "No results found" tells the model
+  to rewrite the query, when the right recovery is a retry or a config fix.
+- **Client construction stays inside the same `try`**, so a proxy or setup
+  failure returns the same structured error.
+- **SDK and client error tests replace `sys.modules["ddgs"]` with a fake SDK**
+  whose constructor or `text()` raises.
+- **Filter and post-processing tests may replace `_search_text` and
+  `get_app_config`**, but must still invoke the real `web_search_tool` and its
+  real normalization/output path. Never patch the normalizer or final output.

@@ -39,21 +39,63 @@ _CONDITION_LIMIT = 200
 _TITLE_LIMIT = 200
 
 _EGRESS_REDACTION = "[redacted]"
-# Best-effort scrub before run content leaves for a third-party IM platform.
-# Patterns mirror the high-confidence secret detectors in skillscan.
-_EGRESS_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+# Whole blocks go before the line rules: a header rule would otherwise consume
+# the opening delimiter, leaving the block pattern without a start marker and
+# the key body behind it in plain text.
+_EGRESS_BLOCK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
         re.DOTALL,
     ),
+)
+# Best-effort scrub before run content leaves for a third-party IM platform.
+# Patterns mirror the high-confidence secret detectors in skillscan.
+_EGRESS_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
-    re.compile(r"(?im)\b(token|password|passwd|api[_-]?key|secret|credential)s?\b\s*[:=]\s*[\"']?([^\"'\s#]+)"),
+    re.compile(r"(?im)\b(token|password|passwd|api[_-]?key|secret|credential|signature)s?\b\s*[:=]\s*[\"']?([^\"'\s#]+)"),
 )
+# The patterns above only reach a value that follows a secret-like key. Two
+# credential carriers have no such key: a URL's user info
+# (``postgres://user:pass@host``) and an ``Authorization``/``Cookie`` header
+# value (``Authorization: Bearer ...``). Both are common in agent replies about
+# deployments and API calls, and both would otherwise reach the IM platform
+# verbatim. Only the credential itself is replaced, so the scheme and the rest
+# of the line keep reading normally.
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][\w+.-]*://)([^/?#\s@]+)@")
+# The value may be quoted with the scheme outside the quotes, so both
+# ``Authorization: Bearer x`` and ``Authorization: "Bearer x"`` are covered.
+_AUTH_HEADER_RE = re.compile(r"(?i)(\bauthorization\b\s*[:=]\s*)(?:[\"']?(?:(bearer|basic|token|digest)\s+)?[\"']?)([^\s\"';]+)[\"']?")
+# ``Digest`` carries the credential as a list of ``name=value`` fields
+# (``username="…", nonce="…", response="…"``). Only the first field follows the
+# scheme, so the token rule would leave the rest visible; the whole header value
+# goes instead, the same way the cookie rule handles its pair list.
+_DIGEST_HEADER_RE = re.compile(r"(?i)(\bauthorization\b\s*[:=]\s*)(?:[\"']?digest\s+)([^\n]+)")
+# A cookie header carries one ``name=value`` pair per ``;``-separated segment,
+# and only the first pair follows the header name, so the whole value goes.
+_COOKIE_HEADER_RE = re.compile(r"(?i)(\bcookie\b\s*[:=]\s*)([^\n]+)")
+
+
+def _redact_url_userinfo(match: re.Match[str]) -> str:
+    return f"{match.group(1)}{_EGRESS_REDACTION}@"
+
+
+def _redact_auth_header(match: re.Match[str]) -> str:
+    scheme = match.group(2)
+    prefix = f"{match.group(1)}{scheme} " if scheme else match.group(1)
+    return f"{prefix}{_EGRESS_REDACTION}"
+
+
+def _redact_digest_header(match: re.Match[str]) -> str:
+    return f"{match.group(1)}Digest {_EGRESS_REDACTION}"
+
+
+def _redact_cookie_header(match: re.Match[str]) -> str:
+    return f"{match.group(1)}{_EGRESS_REDACTION}"
 
 
 def redact_egress_text(text: str) -> str:
@@ -61,6 +103,12 @@ def redact_egress_text(text: str) -> str:
     if not text:
         return text
     redacted = text
+    for pattern in _EGRESS_BLOCK_PATTERNS:
+        redacted = pattern.sub(_EGRESS_REDACTION, redacted)
+    redacted = _URL_USERINFO_RE.sub(_redact_url_userinfo, redacted)
+    redacted = _DIGEST_HEADER_RE.sub(_redact_digest_header, redacted)
+    redacted = _AUTH_HEADER_RE.sub(_redact_auth_header, redacted)
+    redacted = _COOKIE_HEADER_RE.sub(_redact_cookie_header, redacted)
     for pattern in _EGRESS_SECRET_PATTERNS:
         if pattern.groups:
             redacted = pattern.sub(lambda match: f"{match.group(1)}={_EGRESS_REDACTION}", redacted)
@@ -86,6 +134,7 @@ _GOAL_REASON_TEXT: dict[str, dict[str, str]] = {
         "no_progress_detected": "no progress was made between turns",
         "token_capped": "the token budget was reached",
         "loop_capped": "repeated tool calls reached the safety limit",
+        "recursion_capped": "the run reached its step limit",
         "no_durable_end_of_turn": "no final reply was saved",
         "thread_changed_after_evaluation": "the conversation changed during the goal check",
         "thread_changed_before_continuation": "the conversation changed during the goal check",
@@ -104,6 +153,7 @@ _GOAL_REASON_TEXT: dict[str, dict[str, str]] = {
         "no_progress_detected": "多轮之间没有进展",
         "token_capped": "已达到 token 预算",
         "loop_capped": "重复工具调用触发了安全停止",
+        "recursion_capped": "运行达到了步数上限",
         "no_durable_end_of_turn": "没有保存最终回复",
         "thread_changed_after_evaluation": "目标检查期间对话发生了变化",
         "thread_changed_before_continuation": "目标检查期间对话发生了变化",
@@ -242,14 +292,23 @@ def _truncate(text: str, *, limit: int) -> str:
 _NO_EXTRA_REASON = frozenset({"goal_not_met_yet", "unknown"})
 
 
+def goal_reason_text(code: object, locale: str) -> str | None:
+    """Readable text of a host goal reason code (``blocked:`` prefix optional), else None.
+
+    ``locale`` is one of ``NOTIFICATION_LOCALES``. Only host-defined codes have
+    text, so evaluator or provider wording never passes through. The IM
+    ``/goal`` reply (``app/channels/goal_status.py``) shares these texts.
+    """
+    if not isinstance(code, str):
+        return None
+    return _GOAL_REASON_TEXT[locale].get(code.removeprefix("blocked:"))
+
+
 def _reason_text(code: object, locale: str) -> str | None:
     """Readable reason for a goal code, or None when it would add nothing."""
-    texts = _GOAL_REASON_TEXT[locale]
-    if isinstance(code, str):
-        code = code.removeprefix("blocked:")
-    if not isinstance(code, str) or code not in texts or code in _NO_EXTRA_REASON:
+    if isinstance(code, str) and code.removeprefix("blocked:") in _NO_EXTRA_REASON:
         return None
-    return texts[code]
+    return goal_reason_text(code, locale)
 
 
 def _with_reason(key: str, code: object, locale: str) -> str:

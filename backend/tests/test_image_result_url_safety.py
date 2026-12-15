@@ -80,12 +80,17 @@ def _stub_exa(module, url):
 
 def _stub_youcom(module, url):
     data = {"results": {"web": [{"title": "t", "url": url, "description": "c"}]}}
-    return [patch.object(module, "_get_api_key", return_value="k"), patch.object(module, "_search", return_value=data)], _sync(module.web_search_tool)
+    return [patch.object(module, "_search", new=AsyncMock(return_value=data))], _async(module.web_search_tool)
 
 
 def _stub_tencent_wsa(module, url):
     data = {"Response": {"Pages": [json.dumps({"title": "t", "url": url, "content": "c"})]}}
     return [patch.object(module, "_get_api_key", return_value="k"), patch.object(module, "_search", return_value=(data, None))], _sync(module.web_search_tool)
+
+
+def _stub_specstream(module, url):
+    data = {"sources": [{"title": "t", "url": url, "snippet": "c"}]}
+    return [patch.object(module, "_get_api_key", return_value="k"), patch.object(module, "_specstream_request", return_value=(data, None))], _sync(module.web_search_tool)
 
 
 def _stub_serply(module, url):
@@ -169,6 +174,7 @@ _TEXT_SEARCH_STUBS = {
     "serply": _stub_serply,
     "groundroute": _stub_groundroute,
     "sofya": _stub_sofya,
+    "specstream": _stub_specstream,
     "ddg_search": _stub_ddg_search,
     "fastcrw": _stub_fastcrw,
     "firecrawl": _stub_firecrawl,

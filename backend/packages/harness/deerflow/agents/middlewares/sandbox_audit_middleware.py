@@ -45,10 +45,10 @@ _RISKY_SUBSTITUTION = rf"(?:[$<]\(\s*|`\s*){_RISKY_SUBSTITUTION_EXECUTABLES}"
 # alternation cannot backtrack on long input.
 _CODE_STRING_INTERPRETERS = r"(?:(?:ba|da|k|z)?sh|python[\d.]*|perl|ruby|node|php)"
 _LEADING_FLAGS = r"(?:-\w+\s+){0,4}"
-# Flags before a stdin-redirect program also include the bare `-` ("read the
-# program from stdin") and long forms. A flag taking its value as the next word
-# (`-o pipefail`, `--rcfile f`) still hides the redirect; that spelling stays a
-# documented gap, because its value is indistinguishable from a script argument.
+# Flags before a stdin redirect or program operand also include the bare `-`
+# ("read the program from stdin") and long forms. A flag taking its value as the
+# next word (`-o pipefail`, `--rcfile f`) can hide either form; its value is
+# indistinguishable from a script argument in this heuristic (a documented gap).
 _STDIN_SCRIPT_FLAGS = r"(?:--?[-\w]*\s+){0,4}"
 
 # A command position is not always the first character: POSIX shell allows leading
@@ -59,14 +59,22 @@ _STDIN_SCRIPT_FLAGS = r"(?:--?[-\w]*\s+){0,4}"
 # The repetition is bounded to keep the alternation from backtracking on long input.
 _COMMAND_POSITION_PREFIX = r"(?:(?:env|command|builtin|exec|nohup|time|sudo|doas)\s+|\w+=\S*\s+){0,8}"
 
-# Each pattern is compiled once at import time.
+# Each pattern is compiled once at import time. They run on the event loop for
+# every bash call, over commands of up to 10,000 characters. A rule that scans to
+# the end of the command again from every character of a long run (`>>>>`,
+# `rm -rrrr`, repeated `base64 -d`) holds the loop for seconds at that length.
+# The comments on those rules say how each one avoids that.
 _HIGH_RISK_PATTERNS: list[re.Pattern[str]] = [
     # --- original rules (retained) ---
-    re.compile(r"rm\s+-[^\s]*r[^\s]*\s+(/\*?|~/?\*?|/home\b|/root\b)\s*$"),
+    # The flag word is one token that contains an `r`. The lookahead finds the
+    # `r` once instead of trying every split of a long token around one.
+    re.compile(r"rm\s+-(?=\S*r)\S*+\s+(/\*?|~/?\*?|/home\b|/root\b)\s*$"),
     re.compile(r"dd\s+if="),
     re.compile(r"mkfs"),
     re.compile(r"cat\s+/etc/shadow"),
-    re.compile(r">+\s*/etc/"),
+    # A redirect target is tried from the first `>` of a run only; every later
+    # `>` of the run would reach the same target.
+    re.compile(r"(?<!>)>+\s*/etc/"),
     # --- pipe to sh/bash (generalised, replaces old curl|sh rule) ---
     re.compile(r"\|\s*(ba)?sh\b"),
     # --- eval/source execute a substitution regardless of its position. The `.`
@@ -80,12 +88,17 @@ _HIGH_RISK_PATTERNS: list[re.Pattern[str]] = [
     # --- an interpreter's code-string flag is an execution context too ---
     re.compile(rf"\b{_CODE_STRING_INTERPRETERS}\s+{_LEADING_FLAGS}-[cepr]\s+[\"']?{_RISKY_SUBSTITUTION}"),
     re.compile(rf"\b{_CODE_STRING_INTERPRETERS}\s+{_LEADING_FLAGS}<<<\s*[\"']?{_RISKY_SUBSTITUTION}"),
-    # --- base64 decode piped to execution ---
-    re.compile(r"base64\s+.*-d.*\|"),
+    # --- base64 decode piped to execution: `base64`, whitespace, then `-d` and a
+    # later `|` on the line where that whitespace ends. The first `base64` of a
+    # line leaves the most of that line to search, so it is the only one tried
+    # from the line start; the second branch takes a `base64` whose whitespace
+    # crosses a newline. The atomic groups keep the first `-d` and the first `|`
+    # after it, so a failed line is not searched again. ---
+    re.compile(r"(?m)^(?>[^\n]*?base64\s++)(?>.*?-d)(?>.*?\|)|base64[^\S\n]*+\n\s*+(?>.*?-d)(?>.*?\|)"),
     # --- overwrite system binaries ---
-    re.compile(r">+\s*(/usr/bin/|/bin/|/sbin/)"),
+    re.compile(r"(?<!>)>+\s*(/usr/bin/|/bin/|/sbin/)"),
     # --- overwrite shell startup files ---
-    re.compile(r">+\s*~/?\.(bashrc|profile|zshrc|bash_profile)"),
+    re.compile(r"(?<!>)>+\s*~/?\.(bashrc|profile|zshrc|bash_profile)"),
     # --- process environment leakage ---
     re.compile(r"/proc/[^/]+/environ"),
     # --- dynamic linker hijack (one-step escalation) ---
@@ -131,6 +144,13 @@ _SHELL_NOEXEC_RE = re.compile(r"(?:^|\s)(?:-n|--noexec)(?=\s|$)")
 _SHELL_INTERPRETER_RE = re.compile(r"^(?:ba|da|k|z)?sh$")
 _STDIN_INTERPRETER_HEAD_RE = re.compile(rf"^{_COMMAND_POSITION_PREFIX}({_CODE_STRING_INTERPRETERS})\s+({_STDIN_SCRIPT_FLAGS})(?=<\s*<\s*\()")
 
+# An interpreter handed a process substitution as its *operand* (`bash <(curl u)`)
+# runs the fetched bytes as the program; the substitution is a filename, not a
+# redirect. A script operand in front (`bash script.sh <(curl u)`) keeps it an
+# ordinary argument, and a noexec shell (`bash -n <(curl u)`) only parses it.
+_PROCESS_SUBSTITUTION_RE = re.compile(rf"<\s*\(\s*{_RISKY_SUBSTITUTION_EXECUTABLES}[^)]*\)")
+_PROCESS_SUBSTITUTION_PROGRAM_RE = re.compile(rf"^{_COMMAND_POSITION_PREFIX}({_CODE_STRING_INTERPRETERS})\s+({_STDIN_SCRIPT_FLAGS})(?=<\s*\()")
+
 
 def _stdin_program_substitution(command: str) -> bool:
     """Return True when *command* feeds a fetched program to an interpreter on stdin.
@@ -150,6 +170,21 @@ def _stdin_program_substitution(command: str) -> bool:
     if substitution is None:
         return False
     return bool(_STDIN_TRAILING_OPERATOR_RE.match(rest[substitution.end() :]))
+
+
+def _process_substitution_program(command: str) -> bool:
+    """Return True when *command* hands a fetched process substitution to an interpreter as its program.
+
+    The interpreter must be in command position and the substitution its first
+    operand: a script operand in front keeps it an argument, and a shell in
+    noexec mode only parses it.
+    """
+    head = _PROCESS_SUBSTITUTION_PROGRAM_RE.match(command)
+    if head is None:
+        return False
+    if _SHELL_INTERPRETER_RE.match(head.group(1)) and _SHELL_NOEXEC_RE.search(head.group(2)):
+        return False
+    return bool(_PROCESS_SUBSTITUTION_RE.match(command[head.end() :]))
 
 
 _MEDIUM_RISK_PATTERNS: list[re.Pattern[str]] = [
@@ -366,6 +401,9 @@ def _classify_single_command(command: str) -> str:
         return "block"
 
     if _stdin_program_substitution(normalized):
+        return "block"
+
+    if _process_substitution_program(normalized):
         return "block"
 
     # Also try shlex-parsed tokens for high-risk detection

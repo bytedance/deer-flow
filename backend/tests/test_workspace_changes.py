@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 
 import pytest
 
+import deerflow.workspace_changes.recorder as recorder
 import deerflow.workspace_changes.scanner as scanner
 from deerflow.config.paths import Paths
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
@@ -478,6 +480,23 @@ def test_get_changed_output_paths_ignores_externalized_tool_results(tmp_path):
     assert get_changed_output_paths(before, after) == ["/mnt/user-data/outputs/report.md"]
 
 
+def test_get_changed_output_paths_ignores_hidden_working_state(tmp_path):
+    """Hidden files and directories under outputs are working state, not deliverables."""
+    roots = _roots(tmp_path)
+    outputs = roots[1].host_path
+    before = scan_workspace_roots(roots)
+
+    (outputs / ".digest_cursor.json").write_text("{}", encoding="utf-8")
+    (outputs / ".work").mkdir()
+    (outputs / ".work" / "chart.png").write_bytes(b"png")
+    (outputs / "sub").mkdir()
+    (outputs / "sub" / ".state.json").write_text("{}", encoding="utf-8")
+    (outputs / "sub" / "report.md").write_text("deliverable", encoding="utf-8")
+    after = scan_workspace_roots(roots)
+
+    assert get_changed_output_paths(before, after) == ["/mnt/user-data/outputs/sub/report.md"]
+
+
 def test_scan_workspace_roots_can_skip_text_loading(tmp_path):
     roots = _roots(tmp_path)
     workspace = roots[0].host_path
@@ -846,6 +865,41 @@ async def test_record_workspace_changes_uses_cached_baseline_for_modified_diff(t
 
 
 @pytest.mark.anyio
+async def test_record_workspace_changes_diffs_in_a_worker_thread(tmp_path, monkeypatch):
+    """difflib over every changed file is CPU work that must not stall the loop.
+
+    The blocking-IO gate only sees the cached-baseline reads, so a diff of new
+    files (inline text, no cache read) is pinned here by thread identity.
+    """
+    from deerflow.config import paths as paths_module
+
+    monkeypatch.setattr(paths_module, "_paths", Paths(tmp_path))
+    user_id = get_effective_user_id()
+    paths_module.get_paths().ensure_thread_dirs("thread-1", user_id=user_id)
+    workspace = paths_module.get_paths().sandbox_work_dir("thread-1", user_id=user_id)
+
+    before = await capture_workspace_snapshot("thread-1", user_id=user_id)
+    (workspace / "new.txt").write_text("fresh\n", encoding="utf-8")
+
+    loop_thread = threading.get_ident()
+    diff_threads: list[int] = []
+    real_compare = recorder.compare_snapshots
+
+    def _recording_compare(*args, **kwargs):
+        diff_threads.append(threading.get_ident())
+        return real_compare(*args, **kwargs)
+
+    monkeypatch.setattr(recorder, "compare_snapshots", _recording_compare)
+
+    store = MemoryRunEventStore()
+    await record_workspace_changes(store, "thread-1", "run-1", before, user_id=user_id)
+
+    assert diff_threads and loop_thread not in diff_threads
+    events = await store.list_events("thread-1", "run-1", event_types=["workspace_changes"])
+    assert events[0]["content"] == "1 file changed +1 -0"
+
+
+@pytest.mark.anyio
 async def test_workspace_changes_route_forwards_include_files_flag():
     from app.gateway.routers.thread_runs import get_run_workspace_changes
 
@@ -939,3 +993,58 @@ def test_normalize_symlink_target_is_identity_off_windows(monkeypatch):
     # "\\?\" there must be recorded verbatim.
     monkeypatch.setattr(os, "name", "posix")
     assert _normalize_symlink_target(r"\\?\C:\Users\u1\target.txt") == r"\\?\C:\Users\u1\target.txt"
+
+
+def test_same_file_compares_symlink_status_and_target(tmp_path):
+    """Retargeted links and file/symlink swaps must count as changed (#8550).
+
+    Symlink snapshots never populate sha256, so a retargeted link (or a swap
+    between a regular file and a symlink) that keeps the same size and mtime
+    used to fall through to the size/mtime comparison and was reported
+    unchanged.
+    """
+    from deerflow.workspace_changes import FileSnapshot, WorkspaceSnapshot
+
+    def snap(*, symlink: bool, target: str | None, mtime_ns: int = 1_000) -> FileSnapshot:
+        return FileSnapshot(
+            path="/mnt/user-data/workspace/link",
+            root="workspace",
+            size=4,
+            mtime_ns=mtime_ns,
+            sha256=None,
+            symlink=symlink,
+            symlink_target=target,
+        )
+
+    def snapshot(snapshot_file: FileSnapshot) -> WorkspaceSnapshot:
+        return WorkspaceSnapshot(files={snapshot_file.path: snapshot_file})
+
+    # A timestamp-only update leaves a known target unchanged.
+    before = snapshot(snap(symlink=True, target="real.txt"))
+    after = snapshot(snap(symlink=True, target="real.txt", mtime_ns=2_000))
+    assert get_changed_paths(before, after) == set()
+
+    # Retargeted link with the same size and mtime is a change.
+    after = snapshot(snap(symlink=True, target="other.txt"))
+    assert get_changed_paths(before, after) == {"/mnt/user-data/workspace/link"}
+
+    # Regular file replaced by a symlink with the same size and mtime is a change.
+    before = snapshot(snap(symlink=False, target=None))
+    after = snapshot(snap(symlink=True, target=None))
+    assert get_changed_paths(before, after) == {"/mnt/user-data/workspace/link"}
+
+    # When neither target was recorded, use metadata to detect changes.
+    before = snapshot(snap(symlink=True, target=None))
+    after = snapshot(snap(symlink=True, target=None))
+    assert get_changed_paths(before, after) == set()
+
+    recreated = FileSnapshot(
+        path="/mnt/user-data/workspace/link",
+        root="workspace",
+        size=7,
+        mtime_ns=2_000,
+        sha256=None,
+        symlink=True,
+        symlink_target=None,
+    )
+    assert get_changed_paths(before, snapshot(recreated)) == {"/mnt/user-data/workspace/link"}

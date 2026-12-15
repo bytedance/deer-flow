@@ -68,6 +68,11 @@ pnpm build
 pnpm start
 ```
 
+Production builds recreate `public/_pagefind/` from the current documentation,
+with separate English and Chinese indexes. The index step replaces its generated
+output directory to prevent old assets accumulating. Mobile docs search results scroll inside
+the menu and close it after selection, including the section already open.
+
 ## Site Map
 
 ```
@@ -89,6 +94,11 @@ NEXT_PUBLIC_BACKEND_BASE_URL="http://localhost:8001"
 # LangGraph-compatible API URL (optional, uses local Next.js/nginx proxy by default)
 NEXT_PUBLIC_LANGGRAPH_BASE_URL="http://localhost:8001/api"
 ```
+
+A direct Gateway URL is a different origin from the frontend. Add the frontend
+origin, for example `http://localhost:3000`, to the Gateway's
+`GATEWAY_CORS_ORIGINS`. REST and LangGraph requests then both send the session
+cookie.
 
 ## Project Structure
 

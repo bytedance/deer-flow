@@ -8,6 +8,11 @@ from __future__ import annotations
 
 from pathlib import PurePath, PurePosixPath
 
+# Bound the amount of package text admitted to a model review.
+MAX_MODEL_FILES = 32
+MAX_MODEL_FILE_BYTES = 128 * 1024
+MAX_MODEL_BYTES = 1024 * 1024
+
 #: Filler bytes an executable magic may hide behind: ASCII whitespace (space,
 #: tab, LF, CR, vertical tab, form feed) and NUL padding.
 _EXEC_SNIFF_FILLER = b" \t\n\r\x0b\x0c\x00"
@@ -40,10 +45,15 @@ def _posix(path: str | PurePath) -> PurePosixPath:
     return PurePosixPath(str(path).replace("\\", "/"))
 
 
+def is_scripts_member(path: str | PurePath) -> bool:
+    """Return whether a package-relative path is a member of the top-level ``scripts/`` directory."""
+    posix = _posix(path)
+    return bool(posix.parts) and posix.parts[0] == "scripts"
+
+
 def is_code_path(path: str | PurePath) -> bool:
     """Return whether a package-relative path is code by name: a ``scripts/`` member or a code suffix."""
-    posix = _posix(path)
-    return (bool(posix.parts) and posix.parts[0] == "scripts") or posix.suffix.lower() in CODE_SUFFIXES
+    return is_scripts_member(path) or _posix(path).suffix.lower() in CODE_SUFFIXES
 
 
 def is_code_file(path: str | PurePath, head: bytes) -> bool:
