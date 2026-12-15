@@ -17,6 +17,7 @@ from typing import Any
 
 from .bundle import (
     EVENTS_FILE,
+    EXPERIMENT_FILE,
     GRADES_FILE,
     RUNS_FILE,
     STATE_FILE,
@@ -28,7 +29,7 @@ from .bundle import (
     TrialBundle,
     TrialMetrics,
     TrialRecord,
-    iter_trials,
+    discover_trials,
     load_staged_task,
     read_experiment,
     read_json,
@@ -39,11 +40,11 @@ from .bundle import (
     write_jsonl,
 )
 from .checks import compile_probe_module, run_check
+from .grade_summary import PLANNED_ARMS, GradeSummary, summarize_grades
 from .metrics import extract_metrics_from_data, valid_cache_read
+from .progress import ProgressCallback, emit
 from .spec import TASKS_DIR, TaskSpec, is_task_id, load_task, stage_task, task_grader_digest, task_input_digest
 from .triage import check_blocked, triage_trial
-
-_PLANNED_ARMS = frozenset({"control", "treatment"})
 
 
 def _merge_flags(flags: Sequence[str], extra_flags: Sequence[str]) -> list[str]:
@@ -417,7 +418,7 @@ def _check_trial_identity(
             reasons.append(f"experiment {record.experiment!r} != plan {experiment.name!r}")
         if record.task_id not in experiment.tasks:
             reasons.append(f"task {record.task_id!r} is not in plan")
-        if record.arm not in _PLANNED_ARMS:
+        if record.arm not in PLANNED_ARMS:
             reasons.append(f"arm {record.arm!r} is not in plan")
         if record.rep < 1 or record.rep > experiment.trials:
             reasons.append(f"rep {record.rep} is outside planned trials 1..{experiment.trials}")
@@ -492,14 +493,8 @@ def _source_changed(out: Path, tasks_dir: Path | None, experiment: ExperimentRec
         return True
 
 
-def _grade_verified(
-    bundle: TrialBundle,
-    out: Path,
-    experiment: ExperimentRecord | None,
-    tasks_dir: Path | None,
-    private: Path,
-    cache: dict[str, _LoadedTask],
-) -> GradeRecord:
+def _verified_record(bundle: TrialBundle, experiment: ExperimentRecord | None) -> TrialRecord | GradeRecord:
+    """Return the record only after identity checks, or the grade explaining their failure."""
     name = experiment.name if experiment else ""
     task, arm, rep = _directory_key(bundle.directory)
     try:
@@ -518,6 +513,19 @@ def _grade_verified(
         if planned is not None and record.assembly_fingerprint != planned:
             return _error_grade(bundle, "assembly fingerprint does not match the plan", "assembly_mismatch", *flags, record=record)
 
+    return record
+
+
+def _grade_verified(
+    bundle: TrialBundle,
+    record: TrialRecord,
+    out: Path,
+    experiment: ExperimentRecord | None,
+    tasks_dir: Path | None,
+    private: Path,
+    cache: dict[str, _LoadedTask],
+) -> GradeRecord:
+    task = record.task_id
     # Neither a harness failure nor redacted output needs a probe.
     if record.status == "harness_error" or _redacted(record):
         return grade_trial(bundle, None, _record=record)
@@ -525,22 +533,40 @@ def _grade_verified(
         cache[task] = _load_task_for_grading(task, out=out, tasks_dir=tasks_dir, experiment=experiment, private=private)
     loaded = cache[task]
     if loaded.load_error:
-        grade = _error_grade(bundle, loaded.load_error, "task_changed" if experiment else "task_load_error", *flags, record=record)
+        grade = _error_grade(bundle, loaded.load_error, "task_changed" if experiment else "task_load_error", *_record_flags(record), record=record)
         grade.grader_digest = loaded.grader_digest
         return grade
     return grade_trial(bundle, loaded.spec, grader_digest=loaded.grader_digest, extra_flags=("grader_changed",) if loaded.grader_changed else (), probe_module=loaded.probe_module, _record=record)
 
 
-def grade_experiment(out: Path, *, tasks_dir: Path | None = None) -> list[GradeRecord]:
-    """Verify evidence before reading it. A fixed grader is opt-in via --tasks."""
-    experiment = read_experiment(out)
+def grade_with_summary(
+    out: Path,
+    *,
+    tasks_dir: Path | None = None,
+    progress: ProgressCallback | None = None,
+    write_empty: bool = False,
+) -> tuple[list[GradeRecord], GradeSummary]:
+    """Grade and summarize one snapshot. An empty listing leaves previous results intact by default."""
+    emit(progress, "grade_reading")
+    try:
+        experiment = read_experiment(out)
+    except ValueError as exc:
+        # Validation errors can quote the input, including credentials from a malformed plan.
+        raise ValueError(f"{out / EXPERIMENT_FILE} is not an experiment record this version can read. Plan and run the experiment again.") from exc
+    name = experiment.name if experiment else ""
+    trials, strays = discover_trials(out)
+    total = len(trials)
+    emit(progress, "grade_discovered", name=name, total=total)
     cache: dict[str, _LoadedTask] = {}
     grades: list[GradeRecord] = []
+    unverified: dict[str, int] = {}
     with TemporaryDirectory(prefix="agent-task-graders-") as private:
-        for bundle in iter_trials(out):
+        for current, bundle in enumerate(trials, 1):
             directory = bundle.directory
+            task, arm, rep = _directory_key(directory)
+            emit(progress, "grade_trial", name=name, current=current, total=total, task_id=task, arm=arm, rep=rep)
             digest = None
-            name = experiment.name if experiment else ""
+            verified = False
             try:
                 reason = verify_seal(out, directory, experiment)
                 if experiment and not directory.is_symlink():
@@ -548,19 +574,39 @@ def grade_experiment(out: Path, *, tasks_dir: Path | None = None) -> list[GradeR
                 if reason:
                     grade = _error_grade(bundle, reason, "seal_broken", experiment=name)
                 else:
-                    grade = _grade_verified(bundle, out, experiment, tasks_dir, Path(private), cache)
+                    result = _verified_record(bundle, experiment)
+                    if isinstance(result, GradeRecord):
+                        grade = result
+                    else:
+                        verified = True
+                        grade = _grade_verified(bundle, result, out, experiment, tasks_dir, Path(private), cache)
             except (OSError, ValueError, RecursionError) as exc:
                 grade = _error_grade(bundle, f"unreadable evidence: {type(exc).__name__}: {exc}", "evidence_unreadable", experiment=name)
             if experiment:
                 grade.execution_id = experiment.execution_id
                 grade.seal_sha256 = digest
+                if not verified:
+                    # An unreadable trial record prevents verification. An unreadable
+                    # events file can fail later, after the same checks succeeded.
+                    flag = "evidence_unreadable" if "evidence_unreadable" in grade.flags else grade.flags[0]
+                    unverified[flag] = unverified.get(flag, 0) + 1
             grades.append(grade)
-        if experiment:
+        if experiment and trials:
+            emit(progress, "grade_rechecking", name=name, current=total, total=total)
             changed = {task_id for task_id, loaded in cache.items() if _source_changed(out, tasks_dir, experiment, loaded)}
             for grade in grades:
                 if grade.task_id in changed and grade.triage in ("behavior", "budget"):
                     grade.flags.append("task_changed_during_grading")
-    write_jsonl(out / GRADES_FILE, grades)
+    summary = summarize_grades(out, grades, experiment, tasks_dir, strays, unverified)
+    if grades or write_empty:
+        emit(progress, "grade_saving", name=name, current=total, total=total)
+        write_jsonl(out / GRADES_FILE, grades)
+    return grades, summary
+
+
+def grade_experiment(out: Path, *, tasks_dir: Path | None = None, progress: ProgressCallback | None = None) -> list[GradeRecord]:
+    """Verify evidence before reading it. A fixed grader is opt-in via --tasks."""
+    grades, _ = grade_with_summary(out, tasks_dir=tasks_dir, progress=progress, write_empty=True)
     return grades
 
 

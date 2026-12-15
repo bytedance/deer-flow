@@ -86,6 +86,42 @@ writes one summary to stdout. It includes `planned`, `started`, `recorded`,
 experiment exits with 2 before producing a summary. A run with only harness
 errors exits with 1. For a partial failure, inspect the counts even on exit 0.
 
+### Grade a run
+
+`grade DIR` checks the trials in a run directory offline. Progress goes to
+stderr, with a running counter in a terminal and a short stage log in a pipe.
+The summary on stdout shows how many trials were planned and found, the
+verdicts by arm and how many checks passed on scored trials. A budget stop
+still gets a verdict. Blocked trials and evaluation errors are unscored.
+The evidence line counts trials that passed seal and identity checks. A trial
+can pass both and still lack enough evidence to score. Without a plan the
+grader uses the task library and cannot verify the run.
+
+The summary points to the first five failed or unscored trials. Use
+`grade DIR --verbose` for every issue, the files to inspect, clipped check
+diagnostics and the planned and replacement grader digests when they differ.
+Use `--tasks DIR` to supply corrected checks. Inspect any changes flagged
+beside the grader source before comparing the arms.
+
+`grade DIR --json` prints one summary without progress. It cannot be combined
+with `--verbose`. The top-level keys are
+
+- `experiment`, `out`, `grades_file`, `has_plan`, `planned`, `found`
+- `passed`, `failed`, `unscored`, `arms`, `checks_passed`, `checks_run`
+- `verified`, `unverified` (counts by verification failure flag)
+- `grader_source` (`staged`, `override` or `library`), `tasks_dir`,
+  `grader_changed`, `task_changed`, `task_changed_during_grading`
+- `issues` (all failed or unscored trials, including failed check IDs, flags
+  and directories) and `stray_directories`.
+
+Without a plan, `experiment`, `planned` and `verified` are `null`. Ignored
+directories are also named on stderr. Exit 0 means `grades.jsonl` was written,
+even when every trial was unscored. Exit 1 signals a grading failure. Invalid
+usage or input exits with 2. A missing or non-directory run path, a run
+without trial directories or an invalid `--tasks` directory leaves any prior
+grades intact. An interrupt exits with 130. Grades are replaced atomically at
+the end, so an interrupt before replacement leaves them unchanged.
+
 ### Credentials and isolation
 
 Credentials are environment references such as `$OPENAI_API_KEY`, because the
@@ -186,12 +222,22 @@ Both planning and execution accept an optional `progress` callback receiving
 evidence. The callback runs synchronously, so keep it short. When a trial is
 interrupted, the runner delivers its record before re-raising `KeyboardInterrupt`.
 
+`grades, summary = core.grade_with_summary(out, progress=events.append)`
+grades once and returns the same verdicts as `core.grade_experiment(out)`
+alongside a `GradeSummary`. Use `summary.data()` for the JSON-ready result.
+With no trials, `grade_with_summary` skips the write by default and
+`grade_experiment` writes an empty file. Both accept `tasks_dir=` and an
+optional `progress=` callback. Grading events carry only the phase, experiment
+name, counters and directory key.
+
 ## Code layout
 
 | Package | Responsibility |
 | --- | --- |
 | `cli/` | Parse commands, call the Python API, render progress and format results. |
 | `core/` | Define the experiment and evidence contracts, plan and schedule trials, aggregate usage, grade and compare results. |
+| `core/grade_summary.py` | Count verdicts, verification failures and grader changes for the CLI and Python callers. |
+| `cli/presentation/grade.py` | Render grading progress, verdicts and issue details. |
 | `runtime/` | Assemble agents, launch and end workers, drive the Gateway, run the scripted model and seal evidence. |
 
 Only `core.plan` and `core.run` start runtime work. Workers share the

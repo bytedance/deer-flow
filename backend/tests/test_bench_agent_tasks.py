@@ -744,7 +744,7 @@ def test_a_directory_that_is_not_named_for_a_repetition_is_not_a_trial(tmp_path:
     # Grading goes on with the one trial, and the command names what it left out.
     assert cli.main(["grade", str(tmp_path)]) == 0
     captured = capsys.readouterr()
-    assert "1 trials graded: 1 blocked" in captured.out
+    assert "1 unscored" in captured.out and "blocked" in captured.out and "not a trial directory" not in captured.out
     assert captured.err.count("not a trial directory") == 4 and str(first.parent / "1.bak") in captured.err
 
 
@@ -836,6 +836,11 @@ def test_cli_exposes_the_pipeline_stages():
     # Grading reads the tasks the plan staged, unless the caller names fixed ones.
     assert parser.parse_args(["grade", "x"]).tasks is None
     assert parser.parse_args(["grade", "x", "--tasks", "fixed"]).tasks == Path("fixed").resolve()
+    assert parser.parse_args(["grade", "x", "--json"]).json
+    assert parser.parse_args(["grade", "x", "--verbose"]).verbose
+    with pytest.raises(SystemExit) as usage:
+        parser.parse_args(["grade", "x", "--json", "--verbose"])
+    assert usage.value.code == 2
 
 
 @pytest.mark.parametrize("first", [None, "Reading grades"])
