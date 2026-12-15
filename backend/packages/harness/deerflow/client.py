@@ -27,7 +27,7 @@ from collections.abc import Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MethodType
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
@@ -90,6 +90,10 @@ from deerflow.uploads.manager import (
     upload_virtual_path,
 )
 from deerflow.utils.thread_id import resolve_thread_id, validate_thread_id
+
+if TYPE_CHECKING:
+    from deerflow.mcp.session_pool import ServerBinding
+    from deerflow.mcp.tools import McpDiscoveryStatus
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +186,7 @@ class _CachedAgent:
     key: tuple
     graph: CompiledStateGraph
     model_name: str | None
+    bindings: tuple["ServerBinding", ...] = field(default=(), repr=False)
 
 
 class DeerFlowClient:
@@ -370,6 +375,7 @@ class DeerFlowClient:
         mcp_plugins = getattr(agent_config, "mcp_plugins", None)
         tool_groups = getattr(agent_config, "tool_groups", None)
         reasoning_effort = cfg.get("reasoning_effort", getattr(agent_config, "reasoning_effort", None))
+        from deerflow.mcp.cache import deployment_bindings_current
         from deerflow.mcp.user_scoped_auth import user_scoped_mcp_catalog_revision
 
         mcp_catalog_revision = user_scoped_mcp_catalog_revision(owner, mcp_plugins)
@@ -415,7 +421,7 @@ class DeerFlowClient:
         # Snapshot the key and graph together; another turn may replace the
         # cache entry without affecting the graph this turn has selected.
         cached = self._agent_cache
-        if cached is not None and cached.key == key:
+        if cached is not None and cached.key == key and deployment_bindings_current(cached.bindings):
             return cached.graph, cached.model_name
 
         thinking_enabled = cfg.get("thinking_enabled", True)
@@ -491,7 +497,7 @@ class DeerFlowClient:
         # produces one trace with correct session_id / user_id propagation.
         # Attaching them again on the model would emit duplicate spans.
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=self._app_config, attach_tracing=False, model_overrides=agent_model_overrides)
-        mcp_discovery_status = {"complete": True}
+        mcp_discovery_status: McpDiscoveryStatus = {"complete": True}
         tools = self._get_tools(
             model_name=model_name,
             subagent_enabled=subagent_enabled,
@@ -602,7 +608,7 @@ class DeerFlowClient:
 
         graph = create_agent(**kwargs)
         if mcp_discovery_status["complete"]:
-            self._agent_cache = _CachedAgent(key, graph, model_name)
+            self._agent_cache = _CachedAgent(key, graph, model_name, mcp_discovery_status.get("bindings", ()))
         else:
             # Retry failed deployment or user-scoped discovery on the next turn.
             self._agent_cache = None
@@ -619,7 +625,7 @@ class DeerFlowClient:
         mcp_plugins: list[str] | None = None,
         groups: list[str] | None = None,
         mcp_user_id: str | None = None,
-        mcp_discovery_status: dict[str, bool] | None = None,
+        mcp_discovery_status: "McpDiscoveryStatus | None" = None,
     ):
         """Lazy import to avoid circular dependency at module level."""
         from deerflow.tools import get_available_tools

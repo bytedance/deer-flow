@@ -106,7 +106,9 @@ work without a caller. The embedded client checks the selected servers again
 on each turn, including anonymous turns, so enabling per-user authentication
 invalidates a graph built with static tools. This includes changes to
 `$VAR` values made inside the embedded process. A shared MCP cache reset
-also refreshes the graph. If discovery fails for every selected deployment server,
+also refreshes the graph. If another client retires a stdio binding, the
+next turn rebuilds the affected graph even if the original settings have
+been restored. If discovery fails for every selected deployment server,
 the next turn retries it. Healthy tools stay available during that retry.
 An unselected server cannot mask the failure. A successful empty catalog
 stays cached.

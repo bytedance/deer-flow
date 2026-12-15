@@ -2,6 +2,7 @@ import copy
 import itertools
 import logging
 import threading
+from typing import TYPE_CHECKING
 
 from langchain.tools import BaseTool
 from langchain_core.language_models import BaseChatModel
@@ -31,6 +32,9 @@ from deerflow.tools.builtins import (
 )
 from deerflow.tools.mcp_metadata import get_mcp_source, tag_mcp_tool
 from deerflow.tools.sync import make_sync_tool_wrapper
+
+if TYPE_CHECKING:
+    from deerflow.mcp.tools import McpDiscoveryStatus
 
 logger = logging.getLogger(__name__)
 
@@ -178,7 +182,7 @@ def get_available_tools(
     mcp_browser_user: str | None = None,
     mcp_user_id: str | None | _AutoSentinel = AUTO,
     personal_mcp_user_id: str | None | _AutoSentinel = AUTO,
-    mcp_discovery_status: dict[str, bool] | None = None,
+    mcp_discovery_status: "McpDiscoveryStatus | None" = None,
     include_computer_tools: bool = False,
 ) -> list[BaseTool]:
     """Get all available tools from config.
@@ -315,6 +319,9 @@ def get_available_tools(
                     mcp_discovery_status["complete"] = False
                 logger.error("Failed to load MCP extensions config (%s)", type(exc).__name__)
             else:
+                # Lead, Task and embedded assembly must all honor the resolved
+                # policy, including when the last server was just disabled.
+                refresh_mcp_cache_if_active(observed_config=extensions_config)
                 servers = extensions_config.get_discoverable_mcp_servers()
                 selected = None
                 if mcp_plugins is not None:
@@ -337,13 +344,6 @@ def get_available_tools(
                         # tool configuration and authorization.
                         for t in mcp_tools:
                             tag_mcp_tool(t)
-                else:
-                    # A change that disables the last MCP server must still retire
-                    # the previously initialized cache and its pooled sessions.
-                    # This never initializes tools: a process that never initialized
-                    # MCP pays no config-hashing or discovery cost, while one that
-                    # did still checks the existing cache for staleness.
-                    refresh_mcp_cache_if_active(recheck_effective=mcp_discovery_status is not None)
                 from deerflow.mcp.user_tools import get_user_mcp_tools
 
                 try:

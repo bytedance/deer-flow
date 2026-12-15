@@ -1540,7 +1540,7 @@ class TestClientMcpSelection:
 
         assert agent_mcp_transport.calls == [("search", users.get(owner, "Bearer discovery-secret")) for owner in owners]
 
-    def test_explicit_anonymous_discovery_ignores_ambient_user(self, offline_client, discovery_session):
+    def test_explicit_anonymous_discovery_ignores_ambient_user(self, offline_client, discovery_session, monkeypatch):
         from deerflow.tools.mcp_metadata import get_mcp_source
         from deerflow.tools.tools import get_available_tools
 
@@ -1558,6 +1558,56 @@ class TestClientMcpSelection:
         assert catalog(mcp_user_id=None) == ambient - {"work"}
         assert catalog(personal_mcp_user_id=None) == {"work"}
         assert catalog(mcp_user_id=None, personal_mcp_user_id=None) == set()
+
+        # Standalone lead and Task assembly have no SDK graph discovery status.
+        server["user_auth"]["enabled"] = "$FIXTURE_MCP_POLICY"
+        path.write_text(json.dumps({"mcpServers": {"work": server}}), encoding="utf-8", newline="\n")
+        monkeypatch.setenv("FIXTURE_MCP_POLICY", "false")
+        assert catalog(mcp_user_id=None, personal_mcp_user_id=None) == {"work"}
+        monkeypatch.setenv("FIXTURE_MCP_POLICY", "true")
+        assert catalog(mcp_user_id=None, personal_mcp_user_id=None) == set()
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("mapped", [False, True])
+    @pytest.mark.parametrize("variable", ["FIXTURE_MCP_POLICY", "FIXTURE_MCP_SERVER", "FIXTURE_MCP_EPOCH"])
+    def test_stdio_graph_rebinds_after_peer_reconfiguration(self, offline_client, discovery_session, monkeypatch, mapped, variable):
+        from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        client, path = offline_client
+        peer = DeerFlowClient(model_name="offline", checkpointer=InMemorySaver())
+        server = {
+            "type": "stdio",
+            "command": "fixture",
+            "enabled": "$FIXTURE_MCP_SERVER",
+            "user_auth": {"enabled": "$FIXTURE_MCP_POLICY", "env_var": "SERVICE_TOKEN", "users": {"alice": "fixture"}},
+        }
+        config = {"mcpServers": {"work": server}, "mcpLifecycle": {"version": 1, "servers": {"work": "$FIXTURE_MCP_EPOCH"}}}
+        path.write_text(json.dumps(config), encoding="utf-8", newline="\n")
+
+        def call_model(**kwargs):
+            return build_single_tool_call_model(tool_name="work_search", tool_args={})
+
+        owner = "alice" if mapped else None
+        settings = {"FIXTURE_MCP_POLICY": str(mapped).lower(), "FIXTURE_MCP_SERVER": "true", "FIXTURE_MCP_EPOCH": "a" * 32}
+        for key, value in settings.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setattr("deerflow.client.create_chat_model", call_model)
+        client.chat("first", user_id=owner)
+        first = client._agent
+        assert discovery_session == ["search"]
+
+        monkeypatch.setenv(variable, {"false": "true", "true": "false", "a" * 32: "b" * 32}[settings[variable]])
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: FakeToolCallingModel(responses=[AIMessage(content="done")]))
+        peer.chat("reconfigure", user_id="alice")
+        monkeypatch.setenv(variable, settings[variable])
+        monkeypatch.setattr("deerflow.client.create_chat_model", call_model)
+        client.chat("restored", user_id=owner)
+        assert discovery_session == ["search", "search"]
+        restored = client._agent
+        assert restored is not None and restored is not first
+        client.chat("warm", user_id=owner)
+        assert client._agent is restored and discovery_session == ["search"] * 3
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("transport", ["stdio", "http", "sse"])
@@ -1621,6 +1671,17 @@ class TestClientMcpSelection:
         assert graph(protected=True, write=False) is enabled
         monkeypatch.setenv("FIXTURE_MCP_POLICY", "false")
         assert graph(protected=False, write=False) is not enabled
+
+        if transport == "http":
+            users["alice"] = "$FIXTURE_MCP_CREDENTIAL"
+            monkeypatch.setenv("FIXTURE_MCP_POLICY", "true")
+            path.write_text(json.dumps({"mcpServers": {"work": server}}), encoding="utf-8", newline="\n")
+            for value in ("one", "two", "one"):
+                credential = f"Bearer research-client-{value}"
+                monkeypatch.setenv("FIXTURE_MCP_CREDENTIAL", credential)
+                calls.clear()
+                client.chat("rotate", user_id="alice")
+                assert calls == [("search", credential)]
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("owner", [None, "alice"])

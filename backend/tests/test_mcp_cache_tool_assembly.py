@@ -69,13 +69,13 @@ def test_tool_assembly_refreshes_cache_when_no_server_is_enabled(monkeypatch):
     calls: list[bool] = []
     monkeypatch.setattr(
         "deerflow.mcp.cache.refresh_mcp_cache_if_active",
-        lambda *, recheck_effective=False: calls.append(recheck_effective) or False,
+        lambda *, observed_config: calls.append(not observed_config.mcp_servers) or False,
     )
 
     get_available_tools(include_mcp=True, subagent_enabled=False)
     get_available_tools(include_mcp=True, subagent_enabled=False, mcp_discovery_status={"complete": True})
 
-    assert calls == [False, True]
+    assert calls == [True, True]
 
 
 def test_tool_assembly_does_not_leak_credentials_on_malformed_config(monkeypatch, tmp_path, caplog):

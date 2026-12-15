@@ -10,7 +10,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NotRequired, TypedDict
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
@@ -1139,6 +1139,13 @@ class ServerDiscoveryResult:
     binding: ServerBinding | None = field(default=None, repr=False)
 
 
+class McpDiscoveryStatus(TypedDict):
+    """The embedded graph may only reuse the exact stdio bindings it captured."""
+
+    complete: bool
+    bindings: NotRequired[tuple[ServerBinding, ...]]
+
+
 def _flatten_server_tool_groups(
     enabled_order: Collection[str],
     groups: Mapping[str, ServerDiscoveryResult],
@@ -1770,7 +1777,7 @@ async def get_user_scoped_stdio_mcp_tools(
     extensions_config: ExtensionsConfig,
     user_id: str,
     selected: set[str] | None = None,
-    discovery_status: dict[str, bool] | None = None,
+    discovery_status: McpDiscoveryStatus | None = None,
 ) -> list[BaseTool]:
     """Discover deployment stdio servers whose credentials belong to one user."""
     server_names = [name for name, server in extensions_config.get_discoverable_mcp_servers().items() if server.uses_user_scoped_stdio_auth and (selected is None or name in selected)]
@@ -1786,6 +1793,7 @@ async def get_user_scoped_stdio_mcp_tools(
     )
     if discovery_status is not None:
         discovery_status["complete"] = set(groups) == set(expected_names)
+        discovery_status["bindings"] = discovery_status.get("bindings", ()) + tuple(result.binding for result in groups.values() if result.binding is not None)
     return _flatten_server_tool_groups(server_names, groups)
 
 
