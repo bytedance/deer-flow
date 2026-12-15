@@ -6,11 +6,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from langchain_core.messages import ToolMessage
+from support.scaling import LINEAR_LIMIT, growth
 
 from deerflow.agents.middlewares.sandbox_audit_middleware import (
     _HIGH_RISK_PATTERNS,
     SandboxAuditMiddleware,
     _classify_command,
+    _matches_high_risk,
     _split_compound_command,
 )
 from deerflow.sandbox.tools import _BASH_EXIT_MARKER_TAIL_RE
@@ -505,6 +507,59 @@ class TestClassifyCommand:
     )
     def test_compound_command_classification(self, cmd, expected):
         assert _classify_command(cmd) == expected, f"Expected {expected!r} for compound cmd: {cmd!r}"
+
+    # --- Rules that meet long runs: same verdicts, linear time ---
+
+    # Each verdict is what the former backtracking rules returned. The `base64`
+    # rule looks for `-d` and a later `|` on the line where the whitespace after
+    # `base64` ends, so the cases put newlines on each side of that point.
+    @pytest.mark.parametrize(
+        "candidate,expected",
+        [
+            ("base64 x base64 \n  -d x |", True),
+            ("base64 x\nbase64 -d |", True),
+            ("base64\n-d |", True),
+            ("x base64 base64 -d |", True),
+            ("base64 -d x\n|", False),
+            ("base64 -d\n-d |", False),
+            ("base64x -d |", False),
+            (">>> /etc/x", True),
+            (">x>/bin/", True),
+            (">> \n /usr/bin/", True),
+            (">>\t~/.bashrc", True),
+            ("> x /etc/", False),
+            ("rm -xrx /", True),
+            ("rm -r\n/", True),
+            ("rm -rf ~/*", True),
+            ("rm -f /", False),
+            ("rm -f -r /", False),
+            ("rm -rf / x", False),
+            ("rm -rf /home2", False),
+        ],
+    )
+    def test_run_sensitive_rules_keep_their_verdicts(self, candidate, expected):
+        assert _matches_high_risk(candidate) is expected
+
+    # The audit runs on the event loop for every bash call, over commands of up
+    # to 10,000 characters. Each rule is measured on its own, because the other
+    # rules' linear cost would hide a quadratic one inside the whole audit.
+    @pytest.mark.parametrize(
+        "fragment,make",
+        [
+            pytest.param(r"base64\s+", lambda n: "base64 -d " * n, id="base64-decode-repeated"),
+            pytest.param(r"base64\s+", lambda n: "base64 -d-d-d" * n, id="base64-dense-decode-flags"),
+            pytest.param(r">+\s*/etc/", lambda n: ">" * 10 * n, id="etc-redirect-run"),
+            pytest.param(r">+\s*(/usr/bin/", lambda n: ">" * 10 * n, id="binary-redirect-run"),
+            pytest.param(r">+\s*~/?\.", lambda n: ">" * 10 * n, id="startup-file-redirect-run"),
+            pytest.param(r"rm\s+-", lambda n: "rm -" + "r" * 10 * n, id="rm-flag-run"),
+        ],
+    )
+    def test_run_sensitive_rules_are_linear_in_long_runs(self, fragment, make):
+        (rule,) = [pattern for pattern in _HIGH_RISK_PATTERNS if fragment in pattern.pattern]
+        assert growth(lambda n: rule.search(make(n)), 40) < LINEAR_LIMIT
+
+    def test_classifying_a_long_decode_run_is_linear(self):
+        assert growth(lambda n: _classify_command("base64 -d-d-d" * n), 40) < LINEAR_LIMIT
 
 
 class TestSplitCompoundCommand:

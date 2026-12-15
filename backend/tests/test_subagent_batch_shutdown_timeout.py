@@ -184,8 +184,7 @@ async def test_batch_stop_requests_owned_cancellation_before_poller_drain(
     async def item_work() -> None:
         await asyncio.sleep(3600)
 
-    service = SubagentBatchService.__new__(SubagentBatchService)
-    service._stop = asyncio.Event()
+    service = SubagentBatchService(repository=SimpleNamespace(), config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig())
     service._poller = asyncio.create_task(slow_poller())
     item_task = asyncio.create_task(item_work())
     service._executions = {"item-1": item_task}

@@ -104,7 +104,7 @@ def get_thread_skill_projection_paths(storage: SkillStorage, thread_id: str, *, 
 def thread_skill_projection_exists(storage: SkillStorage, thread_id: str) -> bool:
     """Whether this thread has crossed into a stable policy-scoped view."""
     paths = get_thread_skill_projection_paths(storage, thread_id)
-    return paths.public.parent.exists()
+    return extended_length_path(paths.public.parent).exists()
 
 
 @contextmanager
@@ -138,7 +138,7 @@ def _hold_process_lock(key: Path, *, deadline: float | None, check=None) -> Iter
 @contextmanager
 def _projection_lock(root: Path, *, timeout: float | None = None, check=None) -> Iterator[None]:
     """Serialize projection replacement in-process and across POSIX workers."""
-    lock_path = root.parent / f".{root.name}.projection.lock"
+    lock_path = extended_length_path(root.parent / f".{root.name}.projection.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     key = lock_path.resolve()
     deadline = None if timeout is None else time.monotonic() + timeout
@@ -223,6 +223,8 @@ def _stage_skill(
     *,
     enforce_symlink_boundary: bool = False,
 ) -> None:
+    source = extended_length_path(source)
+    target = extended_length_path(target)
     if enforce_symlink_boundary:
         _validate_projected_skill_symlinks(source)
 
@@ -276,7 +278,7 @@ def _validate_projection_relative_path(relative_path: Path) -> None:
 
 def _remove_projection_relative(root: Path, relative_path: Path) -> None:
     """Remove a projected package without following a drifted namespace symlink."""
-    current = root
+    current = extended_length_path(root)
     parts = relative_path.parts
     for index, part in enumerate(parts):
         current /= part
@@ -374,6 +376,7 @@ def _update_tree_digest(
     changes in their external target tree invalidate the projection, while
     nested and unrelated symlinks remain boundary markers.
     """
+    root = extended_length_path(root)
     digest.update(f"root:{label}\0".encode())
     if not root.exists():
         digest.update(b"absent\0")
@@ -569,7 +572,7 @@ def _thread_projection_is_fresh(
     allowed_skills: set[str] | None,
 ) -> bool:
     scope_root = paths.public.parent
-    if not all(path.is_dir() for path in (paths.public, paths.custom, paths.legacy, paths.integrations)):
+    if not all(extended_length_path(path).is_dir() for path in (paths.public, paths.custom, paths.legacy, paths.integrations)):
         return False
     manifest_before = _read_manifest(scope_root)
     if manifest_before is None or manifest_before.get("version") != _MANIFEST_VERSION:
@@ -770,7 +773,7 @@ def _ensure_thread_skill_projection(
     """
     paths = get_thread_skill_projection_paths(storage, thread_id, projection_user_id=projection_user_id)
     scope_root = paths.public.parent
-    if projection_user_id is None and allowed_skills is None and not scope_root.exists():
+    if projection_user_id is None and allowed_skills is None and not extended_length_path(scope_root).exists():
         return None
 
     try:
@@ -889,7 +892,7 @@ def current_thread_view_signature(paths: SkillProjectionPaths) -> str | None:
     Call it under the scope's projection lock. ``None`` when the view is
     incomplete.
     """
-    if not all(path.is_dir() for path in (paths.public, paths.custom, paths.legacy, paths.integrations)):
+    if not all(extended_length_path(path).is_dir() for path in (paths.public, paths.custom, paths.legacy, paths.integrations)):
         return None
     return _thread_view_signature(paths)
 
@@ -920,7 +923,7 @@ def _enabled_policy_skill_names(storage: SkillStorage, policy: tuple[str, ...]) 
 
 
 def _pins_dir(scope_root: Path) -> Path:
-    return scope_root.parent / f".{scope_root.name}.view-pins"
+    return extended_length_path(scope_root.parent / f".{scope_root.name}.view-pins")
 
 
 def _pin_path(scope_root: Path, owner: str) -> Path:
@@ -1108,7 +1111,7 @@ def pin_thread_skill_view(
 
     paths = get_thread_skill_projection_paths(storage, thread_id)
     scope_root = paths.public.parent
-    if not scope_root.is_dir():
+    if not extended_length_path(scope_root).is_dir():
         return None
     try:
         with managed_global_read(storage), managed_read(storage), _projection_lock(scope_root, timeout=lock_timeout):
@@ -1173,7 +1176,7 @@ def _rebuild_skill_projections(
 
 
 def _public_projection_is_fresh(storage: SkillStorage, paths: SkillProjectionPaths) -> bool:
-    if not paths.public.is_dir():
+    if not extended_length_path(paths.public).is_dir():
         return False
     manifest_before = _read_manifest(paths.public.parent)
     if manifest_before is None or manifest_before.get("version") != _MANIFEST_VERSION:
@@ -1218,9 +1221,9 @@ def _ensure_skill_projections(storage: SkillStorage) -> SkillProjectionPaths:
                 source_sig = _source_signature(storage, "user")
                 view_sig = _view_signature(paths, "user")
                 if (
-                    not paths.custom.is_dir()
-                    or not paths.legacy.is_dir()
-                    or not paths.integrations.is_dir()
+                    not extended_length_path(paths.custom).is_dir()
+                    or not extended_length_path(paths.legacy).is_dir()
+                    or not extended_length_path(paths.integrations).is_dir()
                     or manifest is None
                     or manifest.get("version") != _MANIFEST_VERSION
                     or manifest.get("source_signature") != source_sig
@@ -1293,7 +1296,7 @@ def skill_projection_mutation(
                 removals.add((root, skill.relative_path))
 
         try:
-            _manifest_path(scope_root).unlink(missing_ok=True)
+            extended_length_path(_manifest_path(scope_root)).unlink(missing_ok=True)
             for root, relative_path in removals:
                 _remove_projection_relative(root, relative_path)
             from deerflow.skills.mutations.guard import managed_writer

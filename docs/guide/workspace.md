@@ -14,8 +14,11 @@ zero-filled daily details; runs with zero reported tokens still show details.
 Reporting requires `runs:read` permission and a SQLite or PostgreSQL database;
 it is unavailable in the static demo. Counts reflect persisted provider usage,
 may be incomplete during active runs or when providers omit usage, and are not
-a provider bill. Cache hits are included in input tokens. Daily buckets use the
-browser's current UTC offset and attribute a run to its creation date.
+a provider bill. Cache hits are included in input tokens. The reporting window
+and daily totals follow your browser's time zone, including daylight saving
+changes. Each run counts toward the local date it started. If the browser's
+time zone is missing or unrecognized, the dashboard uses the current UTC
+offset for the entire period.
 The page reuses the existing `/api/console` APIs; their optional cost and currency
 fields and server-side pricing configuration remain supported.
 See [dashboard behavior and design](../../frontend/docs/token-usage-dashboard.md).
@@ -41,6 +44,10 @@ If a chat cannot reconnect to a running task's live output, it keeps checking
 the task's status. When the task ends, the chat stops showing it as running and
 loads its final messages without a page reload.
 
+When follow-up suggestions are enabled, they can appear after a successful
+reply even if the settings finish loading later. Stopped or failed replies
+do not trigger suggestions. Switching chats discards pending suggestions.
+
 Fill in selected template fields before sending, appending a follow-up, or
 using **Send update**. You can send bracketed text you type yourself, including
 a replacement of an entire field with the same spelling. An edit that covers
@@ -56,6 +63,54 @@ with references. A draft restored by undo survives an older send of identical
 text. Polishing preserves the field or keeps the original draft if the rewrite
 cannot identify it. Choosing a new template cancels the current polish request.
 
+### Run status in the sidebar
+
+Set the top-level `sidebar_run_status` key to `true` in `config.yaml` and
+refresh the workspace to show these markers. It is off by default. Turning it
+off preserves the original unread indicators and does not affect scheduling.
+
+Recent chats and chats grouped under projects have one status slot on the right.
+Hover over a marker for its label; screen readers can read the label too.
+
+| Marker | Meaning |
+| --- | --- |
+| Thin rotating ring | A chat run is queued or a run is in progress. Hover to distinguish the two; with reduced motion enabled the ring stays still. |
+| Small gray clock | A scheduled task is waiting to run. |
+| Amber question bubble | Waiting for your answer or approval. Open the chat to respond. |
+| Solid blue dot | Completed. |
+| Solid red dot | Failed or timed out. |
+| Solid amber dot | The scheduled goal was not met or could not be checked. Hover to distinguish them. |
+
+Chat-created schedules appear on their chat's row. Schedules without a chat
+stay on the Scheduled Tasks page. A chat's origin clock stays visible regardless
+of its run status. Once the open chat displays a result, its result dot clears in
+this browser even with the sidebar closed. The original unread dot is controlled
+separately by the server. Once a result is viewed, a recurring task with a next
+run in the same chat returns to the waiting clock on the right unless the
+original unread dot is shown. A manual pause has no run marker. An automatic
+pause after three missed goals preserves the last amber outcome. A browser shows
+new results from when it first uses the feature, including runs it saw in progress,
+without reviving historical results. Runs stopped
+from the composer have no status marker.
+
+Only structured requests show the reply marker. Older runs recorded as
+successful before this feature are not backfilled.
+
+### Background workers
+
+The background worker panel shows progress and artifacts and lets you review
+tool approvals. In the panel or the full worker conversation, answer the
+current clarification card or use
+**Reply to worker** when the worker pauses for a text answer. Each question
+has its own reply draft. Your unfinished follow-up returns after the pause.
+Use **Continue this worker** in the panel to write a follow-up. Sending a
+follow-up to a completed or failed worker reopens it. In the full worker
+conversation, use **Queue** to send a text update while it is running.
+
+If a background worker’s authorization expires, select **Renew authorization**
+in its panel or full conversation to resume sending messages and replying to
+requests.
+
 ## Search conversations and messages
 
 Use **Search** in the sidebar or **⌘K / Ctrl+K** to find conversation titles and
@@ -64,7 +119,14 @@ messages and include archived chats. Results show matching excerpts; selecting a
 message opens its historical context, with earlier/later navigation and a **Return
 to latest messages** button. Type `>` for new chat, settings and keyboard commands.
 Title search is built in. Enable message search with the packaged
-[workspace search extension](../../examples/deerflow-extension-workspace-search/README.md).
+[workspace search extension](https://github.com/deer-flow/deerflow-extension-workspace-search#readme).
+Install from the DeerFlow checkout root, then follow the extension's configuration
+instructions and restart Gateway.
+
+```bash
+make extension-install SOURCE="deerflow-extension-workspace-search==0.1.0"
+```
+
 Its first search backfills existing history and shows progress while indexing.
 
 ### PostgreSQL upgrade

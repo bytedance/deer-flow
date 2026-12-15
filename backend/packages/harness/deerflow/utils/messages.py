@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
@@ -7,6 +8,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage
 
 ORIGINAL_USER_CONTENT_KEY = "original_user_content"
+_UPLOAD_PREAMBLE = re.compile(r"<(current_uploads|uploaded_files)>[\s\S]*?</\1>\s*")
 SUMMARY_MESSAGE_NAME = "summary"
 SUBAGENT_RESULT_MESSAGE_NAME = "subagent-result"
 
@@ -95,6 +97,14 @@ def strip_injected_user_message_id_suffix(message_id: str | None) -> str | None:
     return message_id
 
 
+def _content_block_text(block: Any) -> str | None:
+    if isinstance(block, str):
+        return block
+    if isinstance(block, Mapping) and isinstance(text := block.get("text"), str):
+        return text
+    return None
+
+
 def message_content_to_text(content: Any) -> str:
     """Extract text from LangChain message content shapes."""
     if content is None:
@@ -105,15 +115,7 @@ def message_content_to_text(content: Any) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        parts: list[str] = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict):
-                text = item.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-        return "\n".join(part for part in parts if part)
+        return "\n".join(text for block in content if (text := _content_block_text(block)))
     return str(content)
 
 
@@ -160,12 +162,89 @@ def message_to_text(message: Any, *, text_attribute_fallback: bool = False) -> s
     return ""
 
 
-def get_original_user_content_text(content: Any, additional_kwargs: Mapping[str, Any] | None) -> str:
+def prompt_block_text(block: Any) -> str | None:
+    """Read user prompt text, excluding attachments such as text-plain documents."""
+    if isinstance(block, Mapping) and block.get("type") not in (None, "text", "input_text"):
+        return None
+    return _content_block_text(block)
+
+
+def get_original_user_content_text(content: Any, additional_kwargs: Mapping[str, Any] | None = None) -> str:
     """Return pre-middleware user text when available, otherwise content text."""
     original_content = (additional_kwargs or {}).get(ORIGINAL_USER_CONTENT_KEY)
     if isinstance(original_content, str):
         return original_content
+    if isinstance(content, list):
+        return "\n".join(text for block in content if (text := prompt_block_text(block)))
     return message_content_to_text(content)
+
+
+class FramedUserText(str):
+    """Request-local framing provenance and original text for the run journal.
+
+    Serializing the string drops its original value and its framing provenance.
+    Callers cannot establish either by supplying text that resembles a frame.
+    """
+
+    def __new__(cls, value: str, original: str):
+        instance = super().__new__(cls, value)
+        instance.original = original
+        return instance
+
+    def __getnewargs__(self) -> tuple[str, str]:
+        return str(self), self.original
+
+
+def split_upload_preamble(content: str | list, original: str | None) -> tuple[str | list, str | list]:
+    """Split off an upload preamble confirmed by the saved original text."""
+    if isinstance(original, str):
+        if isinstance(content, str):
+            prefix = content.removesuffix(original)
+            if content.endswith(original) and (match := _UPLOAD_PREAMBLE.match(prefix)) and match.end() == len(prefix):
+                return prefix, original
+        elif content:
+            first = prompt_block_text(content[0])
+            if first and (match := _UPLOAD_PREAMBLE.match(first)) and match.end() == len(first):
+                remainder = content[1:]
+                raw = [_unframe_user_block(block) for block in remainder]
+                if original in (get_original_user_content_text(raw), message_content_to_text(raw)):
+                    return content[:1], remainder
+    return ("" if isinstance(content, str) else []), content
+
+
+def _unframe_user_block(block: Any) -> Any:
+    if isinstance(block, FramedUserText):
+        return block.original
+    if isinstance(block, Mapping) and isinstance(text := block.get("text"), FramedUserText):
+        return {**block, "text": text.original}
+    return block
+
+
+def resolve_original_user_content(content: Any, original: Any) -> tuple[Any, str]:
+    """Resolve raw message blocks and the editable prompt for history and replay."""
+    if not isinstance(original, str):
+        return content, get_original_user_content_text(content)
+    if isinstance(content, (str, list)):
+        _, content = split_upload_preamble(content, original)
+    if isinstance(content, list) and original == message_content_to_text(content):
+        # Legacy upload markers included plaintext document bodies.
+        return content, get_original_user_content_text(content)
+    return content, original
+
+
+def replace_content_blocks_text(blocks: list, text: str) -> list:
+    """Replace all text at its first position and retain non-text blocks in order."""
+    result = []
+    replaced = False
+    for block in blocks:
+        if prompt_block_text(block) is None:
+            result.append(block)
+        elif not replaced:
+            result.append(text if isinstance(block, str) else {**block, "type": "text", "text": text})
+            replaced = True
+    if not replaced:
+        result.insert(0, {"type": "text", "text": text})
+    return result
 
 
 def restore_original_human_message(message: HumanMessage) -> HumanMessage:
@@ -176,10 +255,8 @@ def restore_original_human_message(message: HumanMessage) -> HumanMessage:
     wrappers and other context.  Run-event history must persist the original
     text without mutating the message that is actually sent to the model.
 
-    Mixed content is already normalized by the sanitization middleware to a
-    single text block.  For defensive compatibility, multiple current text
-    blocks are collapsed at the first text position while every non-text block
-    retains its value and relative order.
+    Request-local frames retain each block's original text. Older checkpoints
+    can have a flattened prompt, and use the saved text to restore it.
     """
     original_content = message.additional_kwargs.get(ORIGINAL_USER_CONTENT_KEY)
     if not isinstance(original_content, str):
@@ -189,26 +266,12 @@ def restore_original_human_message(message: HumanMessage) -> HumanMessage:
     additional_kwargs.pop(ORIGINAL_USER_CONTENT_KEY, None)
 
     content = message.content
-    if isinstance(content, str):
-        restored_content: str | list = original_content
-    elif isinstance(content, list):
-        restored_content = []
-        restored_text = False
-        for block in content:
-            is_string_text = isinstance(block, str)
-            is_mapping_text = isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str)
-            if not is_string_text and not is_mapping_text:
-                restored_content.append(block)
-                continue
-            if restored_text:
-                continue
-            if is_mapping_text:
-                restored_content.append({**block, "text": original_content})
-            else:
-                restored_content.append(original_content)
-            restored_text = True
-        if not restored_text:
-            restored_content.insert(0, {"type": "text", "text": original_content})
+    if isinstance(content, list):
+        content = [_unframe_user_block(block) for block in content]
+        content, original_content = resolve_original_user_content(content, original_content)
+        if get_original_user_content_text(content) != original_content:
+            content = replace_content_blocks_text(content, original_content)
+        restored_content = [{**block, "type": "text"} if isinstance(block, Mapping) and prompt_block_text(block) is not None else block for block in content]
     else:
         restored_content = original_content
 

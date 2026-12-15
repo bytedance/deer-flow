@@ -1,10 +1,15 @@
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 
 from app.gateway.routers import suggestions
+from deerflow.config.app_config import AppConfig
+from deerflow.config.model_config import ModelConfig
+from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.trace_context import request_trace_context
 from deerflow.utils import oneshot_llm
 
@@ -121,6 +126,87 @@ def test_format_conversation_formats_roles():
         suggestions.SuggestionMessage(role="system", content="note"),
     ]
     assert suggestions._format_conversation(messages) == "User: Hi\nAssistant: Hello\nsystem: note"
+
+
+def _suggest_over_http(messages):
+    """Run the route with the real OpenAI client and return the decoded request bodies."""
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-suggest",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "offline-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": '["Q1", "Q2", "Q3"]'}, "finish_reason": "stop"}],
+            },
+        )
+
+    async def suggest():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            config = AppConfig(
+                models=[
+                    ModelConfig(
+                        name="offline-model",
+                        use="langchain_openai:ChatOpenAI",
+                        model="offline-model",
+                        base_url="https://model.invalid/v1",
+                        api_key="test-key",
+                        http_async_client=client,
+                        use_responses_api=False,
+                    )
+                ],
+                sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+            )
+            req = suggestions.SuggestionsRequest(messages=messages, n=3, model_name=None)
+            return await suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=config)
+
+    result = asyncio.run(suggest())
+    assert result.suggestions == ["Q1", "Q2", "Q3"]
+    assert len(requests) == 1
+    return requests[0]
+
+
+def test_generate_suggestions_clips_long_messages_in_prompt():
+    # The web UI sends the full text of the last six messages; after a research
+    # turn that is a multi-thousand-word report, resent on every turn.
+    report = "Findings. " * 5_000
+    body = _suggest_over_http(
+        [
+            suggestions.SuggestionMessage(role="user", content="Write a report on deer antlers"),
+            suggestions.SuggestionMessage(role="assistant", content=report),
+            suggestions.SuggestionMessage(role="user", content="Shorter please"),
+            suggestions.SuggestionMessage(role="assistant", content=report),
+        ]
+    )
+
+    prompt = body["messages"][-1]["content"]
+    assert len(prompt) < 5_000
+    assert "User: Write a report on deer antlers\nAssistant: Findings." in prompt
+    assert "User: Shorter please\n" in prompt
+
+
+def test_generate_suggestions_sends_only_the_most_recent_messages():
+    turns = [suggestions.SuggestionMessage(role="user" if i % 2 == 0 else "assistant", content=f"turn {i:02d}") for i in range(30)]
+
+    prompt = _suggest_over_http(turns)["messages"][-1]["content"]
+
+    sent = [int(line.rsplit(" ", 1)[1]) for line in prompt.splitlines() if line.startswith(("User: turn", "Assistant: turn"))]
+    assert sent == list(range(10, 30))
+
+
+@pytest.mark.parametrize("length", [0, 1, 999, 1000])
+def test_format_conversation_keeps_messages_up_to_the_cap(length):
+    text = "x" * length
+    assert suggestions._format_conversation([suggestions.SuggestionMessage(role="assistant", content=text)]) == f"Assistant: {text}".strip()
+
+
+def test_format_conversation_marks_clipped_messages():
+    formatted = suggestions._format_conversation([suggestions.SuggestionMessage(role="assistant", content="x" * 1001)])
+    assert formatted == "Assistant: " + "x" * 1000 + " …"
 
 
 def test_generate_suggestions_parses_and_limits(monkeypatch):

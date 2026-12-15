@@ -183,6 +183,16 @@ class BlockingCancelDriver(FakeDriver):
         return TaskSnapshot(status=TaskStatus.CANCELLED)
 
 
+def _task_service(repository, drivers):
+    return McpTaskService(
+        repository=repository,
+        drivers=drivers,
+        poll_interval_seconds=5,
+        lease_seconds=120,
+        max_concurrent_polls=3,
+    )
+
+
 def _claimed_row(*, driver_name="fake"):
     return {
         "id": "task-1",
@@ -215,13 +225,7 @@ async def test_submit_persists_remote_handle_before_returning():
     )
     registry = McpTaskDriverRegistry()
     registry.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
     request = TaskSubmitRequest(
         user_id="user-1",
         thread_id="thread-1",
@@ -256,13 +260,7 @@ async def test_submit_cancels_remote_task_when_persistence_fails():
     )
     registry = McpTaskDriverRegistry()
     registry.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
     request = TaskSubmitRequest(
         user_id="user-1",
         thread_id="thread-1",
@@ -302,13 +300,7 @@ async def test_submit_compensates_remote_task_when_thread_incarnation_drifted():
     )
     registry = McpTaskDriverRegistry()
     registry.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
 
     with pytest.raises(McpTaskThreadMismatchError, match="incarnation changed"):
         await service.submit(
@@ -343,13 +335,7 @@ async def test_submit_cancellation_during_persistence_cancels_remote_task():
     )
     registry = McpTaskDriverRegistry()
     registry.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
     request = TaskSubmitRequest(
         user_id="user-1",
         thread_id="thread-1",
@@ -387,13 +373,7 @@ async def test_submit_repeated_cancellation_does_not_interrupt_compensation():
     )
     registry = McpTaskDriverRegistry()
     registry.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
     request = TaskSubmitRequest(
         user_id="user-1",
         thread_id="thread-1",
@@ -435,13 +415,7 @@ async def test_submit_stops_waiting_for_hung_compensation_without_cancelling_it(
     )
     registry = McpTaskDriverRegistry()
     registry.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
     request = TaskSubmitRequest(
         user_id="user-1",
         thread_id="thread-1",
@@ -486,13 +460,7 @@ async def test_submit_cancellation_preserves_cancelled_error_when_compensation_f
     )
     registry = McpTaskDriverRegistry()
     registry.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
     request = TaskSubmitRequest(
         user_id="user-1",
         thread_id="thread-1",
@@ -529,13 +497,7 @@ async def test_submit_cancels_remote_task_when_its_id_exceeds_storage_limit():
     )
     registry = McpTaskDriverRegistry()
     registry.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
 
     with pytest.raises(McpTaskProtocolError, match="remote_task_id.*255"):
         await service.submit(
@@ -570,13 +532,7 @@ async def test_duplicate_remote_handle_is_rejected_without_cancelling_existing_t
     )
     registry = McpTaskDriverRegistry()
     registry.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
 
     with pytest.raises(DuplicateMcpRemoteTaskError, match="already tracked"):
         await service.submit(
@@ -609,13 +565,7 @@ async def test_cancel_task_persists_request_without_calling_remote():
     driver = FakeDriver()
     registry = McpTaskDriverRegistry()
     registry.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
 
     result = await service.cancel_task(
         task_id="task-1",
@@ -643,13 +593,7 @@ async def test_cancel_failure_schedules_retry_from_call_completion_time():
     )
     registry = McpTaskDriverRegistry()
     registry.register("fake", FakeDriver(cancel_error=RuntimeError("cancel unavailable")))
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
     scan_started_at = datetime(2000, 1, 1, tzinfo=UTC)
 
     await service.run_once(now=scan_started_at)
@@ -672,13 +616,7 @@ async def test_cancel_connection_unavailable_fails_locally_instead_of_retrying_f
     )
     registry = McpTaskDriverRegistry()
     registry.register("fake", FakeDriver(cancel_error=McpTaskConnectionUnavailableError(message)))
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
 
     await service.run_once(now=datetime.now(UTC))
 
@@ -1389,13 +1327,7 @@ async def test_submit_preserves_persistence_error_when_compensation_cancel_fails
     )
     registry = McpTaskDriverRegistry()
     registry.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
     request = TaskSubmitRequest(
         user_id="user-1",
         thread_id="thread-1",
@@ -1421,13 +1353,7 @@ async def test_run_once_polls_without_an_llm_and_schedules_next_poll():
     driver = FakeDriver([TaskSnapshot(status=TaskStatus.WORKING, poll_after_seconds=12)])
     registry = McpTaskDriverRegistry()
     registry.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
     scan_started_at = datetime(2000, 1, 1, tzinfo=UTC)
 
     await service.run_once(now=scan_started_at)
@@ -1445,13 +1371,7 @@ async def test_run_once_caps_remote_poll_hint_to_one_day():
     driver = FakeDriver([TaskSnapshot(status=TaskStatus.WORKING, poll_after_seconds=1e20)])
     registry = McpTaskDriverRegistry()
     registry.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
 
     await service.run_once(now=datetime.now(UTC))
 
@@ -1464,13 +1384,7 @@ async def test_run_once_schedules_driver_error_retry_from_poll_completion_time()
     repo = FakeRepository([_claimed_row()])
     registry = McpTaskDriverRegistry()
     registry.register("fake", FakeDriver(error=RuntimeError("network down")))
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
     scan_started_at = datetime(2000, 1, 1, tzinfo=UTC)
 
     await service.run_once(now=scan_started_at)
@@ -1492,13 +1406,7 @@ async def test_run_once_stops_terminal_tasks_but_keeps_input_required_on_a_slow_
     )
     registry = McpTaskDriverRegistry()
     registry.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
 
     await service.run_once(now=datetime.now(UTC))
 
@@ -1542,13 +1450,7 @@ async def test_protocol_error_terminalizes_instead_of_retrying_forever():
     repo = FakeRepository([_claimed_row()])
     registry = McpTaskDriverRegistry()
     registry.register("fake", FakeDriver(error=McpTaskProtocolError("missing structuredContent")))
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
 
     await service.run_once(now=datetime.now(UTC))
 
@@ -1565,13 +1467,7 @@ async def test_connection_unavailable_error_terminalizes_instead_of_retrying_for
     repo = FakeRepository([_claimed_row()])
     registry = McpTaskDriverRegistry()
     registry.register("fake", FakeDriver(error=McpTaskConnectionUnavailableError(message)))
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
 
     await service.run_once(now=datetime.now(UTC))
 
@@ -1588,13 +1484,7 @@ async def test_protocol_error_message_is_bounded_before_terminal_persistence():
     repo = FakeRepository([_claimed_row()])
     registry = McpTaskDriverRegistry()
     registry.register("fake", FakeDriver(error=McpTaskProtocolError(oversized_error)))
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
 
     await service.run_once(now=datetime.now(UTC))
 
@@ -1674,13 +1564,7 @@ async def test_oversized_input_required_payload_terminalizes_without_persisting_
             ]
         ),
     )
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
 
     await service.run_once(now=datetime.now(UTC))
 
@@ -1748,13 +1632,7 @@ async def test_oversized_result_artifact_terminalizes_without_persisting_it():
             ]
         ),
     )
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
 
     await service.run_once(now=datetime.now(UTC))
 
@@ -1780,13 +1658,7 @@ async def test_non_json_numeric_result_is_a_permanent_protocol_failure():
             ]
         ),
     )
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
 
     await service.run_once(now=datetime.now(UTC))
 
@@ -1802,13 +1674,7 @@ async def test_run_once_releases_claim_when_driver_is_missing_or_fails():
     repo = FakeRepository(rows)
     registry = McpTaskDriverRegistry()
     registry.register("broken", FakeDriver(error=RuntimeError("network down")))
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
     now = datetime.now(UTC)
 
     await service.run_once(now=now)
@@ -1834,13 +1700,7 @@ async def test_run_once_isolates_unexpected_failure_to_its_claimed_task(caplog):
     )
     registry = McpTaskDriverRegistry()
     registry.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=registry,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, registry)
 
     with caplog.at_level(logging.ERROR):
         await service.run_once(now=datetime.now(UTC))
@@ -3190,13 +3050,7 @@ async def test_batch_outer_cancellation_releases_started_and_never_started_once(
     ]
     repo = BatchCancellationRepository(rows, phase=phase)
     drivers = McpTaskDriverRegistry()
-    service = McpTaskService(
-        repository=repo,
-        drivers=drivers,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, drivers)
     caller = asyncio.create_task(service.run_once(now=datetime.now(UTC)) if phase == "poll" else service._run_cancellations(now=datetime.now(UTC)))
     repo.caller_task = caller
     driver = OuterCancellingDriver(caller_task=caller, phase=phase)
@@ -3224,13 +3078,7 @@ async def test_batch_child_self_cancellation_releases_once(phase):
     repo = BatchCancellationRepository([_claimed_row()], phase=phase)
     drivers = McpTaskDriverRegistry()
     drivers.register("fake", SelfCancellingDriver())
-    service = McpTaskService(
-        repository=repo,
-        drivers=drivers,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, drivers)
 
     if phase == "poll":
         await service.run_once(now=datetime.now(UTC))
@@ -3499,13 +3347,7 @@ async def test_outer_cancel_returns_before_suppressing_child_and_releases_all_on
         repo = BatchCancellationRepository(_batch_probe_rows(), phase=phase)
         drivers = McpTaskDriverRegistry()
         drivers.register("fake", driver)
-        service = McpTaskService(
-            repository=repo,
-            drivers=drivers,
-            poll_interval_seconds=5,
-            lease_seconds=120,
-            max_concurrent_polls=3,
-        )
+        service = _task_service(repo, drivers)
 
     caller = asyncio.create_task(_run_batch_probe(service, phase))
     await driver.started.wait()
@@ -3542,13 +3384,7 @@ async def test_started_child_swallowing_cancel_then_returning_still_releases_onc
     repo = BatchCancellationRepository([_claimed_row()], phase="poll")
     drivers = McpTaskDriverRegistry()
     drivers.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=drivers,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, drivers)
 
     caller = asyncio.create_task(service.run_once(now=datetime.now(UTC)))
     await driver.started.wait()
@@ -3572,13 +3408,7 @@ async def test_repeated_batch_cancel_preserves_first_cancel_args(monkeypatch):
     repo = BatchCancellationRepository([_claimed_row()], phase="poll")
     drivers = McpTaskDriverRegistry()
     drivers.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=drivers,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, drivers)
 
     caller = asyncio.create_task(service.run_once(now=datetime.now(UTC)))
     await driver.started.wait()
@@ -3606,13 +3436,7 @@ async def test_batch_outer_cancel_releases_duplicate_ids_by_position(monkeypatch
     repo = BatchCancellationRepository(rows, phase="poll")
     drivers = McpTaskDriverRegistry()
     drivers.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=drivers,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, drivers)
 
     caller = asyncio.create_task(service.run_once(now=datetime.now(UTC)))
     await driver.started.wait()
@@ -3841,13 +3665,7 @@ async def test_ordinary_batch_release_completion_same_tick_is_terminal(monkeypat
     repo = OrdinaryReleaseBatchRepository(phase="poll", outcome="same_tick")
     drivers = McpTaskDriverRegistry()
     drivers.register("fake", FakeDriver(error=RuntimeError("poll failed")))
-    service = McpTaskService(
-        repository=repo,
-        drivers=drivers,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, drivers)
     caller = asyncio.create_task(_run_batch_probe(service, "poll"))
     repo.caller_task = caller
 
@@ -3904,13 +3722,7 @@ async def test_inner_ordinary_release_cancellation_does_not_kill_poller(caplog):
     repo = OrdinaryReleaseBatchRepository(phase="poll", outcome="self_cancel")
     drivers = McpTaskDriverRegistry()
     drivers.register("fake", FakeDriver(error=RuntimeError("poll failed")))
-    service = McpTaskService(
-        repository=repo,
-        drivers=drivers,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, drivers)
 
     try:
         with caplog.at_level(logging.ERROR):
@@ -3967,13 +3779,7 @@ async def test_same_tick_outer_cancellation_wins_over_inner_ordinary_release(cap
     repo = OrdinaryReleaseBatchRepository(phase="poll", outcome="same_tick_self_cancel")
     drivers = McpTaskDriverRegistry()
     drivers.register("fake", FakeDriver(error=RuntimeError("poll failed")))
-    service = McpTaskService(
-        repository=repo,
-        drivers=drivers,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, drivers)
     caller = asyncio.create_task(_run_batch_probe(service, "poll"))
     repo.caller_task = caller
 
@@ -4090,13 +3896,7 @@ async def test_poll_retry_release_hang_does_not_block_run_once(monkeypatch):
     repo = HangingReleaseRepo()
     drivers = McpTaskDriverRegistry()
     drivers.register("fake", FakeDriver(error=RuntimeError("poll failed")))
-    service = McpTaskService(
-        repository=repo,
-        drivers=drivers,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, drivers)
     try:
         await asyncio.wait_for(service.run_once(now=datetime.now(UTC)), timeout=0.2)
     finally:
@@ -4221,6 +4021,7 @@ def test_failing_release_does_not_leak_unretrieved_shield_exception(tmp_path):
                     "consecutive_poll_error_count": 0,
                 }
                 self.claimed = False
+                self.release_error = None
 
             async def claim_due_tasks(self, **_kw):
                 if self.claimed:
@@ -4228,7 +4029,11 @@ def test_failing_release_does_not_leak_unretrieved_shield_exception(tmp_path):
                 self.claimed = True
                 return [dict(self.row)]
 
+            async def renew_control_claim(self, task_id, **kw):
+                return task_id == self.row["id"] and kw["lease_token"] == self.row["lease_token"]
+
             async def release_claim(self, task_id, **kw):
+                self.release_error = kw["error"]
                 raise RuntimeError("release db down")
 
         class Driver:
@@ -4240,10 +4045,14 @@ def test_failing_release_does_not_leak_unretrieved_shield_exception(tmp_path):
             drivers = McpTaskDriverRegistry()
             drivers.register("fake", Driver())
             service = McpTaskService(
-                repository=repo, drivers=drivers,
-                poll_interval_seconds=5, lease_seconds=120, max_concurrent_polls=3,
+                repository=repo,
+                drivers=drivers,
+                poll_interval_seconds=5,
+                lease_seconds=120,
+                max_concurrent_polls=3,
             )
             await service.run_once(now=datetime.now(UTC))
+            assert repo.release_error == "poll down", repo.release_error
             del service, repo, drivers
             for _ in range(20):
                 gc.collect()
@@ -4268,6 +4077,7 @@ def test_failing_release_does_not_leak_unretrieved_shield_exception(tmp_path):
         cwd=backend_dir,
         env=env,
     )
+    assert result.returncode == 0, result.stderr
     assert "UNRETRIEVED" not in result.stdout, result.stderr
 
 
@@ -4278,13 +4088,7 @@ async def test_poll_cancellation_releases_only_the_current_poll_lease():
     drivers = McpTaskDriverRegistry()
     drivers.register("fake", driver)
     now = datetime.now(UTC)
-    service = McpTaskService(
-        repository=repo,
-        drivers=drivers,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, drivers)
 
     task = asyncio.create_task(
         service._run_claimed_batch(
@@ -4314,13 +4118,7 @@ async def test_poll_cancellation_preserves_cancelled_error_when_release_fails(ca
     drivers = McpTaskDriverRegistry()
     drivers.register("fake", driver)
     now = datetime.now(UTC)
-    service = McpTaskService(
-        repository=repo,
-        drivers=drivers,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, drivers)
 
     task = asyncio.create_task(
         service._run_claimed_batch(
@@ -4350,13 +4148,7 @@ async def test_cancel_batch_releases_claim_when_cancelled():
     driver = FakeDriver()
     drivers = McpTaskDriverRegistry()
     drivers.register("fake", driver)
-    service = McpTaskService(
-        repository=repo,
-        drivers=drivers,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, drivers)
     record = _claimed_row()
 
     task = asyncio.create_task(
@@ -4380,13 +4172,7 @@ async def test_cancel_batch_preserves_cancellation_when_release_fails(caplog):
     repo = CancellationBlockingApplyRepo(release_error=RuntimeError("release unavailable"))
     drivers = McpTaskDriverRegistry()
     drivers.register("fake", FakeDriver())
-    service = McpTaskService(
-        repository=repo,
-        drivers=drivers,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, drivers)
 
     task = asyncio.create_task(
         service._run_claimed_batch(
@@ -4410,13 +4196,7 @@ async def test_cancel_batch_repeated_cancellation_does_not_interrupt_release():
     repo = CancellationBlockingApplyRepo(block_release=True)
     drivers = McpTaskDriverRegistry()
     drivers.register("fake", FakeDriver())
-    service = McpTaskService(
-        repository=repo,
-        drivers=drivers,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, drivers)
 
     task = asyncio.create_task(
         service._run_claimed_batch(
@@ -4442,13 +4222,7 @@ async def test_cancel_failure_release_is_not_restarted_after_caller_cancellation
     repo = CancellationBlockingApplyRepo(block_release=True)
     drivers = McpTaskDriverRegistry()
     drivers.register("fake", FakeDriver(cancel_error=RuntimeError("remote unavailable")))
-    service = McpTaskService(
-        repository=repo,
-        drivers=drivers,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
+    service = _task_service(repo, drivers)
 
     task = asyncio.create_task(
         service._run_claimed_batch(

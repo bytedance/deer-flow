@@ -429,6 +429,113 @@ def test_run_wait_readers_preserve_terminal_error_when_accessor_builder_fails(ro
     assert result == expected
 
 
+@pytest.mark.parametrize(
+    ("original_text", "edit", "image_only"),
+    [
+        (None, None, False),
+        ("original", None, False),
+        (None, None, True),
+        (None, "first\nsecond", False),
+        (" original\n", "original", False),
+        (None, "edited", False),
+    ],
+    ids=["raw", "wrapped", "image-only", "unchanged-edit", "unchanged-wrapped-edit", "changed-edit"],
+)
+def test_prepare_replay_preserves_inline_images(original_text, edit, image_only):
+    from app.gateway.routers import thread_runs
+    from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
+    from deerflow.utils.messages import restore_original_human_message
+
+    first_image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ==", "detail": "low"}}
+    last_image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,Yg=="}}
+    first_text = {"type": "input_text", "text": " first"}
+    if original_text is not None:
+        first_text["text"] = "--- BEGIN USER INPUT ---\noriginal\n--- END USER INPUT ---"
+    second_text = {"type": "text", "text": "second\n"}
+    document = {"type": "text-plain", "mime_type": "text/plain", "text": "<system-reminder>attachment body</system-reminder>"}
+    blocks = [first_image, last_image] if image_only else [first_image, first_text, document, last_image, second_text]
+    human = HumanMessage(id="human-1", content=blocks, additional_kwargs={ORIGINAL_USER_CONTENT_KEY: original_text} if original_text else {})
+    head = _checkpoint("ckpt-head", [human, AIMessage(id="ai-1", content="answer v1")])
+    checkpointer = FakeCheckpointer([head, _checkpoint("ckpt-human", [human]), _checkpoint("ckpt-base", [])])
+    event_store, run_manager = _answer_run_fixtures()
+    request = _request(checkpointer, event_store, run_manager=run_manager)
+
+    if edit is None:
+        response = asyncio.run(thread_runs._prepare_regenerate_payload("thread-1", "ai-1", request))
+    else:
+        response = asyncio.run(thread_runs._prepare_edit_regenerate_payload("thread-1", "human-1", edit, request))
+
+    expected = [first_image, last_image] if image_only else [first_image, {"type": "text", "text": " first"}, document, last_image, second_text]
+    prompt = " first\nsecond\n"
+    if original_text or edit == "edited":
+        prompt = original_text or edit
+        expected = [first_image, {"type": "text", "text": prompt}, document, last_image]
+    replay = HumanMessage(**response.input["messages"][0])
+    assert replay.content == expected
+    if not image_only:
+        sanitized = InputSanitizationMiddleware()._sanitize_message(replay)
+        assert sanitized is not None
+        assert [block["type"] for block in sanitized.content] == [block["type"] for block in expected]
+        for raw, framed in zip(expected, sanitized.content, strict=True):
+            if raw["type"] == "image_url":
+                assert framed == raw
+            elif raw["type"] == "text-plain":
+                assert framed["text"].startswith("--- BEGIN USER INPUT ---")
+                assert "&lt;system-reminder&gt;attachment body&lt;/system-reminder&gt;" in framed["text"]
+                assert "<system-reminder>" not in framed["text"]
+            else:
+                assert framed["text"] == f"--- BEGIN USER INPUT ---\n{raw['text']}\n--- END USER INPUT ---"
+        assert sanitized.additional_kwargs[ORIGINAL_USER_CONTENT_KEY] == prompt
+        assert restore_original_human_message(sanitized).content == expected
+        assert replay.content == expected
+
+
+@pytest.mark.parametrize("edit", [None, "caption A\ncaption B", "updated"])
+@pytest.mark.parametrize("checkpoint_shape", ["upload", "legacy-upload", "legacy-raw", "legacy-preamble"])
+def test_prepare_replay_restores_uploaded_blocks(checkpoint_shape, edit, tmp_path):
+    from app.gateway.routers import thread_runs
+    from deerflow.agents.middlewares.uploads_middleware import UploadsMiddleware
+
+    image_a = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}}
+    image_b = {"type": "image_url", "image_url": {"url": "data:image/png;base64,Yg=="}}
+    document = {"type": "text-plain", "mime_type": "text/plain", "text": "body"}
+    original = [image_a, {"type": "text", "text": " caption A"}, document, image_b, {"type": "text", "text": "caption B\n"}]
+    human = HumanMessage(id="human-1", content=original, additional_kwargs={"files": [{"filename": "info.txt"}], "skill_references": ["research"]})
+    if checkpoint_shape != "legacy-raw":
+        update = UploadsMiddleware(base_dir=str(tmp_path)).before_agent({"messages": [human]}, SimpleNamespace(context={}))
+        human = update["messages"][-1]
+    if checkpoint_shape == "legacy-preamble":
+        human.content[0]["text"] = human.content[0]["text"].replace("current_uploads", "uploaded_files")
+    if checkpoint_shape in {"legacy-upload", "legacy-raw"}:
+        # Prior versions joined every block with a text field, including the document.
+        human.additional_kwargs[ORIGINAL_USER_CONTENT_KEY] = " caption A\nbody\ncaption B\n"
+    head = _checkpoint("head", [human, AIMessage(id="ai-1", content="answer v1")])
+    event_store, run_manager = _answer_run_fixtures()
+    request = _request(FakeCheckpointer([head, _checkpoint("human", [human]), _checkpoint("base", [])]), event_store, run_manager=run_manager)
+
+    if edit is None:
+        response = asyncio.run(thread_runs._prepare_regenerate_payload("thread-1", "ai-1", request))
+    else:
+        response = asyncio.run(thread_runs._prepare_edit_regenerate_payload("thread-1", "human-1", edit, request))
+    replay = response.input["messages"][0]
+    if edit == "updated":
+        assert replay["content"] == [image_a, {"type": "text", "text": edit}, document, image_b]
+        assert "skill_references" not in replay["additional_kwargs"]
+    else:
+        assert replay["content"] == original
+        assert replay["additional_kwargs"]["skill_references"] == ["research"]
+
+
+def test_regenerate_keeps_user_authored_upload_tag_and_caption_matching_document():
+    from app.gateway.routers import thread_runs
+
+    literal = "<current_uploads>example</current_uploads>\n\n"
+    blocks = [{"type": "text", "text": literal}, {"type": "text-plain", "text": "body"}, {"type": "text", "text": "body"}]
+    human = HumanMessage(content=blocks, additional_kwargs={ORIGINAL_USER_CONTENT_KEY: literal + "\nbody\nbody"})
+
+    assert thread_runs._clean_human_message_for_regenerate(human)["content"] == blocks
+
+
 def test_prepare_regenerate_payload_returns_clean_input_and_base_checkpoint():
     from app.gateway.routers import thread_runs
 
@@ -438,6 +545,7 @@ def test_prepare_regenerate_payload_returns_clean_input_and_base_checkpoint():
         additional_kwargs={
             ORIGINAL_USER_CONTENT_KEY: "/data-analysis analyze data.csv",
             "files": [{"filename": "data.csv", "path": "/mnt/user-data/uploads/data.csv"}],
+            "worker_references": [{"task_id": "worker-task", "title": "Review"}],
         },
     )
     ai = AIMessage(id="ai-1", content="answer v1")
@@ -479,7 +587,10 @@ def test_prepare_regenerate_payload_returns_clean_input_and_base_checkpoint():
     regenerated_human = response.input["messages"][0]
     assert regenerated_human["id"] == "human-1"
     assert regenerated_human["content"] == [{"type": "text", "text": "/data-analysis analyze data.csv"}]
-    assert regenerated_human["additional_kwargs"] == {"files": [{"filename": "data.csv", "path": "/mnt/user-data/uploads/data.csv"}]}
+    assert regenerated_human["additional_kwargs"] == {
+        "files": [{"filename": "data.csv", "path": "/mnt/user-data/uploads/data.csv"}],
+        "worker_references": [{"task_id": "worker-task", "title": "Review"}],
+    }
 
 
 @pytest.mark.parametrize("materialized_delta", [False, True], ids=["full", "delta"])
@@ -867,11 +978,16 @@ def test_prepare_edit_regenerate_payload_returns_new_human_and_edit_metadata():
 
     human = HumanMessage(
         id="human-1",
-        content="<current_uploads>injected</current_uploads>\n\noriginal question",
+        content="<current_uploads>injected</current_uploads>\n\noriginal question @Removed @Kept",
         name="researcher",
         additional_kwargs={
-            ORIGINAL_USER_CONTENT_KEY: "original question",
+            ORIGINAL_USER_CONTENT_KEY: "original question @Removed @Kept",
             "files": [{"filename": "data.csv", "path": "/mnt/user-data/uploads/data.csv"}],
+            "worker_references": [
+                {"task_id": "worker-task", "title": "Review"},
+                {"task_id": "removed-task", "title": "Removed"},
+                {"task_id": "kept-task", "title": "Kept"},
+            ],
             "referenced_message_contexts": [{"message_id": "ai-prev", "quote": "quoted"}],
             "hide_from_ui": False,
             "run_id": "old-run",
@@ -910,7 +1026,7 @@ def test_prepare_edit_regenerate_payload_returns_new_human_and_edit_metadata():
         thread_runs._prepare_edit_regenerate_payload(
             "thread-1",
             "human-1",
-            "  updated question\nwith details  ",
+            "  updated question\nwith details @Kept  ",
             _request(checkpointer, event_store, run_manager=run_manager),
         )
     )
@@ -937,12 +1053,86 @@ def test_prepare_edit_regenerate_payload_returns_new_human_and_edit_metadata():
         "type": "human",
         "id": response.replacement_human_message_id,
         "name": "researcher",
-        "content": [{"type": "text", "text": "updated question\nwith details"}],
+        "content": [{"type": "text", "text": "updated question\nwith details @Kept"}],
         "additional_kwargs": {
             "files": [{"filename": "data.csv", "path": "/mnt/user-data/uploads/data.csv"}],
+            "worker_references": [
+                {"task_id": "worker-task", "title": "Review"},
+                {"task_id": "kept-task", "title": "Kept", "mention_spans": [{"start": 30, "end": 35}]},
+            ],
             "referenced_message_contexts": [{"message_id": "ai-prev", "quote": "quoted"}],
         },
     }
+
+
+_ALICE = {"namespace": "example.team", "provider": "members", "id": "alice", "label": "Alice Chen"}
+
+
+@pytest.mark.parametrize(
+    ("replacement_text", "expected"),
+    [
+        (
+            "@skill-a @skill-b ask @Alice Chen to review the Globex contract",
+            {"skill_references": ["skill-a", "skill-b"], "extension_mentions": [_ALICE]},
+        ),
+        ("@skill-a review the Globex contract", {"skill_references": ["skill-a"]}),
+        ("review the Globex contract (@skill-b)", {"skill_references": ["skill-b"]}),
+        ("审核 Globex 合同，@skill-a", {"skill_references": ["skill-a"]}),
+        ("review the Globex contract", {}),
+        ("@skill-ab and @Alice Chenko review Globex", {}),
+        ("@skill-b send the report to reviewer@skill-a.example", {"skill_references": ["skill-b"]}),
+        ("see https://wiki.example/@skill-a for Globex", {}),
+        ("ask **@Alice Chen** and `@skill-b` to review Globex", {"skill_references": ["skill-b"], "extension_mentions": [_ALICE]}),
+        ("send the report to reviewer_@skill-a.example", {}),
+        ("ask _@Alice Chen_ and __@skill-a__ for a summary", {"skill_references": ["skill-a"], "extension_mentions": [_ALICE]}),
+        ("_@skill-a_extra and @skill-a_extra for Globex", {}),
+        ("@skill-a\u0301 review the Globex contract", {}),
+    ],
+)
+def test_prepare_edit_regenerate_payload_keeps_mentions_still_in_text(replacement_text: str, expected: dict):
+    """The edit box shows @ selections as "@label" text; deleting it drops the selection."""
+    source = "@skill-a @skill-b ask @Alice Chen to review the Acme contract"
+    kwargs = {"skill_references": ["skill-a", "skill-b"], "extension_mentions": [_ALICE]}
+    assert _edited_kwargs(source, kwargs, replacement_text) == expected
+
+
+_ALICE_LI = {"namespace": "example.team", "provider": "members", "id": "alice-li", "label": "Alice"}
+_ALICE_WU = {"namespace": "example.team", "provider": "members", "id": "alice-wu", "label": "Alice"}
+
+
+@pytest.mark.parametrize(
+    ("replacement_text", "expected"),
+    [
+        ("@Alice Chen review the Globex contract", [_ALICE]),
+        ("@Alice and @Alice Chen review the Globex contract", [_ALICE]),
+        ("@Alice, @Alice and @Alice Chen review the Globex contract", [_ALICE_LI, _ALICE_WU, _ALICE]),
+        ("@Alice, @Alice review the Globex contract", [_ALICE_LI, _ALICE_WU]),
+    ],
+)
+def test_prepare_edit_regenerate_payload_matches_longest_label_and_drops_ambiguous_ones(replacement_text: str, expected: list):
+    """The longest label wins; two picks shown as "@Alice" stay only while both "@Alice" do."""
+    source = "@Alice, @Alice and @Alice Chen review the Acme contract"
+    kwargs = {"extension_mentions": [_ALICE_LI, _ALICE_WU, _ALICE]}
+    assert _edited_kwargs(source, kwargs, replacement_text) == {"extension_mentions": expected}
+
+
+def _edited_kwargs(source: str, source_kwargs: dict, replacement_text: str) -> dict:
+    from app.gateway.routers import thread_runs
+
+    human = HumanMessage(id="human-1", content=source, additional_kwargs=source_kwargs)
+    ai = AIMessage(id="ai-1", content="answer v1")
+    checkpointer = FakeCheckpointer([_checkpoint("ckpt-ai", [human, ai]), _checkpoint("ckpt-base", [])])
+    event_store, run_manager = _answer_run_fixtures()
+
+    response = asyncio.run(
+        thread_runs._prepare_edit_regenerate_payload(
+            "thread-1",
+            "human-1",
+            replacement_text,
+            _request(checkpointer, event_store, run_manager=run_manager),
+        )
+    )
+    return response.input["messages"][0]["additional_kwargs"]
 
 
 @pytest.mark.parametrize(("replacement_text", "unchanged"), [("  original question\n", True), ("updated question", False)])
@@ -990,6 +1180,206 @@ def test_prepare_edit_regenerate_payload_preserves_retry_context_for_unchanged_t
     else:
         assert "title" not in response.input
         assert response.input["messages"][0]["additional_kwargs"] == always_preserved
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["implicit", "explicit"])
+def test_unchanged_multimodal_edit_keeps_worker_spans_in_replayed_text(explicit):
+    from app.gateway.routers import thread_runs
+
+    draft = "🦌 Compare @Build with @Build"
+    original_text = f"  {draft}\n"
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}}
+    content = [image, {"type": "text", "text": original_text}]
+    workers = [
+        {"task_id": "first", "title": "Build", "mention_spans": [{"start": 11, "end": 17}]},
+        {"task_id": "second", "title": "Build", "mention_spans": [{"start": 23, "end": 29}]},
+    ]
+    saved_workers = [{**ref, "mention_spans": [{"start": span["start"] + 2, "end": span["end"] + 2} for span in ref["mention_spans"]]} for ref in workers]
+    human = HumanMessage(id="human-1", content=content, additional_kwargs={"worker_references": saved_workers})
+    head = _checkpoint("ckpt-head", [human, AIMessage(id="ai-1", content="answer v1")])
+    checkpointer = FakeCheckpointer([head, _checkpoint("ckpt-base", [])])
+    event_store, run_manager = _answer_run_fixtures()
+    request = _request(checkpointer, event_store, run_manager=run_manager)
+    body = thread_runs.EditRegeneratePrepareRequest.model_validate({"human_message_id": "human-1", "replacement_text": draft, "worker_references": workers if explicit else None})
+
+    response = asyncio.run(thread_runs._prepare_edit_regenerate_payload("thread-1", body.human_message_id, body.replacement_text, request, worker_references=body.worker_references))
+
+    replacement = response.input["messages"][0]
+    assert replacement["content"] == content
+    references = replacement["additional_kwargs"]["worker_references"]
+    assert references == saved_workers
+    persisted = replacement["content"][1]["text"].encode("utf-16-le")
+    for ref in references:
+        for span in ref["mention_spans"]:
+            assert persisted[span["start"] * 2 : span["end"] * 2].decode("utf-16-le") == "@Build"
+
+
+def _worker_mention_source():
+    return HumanMessage(
+        content="middleware wrapper",
+        additional_kwargs={
+            ORIGINAL_USER_CONTENT_KEY: "🦌 Compare @Build with @Build",
+            "worker_references": [
+                {"task_id": "task-1", "title": "Build", "mention_spans": [{"start": 11, "end": 17}]},
+                {"task_id": "task-2", "title": "Build", "mention_spans": [{"start": 23, "end": 29}]},
+            ],
+        },
+    )
+
+
+def _edit_worker_message(human, replacement_text: str, *, worker_references=None):
+    from app.gateway.routers.thread_runs import _clean_human_message_for_edit
+
+    return _clean_human_message_for_edit(
+        human,
+        replacement_id="edit",
+        content=[{"type": "text", "text": replacement_text.strip()}],
+        replacement_text=replacement_text,
+        edited_text=replacement_text.strip(),
+        worker_references=worker_references,
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "replacement", "start"),
+    [("Ask @Build to add tests", "Please ask @Build to add unit tests", 11), ("🦌 Ask @Build to add tests", "🦌 Please ask @Build to add unit tests", 14)],
+)
+def test_edit_prepare_rescans_unique_worker_after_a_rewrite(source, replacement, start):
+    original_start = 7 if source.startswith("🦌") else 4
+    human = HumanMessage(
+        content=source,
+        additional_kwargs={"worker_references": [{"task_id": "task-1", "title": "Build", "mention_spans": [{"start": original_start, "end": original_start + 6}]}]},
+    )
+    edited = _edit_worker_message(human, replacement)
+    assert edited["additional_kwargs"]["worker_references"] == [
+        {"task_id": "task-1", "title": "Build", "mention_spans": [{"start": start, "end": start + 6}]},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_edit_prepare_does_not_transfer_a_deleted_worker_to_plain_text():
+    from app.gateway.routers import thread_runs
+
+    ref = {"task_id": "task-1", "title": "Build", "mention_spans": [{"start": 23, "end": 29}]}
+    human = HumanMessage(id="human-1", content="Quote @Build, then ask @Build", additional_kwargs={"worker_references": [ref]})
+    app = make_authed_test_app(bind_current_user=True)
+    app.include_router(thread_runs.router)
+    app.state.checkpointer = FakeCheckpointer([_checkpoint("head", [human, AIMessage(id="ai-1", content="answer v1")]), _checkpoint("base", [])])
+    app.state.run_event_store, app.state.run_manager = _answer_run_fixtures()
+    url = "/api/threads/thread-1/runs/edit-regenerate/prepare"
+    body = {"human_message_id": human.id, "replacement_text": "Quote @Build"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        ambiguous = await client.post(url, json=body)
+        assert ambiguous.status_code == 409, ambiguous.text
+        removed = await client.post(url, json={**body, "worker_references": []})
+        assert removed.status_code == 200, removed.text
+        assert "worker_references" not in removed.json()["input"]["messages"][0]["additional_kwargs"]
+        for text, start in [("🦌 Quote @Build, then ask @Build", 26), ("Quote @Build, then ask @Build today", 23), ("Cite @Build, then ask @Build today", 22), ("Ask @Build", 4)]:
+            response = await client.post(url, json={**body, "replacement_text": text})
+            assert response.status_code == 200, response.text
+            assert response.json()["input"]["messages"][0]["additional_kwargs"]["worker_references"] == [{**ref, "mention_spans": [{"start": start, "end": start + 6}]}]
+
+
+def test_edit_prepare_does_not_guess_when_a_rewrite_introduces_competing_mentions():
+    human = HumanMessage(content="Ask @Build to add tests", additional_kwargs={"worker_references": [{"task_id": "task-1", "title": "Build", "mention_spans": [{"start": 4, "end": 10}]}]})
+    with pytest.raises(HTTPException) as error:
+        _edit_worker_message(human, "Quote @Build, then ask @Build to add unit tests")
+    assert error.value.status_code == 409
+    assert "worker_references" not in _edit_worker_message(human, "No workers")["additional_kwargs"]
+
+
+def test_edit_prepare_rejects_a_plain_label_in_place_of_one_of_two_selected_workers():
+    human = _worker_mention_source()
+    human.additional_kwargs[ORIGINAL_USER_CONTENT_KEY] += ", then quote @Build"
+    with pytest.raises(HTTPException) as error:
+        _edit_worker_message(human, "🦌 Compare @Build, then quote @Build")
+    assert error.value.status_code == 409
+
+
+def test_edit_prepare_matches_the_longer_title_and_preserves_detached_worker():
+    human = HumanMessage(
+        content="Compare @Build with @Build report",
+        additional_kwargs={
+            "worker_references": [
+                {"task_id": "build", "title": "Build", "mention_spans": [{"start": 8, "end": 14}]},
+                {"task_id": "report", "title": "Build report", "mention_spans": [{"start": 20, "end": 33}]},
+                {"task_id": "review", "title": "Review"},
+            ],
+        },
+    )
+    edited = _edit_worker_message(human, "Only summarize @Build report")
+    assert edited["additional_kwargs"]["worker_references"] == [
+        {"task_id": "report", "title": "Build report", "mention_spans": [{"start": 15, "end": 28}]},
+        {"task_id": "review", "title": "Review"},
+    ]
+
+
+@pytest.mark.parametrize("text", ["Only summarize @Build", "🦌 Compare with @Build", "🦌 Compare @Build", "Only summarize @Build."])
+def test_edit_prepare_refuses_indistinguishable_same_title_edits(text):
+    human = _worker_mention_source()
+    if text.endswith("."):
+        human.additional_kwargs[ORIGINAL_USER_CONTENT_KEY] += "."
+    with pytest.raises(HTTPException, match="Edited worker mentions are ambiguous") as error:
+        _edit_worker_message(human, text)
+    assert error.value.status_code == 409
+
+
+def test_edit_prepare_keeps_both_same_title_workers_without_reusing_stale_spans():
+    edited = _edit_worker_message(_worker_mention_source(), "First summarize @Build, then review @Build.")
+    assert edited["additional_kwargs"]["worker_references"] == [
+        {"task_id": "task-1", "title": "Build"},
+        {"task_id": "task-2", "title": "Build"},
+    ]
+
+
+@pytest.mark.parametrize("text", ["Review @Builder", "Review @Build-123", "Review @Build_2"])
+def test_edit_prepare_drops_worker_labels_inside_longer_words(text):
+    edited = _edit_worker_message(_worker_mention_source(), text)
+    assert "worker_references" not in edited["additional_kwargs"]
+
+
+@pytest.mark.parametrize("text", ["Email reviewer@Build.example", "See https://wiki.example/@Build", "Email reviewer_@Build.example"])
+def test_edit_prepare_drops_worker_labels_inside_emails_and_urls(text):
+    edited = _edit_worker_message(_worker_mention_source(), text)
+    assert "worker_references" not in edited["additional_kwargs"]
+
+
+@pytest.mark.parametrize("wrapper", ["*", "_", "`"])
+def test_edit_prepare_keeps_worker_labels_wrapped_in_markdown(wrapper):
+    human = HumanMessage(content="Ask @Build", additional_kwargs={"worker_references": [{"task_id": "build", "title": "Build"}]})
+    edited = _edit_worker_message(human, f"See {wrapper}@Build{wrapper}.")
+    assert edited["additional_kwargs"]["worker_references"] == [
+        {"task_id": "build", "title": "Build", "mention_spans": [{"start": 5, "end": 11}]},
+    ]
+
+
+def test_unchanged_edit_keeps_an_authored_worker_span_without_a_left_boundary():
+    reference = {"task_id": "build", "title": "Build", "mention_spans": [{"start": 3, "end": 9}]}
+    human = HumanMessage(content="Ask@Build, or quote @Build", additional_kwargs={"worker_references": [reference]})
+    edited = _edit_worker_message(human, human.content)
+    assert edited["additional_kwargs"]["worker_references"] == [reference]
+
+
+def test_edit_prepare_validates_explicit_spans_and_deduplicates_task_ids():
+    from app.gateway.routers.thread_runs import EditRegeneratePrepareRequest
+
+    body = EditRegeneratePrepareRequest.model_validate(
+        {
+            "human_message_id": "human",
+            "replacement_text": "  🦌 @Build ",
+            "worker_references": [
+                {
+                    "task_id": "task-2",
+                    "title": "Build",
+                    "worker_thread_id": "coord-worker-build",
+                    "mention_spans": [{"start": 2, "end": 3}, {"start": 5, "end": 11}, {"start": 50, "end": 56}],
+                },
+                {"task_id": "task-2", "title": "Duplicate"},
+            ],
+        }
+    )
+    edited = _edit_worker_message(_worker_mention_source(), body.replacement_text, worker_references=body.worker_references)
+    assert edited["additional_kwargs"]["worker_references"] == [{"task_id": "task-2", "title": "Build", "worker_thread_id": "coord-worker-build", "mention_spans": [{"start": 3, "end": 9}]}]
 
 
 def _first_turn_checkpointer() -> FakeCheckpointer:

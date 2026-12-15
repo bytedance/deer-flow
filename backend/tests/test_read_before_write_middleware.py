@@ -2,6 +2,7 @@
 
 import hashlib
 import posixpath
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -578,6 +579,111 @@ class TestErrorStringSandboxes:
         write_handler = MagicMock(return_value=ToolMessage(content="OK", tool_call_id="call-1", name="write_file"))
         result = mw.wrap_tool_call(write_request, write_handler)
         write_handler.assert_called_once()
+        assert result.status != "error"
+
+
+class TestMarkedErrorContent:
+    """A genuine file may start with ``Error:``.
+
+    A provider that declares ``marks_read_failures`` returns real content as a
+    plain string and marks only failed reads, so this content is inspectable:
+    the gate must require a read instead of failing open on the prefix.
+    """
+
+    PATH = "/mnt/user-data/outputs/log.txt"
+    CONTENT = "Error: disk full\nretry after 30s\n"
+
+    def _middleware(self):
+        from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+
+        files = {self.PATH: self.CONTENT}
+
+        def reader(_runtime, path):
+            normalized = posixpath.normpath(path)
+            if normalized not in files:
+                raise FileNotFoundError(path)
+            return files[normalized]
+
+        return ReadBeforeWriteMiddleware(content_reader=reader)
+
+    @staticmethod
+    def _runtime():
+        return SimpleNamespace(state={"sandbox": {"sandbox_id": "sb-1"}}, context={"thread_id": "t-test"})
+
+    @staticmethod
+    def _request(name, args, runtime, messages=(), tool_call_id="call-1"):
+        return ToolCallRequest(
+            tool_call={"name": name, "args": args, "id": tool_call_id},
+            tool=None,
+            state={"messages": list(messages)},
+            runtime=runtime,
+        )
+
+    @staticmethod
+    def _provider(*, marks_read_failures):
+        sandbox = SimpleNamespace(marks_read_failures=marks_read_failures)
+        return SimpleNamespace(get=lambda sandbox_id: sandbox)
+
+    def test_genuine_error_prefixed_content_is_gated(self):
+        mw = self._middleware()
+        request = self._request("write_file", {"description": "d", "path": self.PATH, "content": "v2"}, self._runtime())
+        handler = MagicMock()
+
+        with patch("deerflow.sandbox.tools.get_sandbox_provider", return_value=self._provider(marks_read_failures=True)):
+            result = mw.wrap_tool_call(request, handler)
+
+        handler.assert_not_called()
+        assert result.status == "error"
+
+    def test_reading_genuine_error_prefixed_content_marks_it(self):
+        mw = self._middleware()
+        runtime = self._runtime()
+        read_request = self._request("read_file", {"description": "d", "path": self.PATH}, runtime, tool_call_id="r1")
+        read_handler = MagicMock(return_value=ToolMessage(content=self.CONTENT, tool_call_id="r1", name="read_file"))
+
+        with patch("deerflow.sandbox.tools.get_sandbox_provider", return_value=self._provider(marks_read_failures=True)):
+            read_result = mw.wrap_tool_call(read_request, read_handler)
+        assert read_result.additional_kwargs["deerflow_read_mark"]["hash"] == _sha(self.CONTENT)
+
+        write_request = self._request("write_file", {"description": "d", "path": self.PATH, "content": "v2"}, runtime, [read_result])
+        write_handler = MagicMock(return_value=ToolMessage(content="OK", tool_call_id="call-1", name="write_file"))
+        with patch("deerflow.sandbox.tools.get_sandbox_provider", return_value=self._provider(marks_read_failures=True)):
+            result = mw.wrap_tool_call(write_request, write_handler)
+
+        write_handler.assert_called_once()
+        assert result.status != "error"
+
+    def test_a_failed_read_does_not_stamp_a_mark(self):
+        """A recovered follow-up read must not stamp a version the model
+        never saw: the tool reports the marked failure as an error result, so
+        the middleware skips the mark before re-reading the file."""
+        from deerflow.sandbox import tools as sandbox_tools
+        from deerflow.sandbox.read_failure import ReadFailureText
+
+        mw = self._middleware()
+        runtime = self._runtime()
+        runtime.tool_call_id = "r1"
+        read_request = self._request("read_file", {"description": "d", "path": self.PATH}, runtime, tool_call_id="r1")
+
+        with (
+            patch("deerflow.sandbox.tools.get_sandbox_provider", return_value=self._provider(marks_read_failures=True)),
+            patch("deerflow.sandbox.tools.read_current_file_content", return_value=ReadFailureText("Error: No such file")),
+        ):
+            tool_result = sandbox_tools.read_file_tool.func(runtime=runtime, path=self.PATH)
+            read_result = mw.wrap_tool_call(read_request, MagicMock(return_value=tool_result))
+
+        assert tool_result.status == "error"
+        assert "deerflow_read_mark" not in read_result.additional_kwargs
+
+    def test_unmarked_provider_error_string_still_fails_open(self):
+        mw = self._middleware()
+        request = self._request("write_file", {"description": "d", "path": self.PATH, "content": "v2"}, self._runtime())
+        handler = MagicMock(return_value=ToolMessage(content="OK", tool_call_id="call-1", name="write_file"))
+
+        with patch("deerflow.sandbox.tools.get_sandbox_provider", return_value=self._provider(marks_read_failures=False)):
+            result = mw.wrap_tool_call(request, handler)
+
+        handler.assert_called_once()
         assert result.status != "error"
 
 

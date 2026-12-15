@@ -59,8 +59,11 @@ task(prompt: str, subagent_type: str, *,
      description: str = "",
      context_mode: "isolated" | "snapshot" = "isolated")
 
-batch_task(title: str, items: list[{key, prompt, acceptance_criteria?}], subagent_type: str,
-           max_live_items: int | None = None, max_running_items: int | None = None)
+batch_task(title: str, subagent_type: str,
+           items: list[{key, prompt, acceptance_criteria?, depends_on?}] | None = None,
+           item_template: {prompt, count, first?, key?, acceptance_criteria?} | None = None,
+           max_live_items: int | None = None, max_running_items: int | None = None,
+           continuation: str | None = None)
 batch_status(batch_id: str)
 cancel_batch(batch_id: str)
 
