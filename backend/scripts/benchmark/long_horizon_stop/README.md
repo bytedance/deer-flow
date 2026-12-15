@@ -4,7 +4,7 @@ Run the synthetic comparison from `backend/` with the locked environment install
 
 ```bash
 uv run --locked python -m scripts.benchmark.long_horizon_stop
-uv run --locked pytest -q tests/test_loop_detection_result_progress.py
+uv run --locked pytest -q tests/test_bench_long_horizon_stop.py
 ```
 
 The command writes JSON to stdout. Redirect stdout to save a report. The
