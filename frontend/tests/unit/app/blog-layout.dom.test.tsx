@@ -4,6 +4,7 @@ import { type ComponentProps, type ElementType, type ReactNode } from "react";
 
 const mocks = rs.hoisted(() => ({
   frontMatter: {} as Record<string, unknown>,
+  preamble: "",
   articleStart: "",
   localeCookie: undefined as string | undefined,
   pathname: "/blog/releases/2_0_rc",
@@ -60,7 +61,7 @@ rs.mock("@/mdx-components", () => ({
 rs.mock("nextra/pages", () => ({
   importPage: async () => ({
     metadata: mocks.frontMatter,
-    sourceCode: `---\ntitle: Notes\n---\n\n${mocks.articleStart}\n\n## Section`,
+    sourceCode: `---\ntitle: Notes\n---\n\n${mocks.preamble}${mocks.articleStart}\n\n## Section`,
     toc: mocks.articleStart.startsWith("##")
       ? [{ id: "notes" }, { id: "section" }]
       : [{ id: "section" }],
@@ -107,7 +108,7 @@ import { getAllPosts } from "@/core/blog";
 
 beforeEach(() => {
   mocks.frontMatter = {};
-  mocks.articleStart = "## Notes";
+  mocks.preamble = "";
   mocks.articleStart = "## Notes";
   mocks.localeCookie = undefined;
   mocks.pathname = "/blog/releases/2_0_rc";
@@ -146,9 +147,25 @@ describe("Blog post bylines", () => {
     return render(<PostList title="Posts" posts={await getAllPosts("en")} />);
   }
 
-  it.each(["## Notes", "# Notes", "Introduction"])(
-    "places one byline under the article title when the body begins with %s",
-    async (start) => {
+  const calloutImport = 'import { Callout } from "nextra/components"\n\n';
+  it.each([
+    ["## Notes", ""],
+    ["# Notes", ""],
+    ["Introduction", ""],
+    ["# Notes", calloutImport],
+    [
+      "## Notes",
+      'import {\r\n  Callout,\r\n} from "nextra/components";\r\n\r\n',
+    ],
+    [
+      "## Notes",
+      `${calloutImport}export const draft = false;\n\n{/* Title */}\n\n`,
+    ],
+    ["Introduction", calloutImport],
+  ])(
+    "places one byline under the title when the first visible block is %s after %j",
+    async (start, preamble) => {
+      mocks.preamble = preamble;
       mocks.articleStart = start;
       mocks.frontMatter = {
         title: "Notes",

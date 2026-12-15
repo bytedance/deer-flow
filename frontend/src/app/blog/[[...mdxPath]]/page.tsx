@@ -21,12 +21,21 @@ import { useMDXComponents as getMDXComponents } from "../../../mdx-components";
 // eslint-disable-next-line @typescript-eslint/unbound-method
 const { wrapper: Wrapper, h1: H1, h2: H2 } = getMDXComponents();
 
-// Existing posts start with a Markdown title. A post that starts with prose
-// needs its front matter title above the byline, even if it has later sections.
 function getTitleHeading(sourceCode: string) {
-  const body = sourceCode
+  let body = sourceCode
     .replace(/^---[ \t]*\r?\n[\s\S]*?\n---[ \t]*\r?\n/, "")
     .trimStart();
+
+  // MDX module blocks end at a blank line. Skip them and leading comments,
+  // but stop at visible content so a later section never becomes the title.
+  const moduleBlock = /^(?:import|export) .*?\r?\n[ \t]*\r?\n/s;
+  const comment = /^\{\/\*.*?\*\/\}/s;
+  while (true) {
+    const hidden = moduleBlock.exec(body) ?? comment.exec(body);
+    if (!hidden) break;
+    body = body.slice(hidden[0].length).trimStart();
+  }
+
   if (body.startsWith("# ")) return "h1";
   if (body.startsWith("## ")) return "h2";
 }
