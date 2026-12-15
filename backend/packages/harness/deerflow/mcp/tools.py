@@ -1144,6 +1144,7 @@ class McpDiscoveryStatus(TypedDict):
 
     complete: bool
     bindings: NotRequired[tuple[ServerBinding, ...]]
+    catalog_revision: NotRequired[str | None]
 
 
 def _record_stdio_bindings(status: McpDiscoveryStatus, groups: Mapping[str, ServerDiscoveryResult]) -> None:

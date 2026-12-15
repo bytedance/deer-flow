@@ -215,7 +215,7 @@ def test_tool_assembly_combines_platform_and_only_current_owner(personal_client,
     path.write_text(json.dumps({"mcpServers": {"shared": {"type": "http", "url": "https://example.com/mcp"}}}))
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
     shared = tag_mcp_tool(StructuredTool.from_function(lambda: "platform", name="shared_test", description="Shared tool"), server_name="shared")
-    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: [shared])
+    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda *, observed_config: [shared])
 
     async def discover(config, **kwargs):
         name = next(iter(config.mcp_servers))
@@ -256,7 +256,7 @@ def test_deployment_name_collision_does_not_publish_a_personal_tool(personal_cli
     path.write_text(json.dumps({"mcpServers": {name: {"type": "http", "url": "https://example.com/platform"}}}))
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
     platform = tag_mcp_tool(StructuredTool.from_function(lambda: "platform", name=name + "_test", description="Shared tool"), server_name=name)
-    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: [platform])
+    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda *, observed_config: [platform])
 
     async def discover(config, **kwargs):
         async def personal():

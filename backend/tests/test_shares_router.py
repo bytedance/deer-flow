@@ -888,7 +888,7 @@ async def test_fork_continues_under_recipient_run_authority(share_app, monkeypat
         monkeypatch.setattr(ExtensionsConfig, "from_file", classmethod(lambda cls, *args, **kwargs: extensions))
         loaded = await tools.get_mcp_tools(extensions)
         assert {tool.name for tool in loaded} == {"scoped_probe", "deployment_probe", "denied_tool"}
-        monkeypatch.setattr(cache, "get_cached_mcp_tools", lambda: loaded)
+        monkeypatch.setattr(cache, "get_cached_mcp_tools", lambda *, observed_config: loaded)
         requests.clear()
         result = await ctx.client.post(f"/api/threads/{destination}/runs/wait", json={"input": {"messages": [{"type": "human", "content": "Continue the report"}]}}, headers=headers("bob"))
         assert result.status_code == 200, result.text

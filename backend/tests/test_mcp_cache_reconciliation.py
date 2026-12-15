@@ -1345,6 +1345,26 @@ async def test_repeated_supersession_never_regresses_the_applied_state(reconcile
     assert cache_module._cache_initialized is False
 
 
+def test_changed_policy_during_discovery_cannot_publish_mixed_tools(tmp_path, monkeypatch, reconciler, agent_mcp_transport):
+    path = tmp_path / "extensions_config.json"
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    _write_config(path, {"work": _http("https://mcp.example", user_auth={"enabled": True})})
+    observed = ExtensionsConfig.from_file()
+
+    def switch_to_static():
+        agent_mcp_transport.before_list = None
+        _write_config(path, {"work": _http("https://mcp.example")})
+
+    agent_mcp_transport.before_list = switch_to_static
+    status = {"complete": True}
+    tools = cache_module.get_cached_mcp_tools(selected_servers={"work"}, discovery_status=status, observed_config=observed)
+    assert len(agent_mcp_transport.discoveries) == 2
+    assert not tools and not status["complete"]
+    # The new catalog is valid for callers that observed the static policy.
+    assert cache_module.get_cached_mcp_tools(observed_config=ExtensionsConfig.from_file())
+    assert len(agent_mcp_transport.discoveries) == 2
+
+
 def test_partial_catalog_stays_available_during_retry(tmp_path, monkeypatch, reconciler, agent_mcp_transport, discovery_session):
     from concurrent.futures import ThreadPoolExecutor
 

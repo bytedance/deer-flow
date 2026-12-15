@@ -362,7 +362,7 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(monkeyp
         return ExtensionsConfig()
 
     monkeypatch.setattr(ExtensionsConfig, "from_file", lambda *args, **kwargs: deployment)
-    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: [])
+    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda *, observed_config: [])
     monkeypatch.setattr("deerflow.mcp.tools.get_user_scoped_stdio_mcp_tools", discover)
     monkeypatch.setattr("deerflow.mcp.user_tools.load_user_mcp_config", personal_config)
     # Stop at the real lease check after off-loop tool assembly.

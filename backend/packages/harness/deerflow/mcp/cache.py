@@ -1205,7 +1205,7 @@ async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None) 
     return []
 
 
-def get_cached_mcp_tools(*, discovery_status: McpDiscoveryStatus | None = None, selected_servers: set[str] | None = None) -> list[BaseTool]:
+def get_cached_mcp_tools(*, discovery_status: McpDiscoveryStatus | None = None, selected_servers: set[str] | None = None, observed_config: "ExtensionsConfig | None" = None) -> list[BaseTool]:
     """Get cached MCP tools with lazy initialization.
 
     An embedded client reports its selected deployment servers separately
@@ -1223,7 +1223,15 @@ def get_cached_mcp_tools(*, discovery_status: McpDiscoveryStatus | None = None, 
         List of cached MCP tools.
     """
 
+    expected = _derived_applied_revision(observed_config) if observed_config is not None else None
+
     def published_tools() -> list[BaseTool]:
+        # A concurrent discovery may have published a different policy since
+        # assembly chose the servers. Do not mix those wrappers into this graph.
+        if observed_config is not None and (expected is None or expected != _applied_mcp_revision):
+            if discovery_status is not None:
+                discovery_status["complete"] = False
+            return []
         # Snapshot the actual wrappers' bindings under the publication lock.
         if discovery_status is not None and selected_servers:
             if selected_servers.isdisjoint(_server_tool_cache):
@@ -1238,7 +1246,7 @@ def get_cached_mcp_tools(*, discovery_status: McpDiscoveryStatus | None = None, 
         waiting_generation = None
         retry_catalog = None
         with _init_condition:
-            plan = _plan_mcp_reconciliation_locked()
+            plan = _plan_mcp_reconciliation_locked(recheck_effective=observed_config is not None and expected != _applied_mcp_revision)
             if plan is not None:
                 if plan.kind == _RECONCILE_SELECTIVE:
                     logger.info("MCP cache is stale, selectively reconciling affected stdio servers...")
@@ -1307,13 +1315,8 @@ def get_cached_mcp_tools(*, discovery_status: McpDiscoveryStatus | None = None, 
                 return published_tools()
 
 
-def refresh_mcp_cache_if_active(*, observed_config: "ExtensionsConfig | None" = None) -> bool:
+def refresh_mcp_cache_if_active(*, recheck_effective: bool = False) -> bool:
     """Retire stale MCP cache state without lazily initializing tools.
-
-    With discoverable servers, use the caller's parsed configuration only
-    as a hint to check for a resolved policy or lifecycle change. Re-read
-    under the lock before applying it. The following cache lookup still
-    checks file signatures and reset markers.
 
     Tool assembly skips ``get_cached_mcp_tools()`` when no MCP server is
     enabled, so a config change that disables the last server would otherwise
@@ -1339,12 +1342,7 @@ def refresh_mcp_cache_if_active(*, observed_config: "ExtensionsConfig | None" = 
     retired_pool = None
     retired = False
     with _init_condition:
-        if observed_config is not None and observed_config.get_discoverable_mcp_servers():
-            # Tool assembly already parsed the resolved settings. On a match,
-            # leave the normal signature and reset checks to the cache lookup.
-            if _applied_mcp_revision is None or _applied_mcp_revision == _derived_applied_revision(observed_config):
-                return False
-        plan = _plan_mcp_reconciliation_locked(recheck_effective=observed_config is not None)
+        plan = _plan_mcp_reconciliation_locked(recheck_effective=recheck_effective)
         if plan is not None:
             retired_pool = _apply_mcp_reconciliation_locked(plan)
             retired = True

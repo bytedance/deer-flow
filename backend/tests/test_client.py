@@ -1717,6 +1717,35 @@ class TestClientMcpSelection:
                 assert calls == [("search", credential)]
 
     @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("transport", ["http", "sse"])
+    def test_policy_change_during_assembly_cannot_poison_the_graph_key(self, offline_client, discovery_session, agent_mcp_transport, monkeypatch, transport):
+        from _agent_e2e_helpers import build_single_tool_call_model
+
+        client, path = offline_client
+        server = {"type": transport, "url": "https://mcp.example", "headers": {"Authorization": "Bearer discovery-secret"}, "user_auth": {"enabled": "$FIXTURE_MCP_POLICY"}}
+        path.write_text(json.dumps({"mcpServers": {"work": server}}), encoding="utf-8", newline="\n")
+        calls = agent_mcp_transport.calls if transport == "http" else discovery_session
+        builds = []
+
+        def model(**kwargs):
+            builds.append(True)
+            if len(builds) == 1:
+                # Roll back after the SDK looked up the protected graph key.
+                monkeypatch.setenv("FIXTURE_MCP_POLICY", "false")
+            return build_single_tool_call_model(tool_name="work_search", tool_args={})
+
+        monkeypatch.setattr("deerflow.client.create_chat_model", model)
+        monkeypatch.setenv("FIXTURE_MCP_POLICY", "true")
+        client.chat("changing")
+        assert len(builds) == 1
+        calls.clear()
+        monkeypatch.setenv("FIXTURE_MCP_POLICY", "true")
+        client.chat("protected")
+        client.chat("warm")
+        assert calls == []
+        assert len(builds) == 2
+
+    @pytest.mark.no_auto_user
     @pytest.mark.parametrize("owner", [None, "alice"])
     def test_graph_retries_failed_policy_refresh(self, offline_client, agent_mcp_transport, discovery_session, monkeypatch, owner):
         from _agent_e2e_helpers import FakeToolCallingModel

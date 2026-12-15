@@ -319,10 +319,15 @@ def get_available_tools(
                     mcp_discovery_status["complete"] = False
                 logger.error("Failed to load MCP extensions config (%s)", type(exc).__name__)
             else:
+                if mcp_discovery_status is not None:
+                    from deerflow.mcp.user_scoped_auth import user_scoped_mcp_catalog_revision
+
+                    mcp_discovery_status["catalog_revision"] = user_scoped_mcp_catalog_revision(owner, mcp_plugins, config=extensions_config)
                 # Lead, Task and embedded assembly must all honor the resolved
                 # policy, including when the last server was just disabled.
-                refresh_mcp_cache_if_active(observed_config=extensions_config)
                 servers = extensions_config.get_discoverable_mcp_servers()
+                if not servers:
+                    refresh_mcp_cache_if_active(recheck_effective=True)
                 selected = None
                 if mcp_plugins is not None:
                     from deerflow.capabilities.runtime import selected_mcp_server_names
@@ -331,9 +336,9 @@ def get_available_tools(
                 if servers:
                     if mcp_discovery_status is not None:
                         deployment = {name for name, server in servers.items() if not server.uses_user_scoped_stdio_auth and (selected is None or name in selected)}
-                        mcp_tools = list(get_cached_mcp_tools(discovery_status=mcp_discovery_status, selected_servers=deployment))
+                        mcp_tools = list(get_cached_mcp_tools(discovery_status=mcp_discovery_status, selected_servers=deployment, observed_config=extensions_config))
                     else:
-                        mcp_tools = list(get_cached_mcp_tools())
+                        mcp_tools = list(get_cached_mcp_tools(observed_config=extensions_config))
                     if mcp_tools:
                         logger.info(f"Using {len(mcp_tools)} cached MCP tool(s)")
 

@@ -58,7 +58,7 @@ def _credential_generation(server_name: str, user_id: str, env_var: str, credent
     return hmac.new(_CREDENTIAL_SCOPE_KEY, material, "sha256").hexdigest()
 
 
-def user_scoped_mcp_catalog_revision(user_id: str | None, mcp_plugins: list[str] | None = None) -> str | None:
+def user_scoped_mcp_catalog_revision(user_id: str | None, mcp_plugins: list[str] | None = None, *, config: ExtensionsConfig | None = None) -> str | None:
     """Track the selected servers and only the caller's credential, including anonymous graphs."""
     if mcp_plugins == []:
         return None
@@ -66,7 +66,8 @@ def user_scoped_mcp_catalog_revision(user_id: str | None, mcp_plugins: list[str]
         from deerflow.mcp.cache import MCP_CACHE_RESET_MARKER
         from deerflow.mcp.lifecycle import parse_mcp_lifecycle
 
-        config = ExtensionsConfig.from_file()
+        if config is None:
+            config = ExtensionsConfig.from_file()
         servers = config.get_discoverable_mcp_servers()
         if mcp_plugins is not None:
             from deerflow.capabilities.runtime import selected_mcp_server_names
