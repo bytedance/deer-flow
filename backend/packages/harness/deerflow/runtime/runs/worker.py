@@ -2388,6 +2388,19 @@ async def run_agent(
                 # crash window where a terminal run could otherwise outlive its receipt.
                 # A fenced worker leaves receipt recovery to the peer that claimed it.
                 if not record.ownership_lost and journal is not None:
+                    if journal.has_unrecorded_prompt:
+                        try:
+                            paused = record.status == RunStatus.waiting_for_input
+                            # Static breakpoints can finish with success and no
+                            # interrupt payload. Check this invocation's pinned
+                            # checkpoint without changing the run's outcome.
+                            if record.status == RunStatus.success and (interrupt_before or interrupt_after) and accessor is not None and record.final_checkpoint_id:
+                                snapshot = await accessor.aget({"configurable": {"thread_id": thread_id, "checkpoint_ns": "", "checkpoint_id": record.final_checkpoint_id}})
+                                paused = bool(snapshot.next)
+                            if paused and not record.ownership_lost:
+                                journal.record_initial_prompt(_graph_input_messages(graph_input))
+                        except Exception:
+                            logger.warning("Failed to journal the paused prompt for run %s", run_id, exc_info=True)
                     if record.status == RunStatus.interrupted and partial_assistant_response is not None:
                         journal.record_interrupted_ai_responses(partial_assistant_response.messages())
                     try:

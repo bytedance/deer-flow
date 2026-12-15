@@ -428,21 +428,32 @@ async def test_wait_uses_capped_backoff_and_returns_terminal_status(host, monkey
 
 
 @pytest.mark.asyncio
-async def test_resume_does_not_repeat_checkpoint_input_in_the_run_feed(runtime):
+async def test_pre_model_interrupt_records_the_prompt_once_on_the_paused_run(runtime):
     from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
     runs, state, request, _, _ = runtime
     thread = await runs.create_thread(thread_id="resume-history")
-    state.chat_model = FakeListChatModel(responses=["Resumed", "Next answer"])
+    owner = str(request.state.user.id)
+    state.chat_model = FakeListChatModel(responses=["Earlier answer", "Resumed", "Next answer"])
+    earlier = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "Earlier question"}]})
+    assert (await runs.wait(thread_id=thread, run_id=earlier.run_id, timeout=5)).status == "success"
     first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "approve"}]})
     assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "waiting_for_input"
     resumed = await runs.resume(thread_id=thread, resume="yes")
     assert (await runs.wait(thread_id=thread, run_id=resumed.run_id, timeout=5)).status == "success"
     followup = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "Follow up"}]})
     assert (await runs.wait(thread_id=thread, run_id=followup.run_id, timeout=5)).status == "success"
-    rows = await state.run_event_store.list_messages(thread, user_id=str(request.state.user.id))
-    assert [row["content"]["content"] for row in rows if row["run_id"] == resumed.run_id] == ["Resumed"]
-    assert [row["content"]["content"] for row in rows if row["run_id"] == followup.run_id] == ["Follow up", "Next answer"]
+    rows = await state.run_event_store.list_messages(thread, user_id=owner)
+    assert [(row["run_id"], row["content"]["content"]) for row in rows] == [
+        (earlier.run_id, "Earlier question"),
+        (earlier.run_id, "Earlier answer"),
+        (first.run_id, "approve"),
+        (resumed.run_id, "Resumed"),
+        (followup.run_id, "Follow up"),
+        (followup.run_id, "Next answer"),
+    ]
+    paused = await state.run_store.get(first.run_id, user_id=owner)
+    assert paused["first_human_message"] == "approve" and paused["message_count"] == 1
 
 
 @pytest.mark.asyncio

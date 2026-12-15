@@ -6,10 +6,9 @@ handles token usage accumulation.
 
 Key design decisions:
 - on_llm_new_token is NOT implemented -- only complete messages via on_llm_end
-- on_chat_model_start reconciles consumed middleware tool results and captures the
-  first user-visible prompt as llm.human.input. It extracts the first human message
-  for run.input because it is more reliable than on_chain_start (fires on every
-  node) — messages here are fully structured.
+- on_chat_model_start reconciles consumed middleware tool results and records
+  the first eligible user prompt. A worker paused before its first model call
+  records that prompt from the admitted input during finalization.
 - on_chain_start with parent_run_id=None emits a run.start trace marking root invocation.
 - on_llm_end emits llm.ai.response in checkpoint-aligned AIMessage.model_dump() format
 - Token usage accumulated in memory, written to RunRow on run completion
@@ -573,6 +572,23 @@ class RunJournal(BaseCallbackHandler):
             return bool(ids)
         return message.id in ids or strip_injected_user_message_id_suffix(message.id) in ids
 
+    @property
+    def has_unrecorded_prompt(self) -> bool:
+        """A Gateway prompt can pause before the first lead model callback."""
+        return bool(self._admitted_human_ids) and not self._first_human_message_captured
+
+    def record_initial_prompt(self, messages: Sequence[BaseMessage]) -> None:
+        """Capture the most recent eligible input once, including a pre-model pause."""
+        if self._first_human_message_captured:
+            return
+        for message in reversed(messages):
+            if self._is_initial_input(message):
+                persisted = restore_original_human_message(message)
+                self.set_first_human_message(self._message_text(persisted))
+                self._put(event_type=LLM_HUMAN_INPUT_EVENT.event_type, category=LLM_HUMAN_INPUT_EVENT.category, content=persisted.model_dump(), metadata={"caller": "lead_agent"})
+                self._record_message_summary(persisted, caller="lead_agent")
+                return
+
     def on_chat_model_start(
         self,
         serialized: dict,
@@ -584,9 +600,8 @@ class RunJournal(BaseCallbackHandler):
     ) -> None:
         """Capture consumed tool results, the first prompt and this run's Steer inputs.
 
-        This is also the canonical place to extract the first human message:
-        messages are fully structured here, it fires only on real LLM calls,
-        and the content is never compressed by checkpoint trimming.
+        Prefer the structured model input. When a run pauses before this
+        callback, the worker records its admitted prompt during finalization.
         """
         rid = str(run_id)
         self._llm_start_times[rid] = time.monotonic()
@@ -607,24 +622,11 @@ class RunJournal(BaseCallbackHandler):
         if caller == "lead_agent":
             for batch in messages:
                 self._reconcile_consumed_tool_messages(batch)
-        if caller == "lead_agent" and not self._first_human_message_captured and messages:
             for batch in reversed(messages):
-                for m in reversed(batch):
-                    if self._is_initial_input(m):
-                        persisted_message = restore_original_human_message(m)
-                        self.set_first_human_message(self._message_text(persisted_message))
-                        self._put(
-                            event_type=LLM_HUMAN_INPUT_EVENT.event_type,
-                            category=LLM_HUMAN_INPUT_EVENT.category,
-                            content=persisted_message.model_dump(),
-                            metadata={"caller": caller},
-                        )
-                        self._record_message_summary(persisted_message, caller=caller)
-                        break
                 if self._first_human_message_captured:
                     break
+                self.record_initial_prompt(batch)
 
-        if caller == "lead_agent":
             for batch in messages:
                 for m in batch:
                     input_id = m.additional_kwargs.get("run_input_id")
