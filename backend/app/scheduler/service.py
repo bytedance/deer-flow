@@ -256,6 +256,7 @@ class ScheduledTaskService:
         self._shutdown_generation = 0
         self._start_lock = asyncio.Lock()
         self._cancelled_tasks: set[asyncio.Task] = set()
+        self._poller_drain_timeout_seconds = 5.0
         self._skip_next_lease_reconciliation = False
         self._install_finalization_observers()
 
@@ -509,12 +510,29 @@ class ScheduledTaskService:
         # Admission and execution capacity are separate. Due occurrences are
         # persisted even when all execution slots are busy; claim_queued_run()
         # applies the global launch budget under the database lock.
-        claimed = await self._task_repo.claim_due_tasks(
-            now=now,
-            lease_owner=self._lease_owner,
-            lease_seconds=self._lease_seconds,
-            limit=self._max_concurrent_runs,
+        claim_task = asyncio.ensure_future(
+            self._task_repo.claim_due_tasks(
+                now=now,
+                lease_owner=self._lease_owner,
+                lease_seconds=self._lease_seconds,
+                limit=self._max_concurrent_runs,
+            )
         )
+        try:
+            claimed = await asyncio.shield(claim_task)
+        except asyncio.CancelledError:
+            # Drain an in-flight claim so a transaction that already committed
+            # is not abandoned mid-flight and its leases are released immediately.
+            while not claim_task.done():
+                try:
+                    await asyncio.wait({claim_task})
+                except asyncio.CancelledError:
+                    continue
+            if not claim_task.cancelled() and claim_task.exception() is None:
+                committed = claim_task.result()
+                if committed:
+                    await await_drained(self._release_unstarted_leases(committed))
+            raise
         if not claimed:
             return
         remaining_index = 0
@@ -1422,10 +1440,18 @@ class ScheduledTaskService:
                 if self._task.done():
                     self._task = None
                 elif self._stop.is_set():
-                    # Wait for a previous poller still unwinding after a timed-out
-                    # stop() so two poller loops never run concurrently.
+                    # Bound the wait for a previous poller still unwinding after a
+                    # timed-out stop() so a wedged poller cannot hang lifespan
+                    # startup indefinitely while still upholding the no-two-pollers
+                    # invariant.
                     prev_task = self._task
-                    await asyncio.wait({prev_task})
+                    done, _ = await asyncio.wait({prev_task}, timeout=self._poller_drain_timeout_seconds)
+                    if prev_task not in done:
+                        logger.error(
+                            "Cannot start ScheduledTaskService: previous poller did not finish stopping within %.2fs",
+                            self._poller_drain_timeout_seconds,
+                        )
+                        raise RuntimeError("cannot start ScheduledTaskService while previous poller is still stopping")
                     if self._task is prev_task and prev_task.done():
                         self._task = None
                     if generation != self._shutdown_generation:
