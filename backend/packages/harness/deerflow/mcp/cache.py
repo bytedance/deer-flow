@@ -1185,11 +1185,12 @@ async def initialize_mcp_tools() -> list[BaseTool]:
     return []
 
 
-def get_cached_mcp_tools(*, discovery_status: dict[str, bool] | None = None) -> list[BaseTool]:
+def get_cached_mcp_tools(*, discovery_status: dict[str, bool] | None = None, selected_servers: set[str] | None = None) -> list[BaseTool]:
     """Get cached MCP tools with lazy initialization.
 
-    Mark discovery incomplete on failure so an embedded graph does not
-    retain a transient empty result. A successful empty catalog is cacheable.
+    An embedded client reports its selected deployment servers separately
+    from user-scoped stdio. A published entry counts as a successful discovery
+    even when the server returned zero tools. Never retry within one call.
 
     If tools are not initialized, automatically initializes them.
     This ensures MCP tools work in both FastAPI and LangGraph Studio contexts.
@@ -1213,10 +1214,12 @@ def get_cached_mcp_tools(*, discovery_status: dict[str, bool] | None = None) -> 
                     logger.info("MCP cache is stale, resetting for re-initialization...")
                 retired_pool = _apply_mcp_reconciliation_locked(plan)
 
-            # Applying a plan always clears the published cache, so this return
-            # cannot skip a retirement produced above.
             if _cache_initialized:
-                return _mcp_tools_cache or []
+                if not selected_servers or not selected_servers.isdisjoint(_server_tool_cache):
+                    return _mcp_tools_cache or []
+                # Only unselected servers succeeded last time. Keep their
+                # entries and bindings while retrying the missing discoveries.
+                _invalidate_published_tools_locked()
 
             if _initializing_generation is not None:
                 waiting_generation = _initializing_generation
@@ -1260,13 +1263,15 @@ def get_cached_mcp_tools(*, discovery_status: dict[str, bool] | None = None) -> 
             # failures can embed request URLs, so an exception's text may carry
             # resolved credentials. The sanitized origins (config load, invalid
             # ledger) already log their own bounded detail.
-            if discovery_status is not None:
+            if discovery_status is not None and selected_servers:
                 discovery_status["complete"] = False
             logger.error("Failed to lazy-initialize MCP tools (%s)", type(exc).__name__)
             return []
 
         with _init_lock:
             if _cache_initialized:
+                if discovery_status is not None and selected_servers and selected_servers.isdisjoint(_server_tool_cache):
+                    discovery_status["complete"] = False
                 return _mcp_tools_cache or []
 
 

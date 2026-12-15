@@ -315,9 +315,16 @@ def get_available_tools(
                     mcp_discovery_status["complete"] = False
                 logger.error("Failed to load MCP extensions config (%s)", type(exc).__name__)
             else:
-                if extensions_config.get_discoverable_mcp_servers():
-                    if mcp_discovery_status is not None and mcp_plugins != []:
-                        mcp_tools = list(get_cached_mcp_tools(discovery_status=mcp_discovery_status))
+                servers = extensions_config.get_discoverable_mcp_servers()
+                selected = None
+                if mcp_plugins is not None:
+                    from deerflow.capabilities.runtime import selected_mcp_server_names
+
+                    selected = selected_mcp_server_names(mcp_plugins, extensions_config)
+                if servers:
+                    if mcp_discovery_status is not None:
+                        deployment = {name for name, server in servers.items() if not server.uses_user_scoped_stdio_auth and (selected is None or name in selected)}
+                        mcp_tools = list(get_cached_mcp_tools(discovery_status=mcp_discovery_status, selected_servers=deployment))
                     else:
                         mcp_tools = list(get_cached_mcp_tools())
                     if mcp_tools:
@@ -346,11 +353,9 @@ def get_available_tools(
                     # bypass explicit selection of the platform tools.
                     logger.warning("Could not load personal MCP tools (%s)", type(exc).__name__)
                     personal_tools, personal_config = [], ExtensionsConfig()
-                if owner and any(server.uses_user_scoped_stdio_auth for server in extensions_config.get_discoverable_mcp_servers().values()):
-                    from deerflow.capabilities.runtime import selected_mcp_server_names
+                if owner and any(server.uses_user_scoped_stdio_auth for server in servers.values()):
                     from deerflow.mcp.tools import get_user_scoped_stdio_mcp_tools
 
-                    selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
                     # Successful stdio discovery cannot erase a deployment failure.
                     stdio_status = mcp_discovery_status if mcp_discovery_status is not None and mcp_discovery_status.get("complete", True) else None
                     if stdio_status is not None:
@@ -379,10 +384,8 @@ def get_available_tools(
                     personal_config = personal_config.model_copy(update={"mcp_servers": available_servers})
                 mcp_tools = [*mcp_tools, *personal_tools]
                 if mcp_browser_user and any(server.uses_browser_oauth for server in extensions_config.get_enabled_mcp_servers().values()):
-                    from deerflow.capabilities.runtime import selected_mcp_server_names
                     from deerflow.mcp.tools import get_browser_mcp_tools
 
-                    selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
                     mcp_tools.extend(make_sync_tool_wrapper(get_browser_mcp_tools, "browser MCP discovery")(extensions_config, mcp_browser_user, selected))
                 extensions_config = extensions_config.model_copy(update={"mcp_servers": {**extensions_config.mcp_servers, **personal_config.mcp_servers}})
                 if mcp_plugins is not None:

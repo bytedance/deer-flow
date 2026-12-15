@@ -1670,6 +1670,35 @@ class TestClientMcpSelection:
         assert len(agent_mcp_transport.discoveries) == 3
 
     @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("selected", ["mapped", "work"])
+    def test_graph_retries_only_when_selected_deployment_discovery_fails(self, offline_client, agent_mcp_transport, discovery_session, monkeypatch, selected):
+        from _agent_e2e_helpers import FakeToolCallingModel
+
+        client, path = offline_client
+        directory = path.parent / "users" / "alice" / "agents" / "researcher"
+        directory.mkdir(parents=True)
+        (directory / "config.yaml").write_text(json.dumps({"name": "researcher", "mcp_plugins": [selected]}), encoding="utf-8")
+        client._agent_name = "researcher"
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: FakeToolCallingModel(responses=[AIMessage(content="done")]))
+        servers = {
+            "work": {"type": "http", "url": "https://mcp.example", "capability": {"id": "work"}},
+            "mapped": {"type": "stdio", "command": "fixture", "capability": {"id": "mapped"}, "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture"}}},
+        }
+        if selected == "work":
+            # A healthy unselected server publishes a partial deployment cache.
+            servers["other"] = {"type": "sse", "url": "https://mcp.example/other"}
+        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+        agent_mcp_transport.fail_discovery = True
+        client.chat("unavailable", user_id="alice")
+        assert len(agent_mcp_transport.discoveries) == 1
+        assert (client._agent is None) == (selected == "work")
+        agent_mcp_transport.fail_discovery = False
+        client.chat("recovered", user_id="alice")
+        client.chat("cached", user_id="alice")
+        assert len(agent_mcp_transport.discoveries) == (2 if selected == "work" else 1)
+        assert client._agent is not None
+
+    @pytest.mark.no_auto_user
     def test_host_tools_survive_cache_reuse_and_owner_changes(self, mcp_client):
         client = mcp_client.client
         mcp_client.load_config.return_value = AgentConfig(name="researcher")
