@@ -220,6 +220,8 @@ async def runtime(host, monkeypatch, tmp_path):
                     "actions": [{"tool_call_id": "project-tool", "request_id": "project-approval", "tool_name": "write_file", "reason": "Review the change"}],
                 }
             )
+        if model := getattr(request.app.state, "chat_model", None):
+            return {"messages": [await model.ainvoke(state["messages"])]}
         return {"messages": [AIMessage(content=f"answer:{prompt}")]}
 
     def factory(*, config):
@@ -425,6 +427,35 @@ async def test_wait_uses_capped_backoff_and_returns_terminal_status(host, monkey
     monkeypatch.setattr("app.gateway.extension_agent_runs.asyncio.sleep", sleep)
     assert (await runs.wait(thread_id="thread", run_id="run")).status == "interrupted"
     assert [call.args[0] for call in sleep.await_args_list] == [0.25, 0.5, 1, 2, 4, 4]
+
+
+@pytest.mark.asyncio
+async def test_pre_model_interrupt_records_the_prompt_once_on_the_paused_run(runtime):
+    from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+    runs, state, request, _, _ = runtime
+    thread = await runs.create_thread(thread_id="resume-history")
+    owner = str(request.state.user.id)
+    state.chat_model = FakeListChatModel(responses=["Earlier answer", "Resumed", "Next answer"])
+    earlier = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "Earlier question"}]})
+    assert (await runs.wait(thread_id=thread, run_id=earlier.run_id, timeout=5)).status == "success"
+    first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "approve"}]})
+    assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "waiting_for_input"
+    resumed = await runs.resume(thread_id=thread, resume="yes")
+    assert (await runs.wait(thread_id=thread, run_id=resumed.run_id, timeout=5)).status == "success"
+    followup = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "Follow up"}]})
+    assert (await runs.wait(thread_id=thread, run_id=followup.run_id, timeout=5)).status == "success"
+    rows = await state.run_event_store.list_messages(thread, user_id=owner)
+    assert [(row["run_id"], row["content"]["content"]) for row in rows] == [
+        (earlier.run_id, "Earlier question"),
+        (earlier.run_id, "Earlier answer"),
+        (first.run_id, "approve"),
+        (resumed.run_id, "Resumed"),
+        (followup.run_id, "Follow up"),
+        (followup.run_id, "Next answer"),
+    ]
+    paused = await state.run_store.get(first.run_id, user_id=owner)
+    assert paused["first_human_message"] == "approve" and paused["message_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -3436,6 +3467,25 @@ async def completed_background_worker(worker_gateway):
     state.release_worker.set()
     await asyncio.wait_for(asyncio.shield(source_run.task), 30)
     return parent, source.run_id, finished
+
+
+@pytest.mark.asyncio
+async def test_worker_wakeup_does_not_rejournal_the_parent_prompt(worker_gateway, completed_background_worker):
+    import asyncio
+
+    from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+    _, _, state, _, owner = worker_gateway
+    parent, source_id, _ = completed_background_worker
+    state.chat_model = FakeListChatModel(responses=["Report finished"])
+    await state.coordination_workers.recover_wakeups()
+    update, prior = await state.run_manager.list_by_thread(parent, user_id=owner)
+    assert prior.run_id == source_id
+    await asyncio.wait_for(asyncio.shield(update.task), 10)
+    rows = await state.run_event_store.list_messages_by_run(parent, update.run_id, user_id=owner)
+    assert [(row["event_type"], row["content"]["content"]) for row in rows] == [("llm.ai.response", "Report finished")]
+    record = await state.run_store.get(update.run_id, user_id=owner)
+    assert record["first_human_message"] is None and record["message_count"] == 1
 
 
 @pytest.mark.asyncio

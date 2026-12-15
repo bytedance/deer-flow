@@ -1280,23 +1280,25 @@ class TestOperationOwnership:
 
 class TestLlmCallbacks:
     @pytest.mark.anyio
-    async def test_on_chat_model_start_persists_original_user_input_without_mutating_model_message(self, journal_setup):
-        j, store = journal_setup
+    @pytest.mark.parametrize("model_id", ["human-1", "human-1__user"])
+    async def test_on_chat_model_start_persists_original_user_input_without_mutating_model_message(self, model_id):
+        store = MemoryRunEventStore()
+        j = RunJournal("r1", "t1", store, admitted_messages=[HumanMessage(content="Show revenue", id="human-1")])
         wrapped_content = "--- BEGIN USER INPUT ---\nShow revenue\n--- END USER INPUT ---"
         model_message = HumanMessage(
             content=wrapped_content,
-            id="human-1",
+            id=model_id,
             additional_kwargs={ORIGINAL_USER_CONTENT_KEY: "Show revenue", "channel": "web"},
         )
 
-        j.on_chat_model_start({}, [[model_message]], run_id=uuid4(), tags=["lead_agent"])
+        j.on_chat_model_start({}, [[model_message, HumanMessage(id="other", content="Unrelated prompt")]], run_id=uuid4(), tags=["lead_agent"])
         await j.flush()
 
         assert j._first_human_msg == "Show revenue"
         events = await store.list_events("t1", "r1")
         human_event = next(event for event in events if event["event_type"] == "llm.human.input")
         assert human_event["content"]["content"] == "Show revenue"
-        assert human_event["content"]["id"] == "human-1"
+        assert human_event["content"]["id"] == model_id
         assert human_event["content"]["additional_kwargs"] == {"channel": "web"}
         assert model_message.content == wrapped_content
         assert model_message.additional_kwargs[ORIGINAL_USER_CONTENT_KEY] == "Show revenue"
@@ -2971,6 +2973,16 @@ class TestChatModelStartHumanMessage:
         assert not any(e["event_type"] == "llm.human.input" for e in events)
 
     @pytest.mark.anyio
+    async def test_hidden_wakeup_cannot_claim_an_idless_checkpoint_prompt(self):
+        store = MemoryRunEventStore()
+        update = HumanMessage(content="Worker done", id="update", additional_kwargs={"hide_from_ui": True})
+        j = RunJournal("r1", "t1", store, admitted_messages=[update])
+        j.on_chat_model_start({}, [[HumanMessage(content="Prior question"), update]], run_id=uuid4())
+        await j.flush()
+        assert await store.list_messages_by_run("t1", "r1") == []
+        assert j.get_completion_data()["first_human_message"] is None
+
+    @pytest.mark.anyio
     @pytest.mark.parametrize("source", ["ask_clarification", "sandbox_network", "computer_takeover"])
     async def test_hidden_human_input_response_is_captured(self, journal_setup, source):
         """Hidden HumanInputCard replies are user-authored and must survive compaction."""
@@ -2996,19 +3008,21 @@ class TestChatModelStartHumanMessage:
         assert human_events[0]["content"]["additional_kwargs"]["human_input_response"]["request_id"] == "clarification:call-abc"
 
     @pytest.mark.anyio
-    async def test_hidden_human_input_response_wins_over_older_visible_prompt(self, journal_setup):
+    async def test_hidden_human_input_response_wins_over_older_visible_prompt(self):
         """The latest hidden card reply is the run input, not an older visible prompt."""
         from langchain_core.messages import HumanMessage
 
-        j, store = journal_setup
+        store = MemoryRunEventStore()
         older_prompt = HumanMessage(content="Write a quicksort PDF")
         hidden_response = HumanMessage(
+            id="reply",
             content='For your clarification "Which format?", my answer is: tutorial',
             additional_kwargs={
                 "hide_from_ui": True,
                 "human_input_response": self._human_input_response(),
             },
         )
+        j = RunJournal("r1", "t1", store, admitted_messages=[hidden_response])
         j.on_chat_model_start({}, [[older_prompt, hidden_response]], run_id=uuid4(), tags=["lead_agent"])
         await j.flush()
 
