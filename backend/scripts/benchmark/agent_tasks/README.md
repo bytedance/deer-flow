@@ -315,51 +315,65 @@ about six calls.
 `report <dir>` writes `report.json` and `report.md` into the output directory
 and prints a one-screen summary on stdout. Progress goes to stderr: in a
 terminal one line that updates, in a log one line per stage and about ten
-count lines for the check of the grade rows, whatever their number. That check
-hashes the sealed files of every trial again and is the slow step.
+count lines for the check of the grade rows, whatever their number. With a
+plan that check hashes the sealed files of every trial again and is the slow
+step; without a plan no row is checked against a trial.
 
 The summary answers three questions: can the paired coverage be trusted, how
 far apart are the arms, and which pairs are worth a look.
 
-- The title gives the included pairs out of the planned pairs, and how many of
-  them count for cost. **Coverage** splits the planned pairs into those with
-  trials, those included and those counted for cost.
+- The title gives the experiment, the included pairs out of the planned pairs,
+  and how many of them count for cost. **Coverage** splits the planned pairs
+  into those with trials, those included and those counted for cost.
+- Without a plan the title says `No plan` instead of a name, because the name
+  would come from unverified grade rows, and Coverage counts the pairs that
+  grade rows name, since nothing then says that their trials exist.
 - **Setting** is the line `plan` and `run` print, from the plan's spec. It says
   "unknown" for evidence without a plan.
 - The table compares the pass rate over the included pairs (the delta is
   treatment minus control, in percentage points) and the mean tokens and wall
   time per trial over the cost pairs only (the delta is the relative change).
-  `N/A` marks a figure that cannot be computed; it is never a zero. Without an
+  `N/A` marks a figure that cannot be computed or is not a finite number; it is
+  never a zero. Without an
   included pair no comparison is printed, and without a cost pair the cost
   rows say why they are missing.
 - **Pair outcomes** counts the four outcomes of an included pair and the
   excluded pairs, with the main reasons for exclusion. Then up to three pairs
   that only treatment passed and three that only control passed, each with
-  the two trial directories to open.
-- **Reading notes** are the report's own caveats, every one of them, and,
-  when the plan shows that every trial used the scripted model, a note that
-  the run checks the pipeline only and its usage is an estimate. The model
-  mode comes from the plan's spec and the staged tasks, as `plan` resolves it;
-  when a staged task no longer has its planned digests the summary says
-  nothing about the mode.
+  the two trial directories to open. A directory is shown only when it exists
+  inside the output directory; otherwise the line says there is none.
+- **Reading notes** are the report's own caveats, every one of them, and a
+  note when the plan uses the scripted model for every trial (the run checks
+  the pipeline, not a model, and its usage is an estimate) or for some of
+  them. The note describes what the plan configures, from the plan's spec and
+  the staged tasks as `plan` resolves them. A plan without tasks, or a staged
+  task that no longer has its planned digests, gets no note.
 
 `--verbose` adds the comparison per task, the pair outcomes as bars, every
-excluded pair with its reason, the rejected grade rows, the trial notes, and,
-when there are unclassified model errors, their status codes and error types
-and the comparison without those pairs. No mode prints text from a
-trial: the summary holds names, ids, counts, flags, reasons the harness
-composed and paths. Open a trial's files for the rest.
+excluded pair with its reason, the rejected grade rows, how many trials have
+notes, and, when there are unclassified model errors, their status codes and
+error types and the comparison without those pairs. The flags of the trial
+notes can hold a run's stop reason as the evidence wrote it, so the summary
+points to "Trial Notes" in `report.md` and to `grade --verbose`, which lists
+those trials with filtered flags. An error type is shown only when it has the
+shape of a type name, and a status code only when it is an integer. The
+summary holds names, ids, counts, reasons the harness composed and paths, and
+no text from a trial. Open a trial's files for the rest.
 
 For scripts, `--markdown` prints `report.md` (what `report` printed before it
 had a summary) and `--json` prints `report.json` as written. Both print one
 document and no progress, and `--verbose` cannot be combined with either.
 
-`report` exits with 2 and writes nothing when the directory does not exist or
-has no `grades.jsonl` (the message gives the `grade` command to run), or when
-`grades.jsonl` or `experiment.json` cannot be read. It exits with 1 when
-reading the evidence or writing the report fails, and with 130 on Ctrl-C. An
+`report` exits with 2 and writes nothing on a wrong input: the directory does
+not exist or has no `grades.jsonl` (the message gives the `grade` command to
+run), a grade row is not a valid record, or `experiment.json` cannot be read
+as a plan, for any reason, a permission error included. It exits with 1 when
+reading or writing fails, a permission error on `grades.jsonl` or on the report
+files included, and when a figure is too large to compute; such a figure stops
+the report before anything is written. It exits with 130 on Ctrl-C. An
 interrupt before saving leaves both files as they were; one during saving can
-leave them out of step, and the message then says to run `report` again.
+leave them out of step, and the message then says to run `report` again; one
+after saving, while the summary is printed, says that both were written.
 
 A check looks at the final state: the files in the thread's user data and the
 delivery the run recorded. How the agent got there (turns, tool errors, tokens,

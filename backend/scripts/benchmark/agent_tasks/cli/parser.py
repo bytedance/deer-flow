@@ -12,16 +12,18 @@ def _output_directory(value: str) -> Path:
 
 
 REPORT_EPILOG = """examples:
-  report DIR              summary of the comparison
-  report DIR --verbose    the summary with the per-task comparison, excluded pairs and all caveats
+  report DIR              summary of the comparison and every caveat
+  report DIR --verbose    the summary with the per-task comparison, excluded pairs and rejected rows
   report DIR --markdown   the text of report.md
   report DIR --json       the text of report.json
 
 exit codes:
   0    report.json and report.md were written
-  1    failed while reading the evidence or writing the report
-  2    refused: DIR is not a directory, or its grades.jsonl is missing or unreadable,
-       or its plan cannot be read; nothing was written
+  1    failed while reading or writing, a permission error on grades.jsonl or on
+       the report files included, or a figure too large to compute
+  2    wrong input: DIR is not a directory, it has no grades.jsonl, a grade row is
+       not a valid record, or experiment.json cannot be read as a plan (for any
+       reason, a permission error included); nothing was written
   130  interrupted; the message says what state report.json and report.md are in
 """
 
