@@ -341,29 +341,44 @@ async def test_submit_defaults_only_the_limits_the_caller_omitted(overrides: dic
 
 @pytest.mark.no_auto_user
 @pytest.mark.asyncio
-async def test_batch_storage_owner_does_not_select_a_personal_catalog(monkeypatch):
+@pytest.mark.parametrize("owner", ["user-1", "default"])
+@pytest.mark.parametrize("ambient", [None, "host"])
+async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(monkeypatch, owner, ambient):
     from deerflow.config.app_config import AppConfig
     from deerflow.config.extensions_config import ExtensionsConfig
     from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.runtime.user_context import reset_current_user, set_current_user
 
-    request = _request()
+    request = _request(user_id=owner)
     batch = {"id": "batch", "user_id": request.user_id, "thread_id": request.thread_id, "execution_spec": request.execution_spec}
     app = AppConfig(models=[], sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
     service = SubagentBatchService(repository=SimpleNamespace(), config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig(), app_config=app)
     catalog_reads = []
+    deployment = ExtensionsConfig.model_validate({"mcpServers": {"mapped": {"type": "stdio", "command": "python", "user_auth": {"env_var": "SERVICE_TOKEN", "users": {owner: "fixture"}}}}})
+    discover = AsyncMock(return_value=[])
 
     def personal_config(owner):
         catalog_reads.append(owner)
         return ExtensionsConfig()
 
-    monkeypatch.setattr(ExtensionsConfig, "from_file", lambda *args, **kwargs: ExtensionsConfig())
+    monkeypatch.setattr(ExtensionsConfig, "from_file", lambda *args, **kwargs: deployment)
+    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: [])
+    monkeypatch.setattr("deerflow.mcp.tools.get_user_scoped_stdio_mcp_tools", discover)
     monkeypatch.setattr("deerflow.mcp.user_tools.load_user_mcp_config", personal_config)
     # Stop at the real lease check after off-loop tool assembly.
     repository = SimpleNamespace(renew_item_lease=AsyncMock(return_value={"valid": False}))
     lease = service_module.BatchItemLease(repository, item_id="item", owner="worker", seconds=30)
-    await service._execute_leased_item({"id": "item", "batch": batch}, lease)
+    token = set_current_user(SimpleNamespace(id=ambient)) if ambient else None
+    try:
+        await service._execute_leased_item({"id": "item", "batch": batch}, lease)
+    finally:
+        if token is not None:
+            reset_current_user(token)
     repository.renew_item_lease.assert_awaited_once()
-    assert request.user_id not in catalog_reads
+    assert catalog_reads == [ambient or "default"]
+    discover.assert_awaited_once()
+    assert discover.await_args is not None
+    assert discover.await_args.args[1] == owner
 
 
 @pytest.mark.asyncio
