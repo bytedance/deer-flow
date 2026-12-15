@@ -32,6 +32,17 @@ WORKER_SHUTDOWN = "coordination_gateway_shutdown"
 INPUT_SOURCES = {"input": "task_api", "resume": "task_api", "chat": "worker_chat", "run-input": "run_input"}
 
 
+def is_interrupt_resume(execution) -> bool:
+    """Return True for interrupt-resume executions (as opposed to chat replies)."""
+    if isinstance(execution, dict):
+        resume_key = execution.get("resume_key")
+        frozen_input = execution.get("frozen_input")
+    else:
+        resume_key = execution.resume_key
+        frozen_input = execution.frozen_input
+    return resume_key is not None and isinstance(frozen_input, dict) and "command" in frozen_input
+
+
 async def bind_admitted_worker(session, thread_id, owner_id, key, run_id, *, grant_id=None):
     """Called inside native SQL run admission, under the same tree lock as cancellation."""
     from deerflow.runtime.runs.manager import ConflictError
@@ -854,6 +865,21 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                     raise TaskConflict("Task is closed")
                 raise TaskConflict("Worker has no pending clarification" if clarification else "Worker has no pending interrupt")
             return turn
+
+    async def abort_unadmitted_resume(self, owner, task_id, execution_id):
+        """Remove an interrupt-resume execution rejected before native run admission."""
+        async with self._write() as session:
+            task = await self._lock_tree(session, owner, task_id)
+            if task.status != TaskStatus.RUNNING:
+                return False
+            execution = await session.get(Execution, execution_id)
+            if execution is None or execution.task_id != task_id or execution.epoch != task.execution_epoch or execution.status != "admitting" or execution.run_id is not None or not is_interrupt_resume(execution):
+                return False
+            latest = await session.scalar(self._latest(task_id))
+            if latest is None or latest.id != execution.id:
+                return False
+            await session.delete(execution)
+            return True
 
     async def accept_chat(self, owner, task_id, *, key, content, question_execution, allow_reopen=False, reopen_grant=None):
         """Accept a chat once, either as an explicit reply or as an ordered inbox entry."""

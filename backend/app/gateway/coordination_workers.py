@@ -16,7 +16,7 @@ from deerflow.agents.human_input import extract_unanswered_human_input_request
 from deerflow.coordination_runtime import background_tool_submission_key, summarize_pending_input
 from deerflow.persistence.coordination.model import WAITING_FOR_CLARIFICATION, TaskStatus
 from deerflow.persistence.coordination.sql import TaskConflict, TaskNotFound
-from deerflow.persistence.coordination.workers import THREAD_PREFIX, WAITING_EXECUTIONS, WORKER_CHECKPOINT_RUN, WORKER_SHUTDOWN
+from deerflow.persistence.coordination.workers import THREAD_PREFIX, WAITING_EXECUTIONS, WORKER_CHECKPOINT_RUN, WORKER_SHUTDOWN, is_interrupt_resume
 from deerflow.persistence.projects import ProjectNotAssignableError
 from deerflow.runtime.runs.manager import LEASE_ORPHAN_RECOVERY_ERROR, ORPHAN_RECOVERY_STOP_REASON, STARTUP_ORPHAN_RECOVERY_ERROR
 
@@ -517,10 +517,11 @@ class CoordinationWorkers:
             except TimeoutError:
                 pass
 
-    async def _admit(self, runs, owner, task_id, turn, grant_id):
+    async def _admit(self, runs, owner, task_id, turn, grant_id, *, preserve_on_rotated_grant=False):
         worker, execution, project = turn
         thread = worker["thread_id"]
         if execution["run_id"] is None:
+            is_resume = is_interrupt_resume(execution)
             try:
                 await runs.create_thread(thread_id=thread, assistant_id=worker["assistant_id"], project_id=project)
                 admitted = await runs.start_coordination_worker(task_id=task_id, execution_id=execution["id"], grant_id=grant_id)
@@ -529,6 +530,20 @@ class CoordinationWorkers:
                 if exc.status_code in (400, 404, 422) or (exc.status_code == 409 and str(exc) == "Worker thread binding changed"):
                     await self.repo.settle(owner, task_id, execution["id"], None, "admission_failed", [], result_text=str(exc)[:2000])
                     self._recovery_wakeup.set()
+                elif is_resume and exc.status_code == 409:
+                    # Direct callers (preserve_on_rotated_grant=False) abort on any non-binding 409—
+                    # including grant rotation—so the caller gets a deterministic retry without surprise
+                    # background admission. The drive loop passes preserve_on_rotated_grant=True so
+                    # watch() can immediately retry the same row with the rotated grant (while stale
+                    # resume conflicts such as hitl_approval_disabled still roll back instead of looping).
+                    if not (preserve_on_rotated_grant and await self._refresh_rotated_authority(owner, task_id, grant_id) is not None):
+                        if not await self.repo.abort_unadmitted_resume(owner, task_id, execution["id"]):
+                            logger.warning(
+                                "Declined rollback of unadmitted resume execution %s for task %s after %s rejection",
+                                execution["id"],
+                                task_id,
+                                exc.status_code,
+                            )
                 raise
         return execution["run_id"]
 
@@ -582,7 +597,7 @@ class CoordinationWorkers:
             if execution["status"] in WAITING_EXECUTIONS:
                 return
             if execution["run_id"] is None:
-                await self._admit(runs, owner, task_id, turn, grant_id)
+                await self._admit(runs, owner, task_id, turn, grant_id, preserve_on_rotated_grant=True)
                 continue
             thread = worker["thread_id"]
             try:
