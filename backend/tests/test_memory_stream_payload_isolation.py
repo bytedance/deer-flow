@@ -1,3 +1,4 @@
+import json
 from copy import deepcopy
 
 import pytest
@@ -158,5 +159,113 @@ async def test_deep_worker_frame_survives_real_bridge_and_sdk_replay(mode, depth
                 assert 0 < levels <= 1000
                 assert node is None
         assert entries[-1] is replay[-1] is END_SENTINEL
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("depth", [600, 1200, 20000])
+async def test_deep_custom_frame_persists_with_default_event_store_enabled(depth):
+    # Regression for the #7717 review: the worker passes the ORIGINAL (uncapped)
+    # chunk to _SubagentEventBuffer, whose step builder json.dumps the raw args
+    # and whose default MemoryRunEventStore deep-copies the result. Both recurse
+    # and fail the run before best-effort write handling. The previous regression
+    # disabled the store (_SubagentEventBuffer(None, ...)), hiding this path.
+    # This drives the real publish -> buffer -> store chain with the default
+    # store enabled and asserts the step persists instead of raising.
+    from langchain_core.messages import AIMessage
+
+    from deerflow.runtime.events.store.memory import MemoryRunEventStore
+    from deerflow.runtime.runs.worker import _publish_stream_item, _SubagentEventBuffer
+    from deerflow.subagents.step_events import capture_step_message
+
+    bridge = MemoryStreamBridge()
+    event_store = MemoryRunEventStore()
+    message = AIMessage(
+        content="REAL",
+        id="answer",
+        tool_calls=[{"name": "t", "args": {"p": _nested_payload(depth)}, "id": "c1", "type": "tool_call"}],
+    )
+    captured = []
+    assert capture_step_message(message, captured, set())
+    chunk = {"type": "task_running", "task_id": "c1", "message": captured[0], "message_index": 1}
+    buffer = _SubagentEventBuffer(event_store, "thread-1", "run-1")
+    try:
+        await bridge.publish("run-1", "metadata", {"run_id": "run-1"})
+        # Must not raise RecursionError from json.dumps / deepcopy.
+        await _publish_stream_item(
+            bridge=bridge,
+            run_id="run-1",
+            mode="custom",
+            chunk=chunk,
+            namespace=(),
+            file_tool_chunk_batcher=None,
+            subagent_events=buffer,
+        )
+        await buffer.flush()
+        assert buffer.writes_confirmed is True
+
+        events = await event_store.list_events("thread-1", "run-1")
+        assert len(events) == 1
+        content = events[0]["content"]
+        tool_call = content["tool_calls"][0]
+        assert tool_call["name"] == "t"
+        # The persisted step stays JSON-encodable (DB store) and was deep-copied
+        # successfully (memory store); the deep arg is bounded, not lost as an
+        # error frame.
+        json.dumps(content, default=str, ensure_ascii=False)
+        node = tool_call["args"]["p"]
+        levels = 0
+        while isinstance(node, list):
+            levels += 1
+            node = node[0]
+        assert levels <= 256
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_cyclic_custom_frame_persists_with_default_event_store_enabled():
+    from langchain_core.messages import AIMessage
+
+    from deerflow.runtime.events.store.memory import MemoryRunEventStore
+    from deerflow.runtime.runs.worker import _publish_stream_item, _SubagentEventBuffer
+    from deerflow.subagents.step_events import capture_step_message
+
+    cyclic_args = {}
+    cyclic_args["self"] = cyclic_args
+    bridge = MemoryStreamBridge()
+    event_store = MemoryRunEventStore()
+    message = AIMessage(
+        content="REAL",
+        id="answer",
+        tool_calls=[{"name": "t", "args": cyclic_args, "id": "c1", "type": "tool_call"}],
+    )
+    captured = []
+    assert capture_step_message(message, captured, set())
+    chunk = {"type": "task_running", "task_id": "c1", "message": captured[0], "message_index": 1}
+    buffer = _SubagentEventBuffer(event_store, "thread-1", "run-1")
+    try:
+        await bridge.publish("run-1", "metadata", {"run_id": "run-1"})
+        await _publish_stream_item(
+            bridge=bridge,
+            run_id="run-1",
+            mode="custom",
+            chunk=chunk,
+            namespace=(),
+            file_tool_chunk_batcher=None,
+            subagent_events=buffer,
+        )
+        await buffer.flush()
+        assert buffer.writes_confirmed is True
+        events = await event_store.list_events("thread-1", "run-1")
+        assert len(events) == 1
+        args = events[0]["content"]["tool_calls"][0]["args"]
+        # model_dump() unrolls the reference into a finite chain, so exact shape
+        # is pydantic-version dependent; the contract is termination plus a
+        # JSON- and deepcopy-safe bounded value (no RecursionError / error frame).
+        json.dumps(args, default=str, ensure_ascii=False)
+        deepcopy(args)
+        json.dumps(events[0]["content"], default=str, ensure_ascii=False)
     finally:
         await bridge.close()
