@@ -16,6 +16,7 @@ import { toast } from "sonner";
 import { PromptInputProvider } from "@/components/ai-elements/prompt-input";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import ChatPage from "@/components/workspace/chats/chat-page";
+import { WorkerPanelProvider } from "@/components/workspace/coordination/context";
 import type { InputBoxSubmitOptions } from "@/components/workspace/input-box";
 import { referenceToken } from "@/components/workspace/mentions/inline-references";
 import { MessageList } from "@/components/workspace/messages/message-list";
@@ -62,6 +63,7 @@ const mocks = rs.hoisted(() => ({
   threadId: "",
   permissions: ["runs:read", "runs:create"],
   search: new URLSearchParams(),
+  tasks: [] as TaskSummary[],
 }));
 
 rs.mock("next/navigation", () => ({
@@ -149,7 +151,21 @@ rs.mock("@/components/workspace/flip-display", () => ({
   FlipDisplay: ({ children }: { children: ReactNode }) => children,
 }));
 rs.mock("@/components/workspace/chats/chat-box", () => ({
-  ChatBox: ({ children }: { children: ReactNode }) => children,
+  ChatBox: ({
+    allowWorkerReferences,
+    children,
+  }: {
+    allowWorkerReferences?: boolean;
+    children: ReactNode;
+  }) => (
+    <WorkerPanelProvider
+      tasks={mocks.tasks}
+      onOpen={() => undefined}
+      allowWorkerReferences={allowWorkerReferences}
+    >
+      {children}
+    </WorkerPanelProvider>
+  ),
 }));
 rs.mock("@/components/workspace/artifacts", () => ({
   ArtifactTrigger: () => null,
@@ -157,6 +173,8 @@ rs.mock("@/components/workspace/artifacts", () => ({
 }));
 rs.mock("@/components/workspace/coordination/session-relations-card", () => ({
   ThreadWorkersTrigger: () => null,
+  workerStatus: (item: TaskSummary) => item.task.status,
+  WorkerStatusDot: () => null,
 }));
 rs.mock("@/components/workspace/sidecar", () => ({
   SidecarProvider: ({ children }: { children: ReactNode }) => children,
@@ -201,6 +219,7 @@ rs.mock("@/components/workspace/messages/virtual-message-list", () => ({
 rs.mock("@/components/workspace/messages/markdown-content", () => ({
   MarkdownContent: () => null,
 }));
+
 afterEach(() => {
   cleanup();
   window.sessionStorage.clear();
@@ -217,6 +236,7 @@ afterEach(() => {
   mocks.approvalRequests = [];
   mocks.streaming = false;
   mocks.permissions = ["runs:read", "runs:create"];
+  mocks.tasks = [];
 });
 
 function showChat(
@@ -624,15 +644,14 @@ it("restores attachments, mentions, and Steer and Queue after a worker lookup re
   );
 });
 
-it("restores ordinary replay actions after a worker-prefixed thread returns 404", async () => {
+it("restores ordinary replay actions and worker mentions after a worker-prefixed thread returns 404", async () => {
   const threadId = "coord-worker-meeting";
-  mocks.fetch
-    .mockResolvedValueOnce(
-      Response.json({ detail: "Task not found" }, { status: 404 }),
-    )
-    .mockResolvedValueOnce(
-      Response.json({ tasks: [], total: 0, limit: 100, offset: 0 }),
-    );
+  const childWorker = task("coord-worker-child");
+  childWorker.task.parent_thread_id = threadId;
+  mocks.tasks = [childWorker];
+  mocks.fetch.mockResolvedValueOnce(
+    Response.json({ detail: "Task not found" }, { status: 404 }),
+  );
   showChat(threadId);
   expectReplayHidden();
   for (const name of [enUS.common.editAndRerun, enUS.common.regenerate]) {
@@ -641,6 +660,10 @@ it("restores ordinary replay actions after a worker-prefixed thread returns 404"
     });
     expect(action.disabled).toBe(false);
   }
+  fireEvent.click(
+    await screen.findByRole("button", { name: enUS.inputBox.mentionPicker }),
+  );
+  expect(await screen.findByRole("option", { name: /Review/ })).toBeDefined();
   expect(mocks.fetch).toHaveBeenCalledWith(
     `/api/coordination/tasks/by-thread/${threadId}`,
     expect.anything(),

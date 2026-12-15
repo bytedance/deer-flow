@@ -60,6 +60,7 @@ import {
   workerPauseKey,
   workerReplyState,
 } from "@/core/coordination";
+import { type WorkerReferencePayload } from "@/core/coordination/references";
 import {
   useBrowserControlEnabled,
   useKnowledgeBaseEnabled,
@@ -763,7 +764,11 @@ export default function ChatPage() {
     [regenerateMessage, threadId],
   );
   const handleEditAndRegenerate = useCallback(
-    (messageId: string, replacementText: string) =>
+    (
+      messageId: string,
+      replacementText: string,
+      workerReferences?: WorkerReferencePayload[],
+    ) =>
       editAndRegenerateMessage(
         threadId,
         messageId,
@@ -771,6 +776,7 @@ export default function ChatPage() {
         currentKnowledgeScopeSnapshot
           ? { [KNOWLEDGE_SCOPE_KEY]: currentKnowledgeScopeSnapshot }
           : undefined,
+        workerReferences,
       ),
     [currentKnowledgeScopeSnapshot, editAndRegenerateMessage, threadId],
   );
@@ -843,6 +849,7 @@ export default function ChatPage() {
           threadId={threadId}
           browserEnabled={browserEnabled}
           workerTasks={workerTasks}
+          allowWorkerReferences={!isManagedWorkerThread}
         >
           <div className="relative flex size-full min-h-0 justify-between">
             <header
