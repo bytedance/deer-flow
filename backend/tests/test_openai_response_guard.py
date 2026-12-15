@@ -307,6 +307,140 @@ def test_interrupted_stream_is_reported_as_interrupted_not_as_length_cap():
     assert make_subagent_additional_kwargs("completed", result="partial", stop_reason="model_stream_interrupted")["subagent_stop_reason"] == "model_stream_interrupted"
 
 
+def _responses_tool_message(*calls: tuple[str, str], response_id: str = "resp_chain_1", extra_metadata: dict | None = None):
+    from langchain_core.messages import AIMessage
+
+    tool_calls = [{"id": call_id, "name": name, "args": {"arg": "value"}, "type": "tool_call"} for call_id, name in calls]
+    content = [{"type": "function_call", "id": f"fc_{idx}", "call_id": call_id, "name": name, "arguments": '{"arg":"value"}'} for idx, (call_id, name) in enumerate(calls, start=1)]
+    metadata = {"id": response_id, "status": "completed", "model_name": "gpt-4.1"}
+    if extra_metadata:
+        metadata.update(extra_metadata)
+    return AIMessage(content=content, tool_calls=tool_calls, response_metadata=metadata)
+
+
+def _responses_request_payload(history: list) -> dict:
+    from langchain_openai import ChatOpenAI
+
+    model = ChatOpenAI(
+        model="gpt-4.1",
+        api_key="sk-test",
+        use_responses_api=True,
+        use_previous_response_id=True,
+    )
+    return model._get_request_payload(history)
+
+
+def test_clone_ai_message_strips_resp_id_when_mutated_but_preserves_otherwise():
+    from langchain_core.messages import AIMessage
+
+    from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
+
+    original = _responses_tool_message(("call_1", "bash"), ("call_2", "bash"), extra_metadata={"incomplete_details": {"reason": "max_output_tokens"}})
+    truncated = clone_ai_message_with_tool_calls(original, original.tool_calls[:1])
+    assert "id" not in truncated.response_metadata
+    assert truncated.response_metadata == {"status": "completed", "model_name": "gpt-4.1", "incomplete_details": {"reason": "max_output_tokens"}}
+    assert [tc["id"] for tc in truncated.tool_calls] == ["call_1"]
+    assert [block["call_id"] for block in truncated.content] == ["call_1"]
+
+    noop = clone_ai_message_with_tool_calls(original, list(original.tool_calls))
+    assert noop.response_metadata["id"] == "resp_chain_1"
+
+    non_resp = AIMessage(content="", tool_calls=original.tool_calls, response_metadata={"id": "msg_123", "status": "completed"})
+    non_resp_cloned = clone_ai_message_with_tool_calls(non_resp, [])
+    assert non_resp_cloned.response_metadata["id"] == "msg_123"
+
+
+def test_tool_call_truncating_middlewares_clear_responses_chain_id_for_replay():
+    from langchain_core.messages import AIMessage
+
+    from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
+    from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
+    from deerflow.agents.middlewares.run_input_middleware import RunInputReplanMiddleware
+    from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
+
+    runtime = MagicMock()
+    runtime.context = {"thread_id": "thread-1", "run_id": "run-1"}
+
+    # 1. ClarificationMiddleware drops sibling tool calls next to ask_clarification
+    clarify_msg = _responses_tool_message(("call_1", "ask_clarification"), ("call_2", "bash"))
+    clarified = ClarificationMiddleware().after_model({"messages": [HumanMessage("hi"), clarify_msg]}, runtime)["messages"][0]
+    assert "id" not in clarified.response_metadata
+    clarify_payload = _responses_request_payload([HumanMessage("hi"), clarified, ToolMessage("asked", tool_call_id="call_1", name="ask_clarification"), HumanMessage("option A")])
+    assert "previous_response_id" not in clarify_payload
+    assert [item.get("call_id") for item in clarify_payload["input"] if item.get("type") == "function_call"] == ["call_1"]
+
+    # 2. SubagentLimitMiddleware truncates excess parallel task calls
+    limit_msg = _responses_tool_message(("call_1", "task"), ("call_2", "task"), ("call_3", "task"), ("call_4", "task"))
+    limited = SubagentLimitMiddleware(max_concurrent=2).after_model({"messages": [HumanMessage("hi"), limit_msg]}, runtime)["messages"][0]
+    assert "id" not in limited.response_metadata
+    limit_payload = _responses_request_payload([HumanMessage("hi"), limited, ToolMessage("done 1", tool_call_id="call_1", name="task"), ToolMessage("done 2", tool_call_id="call_2", name="task")])
+    assert "previous_response_id" not in limit_payload
+    assert [item.get("call_id") for item in limit_payload["input"] if item.get("type") == "function_call"] == ["call_1", "call_2"]
+
+    # 3. RunInputReplanMiddleware drops tool calls before jumping back to model
+    from deerflow.runtime.runs.input_control import RunInputControl
+    from deerflow.runtime.runs.inputs import INPUT_CONTEXT_KEY, RunInputs
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    async def _run_replan():
+        store = MemoryRunStore()
+        await store.put("run-1", thread_id="thread-1", user_id="owner", status="running", owner_worker_id="worker")
+        inputs = RunInputs(store, "run-1", "owner", "worker")
+        await inputs.submit("immediate", "steer instead", "steer")
+        control = RunInputControl(inputs, agent_runs=None, thread_id="thread-1", checkpointer=None)
+        replan_runtime = MagicMock()
+        replan_runtime.context = {"thread_id": "thread-1", "run_id": "run-1", INPUT_CONTEXT_KEY: control}
+        replan_msg = _responses_tool_message(("call_1", "bash"))
+        return await RunInputReplanMiddleware().aafter_model({"messages": [HumanMessage("hi"), replan_msg]}, replan_runtime)
+
+    replanned = asyncio.run(_run_replan())["messages"][0]
+    assert "id" not in replanned.response_metadata
+    replan_payload = _responses_request_payload([HumanMessage("hi"), replanned, HumanMessage("steer instead")])
+    assert "previous_response_id" not in replan_payload
+    assert not [item for item in replan_payload["input"] if item.get("type") == "function_call"]
+
+    # 4. LoopDetectionMiddleware hard-stop strips repeated calls
+    loop_mw = LoopDetectionMiddleware(warn_threshold=1, hard_limit=1)
+    first_call = AIMessage(content="", tool_calls=[{"id": "call_0", "name": "bash", "args": {"arg": "value"}, "type": "tool_call"}])
+    loop_mw.after_model({"messages": [HumanMessage("hi"), first_call]}, runtime)
+    loop_msg = _responses_tool_message(("call_3", "bash"))
+    loop_stopped = loop_mw.after_model(
+        {"messages": [HumanMessage("hi"), first_call, ToolMessage("ok", tool_call_id="call_0", name="bash"), loop_msg]},
+        runtime,
+    )["messages"][0]
+    assert "id" not in loop_stopped.response_metadata
+    loop_payload = _responses_request_payload([HumanMessage("hi"), first_call, ToolMessage("ok", tool_call_id="call_0", name="bash"), loop_stopped, HumanMessage("next")])
+    assert "previous_response_id" not in loop_payload
+    assert "call_3" not in {item.get("call_id") for item in loop_payload["input"] if item.get("type") == "function_call"}
+
+
+def test_length_capped_responses_tool_calls_strip_resp_id_while_text_cap_keeps_it():
+    from langchain_core.messages import AIMessage
+
+    middleware = ModelLengthFinishReasonMiddleware()
+    runtime = MagicMock()
+    runtime.context = {"thread_id": "thread-1", "run_id": "run-1"}
+
+    capped_with_calls = _responses_tool_message(
+        ("call_1", "write_file"),
+        response_id="resp_len_calls",
+        extra_metadata={"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
+    )
+    patched = middleware._apply({"messages": [HumanMessage("write"), capped_with_calls]}, runtime)["messages"][0]
+    assert "id" not in patched.response_metadata
+    assert patched.response_metadata["incomplete_details"] == {"reason": "max_output_tokens"}
+    payload = _responses_request_payload([HumanMessage("write"), patched, HumanMessage("continue")])
+    assert "previous_response_id" not in payload
+    assert not [item for item in payload["input"] if item.get("type") == "function_call"]
+
+    text_only_cap = AIMessage(
+        content="partial text",
+        response_metadata={"id": "resp_len_text", "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
+    )
+    text_patched = middleware._apply({"messages": [HumanMessage("write"), text_only_cap]}, MagicMock(context={"thread_id": "t1", "run_id": "r2"}))["messages"][0]
+    assert text_patched.response_metadata == text_only_cap.response_metadata
+
+
 def test_length_capped_stream_keeps_the_length_notice():
     runtime = MagicMock()
     runtime.context = {"thread_id": "thread-1", "run_id": "run-1"}

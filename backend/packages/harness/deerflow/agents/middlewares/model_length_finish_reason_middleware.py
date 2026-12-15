@@ -211,8 +211,9 @@ class ModelLengthFinishReasonMiddleware(AgentMiddleware[AgentState]):
                 "tool_calls": [],
                 "invalid_tool_calls": [],
                 "additional_kwargs": additional_kwargs,
-                # Keep the provider's termination evidence unchanged.
-                "response_metadata": _without_response_id(last.response_metadata) if interrupted else last.response_metadata,
+                # Keep the provider's termination evidence unchanged on text-only caps,
+                # while dropping any Responses resp_ id when tool calls were suppressed.
+                "response_metadata": _without_response_id(last.response_metadata) if (interrupted or contains_tool_call) else last.response_metadata,
             }
         )
         return {"messages": [replacement]}
