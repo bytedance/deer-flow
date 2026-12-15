@@ -265,6 +265,15 @@ class TestExtractText:
         )
         assert DingTalkChannel._extract_text(msg) == "Part 1 Part 2"
 
+    @pytest.mark.parametrize("value", [None, 42])
+    def test_rich_text_ignores_non_string_text_on_an_image(self, value):
+        from dingtalk_stream import ChatbotMessage
+
+        parts = [{"text": "see"}, {"downloadCode": "dc", "text": value}, {"text": "chart"}]
+        msg = ChatbotMessage.from_dict({"msgtype": "richText", "content": {"richText": parts}})
+        assert DingTalkChannel._extract_text(msg) == "see chart"
+        assert DingTalkChannel._extract_files(msg) == [{"type": "image", "download_code": "dc", "filename": "image_0.png"}]
+
     def test_unknown_type_returns_empty(self):
         msg = _make_chatbot_message(message_type="picture")
         assert DingTalkChannel._extract_text(msg) == ""
