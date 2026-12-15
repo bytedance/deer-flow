@@ -604,11 +604,9 @@ class DeerFlowClient:
         if mcp_discovery_status["complete"]:
             self._agent_cache = _CachedAgent(key, graph, model_name)
         else:
-            # A partial per-user catalog must not become sticky. Leave the
-            # graph available for this invocation, then retry discovery on the
-            # next one in case a selected stdio server has recovered.
+            # Retry failed deployment or user-scoped discovery on the next turn.
             self._agent_cache = None
-            logger.warning("Not caching embedded agent after incomplete user-scoped MCP discovery")
+            logger.warning("Not caching embedded agent after incomplete MCP discovery")
         logger.info("Agent created: agent_name=%s, model=%s, thinking=%s", self._agent_name, model_name, thinking_enabled)
         return graph, model_name
 

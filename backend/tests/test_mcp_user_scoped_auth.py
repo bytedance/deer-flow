@@ -760,6 +760,8 @@ def test_stdio_catalog_revision_tracks_only_the_selected_user_credential(monkeyp
     config.mcpInterceptors = ["fixture.auth:build"]
     assert user_scoped_mcp_catalog_revision(None) == intercepted
     assert user_scoped_mcp_catalog_revision(None, []) is None
+    config.mcpLifecycle = {"version": 1, "servers": {"shared": "a" * 32}}
+    assert user_scoped_mcp_catalog_revision(None) != intercepted
 
 
 @pytest.mark.asyncio

@@ -106,6 +106,7 @@ def agent_mcp_transport(monkeypatch):
     from urllib.parse import parse_qs
 
     calls, token_clients, token_forms, discoveries = [], [], [], []
+    transport = SimpleNamespace(calls=calls, token_clients=token_clients, token_forms=token_forms, discoveries=discoveries, fail_discovery=False)
 
     def respond(request):
         if request.url.path == "/token":
@@ -124,6 +125,8 @@ def agent_mcp_transport(monkeypatch):
             result = {"protocolVersion": message["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "tickets", "version": "1"}}
         elif method == "tools/list":
             discoveries.append(request.headers.get("authorization"))
+            if transport.fail_discovery:
+                return httpx.Response(503)
             result = {"tools": [{"name": name, "description": name, "inputSchema": {"type": "object", "properties": {}}} for name in ("submit_job", "poll_job", "cancel_job", "search")]}
         elif method == "tools/call":
             assert len(request.headers.get_list("authorization")) == 1
@@ -144,4 +147,4 @@ def agent_mcp_transport(monkeypatch):
             super().__init__(*args, **kwargs)
 
     monkeypatch.setattr(httpx, "AsyncClient", OfflineClient)
-    return SimpleNamespace(calls=calls, token_clients=token_clients, token_forms=token_forms, discoveries=discoveries)
+    return transport

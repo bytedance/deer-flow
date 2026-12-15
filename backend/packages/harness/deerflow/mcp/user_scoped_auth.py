@@ -63,6 +63,9 @@ def user_scoped_mcp_catalog_revision(user_id: str | None, mcp_plugins: list[str]
     if mcp_plugins == []:
         return None
     try:
+        from deerflow.mcp.cache import MCP_CACHE_RESET_MARKER
+        from deerflow.mcp.lifecycle import parse_mcp_lifecycle
+
         config = ExtensionsConfig.from_file()
         servers = config.get_discoverable_mcp_servers()
         if mcp_plugins is not None:
@@ -70,6 +73,10 @@ def user_scoped_mcp_catalog_revision(user_id: str | None, mcp_plugins: list[str]
 
             selected = selected_mcp_server_names(mcp_plugins, config)
             servers = {name: server for name, server in servers.items() if name in selected}
+        if not servers:
+            return None
+        marker = MCP_CACHE_RESET_MARKER.current_signature(ExtensionsConfig.resolve_config_path())
+        ledger = parse_mcp_lifecycle(config.model_extra)
         entries = []
         for name, server in servers.items():
             # Static tools and HTTP/SSE interceptors also capture configuration.
@@ -77,13 +84,12 @@ def user_scoped_mcp_catalog_revision(user_id: str | None, mcp_plugins: list[str]
             snapshot = normalize_mcp_server_config(server)
             if auth := server.user_auth:
                 snapshot["user_auth"]["users"] = {user_id: auth.users.get(user_id, "")} if user_id and auth.enabled else {}
-            entries.append((name, snapshot))
+            generation = ledger.servers.get(name) if ledger and server.type == "stdio" else None
+            entries.append((name, snapshot, generation))
     except Exception:
         return None
-    if not entries:
-        return None
     interceptors = normalize_mcp_interceptor_paths((config.model_extra or {}).get("mcpInterceptors"))
-    material = json.dumps([entries, interceptors], sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    material = json.dumps([entries, interceptors, marker], sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return hmac.new(_CREDENTIAL_SCOPE_KEY, material, "sha256").hexdigest()
 
 

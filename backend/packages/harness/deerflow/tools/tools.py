@@ -316,18 +316,10 @@ def get_available_tools(
                 logger.error("Failed to load MCP extensions config (%s)", type(exc).__name__)
             else:
                 if extensions_config.get_discoverable_mcp_servers():
-                    if mcp_discovery_status is not None:
-                        from deerflow.capabilities.runtime import selected_mcp_server_names
-
-                        selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
-                        expected_user_servers = [
-                            name
-                            for name, server in extensions_config.get_discoverable_mcp_servers().items()
-                            if owner and server.uses_user_scoped_stdio_auth and (selected is None or name in selected) and server.user_auth.users.get(owner, "")
-                        ]
-                        mcp_discovery_status["complete"] = not expected_user_servers
-
-                    mcp_tools = list(get_cached_mcp_tools())
+                    if mcp_discovery_status is not None and mcp_plugins != []:
+                        mcp_tools = list(get_cached_mcp_tools(discovery_status=mcp_discovery_status))
+                    else:
+                        mcp_tools = list(get_cached_mcp_tools())
                     if mcp_tools:
                         logger.info(f"Using {len(mcp_tools)} cached MCP tool(s)")
 
@@ -359,8 +351,10 @@ def get_available_tools(
                     from deerflow.mcp.tools import get_user_scoped_stdio_mcp_tools
 
                     selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
-                    if mcp_discovery_status is not None:
-                        mcp_discovery_status["complete"] = False
+                    # Successful stdio discovery cannot erase a deployment failure.
+                    stdio_status = mcp_discovery_status if mcp_discovery_status is not None and mcp_discovery_status.get("complete", True) else None
+                    if stdio_status is not None:
+                        stdio_status["complete"] = False
                     try:
                         user_stdio_tools = make_sync_tool_wrapper(
                             get_user_scoped_stdio_mcp_tools,
@@ -369,7 +363,7 @@ def get_available_tools(
                             extensions_config,
                             owner,
                             selected,
-                            mcp_discovery_status,
+                            stdio_status,
                         )
                     except Exception as exc:
                         logger.warning("Could not discover user-scoped stdio MCP tools (%s)", type(exc).__name__)
@@ -396,10 +390,14 @@ def get_available_tools(
 
                     mcp_tools = filter_mcp_plugins(mcp_tools, mcp_plugins, extensions_config)
         except ImportError:
+            if mcp_discovery_status is not None:
+                mcp_discovery_status["complete"] = False
             logger.warning("MCP module not available. Install 'langchain-mcp-adapters' package to enable MCP tools.")
         except Exception:
             # Tool caching, pool cleanup and plugin filtering raise ordinary
             # exceptions whose messages are safe and needed for debugging.
+            if mcp_discovery_status is not None:
+                mcp_discovery_status["complete"] = False
             logger.exception("Failed to get cached MCP tools")
 
     # Add invoke_acp_agent tool if any ACP agents are configured

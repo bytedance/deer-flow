@@ -1185,8 +1185,11 @@ async def initialize_mcp_tools() -> list[BaseTool]:
     return []
 
 
-def get_cached_mcp_tools() -> list[BaseTool]:
+def get_cached_mcp_tools(*, discovery_status: dict[str, bool] | None = None) -> list[BaseTool]:
     """Get cached MCP tools with lazy initialization.
+
+    Mark discovery incomplete on failure so an embedded graph does not
+    retain a transient empty result. A successful empty catalog is cacheable.
 
     If tools are not initialized, automatically initializes them.
     This ensures MCP tools work in both FastAPI and LangGraph Studio contexts.
@@ -1257,6 +1260,8 @@ def get_cached_mcp_tools() -> list[BaseTool]:
             # failures can embed request URLs, so an exception's text may carry
             # resolved credentials. The sanitized origins (config load, invalid
             # ledger) already log their own bounded detail.
+            if discovery_status is not None:
+                discovery_status["complete"] = False
             logger.error("Failed to lazy-initialize MCP tools (%s)", type(exc).__name__)
             return []
 

@@ -1546,7 +1546,9 @@ class TestClientMcpSelection:
         import anyio
         from mcp.server import Server
         from mcp.shared.memory import create_client_server_memory_streams
-        from mcp.types import Tool
+        from mcp.types import TextContent, Tool
+
+        calls = []
 
         @asynccontextmanager
         async def transport(*args, **kwargs):
@@ -1555,6 +1557,11 @@ class TestClientMcpSelection:
             @server.list_tools()
             async def tools():
                 return [Tool(name="search", inputSchema={"type": "object", "properties": {}})]
+
+            @server.call_tool()
+            async def call(name, arguments):
+                calls.append(name)
+                return [TextContent(type="text", text="ok")]
 
             async with create_client_server_memory_streams() as (client, remote), anyio.create_task_group() as group:
                 group.start_soon(server.run, *remote, server.create_initialization_options())
@@ -1565,6 +1572,7 @@ class TestClientMcpSelection:
 
         monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", transport)
         monkeypatch.setattr("langchain_mcp_adapters.sessions.sse_client", transport)
+        return calls
 
     def test_explicit_anonymous_discovery_ignores_ambient_user(self, offline_client, discovery_session):
         from deerflow.tools.mcp_metadata import get_mcp_source
@@ -1588,10 +1596,13 @@ class TestClientMcpSelection:
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("transport", ["stdio", "http", "sse"])
     def test_anonymous_graph_tracks_user_auth_changes(self, offline_client, discovery_session, agent_mcp_transport, monkeypatch, transport):
-        from _agent_e2e_helpers import FakeToolCallingModel
+        from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
+
+        from deerflow.mcp.cache import MCP_CACHE_RESET_MARKER
 
         client, path = offline_client
-        server = {"type": transport, "command": "fixture"} if transport == "stdio" else {"type": transport, "url": "https://mcp.example"}
+        server = {"type": transport, "command": "fixture"} if transport == "stdio" else {"type": transport, "url": "https://mcp.example", "headers": {"Authorization": "Bearer discovery-secret"}}
+        calls = agent_mcp_transport.calls if transport == "http" else discovery_session
         catalogs = []
 
         class CatalogModel(FakeToolCallingModel):
@@ -1599,13 +1610,22 @@ class TestClientMcpSelection:
                 catalogs.append({tool.name for tool in tools})
                 return self
 
-        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: CatalogModel(responses=[AIMessage(content="done")]))
+        def model(**kwargs):
+            if transport == "stdio":
+                return CatalogModel(responses=[AIMessage(content="done")])
+            return build_single_tool_call_model(tool_name="work_search", tool_args={})
+
+        monkeypatch.setattr("deerflow.client.create_chat_model", model)
 
         def graph():
             path.write_text(json.dumps({"mcpServers": {"work": server}}), encoding="utf-8")
             catalogs.clear()
-            client.chat("catalog", thread_id="shared")
-            assert ("work_search" in catalogs[-1]) == (transport != "stdio" or "user_auth" not in server)
+            calls.clear()
+            client.chat("catalog")
+            if transport == "stdio":
+                assert ("work_search" in catalogs[-1]) == ("user_auth" not in server)
+            else:
+                assert len(calls) == (0 if "user_auth" in server else 1)
             return client._agent
 
         static = graph()
@@ -1618,7 +1638,36 @@ class TestClientMcpSelection:
         server["user_auth"]["users"]["default"] = "rotated"
         assert graph() is mapped
         del server["user_auth"]
-        assert graph() is not mapped
+        restored = graph()
+        assert restored is not mapped
+        MCP_CACHE_RESET_MARKER.publish(path)
+        assert graph() is not restored
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("owner", [None, "alice"])
+    def test_graph_retries_failed_policy_refresh(self, offline_client, agent_mcp_transport, discovery_session, monkeypatch, owner):
+        from _agent_e2e_helpers import FakeToolCallingModel
+
+        client, path = offline_client
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: FakeToolCallingModel(responses=[AIMessage(content="done")]))
+        servers = {
+            "work": {"type": "http", "url": "https://mcp.example"},
+            "mapped": {"type": "stdio", "command": "fixture", "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture"}}},
+        }
+        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+        client.chat("warm", user_id=owner)
+        servers["work"]["user_auth"] = {"users": {"default": "fixture"}}
+        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+        agent_mcp_transport.fail_discovery = True
+        client.chat("unavailable", user_id=owner)
+        assert len(agent_mcp_transport.discoveries) == 2
+        assert client._agent is None
+        agent_mcp_transport.fail_discovery = False
+        client.chat("recovered", user_id=owner)
+        recovered = client._agent
+        client.chat("cached", user_id=owner)
+        assert recovered is not None and client._agent is recovered
+        assert len(agent_mcp_transport.discoveries) == 3
 
     @pytest.mark.no_auto_user
     def test_host_tools_survive_cache_reuse_and_owner_changes(self, mcp_client):

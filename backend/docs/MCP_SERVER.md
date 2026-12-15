@@ -104,7 +104,9 @@ forward static headers when the operator selects `passthrough`. An explicit
 `user_id="default"` selects that user's mapping as usual. Static servers still
 work without a caller. The embedded client checks the selected servers again
 on each turn, including anonymous turns, so enabling per-user authentication
-invalidates a graph built with static tools.
+invalidates a graph built with static tools. A shared MCP cache reset also
+refreshes the graph. If deployment discovery fails completely, the next
+turn retries it. A successful empty catalog stays cached.
 
 An omitted caller can inherit the current request identity. An explicit
 `user_id=None` in run context keeps the turn anonymous even on a reused
