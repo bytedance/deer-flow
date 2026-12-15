@@ -1,0 +1,21 @@
+# Replace the complete top-level sandbox block. The Gateway manages Docker locally.
+sandbox:
+  use: deerflow.community.aio_sandbox:AioSandboxProvider
+  image: deerflow-aio-linux:1.11.0
+  port: 18120
+  replicas: 8
+  idle_timeout: 600
+  container_prefix: deerflow-linux-aio
+  auto_restart: true
+  allow_host_bash: false
+  network:
+    mode: isolated
+    approval: deny
+    proxy_image: deerflow-network-proxy:local
+  ownership:
+    type: redis
+    redis_url: redis://redis:6379/0
+    redis_mode: standalone
+    renewal_interval_seconds: 30
+    ttl_multiplier: 4
+    key_prefix: deerflow:linux:aio:owner

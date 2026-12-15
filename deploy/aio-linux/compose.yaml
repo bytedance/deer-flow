@@ -1,0 +1,12 @@
+# Merge after docker/docker-compose.yaml and docker/docker-compose.dood.yaml.
+services:
+  gateway:
+    environment:
+      GATEWAY_WORKERS: "1"
+      DEER_FLOW_SANDBOX_MEMORY: 4g
+      DEER_FLOW_SANDBOX_CPUS: "2"
+      DEER_FLOW_SANDBOX_PIDS_LIMIT: "1024"
+      DEER_FLOW_SANDBOX_SECCOMP_UNCONFINED: "0"
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:?Set a persistent JWT signing secret}
+      DEER_FLOW_CREDENTIALS_KEY: ${DEER_FLOW_CREDENTIALS_KEY:?Set a persistent Fernet key}
+      DEER_FLOW_INTERNAL_AUTH_TOKEN: ${DEER_FLOW_INTERNAL_AUTH_TOKEN:?Set a private internal token}
