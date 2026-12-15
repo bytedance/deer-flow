@@ -1386,6 +1386,43 @@ def test_compaction_keeps_completed_pairs_before_an_interrupted_reused_turn() ->
     assert prompt.index("gamma") < prompt.index(note)
 
 
+def test_compaction_keeps_completed_pairs_after_a_later_successful_turn() -> None:
+    """A successful turn appended after an interrupted one must not swap earlier pairs.
+
+    ``A`` and ``B`` completed before ``C`` declared the same ``call_0`` and was
+    interrupted. Adding ``D`` and its result made ``C`` eligible again, so the
+    count check saw three pending results for four calls and the fallback moved
+    OUT_A onto B and OUT_B onto A. Completed groups now close at a declaration
+    boundary, independent of later turns.
+    """
+    middleware = _middleware(trigger=("messages", 8), keep=("messages", 2))
+    messages = [
+        HumanMessage(content="first request", id="first"),
+        AIMessage(content="reading a", id="plan-a", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "alpha"}}]),
+        HumanMessage(content="second request", id="second"),
+        AIMessage(content="reading b", id="plan-b", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "beta"}}]),
+        ToolMessage(content="OUT_A", tool_call_id="call_0", name="read_file", id="result-a"),
+        ToolMessage(content="OUT_B", tool_call_id="call_0", name="read_file", id="result-b"),
+        HumanMessage(content="third request", id="third"),
+        AIMessage(content="reading c", id="plan-c", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "gamma"}}]),
+        HumanMessage(content="fourth request", id="fourth"),
+        AIMessage(content="reading d", id="plan-d", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "delta"}}]),
+        ToolMessage(content="OUT_D", tool_call_id="call_0", name="read_file", id="result-d"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    note = "[Tool call was interrupted and did not return a result.]"
+    assert prompt.count(note) == 1
+    assert prompt.index("alpha") < prompt.index("OUT_A") < prompt.index("second request")
+    assert prompt.index("beta") < prompt.index("OUT_B") < prompt.index("third request")
+    assert prompt.index("gamma") < prompt.index(note) < prompt.index("fourth request")
+    assert prompt.index("delta") < prompt.index("OUT_D")
+
+
 def test_compaction_keeps_late_outputs_with_distinct_owners() -> None:
     """Two late outputs must not both claim the latest reused turn.
 

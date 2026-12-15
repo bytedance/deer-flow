@@ -579,7 +579,7 @@ class TestBuildPatchedMessagesPatching:
         assert patched[3].tool_call_id == "web_search:11"
         assert patched[3].status == "error"
 
-    def test_reused_tool_call_id_consumes_later_result_for_first_dangling_occurrence(self):
+    def test_reused_tool_call_id_result_answers_the_turn_that_issued_it(self):
         mw = DanglingToolCallMiddleware()
         result = _tool_msg("web_search:11", "web_search")
         msgs = [
@@ -591,11 +591,13 @@ class TestBuildPatchedMessagesPatching:
         patched = mw._build_patched_messages(msgs)
 
         assert patched is not None
-        assert patched[1] is result
-        assert patched[1].status == "success"
-        assert isinstance(patched[3], ToolMessage)
-        assert patched[3].tool_call_id == "web_search:11"
-        assert patched[3].status == "error"
+        # The second turn issued the call that produced this result; the first
+        # turn stays interrupted instead of borrowing a later turn's output.
+        assert isinstance(patched[1], ToolMessage)
+        assert patched[1].tool_call_id == "web_search:11"
+        assert patched[1].status == "error"
+        assert patched[3] is result
+        assert patched[3].status == "success"
 
     def test_tool_results_are_grouped_with_their_own_ai_turn_across_multiple_ai_messages(self):
         mw = DanglingToolCallMiddleware()

@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 from collections import defaultdict, deque
+from dataclasses import dataclass
 
 from langchain_core.messages import ToolMessage
 
@@ -495,24 +496,127 @@ def _claim_result_from_owning_turn(
     return None
 
 
+@dataclass
+class _IssuedCall:
+    """One tool call while results are assigned: where it was issued and the tool it names."""
+
+    index: int
+    position: int
+    name: object
+    answered: bool = False
+
+
+def _result_tool_name(msg: ToolMessage) -> str | None:
+    """Return the tool name a result reports, or None when it names no tool."""
+    name = getattr(msg, "name", None)
+    return name.strip() if _valid_tool_name(name) else None
+
+
+def _assign_reused_id_results(calls: list[_IssuedCall], stored: list[tuple[int, str | None]]) -> list[tuple[int, _IssuedCall]]:
+    """Return (result index, call) pairs for the calls and stored results that share one id.
+
+    A result answers a call issued before it. A result that names its tool
+    goes to the most recent turn that issued the id under that name; when that
+    turn's calls with the name are all answered, it is a duplicate and answers
+    nothing, so it can never fill an interrupted call from an earlier turn. A
+    call that named no tool takes the name of the result it accepts, so a
+    duplicate of that result is recognized too. A named result that no earlier
+    call can own answers the most recent earlier call that named no tool, and
+    otherwise waits for the first later call with its name, or one that named
+    no tool. Named results are placed first, so a result without a name cannot
+    take a slot a named one needs; each then fills the most recent turn that
+    still has an unanswered call. Calls of one turn are answered in the order
+    they were issued.
+    """
+    owners: list[tuple[int, _IssuedCall]] = []
+
+    def claim(result_index: int, call: _IssuedCall, result_name: str | None) -> None:
+        call.answered = True
+        if call.name is None:
+            call.name = result_name
+        owners.append((result_index, call))
+
+    def first_in_latest_turn(candidates: list[_IssuedCall]) -> _IssuedCall | None:
+        if not candidates:
+            return None
+        turn = max(call.index for call in candidates)
+        return next(call for call in candidates if call.index == turn)
+
+    waiting: list[tuple[int, str]] = []
+    for result_index, result_name in stored:
+        if result_name is None:
+            continue
+        earlier = [call for call in calls if call.index < result_index]
+        named = [call for call in earlier if call.name == result_name]
+        if named:
+            turn = max(call.index for call in named)
+            call = next((call for call in named if call.index == turn and not call.answered), None)
+            if call is not None:
+                claim(result_index, call, result_name)
+            continue  # Otherwise a duplicate of that turn's answered call.
+        call = first_in_latest_turn([call for call in earlier if call.name is None and not call.answered])
+        if call is not None:
+            claim(result_index, call, result_name)
+        else:
+            waiting.append((result_index, result_name))
+
+    for result_index, result_name in waiting:
+        later = [call for call in calls if call.index > result_index and not call.answered]
+        call = next((call for call in later if call.name == result_name), None) or next((call for call in later if call.name is None), None)
+        if call is not None:
+            claim(result_index, call, result_name)
+
+    for result_index, result_name in stored:
+        if result_name is not None:
+            continue
+        call = first_in_latest_turn([call for call in calls if call.index < result_index and not call.answered])
+        if call is None:
+            call = next((call for call in calls if call.index > result_index and not call.answered), None)
+        if call is not None:
+            claim(result_index, call, None)
+    return owners
+
+
+def _assign_request_result_owners(
+    declarations: list[tuple[int, object]],
+    results: list[tuple[int, ToolMessage]],
+) -> list[int | None]:
+    """Assign each request-path result to the call that issued it.
+
+    Providers can number every response's calls from ``call_0``. A result
+    answers the most recent turn that issued the id under its tool name, so an
+    interrupted call never takes the next turn's output. This is the rule the
+    request repair applies before serializing messages to the provider.
+    """
+    if not declarations:
+        return [None] * len(results)
+    calls = [_IssuedCall(index, position, name) for position, (index, name) in enumerate(declarations)]
+    stored = [(index, _result_tool_name(msg)) for index, msg in results]
+    pairs = _assign_reused_id_results(calls, stored)
+    position_by_index = {index: position for position, (index, _) in enumerate(results)}
+    owners: list[int | None] = [None] * len(results)
+    for result_index, call in pairs:
+        owners[position_by_index[result_index]] = call.index
+    return owners
+
+
 def _assign_result_owners(
     declarations: list[tuple[int, object]],
     results: list[tuple[int, ToolMessage]],
 ) -> list[int | None]:
-    """Assign each stored result to a declaring turn without moving it across a reused id.
+    """Assign each stored result to a declaring turn for the summary projection.
 
     A result can only answer a declaration that already exists in history, so
     eligibility considers only earlier turns. A name that selects exactly one
     unclaimed declaration is locked first: one unnamed sibling must not turn the
-    whole id into FIFO and displace an unambiguous match. The remaining results
-    are paired in storage order when their count matches the remaining
-    declarations, every declaration precedes its result, and no pair contradicts
-    the tool names. That keeps appended turns from changing pairs that were
-    already complete, while keeping two outputs for one reused id from
-    collapsing onto the later turn. Otherwise the latest compatible declaration
-    keeps each result, so a reused id cannot fill an interrupted call from an
-    earlier turn. Claims are made per result, so one declaration cannot take two
-    outputs.
+    whole id into FIFO and displace an unambiguous match. A completed group then
+    closes at a declaration boundary: when every remaining declaration before
+    the next declaration has exactly one remaining result, that prefix is
+    complete and pairs in storage order. An interrupted call leaves its
+    boundary short, so an appended turn cannot reopen or swap an earlier pair.
+    Otherwise the latest compatible declaration keeps each result, so a reused
+    id cannot fill an interrupted call from an earlier turn. Claims are made per
+    result, so one declaration cannot take two outputs.
     """
     if not declarations:
         return [None] * len(results)
@@ -537,21 +641,31 @@ def _assign_result_owners(
         else:
             pending.append(position)
 
-    remaining_declarations = [declaration for declaration_position, declaration in enumerate(declarations) if declaration_position not in claimed]
-    # Only declarations before the last unresolved result can own one of them.
-    # A later declaration must not make an earlier completed group look short;
-    # otherwise two finished calls followed by an interrupted third call fall
-    # through to the latest-owner rule and both outputs move onto the second call.
-    last_pending_result = max(results[position][0] for position in pending) if pending else None
-    eligible_declarations = [declaration for declaration in remaining_declarations if last_pending_result is not None and declaration[0] < last_pending_result]
-    if pending and len(pending) == len(eligible_declarations):
-        fifo = list(zip(eligible_declarations, pending, strict=True))
-        if all(declaration_index < results[position][0] and _names_can_pair(call_name, results[position][1].name) for (declaration_index, call_name), position in fifo):
-            for (declaration_index, _), position in fifo:
+    remaining = [(declaration_position, declaration_index, call_name) for declaration_position, (declaration_index, call_name) in enumerate(declarations) if declaration_position not in claimed]
+    pending_results = [(position, results[position][0], results[position][1]) for position in pending]
+    while pending_results:
+        closed = 0
+        for length in range(1, len(remaining) + 1):
+            boundary = remaining[length][1] if length < len(remaining) else None
+            stored = sum(1 for _, result_index, _ in pending_results if boundary is None or result_index < boundary)
+            if stored != length:
+                continue
+            pairs = list(zip(remaining[:length], pending_results[:length], strict=True))
+            if not all(declaration_index < result_index and _names_can_pair(call_name, result.name) for (_, declaration_index, call_name), (_, result_index, result) in pairs):
+                continue
+            for (declaration_position, declaration_index, _), (position, _, _) in pairs:
                 owners[position] = declaration_index
-            return owners
+                claimed.add(declaration_position)
+            closed = length
+            break
+        if not closed:
+            break
+        remaining = remaining[closed:]
+        pending_results = pending_results[closed:]
 
     for position in pending:
+        if owners[position] is not None:
+            continue
         result_index, result = results[position]
         eligible = [(declaration_position, declaration) for declaration_position, declaration in enumerate(declarations) if declaration_position not in claimed and declaration[0] < result_index]
         owner = _latest_compatible_issuer([declaration for _, declaration in eligible], result.name)
@@ -610,27 +724,16 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True, inc
     this history is dropped: with its issuer gone it can only be attributed to
     the wrong request.
 
-    Providers can number every response's calls from ``call_0``, so one id may
+    Providers can number every response's calls from ``call_0``, so one id can
     name a call in several turns. ``cross_turn_reuse=True`` keeps the request
-    path's FIFO contract: the earliest unclaimed result for an id fills the
-    earliest call with that id, which is the only replay shape tested against
-    strict providers. ``cross_turn_reuse=False`` pairs a result with the turn
-    before it that declared the same id. When a reused id names different tools
-    in different turns, a result that names a tool goes to the latest turn that
-    declared that name, since a call whose name is unknown never ran. When the
-    names cannot decide, storage order settles a complete group and the latest
-    declaring turn keeps any other result so the id cannot fill an interrupted
-    call from an earlier turn. A name that selects exactly one unclaimed earlier
-    call is locked first, so one unnamed result cannot displace an unambiguous
-    sibling. The remaining results are paired in storage order when their count
-    matches the remaining declarations, every declaration precedes its result,
-    and no pair contradicts the tool names; that keeps two outputs for one
-    reused id from collapsing onto the later turn and keeps a later completed
-    turn from changing an earlier pair. An id declared by
-    exactly one turn is unambiguous even when its result arrives after a later
-    turn, and it stays with that call. The summarizer passes ``False`` because
-    moving a reused id's output under an earlier call would misattribute it in
-    the summary text.
+    path's per-call ownership: a result answers the most recent turn that
+    issued the id under its tool name, so an interrupted call never takes the
+    next turn's output. ``cross_turn_reuse=False`` is the summary projection:
+    named matches lock first, a completed group closes at a declaration
+    boundary, and only the remaining results fall back to the latest compatible
+    turn. The summary path uses that ordering because moving a reused id's
+    output under an earlier interrupted call would misattribute it in the
+    summary text.
 
     The input list and its messages are not modified; changed messages are
     copies. Returns the repaired list, the number of placeholders injected and
@@ -660,8 +763,9 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True, inc
             results_by_id[msg.tool_call_id].append((index, msg))
 
     tool_messages_by_id: dict[str, deque[tuple[int | None, ToolMessage]]] = defaultdict(deque)
+    assign_owners = _assign_request_result_owners if cross_turn_reuse else _assign_result_owners
     for tc_id, results in results_by_id.items():
-        owners = _assign_result_owners(declarations_by_id.get(tc_id) or [], results)
+        owners = assign_owners(declarations_by_id.get(tc_id) or [], results)
         tool_messages_by_id[tc_id].extend(zip(owners, (msg for _, msg in results), strict=True))
 
     tool_call_ids: set[str] = set()
@@ -699,10 +803,7 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True, inc
                 continue
 
             tool_msg_queue = tool_messages_by_id.get(tc_id)
-            if cross_turn_reuse:
-                existing_tool_msg = tool_msg_queue.popleft()[1] if tool_msg_queue else None
-            else:
-                existing_tool_msg = _claim_result_from_owning_turn(tool_msg_queue, index)
+            existing_tool_msg = _claim_result_from_owning_turn(tool_msg_queue, index)
             if existing_tool_msg is not None:
                 if tc.get("invalid_tool_name") and _has_invalid_tool_name(existing_tool_msg.name):
                     existing_tool_msg = existing_tool_msg.model_copy(update={"name": tc["name"]})
