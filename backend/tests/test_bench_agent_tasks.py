@@ -836,3 +836,52 @@ def test_cli_exposes_the_pipeline_stages():
     # Grading reads the tasks the plan staged, unless the caller names fixed ones.
     assert parser.parse_args(["grade", "x"]).tasks is None
     assert parser.parse_args(["grade", "x", "--tasks", "fixed"]).tasks == Path("fixed").resolve()
+
+
+@pytest.mark.parametrize("first", [None, "Reading grades"])
+def test_progress_opens_with_the_stage_of_its_command(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], first: str | None):
+    from scripts.benchmark.agent_tasks.cli.presentation.progress import Progress
+
+    # A pipe gets one plain line per stage. The first one is there before any work starts.
+    with Progress(enabled=True) if first is None else Progress(enabled=True, first=first):
+        assert capsys.readouterr().err == f"{first or 'Loading experiment and tasks'}\n"
+    assert capsys.readouterr() == ("", "")
+    with Progress(enabled=False, first="Reading grades"):
+        pass
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["plan", "smoke"], "Plan interrupted."),
+        (["run", "smoke", "--out", "x"], "interrupted; the trials that did not run have no record"),
+        (["grade", "x"], "Grade interrupted."),
+        (["report", "x"], "Report interrupted."),
+        (["validate-tasks"], "Validate-tasks interrupted."),
+    ],
+)
+def test_an_interrupt_that_no_command_reported_names_the_command(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: list[str], message: str):
+    from scripts.benchmark.agent_tasks.cli import commands
+
+    def interrupted(args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(commands, argv[0].replace("-", "_"), interrupted)
+
+    assert cli.main(argv) == 130
+    assert capsys.readouterr() == ("", message + "\n")
+
+
+def test_a_summary_table_keeps_labels_left_and_figures_right():
+    from scripts.benchmark.agent_tasks.cli.presentation.formatting import table
+
+    rendered = table(["Arm", "Passed", "Failed"], [["control", "10", "2"], ["treatment", "9", "13"], ["a\nb", "1", "0"]])
+
+    assert rendered.splitlines() == [
+        "  Arm        Passed  Failed",
+        "  control        10       2",
+        "  treatment       9      13",
+        # A label from a config or a path stays on its line.
+        "  a?b             1       0",
+    ]

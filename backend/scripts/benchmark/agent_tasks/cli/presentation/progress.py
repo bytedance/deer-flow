@@ -14,8 +14,9 @@ Panel = Callable[[float, int, str], list[str]]
 
 
 class Progress:
-    def __init__(self, *, enabled: bool):
+    def __init__(self, *, enabled: bool, first: str = "Loading experiment and tasks"):
         self.stream = sys.stderr
+        self._first = first
         self.enabled = enabled and callable(getattr(self.stream, "isatty", None))
         self.tty = self.enabled and interactive(self.stream)
         self.started = time.monotonic()
@@ -29,7 +30,7 @@ class Progress:
         self._panel: Panel | None = None
 
     def __enter__(self):
-        self.show("Loading experiment and tasks")
+        self.show(self._first)
         if self.tty:
             self._start_timer()
         return self

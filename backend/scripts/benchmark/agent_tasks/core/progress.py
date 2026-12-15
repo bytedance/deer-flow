@@ -6,7 +6,13 @@ from typing import Any, Literal
 
 from .bundle import ExperimentRecord, TrialRecord
 
-Phase = Literal["checking", "staging", "assembling", "comparing", "saving", "planning", "planned", "trial_started", "finalizing", "trial_finished"]
+PlanPhase = Literal["checking", "staging", "assembling", "comparing", "saving"]
+RunPhase = Literal["planning", "planned", "trial_started", "finalizing", "trial_finished"]
+# ``grade`` and ``report`` read evidence that nothing has verified yet. Their events carry
+# a name, counters and a trial key, and never a record, a bundle or text taken from evidence.
+GradePhase = Literal["grade_reading", "grade_discovered", "grade_trial", "grade_rechecking", "grade_saving"]
+ReportPhase = Literal["report_reading", "report_verifying", "report_pairing", "report_computing", "report_analyzing", "report_saving"]
+Phase = PlanPhase | RunPhase | GradePhase | ReportPhase
 
 
 @dataclass(frozen=True)

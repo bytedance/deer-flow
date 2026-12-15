@@ -11,6 +11,17 @@ def fields(rows: list[tuple[str, str]]) -> str:
     return "\n".join(f"  {label:<{width}}  {plain(value)}" for label, value in rows)
 
 
+def table(headers: list[str], rows: list[list[str]]) -> str:
+    """Labels in the first column on the left, figures in the others on the right."""
+    cells = [[plain(cell) for cell in row] for row in (headers, *rows)]
+    widths = [max(len(row[column]) for row in cells) for column in range(len(headers))]
+    lines = []
+    for row in cells:
+        parts = [cell.ljust(width) if column == 0 else cell.rjust(width) for column, (cell, width) in enumerate(zip(row, widths, strict=True))]
+        lines.append(("  " + "  ".join(parts)).rstrip())
+    return "\n".join(lines)
+
+
 def next_command(command: str) -> str:
     return f"Next  uv run python -m scripts.benchmark.agent_tasks {plain(command)}"
 

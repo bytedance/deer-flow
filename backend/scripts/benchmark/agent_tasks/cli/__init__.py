@@ -14,9 +14,10 @@ def main(argv: list[str] | None = None) -> int:
         diagnostic(f"error: {error}")
         return 2
     except KeyboardInterrupt:
-        if args.command == "plan":
-            diagnostic("Plan interrupted.")
-            return 130
-        # ``run`` has already ended the running trial and recorded it as interrupted.
-        diagnostic("interrupted; the trials that did not run have no record")
+        if args.command == "run":
+            # ``run`` has already ended the running trial and recorded it as interrupted.
+            diagnostic("interrupted; the trials that did not run have no record")
+        else:
+            # A command that leaves files behind says what state they are in before it gets here.
+            diagnostic(f"{args.command.capitalize()} interrupted.")
         return 130
