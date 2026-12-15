@@ -182,6 +182,44 @@ def _same_file(before_file: FileSnapshot, after_file: FileSnapshot) -> bool:
     return before_file.size == after_file.size and before_file.mtime_ns == after_file.mtime_ns
 
 
+def _split_diff_lines(text: str) -> list[str]:
+    """Split *text* into unified-diff lines, each keeping its own line ending.
+
+    Only LF ends a line in a text file: a form feed, U+2028, NEL and the other
+    characters ``str.splitlines()`` also breaks on are ordinary content, and
+    splitting there reports lines the file does not have — the hunk header,
+    its counts and its content then describe a different file than the one on
+    disk. Keeping the terminator on every line makes an edit that only touches
+    one (CRLF vs LF, a removed or added final newline) a visible change instead
+    of an empty diff. The last line stays unterminated when the text has no
+    final LF so :func:`_render_diff` can flag it the way diff(1) does.
+    """
+    if not text:
+        return []
+    parts = text.split("\n")
+    lines = [f"{part}\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
+def _render_diff(lines: list[str]) -> str:
+    """Join diff lines, marking a hunk line that has no trailing newline.
+
+    difflib yields a body line without its terminator when the file's last
+    line has none; appending the marker keeps the next line from being glued
+    onto it and preserves the git/diff(1) convention.
+    """
+    rendered: list[str] = []
+    for line in lines:
+        if line.endswith("\n"):
+            rendered.append(line)
+            continue
+        rendered.append(f"{line}\n")
+        rendered.append("\\ No newline at end of file\n")
+    return "".join(rendered)
+
+
 def _build_diff(
     path: str,
     before_file: FileSnapshot | None,
@@ -203,14 +241,14 @@ def _build_diff(
 
     lines = list(
         difflib.unified_diff(
-            before_text.splitlines(),
-            after_text.splitlines(),
+            _split_diff_lines(before_text),
+            _split_diff_lines(after_text),
             fromfile=f"a{path}",
             tofile=f"b{path}",
-            lineterm="",
+            lineterm="\n",
         )
     )
-    diff = "\n".join(lines)
+    diff = _render_diff(lines)
     additions, deletions = _count_diff_lines(lines)
     if len(diff.encode("utf-8")) > remaining_bytes:
         return "", additions, deletions, True, "truncated"
