@@ -73,6 +73,13 @@ configured value yielding no valid ID denies every guild and logs an error.
 of IDs exempt from `mention_only`, within allowed guilds. An empty value gives
 no exemptions, so `mention_only` applies everywhere when enabled.
 
+With `mention_only`, each mention in a channel starts a new Discord thread when
+the channel allows threads, and messages inside a thread the bot started need no
+mention. That includes the
+bot's earlier threads in the channel, which keep their own conversation after a
+newer mention opens another thread and after a Gateway restart. A thread a
+person started still needs a mention.
+
 Discord inbound attachments have a 25 MiB download limit. Oversized-file notices
 show the enforced limit so senders can resize or compress the attachment.
 
