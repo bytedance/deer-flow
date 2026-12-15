@@ -99,6 +99,7 @@ import {
 } from "@/core/threads/hooks";
 import {
   selectContextUsage,
+  selectContextUsageBreakdown,
   threadTokenUsageToTokenUsage,
 } from "@/core/threads/token-usage";
 import {
@@ -223,6 +224,9 @@ export default function ChatPage() {
   const branchThread = useBranchThread();
   const backendTokenUsage = threadTokenUsageToTokenUsage(threadTokenUsage.data);
   const contextUsage = selectContextUsage(threadTokenUsage.data);
+  const contextUsageBreakdown = selectContextUsageBreakdown(
+    threadTokenUsage.data,
+  );
   const [mounted, setMounted] = useState(false);
   useSpecificChatMode();
 
@@ -1178,6 +1182,11 @@ export default function ChatPage() {
                             workerAuthorizationRequired ||
                             workerTask?.waiting_for_input
                           }
+                          contextUsageBreakdown={contextUsageBreakdown}
+                          contextUsageEnabled={tokenUsageEnabled}
+                          onContextUsageOpen={() => {
+                            void threadTokenUsage.refetch();
+                          }}
                           onContextChange={(context, options) => {
                             if (options?.automatic)
                               resolveThreadContext(threadId, context);
