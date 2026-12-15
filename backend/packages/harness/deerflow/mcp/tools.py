@@ -42,7 +42,7 @@ from deerflow.mcp.tasks.runtime import (
 from deerflow.mcp.user_scoped_auth import resolve_stdio_user_connection
 from deerflow.mcp_scope import mcp_session_scope_key, runtime_thread_incarnation
 from deerflow.reflection import resolve_variable
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import DEFAULT_USER_ID, resolve_runtime_owner, resolve_runtime_user_id
 from deerflow.tools.mcp_metadata import tag_mcp_routing, tag_mcp_tool
 from deerflow.tools.resource_placeholder import model_visible_location, resource_placeholder_text
 from deerflow.tools.sync import make_sync_tool_wrapper
@@ -796,7 +796,8 @@ def _make_session_pool_tool(
         from langchain_core.tools import ToolException
 
         thread_id = _extract_thread_id(deerflow_runtime)
-        user_id = resolve_runtime_user_id(deerflow_runtime)
+        owner = resolve_runtime_owner(deerflow_runtime)
+        user_id = owner or DEFAULT_USER_ID
         # Scope the pooled session by user *and* thread. Filesystem isolation is
         # per-(user_id, thread_id), so a thread_id alone could otherwise let two
         # users with a colliding thread_id share one stateful MCP session.
@@ -808,7 +809,7 @@ def _make_session_pool_tool(
         )
         session_connection = dict(connection)
         if stdio_user_id is not None:
-            if user_id != stdio_user_id:
+            if owner != stdio_user_id:
                 raise ToolException("This MCP tool catalog belongs to another user")
             session_connection, credential_generation = await resolve_stdio_user_connection(
                 server_name,
@@ -1764,7 +1765,7 @@ async def get_user_scoped_stdio_mcp_tools(
 ) -> list[BaseTool]:
     """Discover deployment stdio servers whose credentials belong to one user."""
     server_names = [name for name, server in extensions_config.get_discoverable_mcp_servers().items() if server.uses_user_scoped_stdio_auth and (selected is None or name in selected)]
-    if not server_names:
+    if not user_id or not server_names:
         if discovery_status is not None:
             discovery_status["complete"] = True
         return []

@@ -167,6 +167,22 @@ def test_lead_conversation_tool_requires_callable_host_reader(monkeypatch, reade
         assert kwargs["include_conversation_reader"] is expected
 
 
+@pytest.mark.no_auto_user
+@pytest.mark.parametrize("owner", [None, "default"])
+def test_lead_mcp_assembly_distinguishes_storage_fallback(monkeypatch, owner):
+    import deerflow.tools as tools_module
+
+    app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
+    owners = []
+    monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: owners.append(kwargs["mcp_user_id"]) or [])
+    monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda *args, **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "apply_prompt_template", lambda **kwargs: "prompt")
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: object())
+    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
+    lead_agent_module._make_lead_agent({"configurable": {"user_id": owner}}, app_config=app_config)
+    assert owners == [owner]
+
+
 def test_make_lead_agent_uses_server_auth_identity_for_all_user_scoped_inputs(monkeypatch):
     app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
     captured: dict[str, object] = {}

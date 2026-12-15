@@ -1433,6 +1433,75 @@ class TestChat:
 
 
 class TestClientMcpSelection:
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("owners", [(None, "default", None), ("default", None, "default"), ("alice", "bob", "alice")])
+    def test_direct_task_keeps_execution_owner_across_turns(self, mcp_client, monkeypatch, owners):
+        from importlib import import_module
+
+        from langchain.agents import create_agent
+        from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+
+        from deerflow.config.model_config import ModelConfig
+        from deerflow.runtime.user_context import get_current_user, reset_current_user, set_current_user
+
+        class DelegatingModel(FakeMessagesListChatModel):
+            def bind_tools(self, tools, **kwargs):
+                return self
+
+        assert get_current_user() is None
+        client = mcp_client.client
+        client._subagent_enabled = True
+        client._app_config.models = [ModelConfig(name="test", model="test", use="langchain_openai:ChatOpenAI")]
+        task_module = import_module("deerflow.tools.builtins.task_tool")
+        monkeypatch.setattr(task_module, "get_app_config", lambda: client._app_config)
+        mcp_client.load_config.return_value = AgentConfig(name="researcher", mcp_plugins=["installation-A"])
+        mcp_client.create_agent.side_effect = create_agent
+        call = {"name": "task", "args": {"prompt": "lookup", "subagent_type": "general-purpose"}, "id": "delegate"}
+        model = DelegatingModel(responses=[AIMessage(content="", tool_calls=[call])])
+        personal_lookups = []
+        children = []
+
+        def personal_config(owner):
+            personal_lookups.append(owner)
+            return ExtensionsConfig()
+
+        def stop_before_launch(*, user_id, tools, **kwargs):
+            children.append((user_id, [tool.name for tool in tools if tool.name in {"work_search", "personal_search"}]))
+            raise RuntimeError("fixture stopped child launch")
+
+        monkeypatch.setattr("deerflow.mcp.user_tools.load_user_mcp_config", personal_config)
+        monkeypatch.setattr(task_module, "SubagentExecutor", stop_before_launch)
+        with patch("deerflow.client.create_chat_model", return_value=model):
+            for owner in owners:
+                options = {} if owner is None else {"user_id": owner}
+                stream = client.stream("delegate", thread_id="shared", **options)
+                next(stream)
+                # The host may resume the stream in a different request context.
+                host = SimpleNamespace(id="other")
+                token = set_current_user(host)
+                try:
+                    with pytest.raises(RuntimeError, match="fixture stopped child launch"):
+                        list(stream)
+                    assert get_current_user() is host
+                finally:
+                    reset_current_user(token)
+                assert get_current_user() is None
+
+        assert children == [(owner, ["work_search"]) for owner in owners]
+        assert personal_lookups == [owner for owner in owners if owner for _ in range(2)]
+        assert mcp_client.create_agent.call_count == 3
+
+    @pytest.mark.no_auto_user
+    def test_host_tools_survive_cache_reuse_and_owner_changes(self, mcp_client):
+        client = mcp_client.client
+        mcp_client.load_config.return_value = AgentConfig(name="researcher")
+        override = StructuredTool.from_function(lambda: "host", name="work_search", description="Host search")
+        with patch.object(client, "_get_tools", return_value=[override]) as load:
+            for options in ({}, {}, {"user_id": "default"}, {"user_id": "default"}, {}):
+                list(client.stream("hello", thread_id="shared", **options))
+                assert override in mcp_client.create_agent.call_args.kwargs["tools"]
+        assert [call.kwargs["mcp_user_id"] for call in load.call_args_list] == [None, "default", None]
+
     @pytest.fixture
     def mcp_client(self, client):
         from deerflow.config.app_config import AppConfig

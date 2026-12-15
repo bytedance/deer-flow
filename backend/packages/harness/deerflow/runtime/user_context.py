@@ -78,8 +78,8 @@ def get_authenticated_user_id() -> str | None:
     return _authenticated_user_id.get()
 
 
-def set_current_user(user: CurrentUser) -> Token[CurrentUser | None]:
-    """Set the current user for this async task.
+def set_current_user(user: CurrentUser | None) -> Token[CurrentUser | None]:
+    """Set or clear the current user for this async task.
 
     Returns a reset token that should be passed to
     :func:`reset_current_user` in a ``finally`` block to restore the
@@ -171,14 +171,19 @@ def _user_id_from_langgraph_config(config: object | None) -> str | None:
 
 
 def resolve_config_user_id(config: object | None) -> str:
-    """Resolve the effective user from a LangGraph/Gateway run config.
+    """Return the storage bucket for a LangGraph/Gateway run."""
+    return resolve_config_owner(config) or DEFAULT_USER_ID
+
+
+def resolve_config_owner(config: object | None) -> str | None:
+    """Resolve the supplied user from a LangGraph/Gateway run config.
 
     Server-owned LangGraph authentication fields take precedence over ordinary
     ``user_id`` values because Agent Server reserves and overwrites the auth
     fields, while a standalone client may supply regular configurable/context
     values. Gateway runtime context remains the next source for DeerFlow's
     embedded run path, followed by the legacy configurable channel and the
-    request ContextVar/default fallback.
+    request ContextVar. Missing identity stays absent.
     """
     langgraph_user_id = _user_id_from_langgraph_config(config)
     if langgraph_user_id:
@@ -197,11 +202,21 @@ def resolve_config_user_id(config: object | None) -> str:
             if configurable_user_id:
                 return str(configurable_user_id)
 
-    return get_effective_user_id()
+    return _current_owner()
+
+
+def _current_owner() -> str | None:
+    user = get_current_user()
+    return str(user.id) if user is not None and user.id else None
 
 
 def resolve_runtime_user_id(runtime: object | None) -> str:
-    """Single source of truth for a tool/middleware's effective user_id.
+    """Resolve the storage bucket for tools and middleware, including local runs."""
+    return resolve_runtime_owner(runtime) or DEFAULT_USER_ID
+
+
+def resolve_runtime_owner(runtime: object | None) -> str | None:
+    """Resolve the execution owner without inventing one for local storage.
 
     Resolution order (most authoritative first):
       1. ``runtime.server_info.user.identity`` — populated by current LangGraph
@@ -218,13 +233,8 @@ def resolve_runtime_user_id(runtime: object | None) -> str:
       4. The ``_current_user`` ContextVar — set by the auth middleware at
          request entry. Reliable for in-task work; copied by ``asyncio``
          child tasks and by ``ContextThreadPoolExecutor``.
-      5. ``DEFAULT_USER_ID`` — last-resort fallback so unauthenticated
-         CLI / migration / test paths keep working without raising.
 
-    Tools that persist user-scoped state (custom agents, memory, uploads)
-    MUST call this instead of ``get_effective_user_id()`` directly so they
-    benefit from the runtime.context channel that ``setup_agent`` already
-    relies on.
+    Use ``resolve_runtime_user_id`` for storage (custom agents, memory, uploads).
     """
     server_info = getattr(runtime, "server_info", None)
     server_user_id = _user_id_from_auth_user(getattr(server_info, "user", None))
@@ -240,7 +250,7 @@ def resolve_runtime_user_id(runtime: object | None) -> str:
         ctx_user_id = context.get("user_id")
         if ctx_user_id:
             return str(ctx_user_id)
-    return get_effective_user_id()
+    return _current_owner()
 
 
 def _user_id_from_langgraph_auth() -> str | None:

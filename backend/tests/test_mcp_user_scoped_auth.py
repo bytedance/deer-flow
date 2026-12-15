@@ -116,6 +116,50 @@ def test_on_missing_passthrough_keeps_static_headers():
     assert result.headers["Authorization"] == "Bearer discovery-token"
 
 
+@pytest.mark.no_auto_user
+@pytest.mark.parametrize("missing", ["deny", "passthrough"])
+def test_storage_fallback_cannot_select_default_user_mapping(missing):
+    interceptor = build_user_scoped_auth_interceptor(_config(users={"default": "Bearer fixture"}, on_missing=missing))
+    assert interceptor is not None
+    handler = AsyncMock()
+    with pytest.raises(ToolException):
+        asyncio.run(interceptor(_request(runtime=SimpleNamespace(context={})), handler))
+    handler.assert_not_awaited()
+    result = asyncio.run(interceptor(_request(runtime=_runtime_for_user("default")), _echo_handler))
+    assert result.headers["Authorization"] == "Bearer fixture"
+
+
+@pytest.mark.asyncio
+async def test_empty_stdio_owner_skips_user_discovery(monkeypatch):
+    from deerflow.mcp import tools
+
+    discover = AsyncMock(return_value={})
+    monkeypatch.setattr(tools, "get_mcp_tools_by_server", discover)
+    status = {}
+    assert await tools.get_user_scoped_stdio_mcp_tools(_stdio_config({"": "fixture", "default": "other"}), "", discovery_status=status) == []
+    discover.assert_not_awaited()
+    assert status["complete"]
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+async def test_default_user_tools_require_an_execution_owner(monkeypatch):
+    from deerflow.mcp import tools, user_tools
+
+    runtime = SimpleNamespace(context={"thread_id": "local", "thread_incarnation": None}, config={})
+    original = StructuredTool(name="shared_read", description="read", args_schema={}, coroutine=AsyncMock())
+    personal = user_tools._guard(original, "default", "shared")
+    lookup = AsyncMock(side_effect=AssertionError("unexpected mapped discovery"))
+    monkeypatch.setattr(tools, "resolve_stdio_user_connection", lookup)
+    mapped = _make_session_pool_tool(original, "shared", {"transport": "stdio", "command": "python"}, pool=MCPSessionPool(), stdio_user_id="default", stdio_user_auth_env_var="SERVICE_TOKEN")
+    assert isinstance(mapped, StructuredTool) and mapped.coroutine is not None
+    with pytest.raises(ToolException, match="another user"):
+        await mapped.coroutine(deerflow_runtime=runtime)
+    lookup.assert_not_awaited()
+    with pytest.raises(ToolException, match="another user"):
+        await personal.coroutine(runtime=runtime)
+
+
 def test_default_user_fallback_is_denied_when_unmapped():
     """Without any resolvable identity the DEFAULT_USER_ID fallback must not inherit a credential."""
     interceptor = build_user_scoped_auth_interceptor(_config(users={"u1": "Bearer t1"}))

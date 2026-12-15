@@ -10,8 +10,7 @@ The server entry's static ``headers`` are used only for startup tool discovery
 is enabled for that server, except under an explicit ``on_missing:
 "passthrough"`` opt-out.
 
-Fail-closed by default: an unmapped user (including the anonymous
-``DEFAULT_USER_ID`` fallback), or a mapped credential whose ``$ENV_VAR``
+Fail-closed by default: an absent or unmapped user, or a credential whose ``$ENV_VAR``
 reference resolved to an empty string, gets an actionable ``ToolException``
 instead of another user's credential or the discovery credential.
 """
@@ -36,7 +35,7 @@ from deerflow.mcp.headers import (
     illegal_header_value_reason,
 )
 from deerflow.mcp.session_pool import normalized_connection_fingerprint
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import resolve_runtime_owner
 
 logger = logging.getLogger(__name__)
 _CREDENTIAL_SCOPE_KEY = secrets.token_bytes(32)
@@ -125,7 +124,7 @@ def _current_runtime() -> Any | None:
     """Best-effort access to the LangGraph runtime for the current tool call.
 
     ``get_runtime()`` raises outside a runtime context (embedded clients, unit
-    tests, discovery paths); ``resolve_runtime_user_id`` accepts ``None`` and
+    tests, discovery paths); ``resolve_runtime_owner`` accepts ``None`` and
     falls back to LangGraph auth config and the request-scoped user
     ContextVar, so failures here reduce accuracy but never crash the call.
     """
@@ -169,12 +168,14 @@ def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> A
 
         # Prefer the runtime attached to the request (set by the adapter when
         # the call originates inside a graph); fall back to the ambient
-        # LangGraph runtime, then to resolve_runtime_user_id's own chain
-        # (LangGraph auth config → request-scoped user ContextVar → default).
+        # LangGraph runtime, then to resolve_runtime_owner's own chain
+        # (LangGraph auth config → request-scoped user ContextVar).
         runtime = getattr(request, "runtime", None)
         if runtime is None:
             runtime = _current_runtime()
-        user_id = resolve_runtime_user_id(runtime)
+        user_id = resolve_runtime_owner(runtime)
+        if not user_id:
+            raise ToolException("An execution user is required for this user-scoped MCP server")
         # Empty string covers a `$ENV_VAR` reference whose variable was unset:
         # ExtensionsConfig.resolve_env_variables stores "" for those, and an
         # empty credential must fail closed rather than send an empty header.

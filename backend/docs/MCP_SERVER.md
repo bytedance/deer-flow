@@ -94,6 +94,15 @@ use the thread workspace. HTTP/SSE servers ignore it.
 Files created outside the thread's user-data tree are not exposed through the
 sandbox/artifact API.
 
+## Execution identity for per-user tools
+
+An embedded client without a caller still stores files under `default`.
+Its lead agent and direct Tasks skip personal tools and user-mapped stdio
+discovery. HTTP/SSE servers with `user_auth` require an execution user even
+with `on_missing: "passthrough"`, which applies to identified users without
+a mapping. A host that explicitly supplies `user_id="default"` selects that
+user as usual. Static servers continue to work without a caller.
+
 ## Per-user stdio credentials
 
 A shared stdio server can authenticate each DeerFlow user through a child-process
