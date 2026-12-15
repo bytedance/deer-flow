@@ -1394,11 +1394,15 @@ def _build_pod(
         sandbox_env.append(k8s_client.V1EnvVar(name=name, value=_pod_environment_value(value)))
     # Record what was trimmed so an operator can see why fewer variables than
     # configured reach the Pod, including direct callers that bypass the
-    # Gateway trim. Key names only, never values. env.applied/keys_hash cover
-    # the Pod's full env, including the dedicated AIO_BASH_MAX_SESSIONS /
+    # Gateway trim. Key names only, never values. env.applied covers the
+    # Pod's full env, including the dedicated AIO_BASH_MAX_SESSIONS /
     # MAX_SHELL_SESSIONS / DEERFLOW_LARK_BROKER_URL entries added above, so
-    # the count matches what the container actually receives.
+    # the count matches what the container actually receives. keys_hash
+    # instead covers the sorted non-reserved operator keys -- the same input
+    # the backend stage hashes -- so the two records for one create can be
+    # correlated by keys_hash.
     pod_env_keys = sorted(var.name for var in sandbox_env)
+    operator_keys = sorted(name for name in (environment or {}) if name not in RESERVED_SANDBOX_ENVIRONMENT_KEYS)
     logger.log(
         logging.INFO if dropped_keys else logging.DEBUG,
         "sandbox.provision_requested stage=provisioner sandbox_id=%s env.count=%d env.applied=%d dropped_keys=%s keys_hash=%s",
@@ -1406,7 +1410,7 @@ def _build_pod(
         len(environment or {}),
         len(pod_env_keys),
         ",".join(dropped_keys),
-        hashlib.sha256("\n".join(pod_env_keys).encode()).hexdigest()[:16],
+        hashlib.sha256("\n".join(operator_keys).encode()).hexdigest()[:16],
     )
     return k8s_client.V1Pod(
         metadata=k8s_client.V1ObjectMeta(

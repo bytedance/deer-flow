@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 
 import requests
@@ -44,9 +45,13 @@ def test_backend_create_records_dropped_keys_without_values(caplog, monkeypatch)
     assert "env.count=3" in message
     assert "env.applied=2" in message
     assert "dropped_keys=AIO_BASH_MAX_SESSIONS" in message
-    assert "keys_hash=" in message
-    assert "80" not in message
-    assert "http://proxy:3128" not in message
+    # Split the digest off before the value-exclusion checks: a hex digest can
+    # legitimately contain "80", so a substring check over the whole line
+    # would collide with it.
+    record_fields, _, keys_hash = message.rpartition("keys_hash=")
+    assert "80" not in record_fields
+    assert "http://proxy:3128" not in record_fields
+    assert keys_hash == hashlib.sha256(b"HTTP_PROXY\nLOG_LEVEL").hexdigest()[:16]
 
 
 def test_no_drop_records_at_debug_with_empty_dropped_keys(caplog, monkeypatch) -> None:
@@ -97,7 +102,11 @@ def test_provisioner_trim_records_dropped_keys_without_values(caplog, provisione
     # AIO_BASH_MAX_SESSIONS entry, not just the forwarded operator entries.
     assert "env.applied=2" in message
     assert "dropped_keys=AIO_BASH_MAX_SESSIONS" in message
-    assert "80" not in message
+    record_fields, _, keys_hash = message.rpartition("keys_hash=")
+    assert "80" not in record_fields
+    # Same hash input as the backend stage (sorted non-reserved operator
+    # keys), so both records for one create correlate by keys_hash.
+    assert keys_hash == hashlib.sha256(b"LOG_LEVEL").hexdigest()[:16]
 
 
 def test_keys_hash_is_stable_for_same_key_set(caplog, monkeypatch) -> None:
