@@ -104,8 +104,9 @@ forward static headers when the operator selects `passthrough`. An explicit
 `user_id="default"` selects that user's mapping as usual. Static servers still
 work without a caller. The embedded client checks the selected servers again
 on each turn, including anonymous turns, so enabling per-user authentication
-invalidates a graph built with static tools. A shared MCP cache reset also
-refreshes the graph. If discovery fails for every selected deployment server,
+invalidates a graph built with static tools. This includes changes to
+`$VAR` values made inside the embedded process. A shared MCP cache reset
+also refreshes the graph. If discovery fails for every selected deployment server,
 the next turn retries it. Healthy tools stay available during that retry.
 An unselected server cannot mask the failure. A successful empty catalog
 stays cached.
@@ -200,9 +201,9 @@ key, trusted mode, or add `X-OpenViking-Account`, `X-OpenViking-User`, or
 value without storing a credential in the checked-in configuration.
 If `OPENVIKING_API_KEY` is missing or empty during initialization, OpenViking
 authentication fails and DeerFlow skips that MCP server, so no OpenViking tools
-appear. Changing only the environment variable does not invalidate DeerFlow's
-already-populated, file-signature-based MCP tool cache; after setting or fixing
-the key, restart DeerFlow, modify and re-save the extensions config, or call the
+appear. Changing a variable outside a running worker does not update its
+environment. After setting or fixing the key, restart workers to pick up the
+new environment. If workers already have the key, re-save the config or call the
 MCP cache-reset endpoint at `POST /api/mcp/cache/reset`. In a multi-worker
 deployment whose workers share the writable extensions-config directory, that
 endpoint publishes a shared generation so every worker refreshes before its

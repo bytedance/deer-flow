@@ -555,7 +555,7 @@ def _has_mcp_reconciliation_state() -> bool:
     return _cache_initialized or _applied_mcp_revision is not None or _initializing_generation is not None or bool(_server_tool_cache) or (pool is not None and bool(pool.retained_server_names(domain="deployment")))
 
 
-def _plan_mcp_reconciliation_locked() -> _McpReconciliation | None:
+def _plan_mcp_reconciliation_locked(*, recheck_effective: bool = False) -> _McpReconciliation | None:
     """Classify the currently observed MCP configuration against applied state.
 
     Returns ``None`` when there is nothing to apply, a ``selective`` plan when
@@ -603,11 +603,13 @@ def _plan_mcp_reconciliation_locked() -> _McpReconciliation | None:
         logger.info("Extensions config signature has no content digest; treating the MCP cache as stale")
         return _McpReconciliation(_RECONCILE_FULL)
 
-    if current_path == _config_path and current_signature == _config_signature:
+    # An embedded graph key includes resolved $VAR values. When assembling
+    # that graph, compare the effective policy even if the file is unchanged.
+    if not recheck_effective and current_path == _config_path and current_signature == _config_signature:
         return None
 
-    # The resolved path and/or the file content changed. Both are only signals
-    # to re-read the effective MCP slice: the file also carries skills and
+    # A path or content change is only a signal to re-read the effective
+    # MCP slice: the file also carries skills and
     # middleware settings, and a path switch can land on a file with the same
     # MCP configuration, so neither is an invalidation reason on its own.
     if current_path != _config_path:
@@ -622,7 +624,7 @@ def _plan_mcp_reconciliation_locked() -> _McpReconciliation | None:
     applied = _applied_mcp_revision
     force_rebind = lifecycle_delta(applied.lifecycle_tokens, revision.lifecycle_tokens, revision.stdio_connections) if applied is not None else frozenset()
     if applied is not None and revision.effective_snapshot == applied.effective_snapshot and not force_rebind:
-        logger.info("Extensions config changed but the effective MCP configuration and active lifecycle generations did not; keeping cached MCP tools and sessions")
+        logger.info("Effective MCP configuration and active lifecycle generations are unchanged; keeping cached MCP tools and sessions")
         # Snapshot equality implies equal stdio_connections, so no active epoch
         # changes; but a tombstone-only history advance must still be recorded.
         # The published tool cache is deliberately left untouched.
@@ -1215,7 +1217,7 @@ def get_cached_mcp_tools(*, discovery_status: dict[str, bool] | None = None, sel
         waiting_generation = None
         retry_catalog = None
         with _init_condition:
-            plan = _plan_mcp_reconciliation_locked()
+            plan = _plan_mcp_reconciliation_locked(recheck_effective=discovery_status is not None)
             if plan is not None:
                 if plan.kind == _RECONCILE_SELECTIVE:
                     logger.info("MCP cache is stale, selectively reconciling affected stdio servers...")
@@ -1290,7 +1292,7 @@ def get_cached_mcp_tools(*, discovery_status: dict[str, bool] | None = None, sel
                 return _mcp_tools_cache or []
 
 
-def refresh_mcp_cache_if_active() -> bool:
+def refresh_mcp_cache_if_active(*, recheck_effective: bool = False) -> bool:
     """Retire stale MCP cache state without lazily initializing tools.
 
     Tool assembly skips ``get_cached_mcp_tools()`` when no MCP server is
@@ -1317,7 +1319,7 @@ def refresh_mcp_cache_if_active() -> bool:
     retired_pool = None
     retired = False
     with _init_condition:
-        plan = _plan_mcp_reconciliation_locked()
+        plan = _plan_mcp_reconciliation_locked(recheck_effective=recheck_effective)
         if plan is not None:
             retired_pool = _apply_mcp_reconciliation_locked(plan)
             retired = True

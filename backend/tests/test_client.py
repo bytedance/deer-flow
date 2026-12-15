@@ -1583,31 +1583,44 @@ class TestClientMcpSelection:
 
         monkeypatch.setattr("deerflow.client.create_chat_model", model)
 
-        def graph():
-            path.write_text(json.dumps({"mcpServers": {"work": server}}), encoding="utf-8")
+        def graph(*, protected, write=True):
+            if write:
+                path.write_text(json.dumps({"mcpServers": {"work": server}}), encoding="utf-8", newline="\n")
             catalogs.clear()
             calls.clear()
             client.chat("catalog")
             if transport == "stdio":
-                assert ("work_search" in catalogs[-1]) == ("user_auth" not in server)
+                assert ("work_search" in catalogs[-1]) == (not protected)
             else:
-                assert len(calls) == (0 if "user_auth" in server else 1)
+                assert len(calls) == (0 if protected else 1)
+            assert client._agent is not None
             return client._agent
 
-        static = graph()
-        assert graph() is static
-        server["user_auth"] = {"users": {"default": "fixture"}}
-        if transport == "stdio":
-            server["user_auth"]["env_var"] = "SERVICE_TOKEN"
-        mapped = graph()
+        static = graph(protected=False)
+        assert graph(protected=False, write=False) is static
+        users = {"default": "fixture"}
+        auth = {"users": users, **({"env_var": "SERVICE_TOKEN"} if transport == "stdio" else {})}
+        server["user_auth"] = auth
+        mapped = graph(protected=True)
         assert mapped is not static
-        server["user_auth"]["users"]["default"] = "rotated"
-        assert graph() is mapped
+        users["default"] = "rotated"
+        assert graph(protected=True) is mapped
         del server["user_auth"]
-        restored = graph()
+        restored = graph(protected=False)
         assert restored is not mapped
         MCP_CACHE_RESET_MARKER.publish(path)
-        assert graph() is not restored
+        assert graph(protected=False, write=False) is not restored
+
+        # An embedded host can update its own environment between turns.
+        server["user_auth"] = {**auth, "enabled": "$FIXTURE_MCP_POLICY"}
+        monkeypatch.setenv("FIXTURE_MCP_POLICY", "false")
+        disabled = graph(protected=False)
+        monkeypatch.setenv("FIXTURE_MCP_POLICY", "true")
+        enabled = graph(protected=True, write=False)
+        assert enabled is not disabled
+        assert graph(protected=True, write=False) is enabled
+        monkeypatch.setenv("FIXTURE_MCP_POLICY", "false")
+        assert graph(protected=False, write=False) is not enabled
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("owner", [None, "alice"])

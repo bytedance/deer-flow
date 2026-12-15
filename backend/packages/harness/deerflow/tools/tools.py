@@ -343,7 +343,7 @@ def get_available_tools(
                     # This never initializes tools: a process that never initialized
                     # MCP pays no config-hashing or discovery cost, while one that
                     # did still checks the existing cache for staleness.
-                    refresh_mcp_cache_if_active()
+                    refresh_mcp_cache_if_active(recheck_effective=mcp_discovery_status is not None)
                 from deerflow.mcp.user_tools import get_user_mcp_tools
 
                 try:
