@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.graph import MessagesState, StateGraph
 from test_batch_dependencies import create, finish
 from test_batch_dependencies import repo as _repo_fixture
@@ -521,7 +521,8 @@ async def test_source_error_preserves_accepted_items_and_suppresses_followups(ba
 
 
 @pytest.mark.asyncio
-async def test_worker_wakes_the_same_waiting_goal_and_accounts_once(batch_host, monkeypatch):
+@pytest.mark.parametrize("tool_only", [False, True], ids=["assistant-reply", "tool-only"])
+async def test_worker_wakes_the_same_waiting_goal_and_accounts_once(batch_host, monkeypatch, tool_only):
     from app.gateway import services
     from deerflow.agents.thread_state import ThreadState
     from deerflow.runtime.goal import build_goal_state, write_thread_goal
@@ -532,13 +533,21 @@ async def test_worker_wakes_the_same_waiting_goal_and_accounts_once(batch_host, 
     await write_thread_goal(state.checkpointer, batch["thread_id"], goal)
     batch["continuation"]["goal"] = {key: goal[key] for key in ("created_at", "status", "objective")}
     observed = []
+    evaluations = []
     factory = services.resolve_agent_factory("lead_agent")
 
     async def answer(values):
         observed.append(values["goal"]["continuation_count"])
+        if tool_only:
+            call_id = f"status-{len(observed)}"
+            call = AIMessage(content="", tool_calls=[{"name": "status", "args": {}, "id": call_id}])
+            return {"messages": [call, ToolMessage(content="Source read", name="status", tool_call_id=call_id)]}
         return {"messages": [AIMessage(content="The requested work is finished.")]}
 
     async def evaluated(*args, **kwargs):
+        evaluations.append(True)
+        if tool_only:
+            return {"satisfied": False, "blocker": "goal_not_met_yet", "reason": "Summary missing"}
         return {"satisfied": True, "blocker": "none", "reason": "The controlled work finished"}
 
     monkeypatch.setattr(services, "resolve_agent_factory", lambda _: graph_factory(factory, answer, ThreadState))
@@ -552,8 +561,14 @@ async def test_worker_wakes_the_same_waiting_goal_and_accounts_once(batch_host, 
     assert record is not None and record.task is not None
     await asyncio.wait_for(asyncio.shield(record.task), timeout=5)
     result = await runs.get_state(thread_id=batch["thread_id"])
-    assert result["values"]["goal_outcome"]["status"] == "achieved"
-    assert result["values"]["goal_outcome"]["continuation_count"] == 1
+    if tool_only:
+        assert not evaluations
+        goal = result["values"]["goal"]
+        assert goal["continuation_count"] == 1
+        assert goal["last_evaluation"]["stand_down_reason"] == "no_durable_end_of_turn"
+    else:
+        assert result["values"]["goal_outcome"]["status"] == "achieved"
+        assert result["values"]["goal_outcome"]["continuation_count"] == 1
     assert observed == [1]
     assert await controller.dispatch(batch) == launched
     assert observed == [1]

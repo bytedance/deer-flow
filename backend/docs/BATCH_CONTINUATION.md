@@ -52,6 +52,10 @@ and hard stops remain effective. Goal replacement, clearing and thread deletion
 suppress pending follow-ups. A failed, cancelled or hard-stopped source Run cannot
 wake a Goal.
 
+A batch wake-up starts a new Goal turn. If it ends with only a tool result,
+the worker skips evaluation and spends no additional continuation allowance.
+An assistant reply from before the wait cannot satisfy this turn.
+
 ## Authority, cancellation and recovery
 
 Each Gateway batch item rechecks its owner before tool discovery and again after
