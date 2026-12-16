@@ -37,6 +37,26 @@ def write_run(
     return run_dir
 
 
+def write_grading(run_dir, *, pass_rate=1.0, timing=None, tokens=None):
+    run_dir.mkdir(parents=True, exist_ok=True)
+    grading = {
+        "summary": {
+            "pass_rate": pass_rate,
+            "passed": 1,
+            "failed": 0,
+            "total": 1,
+        },
+        "execution_metrics": {"output_chars": 12450},
+    }
+    if timing is not None:
+        grading["timing"] = timing
+    (run_dir / "grading.json").write_text(json.dumps(grading), encoding="utf-8")
+    if tokens is not None:
+        (run_dir / "timing.json").write_text(
+            json.dumps({"total_tokens": tokens}), encoding="utf-8"
+        )
+
+
 def test_recorded_tokens_used_when_grading_already_has_duration(
     tmp_path, benchmark_script
 ):
@@ -491,6 +511,322 @@ def test_cli_empty_runs_dir_falls_back_to_eval_dirs(tmp_path, benchmark_script):
 
     assert completed.returncode == 0, completed.stderr
     assert_single_passing_run(tmp_path)
+
+
+@pytest.mark.parametrize("layout", ["workspace", "legacy"])
+def test_cli_ignores_stray_eval_files(tmp_path, benchmark_script, layout):
+    root = tmp_path / "runs" if layout == "legacy" else tmp_path
+    write_run(root)
+    (root / "eval-notes.md").write_text("notes", encoding="utf-8")
+    (tmp_path / "eval-summary.md").write_text("summary", encoding="utf-8")
+
+    completed = run_cli(benchmark_script, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    assert_single_passing_run(tmp_path)
+    assert completed.stderr == ""
+
+
+def test_cli_runs_dir_with_only_stray_eval_entries_falls_back(
+    tmp_path, benchmark_script
+):
+    (tmp_path / "runs" / "eval-debug").mkdir(parents=True)
+    (tmp_path / "runs" / "eval-notes.md").write_text("notes", encoding="utf-8")
+    write_run(tmp_path)
+
+    completed = run_cli(benchmark_script, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    assert_single_passing_run(tmp_path)
+    assert completed.stderr == ""
+
+
+def test_cli_only_stray_eval_entries_reports_no_eval_directories(
+    tmp_path, benchmark_script
+):
+    (tmp_path / "runs" / "eval-debug").mkdir(parents=True)
+    (tmp_path / "runs" / "eval-notes.md").write_text("notes", encoding="utf-8")
+    (tmp_path / "eval-summary.md").write_text("summary", encoding="utf-8")
+
+    completed = run_cli(benchmark_script, tmp_path)
+
+    assert completed.returncode == 1
+    assert "No eval directories found" in completed.stderr
+    assert not (tmp_path / "benchmark.json").exists()
+
+
+@pytest.mark.parametrize("layout", ["workspace", "legacy"])
+@pytest.mark.parametrize("stray", ["run-notes.md", "run-debug", "run-1-backup"])
+def test_cli_ignores_stray_run_entries_beside_run_dirs(
+    tmp_path, benchmark_script, layout, stray
+):
+    root = tmp_path / "runs" if layout == "legacy" else tmp_path
+    config_dir = write_run(root).parent
+    stray_path = config_dir / stray
+    if stray.endswith(".md"):
+        stray_path.write_text("notes", encoding="utf-8")
+    else:
+        stray_path.mkdir()
+
+    completed = run_cli(benchmark_script, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    assert_single_passing_run(tmp_path)
+    assert completed.stderr == ""
+
+
+@pytest.mark.parametrize("stray", ["run-notes.md", "run-debug", "run-1-backup"])
+def test_cli_flat_layout_ignores_stray_run_entries(tmp_path, benchmark_script, stray):
+    config_dir = tmp_path / "eval-1" / "with_skill"
+    config_dir.mkdir(parents=True)
+    (config_dir / "grading.json").write_text(
+        json.dumps({"summary": {"pass_rate": 1.0}}), encoding="utf-8"
+    )
+    stray_path = config_dir / stray
+    if stray.endswith(".md"):
+        stray_path.write_text("notes", encoding="utf-8")
+    else:
+        stray_path.mkdir()
+
+    completed = run_cli(benchmark_script, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    assert_single_passing_run(tmp_path)
+    assert completed.stderr == ""
+
+
+def test_cli_orders_run_dirs_numerically(tmp_path, benchmark_script):
+    for run_number in (10, 2):
+        write_grading(
+            tmp_path / "eval-1" / "with_skill" / f"run-{run_number}",
+            pass_rate=float(run_number == 2),
+        )
+
+    completed = run_cli(benchmark_script, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
+    assert [run["run_number"] for run in report["runs"]] == [2, 10]
+    assert [run["result"]["pass_rate"] for run in report["runs"]] == [1.0, 0.0]
+    assert completed.stderr == ""
+
+
+def test_cli_ignores_stray_non_numeric_eval_dirs(tmp_path, benchmark_script):
+    for eval_name in ("eval-1", "eval-2"):
+        write_grading(tmp_path / eval_name / "with_skill" / "run-1", pass_rate=1.0)
+        write_grading(tmp_path / eval_name / "without_skill" / "run-1", pass_rate=0.75)
+    for stray in ("eval-debug", "eval-2-backup"):
+        for config in ("with_skill", "without_skill"):
+            write_grading(
+                tmp_path / stray / config / "run-1",
+                pass_rate=0.0,
+                timing={"total_duration_seconds": 99.0},
+                tokens=999,
+            )
+
+    completed = run_cli(benchmark_script, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stderr == ""
+    report = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
+    assert len(report["runs"]) == 4
+    assert report["metadata"]["evals_run"] == [1, 2]
+    assert report["run_summary"]["with_skill"]["pass_rate"]["mean"] == 1.0
+    assert report["run_summary"]["without_skill"]["pass_rate"]["mean"] == 0.75
+    assert report["run_summary"]["delta"] == {
+        "pass_rate": "+0.25",
+        "time_seconds": "+0.0",
+        "tokens": "+0",
+    }
+
+
+def test_cli_orders_eval_dirs_numerically(tmp_path, benchmark_script):
+    for eval_number in (10, 2):
+        write_grading(
+            tmp_path / f"eval-{eval_number}" / "with_skill" / "run-1",
+            pass_rate=float(eval_number == 2),
+        )
+
+    completed = run_cli(benchmark_script, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
+    assert [run["eval_id"] for run in report["runs"]] == [2, 10]
+    assert [run["result"]["pass_rate"] for run in report["runs"]] == [1.0, 0.0]
+    assert completed.stderr == ""
+
+
+@pytest.mark.parametrize(
+    "metadata_content",
+    [
+        "[]",
+        "null",
+        b"\xff\xfe",
+        '{"eval_id": null}',
+        '{"eval_id": true}',
+        '{"eval_id": "abc"}',
+        '{"eval_id": 2.0}',
+        '{"eval_id": [5]}',
+        '{"eval_id": {"id": 5}}',
+        None,
+    ],
+    ids=[
+        "array",
+        "null",
+        "invalid-utf8",
+        "null-eval-id",
+        "bool-eval-id",
+        "non-numeric-string",
+        "float-eval-id",
+        "list-eval-id",
+        "object-eval-id",
+        "directory",
+    ],
+)
+def test_eval_metadata_falls_back_to_directory_id(
+    tmp_path, benchmark_script, metadata_content
+):
+    write_grading(tmp_path / "eval-5" / "with_skill" / "run-1")
+    metadata_path = tmp_path / "eval-5" / "eval_metadata.json"
+    if metadata_content is None:
+        metadata_path.mkdir()
+    elif isinstance(metadata_content, bytes):
+        metadata_path.write_bytes(metadata_content)
+    else:
+        metadata_path.write_text(metadata_content, encoding="utf-8")
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    assert len(benchmark["runs"]) == 1
+    assert benchmark["runs"][0]["eval_id"] == 5
+    assert benchmark["metadata"]["evals_run"] == [5]
+
+
+@pytest.mark.parametrize(
+    "metadata_eval_id,expected", [(5, 5), ("5", 5)], ids=["int", "digit-string"]
+)
+def test_eval_metadata_reads_numeric_eval_id(
+    tmp_path, benchmark_script, metadata_eval_id, expected
+):
+    write_grading(tmp_path / "eval-9" / "with_skill" / "run-1")
+    (tmp_path / "eval-9" / "eval_metadata.json").write_text(
+        json.dumps({"eval_id": metadata_eval_id}), encoding="utf-8"
+    )
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    assert [run["eval_id"] for run in benchmark["runs"]] == [expected]
+
+
+def test_cli_duplicate_eval_id_keeps_canonical_padded_dir(
+    tmp_path, benchmark_script, capsys
+):
+    write_grading(tmp_path / "eval-7" / "with_skill" / "run-1", pass_rate=1.0)
+    write_grading(tmp_path / "eval-007" / "with_skill" / "run-1", pass_rate=0.0)
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    assert len(benchmark["runs"]) == 1
+    assert benchmark["runs"][0]["eval_id"] == 7
+    assert benchmark["runs"][0]["result"]["pass_rate"] == 1.0
+    assert benchmark["run_summary"]["with_skill"]["pass_rate"]["mean"] == 1.0
+    err = capsys.readouterr().err
+    assert "Warning:" in err
+    assert "eval_id 7" in err
+    assert str(tmp_path / "eval-7") in err
+    assert str(tmp_path / "eval-007") in err
+
+
+def test_cli_duplicate_resolved_eval_id_skips_later_eval_dir(
+    tmp_path, benchmark_script, capsys
+):
+    write_grading(tmp_path / "eval-1" / "with_skill" / "run-1", pass_rate=1.0)
+    (tmp_path / "eval-1" / "eval_metadata.json").write_text(
+        json.dumps({"eval_id": 2}), encoding="utf-8"
+    )
+    write_grading(tmp_path / "eval-2" / "with_skill" / "run-1", pass_rate=0.0)
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    assert len(benchmark["runs"]) == 1
+    assert benchmark["runs"][0]["eval_id"] == 2
+    assert benchmark["runs"][0]["result"]["pass_rate"] == 1.0
+    assert benchmark["run_summary"]["with_skill"]["pass_rate"]["mean"] == 1.0
+    err = capsys.readouterr().err
+    assert "Warning:" in err
+    assert "eval_id 2" in err
+    assert str(tmp_path / "eval-1") in err
+    assert str(tmp_path / "eval-2") in err
+
+
+def test_cli_duplicate_run_number_keeps_canonical_padded_dir(
+    tmp_path, benchmark_script, capsys
+):
+    config_dir = tmp_path / "eval-1" / "with_skill"
+    write_grading(config_dir / "run-1", pass_rate=1.0)
+    write_grading(config_dir / "run-01", pass_rate=0.0)
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    assert len(benchmark["runs"]) == 1
+    assert benchmark["runs"][0]["run_number"] == 1
+    assert benchmark["runs"][0]["result"]["pass_rate"] == 1.0
+    assert benchmark["run_summary"]["with_skill"]["pass_rate"]["mean"] == 1.0
+    err = capsys.readouterr().err
+    assert "Warning:" in err
+    assert "run_number 1" in err
+    assert str(config_dir / "run-1") in err
+    assert str(config_dir / "run-01") in err
+
+
+def test_cli_non_colliding_zero_padded_dirs_aggregate_without_warning(
+    tmp_path, benchmark_script, capsys
+):
+    write_grading(tmp_path / "eval-007" / "with_skill" / "run-01")
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    assert len(benchmark["runs"]) == 1
+    assert benchmark["runs"][0]["eval_id"] == 7
+    assert benchmark["runs"][0]["run_number"] == 1
+    assert benchmark["run_summary"]["with_skill"]["pass_rate"]["mean"] == 1.0
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("eval-0", 0),
+        ("eval-007", 7),
+        ("eval-10", 10),
+        ("eval-", None),
+        ("eval-debug", None),
+        ("eval-2-backup", None),
+        ("eval-２", None),
+        ("eval-²", None),
+        ("run-1", None),
+    ],
+)
+def test_parse_prefixed_number_requires_ascii_digits(benchmark_script, name, expected):
+    assert benchmark_script["_parse_prefixed_number"](name, "eval") == expected
+
+
+def test_list_prefixed_dirs_sorts_numerically_and_skips_non_dirs(
+    tmp_path, benchmark_script
+):
+    for name in ("eval-10", "eval-2", "eval-02", "eval-1", "eval-debug", "eval-２"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "eval-4").write_text("notes", encoding="utf-8")
+    (tmp_path / "eval-notes.md").write_text("notes", encoding="utf-8")
+
+    listed = benchmark_script["_list_prefixed_dirs"](tmp_path, "eval")
+
+    assert [(number, path.name) for number, path in listed] == [
+        (1, "eval-1"),
+        (2, "eval-2"),
+        (2, "eval-02"),
+        (10, "eval-10"),
+    ]
 
 
 def test_cli_flat_comparison_puts_current_skill_first(tmp_path, benchmark_script):
