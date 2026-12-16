@@ -591,11 +591,11 @@ def _plan_mcp_reconciliation_locked(*, recheck_effective: bool = False) -> _McpR
 
     # A reset marker is independent of configuration bytes.  It exists so an
     # administrator can refresh a remote server's changed ``tools/list`` in
-    # every Gateway worker without fabricating a config edit.  Missing current
-    # config keeps the existing last-known-good behavior below: there is no
-    # reliable shared directory to consult in that state.
-    if current_path is not None:
-        current_reset_signature = _current_cache_reset_marker_signature(current_path)
+    # every Gateway worker without fabricating a config edit. A published
+    # catalog still has a known marker location if its config disappears.
+    marker_config = current_path or (_config_path if _cache_initialized else None)
+    if marker_config is not None:
+        current_reset_signature = _current_cache_reset_marker_signature(marker_config)
         if current_reset_signature != _cache_reset_marker_signature:
             logger.info("Shared MCP cache reset generation changed; cache is stale")
             return _McpReconciliation(_RECONCILE_FULL)
@@ -610,13 +610,9 @@ def _plan_mcp_reconciliation_locked(*, recheck_effective: bool = False) -> _McpR
     if current_signature is None or current_path is None:
         return None
 
-    if not _signature_is_verifiable(current_signature):
-        logger.info("Extensions config signature has no content digest; treating the MCP cache as stale")
-        return _McpReconciliation(_RECONCILE_FULL)
-
     # A host can change resolved $VAR values without changing the file.
     # Re-read under the lock before applying an observed policy change.
-    if not recheck_effective and current_path == _config_path and current_signature == _config_signature:
+    if not recheck_effective and current_path == _config_path and current_signature == _config_signature and _signature_is_verifiable(current_signature):
         return None
 
     # A path or content change is only a signal to re-read the effective
@@ -628,6 +624,16 @@ def _plan_mcp_reconciliation_locked(*, recheck_effective: bool = False) -> _McpR
 
     loaded = _read_stable_mcp_revision(current_path, current_signature)
     if loaded is None:
+        # The file can vanish between stat, hashing and parsing. Apply the
+        # same missing-file rule only if no replacement or reset appeared.
+        if _cache_initialized and current_path == _config_path:
+            try:
+                current_path.stat()
+            except FileNotFoundError:
+                if _resolve_config_path() is None and _current_cache_reset_marker_signature(current_path) == _cache_reset_marker_signature:
+                    return None
+            except OSError:
+                pass  # An inaccessible file still requires a conservative reset.
         logger.info("Extensions config could not be read as a stable MCP revision; treating the MCP cache as stale")
         return _McpReconciliation(_RECONCILE_FULL)
     candidate_config, revision = loaded

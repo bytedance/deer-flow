@@ -1397,21 +1397,29 @@ def test_partial_catalog_stays_available_during_retry(tmp_path, monkeypatch, rec
     assert len(agent_mcp_transport.discoveries) == 2
 
 
-@pytest.mark.parametrize("when", ["before", "search", "during", "after_probe"])
-def test_partial_retry_keeps_last_known_good_tools_when_config_disappears(tmp_path, monkeypatch, reconciler, agent_mcp_transport, discovery_session, when):
-    path = tmp_path / "extensions_config.json"
-    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
-    _write_config(path, {"work": _http("https://mcp.example"), "other": {"type": "sse", "url": "https://mcp.example/other"}})
+def _partial_catalog_with_missing_server(path, agent_mcp_transport, *, invalid_task=False):
+    work = _http("https://mcp.example")
+    if invalid_task:
+        work["task_toolsets"] = [{"name": "jobs", "submit_tool": "missing_submit", "status_tool": "poll_job", "cancel_tool": "cancel_job"}]
+    servers = {"work": work, "other": _stdio("fixture")}
+    _write_config(path, servers)
     agent_mcp_transport.fail_discovery = True
     initial = cache_module.get_cached_mcp_tools()
     assert [tool.name for tool in initial] == ["other_search"]
-
     agent_mcp_transport.fail_discovery = False
+    return initial, servers
+
+
+@pytest.mark.parametrize("when", ["before", "search", "during", "after_probe", "error_after_probe"])
+def test_partial_retry_keeps_last_known_good_tools_when_config_disappears(tmp_path, monkeypatch, reconciler, agent_mcp_transport, discovery_session, when, caplog):
+    path = tmp_path / "extensions_config.json"
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    initial, _ = _partial_catalog_with_missing_server(path, agent_mcp_transport, invalid_task=when == "error_after_probe")
     if when == "during":
         agent_mcp_transport.before_list = path.unlink
-    elif when == "after_probe":
-        # Remove the file between the post-discovery signature and the
-        # stable read that verifies which revision produced these tools.
+    elif when in {"after_probe", "error_after_probe"}:
+        # Lose the file between the signature and the stable read, either
+        # at publication or when reconciling a failed discovery.
         def remove_after_probe(config_path):
             signature = get_config_signature(config_path)
             if config_path == path and signature is not None:
@@ -1428,26 +1436,29 @@ def test_partial_retry_keeps_last_known_good_tools_when_config_disappears(tmp_pa
     assert cache_module.get_cached_mcp_tools(selected_servers={"work", "other"}, discovery_status=status) is initial
     assert not status["complete"]
     assert not path.exists()
-    assert len(agent_mcp_transport.discoveries) == (2 if when in {"during", "after_probe"} else 1)
+    assert len(agent_mcp_transport.discoveries) == (1 if when in {"before", "search"} else 2)
+    if when == "error_after_probe":
+        assert "McpTaskConfigurationError" in caplog.text
     assert cache_module.get_cached_mcp_tools() is initial
 
 
-@pytest.mark.parametrize("change", ["none", "policy", "reset", "binding"])
+@pytest.mark.parametrize("change", ["none", "policy", "malformed", "reset", "reset_and_delete", "binding"])
 def test_partial_retry_with_invalid_task_tools_serves_only_current_catalog(tmp_path, monkeypatch, reconciler, agent_mcp_transport, discovery_session, change, caplog):
     path = tmp_path / "extensions_config.json"
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
-    toolset = {"name": "jobs", "submit_tool": "missing_submit", "status_tool": "poll_job", "cancel_tool": "cancel_job"}
-    servers = {"work": _http("https://mcp.example", task_toolsets=[toolset]), "other": _stdio("fixture")}
-    _write_config(path, servers)
-    agent_mcp_transport.fail_discovery = True
-    initial = cache_module.get_cached_mcp_tools()
-    assert [tool.name for tool in initial] == ["other_search"]
-
-    agent_mcp_transport.fail_discovery = False
+    initial, servers = _partial_catalog_with_missing_server(path, agent_mcp_transport, invalid_task=True)
     if change == "policy":
         agent_mcp_transport.before_list = lambda: _write_config(path, {})
-    elif change == "reset":
-        agent_mcp_transport.before_list = lambda: _write_remote_marker(path, "new")
+    elif change == "malformed":
+        agent_mcp_transport.before_list = lambda: path.write_text("{", encoding="utf-8")
+    elif change in {"reset", "reset_and_delete"}:
+
+        def reset():
+            _write_remote_marker(path, "new")
+            if change == "reset_and_delete":
+                path.unlink()
+
+        agent_mcp_transport.before_list = reset
     elif change == "binding":
         pool = session_pool_module.get_session_pool()
         agent_mcp_transport.before_list = lambda: pool.reconcile_bindings({"other": _fingerprint(servers, "other")}, [], domain="deployment", force_rebind=("other",))
@@ -1461,6 +1472,9 @@ def test_partial_retry_with_invalid_task_tools_serves_only_current_catalog(tmp_p
         assert not tools
         agent_mcp_transport.before_list = None
         agent_mcp_transport.fail_discovery = True
+        if change in {"reset_and_delete", "malformed"}:
+            assert not cache_module.get_cached_mcp_tools()
+            _write_config(path, servers)
         refreshed = cache_module.get_cached_mcp_tools()
         assert refreshed is not initial
         if change != "policy":
