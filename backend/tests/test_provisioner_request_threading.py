@@ -1,4 +1,4 @@
-"""Regression tests for provisioner request-path K8s IO threading."""
+"""Regression tests for provisioner request-path K8s IO threading and Pod specs."""
 
 from __future__ import annotations
 
@@ -193,6 +193,18 @@ def test_sandbox_pod_disables_default_service_account_token_and_service_links(pr
     spec = provisioner_module.k8s_client.ApiClient().sanitize_for_serialization(provisioner_module._build_pod("sandbox-1", "thread-1"))["spec"]
     assert spec["automountServiceAccountToken"] is False
     assert spec["enableServiceLinks"] is False
+
+
+def test_sandbox_container_drops_capabilities_and_blocks_privilege_escalation(provisioner_module):
+    """Sandbox code is untrusted; match the local Docker hardening defaults."""
+    spec = provisioner_module.k8s_client.ApiClient().sanitize_for_serialization(provisioner_module._build_pod("sandbox-1", "thread-1"))["spec"]
+    sandbox = next(container for container in spec["containers"] if container["name"] == "sandbox")
+    security_context = sandbox["securityContext"]
+    assert security_context["privileged"] is False
+    assert security_context["allowPrivilegeEscalation"] is False
+    capabilities = security_context["capabilities"]
+    assert capabilities["drop"] == ["ALL"]
+    assert set(capabilities["add"]) == {"CHOWN", "FOWNER", "SETUID", "SETGID", "DAC_OVERRIDE"}
 
 
 @pytest.mark.parametrize(

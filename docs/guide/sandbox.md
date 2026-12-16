@@ -264,9 +264,24 @@ and `enableServiceLinks: false`. They receive no ServiceAccount token and no
 same-namespace Service environment variables, except that the `kubernetes` master
 Service in the `default` namespace is always linked, so `KUBERNETES_SERVICE_HOST`
 and `KUBERNETES_SERVICE_PORT` remain. DNS resolution and network reachability are
-unchanged. This applies to newly created Pods only, and only after the
-provisioner is upgraded, so upgrade the provisioner and recreate an existing
-sandbox to pick up the change.
+unchanged. The sandbox container further sets `allowPrivilegeEscalation: false`
+and drops all Linux capabilities except `CHOWN`, `FOWNER`, `SETUID`, `SETGID`,
+and `DAC_OVERRIDE` — the same compatibility set the local Docker backend uses by
+default: `CHOWN`, `SETUID`, and `SETGID` for the AIO image's root entrypoint and
+runtime-user handoff, `FOWNER` for the AIO 1.11.x startup `chmod /run/user/1000`,
+and `DAC_OVERRIDE` for the root nginx master's gem-owned log writes. The
+container still starts as root, and the provisioner has no capability or
+container-user opt-out equivalent to `DEER_FLOW_SANDBOX_IMAGE_STARTUP_CAPS` or
+`DEER_FLOW_SANDBOX_CONTAINER_USER`. No `seccompProfile` is set: the kubelet does
+not inject one, so the CRI runtime's default applies. containerd normally runs
+the container unconfined, matching the local Docker backend by default, while
+cri-dockerd, CRI-O, or a kubelet with `--seccomp-default` may apply a filtering
+profile that prevents the AIO Chromium browser from starting. Pod Security
+Admission does not choose a profile, but a `restricted` namespace rejects this
+Pod because it starts as root, adds capabilities, and sets no `seccompProfile`.
+This applies to newly created Pods only, and only after the provisioner is
+upgraded, so upgrade the provisioner and recreate an existing sandbox to pick up
+the change.
 
 ## Redis Cluster for shared sandbox ownership
 

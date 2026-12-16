@@ -1493,9 +1493,20 @@ def _build_pod(
                         provision_lark_cli_runtime=provision_lark_cli_runtime,
                         provision_lark_cli_broker=provision_lark_cli_broker,
                     ),
+                    # Sandbox code is untrusted, model-authored code, so match
+                    # the local Docker backend's hardening: drop every
+                    # capability except the set the AIO image's root entrypoint
+                    # needs (create the runtime user, su to it, write nginx
+                    # logs, chmod /run/user/1000), and block setuid/sudo from
+                    # gaining new privileges.
+                    # See backend/packages/harness/deerflow/community/aio_sandbox/local_backend.py.
                     security_context=k8s_client.V1SecurityContext(
                         privileged=False,
-                        allow_privilege_escalation=True,
+                        allow_privilege_escalation=False,
+                        capabilities=k8s_client.V1Capabilities(
+                            drop=["ALL"],
+                            add=["CHOWN", "FOWNER", "SETUID", "SETGID", "DAC_OVERRIDE"],
+                        ),
                     ),
                 ),
                 *_build_lark_cli_broker_sidecars(
