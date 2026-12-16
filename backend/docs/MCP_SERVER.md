@@ -115,9 +115,11 @@ use the published tools during the retry. If the retry fails or the config
 file disappears, the cache keeps the last known good tools unless a policy
 change, cache reset or retired session binding invalidates them. If the file
 disappears, a new reset marker at the original location still takes effect.
-Losing access to both files does not signal a reset. Without a published
-catalog, initialization discovers all shared deployment servers. A successful
-empty catalog stays cached.
+Losing access to both files does not signal a reset. If tool assembly cannot
+load the configuration, it still checks for resets but exposes no MCP tools
+on that turn. The next turn retries the load. Without a published catalog,
+initialization discovers all shared deployment servers. A successful empty
+catalog stays cached.
 
 The embedded client also checks the caller's personal connection definitions
 before reusing a graph. Adding, editing or removing a connection takes effect

@@ -318,6 +318,13 @@ def get_available_tools(
                 if mcp_discovery_status is not None:
                     mcp_discovery_status["complete"] = False
                 logger.error("Failed to load MCP extensions config (%s)", type(exc).__name__)
+                extensions_config = None
+
+            if extensions_config is None:
+                # A failed load skips discovery, but a shared reset must
+                # still retire existing sessions. Reconcile outside the
+                # exception handler so cleanup errors cannot chain secrets.
+                refresh_mcp_cache_if_active(recheck_effective=True)
             else:
                 if mcp_discovery_status is not None:
                     from deerflow.mcp.user_scoped_auth import user_scoped_mcp_catalog_revision

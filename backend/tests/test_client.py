@@ -1668,6 +1668,34 @@ class TestClientMcpSelection:
         assert client._agent is not None
 
     @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("failure", ["missing", "reset_and_missing", "malformed"])
+    def test_config_load_failure_reconciles_stdio_before_recovery(self, offline_client, discovery_session, bound_catalogs, failure):
+        from deerflow.mcp.cache import MCP_CACHE_RESET_MARKER
+        from deerflow.mcp.session_pool import current_session_pool
+
+        client, path = offline_client
+        config = json.dumps({"mcpServers": {"work": {"type": "stdio", "command": "fixture"}}})
+        path.write_text(config, encoding="utf-8", newline="\n")
+        client.chat("before", user_id=None)
+        pool = current_session_pool()
+        assert pool is not None and "work_search" in bound_catalogs[-1]
+
+        if failure == "reset_and_missing":
+            MCP_CACHE_RESET_MARKER.publish(path)
+        if failure == "malformed":
+            path.write_text("{", encoding="utf-8")
+        else:
+            path.unlink()
+        client.chat("unavailable", user_id=None)
+        assert "work_search" not in bound_catalogs[-1]
+        assert (current_session_pool() is pool) == (failure == "missing")
+
+        path.write_text(config, encoding="utf-8", newline="\n")
+        client.chat("recovered", user_id=None)
+        assert "work_search" in bound_catalogs[-1]
+        assert (current_session_pool() is pool) == (failure == "missing")
+
+    @pytest.mark.no_auto_user
     @pytest.mark.parametrize("shared", [False, True])
     def test_personal_stdio_graph_recovers_after_pool_reset(self, offline_client, discovery_session, monkeypatch, shared):
         from _agent_e2e_helpers import build_single_tool_call_model
