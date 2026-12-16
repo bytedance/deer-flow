@@ -1,11 +1,13 @@
+import { run } from "@mdx-js/mdx";
 import { afterEach, beforeEach, describe, expect, it, rs } from "@rstest/core";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { type ComponentProps, type ElementType, type ReactNode } from "react";
+import { compileMdx } from "nextra/compile";
+import { type ComponentProps, type ReactNode } from "react";
+import * as jsxRuntime from "react/jsx-runtime";
 
 const mocks = rs.hoisted(() => ({
   frontMatter: {} as Record<string, unknown>,
-  preamble: "",
-  articleStart: "",
+  body: "",
   localeCookie: undefined as string | undefined,
   pathname: "/blog/releases/2_0_rc",
   push: rs.fn(),
@@ -59,25 +61,21 @@ rs.mock("@/mdx-components", () => ({
 }));
 
 rs.mock("nextra/pages", () => ({
-  importPage: async () => ({
-    metadata: mocks.frontMatter,
-    sourceCode: `---\ntitle: Notes\n---\n\n${mocks.preamble}${mocks.articleStart}\n\n## Section`,
-    toc: mocks.articleStart.startsWith("##")
-      ? [{ id: "notes" }, { id: "section" }]
-      : [{ id: "section" }],
-    default: ({ components }: { components?: Record<string, ElementType> }) => {
-      const H1 = components?.h1 ?? "h1";
-      const H2 = components?.h2 ?? "h2";
-      return (
-        <>
-          {mocks.articleStart === "# Notes" && <H1>Notes</H1>}
-          {mocks.articleStart === "## Notes" && <H2 id="notes">Notes</H2>}
-          <p>Introduction</p>
-          <H2 id="section">Section</H2>
-        </>
-      );
-    },
-  }),
+  importPage: async (_slug: string[], lang: string) => {
+    const code = await compileMdx(
+      `---\ntitle: Notes\n---\n\n${mocks.body}\n\n## Section`,
+      {
+        filePath: `src/content/${lang}/posts/notes.mdx`,
+        codeHighlight: false,
+        mdxOptions: { remarkPlugins: [remarkBlogByline] },
+      },
+    );
+    const page = await run(code, {
+      ...jsxRuntime,
+      useMDXComponents: () => ({}),
+    });
+    return { ...page, metadata: mocks.frontMatter };
+  },
 }));
 
 rs.mock("nextra-theme-docs", () => ({
@@ -105,11 +103,11 @@ import BlogPage, { generateMetadata } from "@/app/blog/[[...mdxPath]]/page";
 import BlogLayout from "@/app/blog/layout";
 import { PostList } from "@/components/landing/post-list";
 import { getAllPosts } from "@/core/blog";
+import { remarkBlogByline } from "@/core/blog/remark-byline.cjs";
 
 beforeEach(() => {
   mocks.frontMatter = {};
-  mocks.preamble = "";
-  mocks.articleStart = "## Notes";
+  mocks.body = "## Notes";
   mocks.localeCookie = undefined;
   mocks.pathname = "/blog/releases/2_0_rc";
   mocks.push.mockReset();
@@ -149,31 +147,40 @@ describe("Blog post bylines", () => {
 
   const calloutImport = 'import { Callout } from "nextra/components"\n\n';
   it.each([
-    ["## Notes", ""],
-    ["# Notes", ""],
-    ["Introduction", ""],
-    ["# Notes", calloutImport],
+    ["## Notes", 2],
+    ["# Notes", 1],
+    ["Introduction", 2],
+    [`${calloutImport}# Notes`, 1],
     [
-      "## Notes",
-      'import {\r\n  Callout,\r\n} from "nextra/components";\r\n\r\n',
+      'import {\r\n  Callout,\r\n} from "nextra/components";\r\n\r\n## Notes',
+      2,
     ],
     [
-      "## Notes",
-      `${calloutImport}export const draft = false;\n\n{/* Title */}\n\n`,
+      `${calloutImport}export const draft = false;\n\n{/* Title */}\n\n## Notes`,
+      2,
     ],
-    ["Introduction", calloutImport],
-  ])(
-    "places one byline under the title when the first visible block is %s after %j",
-    async (start, preamble) => {
-      mocks.preamble = preamble;
-      mocks.articleStart = start;
+    [`${calloutImport}Introduction`, 2],
+    ["<aside>Introduction</aside>", 2],
+    ["[example]: https://example.org\n\n# Notes", 1],
+    ["Notes\n=====", 1],
+    ["Notes\n-----", 2],
+    [
+      "export function helper() {\n  const n = 1;\n\n  return n;\n}\n\n## Notes",
+      2,
+    ],
+  ] as const)(
+    "places one byline under the article title for %j",
+    async (body, level) => {
+      mocks.body = body;
       mocks.frontMatter = {
         title: "Notes",
         author: "Alex Chen",
         authorUrl: "https://github.com/example",
       };
-      render(await BlogPage(article));
+      const { container } = render(await BlogPage(article));
       const title = screen.getByRole("heading", { name: "Notes" });
+      expect(title.tagName).toBe(`H${level}`);
+      expect(container.querySelectorAll("address")).toHaveLength(1);
       const author = screen.getByRole("link", { name: "Alex Chen" });
       expect(title.nextElementSibling?.contains(author)).toBe(true);
       expect(author.getAttribute("href")).toBe("https://github.com/example");
@@ -182,6 +189,28 @@ describe("Blog post bylines", () => {
       );
     },
   );
+
+  it("keeps later H1 headings without repeating the byline", async () => {
+    mocks.frontMatter = { title: "Notes", ...coauthors };
+    mocks.body = "# Notes\n\n# Another heading";
+    const { container } = render(await BlogPage(article));
+    const title = screen.getByRole("heading", { name: "Notes", level: 1 });
+    expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(2);
+    expect(container.querySelectorAll("address")).toHaveLength(1);
+    expect(title.nextElementSibling).toBe(container.querySelector("address"));
+  });
+
+  it("keeps the Markdown title and its anchor without authors", async () => {
+    mocks.frontMatter = { title: "Front matter title" };
+    mocks.body = "Notes\n-----\n\n# More";
+    const { container } = render(await BlogPage(article));
+    expect(container.querySelector("address")).toBeNull();
+    expect(screen.queryByText("Front matter title")).toBeNull();
+    expect(screen.getByRole("heading", { name: "Notes" }).id).toBe("notes");
+    expect(
+      screen.getByRole("heading", { name: "More", level: 1 }),
+    ).toBeTruthy();
+  });
 
   it.each(["list", "article"])(
     "keeps coauthors in order with their own valid contacts in the %s",
@@ -262,6 +291,7 @@ describe("Blog post bylines", () => {
 
   it.each([
     {},
+    { authorUrl: "https:github.com/alex" },
     {
       authorUrl: "javascript:alert(1)",
       authorEmail: "alex@example.org?bcc=other@example.org",

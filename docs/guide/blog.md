@@ -27,7 +27,8 @@ If `authors` has no valid names or is absent, the blog uses the single-author
 fields `author`, `authorUrl` and `authorEmail`. With no name in either format,
 the blog omits the byline.
 
-Use a single `#` or `##` title as the first visible block. MDX imports,
-exports and comments can appear before it. Use `##` or deeper headings for
-sections. If the body starts with prose, the article page uses the front
-matter `title` above the byline.
+Start the visible content with a level-one or level-two Markdown heading.
+Both `#` and `##` headings and Setext headings underlined with `===` or `---`
+work. MDX imports, exports and comments can precede the title. The byline
+appears once, directly below the title. If the first visible block is prose,
+the article page uses the front matter `title` above the byline.
