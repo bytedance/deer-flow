@@ -1224,7 +1224,7 @@ async def test_capacity_upgrade_preserves_peer_pod_after_discovery_error(monkeyp
             await acquire()
         assert deleted_under_lease == []
 
-        new._unowned_since[sid] = time.time() - compute_lease_ttl(new._ownership_config) - 1
+        new._unowned_since[sid] = (time.time() - compute_lease_ttl(new._ownership_config) - 1, core.pod_uids[sid])
         assert await acquire() == sid
         assert deleted_under_lease == [("new-gateway", False)]
         assert core.created_pods == [sid]

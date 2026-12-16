@@ -278,9 +278,10 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         self._warm_pool: dict[str, tuple[SandboxInfo, float]] = {}
         self._active_sandbox_identity: dict[str, tuple[str, str] | None] = {}
         self._warm_pool_identity: dict[str, tuple[str, str] | None] = {}
-        # sandbox_id -> when reconciliation first saw it running with no lease.
-        # Gates adoption behind a recovery grace (see _adoptable_after_grace).
-        self._unowned_since: dict[str, float] = {}
+        # sandbox_id -> (first unowned observation, container generation).
+        # Gates adoption behind a recovery grace (see _adoptable_after_grace);
+        # the generation restarts the timer when the id outlives its container.
+        self._unowned_since: dict[str, tuple[float, str | None]] = {}
         # The two halves of same-process exclusion. The ownership store excludes
         # peers and nothing else — `claim()` and `take()` both succeed against
         # our own lease by design — so `del:` says nothing to this process's own
@@ -763,8 +764,8 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
 
     # ── Startup reconciliation ────────────────────────────────────────────
 
-    def _adoptable_after_grace(self, sandbox_id: str, now: float) -> bool:
-        """Whether *sandbox_id* has looked unowned long enough to be a real orphan.
+    def _adoptable_after_grace(self, info: SandboxInfo, now: float) -> bool:
+        """Whether *info* has looked unowned long enough to be a real orphan.
 
         An absent lease normally proves the owner died and its TTL ran out. But
         the store can lose every key while every owner is alive and serving — a
@@ -781,6 +782,15 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         live owner republishes within one renewal interval, which is shorter than
         the TTL by construction (``ttl_multiplier >= 2``), so only a container
         whose owner is really gone stays unowned across the whole grace.
+
+        The timer is bound to the container generation. A sandbox id outlives
+        the container that carried it: a peer or an earlier lifecycle can
+        destroy one container and create its successor while this instance is
+        counting. The successor's creator publishes its lease only after the
+        container exists, so for a moment it is indistinguishable from an
+        orphan; a timer inherited from the previous container would already be
+        spent and this instance would adopt or destroy the new one in that
+        window. A different generation therefore starts a fresh grace.
         """
         if not self._ownership.supports_cross_process:
             # No peer can hold a lease this store would show us, so an unowned
@@ -791,26 +801,33 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             return True
 
         try:
-            current_owner = self._ownership.owner(sandbox_id)
-        except OwnershipBackendError as e:
-            # Unknown, not free: fail closed, same as _claim_ownership. Drop
+            current_owner = self._ownership.owner(info.sandbox_id)
+        except Exception as e:
+            # Unknown, not free: fail closed, same as _claim_ownership. Catch
+            # broadly because this runs inside the reconciliation loop, one
+            # container at a time: a store that fails in a way its contract does
+            # not name (a lease value that will not decode, say) must defer this
+            # container instead of aborting the sweep for all the others. Drop
             # any timer instead of starting one at ``now``: this tick did not
             # observe ownership, and the next tick may be a full checker
             # interval away. Counting that interval would spend the grace
             # across a store outage. The next confirmed absence starts it.
-            logger.warning("Could not read sandbox ownership for %s during reconciliation (deferring adoption): %s", sandbox_id, e)
-            self._unowned_since.pop(sandbox_id, None)
+            logger.warning("Could not read sandbox ownership for %s during reconciliation (deferring adoption): %s", info.sandbox_id, e)
+            self._unowned_since.pop(info.sandbox_id, None)
             return False
 
         if current_owner is not None:
             # Owned — by a peer, or already by us. Either way not an orphan, and
             # a live owner republishing must restart the grace rather than let a
             # stale one expire over its lease.
-            self._unowned_since.pop(sandbox_id, None)
+            self._unowned_since.pop(info.sandbox_id, None)
             return False
 
-        first_seen = self._unowned_since.setdefault(sandbox_id, now)
-        return now - first_seen >= compute_lease_ttl(self._ownership_config)
+        timer = self._unowned_since.get(info.sandbox_id)
+        if timer is None or timer[1] != info.generation:
+            self._unowned_since[info.sandbox_id] = (now, info.generation)
+            return False
+        return now - timer[0] >= compute_lease_ttl(self._ownership_config)
 
     def _refresh_grace_after_failed_enumeration(self) -> None:
         """Recheck grace timers before a failed enumeration tick returns.
@@ -859,7 +876,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         """
         if not info.requires_replacement:
             return False
-        if not self._adoptable_after_grace(info.sandbox_id, now):
+        if not self._adoptable_after_grace(info, now):
             return False
         if not self._reserve_local_teardown(
             info.sandbox_id,
@@ -927,7 +944,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             try:
                 targets = self._pending_docker_teardowns(info.sandbox_id)
                 if any(not info.container_id or target.container_id == info.container_id for target in targets):
-                    if self._adoptable_after_grace(info.sandbox_id, current_time):
+                    if self._adoptable_after_grace(info, current_time):
                         self._resume_docker_teardowns(info.sandbox_id)
                     continue
             except SandboxRecoveryDeferredError as exc:
@@ -947,7 +964,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                     )
                 continue
 
-            if not self._adoptable_after_grace(info.sandbox_id, current_time):
+            if not self._adoptable_after_grace(info, current_time):
                 deferred += 1
                 logger.debug("Deferring container %s during reconciliation: owned, or not yet past the recovery grace", info.sandbox_id)
                 continue

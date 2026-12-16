@@ -205,8 +205,20 @@ class RedisOwnershipStore(SandboxOwnershipStore):
             raise OwnershipBackendError(f"failed to read sandbox ownership for {sandbox_id}: {e}") from e
         if value is None:
             return None
-        # An injected client may not set decode_responses.
-        text = value.decode("utf-8") if isinstance(value, bytes) else value
+        # An injected client may not set decode_responses. A value that is not
+        # text at all is a lease this store cannot read — report it as such, so
+        # callers fail closed on ``OwnershipBackendError`` instead of seeing an
+        # exception its contract does not name (``UnicodeDecodeError``,
+        # ``AttributeError``) escape from a reconciliation thread.
+        if isinstance(value, bytes):
+            try:
+                text = value.decode("utf-8")
+            except UnicodeDecodeError as e:
+                raise OwnershipBackendError(f"failed to read sandbox ownership for {sandbox_id}: lease value is not valid UTF-8") from e
+        elif isinstance(value, str):
+            text = value
+        else:
+            raise OwnershipBackendError(f"failed to read sandbox ownership for {sandbox_id}: lease value is {type(value).__name__}, not text")
         if text.startswith(_OWN) or text.startswith(_DEL):
             return text[4:]
         return text
