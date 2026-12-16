@@ -64,6 +64,14 @@ and files outside the output directory cannot be rewritten.
 
 ## Office artifact preview extension
 
+This checkout uses the [Word and Excel build](../../backend/extensions/sources/deerflow-extension-office-preview/README.md).
+It registers only DOCX and XLSX in the file panel and standalone reader.
+PPT and PPTX retain the download fallback. PDF continues to use the browser's
+native reader. To preserve this selection, keep the managed local source when
+upgrading. Installing the full package below would also enable PPTX.
+
+### Full upstream package
+
 The optional [Office preview package](https://github.com/deer-flow/deerflow-extension-office-preview#readme)
 adds read-only XLSX, DOCX and PPTX readers with search, worksheet/page navigation,
 Word outlines, PowerPoint thumbnails and per-file reading preferences. It requires

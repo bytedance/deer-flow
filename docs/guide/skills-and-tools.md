@@ -719,3 +719,17 @@ and QuickJS source-build prerequisites for other Python/CPU combinations are inc
 InfoQuest reader, web search, and image search use a 30-second HTTP connect/read
 inactivity timeout. The crawl `timeout` and `navigation_timeout` settings remain
 separate server-side options; they do not control the local HTTP timeout.
+
+## Office files in OpenSandbox
+
+Build the Office image on the Docker host used by OpenSandbox. From the repository
+root, run `docker build -t deerflow-office:py311-v1 - < docker/office-sandbox.Dockerfile`.
+Set `sandbox.image` in the local `config.yaml` to `deerflow-office:py311-v1`,
+restart the Gateway and use a new thread. Existing sandboxes retain their original image.
+To roll back, restore the previous image setting and restart the Gateway.
+
+The public `docx`, `pdf` and `xlsx` skills use scripts under
+`/mnt/skills/public/<skill>/scripts/`. They read uploaded files from
+`/mnt/user-data/uploads/`, work in `/mnt/user-data/workspace/` and return
+finished files from `/mnt/user-data/outputs/`. In-browser Word and Excel
+previews also require the Office preview extension.
