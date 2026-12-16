@@ -1080,9 +1080,9 @@ async def test_record_workspace_changes_fallback_loads_only_changed_text(tmp_pat
         if kwargs.get("include_text"):
             text_scan_count += 1
             if text_scan_count == 1:
-                (workspace / "first.txt").write_text("one\n", encoding="utf-8")
+                (workspace / "first.txt").write_bytes(b"one\n")
             elif text_scan_count == 2:
-                (workspace / "second.txt").write_text("two\n", encoding="utf-8")
+                (workspace / "second.txt").write_bytes(b"two\n")
             selection = kwargs.get("text_paths")
             selections.append(None if selection is None else set(selection))
             baselines.append(kwargs.get("changed_since"))
