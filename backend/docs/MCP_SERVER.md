@@ -105,27 +105,32 @@ forward static headers when the operator selects `passthrough`. An explicit
 work without a caller. On each turn, including anonymous turns, the embedded
 client rechecks the selected deployment servers. Enabling per-user authentication
 invalidates a graph built with static tools. This includes changes to
-`$VAR` values made inside the embedded process. A shared MCP cache reset
-also refreshes the graph. If another client retires a stdio binding, the
+`$VAR` values made inside the embedded process. Shared and process-local
+MCP cache resets also refresh the graph. If another client retires a stdio binding, the
 next turn rebuilds the affected graph even if the original settings have
 been restored. If discovery fails for any selected deployment server,
 the next turn retries discovery. With a partial deployment catalog, the
-client retries only missing servers in that selection. Other readers can
+client retries only missing servers in that selection. Standalone lead
+agents and direct Tasks do the same when assembling tools. Other readers can
 use the published tools during the retry. If the retry fails or the config
 file disappears, the cache keeps the last known good tools unless a policy
 change, cache reset or retired session binding invalidates them. If the file
 disappears, a readable new reset marker beside the last applied configuration
 still retires sessions, even before the tool catalog is published or rebuilt.
 Losing access to both files does not signal a reset. If tool assembly cannot
-load the configuration, it still checks for resets but exposes no MCP tools
-on that turn. The next turn retries the load. Without a published catalog,
+load the configuration or validate its `mcpLifecycle` ledger, it still checks
+for resets but exposes no MCP tools on that turn, including personal and
+user-mapped tools. The next turn retries the load. Without a published catalog,
 initialization discovers all shared deployment servers. A successful empty
 catalog stays cached.
 
 The embedded client also checks the caller's personal connection definitions
 before reusing a graph. Adding, editing or removing a connection takes effect
 on the next turn. A failed discovery of a selected personal connection is
-retried on the next turn.
+retried on the next turn. For privileged personal connections the client
+rechecks administrator access before graph reuse, so a temporary lookup
+failure cannot hide tools permanently. Disabled deployment entries still
+reserve their names and count toward ambiguous installation IDs.
 
 An omitted caller can inherit the current request identity. An explicit
 `user_id=None` in run context keeps the turn anonymous even on a reused

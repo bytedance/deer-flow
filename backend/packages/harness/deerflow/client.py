@@ -92,6 +92,7 @@ from deerflow.uploads.manager import (
 from deerflow.utils.thread_id import resolve_thread_id, validate_thread_id
 
 if TYPE_CHECKING:
+    from deerflow.mcp.personal_access import PersonalCatalog
     from deerflow.mcp.session_pool import ServerBinding
     from deerflow.mcp.tools import McpDiscoveryStatus
 
@@ -187,7 +188,7 @@ class _CachedAgent:
     graph: CompiledStateGraph
     model_name: str | None
     bindings: tuple["ServerBinding", ...] = field(default=(), repr=False)
-    personal_servers: tuple[str, ...] | None = field(default=None, repr=False)
+    personal_servers: "PersonalCatalog | None" = field(default=None, repr=False)
 
 
 class DeerFlowClient:

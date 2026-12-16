@@ -131,7 +131,7 @@ def test_assembly_keeps_ordinary_and_unaffected_plugin_tools_on_collision(instal
     monkeypatch.setattr(assembly, "resolve_variable", lambda *args: ordinary)
     mcp_config = ExtensionsConfig.model_validate({"mcpServers": {"test": {"type": "http", "url": "https://example.com/mcp"}}})
     monkeypatch.setattr(ExtensionsConfig, "from_file", lambda: mcp_config)
-    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda *, observed_config: [ordinary])
+    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda *, observed_config, selected_servers, discovery_status: [ordinary])
     monkeypatch.setattr("deerflow.tools.builtins.invoke_acp_agent_tool.build_invoke_acp_agent_tool", lambda agents: ordinary)
 
     result = assembly.get_available_tools(app_config=config, extensions=registry.build(), include_mcp=source == "mcp", include_upload_tool=False)

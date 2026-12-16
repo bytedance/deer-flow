@@ -7,7 +7,13 @@ from langchain_core.tools import ToolException
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
 
 PersonalMcpAdminChecker = Callable[[str], Awaitable[bool]]
+PersonalCatalog = tuple[tuple[str, bool], ...]
 _admin_checker: PersonalMcpAdminChecker | None = None
+
+
+def personal_catalog(config: ExtensionsConfig, authorized: ExtensionsConfig) -> PersonalCatalog:
+    """Keep every literal revision for selection conflicts, plus its discovery permission."""
+    return tuple((name, name in authorized.mcp_servers) for name in config.mcp_servers)
 
 
 def set_personal_mcp_admin_checker(checker: PersonalMcpAdminChecker | None) -> PersonalMcpAdminChecker | None:

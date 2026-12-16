@@ -25,7 +25,7 @@ def test_stdio_assembly_uses_explicit_owner_and_keeps_the_deployment_cache_priva
         return [tool]
 
     monkeypatch.setattr(ExtensionsConfig, "from_file", classmethod(lambda cls, config_path=None: config))
-    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda *, observed_config: cache)
+    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda *, observed_config, selected_servers, discovery_status: cache)
     monkeypatch.setattr("deerflow.mcp.user_tools.load_user_mcp_config", lambda owner: ExtensionsConfig())
     monkeypatch.setattr("deerflow.mcp.tools.get_user_scoped_stdio_mcp_tools", discover)
     monkeypatch.setattr("deerflow.tools.tools.resolve_variable", lambda use, _: SimpleNamespace(name="bash" if "bash" in use else "ls"))
@@ -132,7 +132,7 @@ def test_tool_assembly_logs_diagnostics_for_non_config_failures(monkeypatch, cap
         ),
     )
 
-    def _boom(*, observed_config):
+    def _boom(*, observed_config, selected_servers, discovery_status):
         raise RuntimeError("retired pool close failed: pipe still open")
 
     monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", _boom)

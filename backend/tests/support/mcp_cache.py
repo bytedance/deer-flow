@@ -87,9 +87,9 @@ def owner_catalog(tmp_path, monkeypatch, reconciler, discovery_session):
     path = tmp_path / "extensions_config.json"
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
 
-    def install(mapped_owner, personal_owner):
+    def install(mapped_owner, personal_owner, **extra_servers):
         server = {"type": "stdio", "command": "fixture", "user_auth": {"env_var": "SERVICE_TOKEN", "users": {mapped_owner: "fixture"}}}
-        path.write_text(json.dumps({"mcpServers": {"mapped": server}}), encoding="utf-8", newline="\n")
+        path.write_text(json.dumps({"mcpServers": {"mapped": server, **extra_servers}}), encoding="utf-8", newline="\n")
         personal = user_mcp_config_path(personal_owner)
         personal.parent.mkdir(parents=True, exist_ok=True)
         server = {"type": "sse", "url": "https://mcp.example", "personal_public_network": True}

@@ -127,6 +127,9 @@ _init_lock = threading.RLock()  # Guards cache state transitions.
 _init_condition = threading.Condition(_init_lock)
 _initializing_generation: int | None = None
 _cache_generation = 0
+# Explicit resets invalidate embedded HTTP/SSE graphs too. Ordinary selective
+# reconciliation must leave graphs for unrelated servers alone.
+_local_reset_generation = 0
 
 # Cache-invalidation key for the resolved extensions config file. We track the
 # resolved path *and* a ``(mtime, size, sha256)`` content signature — via the
@@ -186,6 +189,16 @@ _applied_mcp_revision: _AppliedMcpRevision | None = None
 #: The generic marker/tracker contract lives in ``deerflow.config.shared_reset_marker``
 #: and is shared with the skills prompt-cache reset.
 MCP_CACHE_RESET_MARKER = SharedResetMarker("mcp-cache-reset")
+
+
+def mcp_reset_revision(config_path: Path | None) -> tuple[int, _ConfigSignature | None]:
+    """Keep watching the last applied marker even when config search returns no file."""
+    with _init_condition:
+        generation = _local_reset_generation
+        last_marker = _applied_marker_path
+    if config_path is None and last_marker is not None:
+        return generation, _get_config_signature(last_marker)
+    return generation, MCP_CACHE_RESET_MARKER.current_signature(config_path)
 
 
 def _cache_reset_marker_path(config_path: Path) -> Path:
@@ -1268,7 +1281,7 @@ async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None, 
 def get_cached_mcp_tools(*, discovery_status: McpDiscoveryStatus | None = None, selected_servers: set[str] | None = None, observed_config: "ExtensionsConfig | None" = None) -> list[BaseTool]:
     """Get cached MCP tools with lazy initialization.
 
-    An embedded client reports its selected deployment servers separately
+    Tool assembly reports its selected deployment servers separately
     from user-scoped stdio. A published entry counts as a successful discovery
     even when the server returned zero tools. Only a later lookup can retry
     missing selected servers in a partial catalog. A configuration change
@@ -1468,6 +1481,7 @@ def reset_mcp_tools_cache() -> None:
     Also closes all persistent MCP sessions so they are recreated on
     the next tool load.
     """
+    global _local_reset_generation
     # Close persistent sessions – they will be recreated by the next
     # get_mcp_tools() call with the (possibly updated) connection config.
     #
@@ -1490,6 +1504,7 @@ def reset_mcp_tools_cache() -> None:
             # them after this reset replaces the singleton.
             retired_pool = reset_session_pool()
             _reset_mcp_tools_cache_state()
+            _local_reset_generation += 1
 
         if retired_pool is not None:
             retired_pool.close_all_sync()

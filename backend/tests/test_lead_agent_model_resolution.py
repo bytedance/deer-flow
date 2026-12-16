@@ -10,6 +10,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, create_autospec
 import pytest
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import HumanMessage
+from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
 from support.mcp_cache import discovery_session as discovery_session
 from support.mcp_cache import owner_catalog as owner_catalog
 from support.mcp_cache import reconciler as reconciler
@@ -170,29 +171,83 @@ def test_lead_conversation_tool_requires_callable_host_reader(monkeypatch, reade
         assert kwargs["include_conversation_reader"] is expected
 
 
+@pytest.fixture
+def standalone_mcp_config():
+    app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
+    app_config.tool_search.enabled = False
+    app_config.title.enabled = False
+    app_config.memory.enabled = False
+    app_config.summarization.enabled = False
+    return app_config
+
+
 @pytest.mark.no_auto_user
 @pytest.mark.parametrize(
     ("legacy", "caller"),
     [(None, None), ("default", None), ("alice", None), (None, "default"), ("alice", "default")],
 )
-def test_lead_mcp_assembly_distinguishes_storage_fallback(monkeypatch, owner_catalog, legacy, caller):
+def test_lead_mcp_assembly_distinguishes_storage_fallback(monkeypatch, owner_catalog, agent_mcp_transport, standalone_mcp_config, legacy, caller):
+    from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
+    from langchain_core.messages import ToolMessage
     from langchain_core.runnables import RunnableConfig
 
     class RunConfig(RunnableConfig):
         context: dict
 
-    app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
-    app_config.tool_search.enabled = False
-    owner_catalog("default", "default")
-    monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda *args, **kwargs: [])
-    monkeypatch.setattr(lead_agent_module, "apply_prompt_template", lambda **kwargs: "prompt")
-    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: object())
-    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
-    config = RunConfig(configurable={"user_id": legacy}, context={"user_id": caller})
-    graph = lead_agent_module._make_lead_agent(config, app_config=app_config)
-    names = {tool.name for tool in graph["tools"]}
-    assert ("mapped_search" in names) == (caller == "default")
-    assert any(name.startswith("personal_") for name in names) == (caller == "default")
+    catalogs = []
+
+    class LeadModel(FakeToolCallingModel):
+        def bind_tools(self, tools, **kwargs):
+            catalogs.append({tool.name for tool in tools})
+            return self
+
+    users = {"default": "Bearer research-client-default", "alice": "Bearer research-client-alice"}
+    work = {
+        "type": "http",
+        "url": "https://mcp.example",
+        "headers": {"Authorization": "Bearer discovery-secret"},
+        "user_auth": {"users": users, "on_missing": "passthrough"},
+    }
+    owner_catalog("default", "default", work=work)
+    model = LeadModel(responses=build_single_tool_call_model(tool_name="work_search", tool_args={}).responses)
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: model)
+
+    context = {"user_id": caller, "app_config": standalone_mcp_config}
+    config = RunConfig(configurable={"thread_id": "standalone", "user_id": legacy}, context=context)
+    graph = lead_agent_module.make_lead_agent(config)
+    result = graph.invoke({"messages": [HumanMessage(content="lookup")]}, config=config, context=context)
+
+    assert catalogs
+    for names in catalogs:
+        assert "work_search" in names
+        assert ("mapped_search" in names) == (caller == "default")
+        assert any(name.startswith("personal_") for name in names) == (caller == "default")
+    assert agent_mcp_transport.calls == [("search", users.get(caller, "Bearer discovery-secret"))]
+    assert [(msg.name, msg.status) for msg in result["messages"] if isinstance(msg, ToolMessage)] == [("work_search", "success")]
+
+
+@pytest.mark.no_auto_user
+def test_standalone_lead_recovers_missing_tools_from_partial_catalog(monkeypatch, owner_catalog, agent_mcp_transport, standalone_mcp_config):
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from langchain_core.messages import ToolMessage
+
+    owner_catalog(
+        "default",
+        "default",
+        healthy={"type": "sse", "url": "https://healthy.example"},
+        work={"type": "http", "url": "https://mcp.example", "headers": {"Authorization": "Bearer discovery-secret"}},
+    )
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="work_search", tool_args={}))
+    for unavailable in (True, False):
+        agent_mcp_transport.fail_discovery = unavailable
+        context = {"user_id": None, "app_config": standalone_mcp_config}
+        config = {"configurable": {"thread_id": "retry"}, "context": context}
+        graph = lead_agent_module.make_lead_agent(config)
+        # The MCP client can also list tools to validate a call's result.
+        assert len(agent_mcp_transport.discoveries) == (1 if unavailable else 2)
+        result = graph.invoke({"messages": [HumanMessage(content="lookup")]}, config=config, context=context)
+        assert [msg.status for msg in result["messages"] if isinstance(msg, ToolMessage)] == ["error" if unavailable else "success"]
+    assert agent_mcp_transport.calls == [("search", "Bearer discovery-secret")]
 
 
 def test_make_lead_agent_uses_server_auth_identity_for_all_user_scoped_inputs(monkeypatch):

@@ -24,6 +24,7 @@ from deerflow.mcp.client import build_server_params, build_servers_config, stdio
 from deerflow.mcp.headers import apply_header_overrides
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors, compose_tool_interceptors
 from deerflow.mcp.oauth import OAuthTokenManager, build_oauth_tool_interceptor, get_initial_oauth_headers
+from deerflow.mcp.personal_access import PersonalCatalog, personal_catalog
 from deerflow.mcp.session_pool import (
     MCPPoolDomain,
     MCPSessionPool,
@@ -1145,7 +1146,7 @@ class McpDiscoveryStatus(TypedDict):
     complete: bool
     bindings: NotRequired[tuple[ServerBinding, ...]]
     catalog_revision: NotRequired[str | None]
-    personal_servers: NotRequired[tuple[str, ...]]
+    personal_servers: NotRequired[PersonalCatalog]
     failed_personal_servers: NotRequired[set[str]]
 
 
@@ -1842,7 +1843,10 @@ async def get_mcp_tools(
     if adapter_symbols is None:
         return []
 
+    requested_config = extensions_config
     extensions_config = await _resolve_discovery_config(extensions_config, personal_user_id)
+    if discovery_status is not None and personal_user_id is not None and requested_config is not None:
+        discovery_status["personal_servers"] = personal_catalog(requested_config, extensions_config)
     prepared = _prepare_server_discovery(
         extensions_config,
         server_names=None,

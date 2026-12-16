@@ -1435,6 +1435,40 @@ class TestChat:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def offline_client(tmp_path, monkeypatch, reconciler):  # noqa: F811
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
+    from deerflow.config.extensions_config import reset_extensions_config
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    path = tmp_path / "extensions_config.json"
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    monkeypatch.setenv("LANGSMITH_TRACING", "false")
+    monkeypatch.setenv("LANGFUSE_TRACING", "false")
+    monkeypatch.setattr("deerflow.config.tracing_config._tracing_config", None)
+    config = AppConfig.model_validate(
+        {
+            "models": [{"name": "offline", "model": "offline", "use": "langchain_openai:ChatOpenAI"}],
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "database": {"backend": "memory"},
+            "tool_search": {"enabled": False},
+            "memory": {"enabled": False},
+            "title": {"enabled": False},
+            "summarization": {"enabled": False},
+        }
+    )
+    set_app_config(config)
+    reset_extensions_config()
+    try:
+        yield DeerFlowClient(model_name="offline", subagent_enabled=True, checkpointer=InMemorySaver()), path
+    finally:
+        reset_extensions_config()
+        reset_app_config()
+
+
 class TestClientMcpSelection:
     @staticmethod
     def _install_personal_search(owner):
@@ -1443,39 +1477,6 @@ class TestClientMcpSelection:
         personal = user_mcp_config_path(owner)
         personal.parent.mkdir(parents=True)
         personal.write_text(json.dumps({"mcpServers": {"mine": {"type": "sse", "url": "https://mcp.example", "personal_public_network": True}}}), encoding="utf-8", newline="\n")
-
-    @pytest.fixture
-    def offline_client(self, tmp_path, monkeypatch, reconciler):  # noqa: F811
-        from langgraph.checkpoint.memory import InMemorySaver
-
-        from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
-        from deerflow.config.extensions_config import reset_extensions_config
-
-        monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
-        monkeypatch.setattr("deerflow.config.paths._paths", None)
-        path = tmp_path / "extensions_config.json"
-        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
-        monkeypatch.setenv("LANGSMITH_TRACING", "false")
-        monkeypatch.setenv("LANGFUSE_TRACING", "false")
-        monkeypatch.setattr("deerflow.config.tracing_config._tracing_config", None)
-        config = AppConfig.model_validate(
-            {
-                "models": [{"name": "offline", "model": "offline", "use": "langchain_openai:ChatOpenAI"}],
-                "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
-                "database": {"backend": "memory"},
-                "tool_search": {"enabled": False},
-                "memory": {"enabled": False},
-                "title": {"enabled": False},
-                "summarization": {"enabled": False},
-            }
-        )
-        set_app_config(config)
-        reset_extensions_config()
-        try:
-            yield DeerFlowClient(model_name="offline", subagent_enabled=True, checkpointer=InMemorySaver()), path
-        finally:
-            reset_extensions_config()
-            reset_app_config()
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("server_auth", [False, True])
@@ -1639,8 +1640,56 @@ class TestClientMcpSelection:
             assert catalog() == expected
             graph = client._agent
             assert catalog() == expected and graph is not None and client._agent is graph
+        path.unlink()
+        assert catalog() == set()
+        path.write_text("{}", encoding="utf-8", newline="\n")
+        assert catalog() == expected
         personal.unlink()
         assert catalog() == set()
+
+    @pytest.mark.no_auto_user
+    def test_personal_selection_tracks_disabled_deployment_conflicts(self, offline_client, discovery_session, bound_catalogs):
+        from deerflow.mcp.user_config import user_mcp_config_path
+
+        client, path = offline_client
+        agent = path.parent / "users" / "alice" / "agents" / "researcher"
+        agent.mkdir(parents=True)
+        (agent / "config.yaml").write_text(json.dumps({"name": "researcher", "mcp_plugins": ["mine"]}), encoding="utf-8", newline="\n")
+        client._agent_name = "researcher"
+        personal = user_mcp_config_path("alice")
+        personal.parent.mkdir(parents=True)
+        server = {"type": "sse", "url": "https://mcp.example", "personal_public_network": True, "capability": {"id": "mine"}}
+        personal.write_text(json.dumps({"mcpServers": {"personal": server}}), encoding="utf-8", newline="\n")
+        for conflict in (False, True, False):
+            servers = {"other": {**server, "enabled": False}} if conflict else {}
+            path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+            client.chat("catalog", user_id="alice")
+            assert any(name.startswith("personal_") for name in bound_catalogs[-1]) == (not conflict)
+
+    @pytest.mark.no_auto_user
+    def test_personal_catalog_rechecks_admin_after_lookup_failure_and_revocation(self, offline_client, discovery_session, bound_catalogs, monkeypatch):
+        from deerflow.mcp import personal_access
+        from deerflow.mcp.user_config import user_mcp_config_path
+
+        client, path = offline_client
+        path.write_text("{}", encoding="utf-8", newline="\n")
+        personal = user_mcp_config_path("alice")
+        personal.parent.mkdir(parents=True)
+        personal.write_text(json.dumps({"mcpServers": {"mine": {"type": "stdio", "command": "fixture"}}}), encoding="utf-8", newline="\n")
+        checks = []
+
+        async def host_admin(owner):
+            checks.append(owner)
+            if admin is None:
+                raise OSError("temporary lookup failure")
+            return admin
+
+        monkeypatch.setattr(personal_access, "_admin_checker", host_admin)
+        for admin in (None, True, False, True):
+            checks.clear()
+            client.chat("catalog", user_id="alice")
+            assert checks and set(checks) == {"alice"}
+            assert any(name.startswith("personal_") for name in bound_catalogs[-1]) == bool(admin)
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("selected", [True, False])
@@ -1668,12 +1717,41 @@ class TestClientMcpSelection:
         assert client._agent is not None
 
     @pytest.mark.no_auto_user
-    @pytest.mark.parametrize("failure", ["missing", "reset_and_missing", "malformed"])
-    def test_config_load_failure_reconciles_stdio_before_recovery(self, offline_client, discovery_session, bound_catalogs, failure):
+    @pytest.mark.parametrize("personal", [False, True])
+    def test_invalid_lifecycle_blocks_user_discovery_until_repaired(self, offline_client, discovery_session, monkeypatch, personal):
+        from _agent_e2e_helpers import build_single_tool_call_model
+
+        from deerflow.mcp.user_config import load_user_mcp_config
+
+        client, path = offline_client
+        if personal:
+            self._install_personal_search("alice")
+            name = next(iter(load_user_mcp_config("alice").mcp_servers))
+            servers = {}
+        else:
+            name = "work"
+            servers = {name: {"type": "stdio", "command": "fixture", "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture"}}}}
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name=f"{name}_search", tool_args={}))
+        for version, expected in [(1, ["search"]), (2, []), (1, ["search"])]:
+            discovery_session.clear()
+            config = {"mcpServers": servers, "mcpLifecycle": {"version": version, "servers": {}}}
+            path.write_text(json.dumps(config), encoding="utf-8", newline="\n")
+            client.chat("lookup", user_id="alice")
+            assert discovery_session == expected
+            assert (client._agent is not None) == (version == 1)
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("failure", ["missing", "reset_and_missing", "late_reset", "malformed"])
+    def test_config_load_failure_reconciles_stdio_before_recovery(self, offline_client, discovery_session, bound_catalogs, failure, monkeypatch):
         from deerflow.mcp.cache import MCP_CACHE_RESET_MARKER
         from deerflow.mcp.session_pool import current_session_pool
 
         client, path = offline_client
+        if failure == "late_reset":
+            # Isolate both the project search and its legacy repository fallback.
+            monkeypatch.delenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH")
+            monkeypatch.setenv("DEER_FLOW_PROJECT_ROOT", str(path.parent))
+            monkeypatch.setattr("deerflow.config.extensions_config.__file__", str(path.parent / "repo/backend/packages/harness/deerflow/config/extensions_config.py"))
         config = json.dumps({"mcpServers": {"work": {"type": "stdio", "command": "fixture"}}})
         path.write_text(config, encoding="utf-8", newline="\n")
         client.chat("before", user_id=None)
@@ -1688,6 +1766,15 @@ class TestClientMcpSelection:
             path.unlink()
         client.chat("unavailable", user_id=None)
         assert "work_search" not in bound_catalogs[-1]
+        if failure == "late_reset":
+            empty_graph = client._agent
+            client.chat("still absent", user_id=None)
+            assert empty_graph is not None and client._agent is empty_graph
+            assert current_session_pool() is pool
+            MCP_CACHE_RESET_MARKER.publish(path)
+            client.chat("reset", user_id=None)
+            assert "work_search" not in bound_catalogs[-1]
+            assert pool._retired
         assert (current_session_pool() is pool) == (failure == "missing")
 
         path.write_text(config, encoding="utf-8", newline="\n")
@@ -1775,7 +1862,7 @@ class TestClientMcpSelection:
     def test_anonymous_graph_tracks_user_auth_changes(self, offline_client, discovery_session, agent_mcp_transport, monkeypatch, transport):
         from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
 
-        from deerflow.mcp.cache import MCP_CACHE_RESET_MARKER
+        from deerflow.mcp.cache import MCP_CACHE_RESET_MARKER, reset_mcp_tools_cache
 
         client, path = offline_client
         server = {"type": transport, "command": "fixture"} if transport == "stdio" else {"type": transport, "url": "https://mcp.example", "headers": {"Authorization": "Bearer discovery-secret"}}
@@ -1821,6 +1908,10 @@ class TestClientMcpSelection:
         assert restored is not mapped
         MCP_CACHE_RESET_MARKER.publish(path)
         assert graph(protected=False, write=False) is not restored
+
+        before_reset = client._agent
+        reset_mcp_tools_cache()
+        assert graph(protected=False, write=False) is not before_reset
 
         # An embedded host can update its own environment between turns.
         server["user_auth"] = {**auth, "enabled": "$FIXTURE_MCP_POLICY"}
@@ -2695,37 +2786,17 @@ class TestEnsureAgent:
 
         assert "checkpointer" not in mock_create_agent.call_args.kwargs
 
-    def test_reuses_agent_same_config(self, client):
-        """_ensure_agent does not recreate if config key unchanged."""
-        from deerflow.runtime.user_context import get_effective_user_id
+    def test_reuses_agent_same_config(self, offline_client, monkeypatch):
+        """An unchanged empty deployment still allows reuse of the compiled graph."""
+        from _agent_e2e_helpers import FakeToolCallingModel
 
-        mock_agent = MagicMock()
-        key = (
-            None,
-            True,
-            None,
-            False,
-            False,
-            None,
-            None,
-            None,
-            True,
-            None,
-            None,
-            None,
-            "full",
-            10,
-            get_effective_user_id(),
-            None,
-            None,
-        )
-
-        client._agent_cache = _CachedAgent(key, mock_agent, None)
-        config = client._get_runnable_config("t1")
-        client._ensure_agent(config)
-
-        # Should still be the same mock — no recreation
-        assert client._agent_cache.graph is mock_agent
+        client, path = offline_client
+        path.write_text("{}", encoding="utf-8")
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: FakeToolCallingModel(responses=[AIMessage(content="done")]))
+        client.chat("first", thread_id="t1")
+        graph = client._agent
+        client.chat("second", thread_id="t1")
+        assert graph is not None and client._agent is graph
 
     def test_recreates_agent_when_subagent_limits_change(self, client):
         """Subagent limit changes alter prompt/middleware and must invalidate the cached agent."""

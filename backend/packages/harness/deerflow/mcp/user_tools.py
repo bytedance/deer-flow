@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from langchain_core.tools import ToolException
 
-from deerflow.mcp.personal_access import require_personal_mcp_access
+from deerflow.mcp.personal_access import PersonalCatalog, authorized_personal_config, personal_catalog, require_personal_mcp_access, requires_admin
 from deerflow.mcp.user_config import PersonalMcpConfigSnapshot, load_user_mcp_config, load_user_mcp_config_if_changed
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_runtime_owner
 from deerflow.tools.mcp_metadata import get_mcp_source
@@ -67,14 +67,18 @@ async def _load(owner: str, config, discovery_status: McpDiscoveryStatus | None 
     return [_guard(tool, owner, source["server_name"]) for tool in tools if (source := get_mcp_source(tool))]
 
 
-def personal_catalog_current(owner: str | None, servers: tuple[str, ...] | None) -> bool:
+def personal_catalog_current(owner: str | None, servers: PersonalCatalog | None) -> bool:
     """Personal runtime names include the owner and the literal connection revision."""
     if servers is None:
         return True
     if not owner:
         return False
     try:
-        return tuple(load_user_mcp_config(owner).mcp_servers) == servers
+        config = load_user_mcp_config(owner)
+        authorized = config
+        if any(server.enabled and requires_admin(server) for server in config.mcp_servers.values()):
+            authorized = make_sync_tool_wrapper(authorized_personal_config, "personal MCP access")(owner, config)
+        return personal_catalog(config, authorized) == servers
     except Exception:
         # Assembly handles and reports an unreadable personal configuration.
         return False
@@ -93,10 +97,9 @@ def get_user_mcp_tools(owner: str | None | _AutoSentinel = AUTO, *, discovery_st
 
         return [], ExtensionsConfig()
     config = load_user_mcp_config(owner)
-    if discovery_status is not None:
-        # Capture even the empty catalog so adding the first connection is visible.
-        discovery_status["personal_servers"] = tuple(config.mcp_servers)
     if not config.get_enabled_mcp_servers():
+        if discovery_status is not None:
+            discovery_status["personal_servers"] = personal_catalog(config, config)
         return [], config
     tools = make_sync_tool_wrapper(_load, "personal MCP discovery")(owner, config, discovery_status)
     return tools, config

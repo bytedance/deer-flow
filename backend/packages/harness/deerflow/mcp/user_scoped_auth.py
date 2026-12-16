@@ -63,20 +63,20 @@ def user_scoped_mcp_catalog_revision(user_id: str | None, mcp_plugins: list[str]
     if mcp_plugins == []:
         return None
     try:
-        from deerflow.mcp.cache import MCP_CACHE_RESET_MARKER
+        from deerflow.capabilities.runtime import installation_id, selected_mcp_server_names
+        from deerflow.mcp.cache import mcp_reset_revision
         from deerflow.mcp.lifecycle import parse_mcp_lifecycle
 
         if config is None:
             config = ExtensionsConfig.from_file()
         servers = config.get_discoverable_mcp_servers()
         if mcp_plugins is not None:
-            from deerflow.capabilities.runtime import selected_mcp_server_names
-
             selected = selected_mcp_server_names(mcp_plugins, config)
             servers = {name: server for name, server in servers.items() if name in selected}
-        marker = MCP_CACHE_RESET_MARKER.current_signature(ExtensionsConfig.resolve_config_path())
-        if not servers and (not user_id or marker is None):
-            return None
+        # Disabled deployment entries can still hide personal tools by
+        # runtime name or make a selected installation ID ambiguous.
+        reservations = [(name, installation_id(name, server.model_dump())) for name, server in config.mcp_servers.items()] if user_id else []
+        marker = mcp_reset_revision(ExtensionsConfig.resolve_config_path())
         ledger = parse_mcp_lifecycle(config.model_extra)
         entries = []
         for name, server in servers.items():
@@ -90,7 +90,9 @@ def user_scoped_mcp_catalog_revision(user_id: str | None, mcp_plugins: list[str]
     except Exception:
         return None
     interceptors = normalize_mcp_interceptor_paths((config.model_extra or {}).get("mcpInterceptors"))
-    material = json.dumps([entries, interceptors, marker], sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    # A valid empty deployment still permits personal discovery. Keep it
+    # distinct from the failed configuration read above.
+    material = json.dumps([entries, reservations, interceptors, marker], sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return hmac.new(_CREDENTIAL_SCOPE_KEY, material, "sha256").hexdigest()
 
 

@@ -306,11 +306,15 @@ def get_available_tools(
         try:
             from deerflow.config.extensions_config import ExtensionsConfig
             from deerflow.mcp.cache import get_cached_mcp_tools, refresh_mcp_cache_if_active
+            from deerflow.mcp.lifecycle import parse_mcp_lifecycle
 
             owner = resolve_runtime_owner(None) if isinstance(mcp_user_id, _AutoSentinel) else mcp_user_id
 
             try:
                 extensions_config = ExtensionsConfig.from_file()
+                # Personal and mapped stdio discovery bypass the shared
+                # catalog. Validate the ledger before those paths diverge.
+                parse_mcp_lifecycle(extensions_config.model_extra)
             except Exception as exc:
                 # Only this call carries the resolved-credential risk:
                 # from_file() resolves $VAR values before validation, so a
@@ -330,6 +334,8 @@ def get_available_tools(
                     from deerflow.mcp.user_scoped_auth import user_scoped_mcp_catalog_revision
 
                     mcp_discovery_status["catalog_revision"] = user_scoped_mcp_catalog_revision(owner, mcp_plugins, config=extensions_config)
+                    if mcp_plugins != [] and mcp_discovery_status["catalog_revision"] is None:
+                        mcp_discovery_status["complete"] = False
                 # Lead, Task and embedded assembly must all honor the resolved
                 # policy, including when the last server was just disabled.
                 servers = extensions_config.get_discoverable_mcp_servers()
@@ -341,11 +347,10 @@ def get_available_tools(
 
                     selected = selected_mcp_server_names(mcp_plugins, extensions_config)
                 if servers:
-                    if mcp_discovery_status is not None:
-                        deployment = {name for name, server in servers.items() if not server.uses_user_scoped_stdio_auth and (selected is None or name in selected)}
-                        mcp_tools = list(get_cached_mcp_tools(discovery_status=mcp_discovery_status, selected_servers=deployment, observed_config=extensions_config))
-                    else:
-                        mcp_tools = list(get_cached_mcp_tools(observed_config=extensions_config))
+                    # Every assembly can fill a partial catalog, even when the
+                    # caller does not cache graphs or need a discovery report.
+                    deployment = {name for name, server in servers.items() if not server.uses_user_scoped_stdio_auth and (selected is None or name in selected)}
+                    mcp_tools = list(get_cached_mcp_tools(discovery_status=mcp_discovery_status, selected_servers=deployment, observed_config=extensions_config))
                     if mcp_tools:
                         logger.info(f"Using {len(mcp_tools)} cached MCP tool(s)")
 
