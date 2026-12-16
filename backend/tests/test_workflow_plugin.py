@@ -31,6 +31,7 @@ class Runs:
         self.starts = []
         self.active = 0
         self.peak = 0
+        self.before_answer = None
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
         self.admission = asyncio.Event()
@@ -94,6 +95,8 @@ class Runs:
         self.peak = max(self.peak, self.active)
         self.entered.set()
         try:
+            if self.before_answer is not None:
+                await self.before_answer(task)
             if task == "blocked":
                 await self.release.wait()
             else:
@@ -196,6 +199,17 @@ async def done(plugin, run_id):
 
 @pytest.mark.asyncio
 async def test_sequential_parallel_branch_loop_structured_results(plugin):
+    runs = plugin[3]
+    parallel_pair_entered = asyncio.Event()
+
+    async def wait_for_parallel_pair(task):
+        if not isinstance(task, dict) or "a" not in task:
+            return
+        if runs.active >= 2:
+            parallel_pair_entered.set()
+        await parallel_pair_entered.wait()
+
+    runs.before_answer = wait_for_parallel_pair
     result = await launch(
         plugin,
         """
@@ -210,7 +224,7 @@ async def test_sequential_parallel_branch_loop_structured_results(plugin):
     assert final["status"] == "completed", final
     assert final["result"]["a"] == {"echo": "synthetic"}
     assert [x["echo"]["i"] for x in final["result"]["b"]] == [0, 1, 2, 3]
-    assert plugin[3].peak == 2
+    assert runs.peak == 2
     assert len(final["steps"]) == 7
     assert all(s["attempt"] == 1 and s["thread_id"] and s["run_id"] for s in final["steps"])
     assert final["script_hash"] and final["args_hash"]
