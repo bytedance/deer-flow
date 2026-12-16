@@ -46,6 +46,7 @@ import {
 } from "@/core/messages/human-input";
 import { safeLocalStorage } from "@/core/settings/local";
 import { getToolResultStatus, useThreadStream } from "@/core/threads/hooks";
+import { isStreamErrorShown } from "@/core/threads/stream-error";
 import { uuid } from "@/core/utils/uuid";
 import { isIMEComposing } from "@/lib/ime";
 import { cn } from "@/lib/utils";
@@ -308,7 +309,9 @@ export default function NewAgentPage() {
       }
       saveAttempt.current += 1;
       setSetupAgentStatus("idle");
-      toast.error(error instanceof Error ? error.message : String(error));
+      if (!isStreamErrorShown(error)) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      }
     }
   }, [
     agent,

@@ -94,6 +94,7 @@ import {
   submitRunInput,
   type RunInputMode,
 } from "./run-inputs";
+import { markStreamErrorShown } from "./stream-error";
 import {
   hasRenderedThreadStateUpdate,
   reduceThreadStateUpdates,
@@ -3128,6 +3129,7 @@ export function useThreadStream({
       pendingPreparedReplayRef.current = null;
       setPendingSupersededRunIds(new Set());
       setPendingSupersededMessageIds(new Set());
+      markStreamErrorShown(error);
       toast.error(getStreamErrorToastMessage(error, t, true));
       pendingUsageBaselineMessageIdsRef.current = new Set(
         messagesRef.current

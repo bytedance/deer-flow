@@ -8,6 +8,7 @@ import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
 import { markRunError } from "@/core/threads/run-error";
+import { isStreamErrorShown } from "@/core/threads/stream-error";
 import { markThreadCreation } from "@/core/threads/thread-creation";
 import type { UploadResponse } from "@/core/uploads/api";
 import { AttachmentUploadSession } from "@/core/uploads/attachment-upload-session";
@@ -203,6 +204,7 @@ async function acceptRun() {
 }
 
 test("ignores an acceptance frame that names another thread", async () => {
+  stubUploadFetch(async () => new Response("{}"));
   const { result } = await renderThreadStream();
   const onSent = rs.fn();
 
@@ -357,14 +359,16 @@ test("rejects a send whose run request fails before the run exists", async () =>
   await flushFrames();
   expect(mocks.events).toEqual(["submit"]);
 
+  const refusal = new Error("HTTP 502");
   await act(async () => {
-    mocks.callbacks.onError?.(new Error("HTTP 502"), undefined);
+    mocks.callbacks.onError?.(refusal, undefined);
   });
   await act(async () => {
     await sendPromise;
   });
 
-  expect(sendError).toBeInstanceOf(Error);
+  expect(sendError).toBe(refusal);
+  expect(isStreamErrorShown(sendError)).toBe(true);
   expect(onSent).not.toHaveBeenCalled();
 });
 

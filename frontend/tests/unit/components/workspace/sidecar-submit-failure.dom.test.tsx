@@ -20,6 +20,7 @@ import { AuthProvider } from "@/core/auth/AuthProvider";
 import type { User } from "@/core/auth/types";
 import { DEFAULT_LOCALE, type Locale } from "@/core/i18n";
 import { I18nProvider } from "@/core/i18n/context";
+import { markStreamErrorShown } from "@/core/threads/stream-error";
 
 // PromptInput clears the composer only when onSubmit resolves, so these tests
 // drive the real panel and composer and control just the send outcome.
@@ -243,6 +244,20 @@ describe("SidecarPanel keeps the draft when a send fails", () => {
 
     expect(mocks.toastError).toHaveBeenCalledTimes(1);
     expect(mocks.toastError).toHaveBeenCalledWith("upload failed");
+    expect(composer.value).toBe("my question");
+  });
+
+  it("does not duplicate the stream toast when a send is refused", async () => {
+    const refusal = new Error("HTTP 502");
+    markStreamErrorShown(refusal);
+    mocks.sendMessage.mockRejectedValue(refusal);
+    render(renderPanel("sidecar-1"));
+
+    const composer = await submitDraft("my question");
+    await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledTimes(1));
+    await settle();
+
+    expect(mocks.toastError).not.toHaveBeenCalled();
     expect(composer.value).toBe("my question");
   });
 

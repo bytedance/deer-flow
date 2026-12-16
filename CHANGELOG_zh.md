@@ -775,12 +775,6 @@
 
 ### 修复
 
-- **对话：** 新会话首条消息的运行请求被拒绝时，不再丢失草稿。
-  输入框保留文字（刷新后草稿仍在），新会话欢迎态恢复。`thread.submit` 本身不再等同于发送成功：
-  只有 Gateway 接受了这次运行，发送才会 resolve，因此一次性的输入框状态在确认接收时才清理，
-  而不是在派发时清理。仅为这次被拒发送而由 Gateway 准入创建的 0 消息会话会保留下来；
-  要安全识别并删除它，需要后端提供条件删除。([#8092])
-
 - **协调器：** 在运行开始前，若恢复 worker 的请求被拒绝，残留的 `admitting` 记录可能导致系统找不到待审批请求，用户也无法重新提交。
   遇到 `hitl_approval_disabled` 等冲突时，Gateway 现在会删除该记录，允许调用方重试。后台恢复时，系统仍可使用轮换后的授权重试同一请求。([#9262])
 
@@ -17751,4 +17745,3 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#9286]: https://github.com/bytedance/deer-flow/pull/9286
 [#9287]: https://github.com/bytedance/deer-flow/pull/9287
 [#9304]: https://github.com/bytedance/deer-flow/pull/9304
-[#8092]: https://github.com/bytedance/deer-flow/pull/8092

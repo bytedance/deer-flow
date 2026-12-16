@@ -13,6 +13,7 @@ import NewAgentPage from "@/app/workspace/agents/new/page";
 import type { Agent } from "@/core/agents";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
+import { markStreamErrorShown } from "@/core/threads/stream-error";
 
 const mocks = rs.hoisted(() => ({
   getAgent: rs.fn(),
@@ -332,6 +333,21 @@ describe("New-Agent Save read-back ownership", () => {
     mocks.sendMessage.mockRejectedValueOnce(new Error("save send failed"));
     await save();
     expect(mocks.toastError).toHaveBeenCalledWith("save send failed");
+    expect(
+      screen
+        .getByRole("button", { name: enUS.agents.save })
+        .hasAttribute("disabled"),
+    ).toBe(false);
+    expect(mocks.getAgent).not.toHaveBeenCalled();
+  });
+
+  it("does not duplicate the stream toast when Save is refused", async () => {
+    const refusal = new Error("HTTP 502");
+    markStreamErrorShown(refusal);
+    await openSetup();
+    mocks.sendMessage.mockRejectedValueOnce(refusal);
+    await save();
+    expect(mocks.toastError).not.toHaveBeenCalled();
     expect(
       screen
         .getByRole("button", { name: enUS.agents.save })
