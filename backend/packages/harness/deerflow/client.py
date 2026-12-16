@@ -919,7 +919,8 @@ class DeerFlowClient:
                 }
             )
 
-        checkpoints.sort(key=lambda checkpoint: checkpoint["ts"] or "")
+        # Goal writes keep their parent's timestamp but get a new, time-ordered checkpoint ID.
+        checkpoints.sort(key=lambda checkpoint: (checkpoint["ts"] or "", checkpoint["checkpoint_id"] or ""))
         return {"thread_id": thread_id, "checkpoints": checkpoints}
 
     # ------------------------------------------------------------------
