@@ -87,7 +87,7 @@ def build_run(root: Path, run_dir: Path) -> dict | None:
     for candidate in [run_dir / "eval_metadata.json", run_dir.parent / "eval_metadata.json"]:
         if candidate.exists():
             try:
-                metadata = json.loads(candidate.read_text(encoding="utf-8"))
+                metadata = json.loads(candidate.read_text(encoding="utf-8-sig"))
                 prompt = metadata.get("prompt", "")
                 eval_id = metadata.get("eval_id")
             except (json.JSONDecodeError, OSError):
@@ -127,7 +127,7 @@ def build_run(root: Path, run_dir: Path) -> dict | None:
     for candidate in [run_dir / "grading.json", run_dir.parent / "grading.json"]:
         if candidate.exists():
             try:
-                grading = json.loads(candidate.read_text(encoding="utf-8"))
+                grading = json.loads(candidate.read_text(encoding="utf-8-sig"))
             except (json.JSONDecodeError, OSError):
                 pass
             if grading:
@@ -218,7 +218,7 @@ def load_previous_iteration(workspace: Path) -> dict[str, dict]:
     feedback_path = workspace / "feedback.json"
     if feedback_path.exists():
         try:
-            data = json.loads(feedback_path.read_text(encoding="utf-8"))
+            data = json.loads(feedback_path.read_text(encoding="utf-8-sig"))
             feedback_map = {
                 r["run_id"]: r["feedback"]
                 for r in data.get("reviews", [])
@@ -313,7 +313,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
             benchmark = None
             if self.benchmark_path and self.benchmark_path.exists():
                 try:
-                    benchmark = json.loads(self.benchmark_path.read_text(encoding="utf-8"))
+                    benchmark = json.loads(self.benchmark_path.read_text(encoding="utf-8-sig"))
                 except (json.JSONDecodeError, OSError):
                     pass
             html = generate_html(runs, self.skill_name, self.previous, benchmark)
@@ -401,7 +401,7 @@ def main() -> None:
     benchmark = None
     if benchmark_path and benchmark_path.exists():
         try:
-            benchmark = json.loads(benchmark_path.read_text(encoding="utf-8"))
+            benchmark = json.loads(benchmark_path.read_text(encoding="utf-8-sig"))
         except (json.JSONDecodeError, OSError):
             pass
 

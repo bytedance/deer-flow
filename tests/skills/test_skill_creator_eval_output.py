@@ -94,3 +94,66 @@ def test_optimizer_rejects_duplicate_queries_before_evaluation(tmp_path, second_
     assert "duplicate query" in result.stderr
     assert "use --runs-per-query" in result.stderr
     assert not result.stdout
+
+
+def _load_eval_viewer(skill_root):
+    spec = importlib.util.spec_from_file_location(
+        "skill_creator_eval_viewer", skill_root / "eval-viewer/generate_review.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
+
+
+def _write_bom_json(path, data):
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps(data).encode("utf-8"))
+
+
+def test_eval_viewer_reads_bom_prefixed_artifacts(tmp_path, monkeypatch):
+    viewer = _load_eval_viewer(SKILL_ROOT)
+    workspace = tmp_path / "workspace"
+    run_dir = workspace / "eval-1" / "with_skill" / "run-1"
+    (run_dir / "outputs").mkdir(parents=True)
+    _write_bom_json(
+        run_dir / "eval_metadata.json", {"eval_id": 7, "prompt": "Do the thing"}
+    )
+    _write_bom_json(run_dir / "grading.json", {"summary": {"pass_rate": 1.0}})
+
+    runs = viewer.find_runs(workspace)
+
+    assert [(run["eval_id"], run["prompt"]) for run in runs] == [(7, "Do the thing")]
+    assert runs[0]["grading"] == {"summary": {"pass_rate": 1.0}}
+
+    previous_workspace = tmp_path / "previous"
+    previous_workspace.mkdir()
+    _write_bom_json(
+        previous_workspace / "feedback.json",
+        {"reviews": [{"run_id": "run-1", "feedback": "Looks good"}]},
+    )
+    previous = viewer.load_previous_iteration(previous_workspace)
+    assert previous["run-1"]["feedback"] == "Looks good"
+
+    benchmark = tmp_path / "benchmark.json"
+    _write_bom_json(benchmark, {"marker": "from-bom"})
+    output = tmp_path / "review.html"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "generate_review.py",
+            str(workspace),
+            "--benchmark",
+            str(benchmark),
+            "--static",
+            str(output),
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        viewer.main()
+    assert exc.value.code == 0
+    assert '"benchmark": {"marker": "from-bom"}' in output.read_text(encoding="utf-8")

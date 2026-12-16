@@ -108,7 +108,7 @@ def load_run_results(benchmark_dir: Path) -> dict:
         metadata_path = eval_dir / "eval_metadata.json"
         if metadata_path.exists():
             try:
-                with open(metadata_path, encoding="utf-8") as mf:
+                with open(metadata_path, encoding="utf-8-sig") as mf:
                     eval_id = json.load(mf).get("eval_id", eval_idx)
             except (json.JSONDecodeError, OSError):
                 eval_id = eval_idx
@@ -143,7 +143,7 @@ def load_run_results(benchmark_dir: Path) -> dict:
                     continue
 
                 try:
-                    with open(grading_file, encoding="utf-8") as f:
+                    with open(grading_file, encoding="utf-8-sig") as f:
                         grading = json.load(f)
                 except json.JSONDecodeError as e:
                     print(f"Warning: Invalid JSON in {grading_file}: {e}", file=sys.stderr)
@@ -173,7 +173,7 @@ def load_run_results(benchmark_dir: Path) -> dict:
                 timing_file = run_dir / "timing.json"
                 try:
                     if timing_file.exists():
-                        with open(timing_file, encoding="utf-8") as tf:
+                        with open(timing_file, encoding="utf-8-sig") as tf:
                             timing_data = json.load(tf)
                         if not isinstance(timing_data, dict):
                             print(f"Warning: ignoring non-object timing data in {timing_file}", file=sys.stderr)
