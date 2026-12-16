@@ -5624,6 +5624,16 @@ def test_strip_internal_context_keys_scrubs_audit_attribution_and_recorders():
         assert not server_owned.keys() & config[section].keys()
 
 
+@pytest.mark.parametrize("section", ["context", "configurable"])
+def test_start_run_strips_client_legacy_approval_rejection(section):
+    request = _make_request_with_auth_source("session")
+    marker = "_legacy_approval_rejection"
+    config = _assemble_authz_run_config({section: {marker: True}}, request, body_context={marker: True})
+
+    assert marker not in config["context"]
+    assert marker not in config["configurable"]
+
+
 def test_start_run_sequence_drops_context_only_keys_for_session_caller():
     """Replay the real ``start_run`` assembly order for a session-authenticated caller
     that pushes the keys through *both* smuggling surfaces at once."""
