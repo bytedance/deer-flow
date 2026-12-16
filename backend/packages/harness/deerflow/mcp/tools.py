@@ -998,7 +998,7 @@ def _make_background_submit_tool(
     connection_scope: str,
     agent_auth: bool = False,
 ) -> BaseTool:
-    background_contract = f"Submitted as durable background task {task_name!r}; returns a DeerFlow task ID immediately and status polling is handled automatically."
+    background_contract = f"Submitted as durable background task {task_name!r}; returns a XiaoE task ID immediately and status polling is handled automatically."
 
     async def submit_in_background(
         deerflow_runtime: Runtime | None = None,

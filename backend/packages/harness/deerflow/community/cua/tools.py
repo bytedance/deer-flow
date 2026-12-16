@@ -639,7 +639,7 @@ def build_computer_tools(
                         "installed": True,
                         "version": installed.version,
                         "permissions": dict(status.permissions),
-                        "next": "Grant Accessibility and Screen Recording to the DeerFlow host process if they are false, then call computer_session_start.",
+                        "next": "Grant Accessibility and Screen Recording to the XiaoE host process if they are false, then call computer_session_start.",
                     }
                 )
             except ComputerError as err:
