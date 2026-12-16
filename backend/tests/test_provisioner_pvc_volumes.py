@@ -637,6 +637,92 @@ class TestBuildVolumeMounts:
         assert exc_info.value.status_code == 400
 
 
+# ── Skills PVC subPath template validation ─────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "",
+        "skills",
+        "{user_id}",
+        "{user_id:}",
+        "deer-flow/users/{user_id}/threads/{thread_id}/skills",
+        "users/{user_id}/skills/{user_id}",
+    ],
+)
+def test_skills_subpath_template_accepts_supported_templates(provisioner_module, template):
+    """Supported placeholders and literals keep working unchanged."""
+    assert provisioner_module._validate_skills_pvc_subpath_template(template) == template
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "deer-flow/users/{tenant_id}/skills",
+        "deer-flow/users/{}/skills",
+        "deer-flow/users/{0}/skills",
+        "deer-flow/users/{user_id!r}/skills",
+        "deer-flow/users/{user_id!s}/skills",
+        "deer-flow/users/{user_id:>10}/skills",
+        "deer-flow/users/{user_id.__class__}/skills",
+        "deer-flow/users/{user_id[0]}/skills",
+        "deer-flow/users/{user_id.foo}/skills",
+        "deer-flow/users/{{user_id}}/skills",
+        "deer-flow/users/{user_id/skills",
+        "deer-flow/users/user_id}/skills",
+        "/deer-flow/users/{user_id}/skills",
+        "../users/{user_id}/skills",
+        "deer-flow/users/{user_id}/../../skills",
+    ],
+)
+def test_skills_subpath_template_rejects_invalid_templates(provisioner_module, template):
+    """Unsupported syntax and unsafe rendered paths fail with the variable name."""
+    with pytest.raises(RuntimeError, match="SKILLS_PVC_SUBPATH_TEMPLATE"):
+        provisioner_module._validate_skills_pvc_subpath_template(template)
+
+
+@pytest.mark.parametrize(
+    "template,error_fragment",
+    [
+        ("deer-flow/users/{tenant_id}/skills", "field 'tenant_id' is not supported"),
+        ("deer-flow/users/{user_id!r}/skills", "must not use a conversion or format spec"),
+        ("deer-flow/users/{{user_id}}/skills", "must not contain literal braces"),
+        ("/deer-flow/users/{user_id}/skills", "must be relative"),
+        ("../users/{user_id}/skills", "must not contain a '..' path segment"),
+    ],
+)
+def test_skills_subpath_template_errors_name_the_problem(provisioner_module, template, error_fragment):
+    """Each rejection path keeps its own diagnostic instead of a generic failure."""
+    with pytest.raises(RuntimeError, match=error_fragment):
+        provisioner_module._validate_skills_pvc_subpath_template(template)
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{tenant_id}",
+        "{}",
+        "{user_id",
+        "/deer-flow/{user_id}",
+        "../{user_id}",
+    ],
+)
+def test_invalid_skills_subpath_template_fails_at_startup(monkeypatch, request, template):
+    """A bad template stops the provisioner at import time, not on the first create."""
+    monkeypatch.setenv("SKILLS_PVC_SUBPATH_TEMPLATE", template)
+    with pytest.raises(RuntimeError, match="SKILLS_PVC_SUBPATH_TEMPLATE"):
+        request.getfixturevalue("provisioner_module")
+
+
+def test_skills_subpath_template_is_validated_without_pvc_name(monkeypatch, request):
+    """Validation runs even when SKILLS_PVC_NAME is empty, so stale config fails fast."""
+    monkeypatch.setenv("SKILLS_PVC_NAME", "")
+    monkeypatch.setenv("SKILLS_PVC_SUBPATH_TEMPLATE", "{tenant_id}")
+    with pytest.raises(RuntimeError, match="SKILLS_PVC_SUBPATH_TEMPLATE"):
+        request.getfixturevalue("provisioner_module")
+
+
 # ── _build_pod integration ─────────────────────────────────────────────
 
 

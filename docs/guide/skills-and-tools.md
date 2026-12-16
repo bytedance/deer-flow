@@ -502,6 +502,15 @@ image rebuild requirements.
 
 If a trusted operator manages the configured skills directory through an external mount such as MinIO, NFS, or CSI, an administrator can call `POST /api/skills/reload` after changing files. This invalidates skill prompt caches in the handling Gateway process, waits up to the bounded refresh timeout, and then advances a durable reset marker (`.extensions_config.json.skills-cache-reset.json`) in the writable config directory. Every Gateway worker or Pod mounting that directory notices the marker within about a second of its next prompt build and rescans the latest files, so one call reaches every replica sharing the volume; the response reports `scope: shared_config`, or `scope: process` when no extensions config path is available. Running tasks are unchanged. Skill installs, edits, deletions, rollbacks and enable/disable toggles made through the API publish the same marker, so a change made on one replica takes effect on the others without a restart. A loader-level filesystem failure returns a generic server error and preserves the last successfully loaded process cache rather than publishing an empty catalog. Replicas with independent filesystems are not covered. Direct mount writes bypass the validation, SkillScan, and history applied by DeerFlow's install/edit APIs, so only operator-controlled systems should have write access.
 
+After a successful `DeerFlowClient.install_skill()`, the embedded client rebuilds
+its agent on the next turn and publishes a reset for the installing user when
+an extensions config is available. Other processes sharing the config and skill
+files pick up the reset on a subsequent catalog lookup. Existing graphs in
+other clients keep their current tools until rebuilt. If local cache invalidation
+or publication fails, the client logs a warning and returns the successful
+install result. If local invalidation fails but publication succeeds, the
+installing process retries invalidation when it next observes the reset.
+
 Agent assembly already in progress may use the catalog snapshot its scan read.
 After a Gateway applies a user-scoped cache reset, either locally or after
 polling the shared marker, subsequent assemblies for that user use a fresh scan
@@ -577,6 +586,13 @@ empty envelope; provider failures remain errors. Omitted or empty lists preserve
 existing behavior. Model arguments and DDG image search are unchanged. See
 [DuckDuckGo source filters](../../backend/docs/CONFIGURATION.md#duckduckgo-source-filters)
 for validation and the source-selection security boundary.
+
+For You.com `web_search`, set `include_domains` and `exclude_domains` in
+`config.yaml` to filter both web and news results locally. For example, include
+`example.com` and exclude `ads.example.com` to keep other subdomains. This works
+with or without an API key. See
+[You.com source filters](../../backend/docs/CONFIGURATION.md#youcom-source-filters)
+for limits and empty results.
 
 Serper web and image search can use another Serper-compatible provider through
 `SERPER_BASE_URL` and that provider's `SERPER_API_KEY`. Each tool can instead set

@@ -121,6 +121,31 @@ async def test_failed_prerequisite_blocks_descendants_but_keeps_independent_work
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["final", "provider", "paused-expiry"])
+async def test_manual_retry_before_next_poll_keeps_descendants_failed(repo, failure):
+    await create(repo, [{"key": "a", "prompt": "Read A"}, {"key": "b", "prompt": "Use A", "depends_on": ["a"]}, {"key": "c", "prompt": "Use B", "depends_on": ["b"]}])
+    now = datetime.now(UTC)
+    item = (await claim(repo, now=now))[0]
+    if failure == "paused-expiry":
+        await repo.pause_batch("batch", user_id="owner")
+        assert await claim(repo, now=now + timedelta(seconds=121)) == []
+    elif failure == "provider":
+        assert await repo.requeue_item_after_provider_outage(item["id"], lease_owner="worker", error="Unavailable", now=now, refund_attempt=False)
+    else:
+        assert await finish(repo, item, succeeded=False)
+
+    assert await repo.retry_item("batch", item["id"], user_id="owner")
+    if failure == "paused-expiry":
+        await repo.resume_batch("batch", user_id="owner")
+    retry = (await claim(repo))[0]
+    assert retry["item_key"] == "a"
+    assert await finish(repo, retry)
+    assert await claim(repo) == []
+    rows = await repo.list_items("batch", user_id="owner")
+    assert [(row["item_key"], row["status"], row["attempt"]) for row in rows] == [("a", "succeeded", 1), ("b", "failed", 0), ("c", "failed", 0)]
+
+
+@pytest.mark.asyncio
 async def test_items_and_dependencies_inserted_across_chunks_keep_order_and_edges(repo, monkeypatch):
     # Large batches are inserted in chunks so the event loop is not held for
     # the whole batch; a chunk boundary must not lose, reorder or detach rows.
