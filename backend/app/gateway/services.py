@@ -3217,7 +3217,7 @@ async def start_run_reporting_reuse(
             if metadata_record is None:
                 if not record.abort_event.is_set():
                     logger.warning(
-                        "Thread metadata for %s is unavailable; MCP access will fail closed",
+                        "Thread metadata for %s is unavailable; using an empty thread selection for Skills and MCP servers",
                         sanitize_log_param(thread_id),
                     )
             else:

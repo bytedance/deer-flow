@@ -40,6 +40,20 @@ class ThreadCapabilityScope(BaseModel):
                     values[field] = []
         return cls.model_validate(values)
 
+    @classmethod
+    def from_checkpoint_value(cls, value: object) -> "ThreadCapabilityScope":
+        if isinstance(value, str):
+            try:
+                scope = cls.model_validate_json(value)
+            except ValidationError:
+                pass
+            else:
+                # Unlike a patch, a checkpoint records both selections.
+                if scope.model_fields_set == _SCOPE_METADATA_KEYS.keys():
+                    return scope
+        # An unreadable snapshot cannot authorize capabilities added after the pause.
+        return cls(skills=[], mcp_servers=[])
+
     def metadata_patch(self) -> dict[str, Any]:
         return {_SCOPE_METADATA_KEYS[field]: value for field, value in self.model_dump(exclude_unset=True).items()}
 

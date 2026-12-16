@@ -313,7 +313,12 @@ def test_approval_pause_then_approve_executes(isolated_app):
         assert duplicate.json()["detail"]["code"] == "no_pending_approval"
 
 
-def test_thread_capability_scope_isolates_discovery_dispatch_and_resumed_turn(isolated_app, isolated_deer_flow_home, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize(
+    "corrupt_scope",
+    [False, "{", '{"skills":["report-style"],"mcp_servers":null,"new_field":true}', '{"skills":["report-style"]}', None],
+    ids=["valid", "malformed-json", "newer-schema", "partial-snapshot", "null-snapshot"],
+)
+def test_thread_capability_scope_isolates_discovery_dispatch_and_resumed_turn(isolated_app, isolated_deer_flow_home, monkeypatch, corrupt_scope):  # noqa: F811
     from langchain_core.tools import tool
 
     from deerflow.capabilities.runtime import installation_id
@@ -432,12 +437,35 @@ def test_thread_capability_scope_isolates_discovery_dispatch_and_resumed_turn(is
         assert started.status_code == 200, started.text
         assert _wait_run_status(client, selected, started.json()["run_id"], "waiting_for_input")["status"] == "waiting_for_input"
         assert any("report-style" in prompt and "other-style" not in prompt for prompt in observed_prompts)
-        changed = client.patch(f"/api/threads/{selected}", json={"capability_scope": {"mcp_servers": [], "skills": []}}, headers=headers)
+        empty_scope = {"mcp_servers": [], "skills": []}
+        current_scope = empty_scope if corrupt_scope is False else {"mcp_servers": None, "skills": None}
+        changed = client.patch(f"/api/threads/{selected}", json={"capability_scope": current_scope}, headers=headers)
         assert changed.status_code == 200, changed.text
-        approved = _resume(client, csrf, selected, "approve", tool_call_id="call_report_result")
-        assert approved.status_code == 200, approved.text
-        assert _wait_run_terminal(client, selected, approved.json()["run_id"])["status"] == "success"
-        assert calls == ["report"]
+
+        checkpointer = isolated_app.state.checkpointer
+        original_get = checkpointer.aget_tuple
+
+        async def get_with_corrupt_scope(config):
+            checkpoint = await original_get(config)
+            if checkpoint is not None and CHECKPOINT_SCOPE_METADATA_KEY in checkpoint.metadata:
+                checkpoint = checkpoint._replace(metadata={**checkpoint.metadata, CHECKPOINT_SCOPE_METADATA_KEY: corrupt_scope})
+            return checkpoint
+
+        observed_prompts.clear()
+        with monkeypatch.context() as resume_patch:
+            if corrupt_scope is not False:
+                resume_patch.setattr(checkpointer, "aget_tuple", get_with_corrupt_scope)
+            approved = _resume(client, csrf, selected, "approve", tool_call_id="call_report_result")
+            assert approved.status_code == 200, approved.text
+            assert _wait_run_terminal(client, selected, approved.json()["run_id"])["status"] == "success"
+
+        expected_calls = ["report"] if corrupt_scope is False else []
+        assert calls == expected_calls
+        if corrupt_scope is not False:
+            assert observed_prompts
+            assert all("report-style" not in prompt and "other-style" not in prompt for prompt in observed_prompts)
+            changed = client.patch(f"/api/threads/{selected}", json={"capability_scope": empty_scope}, headers=headers)
+            assert changed.status_code == 200, changed.text
 
         confirmed = client.get(f"/api/threads/{selected}").json()
         assert confirmed["capability_scope"] == {"skills": [], "mcp_servers": []}
@@ -445,7 +473,7 @@ def test_thread_capability_scope_isolates_discovery_dispatch_and_resumed_turn(is
         next_turn = _run(client, csrf, selected, _run_body(input={"messages": [{"role": "user", "content": "test the changed selection"}]}))
         assert next_turn.status_code == 200, next_turn.text
         assert _wait_run_terminal(client, selected, next_turn.json()["run_id"])["status"] == "success"
-        assert calls == ["report"]
+        assert calls == expected_calls
         assert observed_prompts
         assert all("report-style" not in prompt and "report_result" not in prompt for prompt in observed_prompts)
 

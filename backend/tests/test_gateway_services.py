@@ -2879,11 +2879,12 @@ async def test_pending_cancel_bypasses_thread_metadata_and_logs_failure(_stub_ap
         await asyncio.sleep(0)
 
     assert "thread metadata store failed after cancellation" in caplog.text
-    assert "MCP access will fail closed" not in caplog.text
+    assert "using an empty thread selection for Skills and MCP servers" not in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_thread_metadata_timeout_logs_and_run_still_starts(_stub_app_config, caplog, monkeypatch):
+@pytest.mark.parametrize("metadata_times_out", [True, False], ids=["timeout", "store-error"])
+async def test_unavailable_thread_metadata_logs_and_narrows_scope(_stub_app_config, caplog, monkeypatch, metadata_times_out):
     from unittest.mock import AsyncMock, patch
 
     import app.gateway.services as services
@@ -2898,9 +2899,12 @@ async def test_thread_metadata_timeout_logs_and_run_still_starts(_stub_app_confi
 
     async def get_thread(_thread_id):
         metadata_started.set()
+        if not metadata_times_out:
+            raise RuntimeError("thread metadata store unavailable")
         await asyncio.Event().wait()
 
-    async def fake_run_agent(_bridge, run_manager, record, **_kwargs):
+    async def fake_run_agent(_bridge, run_manager, record, *, thread_capability_scope, **_kwargs):
+        assert thread_capability_scope.model_dump() == {"skills": [], "mcp_servers": []}
         run_agent_called.set()
         start_outcome = await run_manager.try_start(record.run_id)
         assert start_outcome is RunStartOutcome.started
@@ -2930,8 +2934,9 @@ async def test_thread_metadata_timeout_logs_and_run_still_starts(_stub_app_confi
     assert run_agent_called.is_set()
     assert record.status == RunStatus.running
     assert (await run_manager.get(record.run_id)).status == RunStatus.running
-    assert "Timed out ensuring thread_meta for thread-timeout-meta" in caplog.text
-    assert "Thread metadata for thread-timeout-meta is unavailable; MCP access will fail closed" in caplog.text
+    expected_reason = "Timed out ensuring thread_meta" if metadata_times_out else "Failed to ensure thread_meta"
+    assert f"{expected_reason} for thread-timeout-meta" in caplog.text
+    assert "Thread metadata for thread-timeout-meta is unavailable; using an empty thread selection for Skills and MCP servers" in caplog.text
 
 
 def test_context_merges_into_configurable():

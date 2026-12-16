@@ -1578,10 +1578,8 @@ async def run_agent(
             scope = thread_capability_scope
             if checkpointer is not None and _is_resume_command_input(graph_input):
                 paused = await checkpointer.aget_tuple(selected_checkpoint_config)
-                if paused is not None:
-                    persisted_scope = paused.metadata.get(CHECKPOINT_SCOPE_METADATA_KEY)
-                    if persisted_scope is not None:
-                        scope = ThreadCapabilityScope.model_validate_json(persisted_scope)
+                if paused is not None and CHECKPOINT_SCOPE_METADATA_KEY in paused.metadata:
+                    scope = ThreadCapabilityScope.from_checkpoint_value(paused.metadata[CHECKPOINT_SCOPE_METADATA_KEY])
             runtime_ctx[THREAD_SCOPE_CONTEXT_KEY] = scope
             # LangGraph only carries scalar config metadata into checkpoints.
             checkpoint_metadata[CHECKPOINT_SCOPE_METADATA_KEY] = scope.model_dump_json()
@@ -3821,9 +3819,9 @@ async def _linearize_delta_checkpoint_resume(
 def _checkpoint_execution_metadata(metadata: Mapping[str, Any] | None) -> dict[str, str]:
     """Keep the server-owned execution metadata when rewriting a checkpoint."""
     preserved = checkpoint_agent_binding_metadata(metadata)
-    scope = (metadata or {}).get(CHECKPOINT_SCOPE_METADATA_KEY)
-    if isinstance(scope, str):
-        preserved[CHECKPOINT_SCOPE_METADATA_KEY] = scope
+    if metadata is not None and CHECKPOINT_SCOPE_METADATA_KEY in metadata:
+        scope = ThreadCapabilityScope.from_checkpoint_value(metadata[CHECKPOINT_SCOPE_METADATA_KEY])
+        preserved[CHECKPOINT_SCOPE_METADATA_KEY] = scope.model_dump_json()
     return preserved
 
 

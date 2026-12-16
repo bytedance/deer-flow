@@ -1670,8 +1670,10 @@ currently enabled catalog, and the user's permissions. Built-in tools follow
 the Agent's normal authorization. Changes apply to new turns. An approval
 resume uses the paused turn's saved selection and current authorization. If an
 older checkpoint has no saved selection, the resume uses the thread's current
-settings. Branches copy the current selection and can then edit it independently. Delegated
-subagents and batches use the effective parent selection for scoped categories.
+settings. If a saved selection is unreadable or incompatible, the resume
+uses an empty selection for both Skills and MCP servers. Branches copy the
+current selection and can then edit it independently. Delegated subagents and
+batches use the effective parent selection for scoped categories.
 
 ### Thread Origin, Activity and Unread State
 
