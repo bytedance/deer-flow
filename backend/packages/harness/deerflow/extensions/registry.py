@@ -9,18 +9,20 @@ from __future__ import annotations
 
 import inspect
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, cast
 
 from deerflow_extension_api import (
     AgentAssemblyObserver,
+    CapabilityLookup,
     ContextCompactionObserver,
     ExtensionData,
     ExtensionService,
     MiddlewareContributor,
     RunEventStoreFactory,
+    RunEventStoreRegistry,
     SystemModelCallObserver,
     TaskLifecycleContributor,
 )
@@ -72,7 +74,7 @@ class LoadedExtensions:
     needs_task_store: bool = False
 
 
-class ExtensionRegistry(ExtensionRegistryContract):
+class ExtensionRegistry(ExtensionRegistryContract, CapabilityLookup):
     """Mutable, registration-phase only.
 
     Subclasses the public contract Protocol so the host implementation is
@@ -95,6 +97,11 @@ class ExtensionRegistry(ExtensionRegistryContract):
         self._run_event_stores: list[_Entry] = []
         self._current_source: str | None = None
         self._model_access: ModelInvocationScope | None = None
+
+    def capability[T](self, capability_type: type[T]) -> T | None:
+        """Offer only explicitly supported registration interfaces."""
+        factory = _CAPABILITY_FACTORIES.get(capability_type)
+        return cast(T, factory(self)) if factory is not None else None
 
     @contextmanager
     def attributed_to(self, source: str, *, model_access: ModelInvocationScope | None = None) -> Iterator[None]:
@@ -299,6 +306,21 @@ class ExtensionRegistry(ExtensionRegistryContract):
             has_agent_assembly_observers=bool(self._agent_assembly_observers),
             needs_task_store=bool(self._middlewares or self._task_lifecycle or self._system_model_observers or self._context_compaction_observers),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _RunEventStores:
+    """Use the active install's attribution and rollback bucket on every call."""
+
+    _registry: ExtensionRegistry
+
+    def run_event_store(self, name: str, factory: RunEventStoreFactory) -> bool:
+        return self._registry.run_event_store(name, factory)
+
+
+_CAPABILITY_FACTORIES: dict[type, Callable[[ExtensionRegistry], object]] = {
+    RunEventStoreRegistry: _RunEventStores,
+}
 
 
 #: Shared empty instance for hosts that load no extensions.
