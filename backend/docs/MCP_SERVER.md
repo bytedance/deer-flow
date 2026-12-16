@@ -114,7 +114,8 @@ client retries only missing servers in that selection. Other readers can
 use the published tools during the retry. If the retry fails or the config
 file disappears, the cache keeps the last known good tools unless a policy
 change, cache reset or retired session binding invalidates them. If the file
-disappears, a new reset marker at the original location still takes effect.
+disappears, a readable new reset marker beside the last applied configuration
+still retires sessions, even before the tool catalog is published or rebuilt.
 Losing access to both files does not signal a reset. If tool assembly cannot
 load the configuration, it still checks for resets but exposes no MCP tools
 on that turn. The next turn retries the load. Without a published catalog,

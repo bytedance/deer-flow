@@ -1871,15 +1871,21 @@ async def test_unverifiable_signature_is_never_adopted(reconciler, monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_config_deleted_after_load_keeps_last_known_good_tools(reconciler, monkeypatch, tmp_path):
+@pytest.mark.parametrize("unreadable_marker", [False, True])
+async def test_config_deleted_after_load_keeps_last_known_good_tools(reconciler, monkeypatch, tmp_path, unreadable_marker):
     """The fail-soft contract for a deleted config survives reconciliation."""
     cfg = tmp_path / "extensions_config.json"
     pool = MCPSessionPool()
     session_pool_module._pool = pool
     log = _session_log()
+    if unreadable_marker:
+        marker = _write_remote_marker(cfg, "original")
     published = await _initialize(monkeypatch, cfg, {"A": _stdio("cmd-A1")}, log)
 
     cfg.unlink()
+    if unreadable_marker:
+        mtime, size, _ = get_config_signature(marker)
+        monkeypatch.setattr(cache_module, "_get_config_signature", lambda path: (mtime, size, None) if path == marker else get_config_signature(path))
     monkeypatch.setattr(
         ExtensionsConfig,
         "resolve_config_path",
@@ -2109,6 +2115,54 @@ async def test_shared_reset_during_discovery_fences_the_selective_commit(reconci
     _install_discovery(monkeypatch)
     assert [tool.name for tool in await asyncio.wait_for(cache_module.initialize_mcp_tools(), 5)] == ["A"]
     assert cache_module._cache_reset_marker_signature == get_config_signature(marker_path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transition", ["read", "commit", "first_commit", "failed_discovery", "unbuildable"])
+async def test_missing_config_reset_retires_unpublished_bindings(reconciler, monkeypatch, tmp_path, transition):
+    """An applied binding can outlive its catalog or precede the first publication."""
+    previous = tmp_path / "previous.json"
+    cfg = tmp_path / "extensions_config.json"
+    pool = MCPSessionPool()
+    session_pool_module._pool = pool
+    if transition in {"read", "commit"}:
+        await _initialize(monkeypatch, previous, {"A": _stdio("old"), "B": _stdio("keep")}, _session_log())
+        retained = _binding(pool, "B")
+
+    _write_config(cfg, {"A": _stdio("new"), "B": _stdio("keep")})
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    if transition == "read":
+        assert cache_module.refresh_mcp_cache_if_active()
+    elif transition in {"failed_discovery", "unbuildable"}:
+        if transition == "unbuildable":
+            monkeypatch.setattr(cache_module, "_derived_applied_revision", lambda config: None)
+        _install_discovery(monkeypatch, fail_after_bindings=True)
+        with pytest.raises(RuntimeError, match="discovery failed after binding install"):
+            await cache_module.initialize_mcp_tools()
+    else:
+        committed = ExtensionsConfig.from_file(str(cfg))
+        cache_module.finish_mcp_reconciliation(cache_module.prepare_mcp_reconciliation(committed, config_path=cfg))
+
+    assert not cache_module._cache_initialized
+    assert _binding(pool, "B") is not None
+    if transition in {"read", "commit"}:
+        assert _binding(pool, "B") is retained
+
+    # Lose the file between the signature probe and the stable read.
+    def disappear(path):
+        signature = get_config_signature(path)
+        if path == cfg and signature is not None:
+            cfg.unlink()
+        return signature
+
+    monkeypatch.setattr(cache_module, "_get_config_signature", disappear)
+    _write_remote_marker(previous, "unrelated")
+    assert not cache_module.refresh_mcp_cache_if_active(recheck_effective=True)
+    assert not cfg.exists()
+    assert not pool._retired
+    _write_remote_marker(cfg, "reset")
+    assert cache_module.refresh_mcp_cache_if_active()
+    assert pool._retired
 
 
 @pytest.mark.asyncio
