@@ -1491,8 +1491,9 @@ def test_missing_config_uses_original_reset_marker(tmp_path, monkeypatch, reconc
         assert cache_module.get_cached_mcp_tools() is initial
 
 
-@pytest.mark.parametrize("reset_at", ["old", "current"])
-def test_equivalent_config_retarget_tracks_the_current_marker(tmp_path, monkeypatch, reconciler, agent_mcp_transport, discovery_session, reset_at):
+@pytest.mark.parametrize("switch", ["before", "refresh", "publication"])
+@pytest.mark.parametrize("reset_loaded", [False, True])
+def test_equivalent_config_retarget_tracks_the_current_marker(tmp_path, monkeypatch, reconciler, agent_mcp_transport, discovery_session, switch, reset_loaded):
     import shutil
 
     first, second, alias = (tmp_path / name for name in ("first.json", "second.json", "alias.json"))
@@ -1501,17 +1502,39 @@ def test_equivalent_config_retarget_tracks_the_current_marker(tmp_path, monkeypa
     initial, _ = _partial_catalog_with_missing_server(first, agent_mcp_transport)
     shutil.copy2(first, second)
     assert get_config_signature(first) == get_config_signature(second)
-    alias.unlink()
-    symlink_or_skip(alias, second)
-    assert cache_module.get_cached_mcp_tools() is initial
+    replacement = tmp_path / "replacement.json"
+    symlink_or_skip(replacement, second)
+    read_revision = cache_module._read_stable_mcp_revision
+    sources = []
+
+    def switch_and_read(path, signature):
+        if replacement.exists():
+            replacement.replace(alias)
+        sources.append(path.resolve())
+        return read_revision(path, signature)
+
+    monkeypatch.setattr(cache_module, "_read_stable_mcp_revision", switch_and_read)
+    if switch == "before":
+        replacement.replace(alias)
+        assert cache_module.get_cached_mcp_tools() is initial
+    elif switch == "refresh":
+        assert not cache_module.refresh_mcp_cache_if_active(recheck_effective=True)
+    else:
+        initial = cache_module.get_cached_mcp_tools(selected_servers={"work", "other"})
+        assert initial
+    assert len(sources) == 1
+    if switch == "before":
+        assert sources[0] == second
 
     alias.unlink()
-    _write_remote_marker(first if reset_at == "old" else second, "new")
+    # Only the file actually read can authorize a reset of these bindings.
+    other = second if sources[0] == first else first
+    _write_remote_marker(sources[0] if reset_loaded else other, "new")
     tools = cache_module.get_cached_mcp_tools()
-    if reset_at == "old":
-        assert tools is initial
-    else:
+    if reset_loaded:
         assert not tools
+    else:
+        assert tools is initial
 
 
 @pytest.mark.parametrize("change", ["none", "policy", "malformed", "reset", "reset_and_delete", "binding"])

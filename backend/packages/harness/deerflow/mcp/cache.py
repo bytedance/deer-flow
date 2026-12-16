@@ -193,14 +193,6 @@ def _cache_reset_marker_path(config_path: Path) -> Path:
     return MCP_CACHE_RESET_MARKER.path_for(config_path)
 
 
-def _marker_location(config_path: Path | None) -> Path | None:
-    """Pin the config directory across host chdir and lost parent links."""
-    if config_path is None:
-        return None
-    marker = _cache_reset_marker_path(config_path)
-    return marker.parent.resolve() / marker.name
-
-
 def _resolve_config_path() -> Path | None:
     """Resolve the extensions config file path, or ``None`` when unconfigured.
 
@@ -242,6 +234,9 @@ def _current_config_state() -> tuple[Path | None, _ConfigSignature | None]:
     config_path = _resolve_config_path()
     if config_path is None:
         return None, None
+    # Keep the signature, stable read and reset marker on the same source.
+    # An alias can switch between files with identical bytes and timestamps.
+    config_path = config_path.resolve()
     return config_path, _get_config_signature(config_path)
 
 
@@ -628,10 +623,8 @@ def _plan_mcp_reconciliation_locked(*, recheck_effective: bool = False) -> _McpR
     if current_signature is None or current_path is None:
         return _missing_config_plan_locked()
 
-    # The same alias and signature can now refer to a different directory.
-    # Check and remember one marker location for the verified revision.
-    marker_path = _marker_location(current_path)
-    if marker_path is None or _get_config_signature(marker_path) != _cache_reset_marker_signature:
+    marker_path = _cache_reset_marker_path(current_path)
+    if _get_config_signature(marker_path) != _cache_reset_marker_signature:
         return _failed_config_check_locked(current_path)
 
     # A host can change resolved $VAR values without changing the file.
@@ -798,7 +791,8 @@ def _plan_committed_mcp_reconciliation_locked(
     from deerflow.mcp.session_pool import get_session_pool
 
     pool = get_session_pool()
-    marker_path = _marker_location(path)
+    path = path.resolve()
+    marker_path = _cache_reset_marker_path(path)
     has_local_state = _cache_initialized or _applied_mcp_revision is not None or _initializing_generation is not None or bool(_server_tool_cache) or bool(pool.retained_server_names(domain="deployment"))
     if not has_local_state:
         # No visible local state, but a durable-task caller can bind between this
@@ -1190,7 +1184,7 @@ async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None, 
             raise RuntimeError("MCP discovery produced no results for any enabled server")
         loaded_tools = _flatten_server_tool_groups(enabled_names, candidate_groups)
         post_path, post_sig = _current_config_state()
-        post_marker_path = _marker_location(post_path)
+        post_marker_path = _cache_reset_marker_path(post_path) if post_path is not None else None
         post_reset_signature = _get_config_signature(post_marker_path) if post_marker_path is not None else None
         if post_path is not None and post_sig is not None:
             post_loaded = _read_stable_mcp_revision(post_path, post_sig)
