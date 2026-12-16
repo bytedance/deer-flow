@@ -587,6 +587,7 @@ async def test_worker_wakes_the_same_waiting_goal_and_accounts_once(batch_host, 
         assert goal["continuation_count"] == 1
         assert goal["last_evaluation"]["blocker"] == "external_wait"
         assert goal["last_evaluation"]["stand_down_reason"] == "blocked:external_wait"
+        assert goal["last_evaluation"]["reason"] == "No durable assistant end-of-turn receipt was available."
     else:
         assert result["values"]["goal_outcome"]["status"] == "achieved"
         assert result["values"]["goal_outcome"]["continuation_count"] == 1
