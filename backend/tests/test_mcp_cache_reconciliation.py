@@ -1626,6 +1626,53 @@ async def test_stale_wrapper_cannot_open_a_session_after_reconciliation(reconcil
     assert log["created"]["cmd-A1"] == created_before
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transition", ["enable", "disable", "rename", "case"])
+async def test_stdio_auth_policy_change_retires_open_sessions(reconciler, monkeypatch, tmp_path, transition):
+    from deerflow.mcp.lifecycle import _stdio_fingerprints
+    from deerflow.mcp.tools import _prepare_server_discovery
+
+    cfg = tmp_path / "extensions_config.json"
+    auth = {"env_var": "SERVICE_TOKEN", "users": {"alice": "same-secret"}}
+    previous = {"A": _stdio("cmd-A", env={"MODE": "read"}), "B": _stdio("cmd-B")}
+    if transition != "enable":
+        previous["A"]["user_auth"] = auth
+    _write_config(cfg, previous)
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    pool = session_pool_module.get_session_pool()
+    log = _session_log()
+    _record_sessions(monkeypatch, log)
+    config = ExtensionsConfig.from_file()
+    prepared = _prepare_server_discovery(config, server_names=None, personal_user_id=None, stdio_user_id="alice", session_pool=pool)
+    old_binding = prepared.bindings["A"]
+    try:
+        old_session = await pool.get_session("A", "alice:thread", prepared.connections["A"], binding=old_binding)
+        other_session = await pool.get_session("B", "alice:thread", prepared.connections["B"], binding=prepared.bindings["B"])
+        cache_module._applied_mcp_revision = cache_module._mcp_revision_from_config(config)
+        cache_module._config_path = cfg
+        cache_module._config_signature = get_config_signature(cfg)
+        candidate = json.loads(json.dumps(previous))
+        if transition == "disable":
+            candidate["A"].pop("user_auth")
+        else:
+            candidate["A"]["user_auth"] = {**auth, "env_var": {"rename": "NEW_TOKEN", "case": "service_token"}.get(transition, "SERVICE_TOKEN")}
+        _write_config(cfg, candidate)
+        assert cache_module.refresh_mcp_cache_if_active() is True
+        assert _binding(pool, "A") is not old_binding
+        assert _entry(pool, "A", "alice:thread") is None
+        assert _entry(pool, "B", "alice:thread")[0] is other_session
+        with pytest.raises(StaleMCPBindingError):
+            await pool.get_session("A", "alice:thread", prepared.connections["A"], binding=old_binding)
+        updated = ExtensionsConfig.from_file()
+        fresh = _prepare_server_discovery(updated, server_names=None, personal_user_id=None, stdio_user_id="alice", session_pool=pool)
+        assert fresh.bindings["A"].fingerprint == _stdio_fingerprints(updated)["A"]
+        assert await pool.get_session("A", "alice:thread", fresh.connections["A"], binding=fresh.bindings["A"]) is not old_session
+        assert log["created"]["cmd-A"] == 2
+        await _wait_until(lambda: log["exited"].get("cmd-A", 0) == 1)
+    finally:
+        await pool.close_all()
+
+
 # ---------------------------------------------------------------------------
 # Failure modes and conservative uncertainty
 # ---------------------------------------------------------------------------

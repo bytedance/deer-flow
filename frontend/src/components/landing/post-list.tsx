@@ -149,7 +149,7 @@ export function PostList({ description, posts, title }: PostListProps) {
               </div>
 
               {post.metadata.description ? (
-                <p className="text-secondary-foreground leading-10">
+                <p className="text-secondary-foreground leading-7">
                   {post.metadata.description}
                 </p>
               ) : null}

@@ -33,8 +33,9 @@ from fastapi import HTTPException
 import deerflow.authz.sandbox_authz as sandbox_authz
 import deerflow.community.browser_automation  # noqa: F401  (imported lazily by browser_stream)
 import deerflow.config as deerflow_config
+from app.gateway import stream_auth
 from app.gateway.authz import Permissions
-from app.gateway.routers import agents, artifacts, browser, channel_connections, console, memory, projects, scheduled_tasks
+from app.gateway.routers import agents, artifacts, browser, channel_connections, computer, console, memory, projects, scheduled_tasks
 from deerflow.config.agents_api_config import load_agents_api_config_from_dict
 from deerflow.config.channel_connections_config import ChannelConnectionsConfig
 from deerflow.config.memory_config import MemoryConfig
@@ -156,10 +157,10 @@ async def test_agent_writes_check_the_model_off_the_loop(route: str, agents_api:
 
 @pytest.fixture
 def browser_access(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(browser, "_browser_thread_owned_by", AsyncMock(return_value=True))
-    monkeypatch.setattr(browser, "_authenticate_ws", AsyncMock(return_value=SimpleNamespace(id="user-1")))
-    monkeypatch.setattr(browser, "_ws_origin_allowed", lambda _websocket: True)
-    monkeypatch.setattr(browser, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE}))
+    monkeypatch.setattr(stream_auth, "thread_owned_by", AsyncMock(return_value=True))
+    monkeypatch.setattr(stream_auth, "_authenticate_ws", AsyncMock(return_value=SimpleNamespace(id="user-1")))
+    monkeypatch.setattr(stream_auth, "_ws_origin_allowed", lambda _websocket: True)
+    monkeypatch.setattr(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE}))
 
 
 def _websocket() -> SimpleNamespace:
@@ -199,6 +200,17 @@ async def test_browser_stream_reads_the_session_config_off_the_loop(browser_acce
     with pytest.raises(_Stop):
         await browser.browser_stream(_websocket(), "thread-1")
 
+    assert reads.on_loop == [False]
+
+
+async def test_computer_stream_reads_the_stream_config_off_the_loop(browser_access, monkeypatch: pytest.MonkeyPatch) -> None:
+    reads = _ConfigRead(None)
+    monkeypatch.setattr(computer, "_computer_stream_config", reads)
+    websocket = _websocket()
+
+    await computer.computer_stream(websocket, "thread-1")
+
+    websocket.close.assert_awaited_once_with(code=4404)
     assert reads.on_loop == [False]
 
 

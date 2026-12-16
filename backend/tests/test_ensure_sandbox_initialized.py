@@ -16,6 +16,7 @@ from langgraph.types import Overwrite
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message, tool_result_for_model
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxNotFoundError
 from deerflow.sandbox.lease import SANDBOX_LEASE_OWNER_CONTEXT_KEY, get_sandbox_lease_manager
+from deerflow.sandbox.recovery import SandboxInstanceRef
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider, reset_sandbox_provider, set_sandbox_provider
 from deerflow.sandbox.search import GrepMatch
@@ -622,4 +623,90 @@ async def test_cancelled_async_tool_drains_worker_before_execution_lease_cleanup
     finally:
         allow_worker.set()
         await asyncio.to_thread(worker_finished.wait, 2)
+        reset_sandbox_provider()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_checkpoint_without_owner_acquires_and_cleans_its_exact_client(asynchronous):
+    class InstanceProvider(_RecordingProvider):
+        supports_instance_recovery = True
+
+        def __init__(self):
+            super().__init__()
+            self.lookups = []
+            self.released_refs = []
+
+        def get(self, sandbox_id):
+            return self.sandbox if sandbox_id == self.sandbox.id else None
+
+        def get_scoped(self, sandbox_id, *, thread_id, user_id):
+            self.lookups.append((sandbox_id, thread_id, user_id))
+            return None  # The checkpoint ID came from another user's sandbox.
+
+        def acquire_instance(self, thread_id=None, *, user_id=None):
+            assert (thread_id, user_id) == ("thread", "user")
+            return SandboxInstanceRef(self.sandbox.id, self.sandbox)
+
+        async def acquire_instance_async(self, thread_id=None, *, user_id=None):
+            return self.acquire_instance(thread_id, user_id=user_id)
+
+        def release_instance(self, ref):
+            self.released_refs.append(ref)
+
+    provider = InstanceProvider()
+    set_sandbox_provider(provider)
+    try:
+        runtime = _make_runtime({"sandbox": {"sandbox_id": "foreign"}})
+        runtime.context.update(thread_id="thread", user_id="user")
+        client = await ensure_sandbox_initialized_async(runtime) if asynchronous else ensure_sandbox_initialized(runtime)
+        owner = runtime.context[SANDBOX_LEASE_OWNER_CONTEXT_KEY]
+        assert client is provider.sandbox
+        assert provider.lookups == [("foreign", "thread", "user")]
+        assert runtime.state["sandbox"] == {"sandbox_id": client.id}
+
+        # Existing context and checkpoint carry a string id but the holder also
+        # retains the old client, including after its provider publishes a successor.
+        provider.sandbox = type(client)(client.id)
+        manager = get_sandbox_lease_manager(provider)
+        await manager.release_async(owner)
+        assert provider.released_refs == [SandboxInstanceRef(client.id, client)]
+        assert client.released_scopes == [owner]
+        assert provider.sandbox.released_scopes == []
+        assert provider.released == []
+    finally:
+        reset_sandbox_provider()
+
+
+@pytest.mark.anyio
+async def test_async_tool_worker_uses_the_client_admitted_for_this_operation():
+    from deerflow.sandbox.tools import _run_sync_tool_after_async_sandbox_init
+
+    class InstanceProvider(_RecordingProvider):
+        supports_instance_recovery = True
+
+        def get_scoped(self, sandbox_id, *, thread_id, user_id):
+            return self.get(sandbox_id)
+
+        def release_instance(self, ref):
+            self.released.append(ref)
+
+    provider = InstanceProvider()
+    set_sandbox_provider(provider)
+    old = provider.sandbox
+    replacement = type(old)(old.id)
+    runtime = _make_runtime({"sandbox": {"sandbox_id": "parent-sandbox"}})
+    runtime.context.update(thread_id="thread", user_id="user")
+
+    def worker(call_runtime):
+        # The provider has published another generation while the asynchronously
+        # admitted operation was still waiting for its worker thread.
+        provider.sandbox = replacement
+        assert ensure_sandbox_initialized(call_runtime) is old
+        return "ok"
+
+    try:
+        assert await _run_sync_tool_after_async_sandbox_init(worker, runtime) == "ok"
+        assert await ensure_sandbox_initialized_async(runtime) is replacement
+    finally:
         reset_sandbox_provider()

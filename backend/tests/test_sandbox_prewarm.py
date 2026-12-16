@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +24,7 @@ from deerflow.sandbox.lease import (
     release_sandbox_execution_lease_async,
     sandbox_prewarm_cleanup_registered,
 )
+from deerflow.sandbox.recovery import SandboxInstanceRef
 from deerflow.sandbox.sandbox_provider import SandboxProvider, reset_sandbox_provider, set_sandbox_provider
 from deerflow.sandbox.tools import ensure_sandbox_initialized_async
 
@@ -89,6 +95,57 @@ def test_non_execution_text_does_not_speculate(text):
     assert not prewarm.should_prewarm_sandbox({"messages": [HumanMessage(content=text)]})
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # A command or traceback line still counts after blank lines and with
+        # leading whitespace other than spaces, such as full-width spaces.
+        ("\n\n  pytest tests", True),
+        ("Output:\r\n\r\n  $ ls -la", True),
+        ('\n\n  File "app.py", line 3, in <module>', True),
+        ("运行结果\n\u3000\u3000pytest tests", True),
+        # Removing a URL keeps the text before its scheme and after a word boundary.
+        ("$ --http://x", True),
+        ("-https://example.com(/var/log", False),
+        ("éhttps://example.com(/var/log", True),
+    ],
+)
+def test_signal_scan_keeps_its_matches(text, expected):
+    assert prewarm.should_prewarm_sandbox({"messages": [HumanMessage(content=text)]}) is expected
+
+
+def test_signal_scan_stays_linear_on_long_runs():
+    # The scan runs on the event loop before every model call, whether or not
+    # prewarm is enabled. A linear scan of these inputs takes well under a
+    # second; restoring any one quadratic pattern takes minutes. The subprocess
+    # deadline sits far from both, so ordinary CI load does not decide the result.
+    blank_run = "\n" * 500_000
+    inputs = {
+        "blank lines": ("Please look\n" + blank_run + "thanks", False),
+        "empty spreadsheet rows": ("\t\t\t\n" * 125_000, False),
+        "CRLF blank lines": ("\r\n" * 250_000 + "x", False),
+        "dotted run": ("a." * 500_000, False),
+        "command after blank lines": (blank_run + "  pytest tests", True),
+        "traceback after blank lines": (blank_run + '  File "x.py", line 3', True),
+    }
+    env = os.environ.copy()
+    harness = Path(__file__).resolve().parents[1] / "packages" / "harness"
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(harness), env.get("PYTHONPATH", ""))))
+    script = """
+import json, sys
+from langchain_core.messages import HumanMessage
+from deerflow.sandbox.prewarm import should_prewarm_sandbox
+found = {name: should_prewarm_sandbox({"messages": [HumanMessage(content=text)]}) for name, (text, _) in json.load(sys.stdin).items()}
+print(json.dumps(found))
+"""
+
+    # A quadratic scan runs into this deadline and raises TimeoutExpired.
+    result = subprocess.run([sys.executable, "-c", script], input=json.dumps(inputs), env=env, capture_output=True, text=True, timeout=30, check=False)
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {name: expected for name, (_, expected) in inputs.items()}
+
+
 @pytest.mark.anyio
 async def test_denied_prewarm_never_acquires(setup, monkeypatch, caplog):
     provider, _ = setup
@@ -139,6 +196,59 @@ async def test_unused_ready_prewarm_is_owned_and_outer_cleanup_releases(setup):
     await release_sandbox_execution_lease_async(rt.context)
     assert provider.released == ["alice/thread"]
     assert get_sandbox_lease_manager(provider).binding_for(owner) is None
+
+
+@pytest.mark.anyio
+async def test_unused_prewarm_cleanup_retries_failed_release(setup, monkeypatch):
+    provider, _ = setup
+    rt = runtime()
+    handle = start(rt)
+    await handle.task
+    manager = get_sandbox_lease_manager(provider)
+    release = manager.release_async
+    attempts = []
+
+    async def fail_once(owner):
+        attempts.append(owner)
+        if len(attempts) == 1:
+            raise OSError("ownership store unavailable")
+        await release(owner)
+
+    monkeypatch.setattr(manager, "release_async", fail_once)
+    with pytest.raises(OSError, match="ownership store"):
+        await handle.close()
+    await release_sandbox_execution_lease_async(rt.context)
+    await release_sandbox_execution_lease_async(rt.context)
+    assert attempts == [handle.owner_id, handle.owner_id]
+    assert provider.released == ["alice/thread"]
+
+
+@pytest.mark.anyio
+async def test_instance_lost_between_prewarm_and_tool_is_reacquired(setup, monkeypatch):
+    provider, _ = setup
+    monkeypatch.setattr(provider, "supports_instance_recovery", True)
+
+    async def acquire_instance(thread_id=None, *, user_id=None):
+        sid = await provider.acquire_async(thread_id, user_id=user_id)
+        return SandboxInstanceRef(sid, provider.clients[sid])
+
+    def release_instance(ref):
+        if provider.get(ref.sandbox_id) is ref.sandbox:
+            provider.release(ref.sandbox_id)
+
+    monkeypatch.setattr(provider, "acquire_instance_async", acquire_instance)
+    monkeypatch.setattr(provider, "release_instance", release_instance)
+    rt = runtime()
+    try:
+        assert await start(rt).task == "alice/thread"
+        lost = provider.clients.pop("alice/thread")
+        current = await ensure_sandbox_initialized_async(rt)
+        assert current is not lost
+        assert current is provider.clients["alice/thread"]
+        assert provider.calls == [("alice", "thread"), ("alice", "thread")]
+    finally:
+        await release_sandbox_execution_lease_async(rt.context)
+    assert provider.released == ["alice/thread"]
 
 
 @pytest.mark.anyio

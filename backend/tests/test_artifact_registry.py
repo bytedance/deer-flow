@@ -7,6 +7,7 @@ from langchain_core.messages import ToolMessage
 from langchain_core.messages.content import create_file_block, create_image_block
 
 from deerflow.agents.thread_state import merge_tool_artifacts
+from deerflow.tools import artifact_registry
 from deerflow.tools.artifact_registry import (
     _detect_refs_in_text,
     extract_artifacts_from_result,
@@ -52,6 +53,11 @@ def test_generate_handle_format():
         "https://files.example/report.pdf?token=abc",
         "https://files.example/report.pdf#page=2",
         "https://files.example/report.pdf?token=part%EF%BC%89#section%EF%BC%8C",
+        "https://gateway.example/api/threads/source-thread/artifacts/mnt/user-data/outputs/report.pdf",
+        "http://files.example/mnt/user-data/outputs/report.pdf",
+        "https://files.example/report.pdf?source=/mnt/user-data/outputs/report.csv",
+        "https://files.example/report.pdf#/mnt/user-data/outputs/report.csv",
+        "https://files.example/report.pdf?source=(/mnt/user-data/outputs/report.csv)",
     ],
 )
 @pytest.mark.parametrize("content_block", [False, True])
@@ -62,6 +68,85 @@ def test_text_file_urls_preserve_complete_query_and_fragment(url, content_block)
     entries = extract_artifacts_from_result(result, thread_id="thread-url")
 
     assert [entry["real_ref"] for entry in entries] == [url]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{url} "{path}"',
+        '"{path}" {url}',
+        "[remote]({url})[local]({path})",
+        "[remote]( {url})[local]({path})",
+        "[remote](\t{url})[local]({path})",
+        "[remote](\n  {url})[local]({path})",
+        "[remote]({url})\n[local]({path})",
+        "[{url}]({path})",
+        "[{url}]( {path})",
+        "![{url}]({path})",
+        "[Download {url}]({path})",
+        "[Download [report] {url}]({path})",
+        "![Preview {url}]({path})",
+        "[{url} or {url}]({path})",
+        "「{url}」「{path}」",
+    ],
+)
+def test_remote_urls_keep_separately_reported_sandbox_paths(text):
+    path = "/mnt/user-data/outputs/report.pdf"
+    url = f"https://files.example{path}?label=(old)"
+    result = ToolMessage(content=text.format(url=url, path=path), tool_call_id="call_mixed")
+
+    entries = extract_artifacts_from_result(result, thread_id="thread-mixed")
+
+    assert [entry["real_ref"] for entry in entries] == [path, url]
+
+
+@pytest.mark.parametrize("url", ["https://[::1]/report.pdf", "https://files.example/report.pdf#section[1]"])
+@pytest.mark.parametrize("prefix", ["", "Download [report] "])
+def test_url_link_labels_preserve_balanced_brackets(url, prefix):
+    path = "/mnt/user-data/outputs/local.csv"
+
+    assert [entry["ref"] for entry in _detect_refs_in_text(f"[{prefix}{url}]({path})")] == [path, url]
+
+
+@pytest.mark.parametrize("prefix", ["", "[report] ", "\\["])
+def test_urls_outside_link_labels_keep_literal_query_brackets(prefix):
+    url = "https://files.example/report.pdf?token=](value)"
+
+    assert [entry["ref"] for entry in _detect_refs_in_text(prefix + url)] == [url]
+
+
+def test_quoted_url_line_checks_do_not_rescan_the_remaining_result(monkeypatch):
+    urls = [f"https://files.example/{index}.pdf" for index in range(128)]
+    text = json.dumps(urls)
+    line_boundary = artifact_registry._REF_LINE_BOUNDARY_PATTERN
+    scanned = 0
+
+    class CountedLineBoundary:
+        def search(self, value, start=0, end=None):
+            nonlocal scanned
+            end = len(value) if end is None else end
+            scanned += end - start
+            return line_boundary.search(value, start, end)
+
+    monkeypatch.setattr(artifact_registry, "_REF_LINE_BOUNDARY_PATTERN", CountedLineBoundary())
+    result = ToolMessage(content=text, tool_call_id="call_many_urls")
+
+    assert [entry["real_ref"] for entry in extract_artifacts_from_result(result, thread_id="many-urls")] == urls
+    assert scanned <= len(text)
+
+
+@pytest.mark.parametrize("origin", ["HTTPS://FILES.EXAMPLE", "ftp://files.example", "git+ssh://files.example", "x://files.example", "//files.example"])
+def test_unsupported_remote_urls_hide_embedded_paths_but_keep_separate_paths(origin):
+    remote = f"{origin}/mnt/user-data/outputs/remote.pdf"
+    local = "/mnt/user-data/outputs/local.csv"
+
+    assert _detect_refs_in_text(remote) == []
+    assert [entry["ref"] for entry in _detect_refs_in_text(f"[remote]( {remote})[local]({local})")] == [local]
+
+
+def test_local_file_uri_keeps_its_sandbox_path():
+    path = "/mnt/user-data/outputs/report.pdf"
+    assert [entry["ref"] for entry in _detect_refs_in_text(f"Report: file://{path}")] == [path]
 
 
 @pytest.mark.parametrize(
@@ -144,6 +229,8 @@ def test_structured_url_keeps_literal_cjk_punctuation():
         "https://files.example/report.pdfx",
         "https://files.example/download?name=report.pdf",
         "https://files.example/download#report.pdf",
+        "https://files.example/download?path=/mnt/user-data/outputs/report.pdf",
+        "https://files.example/download#/mnt/user-data/outputs/report.pdf",
         "https://reports.pdf",
         "https://files.example/report.PDF/download",
         "https://files.example/report.PDFx",

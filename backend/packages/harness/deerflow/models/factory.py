@@ -1,6 +1,7 @@
 import copy
 import logging
 import os
+from urllib.parse import urlsplit
 
 from langchain.chat_models import BaseChatModel
 from langchain_openai import ChatOpenAI
@@ -539,6 +540,81 @@ def _apply_openai_responses_api_default(model_class: type, model_settings_from_c
     )
 
 
+def _matches_official_openai_endpoint(endpoint: object, official_endpoint: str) -> bool:
+    if not isinstance(endpoint, str):
+        return False
+    raw = endpoint.strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlsplit(raw)
+        official = urlsplit(official_endpoint)
+        parsed_port = parsed.port
+        official_port = official.port
+    except ValueError:
+        return False
+    default_ports = {"http": 80, "https": 443}
+    parsed_scheme = parsed.scheme.lower()
+    official_scheme = official.scheme.lower()
+    if parsed_scheme != official_scheme:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if (parsed.hostname or "").lower() != (official.hostname or "").lower():
+        return False
+    if (parsed_port or default_ports.get(parsed_scheme)) != (official_port or default_ports.get(official_scheme)):
+        return False
+    return parsed.path.rstrip("/") == official.path.rstrip("/") and not parsed.query and not parsed.fragment
+
+
+def _is_official_openai_endpoint(model_class: type, model_settings: dict) -> bool:
+    """Whether an OpenAI-family client targets the official OpenAI API endpoint."""
+    if not issubclass(model_class, BaseChatOpenAI):
+        return False
+    if any(getattr(base, "__name__", "") == "AzureChatOpenAI" for base in model_class.__mro__):
+        return False
+    if model_settings.get("azure_endpoint") is not None:
+        return False
+    if any(model_settings.get(key) is not None for key in ("client", "async_client", "root_client", "root_async_client")):
+        return False
+
+    official_endpoint = get_managed_model_provider("openai").endpoint
+    if not official_endpoint:
+        return False
+
+    for key in ("base_url", "openai_api_base", "api_base"):
+        value = model_settings.get(key)
+        if value is not None and value != "":
+            return _matches_official_openai_endpoint(value, official_endpoint)
+
+    env_endpoint = os.getenv("OPENAI_API_BASE") or os.getenv("OPENAI_BASE_URL")
+    if env_endpoint:
+        return _matches_official_openai_endpoint(env_endpoint, official_endpoint)
+    return True
+
+
+def _uses_openai_responses_api(model_settings: dict) -> bool:
+    """Whether ``BaseChatOpenAI`` will route requests through ``/v1/responses``."""
+    explicit = model_settings.get("use_responses_api")
+    if isinstance(explicit, bool):
+        return explicit
+    if model_settings.get("output_version") == "responses/v1" or bool(model_settings.get("use_previous_response_id")):
+        return True
+    responses_only_keys = ("context_management", "include", "previous_response_id", "reasoning", "text", "truncation")
+    if any(model_settings.get(key) is not None for key in responses_only_keys):
+        return True
+    model_kwargs = model_settings.get("model_kwargs")
+    return isinstance(model_kwargs, dict) and any(model_kwargs.get(key) is not None for key in responses_only_keys)
+
+
+def _is_reasoning_effort_none(model_settings: dict) -> bool:
+    effort = model_settings.get("reasoning_effort")
+    if effort is not None:
+        return effort == "none"
+    reasoning = model_settings.get("reasoning")
+    return isinstance(reasoning, dict) and reasoning.get("effort") == "none"
+
+
 def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *, app_config: AppConfig | None = None, attach_tracing: bool = True, model_overrides: dict | None = None, **kwargs) -> BaseChatModel:
     """Create a chat model instance from the config.
 
@@ -730,11 +806,10 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
 
         model_class = Gemini38FlashChatModel
     if (
-        issubclass(model_class, BaseChatOpenAI)
+        _is_official_openai_endpoint(model_class, effective_model_settings)
         and effective_model_settings.get("model") in OPENAI_GPT6_MODELS
-        and effective_model_settings.get("base_url") == get_managed_model_provider("openai").endpoint
-        and effective_model_settings.get("use_responses_api") is True
-        and effective_model_settings.get("reasoning_effort") != "none"
+        and _uses_openai_responses_api(effective_model_settings)
+        and not _is_reasoning_effort_none(effective_model_settings)
     ):
         # Resolve templates, request effort and caller overrides before filtering.
         # The locked SDK only applies these sampling restrictions to GPT-5.

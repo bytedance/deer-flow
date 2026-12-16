@@ -45,6 +45,7 @@ from deerflow.community.vefaas_sandbox import (
     VeFaaSPrecacheTicket,
     VeFaaSSandboxNotFoundError,
     VeFaaSSandboxProvider,
+    VeFaaSSandboxRecord,
     VeFaaSSnapshotNotFoundError,
     VeFaaSSnapshotRecord,
     sign_v4_headers,
@@ -229,6 +230,110 @@ class TestVeFaaSClient:
             with pytest.raises(VeFaaSApiError, match="valid sandbox record"):
                 bad_client.describe_sandbox("fn-1", "sb-1")
 
+    def test_sandbox_record_is_running_handles_ready_and_pending(self) -> None:
+        assert VeFaaSSandboxRecord(id="sb-1", function_id="fn-1", status="Ready", pending=False).is_running is True
+        assert VeFaaSSandboxRecord(id="sb-1", function_id="fn-1", status="ready", pending=False).is_running is True
+        assert VeFaaSSandboxRecord(id="sb-1", function_id="fn-1", status="Running", pending=False).is_running is True
+        assert VeFaaSSandboxRecord(id="sb-1", function_id="fn-1", status="  Ready  ", pending=False).is_running is True
+        assert VeFaaSSandboxRecord(id="sb-1", function_id="fn-1", status="Ready", pending=True).is_running is False
+        assert VeFaaSSandboxRecord(id="sb-1", function_id="fn-1", status="Running", pending=True).is_running is False
+        assert VeFaaSSandboxRecord(id="sb-1", function_id="fn-1", status="Paused", pending=False).is_running is False
+
+    def test_resource_not_found_classification(self) -> None:
+        def make_client(error_message: str) -> VeFaaSClient:
+            def handler(_req: httpx.Request) -> httpx.Response:
+                return httpx.Response(
+                    404,
+                    json={
+                        "ResponseMetadata": {
+                            "RequestId": "req-rnf",
+                            "Error": {"Code": "ResourceNotFound", "Message": error_message},
+                        }
+                    },
+                )
+
+            return VeFaaSClient(
+                endpoint="https://vefaas.ap-southeast-1.byteplusapi.com",
+                region="ap-southeast-1",
+                access_key="ak",
+                secret_key="sk",
+                httpx_client=httpx.Client(transport=httpx.MockTransport(handler)),
+            )
+
+        # All five sandbox resource actions -> VeFaaSSandboxNotFoundError
+        # (both explicit and generic message), pinning describe/kill/pause/resume/timeout absence paths.
+        for action in ("DescribeSandbox", "KillSandbox", "PauseSandbox", "ResumeSandbox", "SetSandboxTimeout"):
+            for message in ("sandbox sb-1 not found", "resource not found"):
+                client = make_client(message)
+                try:
+                    with pytest.raises(VeFaaSSandboxNotFoundError):
+                        client._request(action, {"FunctionId": "fn-1", "SandboxId": "sb-1"})
+                finally:
+                    client.close()
+
+        # Higher-level sandbox helpers treat ResourceNotFound as authoritative absence.
+        sb_client = make_client("sandbox not found")
+        try:
+            assert sb_client.describe_sandbox("fn-1", "sb-1") is None
+            sb_client.kill_sandbox("fn-1", "sb-1")
+            with pytest.raises(VeFaaSSandboxNotFoundError):
+                sb_client.pause_sandbox("fn-1", "sb-1")
+            with pytest.raises(VeFaaSSandboxNotFoundError):
+                sb_client.resume_sandbox("fn-1", "sb-1")
+            with pytest.raises(VeFaaSSandboxNotFoundError):
+                sb_client.set_sandbox_timeout("fn-1", "sb-1", timeout_minutes=60)
+        finally:
+            sb_client.close()
+
+        # Snapshot actions -> VeFaaSSnapshotNotFoundError (both explicit and generic message).
+        for action in ("DescribeSandboxSnapshot", "DeleteSandboxSnapshot"):
+            for message in ("snapshot snap-1 not found", "sandbox snapshot not found", "resource not found"):
+                client = make_client(message)
+                try:
+                    with pytest.raises(VeFaaSSnapshotNotFoundError):
+                        client._request(action, {"FunctionId": "fn-1", "SnapshotId": "snap-1"})
+                finally:
+                    client.close()
+
+        snap_client = make_client("snapshot not found")
+        try:
+            assert snap_client.describe_sandbox_snapshot("fn-1", "snap-1") is None
+            snap_client.delete_sandbox_snapshot("fn-1", "snap-1")
+            with pytest.raises(VeFaaSSnapshotNotFoundError):
+                snap_client._request("CreateSandbox", {"FunctionId": "fn-1", "SnapshotId": "snap-1"})
+        finally:
+            snap_client.close()
+
+        # CreateSandboxSnapshot with a missing sandbox message maps to VeFaaSSandboxNotFoundError, not snapshot.
+        missing_sb_snap_client = make_client("sandbox sb-1 not found")
+        try:
+            with pytest.raises(VeFaaSSandboxNotFoundError):
+                missing_sb_snap_client._request("CreateSandboxSnapshot", {"FunctionId": "fn-1", "SandboxId": "sb-1"})
+        finally:
+            missing_sb_snap_client.close()
+
+        # Unrelated actions, function-level ResourceNotFound (even when function names contain
+        # "sandbox"/"snapshot"), and ambiguous messages must fail closed as generic VeFaaSApiError.
+        for action, message in (
+            ("GetFunction", "resource not found"),
+            ("GetSandboxImagePrecacheTicket", "ticket not found"),
+            ("DescribeSandbox", "function fn-missing not found"),
+            ("DescribeSandbox", "function sandbox-app not found"),
+            ("PauseSandbox", "function sandbox-app not found"),
+            ("ResumeSandbox", "function fn-missing not found"),
+            ("SetSandboxTimeout", "function sandbox-app not found"),
+            ("DescribeSandboxSnapshot", "function fn-missing not found"),
+            ("DescribeSandboxSnapshot", "function snapshot-app not found"),
+            ("DescribeSandbox", "ambiguous sandbox or snapshot missing"),
+        ):
+            generic_client = make_client(message)
+            try:
+                with pytest.raises(VeFaaSApiError) as exc_info:
+                    generic_client._request(action, {"FunctionId": "fn-missing"})
+                assert type(exc_info.value) is VeFaaSApiError
+            finally:
+                generic_client.close()
+
 
 # ── 3. Config Validation ─────────────────────────────────────────────────
 
@@ -257,6 +362,29 @@ class TestVeFaaSConfigValidation:
         for bad in ("/", "/etc", "/mnt/user-data", "/mnt/user-data/skills", "/mnt/skills/../etc"):
             with pytest.raises(ValueError):
                 provider_mod._validate_skills_root(bad)
+
+    def test_rejects_empty_whitespace_and_non_string_command(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        for bad_command in ("", "   ", 123, True, ["sh", "-c", "exec /opt/gem/run.sh"]):
+            with pytest.raises(ValueError, match="sandbox.command"):
+                _install_provider(
+                    monkeypatch,
+                    tmp_path,
+                    sandbox_overrides={"port": 8080, "vefaas": {"command": bad_command}},
+                )
+
+    def test_rejects_command_or_image_without_port(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="sandbox.port is required"):
+            _install_provider(
+                monkeypatch,
+                tmp_path / "cmd-no-port",
+                sandbox_overrides={"vefaas": {"command": "exec /opt/gem/run.sh"}},
+            )
+        with pytest.raises(ValueError, match="sandbox.port is required"):
+            _install_provider(
+                monkeypatch,
+                tmp_path / "img-no-port",
+                sandbox_overrides={"image": "cr.example.com/vefaas/all-in-one-sandbox:1.11.0"},
+            )
 
 
 # ── 4. Provider Lifecycle, Skills Sync, TOS Mount & Ownership ────────────
@@ -388,6 +516,116 @@ class TestVeFaaSSandboxProviderLifecycle:
             assert not any(a == "CreateSandbox" for a, _, _ in server.requests)
         finally:
             provider.shutdown()
+
+    def test_acquire_and_discovery_accept_ready_status(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        server = _FakeVeFaaSServer()
+        server.create_status_sequence = ["Starting", "Ready"]
+        provider, _, aio_instances = _install_provider(monkeypatch, tmp_path, server=server)
+        try:
+            acquired = provider.acquire("t-ready-create", user_id="u-ready")
+            assert provider.get(acquired) is aio_instances[0]
+            assert server.sandboxes["vefaas-sb-1"]["Status"] == "Ready"
+        finally:
+            provider.shutdown()
+
+        # Cross-process discovery also adopts a live sandbox reported as Status="Ready".
+        discover_server = _FakeVeFaaSServer()
+        discover_sid = derive_sandbox_scope_token(user_id="u-ready", thread_id="t-ready-discover")
+        discover_server.sandboxes["vefaas-ready-2"] = {
+            "Id": "vefaas-ready-2",
+            "FunctionId": "fn-demo-app",
+            "Status": "Ready",
+            "Pending": False,
+            "Metadata": {
+                provider_mod.META_KEY_PROVIDER: provider_mod.META_VAL_PROVIDER,
+                provider_mod.META_KEY_SANDBOX_ID: discover_sid,
+            },
+        }
+        provider2, _, aio_instances2 = _install_provider(monkeypatch, tmp_path / "discover", server=discover_server)
+        try:
+            assert provider2.acquire("t-ready-discover", user_id="u-ready") == discover_sid
+            assert aio_instances2[0].request_headers[provider_mod.INSTANCE_ROUTING_HEADER] == "vefaas-ready-2"
+            assert not any(a == "CreateSandbox" for a, _, _ in discover_server.requests)
+        finally:
+            provider2.shutdown()
+
+    def test_command_forwarded_in_instance_image_info_and_omitted_when_unset(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        cmd = 'sh -c "mkdir -p /mnt/user-data /mnt/skills && chown -R 1000:1000 /mnt/user-data /mnt/skills && exec /opt/gem/run.sh"'
+
+        # 1. Command alongside image and port.
+        provider_all, server_all, _ = _install_provider(
+            monkeypatch,
+            tmp_path / "all",
+            sandbox_overrides={
+                "image": "cr.example.com/vefaas/all-in-one-sandbox:1.11.0",
+                "port": 8080,
+                "vefaas": {"command": f"  {cmd}  "},
+            },
+        )
+        try:
+            provider_all.acquire("t-cmd-all", user_id="u1")
+            create_payload = next(p for a, p, _ in server_all.requests if a == "CreateSandbox")
+            assert create_payload["InstanceImageInfo"] == {
+                "Image": "cr.example.com/vefaas/all-in-one-sandbox:1.11.0",
+                "Port": 8080,
+                "Command": cmd,
+            }
+        finally:
+            provider_all.shutdown()
+
+        # 2. Command with required port (without image override).
+        provider_cmd_port, server_cmd_port, _ = _install_provider(
+            monkeypatch,
+            tmp_path / "cmd-port",
+            sandbox_overrides={"port": 8080, "vefaas": {"command": cmd}},
+        )
+        try:
+            provider_cmd_port.acquire("t-cmd-port", user_id="u1")
+            create_payload = next(p for a, p, _ in server_cmd_port.requests if a == "CreateSandbox")
+            assert create_payload["InstanceImageInfo"] == {"Port": 8080, "Command": cmd}
+        finally:
+            provider_cmd_port.shutdown()
+
+        # 2b. Fixture itself rejects an incomplete InstanceImageInfo lacking Port (matching veFaaS contract).
+        strict_server = _FakeVeFaaSServer()
+        strict_client = VeFaaSClient(
+            endpoint="https://vefaas.ap-southeast-1.byteplusapi.com",
+            region="ap-southeast-1",
+            access_key="ak",
+            secret_key="sk",
+            httpx_client=httpx.Client(transport=httpx.MockTransport(strict_server.handler)),
+        )
+        try:
+            with pytest.raises(VeFaaSApiError, match="InstanceImageInfo.Port is required"):
+                strict_client.create_sandbox("fn-1", instance_image_info={"Command": cmd})
+        finally:
+            strict_client.close()
+
+        # 3. Unset command omits Command (and omits InstanceImageInfo when image/port are also unset).
+        provider_none, server_none, _ = _install_provider(monkeypatch, tmp_path / "none")
+        try:
+            provider_none.acquire("t-cmd-none", user_id="u1")
+            create_payload = next(p for a, p, _ in server_none.requests if a == "CreateSandbox")
+            assert "InstanceImageInfo" not in create_payload
+        finally:
+            provider_none.shutdown()
+
+        # 4. Image/port set without command omits Command from InstanceImageInfo.
+        provider_img, server_img, _ = _install_provider(
+            monkeypatch,
+            tmp_path / "img",
+            sandbox_overrides={"image": "cr.example.com/vefaas/all-in-one-sandbox:1.11.0", "port": 8080},
+        )
+        try:
+            provider_img.acquire("t-cmd-img", user_id="u1")
+            create_payload = next(p for a, p, _ in server_img.requests if a == "CreateSandbox")
+            assert create_payload["InstanceImageInfo"] == {
+                "Image": "cr.example.com/vefaas/all-in-one-sandbox:1.11.0",
+                "Port": 8080,
+            }
+            assert "Command" not in create_payload["InstanceImageInfo"]
+        finally:
+            provider_img.shutdown()
 
     def test_sync_agent_skills_uploads_tar_and_rejects_symlinks_and_mismatch(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         provider, _server, aio_instances = _install_provider(monkeypatch, tmp_path)
@@ -961,6 +1199,140 @@ class TestVeFaaSSandboxProviderLifecycle:
             assert provider._shutdown_complete
             assert remote.closed
             assert not server.sandboxes
+        finally:
+            provider.shutdown()
+
+    @pytest.mark.parametrize(
+        "names",
+        [
+            ("Report.txt", "report.txt"),
+            ("Charts/report.txt", "charts/report.txt"),
+            ("Charts/first.txt", "charts/second.txt"),
+            ("nested/Report.txt", "nested/report.txt"),
+            ("Charts", "charts/report.txt"),
+            ("Résumé.txt", "résumé.txt"),
+            ("résumé.txt", "re\u0301sume\u0301.txt"),
+        ],
+    )
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_release_skips_ambiguous_remote_output_names(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture, names: tuple[str, ...], reverse: bool) -> None:
+        from deerflow.config.paths import get_paths
+
+        provider, _server, aio_instances = _install_provider(monkeypatch, tmp_path)
+        try:
+            sandbox_id = provider.acquire("alias-thread", user_id="alias-user")
+            remote = aio_instances[0]
+            names = names[::-1] if reverse else names
+            remote.remote_outputs.update({f"/mnt/user-data/outputs/{name}": f"content {index}".encode() for index, name in enumerate(names)})
+            remote.remote_outputs["/mnt/user-data/outputs/safe.txt"] = b"unambiguous report"
+            preflight = MagicMock(wraps=provider._ambiguous_output_paths)
+            monkeypatch.setattr(provider, "_ambiguous_output_paths", preflight)
+
+            provider.release(sandbox_id)
+
+            preflight.assert_called_once_with(list(remote.remote_outputs))
+            outputs = get_paths().sandbox_outputs_dir("alias-thread", user_id="alias-user")
+            assert sorted(path.relative_to(outputs).as_posix() for path in outputs.rglob("*") if path.is_file()) == ["safe.txt"]
+            assert (outputs / "safe.txt").read_bytes() == b"unambiguous report"
+            assert remote.downloads == ["/mnt/user-data/outputs/safe.txt"]
+            assert "ambiguous" in caplog.text
+            assert sandbox_id in provider._warm_pool
+        finally:
+            provider.shutdown()
+
+    def test_release_preflight_covers_output_names_beyond_the_file_cap(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        from deerflow.config.paths import get_paths
+
+        provider, _server, aio_instances = _install_provider(monkeypatch, tmp_path)
+        try:
+            sandbox_id = provider.acquire("alias-cap-thread", user_id="alias-cap-user")
+            remote = aio_instances[0]
+            remote.remote_outputs.update(
+                {
+                    "/mnt/user-data/outputs/Report.txt": b"upper report",
+                    "/mnt/user-data/outputs/a-safe.txt": b"safe report",
+                    "/mnt/user-data/outputs/report.txt": b"lower report",
+                }
+            )
+            monkeypatch.setattr(provider_mod, "_MAX_SYNC_FILES", 2)
+
+            provider.release(sandbox_id)
+
+            outputs = get_paths().sandbox_outputs_dir("alias-cap-thread", user_id="alias-cap-user")
+            assert sorted(path.name for path in outputs.iterdir()) == ["a-safe.txt"]
+            assert remote.downloads == ["/mnt/user-data/outputs/a-safe.txt"]
+        finally:
+            provider.shutdown()
+
+    @pytest.mark.parametrize(
+        "names",
+        [
+            ("Report.txt", "report.txt"),
+            ("Charts/old.txt", "charts/new.txt"),
+            ("Résumé.txt", "résumé.txt"),
+            ("résumé.txt", "re\u0301sume\u0301.txt"),
+        ],
+    )
+    def test_release_preserves_an_existing_host_output_alias(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, names: tuple[str, str]) -> None:
+        from deerflow.config.paths import get_paths
+
+        provider, _server, aio_instances = _install_provider(monkeypatch, tmp_path)
+        try:
+            sandbox_id = provider.acquire("host-alias-thread", user_id="host-alias-user")
+            remote = aio_instances[0]
+            existing, incoming = names
+            outputs = get_paths().sandbox_outputs_dir("host-alias-thread", user_id="host-alias-user")
+            previous = outputs / existing
+            previous.parent.mkdir(parents=True)
+            previous.write_bytes(b"previous complete report")
+            remote.remote_outputs[f"/mnt/user-data/outputs/{incoming}"] = b"different remote report"
+            remote.remote_outputs["/mnt/user-data/outputs/safe.txt"] = b"safe report"
+
+            provider.release(sandbox_id)
+
+            assert previous.read_bytes() == b"previous complete report"
+            assert sorted(path.relative_to(outputs).as_posix() for path in outputs.rglob("*") if path.is_file()) == sorted([existing, "safe.txt"])
+            assert remote.downloads == ["/mnt/user-data/outputs/safe.txt"]
+        finally:
+            provider.shutdown()
+
+    def test_release_rejects_an_alias_planted_during_download(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        from deerflow.config.paths import get_paths
+
+        provider, _server, aio_instances = _install_provider(monkeypatch, tmp_path)
+        try:
+            sandbox_id = provider.acquire("planted-thread", user_id="planted-user")
+            remote = aio_instances[0]
+            outputs = get_paths().sandbox_outputs_dir("planted-thread", user_id="planted-user")
+            remote.remote_outputs["/mnt/user-data/outputs/Report.txt"] = b"remote report"
+            original_download = remote.download_file
+
+            def plant_alias(path: str, *, max_bytes: int | None = None) -> bytes:
+                (outputs / "report.txt").write_bytes(b"other complete report")
+                return original_download(path, max_bytes=max_bytes)
+
+            monkeypatch.setattr(remote, "download_file", plant_alias)
+            provider.release(sandbox_id)
+
+            assert (outputs / "report.txt").read_bytes() == b"other complete report"
+            assert sorted(path.name for path in outputs.iterdir()) == ["report.txt"]
+        finally:
+            provider.shutdown()
+
+    def test_release_keeps_distinct_remote_output_names_in_the_same_directory(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        from deerflow.config.paths import get_paths
+
+        provider, _server, aio_instances = _install_provider(monkeypatch, tmp_path)
+        try:
+            sandbox_id = provider.acquire("distinct-thread", user_id="distinct-user")
+            remote = aio_instances[0]
+            remote.remote_outputs.update({"/mnt/user-data/outputs/Charts/first.txt": b"first", "/mnt/user-data/outputs/Charts/second.txt": b"second"})
+
+            provider.release(sandbox_id)
+
+            outputs = get_paths().sandbox_outputs_dir("distinct-thread", user_id="distinct-user")
+            assert (outputs / "Charts" / "first.txt").read_bytes() == b"first"
+            assert (outputs / "Charts" / "second.txt").read_bytes() == b"second"
         finally:
             provider.shutdown()
 

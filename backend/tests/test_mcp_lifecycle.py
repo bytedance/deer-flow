@@ -120,6 +120,28 @@ def test_metadata_only_change_does_not_advance():
     assert plan_mcp_lifecycle(previous, candidate)["servers"] == {}
 
 
+@pytest.mark.parametrize("change", ["enable", "disable", "rename", "case", "rotate"])
+def test_stdio_auth_policy_is_part_of_lifecycle_identity(change):
+    import copy
+
+    previous = _config({"A": _stdio("cmd-A", env={"MODE": "read"}, user_auth={"env_var": "SERVICE_TOKEN", "users": {"alice": "secret"}})})
+    candidate = copy.deepcopy(previous)
+    if change == "enable":
+        previous["mcpServers"]["A"].pop("user_auth")
+    elif change == "disable":
+        candidate["mcpServers"]["A"].pop("user_auth")
+    elif change == "rename":
+        candidate["mcpServers"]["A"]["user_auth"]["env_var"] = "NEW_TOKEN"
+    elif change == "case":
+        candidate["mcpServers"]["A"]["user_auth"]["env_var"] = "service_token"
+    else:
+        candidate["mcpServers"]["A"]["user_auth"]["users"]["alice"] = "rotated"
+
+    changed = change != "rotate"
+    assert (_fingerprint(previous, "A") != _fingerprint(candidate, "A")) is changed
+    assert ("A" in plan_mcp_lifecycle(previous, candidate)["servers"]) is changed
+
+
 def test_schema_invalid_previous_config_is_a_conservative_migration():
     # Raw JSON is valid, but the server map has the wrong shape.
     previous = {"mcpServers": "not-a-dict", "skills": {}}

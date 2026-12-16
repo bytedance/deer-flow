@@ -21,12 +21,20 @@ import {
 import { toast } from "sonner";
 
 import type { PromptInputMessage } from "@/components/ai-elements/prompt-input";
+import { getToolCalls } from "@/core/messages/tool-calls";
 
 import { getAPIClient } from "../api";
 import { GatewayApiError } from "../api/errors";
 import { fetch } from "../api/fetcher";
 import { AuthQueryScopeContext } from "../auth/query-scope";
 import { getBackendBaseURL } from "../config";
+import {
+  buildWorkerReferenceMetadata,
+  readWorkerReferences,
+  shiftWorkerReferenceSpans,
+  WORKER_REFERENCES_KWARG,
+  type WorkerReferencePayload,
+} from "../coordination/references";
 import { useRunInputsEnabled } from "../features";
 import { useI18n } from "../i18n/hooks";
 import type { Locale } from "../i18n/locale";
@@ -91,6 +99,7 @@ import {
   buildThreadsSearchQueryOptions,
   DEFAULT_THREAD_SEARCH_PARAMS,
   filterThreadSearchResults,
+  THREAD_SEARCH_REFETCH_INTERVAL_MS,
   type ThreadSearchParams,
 } from "./thread-search-query";
 import {
@@ -295,7 +304,7 @@ export function getToolResultStatus(
     if (message.type !== "ai") {
       continue;
     }
-    for (const toolCall of message.tool_calls ?? []) {
+    for (const toolCall of getToolCalls(message)) {
       if (toolCall.name === toolName && toolCall.id) {
         latestToolCallId = toolCall.id;
         latestToolCallIndex = messageIndex;
@@ -1875,6 +1884,18 @@ export function useCoalescedStreamMessages(
   return isStreaming && snapshot !== null ? snapshot : messages;
 }
 
+function mergeRunCreatedThread(
+  snapshot: AgentThread,
+  cached: AgentThread,
+): AgentThread {
+  return {
+    ...snapshot,
+    ...cached,
+    metadata: { ...snapshot.metadata, ...cached.metadata },
+    values: { ...snapshot.values, ...cached.values },
+  };
+}
+
 export function upsertThreadInSearchCache(
   queryClient: QueryClient,
   thread: AgentThread,
@@ -1900,18 +1921,7 @@ export function upsertThreadInSearchCache(
         if (index !== existingIndex) {
           return t;
         }
-        return {
-          ...thread,
-          ...t,
-          metadata: {
-            ...(thread.metadata ?? {}),
-            ...(t.metadata ?? {}),
-          },
-          values: {
-            ...thread.values,
-            ...t.values,
-          },
-        };
+        return mergeRunCreatedThread(thread, t);
       });
     },
   );
@@ -1945,18 +1955,7 @@ export function upsertThreadInInfiniteCache(
         ...page,
         threads: page.threads.map((t) =>
           t.thread_id === thread.thread_id
-            ? {
-                ...thread,
-                ...t,
-                metadata: {
-                  ...(thread.metadata ?? {}),
-                  ...(t.metadata ?? {}),
-                },
-                values: {
-                  ...thread.values,
-                  ...t.values,
-                },
-              }
+            ? mergeRunCreatedThread(thread, t)
             : t,
         ),
       }));
@@ -2148,6 +2147,73 @@ function isThreadMissingError(error: unknown): boolean {
   // Treat 403 like 404 here to avoid disclosing whether an inaccessible thread
   // exists; callers redirect stale/inaccessible URLs back to a blank chat.
   return status === 403 || status === 404;
+}
+
+function combineAbortSignals(
+  ...signals: Array<AbortSignal | undefined>
+): AbortSignal | undefined {
+  const active = signals.filter(
+    (signal): signal is AbortSignal => signal != null,
+  );
+  if (active.length === 0) return undefined;
+  if (active.length === 1) return active[0];
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any(active);
+  }
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  for (const signal of active) {
+    if (signal.aborted) {
+      controller.abort();
+      return controller.signal;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+  return controller.signal;
+}
+
+function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
+  baseClient: T,
+  getUnmountSignal: () => AbortSignal | undefined,
+): T {
+  const runs = baseClient?.runs;
+  if (
+    !runs ||
+    (typeof runs.joinStream !== "function" && typeof runs.stream !== "function")
+  ) {
+    return baseClient;
+  }
+  const wrappedRuns = Object.create(runs) as typeof runs;
+  if (typeof runs.joinStream === "function") {
+    wrappedRuns.joinStream = ((
+      threadId: Parameters<typeof runs.joinStream>[0],
+      runId: Parameters<typeof runs.joinStream>[1],
+      options?: Parameters<typeof runs.joinStream>[2],
+    ) => {
+      const nextOptions =
+        options instanceof AbortSignal
+          ? { signal: combineAbortSignals(options, getUnmountSignal()) }
+          : {
+              ...options,
+              signal: combineAbortSignals(options?.signal, getUnmountSignal()),
+            };
+      return runs.joinStream(threadId, runId, nextOptions);
+    }) as typeof runs.joinStream;
+  }
+  if (typeof runs.stream === "function") {
+    wrappedRuns.stream = ((
+      threadId: Parameters<typeof runs.stream>[0],
+      assistantId: Parameters<typeof runs.stream>[1],
+      payload?: Parameters<typeof runs.stream>[2],
+    ) =>
+      runs.stream(threadId, assistantId, {
+        ...payload,
+        signal: combineAbortSignals(payload?.signal, getUnmountSignal()),
+      })) as typeof runs.stream;
+  }
+  const wrappedClient = Object.create(baseClient) as T;
+  wrappedClient.runs = wrappedRuns;
+  return wrappedClient;
 }
 
 export function useThreadStream({
@@ -2410,8 +2476,29 @@ export function useThreadStream({
     [],
   );
 
+  // Abort in-flight SSE connections on unmount without cancelling the server run
+  // (the SDK's useStream leaves joinStream sockets open on unmount, which exhausts
+  // the browser's 6-connection HTTP/1.1 pool when side panels open and close).
+  const unmountAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    unmountAbortRef.current = controller;
+    return () => {
+      controller.abort();
+      if (unmountAbortRef.current === controller) {
+        unmountAbortRef.current = null;
+      }
+    };
+  }, []);
+  const baseClient = getAPIClient(isMock);
+  const streamClient = useMemo(
+    () =>
+      withUnmountAbortClient(baseClient, () => unmountAbortRef.current?.signal),
+    [baseClient],
+  );
+
   const thread = useStream<AgentThreadState>({
-    client: getAPIClient(isMock),
+    client: streamClient,
     assistantId,
     threadId: onStreamThreadId,
     reconnectOnMount: true,
@@ -2451,7 +2538,7 @@ export function useThreadStream({
       handleStreamStart(meta.thread_id, meta.run_id);
       if (!hiddenFromThreadLists) {
         const now = new Date().toISOString();
-        upsertThreadInSearchCache(queryClient, {
+        const snapshot: AgentThread = {
           thread_id: meta.thread_id,
           created_at: now,
           updated_at: now,
@@ -2465,22 +2552,9 @@ export function useThreadStream({
             artifacts: [],
           },
           interrupts: {},
-        });
-        upsertThreadInInfiniteCache(queryClient, {
-          thread_id: meta.thread_id,
-          created_at: now,
-          updated_at: now,
-          metadata: context.agent_name
-            ? { agent_name: context.agent_name }
-            : {},
-          status: "busy",
-          values: {
-            title: t.pages.newChat,
-            messages: [],
-            artifacts: [],
-          },
-          interrupts: {},
-        });
+        };
+        upsertThreadInSearchCache(queryClient, snapshot);
+        upsertThreadInInfiniteCache(queryClient, snapshot);
       }
       if (context.agent_name && !isMock) {
         void getAPIClient()
@@ -3182,6 +3256,20 @@ export function useThreadStream({
       sendInFlightRef.current = true;
 
       const text = message.text.trim();
+      const leading = message.text.length - message.text.trimStart().length;
+      let additionalKwargs = options?.additionalKwargs;
+      if (leading && additionalKwargs?.[WORKER_REFERENCES_KWARG]) {
+        additionalKwargs = {
+          ...additionalKwargs,
+          [WORKER_REFERENCES_KWARG]: buildWorkerReferenceMetadata(
+            shiftWorkerReferenceSpans(
+              readWorkerReferences(additionalKwargs, message.text),
+              text,
+              -leading,
+            ),
+          ),
+        };
+      }
 
       // Capture the current human message count before showing optimistic
       // messages so we can wait for the server's copy of the user input.
@@ -3235,7 +3323,7 @@ export function useThreadStream({
           id: humanMessageId,
           content: text ? [{ type: "text", text }] : "",
           additional_kwargs: buildHumanMessageAdditionalKwargs(
-            options?.additionalKwargs,
+            additionalKwargs,
             optimisticFiles,
           ),
         });
@@ -3306,7 +3394,7 @@ export function useThreadStream({
                     {
                       ...humanMessage,
                       additional_kwargs: buildHumanMessageAdditionalKwargs(
-                        options?.additionalKwargs,
+                        additionalKwargs,
                         uploadedFiles,
                       ),
                     },
@@ -3349,7 +3437,7 @@ export function useThreadStream({
           {
             messages: buildThreadSubmitMessages({
               text,
-              additionalKwargs: options?.additionalKwargs,
+              additionalKwargs,
               additionalInputMessages: options?.additionalInputMessages,
               filesForSubmit: uploadedFiles,
               humanMessageId,
@@ -3757,6 +3845,7 @@ export function useThreadStream({
       humanMessageId: string,
       replacementText: string,
       additionalKwargs?: Record<string, unknown>,
+      workerReferences?: WorkerReferencePayload[],
     ) => {
       if (!humanMessageId) {
         return false;
@@ -3777,6 +3866,7 @@ export function useThreadStream({
               body: JSON.stringify({
                 human_message_id: humanMessageId,
                 replacement_text: replacementText,
+                worker_references: workerReferences,
               }),
             },
           );
@@ -4041,6 +4131,7 @@ export function useThreadStream({
 
   return {
     thread: mergedThread,
+    isStreamActive: thread.isLoading,
     pendingUsageMessages,
     sendMessage,
     regenerateMessage,
@@ -4430,7 +4521,10 @@ export function useInfiniteThreads(
     sortOrder: "desc",
     select: ["thread_id", "updated_at", "values", "metadata"],
   },
-  { enabled = true }: { enabled?: boolean } = {},
+  {
+    enabled = true,
+    watchExecution = false,
+  }: { enabled?: boolean; watchExecution?: boolean } = {},
 ) {
   const apiClient = getAPIClient();
   return useInfiniteQuery<
@@ -4452,7 +4546,20 @@ export function useInfiniteThreads(
     getNextPageParam: (lastPage, allPages) =>
       getInfiniteThreadsNextPageParam(lastPage, allPages),
     select: selectInfiniteThreads,
-    refetchOnWindowFocus: false,
+    // The workspace sidebar outlives the stream when the user opens another
+    // chat. Refresh its shared list, not one runs endpoint per sidebar row.
+    refetchInterval: (query) =>
+      watchExecution &&
+      query.state.data?.pages.some((page) =>
+        page.threads.some(
+          ({ execution_status }) =>
+            execution_status === "running" || execution_status === "queued",
+        ),
+      )
+        ? THREAD_SEARCH_REFETCH_INTERVAL_MS
+        : false,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: watchExecution,
     enabled,
   });
 }

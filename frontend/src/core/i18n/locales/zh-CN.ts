@@ -76,7 +76,7 @@ export const zhCN: Translations = {
     models: "模型用量分布",
     noUsage: "此周期内暂无用量记录。",
     unknown: "未知",
-    timezoneNote: "每日统计使用浏览器当前的 UTC 时区偏移。",
+    timezoneNote: "每日统计按浏览器所在时区的本地日期计算。",
     date: "日期",
     model: "模型",
     noModels: "此周期内暂无模型用量记录。",
@@ -582,9 +582,18 @@ export const zhCN: Translations = {
   // Input Box
   inputBox: {
     mentionPicker: "添加引用",
-    mentionSearch: "搜索技能、项目文件、对话和插件",
+    mentionSearch: "搜索技能、后台智能体、项目文件、对话和插件",
     mentionSkills: "技能",
     mentionFiles: "项目文件",
+    mentionWorkers: "后台智能体",
+    mentionWorkersLimit: "最多选择 8 个后台智能体引用。",
+    referencedWorkers: "引用的后台智能体",
+    reselectEditedWorkers: "请重新选择剩余提及对应的后台智能体。",
+    removeEditedWorker: (name) => `移除对 ${name} 的引用`,
+    addEditedWorker: (name) => `引用 ${name}`,
+    addEditedWorkerAt: (name, occurrence) =>
+      `在第 ${occurrence} 处提及中引用 ${name}`,
+    keepWorkerMentionsAsText: "将未分配的提及保留为文本",
     mentionExtensions: "插件",
     mentionExtensionsLimit: "最多选择 16 个插件引用。",
     mentionConversations: "对话",
@@ -619,6 +628,7 @@ export const zhCN: Translations = {
     inputPolishing: "正在优化输入...",
     inputPolishNoChanges: "当前输入已经足够清晰。",
     inputPolishFailed: "优化输入失败。",
+    inputPolishReferenceMismatch: "优化后的文本无法匹配已选引用。",
     inputPolishUndo: "撤销优化",
     inputPolishCancel: "取消优化",
     voiceInputStartLabel: "语音输入",
@@ -819,7 +829,32 @@ export const zhCN: Translations = {
     demoChats: "演示对话",
     agents: "智能体",
     scheduledTasks: "定时任务",
-    agentsDisabledTooltip: "功能未启用",
+    featureDisabledTooltip: "功能未启用",
+    more: "更多",
+    customize: "自定义菜单栏",
+    customizeDescription:
+      "拖动条目调整顺序，或在一级菜单与「更多」之间移动条目。",
+    menuGroup: "一级菜单",
+    moreGroup: "更多",
+    dragToReorder: (name) => `调整 ${name} 的顺序`,
+    moveToMore: (name) => `将 ${name} 移到更多`,
+    moveToMenu: (name) => `将 ${name} 移到一级菜单`,
+    pinnedHint: "新对话固定在一级菜单顶部，无法移动。",
+    emptyMoreGroup: "拖动条目到这里，将其收进「更多」。",
+    dragInstructions:
+      "按空格键拿起条目，用方向键移动，再按空格键放下，或按 Esc 键取消。",
+    dragRoleDescription: "可排序条目",
+    dragAnnounceStart: (name) => `已拿起「${name}」。`,
+    dragAnnounceOver: (name, target) =>
+      target
+        ? `已将「${name}」移到「${target}」上。`
+        : `已将「${name}」移出菜单分组。`,
+    dragAnnounceEnd: (name, group) =>
+      group
+        ? `已将「${name}」放入「${group}」分组。`
+        : `已在菜单分组外松开「${name}」，顺序未改变。`,
+    dragAnnounceEndInPlace: (name) => `已将「${name}」放回原位。`,
+    dragAnnounceCancel: (name) => `已取消拖动「${name}」。`,
   },
 
   // 自定义智能体聊天中的知识库范围
@@ -854,6 +889,40 @@ export const zhCN: Translations = {
         documents > 0
           ? `知识库：${datasets}库 · ${documents}文件`
           : `知识库：${datasets}库`,
+    },
+  },
+  coordinationTasks: {
+    referenceInChat: "引用到主对话",
+    referenceWorker: (title: string) => `在主对话中引用 ${title}`,
+    relations: "会话关系",
+    previous: "之前的智能体",
+    waiting: "等待回复",
+    view: "查看",
+    cancel: "取消任务",
+    expand: "打开完整对话",
+    back: "返回父对话",
+    switchWorker: "切换智能体",
+    artifacts: "产物",
+    needsApproval: "请先完成上方的工具审批。",
+    authorizationRequired: "授权已过期",
+    authorizationExpired: "此智能体的授权已过期。",
+    renewAuthorization: "重新授权",
+    followUp: "给智能体发消息",
+    replyToWorker: "回复智能体",
+    replyPlaceholder: "输入你的回复…",
+    continueWorker: "继续此智能体",
+    sendingReopensWorker: "发送消息将重新打开此智能体",
+    textOnly: "智能体仅接收文本。请移除附件和引用后再发送。",
+    loadFailed: "无法加载此智能体。",
+    actionFailed: "无法更新任务。",
+    retry: "重试",
+    status: {
+      queued: "排队中",
+      running: "运行中",
+      succeeded: "已完成",
+      failed: "失败",
+      cancelling: "正在取消",
+      cancelled: "已取消",
     },
   },
   // Sidebar projects section
@@ -946,6 +1015,33 @@ export const zhCN: Translations = {
     memorySaveFirst: "请先保存上方的指令修改，再转入记忆。",
     memoryLoadFailed: "无法加载项目记忆。",
     memoryActionFailed: "项目记忆更新失败，请刷新后重试。",
+    ruleTracking: {
+      track: "跟踪为规则",
+      tracked: "已跟踪此规则",
+      history: "已跟踪的规则",
+      pending: "待审核的变更",
+      pendingHint: "确认变更之前，现有规则继续生效。",
+      current: "当前规则",
+      quote: "对话原文",
+      effectiveDate: "生效日期",
+      retirementDate: "撤回日期",
+      replacement: "替换文本",
+      replacementHint:
+        "若要替换规则，请使用上方引用中的原文片段，最多 300 个字符。",
+      replace: "替换规则",
+      withdraw: "仅撤回",
+      ignore: "忽略建议",
+      more: "加载更多规则和变更",
+      unavailable: "源文本已不可用。",
+      active: "生效中",
+      superseded: "已替换",
+      withdrawn: "已撤回",
+      delete: "删除已跟踪的规则",
+      deleteLabel: (content) =>
+        content ? `删除已跟踪的规则：${content}` : "删除源文本不可用的规则",
+      deleteTitle: "要删除这条已跟踪的规则吗？",
+      deleteDescription: "此版本将从项目记忆和历史记录中删除，无法撤销。",
+    },
   },
 
   trash: {
@@ -1666,6 +1762,14 @@ export const zhCN: Translations = {
 
   // Chats
   chats: {
+    runStatus: {
+      scheduled: "已设置定时任务",
+      queued: "排队中",
+      running: "运行中",
+      waiting: "等你回复",
+      completed: "已完成",
+      failed: "执行失败",
+    },
     deleteChat: "删除对话",
     deleteConfirm: (title) =>
       `确定删除“${title}”吗？这将删除对话及其文件，此操作不可撤销。`,
@@ -1755,7 +1859,19 @@ export const zhCN: Translations = {
     connect: "连接",
     modify: "修改",
     reconnect: "重新连接",
-    disconnect: "断开连接",
+    addConnection: "添加连接",
+    reconnectForNotifications: "重新绑定以接收通知",
+    unlinkMyAccount: "解绑我的账号",
+    accountUnlinked: "账号已解绑",
+    channelAdministration: "渠道管理",
+    disableChannel: "停用整个渠道",
+    disableTitle: (name: string) => `停用“${name}”渠道？`,
+    disableDescription: (name: string) =>
+      `这将停止“${name}”机器人，移除其运行配置，并解绑此服务器上连接到该机器人的所有账号。`,
+    adminSetupRequired: "请联系管理员配置此渠道。",
+    providerListUnavailable: "无法加载渠道列表。",
+    connectionListUnavailable: "无法加载已绑定的账号。",
+    runtimeSaved: "渠道设置已保存",
     connected: "已连接",
     notConnected: "未连接",
     pending: "待完成",
@@ -1838,6 +1954,7 @@ export const zhCN: Translations = {
         /^[A-Za-z0-9]/.test(provider)
           ? `正在等待 ${provider} 中的绑定消息…`
           : `正在等待${provider}中的绑定消息…`,
+      checkConnections: "发送命令后，可在设置中查看已绑定的账号。",
       connected: (provider: string) =>
         /^[A-Za-z0-9]/.test(provider)
           ? `${provider} 已连接`
@@ -1865,7 +1982,6 @@ export const zhCN: Translations = {
       wechat: "通过 DeerFlow Bot 接收微信 iLink 消息。",
       wecom: "通过 DeerFlow AI Bot 接收企业微信消息。",
     },
-    connectedAs: (name: string) => `已连接为 ${name}。`,
     scheduledUpdates: {
       supported: "定时任务通知：已支持，可在通知设置中管理",
       supportedAfterConnect: "定时任务通知：已支持，连接后可管理通知",
@@ -2059,6 +2175,34 @@ export const zhCN: Translations = {
     label: "上下文",
     title: "上下文窗口",
     badgeAriaLabel: (percentage: string) => `上下文窗口已使用 ${percentage}%`,
+    breakdownTitle: "上下文构成",
+    ringAriaLabel: (percentage: string) =>
+      `上下文构成，已占用窗口 ${percentage}%`,
+    ringAriaLabelNoWindow: (tokens: string) =>
+      `上下文构成，已使用 ${tokens} tokens`,
+    ringAriaLabelEmpty: "上下文构成，暂无数据",
+    usedOfWindow: (used: string, total: string) => `已使用 ${used} / ${total}`,
+    usedOnly: (used: string) => `已使用 ${used} tokens`,
+    remaining: (remaining: string) => `剩余 ${remaining}`,
+    shareOfWindow: "占上下文窗口",
+    shareOfUsed: "占已使用",
+    empty: "暂无统计数据；发送一条消息后生成。",
+    categories: {
+      systemPrompt: "系统提示词",
+      tools: "工具",
+      skills: "技能",
+      memoryContext: "记忆与上下文",
+      conversation: "会话内容",
+    },
+    subcategories: {
+      builtinTools: "内置",
+      mcpTools: "MCP",
+      memory: "记忆",
+      taskState: "任务状态",
+      otherInjection: "系统附加信息",
+      conversationMessages: "对话消息",
+      toolResults: "工具结果",
+    },
   },
 
   // Shortcuts
