@@ -461,7 +461,14 @@ host, every archive member passes structural safety guards, and a content hash
 of the effective installed skill tree (including DeerFlow's injected shared
 guidance) is recorded so content changes are auditable across reinstalls.
 
-When `sandbox.use` selects the AIO provider, the same install also downloads the
+The Gateway serializes installs across workers. It prepares the managed CLI,
+skill pack and any required local AIO runtime in temporary directories before
+publishing the skill manifest last. If preparation fails, the old installation
+stays in place. If a directory switch fails, the installer rolls back earlier
+moves. These separate renames do not protect against a process or machine crash.
+An offline skill archive leaves the Gateway CLI under operator control.
+
+When `sandbox.use` selects the local AIO provider, the same install also downloads the
 official Linux amd64 and arm64 CLI release archives, verifies their published
 SHA-256 checksums, safely extracts one executable per architecture, and mounts
 the resulting runtime read-only at `/mnt/integrations/lark-cli/runtime`. An
