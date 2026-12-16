@@ -1945,7 +1945,7 @@ deerflow --recursion-limit 250 --print "task" # override the headless agent-loop
 
 - [기여 가이드](CONTRIBUTING.md) - 개발 환경 설정 및 워크플로
 - [설정 가이드](backend/docs/CONFIGURATION.md) - 설치 및 설정 안내
-- [아키텍처 개요](backend/CLAUDE.md) - 기술 아키텍처 상세
+- [아키텍처 개요](docs/ARCHITECTURE.md) - 기술 아키텍처 상세
 - [백엔드 아키텍처](backend/README.md) - 백엔드 아키텍처 및 API 레퍼런스
 
 ## ⚠️ 보안 고지

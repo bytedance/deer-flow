@@ -193,7 +193,7 @@ async def runtime(host, monkeypatch, tmp_path):
                                 "version": 1,
                                 "request_id": request_id,
                                 "question": question,
-                                "input_mode": "single_choice",
+                                "input_mode": getattr(request.app.state, "clarification_mode", "single_choice"),
                                 "options": [{"id": "west", "label": "West", "value": "West"}],
                             }
                         },
@@ -220,6 +220,8 @@ async def runtime(host, monkeypatch, tmp_path):
                     "actions": [{"tool_call_id": "project-tool", "request_id": "project-approval", "tool_name": "write_file", "reason": "Review the change"}],
                 }
             )
+        if model := getattr(request.app.state, "chat_model", None):
+            return {"messages": [await model.ainvoke(state["messages"])]}
         return {"messages": [AIMessage(content=f"answer:{prompt}")]}
 
     def factory(*, config):
@@ -425,6 +427,35 @@ async def test_wait_uses_capped_backoff_and_returns_terminal_status(host, monkey
     monkeypatch.setattr("app.gateway.extension_agent_runs.asyncio.sleep", sleep)
     assert (await runs.wait(thread_id="thread", run_id="run")).status == "interrupted"
     assert [call.args[0] for call in sleep.await_args_list] == [0.25, 0.5, 1, 2, 4, 4]
+
+
+@pytest.mark.asyncio
+async def test_pre_model_interrupt_records_the_prompt_once_on_the_paused_run(runtime):
+    from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+    runs, state, request, _, _ = runtime
+    thread = await runs.create_thread(thread_id="resume-history")
+    owner = str(request.state.user.id)
+    state.chat_model = FakeListChatModel(responses=["Earlier answer", "Resumed", "Next answer"])
+    earlier = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "Earlier question"}]})
+    assert (await runs.wait(thread_id=thread, run_id=earlier.run_id, timeout=5)).status == "success"
+    first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "approve"}]})
+    assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "waiting_for_input"
+    resumed = await runs.resume(thread_id=thread, resume="yes")
+    assert (await runs.wait(thread_id=thread, run_id=resumed.run_id, timeout=5)).status == "success"
+    followup = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "Follow up"}]})
+    assert (await runs.wait(thread_id=thread, run_id=followup.run_id, timeout=5)).status == "success"
+    rows = await state.run_event_store.list_messages(thread, user_id=owner)
+    assert [(row["run_id"], row["content"]["content"]) for row in rows] == [
+        (earlier.run_id, "Earlier question"),
+        (earlier.run_id, "Earlier answer"),
+        (first.run_id, "approve"),
+        (resumed.run_id, "Resumed"),
+        (followup.run_id, "Follow up"),
+        (followup.run_id, "Next answer"),
+    ]
+    paused = await state.run_store.get(first.run_id, user_id=owner)
+    assert paused["first_human_message"] == "approve" and paused["message_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -3439,6 +3470,25 @@ async def completed_background_worker(worker_gateway):
 
 
 @pytest.mark.asyncio
+async def test_worker_wakeup_does_not_rejournal_the_parent_prompt(worker_gateway, completed_background_worker):
+    import asyncio
+
+    from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+    _, _, state, _, owner = worker_gateway
+    parent, source_id, _ = completed_background_worker
+    state.chat_model = FakeListChatModel(responses=["Report finished"])
+    await state.coordination_workers.recover_wakeups()
+    update, prior = await state.run_manager.list_by_thread(parent, user_id=owner)
+    assert prior.run_id == source_id
+    await asyncio.wait_for(asyncio.shield(update.task), 10)
+    rows = await state.run_event_store.list_messages_by_run(parent, update.run_id, user_id=owner)
+    assert [(row["event_type"], row["content"]["content"]) for row in rows] == [("llm.ai.response", "Report finished")]
+    record = await state.run_store.get(update.run_id, user_id=owner)
+    assert record["first_human_message"] is None and record["message_count"] == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("parent_advanced", [False, True])
 async def test_worker_wakeup_recovers_an_unstarted_admission(worker_gateway, completed_background_worker, monkeypatch, parent_advanced):
     import asyncio
@@ -3731,7 +3781,7 @@ async def test_worker_wakeup_recovery_with_a_sibling_admitted_first(worker_gatew
 
 
 @pytest_asyncio.fixture
-async def waiting_background_worker(worker_gateway):
+async def waiting_background_worker(worker_gateway, request):
     import asyncio
 
     from deerflow.coordination_runtime import BackgroundTaskRequest
@@ -3746,12 +3796,89 @@ async def waiting_background_worker(worker_gateway):
         await asyncio.wait_for(entered.wait(), 5)
         parent_run = await state.run_manager.get(source.run_id, user_id=owner)
         thread = await state.thread_store.get(parent, user_id=owner)
-        view = await workers.start_background(BackgroundTaskRequest(owner, parent, source.run_id, "child", "assistant-child", "Need decision", "approve", "lead_agent", runs, thread["incarnation"], {}, {}, None))
+        objective = getattr(request, "param", "approve")
+        if objective == "clarify form":
+            state.clarification_mode = "form"
+            objective = "clarify project task"
+        view = await workers.start_background(BackgroundTaskRequest(owner, parent, source.run_id, "child", "assistant-child", "Need decision", objective, "lead_agent", runs, thread["incarnation"], {}, {}, None))
         await workers.recover_once()
-        waiting = await _wait_for_worker(client, view["task"]["id"], "execution", "status", "waiting_for_input")
+        pause = "waiting_for_clarification" if objective in ("clarify twice", "clarify project task") else "waiting_for_input"
+        waiting = await _wait_for_worker(client, view["task"]["id"], "execution", "status", pause)
         yield parent_run, waiting
     finally:
         state.release_worker.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting_background_worker", ["clarify twice", "clarify form", "approve", "approve project tool"], indirect=True)
+async def test_parent_tool_answers_only_the_displayed_clarification(worker_gateway, waiting_background_worker, monkeypatch):
+    import json
+
+    from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
+
+    from deerflow import coordination_runtime
+    from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+    from deerflow.persistence.coordination.sql import TaskConflict
+    from deerflow.tools.builtins.background_task_tool import get_background_task, send_task_followup
+
+    client, runs, state, _, owner = worker_gateway
+    parent, waiting = waiting_background_worker
+    task_id, first_id = waiting["task"]["id"], waiting["execution"]["id"]
+    monkeypatch.setattr(coordination_runtime, "_runtime", state.coordination_workers)
+    thread = await state.thread_store.get(parent.thread_id, user_id=owner)
+    context = {AGENT_RUNS_CONTEXT_KEY: runs, THREAD_INCARNATION_CONTEXT_KEY: thread["incarnation"], "thread_id": parent.thread_id, "user_id": owner}
+    runtime = SimpleNamespace(context=context, config={}, tool_call_id="call_0")
+
+    async def send(message_id, text, reply_to=None):
+        runtime.state = _tool_origin("send_task_followup", "call_0", message_id)
+        return json.loads(await send_task_followup.coroutine(task_id, text, runtime, reply_to_execution_id=reply_to))
+
+    pending = json.loads(await get_background_task.coroutine(task_id, runtime))["pending_input"]
+    if waiting["task"]["objective"] != "clarify twice":
+        assert "reply_to_execution_id" not in pending
+        with pytest.raises(TaskConflict):
+            await send("attempt", "yes", first_id)
+        assert (await state.coordination_workers.view(owner, task_id))["execution"]["id"] == first_id
+        return
+
+    assert pending["reply_to_execution_id"] == first_id
+    assert (await send("format", "Use a table"))["sequence"] == 1
+    assert (await send("region", "First answer", first_id))["replied_to_execution_id"] == first_id
+    second = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_clarification", after_execution_id=first_id)
+    assert (await send("region", "First answer", first_id))["replied_to_execution_id"] == first_id
+    with pytest.raises(TaskConflict):
+        await send("region", "East", first_id)
+    with pytest.raises(TaskConflict):
+        await send("late", "West", first_id)
+    await send("continue", "Yes", second["execution"]["id"])
+    final = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    assert final["execution"]["turn"] == 4
+    messages = (await runs.get_state(thread_id=waiting["assignment"]["thread_id"]))["values"]["messages"]
+    assert [msg["content"] for msg in messages if msg["type"] == "human"] == ["clarify twice", "First answer", "Yes", "Use a table"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting_background_worker", ["clarify twice"], indirect=True)
+async def test_parent_clarification_retry_during_checkpoint_read(worker_gateway, waiting_background_worker, monkeypatch):
+    client, runs, state, _, owner = worker_gateway
+    _, waiting = waiting_background_worker
+    task_id = waiting["task"]["id"]
+    reply = dict(request_id="region", value="West", expected_execution_id=waiting["execution"]["id"], clarification_only=True)
+    workers = state.coordination_workers
+    read = type(runs).coordination_pending_input
+    completed = None
+
+    async def finish_identical_reply_before_read(handle, **kwargs):
+        nonlocal completed
+        monkeypatch.setattr(type(runs), "coordination_pending_input", read)
+        await workers.resume_task(owner, task_id, **reply)
+        completed = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+        return await read(handle, **kwargs)
+
+    monkeypatch.setattr(type(runs), "coordination_pending_input", finish_identical_reply_before_read)
+    replay = await workers.resume_task(owner, task_id, **reply)
+    assert completed is not None and replay["execution"] == completed["execution"]
+    assert replay["execution"]["turn"] == 2
 
 
 @pytest.mark.asyncio
@@ -3970,7 +4097,7 @@ async def test_worker_wakeup_waits_for_parent_reply_or_discards_replaced_parent(
         event = json.loads(latest.kwargs["input"]["messages"][0]["content"].split("\n", 1)[1])
         assert event["event"] == "waiting_for_input"
         if objective == "clarify project task":
-            assert event["pending_input"] == {"kind": "clarification", "question": "Which region?", "options": ["West"]}
+            assert event["pending_input"] == {"kind": "clarification", "question": "Which region?", "options": ["West"], "reply_to_execution_id": listed["execution"]["id"]}
         else:
             assert event["pending_input"] == {"kind": "interrupt", "question": "Continue?"}
         await asyncio.wait_for(asyncio.shield(latest.task), 5)

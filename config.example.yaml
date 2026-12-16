@@ -1160,8 +1160,10 @@ tools:
   # - name: web_search
   #   group: web
   #   use: deerflow.community.youcom.tools:web_search_tool
-  #   max_results: 5                  # Clamped to 1-100 by You.com
-  #   # api_key: $YDC_API_KEY         # Omit to use the keyless free tier
+  #   max_results: 5                       # Clamped to 1-100 by You.com
+  #   # include_domains: [example.com]     # Optional local filter for web and news results
+  #   # exclude_domains: [ads.example.com] # Exclusion wins, including for subdomains
+  #   # api_key: $YDC_API_KEY              # Omit to use the keyless free tier
 
   # Web fetch tool (uses Browserless - headless Chrome, self-hosted or cloud)
   # Browserless renders pages with a real headless Chrome, ideal for JavaScript-heavy

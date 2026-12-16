@@ -490,7 +490,7 @@ class SubagentBatchRepository:
             .exists()
         )
 
-    async def _fail_blocked_dependencies(self, session, batch, *, now):
+    async def _fail_blocked_dependencies(self, session, batch, *, now) -> bool:
         prerequisite = aliased(SubagentBatchItemRow)
         blocked = (
             select(SubagentBatchDependencyRow.item_id)
@@ -503,7 +503,7 @@ class SubagentBatchRepository:
         )
         blocked = blocked.union(select(SubagentBatchDependencyRow.item_id).join(blocked, SubagentBatchDependencyRow.prerequisite_id == blocked.c.item_id))
         if (await session.execute(select(blocked.c.item_id).limit(1))).first() is None:
-            return
+            return False
         changed = await session.execute(
             update(SubagentBatchItemRow)
             .where(
@@ -515,8 +515,7 @@ class SubagentBatchRepository:
             .returning(SubagentBatchItemRow.id)
             .execution_options(synchronize_session=False)
         )
-        if changed.first() is not None:
-            await self._refresh_batch_status(session, batch, now=now)
+        return changed.first() is not None
 
     async def claim_continuations(self, *, now: datetime, lease_owner: str, lease_seconds: int, limit: int = 8, exclude_batch_ids: tuple[str, ...] = ()) -> list[dict]:
         """Claim one follow-up after terminal results commit; retries retain the batch ID."""
@@ -750,7 +749,9 @@ class SubagentBatchRepository:
                         await session.refresh(item)
                         recovered_expired = True
 
-                if recovered_expired:
+                # Propagate expired failures even when the batch is paused.
+                blocked = await self._fail_blocked_dependencies(session, batch, now=now)
+                if recovered_expired or blocked:
                     await session.refresh(batch)
                     await self._refresh_batch_status(session, batch, now=now)
 
@@ -758,8 +759,6 @@ class SubagentBatchRepository:
                 # Retryable items remain queued until an explicit resume.
                 if batch.status == "paused":
                     continue
-
-                await self._fail_blocked_dependencies(session, batch, now=now)
 
                 # Delayed retries stay pending. A deadline makes them eligible
                 # for promotion, so they share the same window as new work.
@@ -1057,6 +1056,9 @@ class SubagentBatchRepository:
                 if not cancelled:
                     self._record_provider_unavailability(batch, provider_unavailable=provider_unavailable, succeeded=succeeded)
                 await session.flush()
+                # A manual retry can reset a failed prerequisite before the next poll.
+                if values["status"] == "failed":
+                    await self._fail_blocked_dependencies(session, batch, now=completed_at)
                 await self._refresh_batch_status(session, batch, now=completed_at)
             await session.commit()
             return True
@@ -1198,6 +1200,8 @@ class SubagentBatchRepository:
                 await session.refresh(batch)
                 if not cancelled and pauses_batch:
                     self._record_provider_unavailability(batch, provider_unavailable=True, succeeded=False)
+                if values["status"] == "failed":
+                    await self._fail_blocked_dependencies(session, batch, now=now)
                 await self._refresh_batch_status(session, batch, now=now)
             await session.commit()
             return True
