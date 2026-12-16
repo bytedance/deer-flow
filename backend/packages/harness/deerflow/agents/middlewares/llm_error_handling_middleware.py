@@ -24,7 +24,7 @@ from langchain.agents.middleware.types import (
 from langchain_core.messages import AIMessage, SystemMessage
 from langgraph.errors import GraphBubbleUp
 
-from deerflow.agents.middlewares.context_window import overflow_target_tokens, replace_request_messages, trim_messages_to_budget
+from deerflow.agents.middlewares.context_window import CONTEXT_TRIM_POLICY, overflow_target_tokens, replace_request_messages, trim_messages_to_budget
 from deerflow.agents.middlewares.model_response import append_visible_text, is_empty_stop_response, last_ai_message
 from deerflow.config.app_config import AppConfig
 from deerflow.models.request_admission import AdmissionError, RequestAdmission
@@ -102,6 +102,10 @@ def _is_context_overflow(exc: BaseException, *, status: int | None, code: Any) -
     # rule below); the status has to identify a rejected request, and the phrase
     # separates an overflow from unrelated 400s about parameters or schemas.
     return status in {400, 413, 422}
+
+
+def _is_output_cap(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 # Per-exception retry budget overrides.
@@ -443,9 +447,11 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
 
     def release_policy_parameters(self) -> dict[str, object]:
         return {
+            "context_trim_policy": CONTEXT_TRIM_POLICY,
             "empty_response_retry_limit": 1,
             "empty_response_retry_scope": "run",
             "error_classification": "structured_evidence_v1",
+            "overflow_retry_budget": "provider_scaled_v1",
         }
 
     def _max_attempts_for(self, exc: BaseException, reason: str = "transient") -> int:
@@ -860,12 +866,20 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         if isinstance(settings, dict):
             for key in ("max_tokens", "max_output_tokens"):
                 value = settings.get(key)
-                if isinstance(value, int) and value > 0:
+                if _is_output_cap(value):
                     return value
-        profile = getattr(getattr(request, "model", None), "profile", None)
+        model = getattr(request, "model", None)
+        # The model entry's max_tokens from config.yaml is a constructor field of
+        # the chat model (ChatOpenAI/ChatAnthropic ``max_tokens``, Gemini
+        # ``max_output_tokens``, Ollama ``num_predict``), not a request setting.
+        for attr in ("max_tokens", "max_completion_tokens", "max_output_tokens", "num_predict"):
+            value = getattr(model, attr, None)
+            if _is_output_cap(value):
+                return value
+        profile = getattr(model, "profile", None)
         if isinstance(profile, dict):
             value = profile.get("max_output_tokens")
-            if isinstance(value, int) and value > 0:
+            if _is_output_cap(value):
                 return value
         return None
 
