@@ -11,14 +11,6 @@ This section accumulates work toward the **2.3.0** milestone
 ([2.3.0](https://github.com/bytedance/deer-flow/milestone/4)).
 
 ### Added
-- **sandbox:** Provisioning now logs a structured `sandbox.provision_requested`
-  record (Gateway `stage=backend` per create request, provisioner
-  `stage=provisioner` per Pod build) with the sandbox id, configured/applied
-  `sandbox.environment` counts, the reserved keys that were dropped
-  (`AIO_BASH_MAX_SESSIONS`, `MAX_SHELL_SESSIONS`, `DEERFLOW_LARK_BROKER_URL`),
-  and a hash of the applied key set. Key names only, never values; INFO when
-  something was trimmed, DEBUG on a clean pass. ([#9300])
-
 - **video-generation:** The bundled skill gains a commercial short-form ad and multi-shot
   stitching workflow. A stdlib-only `scripts/preflight.py` deterministically validates 6-section
   beat-synced plain-text prompts before rendering: contiguous timecodes, `@Image` mapping against

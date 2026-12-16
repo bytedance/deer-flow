@@ -122,8 +122,14 @@ def test_keys_hash_is_stable_for_same_key_set(caplog, monkeypatch) -> None:
     assert hashes[0] == hashes[1]
 
 
-def _provider_config(monkeypatch, environment: dict[str, str], max_running: int = 3) -> dict:
-    """Run AioSandboxProvider._load_config against a stub app config."""
+def _provider_backend(monkeypatch, environment: dict[str, str], max_running: int = 3):
+    """Run _load_config + _create_backend against a stub app config.
+
+    Going through _create_backend (not constructing RemoteSandboxBackend
+    from loaded["operator_environment"] directly) is the point: if the
+    production wiring regressed to passing the full "environment" map,
+    these tests must fail.
+    """
     from deerflow.community.aio_sandbox import aio_sandbox_provider as provider_mod
 
     sandbox = SimpleNamespace(
@@ -144,18 +150,17 @@ def _provider_config(monkeypatch, environment: dict[str, str], max_running: int 
     config = SimpleNamespace(sandbox=sandbox, subagent_runtime=SimpleNamespace(max_running=max_running))
     monkeypatch.setattr(provider_mod, "get_app_config", lambda: config)
     provider = object.__new__(provider_mod.AioSandboxProvider)
-    return provider._load_config()
+    provider._config = provider._load_config()
+    return provider._config, provider._create_backend()
 
 
 def test_provider_generated_capacity_defaults_are_not_dropped_operator_keys(caplog, monkeypatch) -> None:
     # Empty operator environment: _load_config injects AIO_BASH_MAX_SESSIONS
     # into "environment", but the backend must see the operator map, so the
     # record is count == applied == 0 with no dropped keys at DEBUG.
-    loaded = _provider_config(monkeypatch, {})
+    loaded, backend = _provider_backend(monkeypatch, {})
     assert loaded["environment"]["AIO_BASH_MAX_SESSIONS"] == "50"
     assert loaded["operator_environment"] == {}
-
-    backend = _backend(loaded["operator_environment"])
     monkeypatch.setattr(requests, "post", lambda *args, **kwargs: _StubResponse())
     with caplog.at_level(logging.DEBUG, logger=BACKEND_LOGGER):
         backend._provisioner_create("thread-1", "sandbox-1")
@@ -171,11 +176,9 @@ def test_provider_generated_capacity_defaults_are_not_dropped_operator_keys(capl
 def test_provider_capacity_defaults_do_not_pollute_allowed_operator_keys(caplog, monkeypatch) -> None:
     # Only an allowed key configured, with subagent headroom forcing a
     # provider-generated MAX_SHELL_SESSIONS as well: still no dropped keys.
-    loaded = _provider_config(monkeypatch, {"LOG_LEVEL": "debug"}, max_running=12)
+    loaded, backend = _provider_backend(monkeypatch, {"LOG_LEVEL": "debug"}, max_running=12)
     assert loaded["environment"]["MAX_SHELL_SESSIONS"] == str(loaded["required_shell_sessions"])
     assert loaded["operator_environment"] == {"LOG_LEVEL": "debug"}
-
-    backend = _backend(loaded["operator_environment"])
     monkeypatch.setattr(requests, "post", lambda *args, **kwargs: _StubResponse())
     with caplog.at_level(logging.DEBUG, logger=BACKEND_LOGGER):
         backend._provisioner_create("thread-1", "sandbox-1")
