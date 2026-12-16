@@ -905,11 +905,22 @@ def _wait_for_initialization(generation: int | None) -> None:
         _init_condition.wait_for(lambda: _cache_initialized or _initializing_generation != generation)
 
 
-def _retry_catalog_current_locked(catalog: list[BaseTool] | None) -> bool:
-    """A failed retry may reuse only the same publication with live bindings."""
-    if catalog is None or _mcp_tools_cache is not catalog:
-        return False
-    return mcp_bindings_current(tuple(entry.result.binding for entry in _server_tool_cache.values() if entry.result.binding is not None))
+def _reconcile_discarded_discovery_locked(retry_catalog: list[BaseTool] | None) -> "MCPSessionPool | None":
+    """Discard a candidate while preserving a still-valid partial publication.
+
+    A file can disappear even after its signature was read. Decide from the
+    current revision under the publication lock and close any retired pool
+    outside that lock. Cold discovery has no previous catalog to preserve.
+    """
+    plan = _plan_mcp_reconciliation_locked(recheck_effective=retry_catalog is not None)
+    if plan is not None:
+        return _apply_mcp_reconciliation_locked(plan)
+    if retry_catalog is not None and _mcp_tools_cache is retry_catalog:
+        bindings = tuple(entry.result.binding for entry in _server_tool_cache.values() if entry.result.binding is not None)
+        if mcp_bindings_current(bindings):
+            return None
+    _invalidate_published_tools_locked()
+    return None
 
 
 async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None, _retry_servers: set[str] | None = None) -> list[BaseTool]:
@@ -1016,7 +1027,8 @@ async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None, 
                 # Search-mode loading returns an empty config if the file
                 # disappears. Preserve the same last-known-good catalog as
                 # ordinary cache reads until a new revision can be verified.
-                if loaded_path is None and _config_path is not None and _retry_catalog_current_locked(_retry_catalog):
+                if loaded_path is None and _config_path is not None and _retry_catalog is not None and _mcp_tools_cache is _retry_catalog:
+                    retired_before_claim = _reconcile_discarded_discovery_locked(_retry_catalog)
                     return _mcp_tools_cache or []
                 claimed_pool = get_session_pool()
                 if loaded_reset_signature != _cache_reset_marker_signature and _shared_reset_has_local_state_locked(claimed_pool):
@@ -1196,18 +1208,7 @@ async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None, 
                     publish = False
             if not publish:
                 logger.warning("MCP config or shared reset generation changed during initialization; discarding stale result")
-                # Reconcile against the revision observed now instead of forcing
-                # a whole-pool replacement: only servers whose connection
-                # identity changed (or that disappeared) lose their session.
-                plan = _plan_mcp_reconciliation_locked(recheck_effective=_retry_catalog is not None)
-                if plan is None:
-                    # A missing file invalidates the candidate, not the
-                    # partial publication that was serving concurrent readers.
-                    if post_sig is None and _retry_catalog_current_locked(_retry_catalog):
-                        return _mcp_tools_cache or []
-                    _invalidate_published_tools_locked()
-                else:
-                    retired_pool = _apply_mcp_reconciliation_locked(plan)
+                retired_pool = _reconcile_discarded_discovery_locked(_retry_catalog)
             else:
                 _server_tool_cache = pending_entries
                 _mcp_tools_cache = loaded_tools
@@ -1337,12 +1338,11 @@ def get_cached_mcp_tools(*, discovery_status: McpDiscoveryStatus | None = None, 
                 # Discovery can raise after a reset or policy edit. Reconcile
                 # before serving the same tools as concurrent readers.
                 with _init_condition:
-                    if not _retry_catalog_current_locked(retry_catalog):
+                    if _mcp_tools_cache is not retry_catalog:
                         return []
-                    plan = _plan_mcp_reconciliation_locked(recheck_effective=True)
-                    if plan is None:
+                    retired_pool = _reconcile_discarded_discovery_locked(retry_catalog)
+                    if _mcp_tools_cache is retry_catalog:
                         return published_tools()
-                    retired_pool = _apply_mcp_reconciliation_locked(plan)
                 if retired_pool is not None:
                     retired_pool.close_all_sync()
             return []

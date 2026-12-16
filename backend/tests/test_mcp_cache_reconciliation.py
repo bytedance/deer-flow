@@ -1397,7 +1397,7 @@ def test_partial_catalog_stays_available_during_retry(tmp_path, monkeypatch, rec
     assert len(agent_mcp_transport.discoveries) == 2
 
 
-@pytest.mark.parametrize("when", ["before", "during", "search"])
+@pytest.mark.parametrize("when", ["before", "search", "during", "after_probe"])
 def test_partial_retry_keeps_last_known_good_tools_when_config_disappears(tmp_path, monkeypatch, reconciler, agent_mcp_transport, discovery_session, when):
     path = tmp_path / "extensions_config.json"
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
@@ -1409,6 +1409,16 @@ def test_partial_retry_keeps_last_known_good_tools_when_config_disappears(tmp_pa
     agent_mcp_transport.fail_discovery = False
     if when == "during":
         agent_mcp_transport.before_list = path.unlink
+    elif when == "after_probe":
+        # Remove the file between the post-discovery signature and the
+        # stable read that verifies which revision produced these tools.
+        def remove_after_probe(config_path):
+            signature = get_config_signature(config_path)
+            if config_path == path and signature is not None:
+                path.unlink()
+            return signature
+
+        agent_mcp_transport.before_list = lambda: monkeypatch.setattr(cache_module, "_get_config_signature", remove_after_probe)
     else:
         path.unlink()
         if when == "search":
@@ -1418,16 +1428,17 @@ def test_partial_retry_keeps_last_known_good_tools_when_config_disappears(tmp_pa
     assert cache_module.get_cached_mcp_tools(selected_servers={"work", "other"}, discovery_status=status) is initial
     assert not status["complete"]
     assert not path.exists()
-    assert len(agent_mcp_transport.discoveries) == (2 if when == "during" else 1)
+    assert len(agent_mcp_transport.discoveries) == (2 if when in {"during", "after_probe"} else 1)
     assert cache_module.get_cached_mcp_tools() is initial
 
 
-@pytest.mark.parametrize("change", ["none", "policy", "reset"])
+@pytest.mark.parametrize("change", ["none", "policy", "reset", "binding"])
 def test_partial_retry_with_invalid_task_tools_serves_only_current_catalog(tmp_path, monkeypatch, reconciler, agent_mcp_transport, discovery_session, change, caplog):
     path = tmp_path / "extensions_config.json"
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
     toolset = {"name": "jobs", "submit_tool": "missing_submit", "status_tool": "poll_job", "cancel_tool": "cancel_job"}
-    _write_config(path, {"work": _http("https://mcp.example", task_toolsets=[toolset]), "other": {"type": "sse", "url": "https://mcp.example/other"}})
+    servers = {"work": _http("https://mcp.example", task_toolsets=[toolset]), "other": _stdio("fixture")}
+    _write_config(path, servers)
     agent_mcp_transport.fail_discovery = True
     initial = cache_module.get_cached_mcp_tools()
     assert [tool.name for tool in initial] == ["other_search"]
@@ -1437,6 +1448,9 @@ def test_partial_retry_with_invalid_task_tools_serves_only_current_catalog(tmp_p
         agent_mcp_transport.before_list = lambda: _write_config(path, {})
     elif change == "reset":
         agent_mcp_transport.before_list = lambda: _write_remote_marker(path, "new")
+    elif change == "binding":
+        pool = session_pool_module.get_session_pool()
+        agent_mcp_transport.before_list = lambda: pool.reconcile_bindings({"other": _fingerprint(servers, "other")}, [], domain="deployment", force_rebind=("other",))
 
     status = {"complete": True}
     tools = cache_module.get_cached_mcp_tools(selected_servers={"work", "other"}, discovery_status=status)
@@ -1447,7 +1461,11 @@ def test_partial_retry_with_invalid_task_tools_serves_only_current_catalog(tmp_p
         assert not tools
         agent_mcp_transport.before_list = None
         agent_mcp_transport.fail_discovery = True
-        assert cache_module.get_cached_mcp_tools() is not initial
+        refreshed = cache_module.get_cached_mcp_tools()
+        assert refreshed is not initial
+        if change != "policy":
+            assert [tool.name for tool in refreshed] == ["other_search"]
+            assert refreshed[0] is not initial[0]
     else:
         assert tools is initial
         assert cache_module.get_cached_mcp_tools() is initial
