@@ -1411,20 +1411,24 @@ def _partial_catalog_with_missing_server(path, agent_mcp_transport, *, invalid_t
     return initial, servers
 
 
-@pytest.mark.parametrize("when", ["before", "search", "during", "after_probe", "error_after_probe"])
+@pytest.mark.parametrize("when", ["before", "search", "during", "after_probe", "error_after_probe", "mount_after_probe"])
 def test_partial_retry_keeps_last_known_good_tools_when_config_disappears(tmp_path, monkeypatch, reconciler, agent_mcp_transport, discovery_session, when, caplog):
     path = tmp_path / "extensions_config.json"
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
-    initial, _ = _partial_catalog_with_missing_server(path, agent_mcp_transport, invalid_task=when == "error_after_probe")
+    marker = _write_remote_marker(path, "original") if when == "mount_after_probe" else None
+    invalid_task = when in {"error_after_probe", "mount_after_probe"}
+    initial, _ = _partial_catalog_with_missing_server(path, agent_mcp_transport, invalid_task=invalid_task)
     if when == "during":
         agent_mcp_transport.before_list = path.unlink
-    elif when in {"after_probe", "error_after_probe"}:
+    elif when == "after_probe" or invalid_task:
         # Lose the file between the signature and the stable read, either
         # at publication or when reconciling a failed discovery.
         def remove_after_probe(config_path):
             signature = get_config_signature(config_path)
             if config_path == path and signature is not None:
                 path.unlink()
+                if marker is not None:
+                    marker.unlink()
             return signature
 
         agent_mcp_transport.before_list = lambda: monkeypatch.setattr(cache_module, "_get_config_signature", remove_after_probe)
@@ -1438,33 +1442,48 @@ def test_partial_retry_keeps_last_known_good_tools_when_config_disappears(tmp_pa
     assert not status["complete"]
     assert not path.exists()
     assert len(agent_mcp_transport.discoveries) == (1 if when in {"before", "search"} else 2)
-    if when == "error_after_probe":
+    if invalid_task:
         assert "McpTaskConfigurationError" in caplog.text
     assert cache_module.get_cached_mcp_tools() is initial
 
 
-@pytest.mark.parametrize("loss", ["directory", "link", "link_and_reset"])
+@pytest.mark.parametrize("loss", ["directory", "link", "link_and_reset", "cwd_and_reset", "parent_and_reset"])
 def test_missing_config_uses_original_reset_marker(tmp_path, monkeypatch, reconciler, agent_mcp_transport, discovery_session, loss):
     target = tmp_path / "extensions_config.json"
-    path = target if loss == "directory" else tmp_path / "alias.json"
-    if path != target:
+    path = target
+    if loss in {"link", "link_and_reset"}:
+        path = tmp_path / "alias.json"
         symlink_or_skip(path, target)
-    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    elif loss == "parent_and_reset":
+        target = tmp_path / "source" / target.name
+        target.parent.mkdir()
+        alias = tmp_path / "alias"
+        symlink_or_skip(alias, target.parent, target_is_directory=True)
+        path = alias / target.name
+    elif loss == "cwd_and_reset":
+        monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", path.name if loss == "cwd_and_reset" else str(path))
     marker = _write_remote_marker(target, "original")
     initial, _ = _partial_catalog_with_missing_server(target, agent_mcp_transport)
 
     def disappear():
-        path.unlink()
+        if loss == "parent_and_reset":
+            alias.unlink()
+        else:
+            path.unlink()
+        if loss == "cwd_and_reset":
+            (tmp_path / "elsewhere").mkdir()
+            monkeypatch.chdir(tmp_path / "elsewhere")
         if loss == "directory":
             marker.unlink()
-        elif loss == "link_and_reset":
+        elif loss.endswith("_and_reset"):
             _write_remote_marker(target, "changed")
 
     agent_mcp_transport.before_list = disappear
     result = cache_module.get_cached_mcp_tools(selected_servers={"work", "other"})
     assert not path.exists()
     assert len(agent_mcp_transport.discoveries) == 2
-    if loss == "link_and_reset":
+    if loss.endswith("_and_reset"):
         assert not result
         assert not cache_module.get_cached_mcp_tools()
     else:
