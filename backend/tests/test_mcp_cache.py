@@ -1453,7 +1453,7 @@ def test_unverifiable_signature_is_not_treated_as_stable(cache_globals, monkeypa
 
 
 class TestLazyInitializationFailure:
-    """``get_cached_mcp_tools()`` must run discovery exactly once per call.
+    """A discovery exception must end the current lookup without a second attempt.
 
     The ``except RuntimeError`` fallback exists for ``asyncio.get_event_loop()``
     raising when no loop is set (non-main thread, or Python 3.14+). It must not

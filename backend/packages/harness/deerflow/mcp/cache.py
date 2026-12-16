@@ -905,6 +905,13 @@ def _wait_for_initialization(generation: int | None) -> None:
         _init_condition.wait_for(lambda: _cache_initialized or _initializing_generation != generation)
 
 
+def _retry_catalog_current_locked(catalog: list[BaseTool] | None) -> bool:
+    """A failed retry may reuse only the same publication with live bindings."""
+    if catalog is None or _mcp_tools_cache is not catalog:
+        return False
+    return mcp_bindings_current(tuple(entry.result.binding for entry in _server_tool_cache.values() if entry.result.binding is not None))
+
+
 async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None, _retry_servers: set[str] | None = None) -> list[BaseTool]:
     """Initialize and cache MCP tools.
 
@@ -987,7 +994,8 @@ async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None, 
                 retired_for_invalid.close_all_sync()
             logger.warning("Extensions config mcpLifecycle is invalid; aborting MCP tool discovery")
             raise RuntimeError("Extensions config contains an invalid mcpLifecycle; fix or remove it before using MCP tools") from None
-        loaded_reset_signature = _current_cache_reset_marker_signature(_resolve_config_path())
+        loaded_path = _resolve_config_path()
+        loaded_reset_signature = _current_cache_reset_marker_signature(loaded_path)
         # Claim the exact pool this generation owns under the same lock the
         # reset path takes, so verify-generation + capture-pool is one atomic
         # ownership handoff. A superseded initializer must never resolve the
@@ -1005,6 +1013,11 @@ async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None, 
                     logger.info("MCP cache was reset before tool discovery; discarding superseded initialization")
                     return []
 
+                # Search-mode loading returns an empty config if the file
+                # disappears. Preserve the same last-known-good catalog as
+                # ordinary cache reads until a new revision can be verified.
+                if loaded_path is None and _config_path is not None and _retry_catalog_current_locked(_retry_catalog):
+                    return _mcp_tools_cache or []
                 claimed_pool = get_session_pool()
                 if loaded_reset_signature != _cache_reset_marker_signature and _shared_reset_has_local_state_locked(claimed_pool):
                     # A shared reset published after the last staleness check but
@@ -1186,8 +1199,12 @@ async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None, 
                 # Reconcile against the revision observed now instead of forcing
                 # a whole-pool replacement: only servers whose connection
                 # identity changed (or that disappeared) lose their session.
-                plan = _plan_mcp_reconciliation_locked()
+                plan = _plan_mcp_reconciliation_locked(recheck_effective=_retry_catalog is not None)
                 if plan is None:
+                    # A missing file invalidates the candidate, not the
+                    # partial publication that was serving concurrent readers.
+                    if post_sig is None and _retry_catalog_current_locked(_retry_catalog):
+                        return _mcp_tools_cache or []
                     _invalidate_published_tools_locked()
                 else:
                     retired_pool = _apply_mcp_reconciliation_locked(plan)
@@ -1216,7 +1233,9 @@ def get_cached_mcp_tools(*, discovery_status: McpDiscoveryStatus | None = None, 
 
     An embedded client reports its selected deployment servers separately
     from user-scoped stdio. A published entry counts as a successful discovery
-    even when the server returned zero tools. Never retry within one call.
+    even when the server returned zero tools. Only a later lookup can retry
+    missing selected servers in a partial catalog. A configuration change
+    during discovery can restart initialization within the same lookup.
 
     If tools are not initialized, automatically initializes them.
     This ensures MCP tools work in both FastAPI and LangGraph Studio contexts.
@@ -1314,6 +1333,18 @@ def get_cached_mcp_tools(*, discovery_status: McpDiscoveryStatus | None = None, 
             if discovery_status is not None and selected_servers:
                 discovery_status["complete"] = False
             logger.error("Failed to lazy-initialize MCP tools (%s)", type(exc).__name__)
+            if retry_catalog is not None:
+                # Discovery can raise after a reset or policy edit. Reconcile
+                # before serving the same tools as concurrent readers.
+                with _init_condition:
+                    if not _retry_catalog_current_locked(retry_catalog):
+                        return []
+                    plan = _plan_mcp_reconciliation_locked(recheck_effective=True)
+                    if plan is None:
+                        return published_tools()
+                    retired_pool = _apply_mcp_reconciliation_locked(plan)
+                if retired_pool is not None:
+                    retired_pool.close_all_sync()
             return []
 
         with _init_lock:
