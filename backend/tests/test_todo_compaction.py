@@ -43,6 +43,22 @@ def _legacy_reminder(msg_id: str, *, additional_kwargs: dict | None = None) -> H
     )
 
 
+def _pre_2907_reminder(msg_id: str) -> HumanMessage:
+    return HumanMessage(
+        id=msg_id,
+        name=TODO_REMINDER_MESSAGE_NAME,
+        content=(
+            "<system_reminder>\n"
+            "Your todo list from earlier is no longer visible in the current context window, "
+            "but it is still active. Here is the current state:\n\n"
+            "STALE PRE-2907 TODO: [pending] Inspect the Gateway routes\n\n"
+            "Continue tracking and updating this todo list as you work. "
+            "Call `write_todos` whenever the status of any item changes.\n"
+            "</system_reminder>"
+        ),
+    )
+
+
 def _todos() -> list[dict[str, str]]:
     return [
         {"content": "Inspect the Gateway routes", "status": "completed"},
@@ -129,7 +145,37 @@ async def test_compaction_excludes_legacy_unstamped_todo_reminder(asynchronous):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("caller_shape", ["visible", "hidden-wrapper", "hidden-untrusted-legacy"])
+async def test_compaction_excludes_pre_2907_reminder_without_hidden_flag(asynchronous):
+    middleware = _middleware(trigger=4)
+    messages = [
+        SystemMessage(content="Document the project accurately.", id="system"),
+        HumanMessage(content="Document the Gateway routes.", id="current-user"),
+        AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"path": "a.py"}, "id": "call-1"}], id="ai-1"),
+        ToolMessage(content="result 1", tool_call_id="call-1", name="read_file", id="tool-1"),
+        _pre_2907_reminder("legacy-todo"),
+        AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"path": "b.py"}, "id": "call-2"}], id="ai-2"),
+        ToolMessage(content="result 2", tool_call_id="call-2", name="read_file", id="tool-2"),
+        AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"path": "c.py"}, "id": "call-3"}], id="ai-3"),
+        ToolMessage(content="result 3", tool_call_id="call-3", name="read_file", id="tool-3"),
+    ]
+    state = {"messages": messages, "todos": _todos()}
+    original = deepcopy(state)
+    runtime = SimpleNamespace(context={"thread_id": "docs", "run_id": "docs-run"})
+
+    result = await middleware.acompact_state(state, runtime) if asynchronous else middleware.compact_state(state, runtime)
+
+    assert result is not None
+    assert all(message.id != "legacy-todo" for message in result.messages_to_summarize)
+    assert all(message.id != "legacy-todo" for message in result.preserved_messages)
+    assert any(message.id == "current-user" for message in result.preserved_messages)
+    call = middleware.model.ainvoke.call_args if asynchronous else middleware.model.invoke.call_args
+    assert "STALE PRE-2907 TODO" not in str(call)
+    assert state == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("caller_shape", ["visible", "hidden-wrapper", "hidden-untrusted-legacy", "human-input-response"])
 async def test_compaction_preserves_caller_text_named_todo_reminder(asynchronous, caller_shape):
     middleware = _middleware(trigger=4)
     if caller_shape == "visible":
@@ -140,6 +186,20 @@ async def test_compaction_preserves_caller_text_named_todo_reminder(asynchronous
             id="caller-request",
             name=TODO_REMINDER_MESSAGE_NAME,
             additional_kwargs={"hide_from_ui": True},
+        )
+    elif caller_shape == "human-input-response":
+        caller = _legacy_reminder(
+            "caller-request",
+            additional_kwargs={
+                "human_input_response": {
+                    "version": 1,
+                    "kind": "human_input_response",
+                    "source": "ask_clarification",
+                    "request_id": "clarification:call-1",
+                    "response_kind": "text",
+                    "value": "Use Postgres",
+                }
+            },
         )
     else:
         caller = _legacy_reminder("caller-request", additional_kwargs={UNTRUSTED_INPUT_KEY: True})

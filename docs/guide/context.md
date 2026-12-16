@@ -71,8 +71,8 @@ historical user messages do not grant current authorization. See
 
 Automatic and manual compaction exclude rendered todo reminder messages from both
 the summary input and retained context; a caller-supplied message that reuses the
-`todo_reminder` name or hidden flag remains conversation history. The current todo
-list stays in thread state.
+`todo_reminder` name or hidden flag remains conversation history, including valid
+human-input replies. The current todo list stays in thread state.
 Manual thread-state updates and run input must send it as a list of objects with
 string `content` and a `pending` / `in_progress` / `completed` status (a missing
 status defaults to `pending`); another shape is rejected with HTTP 400, and an
