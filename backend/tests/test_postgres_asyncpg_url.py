@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from alembic import context
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -147,21 +148,30 @@ async def test_direct_engine_translates_libpq_options(monkeypatch, option, overr
 
 
 @pytest.mark.asyncio
-async def test_raw_libpq_url_bootstraps_through_database_config():
+async def test_raw_libpq_url_bootstraps_through_database_config(monkeypatch):
     uri = os.environ.get("TEST_POSTGRES_URI")
     if not uri:
         pytest.skip("requires TEST_POSTGRES_URI")
     schema = "asyncpg_url_" + uuid4().hex
     base = make_url(uri).difference_update_query(["application_name", "connect_timeout"])
     uri = base.render_as_string(hide_password=False)
-    uri += ("&" if base.query else "?") + "application_name=web+app&connect_timeout=+5"
+    uri += ("&" if base.query else "?") + "application_name=web%20app+worker&connect_timeout=+5"
     config = DatabaseConfig(backend="postgres", postgres_url=uri, postgres_schema=schema)
+    migration_names = []
+    run_migrations = context.run_migrations
+
+    def record_migration_name():
+        migration_names.append(context.get_bind().scalar(text("SHOW application_name")))
+        run_migrations()
+
+    monkeypatch.setattr(context, "run_migrations", record_migration_name)
     cleanup = create_async_engine(config.app_sqlalchemy_url)
     try:
         await engine_mod.init_engine_from_config(config)
+        assert migration_names == ["web app+worker"]
         async with engine_mod.get_engine().connect() as conn:
             assert await conn.scalar(text("SELECT current_schema()")) == schema
-            assert await conn.scalar(text("SHOW application_name")) == "web+app"
+            assert await conn.scalar(text("SHOW application_name")) == "web app+worker"
             assert await conn.scalar(text("SELECT version_num FROM alembic_version"))
             assert await conn.scalar(text("SELECT to_regclass('runs')")) == "runs"
         assert config.postgres_url == uri

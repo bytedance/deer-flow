@@ -101,6 +101,7 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from deerflow.persistence.postgres_url import with_asyncpg_options
 from deerflow.utils.file_io import await_drained
 
 logger = logging.getLogger(__name__)
@@ -299,18 +300,11 @@ def _escape_url_for_alembic(url: str) -> str:
 def _alembic_safe_url(engine: AsyncEngine) -> str:
     """Render *engine*'s URL in a form alembic ``set_main_option`` accepts.
 
-    Two pitfalls handled:
-
-    1. ``str(engine.url)`` (and ``URL.render_as_string()`` without args) masks
-       the password as ``***`` -- so alembic's stamp/upgrade would open its own
-       connection with garbage credentials and fail at runtime, even though
-       the live engine connects fine. Fix: ``render_as_string(hide_password=False)``.
-    2. ConfigParser interpolation on ``%`` -- delegated to
-       ``_escape_url_for_alembic`` so the rule is shared with the autogen
-       script.
+    Pass the URL object to preserve the password and encode spaces as ``%20``
+    before ConfigParser escaping. SQLAlchemy's default query rendering uses
+    ``+`` for spaces, which the libpq option parser reads literally.
     """
-    rendered = engine.url.render_as_string(hide_password=False)
-    return _escape_url_for_alembic(rendered)
+    return _escape_url_for_alembic(with_asyncpg_options(engine.url))
 
 
 def _get_alembic_config(engine: AsyncEngine, *, postgres_schema: str = "") -> AlembicConfig:
