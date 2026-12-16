@@ -444,8 +444,18 @@ Gateway needs outbound internet access for that step (it falls back to a
 bottom-line pinned version if the release lookup fails). The settings page shows
 the installed version and, when available, the newest published version so an
 admin can reinstall to upgrade. Air-gapped deployments can pre-stage the archive
-and point `DEER_FLOW_LARK_CLI_SKILLS_ARCHIVE` at the local file. Integrity does
-not depend on a pinned archive byte hash (GitHub does not guarantee stable
+and point `DEER_FLOW_LARK_CLI_SKILLS_ARCHIVE` at the local file.
+
+For online installs, the Gateway checks the archive against the selected CLI's
+`lark-cli skills list` output. A failed listing or a mismatched pack stops the
+install. For offline installs, the administrator supplies the trusted archive.
+The Gateway reads its top-level `lark-*` skills without contacting GitHub.
+Both paths require `lark-shared`, validate each skill's name and declared
+`metadata.requires.skills` dependencies, and save the inventory in the
+installation manifest. Settings uses this inventory for the expected count
+and checks the installed files and each user's enabled state separately.
+
+Integrity does not depend on a pinned archive byte hash (GitHub does not guarantee stable
 source-archive bytes); instead the download is restricted to the official GitHub
 host, every archive member passes structural safety guards, and a content hash
 of the effective installed skill tree (including DeerFlow's injected shared
