@@ -23,10 +23,9 @@ from typing import Any, override
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
-from langchain_core.messages import SystemMessage
 from langchain_core.messages.utils import count_tokens_approximately
 
-from deerflow.agents.middlewares.context_window import replace_request_messages, trim_messages_to_budget
+from deerflow.agents.middlewares.context_window import replace_request_messages, system_prompt_tokens, tool_schema_tokens, trim_messages_to_budget
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +43,15 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
         super().__init__()
         self._max_input_tokens = max_input_tokens if isinstance(max_input_tokens, int) and max_input_tokens > 0 else None
         self._output_reserve_tokens = output_reserve_tokens if isinstance(output_reserve_tokens, int) and output_reserve_tokens > 0 else None
+        # Serializing every schema costs milliseconds with large MCP catalogs and
+        # the bound tool list rarely changes between calls, so the last count is
+        # kept with the exact tool objects it was taken from.
+        self._tool_tokens_cache: tuple[tuple[Any, ...], int] | None = None
+        # When the system prompt and tool schemas alone exceed the budget, every
+        # model call takes the same pass-through branch. Only the last overhead
+        # reported is kept, as (fixed tokens, budget), so the warning fires once
+        # per overhead rather than once per call.
+        self._reported_fixed_overflow: tuple[int, int] | None = None
 
     @classmethod
     def from_model_config(cls, model_config: Any) -> ContextBudgetMiddleware:
@@ -57,7 +65,23 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
             "output_reserve_tokens": self._output_reserve_tokens,
             "default_output_reserve_ratio": _DEFAULT_OUTPUT_RESERVE_RATIO,
             "min_output_reserve_tokens": _MIN_OUTPUT_RESERVE_TOKENS,
+            "fixed_request_tokens": "system_prompt+tool_schemas",
         }
+
+    def _tool_tokens(self, request: ModelRequest) -> int:
+        tools = getattr(request, "tools", None)
+        if not isinstance(tools, list) or not tools:
+            return 0
+        # Keyed by identity: a bound tool's name, description and schema do not
+        # change in place (customizations copy the tool), so the same objects
+        # serialize to the same count.
+        key = tuple(tools)
+        cached = self._tool_tokens_cache
+        if cached is not None and len(cached[0]) == len(key) and all(a is b for a, b in zip(cached[0], key)):
+            return cached[1]
+        tokens = tool_schema_tokens(tools)
+        self._tool_tokens_cache = (key, tokens)
+        return tokens
 
     def _budget_for(self, request: ModelRequest) -> int | None:
         window = self._max_input_tokens
@@ -78,15 +102,22 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
         budget = self._budget_for(request)
         if budget is None:
             return request
-        system_message = getattr(request, "system_message", None)
-        system_tokens = count_tokens_approximately([system_message]) if isinstance(system_message, SystemMessage) else 0
+        # The provider counts the system prompt and the bound tool schemas with
+        # the messages; neither shrinks when history is trimmed. This guard runs
+        # inside the deferred-tool filter, so it sees the tools actually bound.
+        system_tokens = system_prompt_tokens(request) + self._tool_tokens(request)
         total = count_tokens_approximately(list(messages)) + system_tokens
         if total <= budget:
             return request
         message_budget = budget - system_tokens
         if message_budget <= 0:
-            logger.warning(
-                "Request exceeds the model context window and the system message alone fills the budget: tokens=%d budget=%d system=%d",
+            # Whether this branch is taken depends only on the fixed overhead
+            # and the budget, not on history, so one report per pair suffices.
+            signature = (system_tokens, budget)
+            log = logger.debug if signature == self._reported_fixed_overflow else logger.warning
+            self._reported_fixed_overflow = signature
+            log(
+                "Request exceeds the model context window and the system prompt and tool schemas alone fill the budget: tokens=%d budget=%d fixed=%d",
                 total,
                 budget,
                 system_tokens,

@@ -21,10 +21,10 @@ from langchain.agents.middleware.types import (
     ModelRequest,
     ModelResponse,
 )
-from langchain_core.messages import AIMessage, SystemMessage
+from langchain_core.messages import AIMessage
 from langgraph.errors import GraphBubbleUp
 
-from deerflow.agents.middlewares.context_window import overflow_target_tokens, replace_request_messages, trim_messages_to_budget
+from deerflow.agents.middlewares.context_window import overflow_target_tokens, replace_request_messages, system_prompt_tokens, tool_schema_tokens, trim_messages_to_budget
 from deerflow.agents.middlewares.model_response import append_visible_text, is_empty_stop_response, last_ai_message
 from deerflow.config.app_config import AppConfig
 from deerflow.models.request_admission import AdmissionError, RequestAdmission
@@ -450,6 +450,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             "empty_response_retry_limit": 1,
             "empty_response_retry_scope": "run",
             "error_classification": "structured_evidence_v1",
+            "overflow_fixed_request_tokens": "system_prompt+tool_schemas",
             "overflow_retry_budget": "provider_scaled_v1",
         }
 
@@ -889,13 +890,26 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         messages = getattr(request, "messages", None)
         if not isinstance(messages, list):
             return None
-        # The provider counts the static system prompt too, so it comes out of the
-        # budget before the history is trimmed; otherwise a large prompt leaves the
-        # retry over the same limit it was supposed to clear.
-        system_message = getattr(request, "system_message", None)
-        system_tokens = count_tokens_approximately([system_message]) if isinstance(system_message, SystemMessage) else 0
-        current = count_tokens_approximately(list(messages)) + system_tokens
-        target = overflow_target_tokens(exc, _extract_error_detail(exc), current, output_reserve_tokens=self._declared_output_cap(request)) - system_tokens
+        # The provider counts the static system prompt and the bound tool schemas
+        # too, so they come out of the budget before the history is trimmed;
+        # otherwise a large prompt or tool catalog leaves the retry over the same
+        # limit it was supposed to clear.
+        detail = _extract_error_detail(exc)
+        output_cap = self._declared_output_cap(request)
+        system_tokens = system_prompt_tokens(request)
+        tool_tokens = tool_schema_tokens(getattr(request, "tools", None))
+        prompt_tokens = count_tokens_approximately(list(messages)) + system_tokens
+        if tool_tokens:
+            target = overflow_target_tokens(exc, detail, prompt_tokens + tool_tokens, output_reserve_tokens=output_cap) - system_tokens - tool_tokens
+            trimmed = trim_messages_to_budget(messages, target_tokens=target) if target > 0 else None
+            if trimmed is not None:
+                return replace_request_messages(request, trimmed)
+            # This middleware wraps the deferred-tool filter, so request.tools can
+            # still hold schemas the provider never receives. When reserving them
+            # leaves nothing to trim toward, retry with the system-prompt reserve
+            # alone, sized as if no tools were bound, so counting tools never
+            # cancels a retry that would have been sent without them.
+        target = overflow_target_tokens(exc, detail, prompt_tokens, output_reserve_tokens=output_cap) - system_tokens
         if target <= 0:
             return None
         trimmed = trim_messages_to_budget(messages, target_tokens=target)

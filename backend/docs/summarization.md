@@ -409,8 +409,14 @@ larger than the model's input window. DeerFlow handles that case at the model
 boundary without changing stored history.
 
 Before the call, `ContextBudgetMiddleware` compares an approximate token count
-for the request messages and the static system prompt with the model entry's
-`context_window`, less room for the completion and provider framing. If the
+for the request messages, the static system prompt and the bound tool schemas
+with the model entry's `context_window`, less room for the completion and
+provider framing. The system prompt and tool schemas are fixed overhead: they
+are never trimmed, so they come out of the budget before history is trimmed. Each
+tool schema is counted on its own, so one schema that cannot be serialized is left
+out of the estimate without dropping the rest of the catalog. When the fixed
+overhead alone exceeds the budget, the request is passed through unchanged and a
+warning is logged once for that overhead and budget, not on every call. If the
 request is over budget, the middleware edits only the outgoing request copy. It
 keeps the leading system messages and the current user turn, keeps each
 tool-call/tool-result pair together, shortens older tool output first, and then
@@ -423,7 +429,11 @@ same request-only trim. It reserves space for output and uses the provider's
 reported prompt count, when available, to convert the remaining budget into
 local token estimates. If the provider omits the limit or the calculated budget
 would still fit the rejected request, the retry targets 60% of the original
-estimated token count. If the current turn alone exceeds the budget, the
+estimated token count. It reserves the system prompt and bound tool schemas the
+same way. Because it wraps the deferred-tool filter, its tool list can include
+schemas the provider never receives; when reserving them leaves no request it
+can trim to, it sizes the retry as if no tools were bound, so counting tools
+never cancels a retry. If the current turn alone exceeds the budget, the
 middleware reports the error without sending an unchanged request. The
 proactive guard also does nothing when the model entry has no
 `context_window`; in that deployment, the provider-specific recovery path is the

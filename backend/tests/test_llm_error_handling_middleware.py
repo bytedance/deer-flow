@@ -591,6 +591,7 @@ def test_empty_response_error_uses_one_retry_budget() -> None:
         "empty_response_retry_limit": 1,
         "empty_response_retry_scope": "run",
         "error_classification": "structured_evidence_v1",
+        "overflow_fixed_request_tokens": "system_prompt+tool_schemas",
         "overflow_retry_budget": "provider_scaled_v1",
     }
 
@@ -3578,6 +3579,85 @@ def test_overflow_retry_counts_the_static_system_prompt() -> None:
     system_tokens = count_tokens_approximately([system_message])
     delivered = count_tokens_approximately(seen[1]) + system_tokens
     assert delivered <= 540
+
+
+def _wide_tool(name: str, description_chars: int) -> StructuredTool:
+    def run(query: str) -> str:
+        return query
+
+    return StructuredTool.from_function(run, name=name, description="d" * description_chars)
+
+
+def test_overflow_retry_counts_bound_tool_schemas() -> None:
+    # Bound tool schemas share the window with the messages and cannot be
+    # trimmed. Without reserving them the target sits above the message
+    # estimate, the trim finds nothing to drop and the 400 surfaces unretried.
+    middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
+    messages = [HumanMessage(content="old-" + "x" * 300) for _ in range(5)]
+    messages.append(HumanMessage(content="latest question"))
+    tools = [_wide_tool(f"tool_{index}", 600) for index in range(2)]
+    tool_tokens = count_tokens_approximately([], tools=tools)
+    assert count_tokens_approximately(messages) < 540 < count_tokens_approximately(messages) + tool_tokens
+    seen: list[list[Any]] = []
+    attempts = 0
+
+    async def handler(request) -> AIMessage:
+        nonlocal attempts
+        attempts += 1
+        seen.append(list(request.messages))
+        if attempts == 1:
+            raise FakeError(
+                "Error code: 400 - This model's maximum context length is 600 tokens. However, your messages resulted in 900 tokens.",
+                status_code=400,
+                code="context_length_exceeded",
+            )
+        return AIMessage(content="recovered")
+
+    request = SimpleNamespace(messages=messages, system_message=None, tools=tools)
+    result = asyncio.run(middleware.awrap_model_call(request, handler))
+
+    assert isinstance(result, AIMessage)
+    assert result.content == "recovered"
+    assert attempts == 2
+    assert count_tokens_approximately(seen[1]) + tool_tokens <= 540
+
+
+@pytest.mark.parametrize(
+    ("error_text", "tool_chars", "latest_chars", "message_budget"),
+    [
+        # The tool reserve alone exceeds the stated limit.
+        ("Error code: 400 - This model's maximum context length is 300 tokens.", 1200, 10, 270),
+        # No stated limit: the 60% fallback must not be sized from the tool count.
+        ("Error code: 400 - prompt is too long for this model", 1200, 10, None),
+        # The tool reserve leaves a positive target smaller than the current turn.
+        ("Error code: 400 - This model's maximum context length is 600 tokens.", 500, 800, 540),
+    ],
+    ids=["tools-exceed-limit", "no-stated-limit", "reserve-below-current-turn"],
+)
+def test_overflow_retry_is_not_cancelled_by_tool_schemas(error_text: str, tool_chars: int, latest_chars: int, message_budget: int | None) -> None:
+    # The overflow retry wraps the deferred-tool filter, so request.tools may
+    # hold schemas the provider never receives. Counting them must never cancel
+    # a retry that the system-prompt reserve alone would send.
+    middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
+    messages = [HumanMessage(content="old-" + "x" * 300) for _ in range(5)]
+    messages.append(HumanMessage(content="latest " + "y" * latest_chars))
+    tools = [_wide_tool(f"deferred_{index}", tool_chars) for index in range(3)]
+    if message_budget is None:
+        message_budget = int(count_tokens_approximately(messages) * 0.6)
+    seen: list[list[Any]] = []
+
+    async def handler(request) -> AIMessage:
+        seen.append(list(request.messages))
+        if len(seen) == 1:
+            raise FakeError(error_text, status_code=400, code="context_length_exceeded")
+        return AIMessage(content="recovered")
+
+    request = SimpleNamespace(messages=messages, system_message=None, tools=tools)
+    result = asyncio.run(middleware.awrap_model_call(request, handler))
+
+    assert result.content == "recovered"
+    assert len(seen) == 2
+    assert count_tokens_approximately(seen[1]) <= message_budget
 
 
 def test_overflow_trim_retry_runs_with_retry_max_attempts_one() -> None:
