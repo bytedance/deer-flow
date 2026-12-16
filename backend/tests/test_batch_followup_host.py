@@ -521,13 +521,14 @@ async def test_source_error_preserves_accepted_items_and_suppresses_followups(ba
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_only", [False, True], ids=["assistant-reply", "tool-only"])
-async def test_worker_wakes_the_same_waiting_goal_and_accounts_once(batch_host, monkeypatch, tool_only):
+@pytest.mark.parametrize("ending", ["assistant-reply", "tool-only", "empty-reply", "thinking-only"])
+async def test_worker_wakes_the_same_waiting_goal_and_accounts_once(batch_host, monkeypatch, ending):
     from app.gateway import services
     from deerflow.agents.thread_state import ThreadState
     from deerflow.runtime.goal import build_goal_state, write_thread_goal
     from deerflow.subagents.batch_runtime import BatchSubmitRequest
 
+    tool_only = ending != "assistant-reply"
     controller, batch, repo, runs, state, _ = batch_host
     goal = build_goal_state("Finish the requested work", max_continuations=2)
     goal["last_evaluation"] = {"blocker": "external_wait", "stand_down_reason": "blocked:external_wait"}
@@ -561,7 +562,12 @@ async def test_worker_wakes_the_same_waiting_goal_and_accounts_once(batch_host, 
             )
             call_id = f"batch-{len(observed)}"
             call = AIMessage(content="", tool_calls=[{"name": "batch_task", "args": {}, "id": call_id}])
-            return {"messages": [call, ToolMessage(content="Second batch submitted", name="batch_task", tool_call_id=call_id)]}
+            messages = [call, ToolMessage(content="Second batch submitted", name="batch_task", tool_call_id=call_id)]
+            if ending == "empty-reply":
+                messages.append(AIMessage(content=""))
+            elif ending == "thinking-only":
+                messages.append(AIMessage(content=[{"type": "thinking", "thinking": "Waiting for the second batch."}]))
+            return {"messages": messages}
         return {"messages": [AIMessage(content="The requested work is finished.")]}
 
     async def evaluated(*args, **kwargs):

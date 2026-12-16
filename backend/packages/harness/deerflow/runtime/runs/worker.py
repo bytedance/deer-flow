@@ -3075,6 +3075,16 @@ def _has_durable_goal_turn_receipt(checkpoint_tuple: Any, messages: list[Any]) -
     return False
 
 
+def _goal_turn_has_tool_result(messages: list[Any]) -> bool:
+    """A model may append an empty or thinking-only reply after a tool result."""
+    for message in reversed(messages):
+        if starts_goal_turn(message):
+            return False
+        if _message_type(message) == "tool":
+            return True
+    return False
+
+
 def _ends_on_human_input_request(messages: list[Any]) -> bool:
     """Return true when the turn ended on a Human Input Card the user has not answered.
 
@@ -3329,8 +3339,7 @@ async def _prepare_goal_continuation_input(
                 and previous.get("stand_down_reason") == "blocked:external_wait"
                 and checkpoint_id_before is not None
                 and not getattr(checkpoint_tuple, "pending_writes", None)
-                and bool(messages)
-                and _message_type(messages[-1]) == "tool"
+                and _goal_turn_has_tool_result(messages)
             ):
                 evaluation["blocker"] = "external_wait"
                 stand_down_reason = "blocked:external_wait"
