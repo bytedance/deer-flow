@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import threading
+import weakref
 from pathlib import Path
 
 import pytest
@@ -922,6 +924,92 @@ async def test_record_workspace_changes_reloads_text_for_late_changes(tmp_path, 
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("force_fallback", [False, True], ids=["retry", "fallback"])
+async def test_record_workspace_changes_releases_discarded_snapshot_before_rescan(tmp_path, monkeypatch, force_fallback):
+    from deerflow.config import paths as paths_module
+
+    monkeypatch.setattr(paths_module, "_paths", Paths(tmp_path))
+    user_id = get_effective_user_id()
+    paths_module.get_paths().ensure_thread_dirs("thread-1", user_id=user_id)
+    workspace = paths_module.get_paths().sandbox_work_dir("thread-1", user_id=user_id)
+    (workspace / "edit.txt").write_text("old\n", encoding="utf-8")
+    before = await capture_workspace_snapshot("thread-1", user_id=user_id)
+
+    real_scan = recorder.scan_workspace_roots
+    text_scan_count = 0
+    previous_refs: list[weakref.ref] = []
+    released_before_rescan: list[bool] = []
+
+    def _inspect_previous_snapshot_and_edit(*args, **kwargs):
+        nonlocal text_scan_count
+        if kwargs.get("include_text"):
+            text_scan_count += 1
+            if previous_refs:
+                gc.collect()
+                released_before_rescan.append(all(ref() is None for ref in previous_refs))
+                previous_refs.clear()
+            if text_scan_count == 1:
+                (workspace / "edit.txt").write_text("new\n", encoding="utf-8")
+            elif force_fallback and text_scan_count == 2:
+                (workspace / "late.txt").write_text("late\n", encoding="utf-8")
+        result = real_scan(*args, **kwargs)
+        if kwargs.get("include_text"):
+            previous_refs.append(weakref.ref(result))
+            previous_refs.extend(weakref.ref(snapshot_file) for snapshot_file in result.files.values())
+        return result
+
+    monkeypatch.setattr(recorder, "scan_workspace_roots", _inspect_previous_snapshot_and_edit)
+    store = MemoryRunEventStore()
+    await record_workspace_changes(store, "thread-1", "run-1", before, user_id=user_id)
+
+    expected_scans = 3 if force_fallback else 2
+    assert text_scan_count == expected_scans
+    assert released_before_rescan == [True] * (expected_scans - 1)
+    events = await store.list_events("thread-1", "run-1", event_types=["workspace_changes"])
+    assert len(events) == 1
+
+
+@pytest.mark.anyio
+async def test_record_workspace_changes_does_not_retry_for_baseline_unavailable_reason(tmp_path, monkeypatch):
+    from deerflow.config import paths as paths_module
+
+    monkeypatch.setattr(paths_module, "_paths", Paths(tmp_path))
+    user_id = get_effective_user_id()
+    paths_module.get_paths().ensure_thread_dirs("thread-1", user_id=user_id)
+    workspace = paths_module.get_paths().sandbox_work_dir("thread-1", user_id=user_id)
+    late_path = workspace / "late.txt"
+    late_path.write_bytes(b"\x00\x01binary\n")
+    before = await capture_workspace_snapshot("thread-1", user_id=user_id)
+    assert before.files["/mnt/user-data/workspace/late.txt"].content_unavailable_reason == "binary"
+
+    real_scan = recorder.scan_workspace_roots
+    text_scan_count = 0
+
+    def _replace_binary_with_text_before_first_text_scan(*args, **kwargs):
+        nonlocal text_scan_count
+        if kwargs.get("include_text"):
+            text_scan_count += 1
+            if text_scan_count == 1:
+                late_path.write_text("now text\n", encoding="utf-8")
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(recorder, "scan_workspace_roots", _replace_binary_with_text_before_first_text_scan)
+    store = MemoryRunEventStore()
+    await record_workspace_changes(store, "thread-1", "run-1", before, user_id=user_id)
+
+    assert text_scan_count == 1
+    events = await store.list_events("thread-1", "run-1", event_types=["workspace_changes"])
+    assert len(events) == 1
+    payload = events[0]["metadata"]["workspace_changes"]
+    changes = {file["path"]: file for file in payload["files"]}
+    change = changes["/mnt/user-data/workspace/late.txt"]
+    assert change["status"] == "modified"
+    assert change["diff"] == ""
+    assert change["diff_unavailable_reason"] == "binary"
+    assert (change["additions"], change["deletions"]) == (0, 0)
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("kind", ["deleted", "binary", "large", "sensitive", "symlink"])
 async def test_record_workspace_changes_does_not_retry_for_changes_without_text(tmp_path, monkeypatch, kind):
     from deerflow.config import paths as paths_module
@@ -984,6 +1072,7 @@ async def test_record_workspace_changes_fallback_loads_only_changed_text(tmp_pat
     real_scan = recorder.scan_workspace_roots
     text_scan_count = 0
     selections = []
+    baselines = []
     snapshots = []
 
     def _write_a_new_path_between_text_scans(*args, **kwargs):
@@ -994,7 +1083,9 @@ async def test_record_workspace_changes_fallback_loads_only_changed_text(tmp_pat
                 (workspace / "first.txt").write_text("one\n", encoding="utf-8")
             elif text_scan_count == 2:
                 (workspace / "second.txt").write_text("two\n", encoding="utf-8")
-            selections.append(kwargs.get("text_paths"))
+            selection = kwargs.get("text_paths")
+            selections.append(None if selection is None else set(selection))
+            baselines.append(kwargs.get("changed_since"))
         result = real_scan(*args, **kwargs)
         if kwargs.get("include_text"):
             snapshots.append(result)
@@ -1004,15 +1095,76 @@ async def test_record_workspace_changes_fallback_loads_only_changed_text(tmp_pat
     store = MemoryRunEventStore()
     await record_workspace_changes(store, "thread-1", "run-1", before, user_id=user_id)
 
+    first = "/mnt/user-data/workspace/first.txt"
+    second = "/mnt/user-data/workspace/second.txt"
     assert text_scan_count == 3
-    assert selections[-1] == {
-        "/mnt/user-data/workspace/first.txt",
-        "/mnt/user-data/workspace/second.txt",
-    }
+    assert selections == [set(), {first}, set()]
+    assert baselines[:2] == [None, None]
+    assert baselines[2] is before
+    assert snapshots[-1].files[first].text == "one\n"
+    assert snapshots[-1].files[second].text == "two\n"
     assert snapshots[-1].files["/mnt/user-data/workspace/unchanged.txt"].text is None
     events = await store.list_events("thread-1", "run-1", event_types=["workspace_changes"])
     payload = events[0]["metadata"]["workspace_changes"]
-    assert {file["path"] for file in payload["files"]} == selections[-1]
+    assert {file["path"] for file in payload["files"]} == {first, second}
+
+
+@pytest.mark.anyio
+async def test_record_workspace_changes_fallback_diffs_paths_changed_at_fallback_start(tmp_path, monkeypatch):
+    from deerflow.config import paths as paths_module
+
+    monkeypatch.setattr(paths_module, "_paths", Paths(tmp_path))
+    user_id = get_effective_user_id()
+    paths_module.get_paths().ensure_thread_dirs("thread-1", user_id=user_id)
+    workspace = paths_module.get_paths().sandbox_work_dir("thread-1", user_id=user_id)
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (workspace / name).write_text(f"{name}-old\n", encoding="utf-8")
+    (workspace / "unchanged.txt").write_text("keep\n", encoding="utf-8")
+    before = await capture_workspace_snapshot("thread-1", user_id=user_id)
+
+    real_scan = recorder.scan_workspace_roots
+    text_scan_count = 0
+    retained_text: list[set[str]] = []
+
+    def _change_next_path_before_text_scan(*args, **kwargs):
+        nonlocal text_scan_count
+        if kwargs.get("include_text"):
+            text_scan_count += 1
+            if text_scan_count == 1:
+                (workspace / "a.txt").write_text("a.txt-new\n", encoding="utf-8")
+            elif text_scan_count == 2:
+                (workspace / "b.txt").write_text("b.txt-new\n", encoding="utf-8")
+            elif text_scan_count == 3:
+                (workspace / "c.txt").write_text("c.txt-new\n", encoding="utf-8")
+        result = real_scan(*args, **kwargs)
+        if kwargs.get("include_text"):
+            retained_text.append({path for path, snapshot_file in result.files.items() if snapshot_file.text is not None or snapshot_file.text_path is not None})
+        return result
+
+    monkeypatch.setattr(recorder, "scan_workspace_roots", _change_next_path_before_text_scan)
+    store = MemoryRunEventStore()
+    await record_workspace_changes(store, "thread-1", "run-1", before, user_id=user_id)
+
+    a_path = "/mnt/user-data/workspace/a.txt"
+    b_path = "/mnt/user-data/workspace/b.txt"
+    c_path = "/mnt/user-data/workspace/c.txt"
+    unchanged_path = "/mnt/user-data/workspace/unchanged.txt"
+    changed = {a_path, b_path, c_path}
+    assert text_scan_count == 3
+    assert retained_text == [set(), {a_path}, changed]
+    assert all(unchanged_path not in paths for paths in retained_text)
+    events = await store.list_events("thread-1", "run-1", event_types=["workspace_changes"])
+    assert len(events) == 1
+    payload = events[0]["metadata"]["workspace_changes"]
+    changes = {file["path"]: file for file in payload["files"]}
+    assert set(changes) == changed
+    for path, name in ((a_path, "a.txt"), (b_path, "b.txt"), (c_path, "c.txt")):
+        change = changes[path]
+        assert change["status"] == "modified"
+        assert change["diff_unavailable_reason"] is None
+        assert f"-{name}-old" in change["diff"]
+        assert f"+{name}-new" in change["diff"]
+        assert (change["additions"], change["deletions"]) == (1, 1)
 
 
 @pytest.mark.anyio
