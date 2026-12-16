@@ -1008,7 +1008,17 @@ async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None, 
         # snapshots alone cannot prove which revision produced the tools, because
         # get_mcp_tools() would otherwise read the file itself.
         try:
-            loaded_config = ExtensionsConfig.from_file()
+            # Pin the source before reading. A lost file, retargeted alias or
+            # changed host path must not move the reset marker for bindings
+            # installed by this claim, even if discovery never publishes.
+            loaded_path = ExtensionsConfig.resolve_config_path()
+            if loaded_path is None:
+                loaded_config = ExtensionsConfig()
+                loaded_marker_path = None
+            else:
+                loaded_path = loaded_path.resolve()
+                loaded_marker_path = _cache_reset_marker_path(loaded_path)
+                loaded_config = ExtensionsConfig.from_file(str(loaded_path))
         except Exception as exc:
             # Never let a resolved-credential ValidationError reach a caller's
             # logger: from_file() resolves $VAR values before validation, so the
@@ -1033,8 +1043,6 @@ async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None, 
                 retired_for_invalid.close_all_sync()
             logger.warning("Extensions config mcpLifecycle is invalid; aborting MCP tool discovery")
             raise RuntimeError("Extensions config contains an invalid mcpLifecycle; fix or remove it before using MCP tools") from None
-        loaded_path = _resolve_config_path()
-        loaded_marker_path = _marker_location(loaded_path)
         loaded_reset_signature = _get_config_signature(loaded_marker_path) if loaded_marker_path is not None else None
         # Claim the exact pool this generation owns under the same lock the
         # reset path takes, so verify-generation + capture-pool is one atomic

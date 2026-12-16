@@ -2118,6 +2118,38 @@ async def test_shared_reset_during_discovery_fences_the_selective_commit(reconci
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replace_path", [False, True])
+async def test_failed_discovery_tracks_marker_of_loaded_config(reconciler, monkeypatch, tmp_path, replace_path):
+    cfg = tmp_path / "original.json"
+    other = tmp_path / "other.json"
+    _write_config(cfg, {"A": _stdio("original")})
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    read = ExtensionsConfig.from_file
+
+    def lose_source(*args, **kwargs):
+        config = read(*args, **kwargs)
+        cfg.unlink()
+        if replace_path:
+            _write_config(other, {"A": _stdio("replacement")})
+            monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(other))
+        return config
+
+    monkeypatch.setattr(ExtensionsConfig, "from_file", lose_source)
+    _install_discovery(monkeypatch, fail_after_bindings=True)
+    with pytest.raises(RuntimeError, match="discovery failed after binding install"):
+        await cache_module.initialize_mcp_tools()
+    pool = session_pool_module.get_session_pool()
+    assert _binding(pool, "A").fingerprint == _fingerprint({"A": _stdio("original")}, "A")
+    if replace_path:
+        other.unlink()
+        _write_remote_marker(other, "unrelated")
+    assert not cache_module.refresh_mcp_cache_if_active()
+    _write_remote_marker(cfg, "reset")
+    assert cache_module.refresh_mcp_cache_if_active()
+    assert pool._retired
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("transition", ["read", "commit", "first_commit", "failed_discovery", "unbuildable"])
 async def test_missing_config_reset_retires_unpublished_bindings(reconciler, monkeypatch, tmp_path, transition):
     """An applied binding can outlive its catalog or precede the first publication."""
