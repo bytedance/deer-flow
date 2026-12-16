@@ -981,10 +981,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         running_ids = {info.sandbox_id for info in running}
         with self._lock:
             epochs, _ = self._grace_maps_locked()
-            for sid in list(self._unowned_since):
-                if sid not in running_ids:
-                    self._clear_grace_locked(sid)
-            for sid in list(epochs):
+            for sid in self._unowned_since.keys() | epochs.keys():
                 if sid not in running_ids:
                     self._clear_grace_locked(sid)
 
