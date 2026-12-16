@@ -30,8 +30,10 @@ make test-blocking-io
   scope key.
 - **Staleness is a content signature of the resolved config path**, not an mtime
   comparison. Several workers and coarse filesystem clocks make mtime unreliable.
-- **Discovery errors do not trigger a second discovery.** The `asyncio.run`
-  fallback in `get_cached_mcp_tools()` is for a missing or closed loop only.
+- **Keep partial catalogs available to other readers.** A later call to
+  `get_cached_mcp_tools()` may retry discovery once for selected servers
+  missing from the catalog. Reserve the `asyncio.run` fallback for a missing
+  or closed loop.
 - **`mcp_tasks` is read at startup.** The installed submitter decides whether task
   tools are exposed. Editing the config on disk does not change a running process.
 
