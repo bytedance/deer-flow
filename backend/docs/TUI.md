@@ -25,7 +25,7 @@ Launch modes:
 | `deerflow --cli` | Force headless/classic mode for one invocation |
 | `deerflow chat` | Same TUI conversation surface |
 | `deerflow --continue` | Resume the most recent thread |
-| `deerflow --resume=THREAD` | Resume a thread by id or exact title (the `=` form accepts ids beginning with `-`) |
+| `deerflow --resume=THREAD` | Resume a thread by a non-blank id or exact title (the `=` form accepts ids beginning with `-`) |
 | `deerflow threads list` | List saved threads (id, updated time, title), newest activity first |
 | `deerflow threads list --json` | Print the same listing as one `thread_list` JSON document |
 | `deerflow threads list --limit 5` | List at most five threads |
@@ -38,7 +38,8 @@ Launch modes:
 
 `--print` and `--json` keep every word of an unquoted message, and words before
 a bare flag (`deerflow summarize this repo --print`) are the message, as with
-`--cli`. A message given on the command line wins over piped stdin. Words on
+`--cli`. A message given on the command line wins over piped stdin. Piped
+messages keep leading indentation and discard trailing whitespace. Words on
 both sides of the flag are rejected with exit 2, since their order cannot be
 recovered. `--print` and `--json` cannot be combined; pick one output mode.
 
@@ -128,6 +129,8 @@ return to the bottom with `PageDown`.
 `/<skill-name> task` to activate any enabled skill for the current turn (same
 semantics as elsewhere in DeerFlow). `/model` and `/threads` open modal pickers, which
 show thread titles and model names exactly as written, square brackets included.
+
+`/memory` shows the stored fact count and the current top-of-mind summary. An empty or unavailable summary appears as `—`.
 
 `/clear` removes the current transcript rows from the terminal display only; it keeps the active thread and persisted conversation intact. During an active run, `/new` and `/clear` ask you to wait for the run to finish instead of resetting in-flight display state.
 

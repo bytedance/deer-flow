@@ -8,6 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import type { ReactNode } from "react";
+import { toast } from "sonner";
 
 import { PromptInputProvider } from "@/components/ai-elements/prompt-input";
 import { InputBox } from "@/components/workspace/input-box";
@@ -15,6 +16,10 @@ import { ThreadContext } from "@/components/workspace/messages/context";
 import { AuthProvider } from "@/core/auth/AuthProvider";
 import { DEFAULT_LOCALE } from "@/core/i18n";
 import { I18nProvider } from "@/core/i18n/context";
+import {
+  buildComposerDraftKey,
+  writeComposerDraft,
+} from "@/core/threads/composer-draft";
 
 rs.mock("next/navigation", () => ({
   useRouter: () => ({ push: rs.fn(), replace: rs.fn(), refresh: rs.fn() }),
@@ -28,6 +33,16 @@ rs.mock("@/core/models/hooks", () => ({
   useModels: () => ({
     models: [],
     tokenUsageEnabled: false,
+    isLoading: false,
+    isFetching: false,
+    error: null,
+    refetch: rs.fn(),
+  }),
+}));
+
+rs.mock("@/core/skills/hooks", () => ({
+  useSkills: () => ({
+    skills: [],
     isLoading: false,
     isFetching: false,
     error: null,
@@ -98,9 +113,45 @@ function renderComposer({
 afterEach(() => {
   rs.restoreAllMocks();
   cleanup();
+  window.sessionStorage.clear();
 });
 
 describe("InputBox stop gating (runs:cancel)", () => {
+  it("blocks a saved unfinished template from being queued during a run", async () => {
+    const text = "Research [topic]";
+    writeComposerDraft(
+      window.sessionStorage,
+      buildComposerDraftKey({ userId: "user-1", threadId: "thread-1" }),
+      {
+        text,
+        skillName: null,
+        suggestionPlaceholder: { start: 9, end: 16, text: "[topic]" },
+      },
+    );
+    const warn = rs.spyOn(toast, "warning");
+    const onBusySubmit = rs.fn().mockResolvedValue({});
+    renderComposer({ onStop: rs.fn(), onBusySubmit });
+    const input = screen.getByRole<HTMLTextAreaElement>("textbox");
+    const send = screen.getByRole("button", { name: "Send update" });
+    await waitFor(() => expect(input.value).toBe(text));
+
+    fireEvent.click(send);
+    await waitFor(() =>
+      expect(warn).toHaveBeenCalledWith(
+        "Replace the suggestion placeholder before sending.",
+      ),
+    );
+    expect(onBusySubmit).not.toHaveBeenCalled();
+    expect(input.value).toBe(text);
+
+    const manualText = "Keep [topic] as a literal field.";
+    fireEvent.change(input, { target: { value: manualText } });
+    fireEvent.click(send);
+    await waitFor(() =>
+      expect(onBusySubmit).toHaveBeenCalledWith(manualText, "queue", []),
+    );
+  });
+
   it("queues a file-only draft and keeps the file if the send fails", async () => {
     rs.spyOn(URL, "createObjectURL").mockReturnValue("blob:attachment");
     rs.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);

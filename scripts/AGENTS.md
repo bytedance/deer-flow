@@ -102,3 +102,11 @@ Cases marked for real Compose run only when a `docker` CLI is installed.
 - **`deploy_website.py` uses the standard library only.** The release job holds
   the BytePlus key and installs nothing, so no dependency can read it. Project
   code and `pnpm` run in the build job, which has no secrets.
+
+## Issue triage
+
+- **`score_issues.py` is an opt-in maintainer triage CLI.** Keep issue text in
+  the untrusted input message, retain evidence and failed entries in reports,
+  and exclude invalid assessments from label writes. See the
+  [triage guide](../docs/guide/issue-triage.md) for usage and validation
+  boundaries.

@@ -1,5 +1,7 @@
 import type { Message } from "@langchain/langgraph-sdk";
 
+import { getToolCalls } from "@/core/messages/tool-calls";
+
 import { extractTextFromMessage, type MessageGroup } from "../messages/utils";
 
 import { resolveSubtaskDescription } from "./presentation";
@@ -25,7 +27,7 @@ export function findSubtaskResultMessage(
   for (const message of group.messages) {
     if (
       message.type === "ai" &&
-      message.tool_calls?.some(
+      getToolCalls(message).some(
         (call) => call.name === "task" && call.id === taskId,
       )
     )
@@ -90,7 +92,7 @@ export function collectRenderedSubtasks(
 
     for (const message of group.messages) {
       if (message.type === "ai") {
-        for (const toolCall of message.tool_calls ?? []) {
+        for (const toolCall of getToolCalls(message)) {
           if (toolCall.name !== "task" || !toolCall.id) {
             continue;
           }

@@ -826,10 +826,10 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     # caller endpoint overrides (including normalized api_base) and explicit routing
     # choices govern consistently with profile-level config.
     _apply_openai_responses_api_default(model_class, effective_model_settings)
-    if model_config.use == "langchain_google_genai:ChatGoogleGenerativeAI" and effective_model_settings.get("model") in ("gemini-3.8-flash", "models/gemini-3.8-flash"):
-        from deerflow.models.gemini import Gemini38FlashChatModel
+    if model_config.use == "langchain_google_genai:ChatGoogleGenerativeAI":
+        from deerflow.models.gemini import Gemini38FlashChatModel, GeminiChatModel
 
-        model_class = Gemini38FlashChatModel
+        model_class = Gemini38FlashChatModel if effective_model_settings.get("model") in ("gemini-3.8-flash", "models/gemini-3.8-flash") else GeminiChatModel
     if (
         _is_official_openai_endpoint(model_class, effective_model_settings)
         and effective_model_settings.get("model") in OPENAI_GPT6_MODELS

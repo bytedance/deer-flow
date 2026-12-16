@@ -1,6 +1,6 @@
 """File conversion utilities.
 
-Converts document files (PDF, PPT, Excel, Word) to Markdown.
+Converts document files (PDF, PPTX, XLS, XLSX, DOCX) to Markdown.
 
 PDF conversion strategy (auto mode):
   1. Try pymupdf4llm if installed — better heading detection, faster on most files.
@@ -30,14 +30,15 @@ from deerflow.utils.file_outline import (  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
-# File extensions that should be converted to markdown
+# File extensions that should be converted to markdown.
+# MarkItDown handles the modern XML Office formats, but not the legacy binary
+# .doc/.ppt formats: those uploads are stored as-is and never advertise a
+# markdown companion. Convert them to .docx/.pptx before uploading.
 CONVERTIBLE_EXTENSIONS = {
     ".pdf",
-    ".ppt",
     ".pptx",
     ".xls",
     ".xlsx",
-    ".doc",
     ".docx",
 }
 
