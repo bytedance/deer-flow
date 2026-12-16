@@ -587,6 +587,13 @@ existing behavior. Model arguments and DDG image search are unchanged. See
 [DuckDuckGo source filters](../../backend/docs/CONFIGURATION.md#duckduckgo-source-filters)
 for validation and the source-selection security boundary.
 
+For You.com `web_search`, set `include_domains` and `exclude_domains` in
+`config.yaml` to filter both web and news results locally. For example, include
+`example.com` and exclude `ads.example.com` to keep other subdomains. This works
+with or without an API key. See
+[You.com source filters](../../backend/docs/CONFIGURATION.md#youcom-source-filters)
+for limits and empty results.
+
 Serper web and image search can use another Serper-compatible provider through
 `SERPER_BASE_URL` and that provider's `SERPER_API_KEY`. Each tool can instead set
 its own `base_url` and `api_key` in `config.yaml`; each request reads them from
