@@ -162,6 +162,9 @@ export const enUS: Translations = {
         "This extension has no standalone page. Check the guide for how to use it in conversations or tasks.",
       guideHint:
         "Read the guide to explore what this extension adds to DeerFlow and how to use it.",
+      registryMatch: "Registry listing with the same namespace",
+      registryMatchHint:
+        "This listing may describe a different package from the one installed.",
       technicalDetails: "Technical details",
       category: "Category",
       package: "Package",

@@ -29,6 +29,7 @@ export interface ExtensionCatalogEntry {
   guide?: string;
   icon?: string;
   loaded?: LoadedContribution;
+  registryMatch?: { title: string; package: string; guide: string };
   gettingStarted?: { title: string; description: string }[];
   requirements?: string[];
 }
@@ -47,12 +48,20 @@ const registryItem = documentationSchema.omit({ schema_version: true }).extend({
   }),
 });
 
+const plainRegistryItem = registryItem.extend({
+  locales: z.undefined().optional(),
+  name: z.string().trim().min(1).max(4000),
+  summary: z.string().trim().min(1).max(4000),
+  docs_url: documentationSchema.shape.docs_url.unwrap(),
+});
+const listing = z.union([registryItem, plainRegistryItem]);
+
 export function parseRegistry(data: unknown) {
   const catalog = z
     .object({ schema_version: z.literal(1), entries: z.array(z.unknown()) })
     .parse(data);
   return catalog.entries.flatMap((raw) => {
-    const result = registryItem.safeParse(raw);
+    const result = listing.safeParse(raw);
     return result.success ? [result.data] : [];
   });
 }
@@ -89,18 +98,33 @@ export function extensionDirectory(
       loaded: loaded.find((entry) => entry.namespace === item.namespace),
     };
   });
+  const installed = new Set(loaded.map((entry) => entry.namespace));
+  const matches = new Map<
+    string,
+    NonNullable<ExtensionCatalogEntry["registryMatch"]>
+  >();
   for (const item of registry) {
     const pkg = item.distribution.package;
     const id = item.namespace ?? `registry/${item.id}`;
     if (entries.some((entry) => entry.id === id || entry.package === pkg))
       continue;
+    const text = item.locales
+      ? localizeDocumentation({ locales: item.locales }, locale)
+      : { title: item.name, description: item.summary };
+    const guide = item.docs_url ?? item.repository_url;
+    // A shared namespace alone cannot establish installed package identity.
+    if (installed.has(id)) {
+      if (item.namespace && !matches.has(id))
+        matches.set(id, { title: text.title, package: pkg, guide });
+      continue;
+    }
     entries.push({
       id,
       package: pkg,
-      ...localizeDocumentation(item, locale),
+      ...text,
       category: item.category ?? "other",
       icon: item.icon,
-      guide: item.docs_url ?? item.repository_url,
+      guide,
     });
   }
   for (const entry of loaded) {
@@ -127,6 +151,7 @@ export function extensionDirectory(
       icon: page?.icon,
       ...(page ? localizeDocumentation(page, locale) : {}),
       guide: page?.docs_url,
+      registryMatch: matches.get(entry.namespace),
       loaded: entry,
     });
   }

@@ -73,7 +73,7 @@ for (const locale of ["zh-CN", "en-US"]) {
             namespace: "community.agent-teams",
             module: "teams.v1",
             entry: modulePath,
-            title: "Agent teams",
+            title: "Team Expenses",
             description: "Team work",
             settings: { enabled: true },
           },
@@ -89,7 +89,7 @@ for (const locale of ["zh-CN", "en-US"]) {
     );
     const zh = locale === "zh-CN";
     const open = page.getByRole("link", {
-      name: zh ? "打开 Agent 团队" : "Open Agent teams",
+      name: zh ? "打开 Team Expenses" : "Open Team Expenses",
       exact: true,
     });
     await expect(open).toHaveAttribute(
@@ -98,13 +98,15 @@ for (const locale of ["zh-CN", "en-US"]) {
     );
     await expect(
       page.getByRole("heading", {
-        name: zh ? "组建你的团队" : "Build your team",
+        name: zh
+          ? "同一命名空间的 Registry 条目"
+          : "Registry listing with the same namespace",
         exact: true,
       }),
     ).toBeVisible();
     await expect(
       page.getByText("deerflow-extension-agent-teams", { exact: true }),
-    ).not.toBeVisible();
+    ).toBeVisible();
     const directory = process.env.CAPABILITY_SCREENSHOT_DIR;
     if (directory) {
       await mkdir(directory, { recursive: true });

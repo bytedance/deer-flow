@@ -152,6 +152,8 @@ export const zhCN: Translations = {
       noPageHint:
         "此扩展没有独立工作页面。请查看使用说明，了解它在对话或任务中的使用方式。",
       guideHint: "通过使用说明，了解此扩展提供的功能和使用方式。",
+      registryMatch: "同一命名空间的 Registry 条目",
+      registryMatchHint: "此条目可能与当前安装的扩展包不同。",
       technicalDetails: "技术信息",
       category: "所属分类",
       package: "安装包",

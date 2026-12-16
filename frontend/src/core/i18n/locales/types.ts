@@ -134,6 +134,8 @@ export interface Translations {
       failedHint: string;
       noPageHint: string;
       guideHint: string;
+      registryMatch: string;
+      registryMatchHint: string;
       technicalDetails: string;
       category: string;
       package: string;

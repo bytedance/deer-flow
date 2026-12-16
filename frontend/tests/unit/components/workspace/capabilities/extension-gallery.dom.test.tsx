@@ -153,12 +153,13 @@ describe("extension detail", () => {
     render(<ExtensionGallery />);
     expect(
       screen
-        .getByRole("link", { name: "Open Agent teams" })
+        .getByRole("link", { name: "Open Loaded title" })
         .getAttribute("href"),
     ).toBe("/workspace/extensions/community.agent-teams/custom-team-page");
-    expect(
-      within(screen.getAllByRole("list")[0]!).getAllByRole("listitem"),
-    ).toHaveLength(3);
+    expect(screen.getByText("Loaded description")).toBeTruthy();
+    expect(screen.getByText(copy.detail.registryMatchHint)).toBeTruthy();
+    expect(screen.getByRole("link", { name: team.title })).toBeTruthy();
+    expect(screen.queryByText("Step 1")).toBeNull();
   });
 
   it.each([
@@ -198,7 +199,9 @@ describe("extension detail", () => {
             }),
           ];
     render(<ExtensionGallery />);
-    expect(screen.queryByRole("link", { name: "Open Agent teams" })).toBeNull();
+    expect(
+      screen.queryByRole("link", { name: "Open Loaded title" }),
+    ).toBeNull();
   });
 
   it("shows identity, catalog status and the guide for a catalog entry", () => {
@@ -323,6 +326,12 @@ describe("extension directory", () => {
       }),
       contribution({
         namespace: "community.agent-teams",
+        title: team.title,
+        documentation: {
+          id: "community.agent-teams",
+          category: "orchestration",
+          locales: { en: team },
+        },
         settings: { enabled: true },
         extension: {
           apiVersion: 1,
@@ -524,6 +533,11 @@ describe("extension directory", () => {
     galleryMock.loaded = [
       contribution({
         namespace: "example.retrieval",
+        documentation: {
+          id: "example.retrieval",
+          category: "examples",
+          locales: { en: { ...team, title: "Local retrieval example" } },
+        },
         settings: { enabled: true },
       }),
     ];

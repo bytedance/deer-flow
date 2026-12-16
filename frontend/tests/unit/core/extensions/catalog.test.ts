@@ -296,12 +296,15 @@ test("registry discovery validates links, localizes metadata and merges by publi
   );
   expect(entries).toHaveLength(extensionCatalog.length + 1);
   expect(entries.at(-1)).toMatchObject({
-    title: "团队",
+    title: runtime.title,
+    description: runtime.description,
     id: item.namespace,
-    icon: "users",
     loaded: runtime,
-    guide: item.repository_url,
+    registryMatch: { title: "团队", package: pkg, guide: item.repository_url },
   });
+  expect(entries.at(-1)?.guide).toBeUndefined();
+  expect(entries.at(-1)?.package).toBeUndefined();
+  expect(entries.at(-1)?.icon).toBeUndefined();
   for (const namespace of [undefined, "catalog/demoCase"]) {
     const catalog = parseRegistry({
       schema_version: 1,
@@ -317,6 +320,37 @@ test("registry discovery validates links, localizes metadata and merges by publi
     expect(result.at(-1)?.icon).toBeUndefined();
   }
   expect(() => parseRegistry({ schema_version: 2, entries: [] })).toThrow();
+});
+
+test("plain registry listings require name, summary and a safe guide", () => {
+  const entry = {
+    id: "org/demo",
+    kind: "extension",
+    repository_url: "https://github.com/org/demo",
+    distribution: { type: "pypi", package: "demo" },
+    name: "Demo",
+    summary: "Demo tools",
+    docs_url: "https://example.org/docs",
+  };
+  const data = parseRegistry({
+    schema_version: 1,
+    entries: [
+      entry,
+      { ...entry, summary: " " },
+      { ...entry, docs_url: "javascript:alert(1)" },
+      { ...entry, repository_url: "http://example.org" },
+      { ...entry, locales: {} },
+      { ...entry, docs_url: undefined },
+    ],
+  });
+  expect(data).toHaveLength(1);
+  expect(
+    extensionDirectory([], enUS.extensions.catalog, "zh-CN", data).at(-1),
+  ).toMatchObject({
+    title: entry.name,
+    description: entry.summary,
+    guide: entry.docs_url,
+  });
 });
 
 test("disabled registry skips fetch and mirrors receive no credentials or referrer", async () => {
