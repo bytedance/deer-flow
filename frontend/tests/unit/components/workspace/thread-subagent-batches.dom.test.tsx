@@ -47,6 +47,9 @@ rs.mock("@/core/i18n/hooks", () => ({
         evidence: "Captured evidence",
         noEvidence: "No captured evidence",
         acceptance: "Acceptance",
+        subagentReport: "Subagent report",
+        acceptanceChecks: "Acceptance checks",
+        checksUnavailable: "Check data unavailable",
         noReport: "No report has been stored yet.",
         loadResultFailed: "Couldn't load batch result",
         truncated: "Report truncated",
@@ -76,6 +79,7 @@ rs.mock("@/core/subagent-batches", () => ({
   isActiveSubagentBatch: (batch: { status: string }) =>
     ["queued", "running", "paused"].includes(batch.status),
   subagentBatchProgress: () => 50,
+  summarizeBatchChecks: () => "unavailable",
   subagentBatchResultsUrl: () => "/results.jsonl",
   useSubagentBatchItemDetail: () => ({
     isLoading: false,

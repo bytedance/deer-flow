@@ -1223,6 +1223,13 @@ export const enUS: Translations = {
     evidence: "Captured evidence",
     noEvidence: "No captured evidence",
     acceptance: "Acceptance",
+    subagentReport: "Subagent report",
+    acceptanceChecks: "Acceptance checks",
+    checksHint: "Checks cover execution, not the accuracy of the report.",
+    noChecks: "No checks specified",
+    checksUnavailable: "Check data unavailable",
+    checkCounts: (passed, failed, unverified) =>
+      `${passed} passed · ${failed} failed · ${unverified} unverified`,
     noReport: "No report has been stored yet.",
     loadResultFailed: "Couldn't load batch result",
     truncated: "Report truncated",

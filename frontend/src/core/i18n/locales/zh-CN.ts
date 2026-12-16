@@ -1137,6 +1137,13 @@ export const zhCN: Translations = {
     evidence: "已捕获证据",
     noEvidence: "没有已捕获证据",
     acceptance: "验收结果",
+    subagentReport: "子智能体报告",
+    acceptanceChecks: "验收检查",
+    checksHint: "检查只反映执行情况，不代表报告内容准确。",
+    noChecks: "未指定验收条件",
+    checksUnavailable: "暂无验收数据",
+    checkCounts: (passed, failed, unverified) =>
+      `通过 ${passed} 项 · 未通过 ${failed} 项 · 未验证 ${unverified} 项`,
     noReport: "该条目还没有保存报告。",
     loadResultFailed: "无法加载批处理结果",
     truncated: "报告已截断",

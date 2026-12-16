@@ -136,7 +136,7 @@ afterEach(() => {
   mocks.fetch.mockReset();
 });
 
-async function openReview(locale: keyof typeof translations = "en-US") {
+async function openItems(locale: keyof typeof translations = "en-US") {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: Infinity } },
   });
@@ -153,8 +153,14 @@ async function openReview(locale: keyof typeof translations = "en-US") {
   const t = translations[locale].subagentBatches;
   fireEvent.click(await screen.findByRole("button", { name: t.label }));
   fireEvent.click(await screen.findByRole("button", { name: t.viewItems }));
+  await screen.findByRole("button", { name: t.viewResult });
   expect(detailRequests()).toBe(0);
-  fireEvent.click(await screen.findByRole("button", { name: t.viewResult }));
+  return t;
+}
+
+async function openReview(locale: keyof typeof translations = "en-US") {
+  const t = await openItems(locale);
+  fireEvent.click(screen.getByRole("button", { name: t.viewResult }));
   await waitFor(() => expect(detailRequests()).toBe(1));
   return t;
 }
@@ -167,6 +173,87 @@ function detailRequests() {
 // Keep the component, query hooks, report renderer and citation dialogs real.
 // Only the HTTP boundary and unrelated worker capability are replaced.
 describe("stored batch result review", () => {
+  for (const [locale, report, checks, counts] of [
+    [
+      "en-US",
+      "Subagent report",
+      "Acceptance checks",
+      "1 passed · 1 failed · 1 unverified",
+    ],
+    [
+      "zh-CN",
+      "子智能体报告",
+      "验收检查",
+      "通过 1 项 · 未通过 1 项 · 未验证 1 项",
+    ],
+  ] as const) {
+    it(`separates run status, report and checks in the ${locale} list without fetching details`, async () => {
+      compactItem = {
+        ...item,
+        status: "succeeded",
+        result_preview: "Everything is ready.",
+        acceptance_criteria: [
+          "file:report.md exists",
+          "file:report.md non-empty",
+          "accurate",
+        ],
+        acceptance_verdict: {
+          source: "acceptance_checklist",
+          requirement: "delegation_acceptance_criteria",
+          leaves: [
+            {
+              criterion: "file:report.md exists",
+              family: "file_exists",
+              checked: true,
+              holds: true,
+              detail: "Exists",
+            },
+            {
+              criterion: "file:report.md non-empty",
+              family: "file_non_empty",
+              checked: true,
+              holds: false,
+              detail: "Empty",
+            },
+            {
+              criterion: "accurate",
+              family: "undecidable",
+              checked: false,
+              holds: false,
+              detail: "Not deterministically checkable",
+            },
+          ],
+          unchecked: ["accurate"],
+          all_hold: false,
+        },
+      };
+      const t = await openItems(locale);
+      expect(screen.getByText("succeeded")).toBeDefined();
+      expect(screen.getByText(report)).toBeDefined();
+      expect(screen.getByText("Everything is ready.")).toBeDefined();
+      expect(screen.getByText(checks)).toBeDefined();
+      expect(screen.getByText(counts)).toBeDefined();
+      expect(screen.queryByRole("button", { name: t.retryItem })).toBeNull();
+      expect(detailRequests()).toBe(0);
+    });
+  }
+
+  it.each([
+    [{}, "Check data unavailable"],
+    [{ acceptance_criteria: null }, "No checks specified"],
+    [
+      { acceptance_criteria: ["saved"], acceptance_verdict: null },
+      "0 passed · 0 failed · 1 unverified",
+    ],
+  ] satisfies [Partial<SubagentBatchItem>, string][])(
+    "renders %o as %s in the list",
+    async (fields, expected) => {
+      compactItem = { ...item, ...fields };
+      await openItems();
+      expect(screen.getByText(expected)).toBeDefined();
+    },
+  );
+
   it("refreshes an open terminal detail after an external retry and completion", async () => {
     compactItem = { ...item, status: "failed", error: "Previous failure" };
     detail = {
