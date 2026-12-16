@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -1897,3 +1898,65 @@ async def test_auth_middleware_whitespace_only_key_stays_unset(monkeypatch: pyte
 
         r = await client.get("/api/sandboxes", headers={"X-API-Key": "anything"})
         assert r.status_code == 401
+
+
+# --- sandbox.environment provision_requested record (#9295) ---
+
+
+def _provisioner_provision_records(caplog) -> list:
+    return [r for r in caplog.records if "sandbox.provision_requested" in r.getMessage()]
+
+
+def test_provisioner_trim_records_dropped_keys_without_values(caplog, provisioner_module) -> None:
+    # A direct/custom caller that skips the Gateway trim still gets the record.
+    with caplog.at_level(logging.INFO, logger=provisioner_module.logger.name):
+        pod = provisioner_module._build_pod(
+            "sandbox-1",
+            "thread-1",
+            max_bash_sessions=80,
+            environment={"AIO_BASH_MAX_SESSIONS": "80", "LOG_LEVEL": "debug"},
+        )
+
+    env_names = [var.name for var in pod.spec.containers[0].env or []]
+    assert env_names.count("AIO_BASH_MAX_SESSIONS") == 1
+    assert "LOG_LEVEL" in env_names
+    (record,) = _provisioner_provision_records(caplog)
+    message = record.getMessage()
+    assert "stage=provisioner" in message
+    assert "sandbox_id=sandbox-1" in message
+    # env.count covers every entry the provisioner was asked to render: the
+    # two received operator entries plus the dedicated max_bash_sessions
+    # entry. env.applied is the Pod's full env, so count - applied is the
+    # one dropped reserved key.
+    assert "env.count=3" in message
+    assert "env.applied=2" in message
+    assert "dropped_keys=AIO_BASH_MAX_SESSIONS" in message
+    record_fields, _, keys_hash = message.rpartition("keys_hash=")
+    assert "80" not in record_fields
+    # Same hash input as the backend stage (sorted non-reserved operator
+    # keys), so both records for one create correlate by keys_hash.
+    assert keys_hash == hashlib.sha256(b"LOG_LEVEL").hexdigest()[:16]
+
+
+def test_provisioner_no_drop_records_count_equal_applied_at_debug(caplog, provisioner_module) -> None:
+    # Only allowed keys: the dedicated max_bash_sessions entry counts on both
+    # sides, so env.count == env.applied with empty dropped_keys at DEBUG.
+    with caplog.at_level(logging.DEBUG, logger=provisioner_module.logger.name):
+        pod = provisioner_module._build_pod(
+            "sandbox-1",
+            "thread-1",
+            max_bash_sessions=50,
+            environment={"LOG_LEVEL": "debug"},
+        )
+
+    env_names = [var.name for var in pod.spec.containers[0].env or []]
+    assert env_names == ["AIO_BASH_MAX_SESSIONS", "LOG_LEVEL"]
+    (record,) = _provisioner_provision_records(caplog)
+    assert record.levelno == logging.DEBUG
+    message = record.getMessage()
+    assert "stage=provisioner" in message
+    assert "sandbox_id=sandbox-1" in message
+    assert "env.count=2" in message
+    assert "env.applied=2" in message
+    assert "dropped_keys= keys_hash=" in message
+    assert message.rpartition("keys_hash=")[2] == hashlib.sha256(b"LOG_LEVEL").hexdigest()[:16]

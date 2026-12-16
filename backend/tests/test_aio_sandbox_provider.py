@@ -17,6 +17,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import requests
 from _windows_acl_helpers import _windows_acl_owner_sid, _windows_acl_sids
 from pydantic import ValidationError
 
@@ -5405,3 +5406,109 @@ def test_deterministic_sandbox_id_matches_shared_identity():
 
     aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
     assert aio_mod.AioSandboxProvider._deterministic_sandbox_id("t-1", "u-1") == derive_sandbox_scope_token(user_id="u-1", thread_id="t-1")
+
+
+# --- sandbox.environment provision_requested record (#9295) ---
+
+
+class _ProvisionerCreateStubResponse:
+    """Provisioner create response reporting the dedicated capacity fields.
+
+    The backend is constructed through the real provider wiring with
+    ``max_bash_sessions=50`` (and ``max_shell_sessions`` when subagent
+    headroom forces it), so a stub that omits the reported capacities is
+    rejected as a version-skewed provisioner before the record is checked.
+    """
+
+    status_code = 200
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict:
+        return {
+            "sandbox_id": "sandbox-1",
+            "sandbox_url": "http://k3s:31001",
+            "max_bash_sessions": 50,
+            "max_shell_sessions": 14,
+        }
+
+
+def _provider_environment_backend(monkeypatch, environment: dict[str, str], max_running: int = 3):
+    """Run _load_config + _create_backend against a stub app config.
+
+    Going through _create_backend (not constructing RemoteSandboxBackend
+    from loaded["operator_environment"] directly) is the point: if the
+    production wiring regressed to passing the full "environment" map,
+    these tests must fail.
+    """
+    from deerflow.community.aio_sandbox import aio_sandbox_provider as provider_mod
+    from deerflow.community.aio_sandbox import remote_backend as remote_backend_mod
+
+    sandbox = SimpleNamespace(
+        environment=environment,
+        image=None,
+        port=None,
+        container_prefix=None,
+        mounts=[],
+        network=SimpleNamespace(model_dump=lambda: {}),
+        ownership=None,
+        provisioner_url="http://provisioner:8002",
+        provisioner_api_key="",
+        skills_container_path=None,
+        idle_timeout=None,
+        auto_restart=True,
+        bash_command_timeout=None,
+    )
+    config = SimpleNamespace(sandbox=sandbox, subagent_runtime=SimpleNamespace(max_running=max_running))
+    monkeypatch.setattr(provider_mod, "get_app_config", lambda: config)
+    monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda _user_id: False)
+    provider = object.__new__(provider_mod.AioSandboxProvider)
+    provider._config = provider._load_config()
+    return provider._config, provider._create_backend()
+
+
+def _backend_provision_records(caplog) -> list:
+    return [r for r in caplog.records if "sandbox.provision_requested" in r.getMessage()]
+
+
+def test_provider_generated_capacity_defaults_are_not_dropped_operator_keys(caplog, monkeypatch) -> None:
+    # Empty operator environment: _load_config injects AIO_BASH_MAX_SESSIONS
+    # into "environment", but the backend must see the operator map, so the
+    # record is count == applied == 0 with no dropped keys at DEBUG.
+    from deerflow.community.aio_sandbox import remote_backend as remote_backend_mod
+
+    loaded, backend = _provider_environment_backend(monkeypatch, {})
+    assert loaded["environment"]["AIO_BASH_MAX_SESSIONS"] == "50"
+    assert loaded["operator_environment"] == {}
+    monkeypatch.setattr(requests, "post", lambda *args, **kwargs: _ProvisionerCreateStubResponse())
+    with caplog.at_level(logging.DEBUG, logger=remote_backend_mod.__name__):
+        backend._provisioner_create("thread-1", "sandbox-1")
+
+    (record,) = _backend_provision_records(caplog)
+    assert record.levelno == logging.DEBUG
+    message = record.getMessage()
+    assert "env.count=0" in message
+    assert "env.applied=0" in message
+    assert "dropped_keys= keys_hash=" in message
+
+
+def test_provider_capacity_defaults_do_not_pollute_allowed_operator_keys(caplog, monkeypatch) -> None:
+    # Only an allowed key configured, with subagent headroom forcing a
+    # provider-generated MAX_SHELL_SESSIONS as well: still no dropped keys.
+    # required_shell_sessions is 14 here, which the stub response reports.
+    from deerflow.community.aio_sandbox import remote_backend as remote_backend_mod
+
+    loaded, backend = _provider_environment_backend(monkeypatch, {"LOG_LEVEL": "debug"}, max_running=12)
+    assert loaded["environment"]["MAX_SHELL_SESSIONS"] == str(loaded["required_shell_sessions"])
+    assert loaded["operator_environment"] == {"LOG_LEVEL": "debug"}
+    monkeypatch.setattr(requests, "post", lambda *args, **kwargs: _ProvisionerCreateStubResponse())
+    with caplog.at_level(logging.DEBUG, logger=remote_backend_mod.__name__):
+        backend._provisioner_create("thread-1", "sandbox-1")
+
+    (record,) = _backend_provision_records(caplog)
+    assert record.levelno == logging.DEBUG
+    message = record.getMessage()
+    assert "env.count=1" in message
+    assert "env.applied=1" in message
+    assert "dropped_keys= keys_hash=" in message

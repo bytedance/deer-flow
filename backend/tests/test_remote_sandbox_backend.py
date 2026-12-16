@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 import traceback
@@ -16,7 +17,7 @@ import yaml
 import deerflow.skills.storage as storage_mod
 from deerflow.community.aio_sandbox import remote_backend as remote_backend_mod
 from deerflow.community.aio_sandbox.backend import SandboxCreationError
-from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend, operator_provisioner_environment
 from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
 from deerflow.config.app_config import AppConfig
 from deerflow.config.paths import SkillSandboxScope
@@ -1411,3 +1412,108 @@ def test_provisioner_create_omits_environment_when_unconfigured(monkeypatch):
 
     backend._provisioner_create("thread-1", "abc123")
     assert "environment" not in seen
+
+
+# --- sandbox.environment provision_requested record (#9295) ---
+
+
+def _provision_requested_records(caplog) -> list:
+    return [r for r in caplog.records if "sandbox.provision_requested" in r.getMessage()]
+
+
+def _environment_backend(monkeypatch, environment: dict[str, str]) -> RemoteSandboxBackend:
+    monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda _user_id: False)
+    return RemoteSandboxBackend("http://provisioner:8002", environment=environment)
+
+
+def _stub_create_post(monkeypatch, payloads: list | None = None) -> None:
+    def post(*args, **kwargs):
+        if payloads is not None:
+            payloads.append(kwargs["json"])
+        return _StubResponse(payload={"sandbox_id": "sandbox-1", "sandbox_url": "http://k3s:31001"})
+
+    monkeypatch.setattr(requests, "post", post)
+
+
+def test_backend_create_records_dropped_keys_without_values(caplog, monkeypatch) -> None:
+    backend = _environment_backend(monkeypatch, {"AIO_BASH_MAX_SESSIONS": "80", "LOG_LEVEL": "debug", "HTTP_PROXY": "http://proxy:3128"})
+    _stub_create_post(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger=remote_backend_mod.__name__):
+        backend._provisioner_create("thread-1", "sandbox-1")
+
+    (record,) = _provision_requested_records(caplog)
+    message = record.getMessage()
+    assert "stage=backend" in message
+    assert "sandbox_id=sandbox-1" in message
+    assert "env.count=3" in message
+    assert "env.applied=2" in message
+    assert "dropped_keys=AIO_BASH_MAX_SESSIONS" in message
+    # Split the digest off before the value-exclusion checks: a hex digest can
+    # legitimately contain "80", so a substring check over the whole line
+    # would collide with it.
+    record_fields, _, keys_hash = message.rpartition("keys_hash=")
+    assert "80" not in record_fields
+    assert "http://proxy:3128" not in record_fields
+    assert keys_hash == hashlib.sha256(b"HTTP_PROXY\nLOG_LEVEL").hexdigest()[:16]
+
+
+def test_backend_no_drop_records_at_debug_with_empty_dropped_keys(caplog, monkeypatch) -> None:
+    backend = _environment_backend(monkeypatch, {"LOG_LEVEL": "debug"})
+    _stub_create_post(monkeypatch)
+
+    with caplog.at_level(logging.DEBUG, logger=remote_backend_mod.__name__):
+        backend._provisioner_create("thread-1", "sandbox-1")
+
+    (record,) = _provision_requested_records(caplog)
+    assert record.levelno == logging.DEBUG
+    message = record.getMessage()
+    assert "env.count=1" in message
+    assert "env.applied=1" in message
+    assert "dropped_keys= keys_hash=" in message
+
+
+def test_trim_helper_and_backend_init_do_not_log_a_request(caplog, monkeypatch) -> None:
+    # Start-up validation / backend construction must not emit a
+    # provision_requested record for a request that never happened.
+    with caplog.at_level(logging.DEBUG, logger=remote_backend_mod.__name__):
+        forwarded = operator_provisioner_environment({"AIO_BASH_MAX_SESSIONS": "80", "LOG_LEVEL": "debug"})
+        _environment_backend(monkeypatch, {"AIO_BASH_MAX_SESSIONS": "80", "LOG_LEVEL": "debug"})
+
+    assert forwarded == {"LOG_LEVEL": "debug"}
+    assert _provision_requested_records(caplog) == []
+
+
+def test_backend_keys_hash_is_stable_for_same_key_set(caplog, monkeypatch) -> None:
+    _stub_create_post(monkeypatch)
+
+    with caplog.at_level(logging.DEBUG, logger=remote_backend_mod.__name__):
+        _environment_backend(monkeypatch, {"B_KEY": "1", "A_KEY": "2"})._provisioner_create("thread-1", "sandbox-1")
+        _environment_backend(monkeypatch, {"A_KEY": "3", "B_KEY": "4"})._provisioner_create("thread-1", "sandbox-2")
+
+    hashes = [r.getMessage().rsplit("keys_hash=", 1)[1] for r in _provision_requested_records(caplog)]
+    assert len(hashes) == 2
+    assert hashes[0] == hashes[1]
+
+
+def test_reused_backend_records_dropped_keys_on_every_create(caplog, monkeypatch) -> None:
+    # The backend is reused across creations/recreations, so the record must
+    # fire per provisioning POST, not once at construction.
+    backend = _environment_backend(monkeypatch, {"AIO_BASH_MAX_SESSIONS": "80", "LOG_LEVEL": "debug"})
+    payloads: list = []
+    _stub_create_post(monkeypatch, payloads)
+
+    with caplog.at_level(logging.INFO, logger=remote_backend_mod.__name__):
+        backend._provisioner_create("thread-1", "sandbox-1")
+        backend._provisioner_create("thread-1", "sandbox-2")
+
+    records = _provision_requested_records(caplog)
+    assert len(records) == 2
+    for record, sandbox_id in zip(records, ["sandbox-1", "sandbox-2"], strict=True):
+        message = record.getMessage()
+        assert f"sandbox_id={sandbox_id}" in message
+        assert "env.count=2" in message
+        assert "env.applied=1" in message
+        assert "dropped_keys=AIO_BASH_MAX_SESSIONS" in message
+        assert "80" not in message.rpartition("keys_hash=")[0]
+    assert [payload["environment"] for payload in payloads] == [{"LOG_LEVEL": "debug"}] * 2
