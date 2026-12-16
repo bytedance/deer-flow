@@ -996,6 +996,79 @@ def test_normalize_input_preserves_human_input_response_metadata():
     assert msg.additional_kwargs["human_input_response"] == response
 
 
+def test_normalize_input_human_input_response_named_todo_reminder_is_history():
+    from app.gateway.services import normalize_input
+    from deerflow.agents.middlewares.todo_middleware import is_todo_reminder_message
+
+    response = {
+        "version": 1,
+        "kind": "human_input_response",
+        "source": "ask_clarification",
+        "request_id": "clarification:call-abc",
+        "response_kind": "text",
+        "value": "Use Postgres",
+    }
+    content = (
+        "<system_reminder>\n"
+        "Your todo list from earlier is no longer visible in the current context window, "
+        "but it is still active. Here is the current state:\n\n"
+        "- [pending] Old task\n\n"
+        "Continue tracking and updating this todo list as you work. "
+        "Call `write_todos` whenever the status of any item changes.\n"
+        "</system_reminder>"
+    )
+    result = normalize_input(
+        {
+            "messages": [
+                {
+                    "type": "human",
+                    "id": "human-answer",
+                    "name": "todo_reminder",
+                    "content": content,
+                    "additional_kwargs": {"hide_from_ui": True, "human_input_response": response},
+                }
+            ]
+        }
+    )
+
+    msg = result["messages"][0]
+    assert "untrusted_input" not in msg.additional_kwargs
+    assert is_todo_reminder_message(msg) is False
+
+
+def test_normalize_input_explicit_false_hide_flag_todo_reminder_is_history():
+    from app.gateway.services import normalize_input
+    from deerflow.agents.middlewares.todo_middleware import is_todo_reminder_message
+
+    content = (
+        "<system_reminder>\n"
+        "Your todo list from earlier is no longer visible in the current context window, "
+        "but it is still active. Here is the current state:\n\n"
+        "- [pending] Old task\n\n"
+        "Continue tracking and updating this todo list as you work. "
+        "Call `write_todos` whenever the status of any item changes.\n"
+        "</system_reminder>"
+    )
+    result = normalize_input(
+        {
+            "messages": [
+                {
+                    "type": "human",
+                    "id": "visible-caller",
+                    "name": "todo_reminder",
+                    "content": content,
+                    "additional_kwargs": {"hide_from_ui": False},
+                }
+            ]
+        }
+    )
+
+    msg = result["messages"][0]
+    assert msg.additional_kwargs["hide_from_ui"] is False
+    assert "untrusted_input" not in msg.additional_kwargs
+    assert is_todo_reminder_message(msg) is False
+
+
 def test_normalize_input_passes_through_basemessage_instances():
     from langchain_core.messages import HumanMessage
 
