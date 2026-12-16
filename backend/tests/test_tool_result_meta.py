@@ -450,13 +450,37 @@ def test_tool_result_meta_from_dict():
     assert meta.recommended_next_action == "continue"
 
 
-@pytest.mark.parametrize("exc", [ConnectionError("connection refused"), httpx.ConnectError("unreachable"), httpx.ReadTimeout("read timed out")])
-def test_stamp_exception_meta_classifies_from_exc_info_not_content(exc):
+@pytest.mark.parametrize(
+    "exc_type, expected",
+    [
+        (ConnectionError, "transient"),
+        (httpx.ConnectError, "transient"),
+        (httpx.ReadTimeout, "transient"),
+        (httpx.ReadError, "transient"),
+        (httpx.WriteError, "transient"),
+        (httpx.CloseError, "transient"),
+        (httpx.RemoteProtocolError, "transient"),
+        (httpx.LocalProtocolError, "unknown"),
+        (httpx.UnsupportedProtocol, "unknown"),
+    ],
+)
+def test_stamp_exception_meta_classifies_from_exc_info_not_content(exc_type, expected):
+    exc = exc_type("connection refused")
     msg = _make_msg("Error: no results found", status="error")
     result = stamp_exception_meta(msg, exc)
     m = _meta(result)
     assert m["source"] == "exception"
-    assert m["error_type"] == "transient"
+    assert m["error_type"] == expected
+
+
+@pytest.mark.parametrize("status, expected", [(401, "auth"), (429, "rate_limited")])
+def test_http_status_takes_precedence_over_network_error(status, expected):
+    # A transport wrapper may attach the response to a read failure.
+    class ResponseReadError(httpx.ReadError):
+        response = httpx.Response(status)
+
+    msg = _make_msg("irrelevant", status="error")
+    assert _meta(stamp_exception_meta(msg, ResponseReadError("read failed")))["error_type"] == expected
 
 
 def test_stamp_exception_meta_overwrites_existing_meta():

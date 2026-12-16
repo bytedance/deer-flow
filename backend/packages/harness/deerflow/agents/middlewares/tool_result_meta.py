@@ -105,7 +105,7 @@ def classify_exception(exc: BaseException | str) -> dict[str, object]:
         status = getattr(getattr(exc, "response", None), "status_code", None)
     category = _http_error_category(status)
     if category is None:
-        if isinstance(exc, (TimeoutError, ConnectionError, httpx.TimeoutException, httpx.ConnectError)):
+        if isinstance(exc, (TimeoutError, ConnectionError, httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
             category = "transient"
         elif isinstance(exc, PermissionError):
             category = "permission"
