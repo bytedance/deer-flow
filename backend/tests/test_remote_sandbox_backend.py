@@ -297,7 +297,7 @@ def test_provisioner_list_sends_no_header_for_whitespace_only_key(monkeypatch):
     assert captured[0]["headers"] == {}
 
 
-def test_provisioner_list_redacts_key_from_transport_refusal(monkeypatch, caplog):
+def test_provisioner_list_redacts_key_from_transport_refusal(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002", api_key="secret")
     refusal = requests.exceptions.InvalidHeader("Invalid leading whitespace, reserved character(s), or return character(s) in header value: 'secret\\r\\n'")
 
@@ -306,10 +306,10 @@ def test_provisioner_list_redacts_key_from_transport_refusal(monkeypatch, caplog
 
     monkeypatch.setattr(requests, "get", mock_get)
 
-    with caplog.at_level(logging.WARNING):
-        assert backend._provisioner_list() == []
-    assert "secret" not in caplog.text
-    assert "[REDACTED]" in caplog.text
+    with pytest.raises(RuntimeError) as excinfo:
+        backend._provisioner_list()
+    assert "secret" not in str(excinfo.value)
+    assert "[REDACTED]" in str(excinfo.value)
 
 
 def test_create_failure_redacts_key_from_error_and_log(monkeypatch, caplog):
@@ -473,7 +473,7 @@ def test_stripped_key_survives_real_transport_header_validation():
     assert received and received[0]["x-api-key"] == key
 
 
-def test_provisioner_list_returns_empty_on_request_exception(monkeypatch):
+def test_provisioner_list_raises_on_request_exception(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
     def mock_get(url: str, timeout: int, headers=None):
@@ -481,10 +481,11 @@ def test_provisioner_list_returns_empty_on_request_exception(monkeypatch):
 
     monkeypatch.setattr(requests, "get", mock_get)
 
-    assert backend._provisioner_list() == []
+    with pytest.raises(RuntimeError, match="Provisioner list_running failed"):
+        backend._provisioner_list()
 
 
-def test_provisioner_list_returns_empty_when_payload_is_not_dict(monkeypatch):
+def test_provisioner_list_raises_when_payload_is_not_dict(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
     def mock_get(url: str, timeout: int, headers=None):
@@ -492,10 +493,11 @@ def test_provisioner_list_returns_empty_when_payload_is_not_dict(monkeypatch):
 
     monkeypatch.setattr(requests, "get", mock_get)
 
-    assert backend._provisioner_list() == []
+    with pytest.raises(RuntimeError, match="non-dict payload"):
+        backend._provisioner_list()
 
 
-def test_provisioner_list_returns_empty_when_sandboxes_is_not_list(monkeypatch):
+def test_provisioner_list_raises_when_sandboxes_is_not_list(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
     def mock_get(url: str, timeout: int, headers=None):
@@ -503,7 +505,44 @@ def test_provisioner_list_returns_empty_when_sandboxes_is_not_list(monkeypatch):
 
     monkeypatch.setattr(requests, "get", mock_get)
 
-    assert backend._provisioner_list() == []
+    with pytest.raises(RuntimeError, match="non-list sandboxes"):
+        backend._provisioner_list()
+
+
+def test_provisioner_list_raises_when_sandboxes_field_is_missing(monkeypatch):
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+
+    def mock_get(url: str, timeout: int, headers=None):
+        return _StubResponse(payload={"count": 0})
+
+    monkeypatch.setattr(requests, "get", mock_get)
+
+    with pytest.raises(RuntimeError, match="no sandboxes field"):
+        backend._provisioner_list()
+
+
+def test_provisioner_list_raises_when_json_body_is_invalid(monkeypatch):
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+
+    def mock_get(url: str, timeout: int, headers=None):
+        return _StubResponse(json_exc=ValueError("invalid JSON"))
+
+    monkeypatch.setattr(requests, "get", mock_get)
+
+    with pytest.raises(RuntimeError, match="Provisioner list_running failed"):
+        backend._provisioner_list()
+
+
+def test_provisioner_list_raises_when_no_entry_is_usable(monkeypatch):
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+
+    def mock_get(url: str, timeout: int, headers=None):
+        return _StubResponse(payload={"sandboxes": ["bad-entry", 123, None, {"sandbox_id": "abc"}]})
+
+    monkeypatch.setattr(requests, "get", mock_get)
+
+    with pytest.raises(RuntimeError, match="unusable sandbox entries"):
+        backend._provisioner_list()
 
 
 def test_provisioner_list_skips_non_dict_sandbox_entries(monkeypatch):

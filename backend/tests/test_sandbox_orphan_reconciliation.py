@@ -11,6 +11,7 @@ Covers:
 import importlib
 import json
 import signal
+import subprocess
 import threading
 import time
 from datetime import UTC, datetime
@@ -29,7 +30,7 @@ from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
 
 
 def test_backend_list_running_default_returns_empty():
-    """Base SandboxBackend.list_running() returns empty list (backward compat for RemoteSandboxBackend)."""
+    """Base SandboxBackend.list_running() returns empty for backends with nothing to enumerate."""
     from deerflow.community.aio_sandbox.backend import SandboxBackend
 
     class StubBackend(SandboxBackend):
@@ -80,7 +81,6 @@ def _make_inspect_entry(name: str, created: str, host_port: str | None = None) -
 
 def _mock_ps_and_inspect(monkeypatch, ps_output: str, inspect_payload: list | None):
     """Patch subprocess.run to serve fixed ps + inspect responses."""
-    import subprocess
 
     def mock_run(cmd, **kwargs):
         result = MagicMock()
@@ -181,12 +181,10 @@ def test_list_running_includes_containers_without_port(monkeypatch):
     assert infos[0].requires_replacement is True
 
 
-def test_list_running_handles_docker_failure(monkeypatch):
-    """list_running should return empty list when docker ps fails."""
+def test_list_running_raises_when_docker_ps_fails(monkeypatch):
+    """A failed docker ps is not an empty fleet; enumeration must raise."""
     backend = _make_local_backend()
     monkeypatch.setattr(backend, "_runtime", "docker")
-
-    import subprocess
 
     def mock_run(cmd, **kwargs):
         result = MagicMock()
@@ -197,11 +195,12 @@ def test_list_running_handles_docker_failure(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", mock_run)
 
-    assert backend.list_running() == []
+    with pytest.raises(RuntimeError, match="docker ps"):
+        backend.list_running()
 
 
-def test_list_running_handles_inspect_failure(monkeypatch):
-    """list_running should return empty list when batch inspect fails."""
+def test_list_running_raises_when_inspect_fails(monkeypatch):
+    """A failed batch inspect is not an empty fleet; enumeration must raise."""
     backend = _make_local_backend()
     monkeypatch.setattr(backend, "_runtime", "docker")
 
@@ -211,15 +210,14 @@ def test_list_running_handles_inspect_failure(monkeypatch):
         inspect_payload=None,  # Signals inspect failure
     )
 
-    assert backend.list_running() == []
+    with pytest.raises(RuntimeError, match="inspect"):
+        backend.list_running()
 
 
-def test_list_running_handles_malformed_inspect_json(monkeypatch):
-    """list_running should return empty list when docker inspect emits invalid JSON."""
+def test_list_running_raises_when_inspect_json_is_malformed(monkeypatch):
+    """Malformed docker inspect output is a failed enumeration, not an empty one."""
     backend = _make_local_backend()
     monkeypatch.setattr(backend, "_runtime", "docker")
-
-    import subprocess
 
     def mock_run(cmd, **kwargs):
         result = MagicMock()
@@ -235,7 +233,27 @@ def test_list_running_handles_malformed_inspect_json(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", mock_run)
 
-    assert backend.list_running() == []
+    with pytest.raises(RuntimeError, match="inspect"):
+        backend.list_running()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [subprocess.TimeoutExpired("docker", 10), FileNotFoundError("docker"), OSError("socket failed")],
+    ids=["timeout", "not-found", "os-error"],
+)
+def test_list_running_raises_when_runtime_call_fails(monkeypatch, error):
+    """Timeouts and a missing runtime are enumeration failures, not empty fleets."""
+    backend = _make_local_backend()
+    monkeypatch.setattr(backend, "_runtime", "docker")
+
+    def mock_run(cmd, **kwargs):
+        raise error
+
+    monkeypatch.setattr(subprocess, "run", mock_run)
+
+    with pytest.raises(RuntimeError, match="Failed to list running containers"):
+        backend.list_running()
 
 
 def test_list_running_uses_single_batch_inspect_call(monkeypatch):
@@ -244,8 +262,6 @@ def test_list_running_uses_single_batch_inspect_call(monkeypatch):
     monkeypatch.setattr(backend, "_runtime", "docker")
 
     inspect_call_count = {"count": 0}
-
-    import subprocess
 
     def mock_run(cmd, **kwargs):
         result = MagicMock()
@@ -567,15 +583,48 @@ def test_reconcile_handles_backend_failure(tmp_path):
     assert provider._warm_pool == {}
 
 
+def test_reconcile_preserves_grace_when_enumeration_fails(monkeypatch):
+    """A failed enumeration must not be read as proof that every container is gone.
+
+    Regression: ``list_running`` used to return ``[]`` when the runtime was
+    unreachable. ``_reconcile_orphans`` treats an empty list as "no containers
+    exist" and drains ``_unowned_since``, so one transient daemon failure reset
+    the recovery grace and delayed adoption of a real orphan.
+    """
+    shared = _make_shared_ownership_store()
+    provider = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
+    provider._backend = _make_local_backend()
+    monkeypatch.setattr(provider._backend, "_runtime", "docker")
+
+    def mock_run(cmd, **kwargs):
+        result = MagicMock()
+        result.returncode = 1
+        result.stdout = ""
+        result.stderr = "daemon not running"
+        return result
+
+    monkeypatch.setattr(subprocess, "run", mock_run)
+
+    first_seen = time.time() - 100
+    provider._unowned_since["ghost"] = first_seen
+
+    provider._reconcile_orphans()
+
+    assert provider._unowned_since == {"ghost": first_seen}
+    assert provider._warm_pool == {}
+
+
 def test_reconcile_no_running_containers(tmp_path):
-    """Reconciliation with no running containers is a no-op."""
+    """A successful empty enumeration is still allowed to drain grace timers."""
     provider = _make_provider_for_reconciliation(tmp_path)
     provider._backend.list_running.return_value = []
+    provider._unowned_since["ghost"] = time.time() - 100
 
     provider._reconcile_orphans()
 
     provider._backend.destroy.assert_not_called()
     assert provider._warm_pool == {}
+    assert provider._unowned_since == {}
 
 
 def test_reconcile_skips_container_owned_by_peer():

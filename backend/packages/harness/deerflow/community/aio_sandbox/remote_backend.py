@@ -474,25 +474,36 @@ class RemoteSandboxBackend(SandboxBackend):
         Without this, a process restart silently orphans all existing k8s Pods —
         they stay running forever because the idle checker only
         tracks in-process state.
+
+        Returns an empty list only after a successful enumeration that found no
+        sandbox. A transport failure or an untrustworthy response raises
+        ``RuntimeError`` so reconciliation does not read it as an empty fleet.
         """
         return self._provisioner_list()
 
     # ── Provisioner API calls ─────────────────────────────────────────────
 
     def _provisioner_list(self) -> list[SandboxInfo]:
-        """GET /api/sandboxes → list all running sandboxes."""
+        """GET /api/sandboxes → list running sandboxes.
+
+        Returns an empty list only when the provisioner answered with an empty
+        sandbox list. A transport failure, an unparseable body, an untrustworthy
+        top-level shape, or a non-empty list with no usable entry raises
+        ``RuntimeError``; callers must not read those as an empty fleet.
+        Individual entries that cannot be identified are logged and skipped.
+        """
         try:
             resp = requests.get(f"{self._provisioner_url}/api/sandboxes", headers=self._auth_headers(), timeout=10)
             resp.raise_for_status()
             data = resp.json()
             if not isinstance(data, dict):
-                logger.warning("Provisioner list_running returned non-dict payload: %r", type(data))
-                return []
+                raise RuntimeError(f"Provisioner list_running returned non-dict payload: {type(data).__name__}")
+            if "sandboxes" not in data:
+                raise RuntimeError("Provisioner list_running response has no sandboxes field")
 
-            sandboxes = data.get("sandboxes", [])
+            sandboxes = data["sandboxes"]
             if not isinstance(sandboxes, list):
-                logger.warning("Provisioner list_running returned non-list sandboxes: %r", type(sandboxes))
-                return []
+                raise RuntimeError(f"Provisioner list_running returned non-list sandboxes: {type(sandboxes).__name__}")
 
             infos: list[SandboxInfo] = []
             for sandbox in sandboxes:
@@ -504,12 +515,16 @@ class RemoteSandboxBackend(SandboxBackend):
                 sandbox_url = sandbox.get("sandbox_url")
                 if isinstance(sandbox_id, str) and sandbox_id and isinstance(sandbox_url, str) and sandbox_url:
                     infos.append(self._sandbox_info(sandbox, sandbox_id))
+                else:
+                    logger.warning("Provisioner list_running entry is missing a usable sandbox_id or sandbox_url")
+
+            if sandboxes and not infos:
+                raise RuntimeError(f"Provisioner list_running returned {len(sandboxes)} unusable sandbox entries")
 
             logger.info("Provisioner list_running: %d sandbox(es) found", len(infos))
             return infos
-        except requests.RequestException as exc:
-            logger.warning("Provisioner list_running failed: %s", self._safe_error_text(exc))
-            return []
+        except (requests.RequestException, ValueError) as exc:
+            raise RuntimeError(f"Provisioner list_running failed: {self._safe_error_text(exc)}") from None
 
     def _provisioner_create(
         self,

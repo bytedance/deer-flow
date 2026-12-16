@@ -863,12 +863,14 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         try:
             running = self._backend.list_running()
         except Exception as e:
-            logger.warning(f"Failed to enumerate running containers during startup reconciliation: {e}")
+            logger.warning(f"Failed to enumerate running containers during reconciliation: {e}")
             return
 
         # Forget grace timers for containers that no longer exist, so a
         # long-lived instance does not accumulate an entry per destroyed
         # container. Runs before the empty-list return so it also drains.
+        # Only a successful enumeration reaches this point: a failed one raises
+        # above, and must not be read as proof that every container is gone.
         running_ids = {info.sandbox_id for info in running}
         self._unowned_since = {sid: seen for sid, seen in self._unowned_since.items() if sid in running_ids}
 
