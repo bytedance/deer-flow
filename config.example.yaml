@@ -820,7 +820,7 @@ models:
   #   temperature: 0.7
 
   # Example: Nodecode (OpenAI-compatible)
-  # Nodecode serves Cyber v1 over a zero-data-retention OpenAI-compatible endpoint.
+  # Nodecode serves Cyber v1 (an uncensored, abliterated model) over a zero-data-retention OpenAI-compatible endpoint.
   # Browse live model metadata at https://api.nodecode.ai/v1/models. See https://nodecode.ai/cyber
   # - name: nodecode-cyber-v1
   #   display_name: Cyber v1 (Nodecode)

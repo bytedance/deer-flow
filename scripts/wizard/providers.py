@@ -599,7 +599,7 @@ LLM_PROVIDERS: list[LLMProvider] = [
     LLMProvider(
         name="nodecode",
         display_name="Nodecode",
-        description="Zero-data-retention OpenAI-compatible API for Cyber v1",
+        description="Uncensored (abliterated), zero-data-retention OpenAI-compatible API for Cyber v1",
         use="langchain_openai:ChatOpenAI",
         models=["nodecode-cyber-v1"],
         default_model="nodecode-cyber-v1",
