@@ -6659,7 +6659,12 @@ def _real_filesystem(monkeypatch, handle):
     http = httpx.Client(base_url="https://sandbox.invalid", transport=httpx.MockTransport(handle))
     if "envd_api" in inspect.signature(Filesystem.__init__).parameters:
         files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config, http)
-        files._envd_api_download = http
+        # e2b >= 2.64 builds its own clients for downloads, for streamed reads
+        # (format="stream") and for the health probe after a failure. Route all
+        # of them to the mock so no request leaves the process.
+        for client in ("_envd_api_download", "_envd_api_streaming", "_envd_health_api"):
+            if hasattr(files, client):
+                setattr(files, client, http)
     else:
         files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config)
         monkeypatch.setattr(files, "_create_envd_api", lambda: http)
