@@ -48,7 +48,6 @@ from app.gateway.routers import mcp as mcp_router
 from app.gateway.routers.mcp import McpServerStateUpdateRequest
 from deerflow.config.extensions_config import ExtensionsConfig, atomic_write_extensions_config, extensions_config_write_lock, reset_extensions_config
 from deerflow.config.file_signature import get_config_signature
-from deerflow.config.shared_reset_marker import SharedResetChange, SharedResetMarkerTracker
 from deerflow.mcp import session_pool as session_pool_module
 from deerflow.mcp.client import build_server_params, build_servers_config
 from deerflow.mcp.session_pool import (
@@ -2860,7 +2859,7 @@ async def test_metadata_change_reuses_b_and_keeps_a_session(reconciler, monkeypa
 
 
 # ---------------------------------------------------------------------------
-# Embedded client MCP config updates publish the shared reset marker
+# Embedded client MCP config updates converge peers selectively
 # ---------------------------------------------------------------------------
 
 
@@ -2879,138 +2878,107 @@ def embedded_client(monkeypatch):
         reset_extensions_config()
 
 
-def _snapshot_cache_process_state():
-    """Capture cache globals and the session-pool singleton as one process image."""
-    return (
-        {name: getattr(cache_module, name) for name in _TRACKED_GLOBALS},
-        session_pool_module.current_session_pool(),
-    )
+def _stub_writer_committed_reconciliation(monkeypatch) -> list[str]:
+    """Make ``update_mcp_config`` behave like a writer in *another* process.
 
+    The only cross-process channel for an MCP config change is the committed
+    ``extensions_config.json`` (content signature + ``mcpLifecycle`` ledger):
+    the writing Gateway reconciles its own cache, and every peer reacts to the
+    file, never to the writer's local teardown. Stubbing the writer's local
+    committed-reconciliation hooks keeps this process's warm peer image alive
+    so the peer-side read path below runs exactly as a second Gateway would.
+    """
+    calls: list[str] = []
 
-def _reset_cache_process_state():
-    """Install empty cache coordination state to simulate another process."""
-    cache_module._mcp_tools_cache = None
-    cache_module._cache_initialized = False
-    cache_module._server_tool_cache = {}
-    for name in (
-        "_config_path",
-        "_config_signature",
-        "_mcp_config_snapshot",
-        "_initialized_without_config",
-        "_cache_reset_marker_signature",
-        "_applied_mcp_revision",
-    ):
-        setattr(cache_module, name, None)
-    cache_module._init_lock = threading.RLock()
-    cache_module._init_condition = threading.Condition(cache_module._init_lock)
-    cache_module._initializing_generation = None
-    cache_module._cache_generation = 0
-    session_pool_module._pool = MCPSessionPool()
+    def _prepare(*_args, **_kwargs):
+        calls.append("prepare")
+        return None
 
-
-def _restore_cache_process_state(state):
-    globals_snapshot, pool = state
-    for name, value in globals_snapshot.items():
-        setattr(cache_module, name, value)
-    session_pool_module._pool = pool
+    monkeypatch.setattr(cache_module, "prepare_mcp_reconciliation", _prepare)
+    monkeypatch.setattr(cache_module, "finish_mcp_reconciliation", lambda _pending: calls.append("finish"))
+    return calls
 
 
 @pytest.mark.asyncio
-async def test_update_mcp_config_publishes_shared_reset_marker_and_retires_peer_cache(reconciler, embedded_client, monkeypatch, tmp_path):
-    """An embedded-SDK config update notifies peers through the shared marker.
+async def test_update_mcp_config_converges_peers_selectively(reconciler, embedded_client, monkeypatch, tmp_path):
+    """An embedded-SDK update propagates through the file and retires only A.
 
-    The peer process keeps its warm cache across the embedded client's write;
-    observing the new generation must force the conservative full retirement
-    (marker outranks selective config reconciliation), not leave its pool or
-    cached tools serving the previous configuration.
+    A change to server ``A`` must show up on a peer Gateway as a *selective*
+    transition: the unchanged deployment server ``B`` keeps its binding and
+    pooled session, and a same-named ``domain="personal"`` stdio session is
+    untouched. Publishing a shared reset marker would instead force the peer's
+    conservative full retirement and close both.
+    """
+    cfg = tmp_path / "extensions_config.json"
+    pool = MCPSessionPool()
+    session_pool_module._pool = pool
+    log = _session_log()
+
+    await _initialize(monkeypatch, cfg, {"A": _stdio("cmd-A1"), "B": _stdio("cmd-B1")}, log)
+
+    binding_b = _binding(pool, "B")
+    session_b = _entry(pool, "B")[0]
+    binding_a = _binding(pool, "A")
+    personal_binding = pool.ensure_binding("B", "personal-fingerprint", domain="personal")
+    personal_session = await pool.get_session(
+        "B",
+        "u:t",
+        {"transport": "stdio", "command": "cmd-personal"},
+        binding=personal_binding,
+    )
+    marker_path = cache_module._cache_reset_marker_path(cfg)
+    assert not marker_path.exists()
+
+    writer_calls = _stub_writer_committed_reconciliation(monkeypatch)
+    result = embedded_client.update_mcp_config({"A": _stdio("cmd-A2"), "B": _stdio("cmd-B1")})
+    assert writer_calls == ["prepare", "finish"]
+
+    assert result["mcp_servers"]["A"]["command"] == "cmd-A2"
+    assert result["mcp_servers"]["B"]["command"] == "cmd-B1"
+    committed = json.loads(cfg.read_text(encoding="utf-8"))
+    assert committed["mcpServers"]["A"]["command"] == "cmd-A2"
+    assert committed["mcpServers"]["B"]["command"] == "cmd-B1"
+    assert committed["mcpLifecycle"]["servers"]["A"]
+    # The committed file is the peer's only notification channel.
+    assert not marker_path.exists(), "update_mcp_config must not publish a shared MCP cache reset marker"
+
+    # Peer Gateway observes the committed revision on its next lookup.
+    assert cache_module.refresh_mcp_cache_if_active() is True
+
+    assert session_pool_module.get_session_pool() is pool
+    assert pool._retired is False
+    assert _binding(pool, "A").fingerprint == _fingerprint({"A": _stdio("cmd-A2"), "B": _stdio("cmd-B1")}, "A")
+    assert _binding(pool, "A") is not binding_a
+    assert _binding(pool, "B") is binding_b
+    assert _entry(pool, "B")[0] is session_b
+    assert pool._bindings[("personal", "B")] is personal_binding
+    assert _entry(pool, "B", domain="personal")[0] is personal_session
+
+    await _wait_until(lambda: log["exited"].get("cmd-A1") == 1, message="A's superseded session was never retired")
+    assert _entry(pool, "A") is None
+    assert log["cms"]["cmd-A1"][0].closed is True
+    assert log["exited"].get("cmd-B1") is None
+    assert log["exited"].get("cmd-personal") is None
+
+
+def test_update_mcp_config_does_not_publish_shared_reset(reconciler, embedded_client, monkeypatch, tmp_path):
+    """A config write relies on the file revision, never on a reset marker.
+
+    ``publish_mcp_tools_cache_reset()`` resets the whole session pool in this
+    process and forces every peer into the conservative full retirement, which
+    closes unaffected deployment servers and all personal stdio sessions. The
+    Gateway's own config-write handlers do not publish it either.
     """
     cfg = tmp_path / "extensions_config.json"
     _write_config(cfg, {"A": _stdio("cmd-A1"), "B": _stdio("cmd-B1")})
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
     marker_path = cache_module._cache_reset_marker_path(cfg)
+    publications: list[bool] = []
+    monkeypatch.setattr(cache_module, "publish_mcp_tools_cache_reset", lambda: publications.append(True))
 
-    _reset_cache_process_state()
-    pool = MCPSessionPool()
-    session_pool_module._pool = pool
-    _record_sessions(monkeypatch, _session_log())
-    _install_discovery(monkeypatch)
-    published = await cache_module.initialize_mcp_tools()
-    assert [tool.name for tool in published] == ["A", "B"]
-    peer_state = _snapshot_cache_process_state()
-    peer_tracker = SharedResetMarkerTracker(
-        cache_module.MCP_CACHE_RESET_MARKER,
-        resolve_config_path=lambda: cfg,
-        poll_interval_seconds=0,
-    )
-    assert peer_tracker.poll() is None
+    result = embedded_client.update_mcp_config({"A": _stdio("cmd-A2"), "B": _stdio("cmd-B1")})
+
+    assert publications == [], "update_mcp_config must not publish the shared MCP cache reset"
     assert not marker_path.exists()
-
-    try:
-        _reset_cache_process_state()
-        result = embedded_client.update_mcp_config({"A": _stdio("cmd-A2"), "B": _stdio("cmd-B1")})
-    finally:
-        _restore_cache_process_state(peer_state)
-
-    assert set(result["mcp_servers"]) == {"A", "B"}
     assert result["mcp_servers"]["A"]["command"] == "cmd-A2"
-    assert marker_path.exists(), "update_mcp_config must publish the shared MCP cache reset marker"
-    marker_payload = json.loads(marker_path.read_text(encoding="utf-8"))
-    assert marker_payload["generation"]
-    assert peer_tracker.poll() == SharedResetChange(user_ids=None, generation=marker_payload["generation"])
-
-    assert cache_module.refresh_mcp_cache_if_active() is True
-    assert session_pool_module.get_session_pool() is not pool
-    assert pool._retired is True
-    assert cache_module._cache_initialized is False
-    assert cache_module._mcp_tools_cache is None
-    assert cache_module._applied_mcp_revision is None
-    assert cache_module._server_tool_cache == {}
-
-
-def test_update_mcp_config_publication_failure_keeps_the_applied_config(reconciler, embedded_client, monkeypatch, tmp_path, caplog):
-    """A marker that cannot be written must not turn an applied update into an error."""
-    cfg = tmp_path / "extensions_config.json"
-    _write_config(cfg, {})
-    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
-    marker_path = cache_module._cache_reset_marker_path(cfg)
-    publication_attempts: list[bool] = []
-
-    def _explode(*_args, **_kwargs):
-        publication_attempts.append(True)
-        raise OSError("marker write failed")
-
-    monkeypatch.setattr(cache_module, "publish_mcp_tools_cache_reset", _explode)
-
-    with caplog.at_level("WARNING", logger="deerflow.client"):
-        result = embedded_client.update_mcp_config({"A": _stdio("cmd-A")})
-
-    assert publication_attempts == [True], "the injected publication failure must fire"
-    assert result["mcp_servers"]["A"]["command"] == "cmd-A"
-    assert json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["A"]["command"] == "cmd-A"
-    assert cache_module._applied_mcp_revision is not None
-    assert not marker_path.exists()
-    assert [record.message for record in caplog.records if record.name == "deerflow.client"] == ["MCP configuration was saved, but the shared MCP tools cache reset could not be published"]
-
-
-def test_update_mcp_config_committed_failure_does_not_publish_shared_reset(reconciler, embedded_client, monkeypatch, tmp_path):
-    """The committed-failure path keeps its teardown contract and notifies nobody."""
-    cfg = tmp_path / "extensions_config.json"
-    _write_config(cfg, {"A": _stdio("cmd-A1")})
-    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
-    marker_path = cache_module._cache_reset_marker_path(cfg)
-    publication_attempts: list[bool] = []
-    monkeypatch.setattr(cache_module, "publish_mcp_tools_cache_reset", lambda: publication_attempts.append(True))
-
-    def _boom(*_args, **_kwargs):
-        raise RuntimeError("prepare failed")
-
-    monkeypatch.setattr(cache_module, "prepare_mcp_reconciliation", _boom)
-    embedded_client._agent_cache = object()
-
-    with pytest.raises(RuntimeError, match="saved, but local cache reconciliation failed"):
-        embedded_client.update_mcp_config({"A": _stdio("cmd-A2")})
-
     assert json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["A"]["command"] == "cmd-A2"
-    assert embedded_client._agent_cache is None
-    assert publication_attempts == []
-    assert not marker_path.exists()
