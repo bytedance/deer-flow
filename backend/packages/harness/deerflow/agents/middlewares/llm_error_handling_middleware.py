@@ -24,7 +24,7 @@ from langchain.agents.middleware.types import (
 from langchain_core.messages import AIMessage, SystemMessage
 from langgraph.errors import GraphBubbleUp
 
-from deerflow.agents.middlewares.context_window import overflow_target_tokens, replace_request_messages, trim_messages_to_budget
+from deerflow.agents.middlewares.context_window import CONTEXT_TRIM_POLICY, overflow_target_tokens, replace_request_messages, trim_messages_to_budget
 from deerflow.agents.middlewares.model_response import append_visible_text, is_empty_stop_response, last_ai_message
 from deerflow.config.app_config import AppConfig
 from deerflow.models.request_admission import AdmissionError, RequestAdmission
@@ -447,6 +447,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
 
     def release_policy_parameters(self) -> dict[str, object]:
         return {
+            "context_trim_policy": CONTEXT_TRIM_POLICY,
             "empty_response_retry_limit": 1,
             "empty_response_retry_scope": "run",
             "error_classification": "structured_evidence_v1",

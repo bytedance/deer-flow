@@ -588,6 +588,7 @@ def test_empty_response_error_uses_one_retry_budget() -> None:
 
     assert middleware._max_attempts_for(EmptyModelResponseError()) == 2
     assert middleware.release_policy_parameters() == {
+        "context_trim_policy": "preserve_injected_context_v1",
         "empty_response_retry_limit": 1,
         "empty_response_retry_scope": "run",
         "error_classification": "structured_evidence_v1",

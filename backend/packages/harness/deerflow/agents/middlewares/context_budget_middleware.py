@@ -26,7 +26,7 @@ from langchain.agents.middleware.types import ModelCallResult, ModelRequest, Mod
 from langchain_core.messages import SystemMessage
 from langchain_core.messages.utils import count_tokens_approximately
 
-from deerflow.agents.middlewares.context_window import replace_request_messages, trim_messages_to_budget
+from deerflow.agents.middlewares.context_window import CONTEXT_TRIM_POLICY, replace_request_messages, trim_messages_to_budget
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +53,7 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
 
     def release_policy_parameters(self) -> dict[str, object]:
         return {
+            "context_trim_policy": CONTEXT_TRIM_POLICY,
             "max_input_tokens": self._max_input_tokens,
             "output_reserve_tokens": self._output_reserve_tokens,
             "default_output_reserve_ratio": _DEFAULT_OUTPUT_RESERVE_RATIO,
