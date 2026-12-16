@@ -1491,6 +1491,29 @@ def test_missing_config_uses_original_reset_marker(tmp_path, monkeypatch, reconc
         assert cache_module.get_cached_mcp_tools() is initial
 
 
+@pytest.mark.parametrize("reset_at", ["old", "current"])
+def test_equivalent_config_retarget_tracks_the_current_marker(tmp_path, monkeypatch, reconciler, agent_mcp_transport, discovery_session, reset_at):
+    import shutil
+
+    first, second, alias = (tmp_path / name for name in ("first.json", "second.json", "alias.json"))
+    symlink_or_skip(alias, first)
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(alias))
+    initial, _ = _partial_catalog_with_missing_server(first, agent_mcp_transport)
+    shutil.copy2(first, second)
+    assert get_config_signature(first) == get_config_signature(second)
+    alias.unlink()
+    symlink_or_skip(alias, second)
+    assert cache_module.get_cached_mcp_tools() is initial
+
+    alias.unlink()
+    _write_remote_marker(first if reset_at == "old" else second, "new")
+    tools = cache_module.get_cached_mcp_tools()
+    if reset_at == "old":
+        assert tools is initial
+    else:
+        assert not tools
+
+
 @pytest.mark.parametrize("change", ["none", "policy", "malformed", "reset", "reset_and_delete", "binding"])
 def test_partial_retry_with_invalid_task_tools_serves_only_current_catalog(tmp_path, monkeypatch, reconciler, agent_mcp_transport, discovery_session, change, caplog):
     path = tmp_path / "extensions_config.json"

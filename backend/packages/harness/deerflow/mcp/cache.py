@@ -631,13 +631,15 @@ def _plan_mcp_reconciliation_locked(*, recheck_effective: bool = False) -> _McpR
     if current_signature is None or current_path is None:
         return _missing_config_plan_locked()
 
-    # A shared reset refreshes remote tools even with identical config bytes.
-    if _current_cache_reset_marker_signature(current_path) != _cache_reset_marker_signature:
+    # The same alias and signature can now refer to a different directory.
+    # Check and remember one marker location for the verified revision.
+    marker_path = _marker_location(current_path)
+    if marker_path is None or _get_config_signature(marker_path) != _cache_reset_marker_signature:
         return _failed_config_check_locked(current_path)
 
     # A host can change resolved $VAR values without changing the file.
     # Re-read under the lock before applying an observed policy change.
-    if not recheck_effective and current_path == _config_path and current_signature == _config_signature and _signature_is_verifiable(current_signature):
+    if not recheck_effective and current_path == _config_path and current_signature == _config_signature and marker_path == _published_marker_path and _signature_is_verifiable(current_signature):
         return None
 
     # A path or content change is only a signal to re-read the effective
@@ -661,7 +663,7 @@ def _plan_mcp_reconciliation_locked(*, recheck_effective: bool = False) -> _McpR
         # The published tool cache is deliberately left untouched.
         _applied_mcp_revision = revision
         _config_path, _config_signature = current_path, current_signature
-        _published_marker_path = _marker_location(current_path)
+        _published_marker_path = marker_path
         return None
 
     if applied is not None and revision.interceptors != applied.interceptors:
