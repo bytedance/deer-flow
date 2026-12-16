@@ -263,9 +263,11 @@ class TitleMiddleware(AgentMiddleware[TitleMiddlewareState]):
         return prompt, user_msg
 
     def _strip_think_tags(self, text: str) -> str:
-        # A truncated leading block has no visible answer. In prose, a lone
-        # <think> can be a literal example, so only remove complete blocks there.
-        return strip_think_blocks(strip_leading_think_blocks(text), truncate_unclosed=False)
+        # Strip complete blocks and surrounding whitespace first. Indentation
+        # alone must not turn unfinished reasoning into a usable title, but
+        # a literal <think> after visible prose should survive.
+        visible = strip_think_blocks(text, truncate_unclosed=False)
+        return strip_leading_think_blocks(visible)
 
     def _parse_title(self, content: object) -> str:
         """Normalize model output into a clean title string."""

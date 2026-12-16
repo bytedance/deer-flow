@@ -973,6 +973,12 @@ class TestTitleMiddlewareCoreLogic:
             ("好的", "<think>用户想研究贵阳。</think>贵阳发展研究", "贵阳发展研究"),
             ("好的", "<THINK>unfinished", "请帮我研究贵阳近5年发展情况"),
             ("<think>unfinished", None, "请帮我研究贵阳近5年发展情况"),
+            ("    <think>unfinished", None, "请帮我研究贵阳近5年发展情况"),
+            ("好的", "\t<think>unfinished", "请帮我研究贵阳近5年发展情况"),
+            ("<think>r</think>  ", None, "请帮我研究贵阳近5年发展情况"),
+            ("好的", "<think>r</think>  ", "请帮我研究贵阳近5年发展情况"),
+            ("好的", "    <think>done</think>Useful title", "Useful title"),
+            ("Example:\n    <think>literal", "XML example", "XML example"),
             ("好的", "Using <think> in XML", "Using <think> in XML"),
         ],
     )
