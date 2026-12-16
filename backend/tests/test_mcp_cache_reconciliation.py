@@ -1576,28 +1576,114 @@ async def test_shared_reset_outranks_selective_reconciliation(reconciler, monkey
 
 @pytest.mark.asyncio
 async def test_committed_handoff_does_not_swallow_shared_reset(reconciler, monkeypatch, tmp_path):
-    """A committed writer cannot consume a shared reset that already happened."""
+    """A warm committed writer cannot consume a shared reset that already happened."""
     cfg = tmp_path / "extensions_config.json"
     pool = MCPSessionPool()
     session_pool_module._pool = pool
     log = _session_log()
-    await _initialize(monkeypatch, cfg, {"A": _stdio("cmd-A1")}, log)
+    await _initialize(monkeypatch, cfg, {"A": _stdio("cmd-A1"), "B": _stdio("cmd-B1")}, log)
+    binding_b = _binding(pool, "B")
+    session_b = _entry(pool, "B")[0]
 
     _write_remote_marker(cfg, "remote-worker-reset")
-    cache_module.reset_mcp_tools_cache()
-    assert session_pool_module.get_session_pool() is not pool
-    assert cache_module._applied_mcp_revision is None
 
-    _write_config(cfg, {"A": _stdio("cmd-A2")})
+    _write_config(cfg, {"A": _stdio("cmd-A2"), "B": _stdio("cmd-B1")})
     committed = ExtensionsConfig.from_file(str(cfg))
     cache_module.finish_mcp_reconciliation(cache_module.prepare_mcp_reconciliation(committed, config_path=cfg))
-    handoff_pool = session_pool_module.get_session_pool()
-    assert handoff_pool is not pool
+    # The warm selective handoff keeps B's binding and session while it applies.
+    assert session_pool_module.get_session_pool() is pool
+    assert _binding(pool, "B") is binding_b
+    assert _entry(pool, "B")[0] is session_b
     assert cache_module._applied_mcp_revision is not None
 
     assert cache_module.refresh_mcp_cache_if_active() is True
-    assert session_pool_module.get_session_pool() is not handoff_pool
-    assert handoff_pool._retired is True
+    assert session_pool_module.get_session_pool() is not pool
+    assert pool._retired is True
+    assert cache_module._applied_mcp_revision is None
+    await _wait_until(lambda: log["exited"].get("cmd-B1") == 1)
+
+
+@pytest.mark.asyncio
+async def test_cold_committed_handoff_adopts_preexisting_reset_marker_and_preserves_personal_session(reconciler, monkeypatch, tmp_path):
+    """A cold committed handoff adopts an existing reset marker like a fresh init.
+
+    With no local deployment state, the marker generation already on disk has
+    nothing left to retire. Recording it with the applied revision keeps the next
+    lookup from spuriously taking the full-reset path and retiring the fresh pool
+    together with any personal-domain session it holds.
+    """
+    cfg = tmp_path / "extensions_config.json"
+    _write_config(cfg, {"A": _stdio("cmd-A1")})
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    marker_path = _write_remote_marker(cfg, "preexisting-reset")
+
+    pool = MCPSessionPool()
+    session_pool_module._pool = pool
+    log = _session_log()
+    _record_sessions(monkeypatch, log)
+    _install_discovery(monkeypatch)
+
+    personal_binding = pool.ensure_binding("personal_demo", "personal-fingerprint", domain="personal")
+    personal_session = await pool.get_session(
+        "personal_demo",
+        "u:t",
+        {"transport": "stdio", "command": "cmd-personal-A"},
+        binding=personal_binding,
+    )
+
+    candidate = ExtensionsConfig.from_file(str(cfg))
+    pending = cache_module.prepare_mcp_reconciliation(candidate, config_path=cfg)
+    cache_module.finish_mcp_reconciliation(pending)
+
+    assert cache_module._applied_mcp_revision is not None
+    assert cache_module._cache_reset_marker_signature == get_config_signature(marker_path)
+    assert session_pool_module.get_session_pool() is pool
+    assert pool._retired is False
+
+    # No config or marker change: the refresh must be a no-op.
+    assert cache_module.refresh_mcp_cache_if_active() is False
+    assert session_pool_module.get_session_pool() is pool
+    assert pool._retired is False
+    assert pool._bindings[("personal", "personal_demo")] is personal_binding
+    assert _entry(pool, "personal_demo", domain="personal")[0] is personal_session
+    assert log["exited"] == {}
+
+    # Lazy initialization through get_cached_mcp_tools() must also reuse the pool
+    # and leave the personal session untouched.
+    tools = await asyncio.to_thread(cache_module.get_cached_mcp_tools)
+    assert [tool.name for tool in tools] == ["A"]
+    assert session_pool_module.get_session_pool() is pool
+    assert pool._retired is False
+    assert pool._bindings[("personal", "personal_demo")] is personal_binding
+    assert _entry(pool, "personal_demo", domain="personal")[0] is personal_session
+    assert log["exited"].get("cmd-personal-A") is None
+
+
+@pytest.mark.asyncio
+async def test_cold_committed_handoff_still_resets_on_subsequent_peer_reset_marker(reconciler, monkeypatch, tmp_path):
+    """Adopting a pre-existing marker must not swallow a newer peer reset."""
+    cfg = tmp_path / "extensions_config.json"
+    _write_config(cfg, {"A": _stdio("cmd-A1")})
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    marker_1 = _write_remote_marker(cfg, "preexisting-reset")
+
+    pool = MCPSessionPool()
+    session_pool_module._pool = pool
+    log = _session_log()
+    _record_sessions(monkeypatch, log)
+    _install_discovery(monkeypatch)
+
+    candidate = ExtensionsConfig.from_file(str(cfg))
+    pending = cache_module.prepare_mcp_reconciliation(candidate, config_path=cfg)
+    cache_module.finish_mcp_reconciliation(pending)
+    assert cache_module._cache_reset_marker_signature == get_config_signature(marker_1)
+    assert cache_module.refresh_mcp_cache_if_active() is False
+    assert session_pool_module.get_session_pool() is pool
+
+    _write_remote_marker(cfg, "subsequent-peer-reset")
+    assert cache_module.refresh_mcp_cache_if_active() is True
+    assert pool._retired is True
+    assert session_pool_module.get_session_pool() is not pool
     assert cache_module._applied_mcp_revision is None
 
 

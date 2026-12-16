@@ -758,6 +758,7 @@ def _plan_committed_mcp_reconciliation_locked(
     own binding transition instead of coalescing to the final file state.
     """
     global _applied_mcp_revision, _config_path, _config_signature, _initialized_without_config
+    global _cache_reset_marker_signature
 
     from deerflow.mcp.session_pool import get_session_pool
 
@@ -769,10 +770,18 @@ def _plan_committed_mcp_reconciliation_locked(
         # lock). Install this revision's deployment epochs under the pool lock
         # first, so an insertion in that window is re-epoched or tombstoned rather
         # than recorded as applied without ever being fenced.
+        # With no local deployment state (and after force-rebinding/tombstoning any
+        # racing durable binding), a pre-existing reset-marker generation has
+        # nothing left to retire, so adopt it like ``initialize_mcp_tools()``
+        # does; otherwise the next lookup/refresh would spuriously trigger
+        # ``_RECONCILE_FULL`` and retire the fresh pool. Read it before epoch
+        # installation so a newer marker published afterwards is never swallowed.
+        reset_marker_signature = _current_cache_reset_marker_signature(path)
         _install_claimed_revision_locked(pool, revision, previous=None)
         _applied_mcp_revision = revision
         _config_path, _config_signature = path, signature
         _initialized_without_config = path is None
+        _cache_reset_marker_signature = reset_marker_signature
         return None
 
     applied = _applied_mcp_revision
