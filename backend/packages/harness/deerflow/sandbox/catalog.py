@@ -316,6 +316,15 @@ _BUILTIN_SANDBOX_DESCRIPTORS: tuple[SandboxProviderDescriptor, ...] = (
         ),
         accepted_option_keys=frozenset(),
     ),
+    SandboxProviderDescriptor(
+        id="bwrap",
+        display_name="Bubblewrap",
+        factory="deerflow.sandbox.bwrap:BwrapSandboxProvider",
+        class_path_aliases=("deerflow.sandbox.bwrap.bwrap_sandbox_provider:BwrapSandboxProvider",),
+        resolve_capabilities=_resolve_isolated_default_capabilities,
+        validate_config="deerflow.sandbox.bwrap.bwrap_sandbox_provider:validate_bwrap_sandbox_config",
+        accepted_option_keys=frozenset({"share_network", "cgroup"}),
+    ),
 )
 
 
