@@ -272,11 +272,15 @@ runtime-user handoff, `FOWNER` for the AIO 1.11.x startup `chmod /run/user/1000`
 and `DAC_OVERRIDE` for the root nginx master's gem-owned log writes. The
 container still starts as root, and the provisioner has no capability or
 container-user opt-out equivalent to `DEER_FLOW_SANDBOX_IMAGE_STARTUP_CAPS` or
-`DEER_FLOW_SANDBOX_CONTAINER_USER`. No `seccompProfile` is set: the kubelet does
-not inject one, so the CRI runtime's default applies. containerd normally runs
-the container unconfined, matching the local Docker backend by default, while
-cri-dockerd, CRI-O, or a kubelet with `--seccomp-default` may apply a filtering
-profile that prevents the AIO Chromium browser from starting. Pod Security
+`DEER_FLOW_SANDBOX_CONTAINER_USER`. Because `NET_BIND_SERVICE` is dropped, the
+provisioner rejects a configured sandbox port below 1024 at startup. No
+`seccompProfile` is set. With the
+kubelet's `seccompDefault` disabled, the kubelet passes no profile and the CRI
+runtime default applies: containerd normally runs the container unconfined,
+matching the local Docker backend by default, while a runtime or daemon
+configured with a filtering default may prevent the AIO Chromium browser from
+starting. With `seccompDefault: true`, the kubelet requests `RuntimeDefault`,
+which may also prevent the browser from starting. Pod Security
 Admission does not choose a profile, but a `restricted` namespace rejects this
 Pod because it starts as root, adds capabilities, and sets no `seccompProfile`.
 This applies to newly created Pods only, and only after the provisioner is

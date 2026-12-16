@@ -523,10 +523,12 @@ Pod sets `automountServiceAccountToken: false` and `enableServiceLinks: false`;
 its sandbox container still starts as root because the AIO image's entrypoint
 creates the runtime user, but that container's `securityContext` sets
 `allowPrivilegeEscalation: false` and drops all capabilities except a
-five-capability compatibility set. No `seccompProfile` is set, so the kubelet
-injects none and the CRI runtime default applies: containerd normally runs it
-unconfined, while cri-dockerd, CRI-O, or a kubelet with `--seccomp-default` may
-apply a filtering profile that prevents the AIO Chromium browser from starting.
+five-capability compatibility set. No `seccompProfile` is set. With the
+kubelet's `seccompDefault` disabled, the kubelet passes no profile and the CRI
+runtime default applies: containerd normally runs it unconfined, while a runtime
+or daemon configured with a filtering default may prevent the AIO Chromium
+browser from starting. With `seccompDefault: true`, the kubelet requests
+`RuntimeDefault`, which may also prevent the browser from starting.
 A `restricted` Pod Security Admission namespace rejects this Pod. See the
 [provisioner security
 considerations](../../../docker/provisioner/README.md#security-considerations).

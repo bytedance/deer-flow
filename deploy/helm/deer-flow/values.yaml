@@ -238,7 +238,8 @@ provisioner:
   #    explicitly only when pod->node-IP traffic is blocked by your
   #    CNI/network policy. In Docker Compose this is `host.docker.internal`.
   nodeHost: ""
-  # -- Sandbox container port (must match the sandboxImage's listening port).
+  # -- Sandbox container port (must match the sandboxImage's listening port and
+  #    be at least 1024; the provisioner drops NET_BIND_SERVICE).
   sandboxPort: 8080
   # -- Optional lark-cli init image (Pattern A). Empty (default) leaves the
   #    sandbox without a lark-cli runtime, so an in-sandbox `lark-cli` call

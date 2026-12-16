@@ -207,6 +207,21 @@ def test_sandbox_container_drops_capabilities_and_blocks_privilege_escalation(pr
     assert set(capabilities["add"]) == {"CHOWN", "FOWNER", "SETUID", "SETGID", "DAC_OVERRIDE"}
 
 
+@pytest.mark.parametrize("port", ["80", "1023"])
+def test_privileged_sandbox_container_port_fails_at_startup(monkeypatch, request, port):
+    """The sandbox container drops NET_BIND_SERVICE, so a port below 1024 can never bind."""
+    monkeypatch.setenv("SANDBOX_CONTAINER_PORT", port)
+    with pytest.raises(RuntimeError, match="SANDBOX_CONTAINER_PORT"):
+        request.getfixturevalue("provisioner_module")
+
+
+def test_sandbox_container_port_accepts_first_unprivileged_port(monkeypatch, request):
+    """1024 is the first unprivileged port and remains valid."""
+    monkeypatch.setenv("SANDBOX_CONTAINER_PORT", "1024")
+    module = request.getfixturevalue("provisioner_module")
+    assert module.SANDBOX_CONTAINER_PORT == 1024
+
+
 @pytest.mark.parametrize(
     "variable,value",
     [
