@@ -14,12 +14,31 @@ from scripts.benchmark.multi_step_artifact import DRAFT, FINAL, OUTPUT, STEPS, g
 pytestmark = pytest.mark.benchmark
 
 
-def test_offline_artifact_cli(tmp_path: Path) -> None:
+@pytest.mark.parametrize("shutdown_failure", [False, True])
+def test_offline_artifact_cli(tmp_path: Path, shutdown_failure: bool) -> None:
     # Start with fresh Gateway singletons, not pytest's shared application.
     backend = Path(__file__).resolve().parents[1]
     report = tmp_path / "report.json"
+    module = "scripts.benchmark.multi_step_artifact"
+    command = ["-m", module]
+    if shutdown_failure:
+        # Inject after real cleanup; Gateway logs the error and still exits normally.
+        command = [
+            "-c",
+            f"""
+from unittest.mock import patch
+from deerflow.sandbox import sandbox_provider
+from {module}.__main__ import main
+shutdown = sandbox_provider.shutdown_sandbox_provider
+def fail_after_shutdown():
+    shutdown()
+    raise RuntimeError("injected sandbox shutdown failure")
+with patch.object(sandbox_provider, "shutdown_sandbox_provider", fail_after_shutdown):
+    raise SystemExit(main())
+""",
+        ]
     result = subprocess.run(
-        [sys.executable, "-m", "scripts.benchmark.multi_step_artifact", "--output", str(report)],
+        [sys.executable, *command, "--output", str(report)],
         cwd=backend,
         env={**os.environ, "PYTHONPATH": os.pathsep.join(str(backend / path) for path in (".", "packages/harness", "packages/extension-api"))},
         capture_output=True,
@@ -28,10 +47,13 @@ def test_offline_artifact_cli(tmp_path: Path) -> None:
     )
     assert report.is_file(), result.stderr
     data = json.loads(report.read_text(encoding="utf-8"))
-    assert data["checks"] == {"run": True, "trajectory": True, "delivery": True, "outcome": True}
+    assert data["checks"] == {"run": True, "trajectory": True, "delivery": True, "outcome": True, "cleanup": not shutdown_failure}
     assert data["tool_sequence"] == ["write_file", "read_file", "str_replace", "present_files"]
     assert data["artifact_sha256"] == hashlib.sha256(b"Workshop: Tuesday at 10:00").hexdigest()
-    assert data["passed"] and result.returncode == 0
+    assert data["passed"] is not shutdown_failure
+    assert result.returncode == int(shutdown_failure)
+    if shutdown_failure:
+        assert "injected sandbox shutdown failure" in result.stderr
 
 
 def test_grader_rejects_incomplete_or_conflicting_evidence() -> None:

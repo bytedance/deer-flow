@@ -134,9 +134,24 @@ def run_case() -> dict:
             from fastapi.testclient import TestClient
 
             from app.gateway.app import app
+            from deerflow.sandbox import sandbox_provider
 
-            with patch("deerflow.agents.middlewares.dynamic_context_middleware._format_current_date", return_value="2026-11-09, Monday"), TestClient(app) as client:
+            shutdown_succeeded = False
+            shutdown = sandbox_provider.shutdown_sandbox_provider
+
+            def record_shutdown() -> None:
+                nonlocal shutdown_succeeded
+                shutdown()
+                shutdown_succeeded = True
+
+            with (
+                patch.object(sandbox_provider, "shutdown_sandbox_provider", record_shutdown),
+                patch("deerflow.agents.middlewares.dynamic_context_middleware._format_current_date", return_value="2026-11-09, Monday"),
+                TestClient(app) as client,
+            ):
                 result = _observe(client)
+            result["checks"]["cleanup"] = shutdown_succeeded
+            result["passed"] = all(result["checks"].values())
 
     return {
         "case_id": "synthetic-workshop-v1",

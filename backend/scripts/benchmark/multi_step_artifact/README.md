@@ -14,7 +14,7 @@ uv run --locked pytest -q tests/test_bench_multi_step_artifact.py
 ```
 
 A successful run alone does not guarantee the user got the revision. The JSON
-report separates four checks:
+report separates five checks:
 
 - **Run:** the Gateway recorded success.
 - **Trajectory:** the persisted messages pair each call with its successful
@@ -23,6 +23,7 @@ report separates four checks:
   receipt identify the requested file.
 - **Outcome:** downloading that file through the artifact API returns the
   revised bytes, not the draft.
+- **Cleanup:** the Gateway completed sandbox-provider shutdown successfully.
 
 The command exits 0 only when all checks pass. The report includes the Git
 revision and hashes of the runner, config, fixture, prompt and download.
