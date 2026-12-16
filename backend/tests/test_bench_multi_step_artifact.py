@@ -1,0 +1,60 @@
+"""Exercise the real Gateway once, then check the independent evidence gates."""
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from scripts.benchmark.multi_step_artifact import DRAFT, FINAL, OUTPUT, STEPS, grade
+
+pytestmark = pytest.mark.benchmark
+
+
+def test_offline_artifact_cli(tmp_path: Path) -> None:
+    # Start with fresh Gateway singletons, not pytest's shared application.
+    backend = Path(__file__).resolve().parents[1]
+    report = tmp_path / "report.json"
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.benchmark.multi_step_artifact", "--output", str(report)],
+        cwd=backend,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(str(backend / path) for path in (".", "packages/harness", "packages/extension-api"))},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert report.is_file(), result.stderr
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["checks"] == {"run": True, "trajectory": True, "delivery": True, "outcome": True}
+    assert data["tool_sequence"] == ["write_file", "read_file", "str_replace", "present_files"]
+    assert data["artifact_sha256"] == hashlib.sha256(b"Workshop: Tuesday at 10:00").hexdigest()
+    assert data["passed"] and result.returncode == 0
+
+
+def test_grader_rejects_incomplete_or_conflicting_evidence() -> None:
+    messages = []
+    for step in STEPS:
+        messages.append({"type": "ai", "tool_calls": [step]})
+        messages.append({"type": "tool", "tool_call_id": step["id"], "status": "success", "content": DRAFT if step["id"] == "check" else "OK"})
+    evidence = {"status": "success", "messages": messages, "artifacts": [OUTPUT], "receipts": [{"satisfied": True, "matched_paths": [OUTPUT]}], "download": FINAL}
+    assert grade(**evidence)["passed"]
+
+    draft, read, edit, present = (messages[i : i + 2] for i in range(0, len(messages), 2))
+    for change, failed in [
+        ({"status": "error"}, "run"),
+        ({"download": DRAFT.encode()}, "outcome"),
+        ({"download": None}, "outcome"),
+        ({"artifacts": []}, "delivery"),
+        ({"receipts": [{"satisfied": True, "matched_paths": ["other.txt"]}]}, "delivery"),
+        ({"messages": [*messages[:-1], {**messages[-1], "tool_call_id": "revise"}]}, "trajectory"),
+        ({"messages": messages[:-1]}, "trajectory"),
+        ({"messages": draft + edit + read + present}, "trajectory"),
+        ({"messages": [*draft, read[0], {**read[1], "content": "Unrelated notice"}, *edit, *present]}, "trajectory"),
+        ({"messages": [*messages[:-1], {**messages[-1], "status": "error"}]}, "trajectory"),
+    ]:
+        result = grade(**(evidence | change))
+        assert not result["passed"], change
+        assert [name for name, passed in result["checks"].items() if not passed] == [failed], change
