@@ -29,6 +29,7 @@ def reconciler(monkeypatch):
         "_config_signature",
         "_mcp_config_snapshot",
         "_cache_reset_marker_signature",
+        "_published_marker_path",
         "_applied_mcp_revision",
     ):
         monkeypatch.setattr(cache_module, name, None)

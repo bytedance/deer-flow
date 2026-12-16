@@ -113,9 +113,11 @@ the next turn retries discovery. With a partial deployment catalog, the
 client retries only missing servers in that selection. Other readers can
 use the published tools during the retry. If the retry fails or the config
 file disappears, the cache keeps the last known good tools unless a policy
-change, cache reset or retired session binding invalidates them. Without a
-published catalog, initialization discovers all shared deployment servers.
-A successful empty catalog stays cached.
+change, cache reset or retired session binding invalidates them. If the file
+disappears, a new reset marker at the original location still takes effect.
+Losing access to both files does not signal a reset. Without a published
+catalog, initialization discovers all shared deployment servers. A successful
+empty catalog stays cached.
 
 The embedded client also checks the caller's personal connection definitions
 before reusing a graph. Adding, editing or removing a connection takes effect

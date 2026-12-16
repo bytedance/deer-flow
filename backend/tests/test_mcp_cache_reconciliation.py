@@ -44,6 +44,7 @@ from fastapi import HTTPException
 from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
 from support.mcp_cache import discovery_session as discovery_session
 from support.mcp_cache import reconciler as reconciler
+from support.symlinks import symlink_or_skip
 
 import deerflow.mcp.cache as cache_module
 from app.gateway.routers import mcp as mcp_router
@@ -1440,6 +1441,35 @@ def test_partial_retry_keeps_last_known_good_tools_when_config_disappears(tmp_pa
     if when == "error_after_probe":
         assert "McpTaskConfigurationError" in caplog.text
     assert cache_module.get_cached_mcp_tools() is initial
+
+
+@pytest.mark.parametrize("loss", ["directory", "link", "link_and_reset"])
+def test_missing_config_uses_original_reset_marker(tmp_path, monkeypatch, reconciler, agent_mcp_transport, discovery_session, loss):
+    target = tmp_path / "extensions_config.json"
+    path = target if loss == "directory" else tmp_path / "alias.json"
+    if path != target:
+        symlink_or_skip(path, target)
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    marker = _write_remote_marker(target, "original")
+    initial, _ = _partial_catalog_with_missing_server(target, agent_mcp_transport)
+
+    def disappear():
+        path.unlink()
+        if loss == "directory":
+            marker.unlink()
+        elif loss == "link_and_reset":
+            _write_remote_marker(target, "changed")
+
+    agent_mcp_transport.before_list = disappear
+    result = cache_module.get_cached_mcp_tools(selected_servers={"work", "other"})
+    assert not path.exists()
+    assert len(agent_mcp_transport.discoveries) == 2
+    if loss == "link_and_reset":
+        assert not result
+        assert not cache_module.get_cached_mcp_tools()
+    else:
+        assert result is initial
+        assert cache_module.get_cached_mcp_tools() is initial
 
 
 @pytest.mark.parametrize("change", ["none", "policy", "malformed", "reset", "reset_and_delete", "binding"])

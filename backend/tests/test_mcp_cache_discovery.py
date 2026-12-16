@@ -251,6 +251,7 @@ _DISCOVERY_TRACKED_GLOBALS = (
     "_mcp_config_snapshot",
     "_initialized_without_config",
     "_cache_reset_marker_signature",
+    "_published_marker_path",
     "_applied_mcp_revision",
     "_server_tool_cache",
 )
@@ -269,6 +270,7 @@ def discovery_cache(tmp_path, monkeypatch):
         "_mcp_config_snapshot",
         "_initialized_without_config",
         "_cache_reset_marker_signature",
+        "_published_marker_path",
         "_applied_mcp_revision",
     ):
         if hasattr(cache_module, name):

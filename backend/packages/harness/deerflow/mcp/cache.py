@@ -158,6 +158,8 @@ _initialized_without_config = False
 # tools, so a reset initiated in one process retires sessions in the others on
 # their next lookup.
 _cache_reset_marker_signature: _ConfigSignature | None = None
+# Keep the actual marker location even if the config symlink disappears.
+_published_marker_path: Path | None = None
 
 # Process-local reconciliation baseline: the effective MCP revision whose stdio
 # bindings this process has already installed into the *current* pool singleton.
@@ -566,6 +568,15 @@ def _has_mcp_reconciliation_state() -> bool:
     return _cache_initialized or _applied_mcp_revision is not None or _initializing_generation is not None or bool(_server_tool_cache) or (pool is not None and bool(pool.retained_server_names(domain="deployment")))
 
 
+def _missing_config_plan_locked() -> _McpReconciliation | None:
+    """A lost mount can hide both files. Only a visible new marker proves a reset."""
+    if _cache_initialized and _published_marker_path is not None:
+        signature = _get_config_signature(_published_marker_path)
+        if signature is not None and signature != _cache_reset_marker_signature:
+            return _McpReconciliation(_RECONCILE_FULL)
+    return None
+
+
 def _plan_mcp_reconciliation_locked(*, recheck_effective: bool = False) -> _McpReconciliation | None:
     """Classify the currently observed MCP configuration against applied state.
 
@@ -582,23 +593,12 @@ def _plan_mcp_reconciliation_locked(*, recheck_effective: bool = False) -> _McpR
     classification and application, so two readers can never apply revisions
     out of order).
     """
-    global _applied_mcp_revision, _config_path, _config_signature
+    global _applied_mcp_revision, _config_path, _config_signature, _published_marker_path
 
     if not _has_mcp_reconciliation_state():
         return None
 
     current_path, current_signature = _current_config_state()
-
-    # A reset marker is independent of configuration bytes.  It exists so an
-    # administrator can refresh a remote server's changed ``tools/list`` in
-    # every Gateway worker without fabricating a config edit. A published
-    # catalog still has a known marker location if its config disappears.
-    marker_config = current_path or (_config_path if _cache_initialized else None)
-    if marker_config is not None:
-        current_reset_signature = _current_cache_reset_marker_signature(marker_config)
-        if current_reset_signature != _cache_reset_marker_signature:
-            logger.info("Shared MCP cache reset generation changed; cache is stale")
-            return _McpReconciliation(_RECONCILE_FULL)
 
     # Fail-soft: a config that disappears after a successful load keeps serving
     # its last-known-good MCP tools instead of tearing MCP down into an
@@ -608,11 +608,18 @@ def _plan_mcp_reconciliation_locked(*, recheck_effective: bool = False) -> _McpR
     # after an unconfigured initialization has a readable signature, so it
     # skips this branch and is still picked up by the comparison below.
     if current_signature is None or current_path is None:
-        return None
+        return _missing_config_plan_locked()
+
+    # A shared reset refreshes remote tools even with identical config bytes.
+    marker_path = _cache_reset_marker_path(current_path)
+    if _get_config_signature(marker_path) != _cache_reset_marker_signature:
+        logger.info("Shared MCP cache reset generation changed; cache is stale")
+        return _McpReconciliation(_RECONCILE_FULL)
 
     # A host can change resolved $VAR values without changing the file.
     # Re-read under the lock before applying an observed policy change.
     if not recheck_effective and current_path == _config_path and current_signature == _config_signature and _signature_is_verifiable(current_signature):
+        _published_marker_path = marker_path
         return None
 
     # A path or content change is only a signal to re-read the effective
@@ -630,8 +637,8 @@ def _plan_mcp_reconciliation_locked(*, recheck_effective: bool = False) -> _McpR
             try:
                 current_path.stat()
             except FileNotFoundError:
-                if _resolve_config_path() is None and _current_cache_reset_marker_signature(current_path) == _cache_reset_marker_signature:
-                    return None
+                if _resolve_config_path() is None:
+                    return _missing_config_plan_locked()
             except OSError:
                 pass  # An inaccessible file still requires a conservative reset.
         logger.info("Extensions config could not be read as a stable MCP revision; treating the MCP cache as stale")
@@ -647,6 +654,7 @@ def _plan_mcp_reconciliation_locked(*, recheck_effective: bool = False) -> _McpR
         # The published tool cache is deliberately left untouched.
         _applied_mcp_revision = revision
         _config_path, _config_signature = current_path, current_signature
+        _published_marker_path = marker_path
         return None
 
     if applied is not None and revision.interceptors != applied.interceptors:
@@ -776,7 +784,7 @@ def _plan_committed_mcp_reconciliation_locked(
     sequential writers (delete A, then re-add identical A) each install their
     own binding transition instead of coalescing to the final file state.
     """
-    global _applied_mcp_revision, _config_path, _config_signature, _initialized_without_config
+    global _applied_mcp_revision, _config_path, _config_signature, _initialized_without_config, _published_marker_path
 
     from deerflow.mcp.session_pool import get_session_pool
 
@@ -802,6 +810,7 @@ def _plan_committed_mcp_reconciliation_locked(
         # the pool or the published cache.
         _applied_mcp_revision = revision
         _config_path, _config_signature = path, signature
+        _published_marker_path = _cache_reset_marker_path(path) if path is not None else None
         _initialized_without_config = path is None
         return None
 
@@ -939,7 +948,7 @@ async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None, 
     """
     global _mcp_tools_cache, _cache_initialized, _config_path, _config_signature
     global _initializing_generation, _cache_generation, _mcp_config_snapshot, _initialized_without_config
-    global _cache_reset_marker_signature, _applied_mcp_revision, _server_tool_cache
+    global _cache_reset_marker_signature, _applied_mcp_revision, _server_tool_cache, _published_marker_path
 
     while True:
         with _init_condition:
@@ -1156,7 +1165,8 @@ async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None, 
             raise RuntimeError("MCP discovery produced no results for any enabled server")
         loaded_tools = _flatten_server_tool_groups(enabled_names, candidate_groups)
         post_path, post_sig = _current_config_state()
-        post_reset_signature = _current_cache_reset_marker_signature(post_path)
+        post_marker_path = _cache_reset_marker_path(post_path) if post_path is not None else None
+        post_reset_signature = _get_config_signature(post_marker_path) if post_marker_path is not None else None
         if post_path is not None and post_sig is not None:
             post_loaded = _read_stable_mcp_revision(post_path, post_sig)
             if post_loaded is not None:
@@ -1223,6 +1233,7 @@ async def initialize_mcp_tools(*, _retry_catalog: list[BaseTool] | None = None, 
                 _mcp_config_snapshot = post_snapshot
                 _initialized_without_config = post_path is None
                 _cache_reset_marker_signature = post_reset_signature
+                _published_marker_path = post_marker_path
                 logger.info("MCP tools initialized: %d tool(s) loaded (config path: %s)", len(_mcp_tools_cache), _config_path)
                 return _mcp_tools_cache
         finally:
@@ -1398,7 +1409,7 @@ def _reset_mcp_tools_cache_state() -> None:
     """Reset cache state under ``_init_condition`` / ``_init_lock``."""
     global _mcp_tools_cache, _cache_initialized, _config_path, _config_signature
     global _cache_generation, _mcp_config_snapshot, _initialized_without_config
-    global _cache_reset_marker_signature, _applied_mcp_revision
+    global _cache_reset_marker_signature, _applied_mcp_revision, _published_marker_path
 
     _mcp_tools_cache = None
     _server_tool_cache.clear()
@@ -1408,6 +1419,7 @@ def _reset_mcp_tools_cache_state() -> None:
     _mcp_config_snapshot = None
     _initialized_without_config = False
     _cache_reset_marker_signature = None
+    _published_marker_path = None
     # The replacement pool starts with no bindings, so there is no applied
     # reconciliation baseline to diff against until the next discovery runs.
     _applied_mcp_revision = None
