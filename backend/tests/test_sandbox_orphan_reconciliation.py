@@ -699,24 +699,22 @@ def test_failed_enumeration_keeps_a_live_peers_replacement_deferred():
     assert "live03" not in worker_b._warm_pool
 
 
-def test_failed_enumeration_restarts_grace_when_ownership_is_unreadable():
-    """Time this instance could not observe must not count toward the grace."""
+def test_failed_enumeration_clears_grace_when_ownership_is_unreadable():
+    """A failed tick that cannot read ownership must not carry a timer."""
     aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
     provider = _make_provider_for_reconciliation(worker_id="worker-a", store=_make_shared_ownership_store())
     provider._backend.list_running.side_effect = RuntimeError("daemon down")
-    first_seen = time.time() - 100
-    provider._unowned_since["ghost"] = first_seen
+    provider._unowned_since["ghost"] = time.time() - 100
     provider._ownership.owner = MagicMock(side_effect=OwnershipBackendError("ownership store down"))
 
     now = time.time()
     with patch.object(aio_mod.time, "time", return_value=now):
         provider._reconcile_orphans()
 
-    assert provider._unowned_since == {"ghost": now}
-    assert provider._unowned_since["ghost"] > first_seen
+    assert "ghost" not in provider._unowned_since
 
 
-def test_successful_enumeration_restarts_grace_when_ownership_is_unreadable():
+def test_successful_enumeration_clears_grace_when_ownership_is_unreadable():
     """A readable enumeration still observes nothing if the store cannot answer.
 
     Without this, a store outage can spend a timer that started while the
@@ -732,16 +730,74 @@ def test_successful_enumeration_restarts_grace_when_ownership_is_unreadable():
         created_at=time.time(),
     )
     provider._backend.list_running.return_value = [info]
-    first_seen = time.time() - 100
-    provider._unowned_since[info.sandbox_id] = first_seen
+    provider._unowned_since[info.sandbox_id] = time.time() - 100
     provider._ownership.owner = MagicMock(side_effect=OwnershipBackendError("ownership store down"))
 
     now = time.time()
     with patch.object(aio_mod.time, "time", return_value=now):
         provider._reconcile_orphans()
 
-    assert provider._unowned_since == {info.sandbox_id: now}
-    assert provider._unowned_since[info.sandbox_id] > first_seen
+    assert info.sandbox_id not in provider._unowned_since
+
+    # Recovery must start a fresh grace from the first confirmed absence.
+    provider._ownership.owner = MagicMock(return_value=None)
+    ttl = compute_lease_ttl(provider._ownership_config)
+    with patch.object(aio_mod.time, "time", return_value=now + ttl):
+        provider._reconcile_orphans()
+
+    assert provider._unowned_since == {info.sandbox_id: now + ttl}
+    assert info.sandbox_id not in provider._warm_pool
+
+
+@pytest.mark.parametrize("requires_replacement", [False, True], ids=["adopt", "replace"])
+def test_store_outage_does_not_count_toward_grace(requires_replacement):
+    """The first unreadable observation must not start a grace timer.
+
+    The next checker tick can be a full interval away. Starting the timer at
+    the failed read would count that unobserved interval and let the first
+    successful empty read adopt or delete a Pod whose live owner could not
+    renew during the outage.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider_for_reconciliation(worker_id="worker-b", store=_make_shared_ownership_store())
+    info = SandboxInfo(
+        sandbox_id="outage01",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-outage01",
+        created_at=time.time(),
+        requires_replacement=requires_replacement,
+    )
+    provider._backend.list_running.return_value = [info]
+    provider._ownership.owner = MagicMock(side_effect=OwnershipBackendError("ownership store down"))
+    ttl = compute_lease_ttl(provider._ownership_config)
+
+    now = time.time()
+    with patch.object(aio_mod.time, "time", return_value=now):
+        provider._reconcile_orphans()
+
+    assert info.sandbox_id not in provider._unowned_since
+    assert info.sandbox_id not in provider._warm_pool
+    provider._backend.destroy.assert_not_called()
+
+    # The store recovers empty one full checker interval later; the owner's
+    # lease expired during the outage. This first confirmed absence starts it.
+    provider._ownership.owner = MagicMock(return_value=None)
+    with patch.object(aio_mod.time, "time", return_value=now + ttl):
+        provider._reconcile_orphans()
+
+    assert provider._unowned_since == {info.sandbox_id: now + ttl}
+    assert info.sandbox_id not in provider._warm_pool
+    provider._backend.destroy.assert_not_called()
+
+    # One full grace after the confirmed absence, adoption or replacement runs.
+    with patch.object(aio_mod.time, "time", return_value=now + 2 * ttl):
+        provider._reconcile_orphans()
+
+    if requires_replacement:
+        provider._backend.destroy.assert_called_once_with(info)
+        assert info.sandbox_id not in provider._warm_pool
+    else:
+        assert info.sandbox_id in provider._warm_pool
 
 
 def test_reconcile_no_running_containers(tmp_path):

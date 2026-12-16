@@ -793,12 +793,13 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         try:
             current_owner = self._ownership.owner(sandbox_id)
         except OwnershipBackendError as e:
-            # Unknown, not free: fail closed, same as _claim_ownership. The
-            # interval this tick could not observe must not count toward the
-            # grace either, or a store outage can spend a timer that started
-            # while the container was truly unowned.
+            # Unknown, not free: fail closed, same as _claim_ownership. Drop
+            # any timer instead of starting one at ``now``: this tick did not
+            # observe ownership, and the next tick may be a full checker
+            # interval away. Counting that interval would spend the grace
+            # across a store outage. The next confirmed absence starts it.
             logger.warning("Could not read sandbox ownership for %s during reconciliation (deferring adoption): %s", sandbox_id, e)
-            self._unowned_since[sandbox_id] = now
+            self._unowned_since.pop(sandbox_id, None)
             return False
 
         if current_owner is not None:
@@ -824,20 +825,21 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         if not self._ownership.supports_cross_process:
             return
 
-        now = time.time()
         for sandbox_id in list(self._unowned_since):
             try:
                 current_owner = self._ownership.owner(sandbox_id)
             except Exception as e:
                 # The tick already failed; a store error here must not escape
-                # the handler. Unknown is not free, and the interval was not
-                # observed, so restart the grace.
+                # the handler. Drop the timer rather than restarting it: the
+                # outage can span the whole interval to the next checker tick,
+                # and the next confirmed absence must start the grace instead
+                # of inheriting that unobserved time.
                 logger.warning(
-                    "Could not read sandbox ownership for %s after a failed enumeration (restarting its grace): %s",
+                    "Could not read sandbox ownership for %s after a failed enumeration (clearing its grace): %s",
                     sandbox_id,
                     e,
                 )
-                self._unowned_since[sandbox_id] = now
+                self._unowned_since.pop(sandbox_id, None)
                 continue
             if current_owner is not None:
                 # Owned — by a peer, or already by us. The grace must restart
