@@ -826,6 +826,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             info.sandbox_id,
             lambda: info.sandbox_id not in self._sandboxes and info.sandbox_id not in self._sandbox_infos and info.sandbox_id not in self._warm_pool,
         ):
+            self._unowned_since.pop(info.sandbox_id, None)
             return False
 
         try:
@@ -837,10 +838,10 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             except Exception as e:
                 logger.warning("Failed to replace sandbox %s with incompatible provisioning policy: %s", info.sandbox_id, e)
                 return False
-            self._unowned_since.pop(info.sandbox_id, None)
             logger.info("Removed orphaned sandbox %s with incompatible provisioning policy", info.sandbox_id)
             return True
         finally:
+            self._unowned_since.pop(info.sandbox_id, None)
             self._finish_local_teardown(info.sandbox_id)
 
     def _reconcile_orphans(self) -> None:
@@ -886,7 +887,10 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 targets = self._pending_docker_teardowns(info.sandbox_id)
                 if any(not info.container_id or target.container_id == info.container_id for target in targets):
                     if self._adoptable_after_grace(info.sandbox_id, current_time):
-                        self._resume_docker_teardowns(info.sandbox_id)
+                        try:
+                            self._resume_docker_teardowns(info.sandbox_id)
+                        finally:
+                            self._unowned_since.pop(info.sandbox_id, None)
                     continue
             except SandboxRecoveryDeferredError as exc:
                 logger.warning("Docker teardown still pending for %s: %s", info.sandbox_id, exc)
@@ -916,10 +920,12 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             # for the local teardown check below. The grace above is likewise a
             # precondition, not a substitute; only the claim is atomic.
             if not self._claim_ownership(info.sandbox_id):
+                self._unowned_since.pop(info.sandbox_id, None)
                 skipped_live += 1
                 logger.debug("Skipping container %s during reconciliation: owned by another instance", info.sandbox_id)
                 continue
 
+            self._unowned_since.pop(info.sandbox_id, None)
             # Single lock acquisition per container: atomic check-and-insert.
             # Avoids a TOCTOU window between the "already tracked?" check and the
             # warm-pool insert.
@@ -941,7 +947,6 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                     continue
                 self._warm_pool[info.sandbox_id] = (info, time.monotonic())
                 self._warm_pool_identity[info.sandbox_id] = None
-            self._unowned_since.pop(info.sandbox_id, None)
             adopted += 1
             logger.info(f"Adopted container {info.sandbox_id} into warm pool (age: {age:.0f}s)")
 

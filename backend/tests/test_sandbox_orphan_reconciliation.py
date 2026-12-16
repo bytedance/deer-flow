@@ -3011,3 +3011,361 @@ def test_a_container_adopted_during_register_is_not_reaped_from_the_warm_pool():
     provider._reap_expired_warm(0.01)
     provider._backend.destroy.assert_not_called()
     assert provider.get("adopted") is not None, "warm expiry stopped a container this turn is holding"
+
+
+def test_reconcile_clears_grace_timer_after_failed_adoption_claim():
+    """A peer winning the adoption claim must reset the recovery grace.
+
+    `_reconcile_orphans` reached the claim only because the grace had expired.
+    When `claim()` then fails because a live peer won ownership first, the spent
+    timer must be dropped: otherwise a later reconcile after a store flush would
+    treat the container as long-unowned and adopt it with 0s grace.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
+    worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    ttl = compute_lease_ttl(worker_b._ownership_config)
+    sid = "raced1"
+    info = _info(sid)
+    worker_b._backend.list_running.return_value = [info]
+    now = time.time()
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker_b._reconcile_orphans()
+    assert sid in worker_b._unowned_since, "precondition: the grace timer must start while the container looks unowned"
+
+    real_claim = worker_b._claim_ownership
+    claims: list[bool] = []
+
+    def peer_wins_claim(sandbox_id: str, *, for_destroy: bool = False) -> bool:
+        claims.append(for_destroy)
+        worker_a._publish_ownership(sandbox_id)
+        return real_claim(sandbox_id, for_destroy=for_destroy)
+
+    worker_b._claim_ownership = peer_wins_claim
+    try:
+        with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+            worker_b._reconcile_orphans()
+    finally:
+        worker_b._claim_ownership = real_claim
+
+    assert claims == [False], "precondition: the expired grace must reach the adoption claim"
+    assert sid not in worker_b._warm_pool
+    assert shared.owner(sid) == "worker-a"
+    assert sid not in worker_b._unowned_since, "the spent grace timer survived a failed adoption claim"
+
+    # The store loses everything; A's live lease disappears with it.
+    shared._leases.clear()
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 6):
+        worker_b._reconcile_orphans()
+
+    assert sid not in worker_b._warm_pool, "a spent grace timer adopted with 0s grace after the store flush"
+    assert sid in worker_b._unowned_since, "the fresh grace timer never started"
+
+    with patch.object(aio_mod.time, "time", return_value=now + 2 * ttl + 7):
+        worker_b._reconcile_orphans()
+
+    assert sid in worker_b._warm_pool, "a fresh full grace must still end in adoption"
+    assert shared.owner(sid) == "worker-b"
+    assert sid not in worker_b._unowned_since
+
+
+def test_replace_incompatible_sandbox_clears_grace_timer_after_failed_destroy_claim():
+    """A peer winning the destroy claim must reset the recovery grace.
+
+    `_replace_incompatible_sandbox` only cleared the grace timer after a
+    successful destroy. A failed `claim(for_destroy=True)` therefore kept the
+    expired timer, and a later reconcile after a store flush would destroy the
+    container with 0s grace.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
+    worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    ttl = compute_lease_ttl(worker_b._ownership_config)
+    sid = "replace1"
+    info = SandboxInfo(
+        sandbox_id=sid,
+        sandbox_url="http://localhost:8080",
+        container_name=f"deer-flow-sandbox-{sid}",
+        created_at=time.time(),
+        requires_replacement=True,
+    )
+    worker_b._backend.list_running.return_value = [info]
+    now = time.time()
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker_b._reconcile_orphans()
+    assert sid in worker_b._unowned_since, "precondition: the grace timer must start while the container looks unowned"
+
+    real_claim = worker_b._claim_ownership
+    claims: list[bool] = []
+
+    def peer_wins_claim(sandbox_id: str, *, for_destroy: bool = False) -> bool:
+        claims.append(for_destroy)
+        worker_a._publish_ownership(sandbox_id)
+        return real_claim(sandbox_id, for_destroy=for_destroy)
+
+    worker_b._claim_ownership = peer_wins_claim
+    try:
+        with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+            worker_b._reconcile_orphans()
+    finally:
+        worker_b._claim_ownership = real_claim
+
+    assert claims == [True], "precondition: the expired grace must reach the destroy claim"
+    assert worker_b._backend.destroy.call_count == 0
+    assert sid not in worker_b._warm_pool
+    assert shared.owner(sid) == "worker-a"
+    assert sid not in worker_b._local_teardown, "the failed replacement leaked its local teardown reservation"
+    assert sid not in worker_b._unowned_since, "the spent grace timer survived a lost destroy claim"
+
+    shared._leases.clear()
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 6):
+        worker_b._reconcile_orphans()
+
+    assert worker_b._backend.destroy.call_count == 0, "a spent grace timer destroyed with 0s grace after the store flush"
+    assert sid in worker_b._unowned_since, "the fresh grace timer never started"
+
+    with patch.object(aio_mod.time, "time", return_value=now + 2 * ttl + 7):
+        worker_b._reconcile_orphans()
+
+    worker_b._backend.destroy.assert_called_once_with(info)
+    assert sid not in worker_b._unowned_since
+    assert sid not in worker_b._warm_pool
+
+
+def test_replace_incompatible_sandbox_clears_grace_timer_when_destroy_raises():
+    """A destroy that raises must also clear the spent grace timer.
+
+    The replacement path catches the stop failure and returns False. If the
+    timer survived that failure, a later reconcile after the store was flushed
+    would retry the destroy with 0s grace instead of a fresh recovery grace.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    ttl = compute_lease_ttl(worker._ownership_config)
+    sid = "failing1"
+    info = SandboxInfo(
+        sandbox_id=sid,
+        sandbox_url="http://localhost:8080",
+        container_name=f"deer-flow-sandbox-{sid}",
+        created_at=time.time(),
+        requires_replacement=True,
+    )
+    worker._backend.list_running.return_value = [info]
+    now = time.time()
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker._reconcile_orphans()
+    assert sid in worker._unowned_since, "precondition: the grace timer must start while the container looks unowned"
+
+    worker._backend.destroy.side_effect = RuntimeError("container stop failed")
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+        worker._reconcile_orphans()
+
+    assert worker._backend.destroy.call_count == 1, "precondition: the destroy attempt must have fired"
+    assert sid not in worker._local_teardown, "the failed destroy leaked its local teardown reservation"
+    assert sid not in worker._unowned_since, "the spent grace timer survived a failed destroy"
+
+    worker._backend.destroy.reset_mock()
+    worker._backend.destroy.side_effect = None
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 6):
+        worker._reconcile_orphans()
+
+    assert worker._backend.destroy.call_count == 0, "a spent grace timer retried the destroy with 0s grace instead of a fresh TTL"
+    assert sid in worker._unowned_since, "the fresh grace timer never started"
+
+    with patch.object(aio_mod.time, "time", return_value=now + 2 * ttl + 7):
+        worker._reconcile_orphans()
+
+    worker._backend.destroy.assert_called_once_with(info)
+    assert sid not in worker._unowned_since
+
+
+@pytest.mark.parametrize("skip_reason", ["sandboxes", "warm_pool", "local_teardown"])
+def test_reconcile_clears_grace_timer_on_local_tracking_or_teardown_skip(skip_reason):
+    """A post-claim local skip still consumed the recovery grace.
+
+    Reconciliation returns early when the container is already tracked here or
+    being torn down here. That happens after the grace expired and after a
+    successful claim, so the spent timer must be dropped; otherwise the next
+    reconcile after a store flush adopts immediately.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    ttl = compute_lease_ttl(worker._ownership_config)
+    sid = "tracked1"
+    info = _info(sid)
+    worker._backend.list_running.return_value = [info]
+    now = time.time()
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker._reconcile_orphans()
+    assert sid in worker._unowned_since, "precondition: the grace timer must start while the container looks unowned"
+
+    warm_entry = None
+    if skip_reason == "sandboxes":
+        worker._sandboxes[sid] = MagicMock()
+    elif skip_reason == "warm_pool":
+        warm_entry = (info, time.monotonic())
+        worker._warm_pool[sid] = warm_entry
+    else:
+        worker._local_teardown.add(sid)
+
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+        worker._reconcile_orphans()
+
+    if skip_reason == "sandboxes":
+        assert sid not in worker._warm_pool
+    elif skip_reason == "warm_pool":
+        assert worker._warm_pool.get(sid) == warm_entry, "adoption overwrote a locally tracked warm entry"
+    else:
+        assert sid not in worker._warm_pool
+    assert sid not in worker._unowned_since, "the spent grace timer survived a local tracking or teardown skip"
+
+    if skip_reason == "sandboxes":
+        worker._sandboxes.pop(sid, None)
+    elif skip_reason == "warm_pool":
+        worker._warm_pool.pop(sid, None)
+    else:
+        worker._local_teardown.discard(sid)
+
+    shared._leases.clear()
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 6):
+        worker._reconcile_orphans()
+
+    assert sid not in worker._warm_pool, "a spent grace timer adopted with 0s grace after the store flush"
+    assert sid in worker._unowned_since, "the fresh grace timer never started"
+
+
+@pytest.mark.parametrize("blocker", ["sandboxes", "sandbox_infos", "warm_pool", "local_teardown"])
+def test_replace_incompatible_sandbox_clears_grace_timer_when_local_reservation_fails(blocker):
+    """A failed local teardown reservation must drop the spent grace timer too.
+
+    `_replace_incompatible_sandbox` defers before claiming when a local tracker or
+    reservation owns the id. The grace had already expired to reach that check,
+    so keeping the timer would let the next reconcile after a store flush destroy
+    the container with no recovery grace.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    ttl = compute_lease_ttl(worker._ownership_config)
+    sid = "reserved1"
+    info = SandboxInfo(
+        sandbox_id=sid,
+        sandbox_url="http://localhost:8080",
+        container_name=f"deer-flow-sandbox-{sid}",
+        created_at=time.time(),
+        requires_replacement=True,
+    )
+    worker._backend.list_running.return_value = [info]
+    now = time.time()
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker._reconcile_orphans()
+    assert sid in worker._unowned_since, "precondition: the grace timer must start while the container looks unowned"
+
+    if blocker == "sandboxes":
+        worker._sandboxes[sid] = MagicMock()
+    elif blocker == "sandbox_infos":
+        worker._sandbox_infos[sid] = info
+    elif blocker == "warm_pool":
+        worker._warm_pool[sid] = (info, time.monotonic())
+    else:
+        worker._local_teardown.add(sid)
+
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+        worker._reconcile_orphans()
+
+    worker._backend.destroy.assert_not_called()
+    assert sid not in worker._unowned_since, "the spent grace timer survived a failed local teardown reservation"
+
+    if blocker == "sandboxes":
+        worker._sandboxes.pop(sid, None)
+    elif blocker == "sandbox_infos":
+        worker._sandbox_infos.pop(sid, None)
+    elif blocker == "warm_pool":
+        worker._warm_pool.pop(sid, None)
+    else:
+        worker._local_teardown.discard(sid)
+
+    shared._leases.clear()
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 6):
+        worker._reconcile_orphans()
+
+    worker._backend.destroy.assert_not_called()
+    assert sid in worker._unowned_since, "the fresh grace timer never started"
+
+
+def test_reconcile_clears_grace_timer_after_pending_docker_teardown_attempt():
+    """A pending Docker teardown attempt consumes the grace even when it defers again.
+
+    The teardown-resume branch returns `continue` on every path, including a
+    `SandboxRecoveryDeferredError` from `_resume_docker_teardowns` and a
+    successful resume. Leaving the expired timer behind would make the next
+    reconciliation after a store flush skip the recovery grace entirely.
+    """
+    from deerflow.community.aio_sandbox.quarantine import DockerTeardownTarget
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    ttl = compute_lease_ttl(worker._ownership_config)
+    sid = "pending1"
+    info = _info(sid)
+    info.container_id = "a" * 64
+    target = DockerTeardownTarget(sandbox_id=sid, container_id=info.container_id)
+    worker._backend.list_running.return_value = [info]
+    worker._pending_docker_teardowns = MagicMock(return_value=[target])
+    worker._destroy_docker_target = MagicMock(return_value=False)
+
+    resume_calls: list[tuple[str, bool]] = []
+    real_resume = worker._resume_docker_teardowns
+
+    def recording_resume(sandbox_id):
+        raised = False
+        try:
+            return real_resume(sandbox_id)
+        except SandboxRecoveryDeferredError:
+            raised = True
+            raise
+        finally:
+            resume_calls.append((sandbox_id, raised))
+
+    worker._resume_docker_teardowns = recording_resume
+    now = time.time()
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker._reconcile_orphans()
+
+    assert resume_calls == [], "resumed a pending teardown before the recovery grace expired"
+    assert sid in worker._unowned_since, "precondition: the grace timer must start while the container looks unowned"
+
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+        worker._reconcile_orphans()
+
+    assert resume_calls == [(sid, True)], "precondition: the deferred teardown attempt must have run and raised"
+    assert worker._destroy_docker_target.call_count == 1
+    assert sid not in worker._unowned_since, "the spent grace timer survived a deferred teardown attempt"
+
+    worker._destroy_docker_target.reset_mock()
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 6):
+        worker._reconcile_orphans()
+
+    assert resume_calls == [(sid, True)], "a spent grace timer retried the teardown 5s after the flush instead of waiting a fresh TTL"
+    assert worker._destroy_docker_target.call_count == 0
+    assert sid in worker._unowned_since, "the fresh grace timer never started"
+
+    worker._destroy_docker_target.return_value = True
+    with patch.object(aio_mod.time, "time", return_value=now + 2 * ttl + 7):
+        worker._reconcile_orphans()
+
+    assert resume_calls == [(sid, True), (sid, False)], "a fresh full grace must retry the teardown and succeed"
+    assert sid not in worker._unowned_since, "a successful teardown resume left a stale grace timer behind"
+    assert sid not in worker._warm_pool
