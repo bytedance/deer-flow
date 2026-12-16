@@ -50,7 +50,12 @@ function getServerSnapshot(): SettingsDialogState {
 }
 
 export function openSettingsDialog(section: SettingsSection) {
-  setState({ open: true, section });
+  // Legacy callers and `?settings=about` links fall back to Appearance now
+  // that the About section has been removed.
+  setState({
+    open: true,
+    section: section === "about" ? "appearance" : section,
+  });
 }
 
 export function setSettingsDialogOpen(open: boolean) {

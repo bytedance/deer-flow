@@ -27,6 +27,14 @@ test("openSettingsDialog opens on the requested section", () => {
   });
 });
 
+test("normalizes the legacy about section to appearance", () => {
+  openSettingsDialog("about");
+  expect(getSettingsDialogSnapshot()).toEqual({
+    open: true,
+    section: "appearance",
+  });
+});
+
 test("setSettingsDialogOpen(false) keeps the last section", () => {
   openSettingsDialog("channels");
   setSettingsDialogOpen(false);

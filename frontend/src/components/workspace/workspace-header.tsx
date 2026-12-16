@@ -18,7 +18,9 @@ import { useWorkspaceSidebarExpanded } from "./workspace-sidebar-frame";
 import { WorkspaceSidebarTrigger } from "./workspace-sidebar-trigger";
 
 export function WorkspaceHeader({ className }: { className?: string }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const collapsedBrand = locale === "zh-CN" ? "易" : "XE";
+  const appName = t.pages.appName;
   const { isMobile } = useSidebar();
   const isSidebarOpen = useWorkspaceSidebarExpanded();
   const pathname = usePathname();
@@ -38,7 +40,7 @@ export function WorkspaceHeader({ className }: { className?: string }) {
                 isMobile && "hidden",
               )}
             >
-              DF
+              {collapsedBrand}
             </div>
             <WorkspaceSidebarTrigger
               className={cn(
@@ -51,11 +53,11 @@ export function WorkspaceHeader({ className }: { className?: string }) {
           <div className="flex items-center justify-between gap-2">
             {env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY === "true" ? (
               <Link href="/" className="text-primary ml-2 font-serif">
-                DeerFlow
+                {appName}
               </Link>
             ) : (
               <div className="text-primary ml-2 cursor-default font-serif">
-                DeerFlow
+                {appName}
               </div>
             )}
             <WorkspaceSidebarTrigger />

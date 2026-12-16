@@ -162,6 +162,7 @@ function mockCommandRequests(
   events: string[] = [],
   followup?: string | Promise<string>,
   configReady?: Promise<void>,
+  skillsReady?: Promise<void>,
 ) {
   const fetchMock = rs.fn(
     async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -176,7 +177,10 @@ function mockCommandRequests(
         events.push(init?.method ?? "GET");
         return Response.json({ goal: null, compacted: true });
       }
-      if (url.endsWith("/skills")) return Response.json({ skills: [] });
+      if (url.endsWith("/skills")) {
+        if (skillsReady) await skillsReady;
+        return Response.json({ skills: [] });
+      }
       if (followup && url.endsWith("/suggestions/config")) {
         if (configReady) await configReady;
         return Response.json({ enabled: true, max_suggestions: 3 });
@@ -321,12 +325,30 @@ describe("InputBox send gating (runs:create)", () => {
   });
 
   it("checks the template draft that was submitted even if the user edits it", async () => {
+    const template =
+      "Conduct a deep dive research on [topic], and summarize the findings.";
+    const field = "[topic]";
+    const start = template.indexOf(field);
+    writeComposerDraft(
+      window.sessionStorage,
+      buildComposerDraftKey({ userId: "user-1", threadId: "thread-1" }),
+      {
+        text: template,
+        skillName: null,
+        suggestionPlaceholder: {
+          start,
+          end: start + field.length,
+          text: field,
+        },
+      },
+    );
     mockCommandRequests();
     const warn = rs.spyOn(toast, "warning");
     const onSubmit = rs.fn();
     const { container } = renderComposer({ onSubmit, isWelcomeMode: true });
+    const textarea = screen.getByRole<HTMLTextAreaElement>("textbox");
+    await waitFor(() => expect(textarea.value).toBe(template));
 
-    fireEvent.click(await screen.findByRole("button", { name: "Research" }));
     fireEvent.click(getSubmitButton(container));
     typeText(container, "Research email etiquette");
 
@@ -340,7 +362,15 @@ describe("InputBox send gating (runs:create)", () => {
   });
 
   it("cleans up sent attachments while keeping a newer identical template and its attachments", async () => {
-    mockCommandRequests();
+    const text =
+      "Conduct a deep dive research on [topic], and summarize the findings.";
+    const field = "[topic]";
+    const start = text.indexOf(field);
+    let finishSkills!: () => void;
+    const skillsReady = new Promise<void>((resolve) => {
+      finishSkills = resolve;
+    });
+    mockCommandRequests([], undefined, undefined, skillsReady);
     rs.spyOn(URL, "createObjectURL").mockReturnValue("blob:notes");
     rs.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
     const warn = rs.spyOn(toast, "warning");
@@ -350,8 +380,6 @@ describe("InputBox send gating (runs:create)", () => {
     });
     const onSubmit = rs.fn<ComposerSubmit>(() => finished);
     const { container } = renderComposer({ onSubmit, isWelcomeMode: true });
-    const text =
-      "Conduct a deep dive research on [topic], and summarize the findings.";
     const fileInput = screen.getByLabelText("Upload files");
     const sentFile = new File(["First send"], "notes.txt");
     const nextFile = new File(["Newly attached notes"], "notes.txt");
@@ -362,7 +390,25 @@ describe("InputBox send gating (runs:create)", () => {
     submitForm(container, text);
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0]?.[0].files[0]?.file).toBe(sentFile);
-    fireEvent.click(screen.getByRole("button", { name: "Research" }));
+    // A newer identical template draft (restored with its placeholder) appears
+    // while the send is pending.
+    writeComposerDraft(
+      window.sessionStorage,
+      buildComposerDraftKey({ userId: "user-1", threadId: "thread-1" }),
+      {
+        text,
+        skillName: null,
+        suggestionPlaceholder: {
+          start,
+          end: start + field.length,
+          text: field,
+        },
+      },
+    );
+    await act(async () => {
+      finishSkills();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
     fireEvent.change(fileInput, { target: { files: [nextFile] } });
     expect(attachmentButtons()).toHaveLength(2);
 
@@ -380,6 +426,16 @@ describe("InputBox send gating (runs:create)", () => {
     const nextAttachments = onSubmit.mock.calls[1]?.[0].files;
     expect(nextAttachments).toHaveLength(1);
     expect(nextAttachments?.[0]?.file).toBe(nextFile);
+  });
+
+  it("does not render welcome quick suggestions or the Create menu", async () => {
+    mockCommandRequests();
+    renderComposer({ onSubmit: rs.fn(), isWelcomeMode: true });
+    await screen.findByRole("textbox");
+    expect(screen.queryByRole("button", { name: "Surprise" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Research" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Create" })).toBeNull();
+    expect(screen.queryByText("Webpage")).toBeNull();
   });
 
   it.each([false, true])(

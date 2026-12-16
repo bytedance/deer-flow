@@ -51,6 +51,8 @@ test("renders hidden sidecar context prompt around quoted material", () => {
   });
 
   expect(prompt).toContain("You are answering in a side conversation");
+  expect(prompt).toContain("user's current XiaoE chat");
+  expect(prompt).not.toContain("DeerFlow");
   expect(prompt).toContain(
     '<referenced_message index="1" label="Selected assistant text #2">',
   );

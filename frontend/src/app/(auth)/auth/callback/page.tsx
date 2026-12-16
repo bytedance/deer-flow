@@ -1,8 +1,10 @@
 "use client";
 
+import { AlertCircleIcon, CheckCircle2Icon, Loader2Icon } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { AuthShell } from "@/components/auth/auth-shell";
 import { resolveAuthNextPath } from "@/core/auth/next-path";
 
 export default function AuthCallbackPage() {
@@ -41,23 +43,34 @@ export default function AuthCallbackPage() {
   }, [doAuthCheck]);
 
   return (
-    <div className="bg-background relative flex min-h-screen items-center justify-center">
-      <div className="text-center">
-        {status === "loading" && (
-          <>
-            <div className="mx-auto mb-4 h-8 w-8 animate-spin rounded-full border-2 border-current border-t-transparent" />
-            <p className="text-muted-foreground">Signing you in...</p>
-          </>
-        )}
-        {status === "success" && (
+    <AuthShell contentClassName="text-center">
+      {status === "loading" && (
+        <div role="status" aria-live="polite">
+          <Loader2Icon
+            className="text-primary mx-auto mb-4 size-10 animate-spin"
+            aria-hidden="true"
+          />
+          <p className="text-muted-foreground">Signing you in...</p>
+        </div>
+      )}
+      {status === "success" && (
+        <div role="status" aria-live="polite">
+          <div className="bg-primary/10 text-primary mx-auto mb-4 flex size-12 items-center justify-center rounded-full">
+            <CheckCircle2Icon className="size-7" aria-hidden="true" />
+          </div>
           <p className="text-muted-foreground">Redirecting...</p>
-        )}
-        {status === "error" && (
+        </div>
+      )}
+      {status === "error" && (
+        <div role="alert">
+          <div className="bg-destructive/10 text-destructive mx-auto mb-4 flex size-12 items-center justify-center rounded-full">
+            <AlertCircleIcon className="size-7" aria-hidden="true" />
+          </div>
           <p className="text-muted-foreground">
             Authentication failed. Redirecting to login...
           </p>
-        )}
-      </div>
-    </div>
+        </div>
+      )}
+    </AuthShell>
   );
 }

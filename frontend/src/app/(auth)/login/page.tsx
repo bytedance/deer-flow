@@ -1,13 +1,14 @@
 "use client";
 
+import { CircleAlertIcon } from "lucide-react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useTheme } from "next-themes";
 import { useEffect, useContext, useState } from "react";
 
+import { AuthErrorAlert, AuthShell } from "@/components/auth/auth-shell";
+import { PasswordInput } from "@/components/auth/password-input";
 import { RememberSessionOption } from "@/components/auth/remember-session-option";
 import { Button } from "@/components/ui/button";
-import { FlickeringGrid } from "@/components/ui/flickering-grid";
 import { Input } from "@/components/ui/input";
 import { AuthDisabledContext, useAuth } from "@/core/auth/AuthProvider";
 import { isValidEmail } from "@/core/auth/email";
@@ -24,6 +25,7 @@ import {
 import { parseAuthError } from "@/core/auth/types";
 import { useI18n } from "@/core/i18n/hooks";
 import type { Translations } from "@/core/i18n/locales/types";
+import { cn } from "@/lib/utils";
 
 /** The message for a `?error=` code, or the generic failure. */
 function loginErrorMessage(t: Translations, code: string) {
@@ -40,16 +42,12 @@ export default function LoginPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { isAuthenticated } = useAuth();
-  const { theme, resolvedTheme } = useTheme();
   const { t } = useI18n();
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [rememberMe, setRememberMe] = useState(true);
   const [isLogin, setIsLogin] = useState(true);
-  const [ssoProviders, setSsoProviders] = useState<
-    { id: string; display_name: string; type: string }[]
-  >([]);
   const [setupStatus, setSetupStatus] = useState<SetupStatusResponse | null>(
     null,
   );
@@ -71,11 +69,6 @@ export default function LoginPage() {
         ? t.login.errors.account_disabled
         : "",
   );
-  // Soft hint shown after a failed login when SSO is configured: an SSO-only
-  // account has no local password, so the backend returns a generic
-  // "incorrect email or password" (deliberately, to avoid account enumeration).
-  // Nudge the user toward the SSO buttons without confirming the account exists.
-  const [showSsoHint, setShowSsoHint] = useState(false);
   const [loading, setLoading] = useState(false);
 
   // Get next parameter for validated redirect
@@ -135,35 +128,9 @@ export default function LoginPage() {
     };
   }, [setupStatusAttempt]);
 
-  // SSO providers are static for the page lifetime and should not be coupled to
-  // setup-status retries.
-  useEffect(() => {
-    let cancelled = false;
-
-    void fetch("/api/v1/auth/providers")
-      .then((r) => r.json())
-      .then(
-        (data: {
-          providers: { id: string; display_name: string; type: string }[];
-        }) => {
-          if (!cancelled) {
-            setSsoProviders(data.providers ?? []);
-          }
-        },
-      )
-      .catch(() => {
-        // Ignore errors; no SSO providers shown
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
-    setShowSsoHint(false);
 
     if (!isLogin && !regularSignupAllowed) {
       setError(t.login.adminSetupRequiredDescription);
@@ -224,11 +191,6 @@ export default function LoginPage() {
             ? t.login.errors.account_disabled
             : authError.message,
         );
-        // On a failed login with SSO configured, surface a hint pointing at the
-        // SSO buttons — the "wrong password" may really mean "this is an SSO account".
-        if (isLogin && ssoProviders.length > 0) {
-          setShowSsoHint(true);
-        }
         return;
       }
 
@@ -247,178 +209,169 @@ export default function LoginPage() {
   // effect above), so it never sees the sign-in form.
   if (isAuthenticated) {
     return (
-      <div className="bg-background flex min-h-screen items-center justify-center">
+      <AuthShell contentClassName="text-center">
         <p className="text-muted-foreground text-sm">{t.login.pleaseWait}</p>
-      </div>
+      </AuthShell>
     );
   }
 
-  const actualTheme = theme === "system" ? resolvedTheme : theme;
+  const switchMode = (nextIsLogin: boolean) => {
+    setIsLogin(nextIsLogin);
+    setError("");
+  };
+
+  const tabClassName = (active: boolean) =>
+    cn(
+      "focus-visible:ring-ring/50 inline-flex h-9 items-center justify-center rounded-lg text-sm font-medium transition-colors focus-visible:ring-2 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50",
+      active
+        ? "bg-background text-foreground shadow-sm"
+        : "text-muted-foreground hover:text-foreground",
+    );
 
   return (
-    <div className="bg-background relative flex min-h-screen items-center justify-center overflow-x-hidden overflow-y-auto">
-      <FlickeringGrid
-        className="absolute inset-0 z-0 mask-[url(/images/deer.svg)] mask-size-[100vw] mask-center mask-no-repeat md:mask-size-[72vh]"
-        squareSize={4}
-        gridGap={4}
-        color={actualTheme === "dark" ? "white" : "black"}
-        maxOpacity={0.3}
-        flickerChance={0.25}
-      />
-      <div className="border-border/20 bg-background/5 w-full max-w-md space-y-6 rounded-3xl border p-8 backdrop-blur-sm">
-        <div className="text-center">
-          <h1 className="text-foreground font-serif text-3xl">DeerFlow</h1>
-          <p className="text-muted-foreground mt-2">
-            {isLogin ? t.login.signInTitle : t.login.createAccountTitle}
-          </p>
-        </div>
+    <AuthShell>
+      <div className="text-center">
+        <h1 className="text-foreground font-serif text-2xl tracking-[-0.02em]">
+          {isLogin ? t.login.signInTitle : t.login.createAccountTitle}
+        </h1>
+      </div>
 
-        {showSetupStatusUnavailable && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="border-l-2 border-amber-500 ps-3 text-sm"
-          >
-            <p className="font-medium">{t.login.serviceUnavailableTitle}</p>
-            <p className="text-muted-foreground mt-1">
-              {t.login.serviceUnavailableDescription}
-            </p>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="mt-3"
-              disabled={setupStatusPhase === "checking"}
-              onClick={() => {
-                setSetupStatusPhase("checking");
-                setSetupStatusAttempt((attempt) => attempt + 1);
-              }}
-            >
-              {setupStatusPhase === "checking"
-                ? t.login.pleaseWait
-                : t.login.retry}
-            </Button>
-          </div>
-        )}
+      <div
+        role="tablist"
+        aria-label={isLogin ? t.login.tabLogin : t.login.tabRegister}
+        className="bg-muted/60 border-border/60 grid grid-cols-2 gap-1 rounded-xl border p-1"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={isLogin}
+          onClick={() => {
+            if (!isLogin) switchMode(true);
+          }}
+          className={tabClassName(isLogin)}
+        >
+          {t.login.tabLogin}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={!isLogin}
+          disabled={!regularSignupAllowed}
+          onClick={() => {
+            if (isLogin) switchMode(false);
+          }}
+          className={tabClassName(!isLogin)}
+        >
+          {t.login.tabRegister}
+        </button>
+      </div>
 
-        {systemNeedsAdminSetup && (
-          <div className="border-l-2 border-blue-500 ps-3 text-sm">
-            <p className="font-medium">{t.login.adminSetupRequiredTitle}</p>
-            <p className="text-muted-foreground mt-1">
-              {t.login.adminSetupRequiredDescription}
-            </p>
-            <Link
-              href="/setup"
-              className="mt-2 inline-block font-medium text-blue-500 hover:underline"
-            >
-              {t.login.createAdminAccount}
-            </Link>
-          </div>
-        )}
-
-        <form onSubmit={handleSubmit} noValidate className="space-y-2">
-          <div className="flex flex-col space-y-1">
-            <label htmlFor="email" className="text-sm font-medium">
-              {t.login.email}
-            </label>
-            <Input
-              id="email"
-              type="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder={t.login.emailPlaceholder}
-              required
+      {showSetupStatusUnavailable && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="border-run-attention/30 bg-run-attention/10 rounded-xl border p-3.5 text-sm"
+        >
+          <div className="flex items-start gap-2.5">
+            <CircleAlertIcon
+              className="text-run-attention mt-0.5 size-4 shrink-0"
+              aria-hidden="true"
             />
-          </div>
-          <div className="flex flex-col space-y-1">
-            <label htmlFor="password" className="text-sm font-medium">
-              {t.login.password}
-            </label>
-            <Input
-              id="password"
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder={t.login.passwordPlaceholder}
-              required
-              minLength={isLogin ? 6 : 8}
-            />
-          </div>
-
-          <RememberSessionOption
-            checked={rememberMe}
-            onCheckedChange={setRememberMe}
-          />
-
-          {error && <p className="text-sm text-red-500">{error}</p>}
-
-          <Button type="submit" className="w-full" disabled={loading}>
-            {loading
-              ? t.login.pleaseWait
-              : isLogin
-                ? t.login.signIn
-                : t.login.createAccount}
-          </Button>
-        </form>
-
-        {ssoProviders.length > 0 && (
-          <div className="space-y-2">
-            {isLogin && (
-              <div className="relative my-4">
-                <div className="absolute inset-0 flex items-center">
-                  <span className="w-full border-t" />
-                </div>
-                <div className="relative flex justify-center text-xs uppercase">
-                  <span className="bg-background text-muted-foreground px-2">
-                    {t.login.orContinueWith}
-                  </span>
-                </div>
-              </div>
-            )}
-            {showSsoHint && (
-              <p className="text-muted-foreground text-center text-sm">
-                {t.login.ssoHint}
+            <div className="min-w-0">
+              <p className="font-medium">{t.login.serviceUnavailableTitle}</p>
+              <p className="text-muted-foreground mt-1 text-xs leading-5">
+                {t.login.serviceUnavailableDescription}
               </p>
-            )}
-            {ssoProviders.map((provider) => (
-              <Button
-                key={provider.id}
-                type="button"
-                variant="outline"
-                className="w-full"
-                disabled={loading}
-                onClick={() => {
-                  window.location.href = `/api/v1/auth/oauth/${provider.id}?next=${encodeURIComponent(redirectPath)}&remember_me=${String(rememberMe)}`;
-                }}
-              >
-                {t.login.continueWith(provider.display_name)}
-              </Button>
-            ))}
+            </div>
           </div>
-        )}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="mt-3"
+            disabled={setupStatusPhase === "checking"}
+            onClick={() => {
+              setSetupStatusPhase("checking");
+              setSetupStatusAttempt((attempt) => attempt + 1);
+            }}
+          >
+            {setupStatusPhase === "checking"
+              ? t.login.pleaseWait
+              : t.login.retry}
+          </Button>
+        </div>
+      )}
 
-        {regularSignupAllowed && (
-          <div className="text-center text-sm">
-            <button
-              type="button"
-              onClick={() => {
-                setIsLogin(!isLogin);
-                setError("");
-                setShowSsoHint(false);
-              }}
-              className="text-blue-500 hover:underline"
-            >
-              {isLogin ? t.login.noAccountSignUp : t.login.haveAccountSignIn}
-            </button>
-          </div>
-        )}
-
-        <div className="text-muted-foreground text-center text-xs">
-          <Link href="/" className="hover:underline">
-            {t.login.backToHome}
+      {systemNeedsAdminSetup && (
+        <div className="border-primary/25 bg-primary/5 rounded-xl border p-3.5 text-sm">
+          <p className="font-medium">{t.login.adminSetupRequiredTitle}</p>
+          <p className="text-muted-foreground mt-1 text-xs leading-5">
+            {t.login.adminSetupRequiredDescription}
+          </p>
+          <Link
+            href="/setup"
+            className="text-primary mt-2 inline-flex items-center gap-1 text-sm font-medium hover:underline"
+          >
+            {t.login.createAdminAccount}
           </Link>
         </div>
-      </div>
-    </div>
+      )}
+
+      <form onSubmit={handleSubmit} noValidate className="space-y-3">
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor="email" className="text-sm font-medium">
+            {t.login.email}
+          </label>
+          <Input
+            id="email"
+            type="email"
+            autoComplete="email"
+            inputMode="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder={t.login.emailPlaceholder}
+            required
+          />
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor="password" className="text-sm font-medium">
+            {t.login.password}
+          </label>
+          <PasswordInput
+            id="password"
+            autoComplete={isLogin ? "current-password" : "new-password"}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder={t.login.passwordPlaceholder}
+            required
+            minLength={isLogin ? 6 : 8}
+            aria-describedby={!isLogin ? "password-min-length-hint" : undefined}
+          />
+          {!isLogin && (
+            <p
+              id="password-min-length-hint"
+              className="text-muted-foreground text-xs"
+            >
+              {t.login.passwordMinLengthHint}
+            </p>
+          )}
+        </div>
+
+        <RememberSessionOption
+          checked={rememberMe}
+          onCheckedChange={setRememberMe}
+        />
+
+        {error && <AuthErrorAlert>{error}</AuthErrorAlert>}
+
+        <Button type="submit" className="w-full" disabled={loading}>
+          {loading
+            ? t.login.pleaseWait
+            : isLogin
+              ? t.login.signIn
+              : t.login.createAccount}
+        </Button>
+      </form>
+    </AuthShell>
   );
 }

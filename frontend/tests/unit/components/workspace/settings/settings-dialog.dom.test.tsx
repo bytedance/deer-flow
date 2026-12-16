@@ -57,19 +57,34 @@ function mountDialog(section?: SettingsSection) {
   );
 }
 
-test("a non-admin `?settings=users` deep link falls back to the first section", async () => {
-  rs.mocked(useAuth).mockReturnValue(auth("user"));
-  mountDialog("users");
-  expect(screen.queryByRole("button", { name: "Users" })).toBeNull();
-  await screen.findByText(enUS.settings.models.adminOnly);
-  expect(screen.queryByText(enUS.settings.users.adminOnly)).toBeNull();
-});
+for (const section of ["users", "channels", "subagents"] as const) {
+  test(`a non-admin \`?settings=${section}\` deep link falls back to the first section`, async () => {
+    rs.mocked(useAuth).mockReturnValue(auth("user"));
+    mountDialog(section);
+    expect(screen.queryByRole("button", { name: "Users" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Channels" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Subagents" })).toBeNull();
+    await screen.findByText(enUS.settings.models.adminOnly);
+    expect(screen.queryByText(enUS.settings.users.adminOnly)).toBeNull();
+  });
+}
 
 test("an admin `?settings=users` deep link lands on user management", async () => {
   mountDialog("users");
   expect(screen.getByRole("button", { name: "Users" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Channels" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Subagents" })).toBeTruthy();
   await screen.findByText("admin@example.com");
   expect(screen.queryByText(enUS.settings.models.adminOnly)).toBeNull();
+});
+
+test("a legacy `?settings=about` deep link falls back to Appearance", async () => {
+  mountDialog("about");
+  expect(screen.queryByRole("button", { name: "About" })).toBeNull();
+  const appearance = screen.getByRole("button", { name: "Appearance" });
+  expect(appearance.className).toContain("bg-primary");
+  await screen.findByText(enUS.settings.appearance.themeTitle);
+  expect(screen.queryByText(/About XIAOE/)).toBeNull();
 });
 
 test("a static-website admin deep link keeps the Users entry but loads nothing", async () => {

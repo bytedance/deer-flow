@@ -11,7 +11,6 @@ import {
   LightbulbIcon,
   Loader2Icon,
   PaperclipIcon,
-  PlusIcon,
   RocketIcon,
   SparklesIcon,
   TargetIcon,
@@ -19,7 +18,6 @@ import {
   XIcon,
   ZapIcon,
 } from "lucide-react";
-import { useSearchParams } from "next/navigation";
 import {
   useCallback,
   useId,
@@ -56,7 +54,6 @@ import {
   type PromptInputMessage,
 } from "@/components/ai-elements/prompt-input";
 import { Button } from "@/components/ui/button";
-import { ConfettiButton } from "@/components/ui/confetti-button";
 import {
   Dialog,
   DialogContent,
@@ -68,7 +65,6 @@ import {
 import {
   DropdownMenuGroup,
   DropdownMenuLabel,
-  DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
 import type { Agent } from "@/core/agents/types";
 import { fetch } from "@/core/api/fetcher";
@@ -162,12 +158,6 @@ import { isCompositionConfirmEnter, isIMEComposing } from "@/lib/ime";
 import { cn } from "@/lib/utils";
 
 import { Suggestion, Suggestions } from "../ai-elements/suggestion";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "../ui/dropdown-menu";
 
 import { ContextUsageRing } from "./context-usage-ring";
 import { useMaybeWorkerPanel } from "./coordination/context";
@@ -177,7 +167,6 @@ import {
   beginGoalRequest,
   canPolishInput,
   createGoalRequestState,
-  findSuggestionTemplatePlaceholder,
   finishGoalRequest,
   filterSkillsForAgent,
   getGoalObjectiveCounter,
@@ -488,7 +477,6 @@ export function InputBox({
   const canSendBusyInput = !!onBusySubmit && canCreateRuns;
   useEffect(() => setRunInputMode("queue"), [threadId]);
   const queryClient = useQueryClient();
-  const searchParams = useSearchParams();
   const mentionListId = useId();
   const mentionPickerRef = useRef<MentionPickerHandle>(null);
   const [activeMentionOption, setActiveMentionOption] = useState<
@@ -3482,34 +3470,6 @@ export function InputBox({
     }
   };
 
-  const onSelectPlaceholder = useCallback(
-    (newText: string) => {
-      // Choosing a template starts a fresh draft even when the text matches.
-      abortInputPolishRequest();
-      setInputPolishUndo(null);
-      const range = findSuggestionTemplatePlaceholder(newText);
-      setSuggestionPlaceholder(
-        newText,
-        range
-          ? { ...range, text: newText.slice(range.start, range.end) }
-          : undefined,
-      );
-      acceptedDraftRef.current = null;
-      pendingDraftSubmissionRef.current = null;
-      // Commit the template before selecting, so later caret moves win.
-      flushSync(() => setTextInput(newText));
-      scheduleDraftSave({ text: newText, skillName: null });
-      if (range) focusSuggestionPlaceholder(newText, "immediate");
-    },
-    [
-      abortInputPolishRequest,
-      focusSuggestionPlaceholder,
-      scheduleDraftSave,
-      setSuggestionPlaceholder,
-      setTextInput,
-    ],
-  );
-
   return (
     <div
       ref={promptRootRef}
@@ -4322,15 +4282,6 @@ export function InputBox({
         <div className="bg-background absolute right-0 -bottom-[17px] left-0 z-0 h-4"></div>
       )}
 
-      {isWelcomeMode &&
-        searchParams.get("mode") !== "skill" &&
-        !showCommandSuggestions &&
-        !showMentions && (
-          <div className="flex items-center justify-center pt-2">
-            <SuggestionList onSelectPlaceholder={onSelectPlaceholder} />
-          </div>
-        )}
-
       <p
         className={cn(
           "text-muted-foreground/67 z-10 px-4 text-center text-xs leading-4",
@@ -4365,82 +4316,6 @@ export function InputBox({
         </DialogContent>
       </Dialog>
     </div>
-  );
-}
-
-function SuggestionList({
-  onSelectPlaceholder,
-}: {
-  onSelectPlaceholder: (newText: string) => void;
-}) {
-  const { t } = useI18n();
-  const menuPromptRef = useRef<string | undefined>(undefined);
-  const handleSuggestionClick = useCallback(
-    (prompt: string | undefined) => {
-      if (prompt) onSelectPlaceholder(prompt);
-    },
-    [onSelectPlaceholder],
-  );
-  return (
-    <Suggestions className="min-h-16 w-full max-w-full justify-center px-4 sm:w-fit sm:px-0">
-      <ConfettiButton
-        className="text-muted-foreground cursor-pointer rounded-full px-4 text-xs font-normal"
-        variant="outline"
-        size="sm"
-        onClick={() => handleSuggestionClick(t.inputBox.surpriseMePrompt)}
-      >
-        <SparklesIcon className="size-4" /> {t.inputBox.surpriseMe}
-      </ConfettiButton>
-      {t.inputBox.suggestions.map((suggestion) => (
-        <Suggestion
-          key={suggestion.suggestion}
-          icon={suggestion.icon}
-          suggestion={suggestion.suggestion}
-          onClick={() => handleSuggestionClick(suggestion.prompt)}
-        />
-      ))}
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Suggestion icon={PlusIcon} suggestion={t.common.create} />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent
-          align="start"
-          onCloseAutoFocus={(event) => {
-            const prompt = menuPromptRef.current;
-            menuPromptRef.current = undefined;
-            if (!prompt) return;
-            event.preventDefault();
-            handleSuggestionClick(prompt);
-          }}
-        >
-          <DropdownMenuGroup>
-            {t.inputBox.suggestionsCreate.map((suggestion, index) =>
-              "type" in suggestion && suggestion.type === "separator" ? (
-                <DropdownMenuSeparator key={index} />
-              ) : (
-                !("type" in suggestion) && (
-                  <DropdownMenuItem
-                    key={suggestion.suggestion}
-                    onSelect={() => {
-                      if (
-                        findSuggestionTemplatePlaceholder(suggestion.prompt)
-                      ) {
-                        menuPromptRef.current = suggestion.prompt;
-                      } else {
-                        handleSuggestionClick(suggestion.prompt);
-                      }
-                    }}
-                  >
-                    {suggestion.icon && <suggestion.icon className="size-4" />}
-                    {suggestion.suggestion}
-                  </DropdownMenuItem>
-                )
-              ),
-            )}
-          </DropdownMenuGroup>
-        </DropdownMenuContent>
-      </DropdownMenu>
-    </Suggestions>
   );
 }
 

@@ -46,9 +46,51 @@ const fetchMock = rs.fn<typeof fetch>();
 const posts = () =>
   fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
 
+function ensureLocalStorage(): Storage {
+  if (
+    typeof globalThis.localStorage?.getItem === "function" &&
+    typeof globalThis.localStorage?.setItem === "function" &&
+    typeof globalThis.localStorage?.clear === "function"
+  ) {
+    return globalThis.localStorage;
+  }
+  const store = new Map<string, string>();
+  const memoryStorage: Storage = {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.get(key) ?? null;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+  };
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: memoryStorage,
+  });
+  if (typeof window !== "undefined" && window !== globalThis) {
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: memoryStorage,
+    });
+  }
+  return memoryStorage;
+}
+
 beforeEach(() => {
   mode = "login";
-  localStorage.clear();
+  ensureLocalStorage().clear();
   router.push.mockReset();
   router.replace.mockReset();
   fetchMock.mockReset();
@@ -69,7 +111,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  localStorage.clear();
+  ensureLocalStorage().clear();
   rs.unstubAllGlobals();
 });
 
@@ -80,15 +122,19 @@ async function mountForm(
 ) {
   mode = nextMode;
   if (mode === "login") {
-    localStorage.setItem("deerflow.auth.remembered_email", email);
+    ensureLocalStorage().setItem("deerflow.auth.remembered_email", email);
   }
   render(
     mode === "login" || mode === "register" ? <LoginPage /> : <SetupPage />,
   );
   if (mode === "register") {
-    fireEvent.click(
-      await screen.findByRole("button", { name: enUS.login.noAccountSignUp }),
+    const registerTab = await screen.findByRole("tab", {
+      name: enUS.login.tabRegister,
+    });
+    await waitFor(() =>
+      expect((registerTab as HTMLButtonElement).disabled).toBe(false),
     );
+    fireEvent.click(registerTab);
   }
   const addressInput =
     mode === "change-password"
@@ -138,9 +184,9 @@ test.each(modes)(
       const body = request!.body as URLSearchParams;
       expect(body.get("username")).toBe("用户@example.com");
       expect(body.get("password")).toBe(password);
-      expect(localStorage.getItem("deerflow.auth.remembered_email")).toBe(
-        "用户@example.com",
-      );
+      expect(
+        ensureLocalStorage().getItem("deerflow.auth.remembered_email"),
+      ).toBe("用户@example.com");
     } else {
       expect(typeof request!.body).toBe("string");
       const body = JSON.parse(request!.body as string) as Record<
@@ -196,6 +242,80 @@ test("login keeps supporting a six-character password", async () => {
   });
   await waitFor(() => expect(router.push).toHaveBeenCalledWith("/workspace"));
   expect(posts()).toHaveLength(1);
+});
+
+test("login renders Login/Register tabs, autofill attributes, and password visibility toggle", async () => {
+  render(<LoginPage />);
+
+  const loginTab = await screen.findByRole("tab", {
+    name: enUS.login.tabLogin,
+  });
+  const registerTab = screen.getByRole("tab", { name: enUS.login.tabRegister });
+  expect(loginTab.getAttribute("aria-selected")).toBe("true");
+  expect(registerTab.getAttribute("aria-selected")).toBe("false");
+  expect(
+    screen.queryByRole("button", { name: enUS.login.noAccountSignUp }),
+  ).toBeNull();
+
+  const email = screen.getByLabelText<HTMLInputElement>("Email");
+  const password = screen.getByLabelText<HTMLInputElement>("Password");
+  expect(email.getAttribute("autocomplete")).toBe("email");
+  expect(password.getAttribute("autocomplete")).toBe("current-password");
+  expect(password.type).toBe("password");
+  expect(screen.queryByText(enUS.login.passwordMinLengthHint)).toBeNull();
+
+  fireEvent.click(
+    screen.getByRole("button", { name: enUS.login.showPassword }),
+  );
+  expect(password.type).toBe("text");
+  expect(
+    screen.getByRole("button", { name: enUS.login.hidePassword }),
+  ).toBeTruthy();
+
+  await waitFor(() =>
+    expect((registerTab as HTMLButtonElement).disabled).toBe(false),
+  );
+  fireEvent.click(registerTab);
+  expect(registerTab.getAttribute("aria-selected")).toBe("true");
+  expect(loginTab.getAttribute("aria-selected")).toBe("false");
+  expect(password.getAttribute("autocomplete")).toBe("new-password");
+  expect(screen.getByText(enUS.login.passwordMinLengthHint)).toBeTruthy();
+});
+
+test("setup forms use autofill attributes and password visibility toggles", async () => {
+  mode = "initialize";
+  render(<SetupPage />);
+  const email = await screen.findByLabelText<HTMLInputElement>("Email");
+  const password = screen.getByLabelText<HTMLInputElement>("Password");
+  expect(email.getAttribute("autocomplete")).toBe("email");
+  expect(password.getAttribute("autocomplete")).toBe("new-password");
+  expect(password.type).toBe("password");
+  const toggles = screen.getAllByRole("button", {
+    name: enUS.login.showPassword,
+  });
+  expect(toggles.length).toBe(2);
+  fireEvent.click(toggles[0]!);
+  expect(password.type).toBe("text");
+});
+
+test("change-password form keeps autofill attributes and toggles", async () => {
+  mode = "change-password";
+  render(<SetupPage />);
+  const email =
+    await screen.findByPlaceholderText<HTMLInputElement>("Your email");
+  const current =
+    screen.getByPlaceholderText<HTMLInputElement>("Current password");
+  const next = screen.getByPlaceholderText<HTMLInputElement>("New password");
+  expect(email.getAttribute("autocomplete")).toBe("email");
+  expect(current.getAttribute("autocomplete")).toBe("current-password");
+  expect(next.getAttribute("autocomplete")).toBe("new-password");
+  expect(next.type).toBe("password");
+  const toggles = screen.getAllByRole("button", {
+    name: enUS.login.showPassword,
+  });
+  expect(toggles.length).toBe(3);
+  fireEvent.click(toggles[1]!);
+  expect(next.type).toBe("text");
 });
 
 test("password change requires the current password before making a request", async () => {

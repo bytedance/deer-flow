@@ -32,7 +32,7 @@ const COMMUNITY_COPY: Record<Locale, CommunityCopy> = {
     eyebrow: "Open Source Community",
     title: "Build the open agent stack with us.",
     pitch:
-      "Contribute skills, sandbox adapters, MCP integrations, and extensions. DeerFlow is developed in the open with builders who want transparent, self-hosted agent infrastructure.",
+      "Contribute skills, sandbox adapters, MCP integrations, and extensions. XIAOE is developed in the open with builders who want transparent, self-hosted agent infrastructure.",
     primaryCta: "Join on GitHub",
     discussionsCta: "Discussions",
     docsCta: "Documentation",
@@ -59,7 +59,7 @@ const COMMUNITY_COPY: Record<Locale, CommunityCopy> = {
     eyebrow: "开源社区",
     title: "共建开源智能体基础设施",
     pitch:
-      "欢迎贡献技能、沙箱适配器、MCP 集成与插件扩展。DeerFlow 与全球开发者一起开放演进，打造透明、可控、可自托管的超级智能体运行时。",
+      "欢迎贡献技能、沙箱适配器、MCP 集成与插件扩展。小易与全球开发者一起开放演进，打造透明、可控、可自托管的超级智能体运行时。",
     primaryCta: "在 GitHub 参与贡献",
     discussionsCta: "社区讨论",
     docsCta: "阅读文档",

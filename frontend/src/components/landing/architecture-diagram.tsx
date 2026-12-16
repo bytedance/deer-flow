@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { type KeyboardEvent, useId, useRef, useState } from "react";
 
+import { XiaoeMark } from "@/components/brand/xiaoe-mark";
 import { cn } from "@/lib/utils";
 
 export type ArchitectureLocale = "en-US" | "zh-CN";
@@ -92,11 +93,11 @@ const MODULE_X: Record<ModuleId, number> = {
 
 const BLUEPRINT_COPY: Record<ArchitectureLocale, BlueprintCopy> = {
   "en-US": {
-    regionLabel: "DeerFlow 3-tier agent harness architecture blueprint",
+    regionLabel: "XIAOE 3-tier agent harness architecture blueprint",
     headerTitle: "HARNESS ARCHITECTURE",
     tablistLabel: "Workflow execution modes",
     tier1Label: "01 · ENTRY & TRIGGERS",
-    tier2Badge: "02 · DEERFLOW HARNESS · THREAD-ISOLATED RUNTIME",
+    tier2Badge: "02 · XIAOE HARNESS · THREAD-ISOLATED RUNTIME",
     tier3Label: "03 · PLUG-IN EXECUTION PLANE",
     tracePrefix: "trace ›",
     modulePrefix: "module ›",
@@ -205,11 +206,11 @@ const BLUEPRINT_COPY: Record<ArchitectureLocale, BlueprintCopy> = {
     ],
   },
   "zh-CN": {
-    regionLabel: "DeerFlow 三层智能体引擎架构蓝图",
+    regionLabel: "小易三层智能体引擎架构蓝图",
     headerTitle: "引擎架构视图",
     tablistLabel: "工作流运行模式",
     tier1Label: "01 · 入口与触发层",
-    tier2Badge: "02 · DEERFLOW 引擎 · 线程隔离运行时",
+    tier2Badge: "02 · 小易引擎 · 线程隔离运行时",
     tier3Label: "03 · 插件化执行平面",
     tracePrefix: "trace ›",
     modulePrefix: "module ›",
@@ -491,14 +492,14 @@ export function ArchitectureDiagram({
           {/* Orthogonal SVG Flow Connectors: Tier 1 -> Tier 2 */}
           <TopBusConnectors activeEntry={activeMode.activeEntry} />
 
-          {/* Tier 2: DeerFlow LangGraph Harness */}
+          {/* Tier 2: XIAOE LangGraph Harness */}
           <div
             data-testid="architecture-harness-core"
             className="rounded-xl border border-[var(--df-accent)]/40 bg-[var(--df-accent-soft,rgba(28,93,74,0.07))] p-3 sm:p-4"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-2">
-                <DeerFlowBlueprintMark className="size-4 shrink-0 text-[var(--df-accent)]" />
+                <XiaoeMark className="size-4 shrink-0 text-[var(--df-accent)]" />
                 <span className="font-mono text-[10px] font-semibold tracking-[0.12em] text-[var(--df-accent)] uppercase sm:text-[11px]">
                   {copy.tier2Badge}
                 </span>
@@ -782,34 +783,6 @@ function BottomBusConnectors({ activeModules }: { activeModules: ModuleId[] }) {
           />
         );
       })}
-    </svg>
-  );
-}
-
-function DeerFlowBlueprintMark({ className }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      aria-hidden="true"
-      className={className}
-    >
-      <path
-        d="M12 20V11.5M12 11.5L7 6.8M12 11.5L17 6.8"
-        stroke="currentColor"
-        strokeWidth="1.9"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M7 6.8V3.5M7 6.8H4.2M17 6.8V3.5M17 6.8H19.8"
-        stroke="currentColor"
-        strokeWidth="1.9"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <circle cx="12" cy="20" r="1.7" fill="currentColor" />
     </svg>
   );
 }

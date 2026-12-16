@@ -5,6 +5,7 @@ import { ArrowUpRight, BookOpen, Check, Copy, Terminal } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { XiaoeMark } from "@/components/brand/xiaoe-mark";
 import { writeTextToClipboard } from "@/core/clipboard";
 import {
   type LandingDocsLang,
@@ -35,32 +36,6 @@ type FooterColumn = {
 
 const QUICK_START_COMMANDS =
   "git clone https://github.com/bytedance/deer-flow.git && cd deer-flow && make config && make install && make dev";
-
-function DeerFlowFooterMark() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      aria-hidden="true"
-      className="size-6 shrink-0 text-[var(--df-ink)]"
-    >
-      <path
-        d="M4.5 18.5C7.2 16.5 9.6 16.5 12 18C14.4 19.5 16.8 19.5 19.5 17.5"
-        stroke="var(--df-accent)"
-        strokeWidth="1.75"
-        strokeLinecap="round"
-      />
-      <path
-        d="M12 15.25V10.5M12 10.5L7.5 6.5M12 10.5L16.5 6.5M9.5 8.25L8 4.5M14.5 8.25L16 4.5"
-        stroke="currentColor"
-        strokeWidth="1.65"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <circle cx="12" cy="5.25" r="1.35" fill="var(--df-accent)" />
-    </svg>
-  );
-}
 
 function getFooterCopy(locale: LandingLocale, docsLang: LandingDocsLang) {
   const isZh = locale === "zh-CN";
@@ -241,9 +216,9 @@ export function Footer({ className, locale }: FooterProps) {
               href="/"
               className="focus-visible:ring-ring/50 inline-flex w-fit items-center gap-2.5 rounded-sm transition-opacity hover:opacity-80 focus-visible:ring-2 focus-visible:outline-none"
             >
-              <DeerFlowFooterMark />
+              <XiaoeMark className="size-6 text-[var(--df-ink)]" />
               <span className="font-landing-serif text-2xl font-medium tracking-[-0.02em] text-[var(--df-ink)]">
-                DeerFlow
+                {activeLocale === "zh-CN" ? "小易" : "XIAOE"}
               </span>
             </Link>
             <p className="max-w-md text-sm leading-6 text-[var(--df-muted-fg)] sm:text-[15px]">
@@ -371,7 +346,10 @@ export function Footer({ className, locale }: FooterProps) {
           <p className="text-[var(--df-text-soft)]">
             {copy.license} &middot; {copy.attribution}
           </p>
-          <p>&copy; {year} DeerFlow Contributors</p>
+          <p>
+            &copy; {year}{" "}
+            {activeLocale === "zh-CN" ? "小易贡献者" : "XIAOE Contributors"}
+          </p>
         </div>
       </div>
     </footer>

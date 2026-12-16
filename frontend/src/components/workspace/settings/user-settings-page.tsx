@@ -109,8 +109,11 @@ export function UserSettingsPage() {
                 <div className="min-w-0 break-all">
                   <p className="font-medium">{row.email}</p>
                   <p className="text-muted-foreground text-sm">
-                    {text.role}: {row.system_role} ·{" "}
-                    {row.disabled ? text.disabled : text.active}
+                    {text.role}:{" "}
+                    {Object.hasOwn(text.roleNames, row.system_role)
+                      ? text.roleNames[row.system_role]
+                      : row.system_role}{" "}
+                    · {row.disabled ? text.disabled : text.active}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -157,7 +160,10 @@ function RoleEditor({
   const { t } = useI18n();
   const text = t.settings.users;
   const [role, setRole] = useState(row.system_role);
-  const options = roles.includes(role) ? roles : [role, ...roles];
+  const assignableRoles = roles.filter((value) => value !== "user");
+  const options = assignableRoles.includes(role)
+    ? assignableRoles
+    : [role, ...assignableRoles];
   return (
     <>
       <select
@@ -168,16 +174,20 @@ function RoleEditor({
         onChange={(event) => setRole(event.target.value)}
       >
         {options.map((value) => (
-          <option key={value} value={value} disabled={!roles.includes(value)}>
+          <option
+            key={value}
+            value={value}
+            disabled={!assignableRoles.includes(value)}
+          >
             {Object.hasOwn(text.roleNames, value)
-              ? text.roleNames[value] + " (" + value + ")"
+              ? text.roleNames[value]
               : value}
           </option>
         ))}
       </select>
       {role !== row.system_role ? (
         <Button
-          disabled={pending || !roles.includes(role)}
+          disabled={pending || !assignableRoles.includes(role)}
           onClick={() => onSave(role)}
         >
           {text.saveRole}

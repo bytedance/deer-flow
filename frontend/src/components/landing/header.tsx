@@ -22,6 +22,7 @@ import {
 import Link from "next/link";
 import { type ComponentType, type ReactNode } from "react";
 
+import { XiaoeMark } from "@/components/brand/xiaoe-mark";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -77,32 +78,6 @@ type HeaderNavGroup = {
   items: HeaderNavItem[];
 };
 
-function DeerFlowMark({ className }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      aria-hidden="true"
-      className={cn("size-5 shrink-0", className)}
-    >
-      <path
-        d="M4.5 18.5C7.2 16.5 9.6 16.5 12 18C14.4 19.5 16.8 19.5 19.5 17.5"
-        stroke="var(--df-accent)"
-        strokeWidth="1.75"
-        strokeLinecap="round"
-      />
-      <path
-        d="M12 15.25V10.5M12 10.5L7.5 6.5M12 10.5L16.5 6.5M9.5 8.25L8 4.5M14.5 8.25L16 4.5"
-        stroke="currentColor"
-        strokeWidth="1.65"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <circle cx="12" cy="5.25" r="1.35" fill="var(--df-accent)" />
-    </svg>
-  );
-}
-
 function getHeaderCopy(locale: LandingLocale, docsLang: LandingDocsLang) {
   const isZh = locale === "zh-CN";
   const groups: HeaderNavGroup[] = [
@@ -122,8 +97,8 @@ function getHeaderCopy(locale: LandingLocale, docsLang: LandingDocsLang) {
         {
           title: isZh ? "精选案例" : "Case Studies",
           description: isZh
-            ? "浏览真实可交互的 DeerFlow 演示会话"
-            : "Explore live interactive DeerFlow showcase threads",
+            ? "浏览真实可交互的小易演示会话"
+            : "Explore live interactive XIAOE showcase threads",
           href: "/#case-studies",
           icon: Sparkles,
         },
@@ -209,7 +184,7 @@ function getHeaderCopy(locale: LandingLocale, docsLang: LandingDocsLang) {
           title: isZh ? "快速开始" : "Quick Start",
           description: isZh
             ? "几分钟内完成本地或 Docker 启动"
-            : "Install and run DeerFlow locally or with Docker",
+            : "Install and run XIAOE locally or with Docker",
           href: `/${docsLang}/docs/application/quick-start`,
           icon: Rocket,
         },
@@ -273,9 +248,7 @@ function getHeaderCopy(locale: LandingLocale, docsLang: LandingDocsLang) {
     mobileLinks,
     mobileGroups,
     getStarted: isZh ? "开始使用" : "Get Started",
-    githubAriaLabel: isZh
-      ? "在 GitHub 查看 DeerFlow 仓库"
-      : "DeerFlow on GitHub",
+    githubAriaLabel: isZh ? "在 GitHub 查看小易仓库" : "XIAOE on GitHub",
     navAriaLabel: isZh ? "主导航" : "Main navigation",
   };
 }
@@ -296,9 +269,9 @@ export function Header({
 
   const brandContent = (
     <>
-      <DeerFlowMark className="size-5 text-[var(--df-ink)] sm:size-[22px]" />
+      <XiaoeMark className="size-5 text-[var(--df-ink)] sm:size-[22px]" />
       <span className="font-landing-serif text-lg font-medium tracking-[-0.02em] whitespace-nowrap text-[var(--df-ink)] sm:text-[21px]">
-        DeerFlow
+        {activeLocale === "zh-CN" ? "小易" : "XIAOE"}
       </span>
     </>
   );

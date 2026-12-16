@@ -12,11 +12,22 @@ interface NotificationOptions {
   silent?: boolean;
 }
 
+export type ShowNotificationResult =
+  | "sent"
+  | "unsupported"
+  | "disabled"
+  | "denied"
+  | "rate-limited"
+  | "failed";
+
 interface UseNotificationReturn {
   permission: NotificationPermission;
   isSupported: boolean;
   requestPermission: () => Promise<NotificationPermission>;
-  showNotification: (title: string, options?: NotificationOptions) => void;
+  showNotification: (
+    title: string,
+    options?: NotificationOptions,
+  ) => ShowNotificationResult;
 }
 
 export function useNotification(): UseNotificationReturn {
@@ -49,15 +60,15 @@ export function useNotification(): UseNotificationReturn {
   const [settings] = useLocalSettings();
 
   const showNotification = useCallback(
-    (title: string, options?: NotificationOptions) => {
+    (title: string, options?: NotificationOptions): ShowNotificationResult => {
       if (!isSupported) {
         console.warn("Notification API is not supported");
-        return;
+        return "unsupported";
       }
 
       if (!settings.notification.enabled) {
         console.warn("Notification is disabled");
-        return;
+        return "disabled";
       }
 
       const currentPermission = Notification.permission;
@@ -67,7 +78,7 @@ export function useNotification(): UseNotificationReturn {
 
       if (currentPermission !== "granted") {
         console.warn("Notification permission not granted");
-        return;
+        return "denied";
       }
 
       const now = Date.now();
@@ -76,7 +87,7 @@ export function useNotification(): UseNotificationReturn {
         now - lastNotificationTime.current < 1000
       ) {
         console.warn("Notification sent too soon");
-        return;
+        return "rate-limited";
       }
 
       let notification: Notification;
@@ -89,7 +100,7 @@ export function useNotification(): UseNotificationReturn {
         // completion callback, where a throw turns the finished run into a
         // stream error.
         console.warn("Notification could not be created:", error);
-        return;
+        return "failed";
       }
       // Only a notification that was created starts the rate limit.
       lastNotificationTime.current = now;
@@ -103,6 +114,7 @@ export function useNotification(): UseNotificationReturn {
       notification.onerror = (error) => {
         console.error("Notification error:", error);
       };
+      return "sent";
     },
     [isSupported, settings.notification.enabled, permission],
   );

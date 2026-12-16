@@ -140,9 +140,13 @@ test("sign-up keeps the backend message so a disabled account cannot be probed",
 
   await waitFor(() => screen.getByRole("button", { name: enUS.login.signIn }));
   // Switch to the register form, then submit against the same 401 code.
-  fireEvent.click(
-    screen.getByRole("button", { name: enUS.login.noAccountSignUp }),
+  const registerTab = screen.getByRole("tab", {
+    name: enUS.login.tabRegister,
+  });
+  await waitFor(() =>
+    expect((registerTab as HTMLButtonElement).disabled).toBe(false),
   );
+  fireEvent.click(registerTab);
   fireEvent.change(screen.getByLabelText(enUS.login.email), {
     target: { value: "suspended@example.com" },
   });

@@ -15,7 +15,7 @@ afterEach(() => {
 });
 
 describe("landing Hero", () => {
-  it("renders a single DeerFlow h1, verified entry-point links, and the 3-tier harness blueprint", () => {
+  it("renders a single XIAOE h1, verified entry-point links, and the 3-tier harness blueprint", () => {
     rs.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(null, { status: 204 }),
     );
@@ -24,7 +24,7 @@ describe("landing Hero", () => {
 
     const headings = screen.getAllByRole("heading", { level: 1 });
     expect(headings).toHaveLength(1);
-    expect(headings[0]?.textContent).toContain("DeerFlow");
+    expect(headings[0]?.textContent).toContain("XIAOE");
 
     const getStarted = screen.getByRole("link", { name: /get started/i });
     expect(getStarted.getAttribute("href")).toBe("/workspace");
@@ -219,7 +219,7 @@ describe("landing Hero", () => {
     render(<Hero locale="zh-CN" />);
 
     const heading = screen.getByRole("heading", { level: 1 });
-    expect(heading.textContent).toContain("DeerFlow");
+    expect(heading.textContent).toContain("小易");
     expect(heading.textContent).toContain("开源超级智能体引擎");
 
     expect(

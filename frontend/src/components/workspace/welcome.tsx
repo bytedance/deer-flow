@@ -1,14 +1,16 @@
 "use client";
 
+import { CalendarIcon, RocketIcon } from "lucide-react";
 import { useSearchParams } from "next/navigation";
-import { useEffect, useMemo } from "react";
+import { useMemo } from "react";
 
 import { useI18n } from "@/core/i18n/hooks";
+import { DEFAULT_LOCALE } from "@/core/i18n/locale";
 import { cn } from "@/lib/utils";
 
 import { AuroraText } from "../ui/aurora-text";
 
-let waved = false;
+import { formatWelcomeDate } from "./welcome-date";
 
 function WelcomeDescription({ children }: { children: string }) {
   return (
@@ -25,7 +27,8 @@ export function Welcome({
   className?: string;
   mode?: "ultra" | "pro" | "thinking" | "flash";
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const activeLocale = locale ?? DEFAULT_LOCALE;
   const searchParams = useSearchParams();
   const isUltra = useMemo(() => mode === "ultra", [mode]);
   const colors = useMemo(() => {
@@ -34,9 +37,9 @@ export function Welcome({
     }
     return ["var(--color-foreground)"];
   }, [isUltra]);
-  useEffect(() => {
-    waved = true;
-  }, []);
+  const DateIcon = isUltra ? RocketIcon : CalendarIcon;
+  const dateLabel = formatWelcomeDate(new Date(), activeLocale);
+
   return (
     <div
       className={cn(
@@ -49,10 +52,17 @@ export function Welcome({
           `✨ ${t.welcome.createYourOwnSkill} ✨`
         ) : (
           <div className="flex max-w-full flex-wrap items-center justify-center gap-2">
-            <div className={cn("inline-block", !waved ? "animate-wave" : "")}>
-              {isUltra ? "🚀" : "👋"}
-            </div>
-            <AuroraText colors={colors}>{t.welcome.greeting}</AuroraText>
+            <span
+              data-testid="welcome-date-icon"
+              aria-hidden="true"
+              className={cn(
+                "inline-flex shrink-0 items-center",
+                isUltra ? "text-[#e9c665]" : "text-foreground",
+              )}
+            >
+              <DateIcon className="size-6" />
+            </span>
+            <AuroraText colors={colors}>{dateLabel}</AuroraText>
           </div>
         )}
       </div>

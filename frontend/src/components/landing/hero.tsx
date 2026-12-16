@@ -157,14 +157,14 @@ export function Hero({ className, locale = "en-US" }: HeroProps) {
             >
               {locale === "zh-CN" ? (
                 <>
-                  <span>DeerFlow：</span>
+                  <span>小易：</span>
                   <span className="inline-block text-[var(--df-accent)]">
                     开源超级智能体引擎
                   </span>
                 </>
               ) : (
                 <>
-                  DeerFlow: Open-Source{" "}
+                  XIAOE: Open-Source{" "}
                   <em className="text-[var(--df-accent)] italic">SuperAgent</em>{" "}
                   Harness.
                 </>

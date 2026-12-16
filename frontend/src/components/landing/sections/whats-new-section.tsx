@@ -31,8 +31,8 @@ type WhatsNewCopy = {
 
 const WHATS_NEW_COPY: Record<Locale, WhatsNewCopy> = {
   "en-US": {
-    eyebrow: "DeerFlow 2.0",
-    title: "What's New in DeerFlow 2.0",
+    eyebrow: "XIAOE 2.0",
+    title: "What's New in XIAOE 2.0",
     subtitle:
       "Evolved from a Deep Research prototype into an extensible, batteries-included Super Agent harness built for real production workflows.",
     features: [
@@ -97,8 +97,8 @@ const WHATS_NEW_COPY: Record<Locale, WhatsNewCopy> = {
     ],
   },
   "zh-CN": {
-    eyebrow: "DeerFlow 2.0",
-    title: "DeerFlow 2.0 新特性",
+    eyebrow: "小易 2.0",
+    title: "小易 2.0 新特性",
     subtitle:
       "从深度研究框架全面演进为开箱即用、高度可扩展的超级智能体运行时（Super Agent Harness），为真实生产工作流而生。",
     features: [

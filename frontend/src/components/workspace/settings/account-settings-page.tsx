@@ -15,7 +15,16 @@ import { SettingsSection } from "./settings-section";
 export function AccountSettingsPage() {
   const { user, logout } = useAuth();
   const { t } = useI18n();
+  const roleNames = t.settings.users.roleNames;
+  const roleLabel =
+    user?.system_role && Object.hasOwn(roleNames, user.system_role)
+      ? roleNames[user.system_role]
+      : (user?.system_role ?? "—");
   const isSsoUser = Boolean(user?.oauth_provider);
+  const displayEmail =
+    isSsoUser && user?.email?.endsWith("@sso.example")
+      ? "—"
+      : (user?.email ?? "—");
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -77,13 +86,11 @@ export function AccountSettingsPage() {
             <span className="text-muted-foreground text-sm">
               {t.settings.account.email}
             </span>
-            <span className="text-sm font-medium">{user?.email ?? "—"}</span>
+            <span className="text-sm font-medium">{displayEmail}</span>
             <span className="text-muted-foreground text-sm">
               {t.settings.account.role}
             </span>
-            <span className="text-sm font-medium capitalize">
-              {user?.system_role ?? "—"}
-            </span>
+            <span className="text-sm font-medium">{roleLabel}</span>
             {isSsoUser && (
               <>
                 <span className="text-muted-foreground text-sm">

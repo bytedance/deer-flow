@@ -27,7 +27,7 @@ const CASE_STUDY_COPY: Record<Locale, CaseStudyCopy> = {
     eyebrow: "Case Studies",
     title: "Case Studies",
     subtitle:
-      "Inspect full execution replays showing how DeerFlow plans, researches, writes code, and ships real deliverables.",
+      "Inspect full execution replays showing how XIAOE plans, researches, writes code, and ships real deliverables.",
     inspectReplay: "Inspect replay",
     items: [
       {
@@ -78,7 +78,7 @@ const CASE_STUDY_COPY: Record<Locale, CaseStudyCopy> = {
     eyebrow: "真实回放",
     title: "实战案例",
     subtitle:
-      "回放真实执行会话，观察 DeerFlow 如何规划步骤、检索资料、编写代码并交付完整成果。",
+      "回放真实执行会话，观察小易如何规划步骤、检索资料、编写代码并交付完整成果。",
     inspectReplay: "查看回放",
     items: [
       {

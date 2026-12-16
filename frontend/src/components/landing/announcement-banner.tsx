@@ -26,13 +26,13 @@ const BANNER_COPY: Record<
   }
 > = {
   "en-US": {
-    badge: "DeerFlow 2.0",
+    badge: "XIAOE 2.0",
     text: "Open-source SuperAgent harness with isolated sandboxes, memory & progressive skills.",
     ctaLabel: "Read the Quick Start",
     dismissLabel: "Dismiss announcement",
   },
   "zh-CN": {
-    badge: "DeerFlow 2.0",
+    badge: "小易 2.0",
     text: "开源超级智能体 Harness，集成隔离沙箱、长期记忆与渐进式技能系统。",
     ctaLabel: "查看快速开始",
     dismissLabel: "关闭公告",

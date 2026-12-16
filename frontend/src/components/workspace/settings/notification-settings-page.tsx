@@ -1,6 +1,7 @@
 "use client";
 
 import { BellIcon } from "lucide-react";
+import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -32,9 +33,21 @@ function BrowserNotificationSettings() {
   };
 
   const handleTestNotification = () => {
-    showNotification(t.settings.notification.testTitle, {
+    const result = showNotification(t.settings.notification.testTitle, {
       body: t.settings.notification.testBody,
+      requireInteraction: true,
     });
+    if (result === "sent") {
+      toast.success(t.settings.notification.testSent);
+    } else if (result === "rate-limited") {
+      toast.info(t.settings.notification.testRateLimited);
+    } else if (result === "denied") {
+      toast.error(t.settings.notification.deniedHint);
+    } else if (result === "unsupported") {
+      toast.error(t.settings.notification.notSupported);
+    } else {
+      toast.error(t.settings.notification.testFailed);
+    }
   };
 
   const handleEnableNotification = async (enabled: boolean) => {

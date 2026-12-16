@@ -4,7 +4,6 @@ import {
   BotIcon,
   BellIcon,
   CableIcon,
-  InfoIcon,
   BrainIcon,
   PaletteIcon,
   UserCogIcon,
@@ -85,12 +84,6 @@ const UserSettingsPage = dynamic(
     import("./user-settings-page").then((module) => module.UserSettingsPage),
   { loading: SettingsPageLoading },
 );
-const AboutSettingsPage = dynamic(
-  () =>
-    import("./about-settings-page").then((module) => module.AboutSettingsPage),
-  { loading: SettingsPageLoading },
-);
-
 export type SettingsSection =
   | "models"
   | "users"
@@ -100,7 +93,12 @@ export type SettingsSection =
   | "memory"
   | "subagents"
   | "notification"
+  /** @deprecated Legacy deep links still pass "about"; it falls back to appearance. */
   | "about";
+
+function normalizeSettingsSection(section: SettingsSection): SettingsSection {
+  return section === "about" ? "appearance" : section;
+}
 
 type SettingsDialogProps = React.ComponentProps<typeof Dialog> & {
   defaultSection?: SettingsSection;
@@ -111,14 +109,14 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const { t } = useI18n();
   const { user } = useAuth();
   const isAdmin = user?.system_role === "admin";
-  const [activeSection, setActiveSection] =
-    useState<SettingsSection>(defaultSection);
+  const [activeSection, setActiveSection] = useState<SettingsSection>(() =>
+    normalizeSettingsSection(defaultSection),
+  );
 
   useEffect(() => {
     // When opening the dialog, ensure the active section follows the caller's intent.
-    // This allows triggers like "About" to open the dialog directly on that page.
     if (dialogProps.open) {
-      setActiveSection(defaultSection);
+      setActiveSection(normalizeSettingsSection(defaultSection));
     }
   }, [defaultSection, dialogProps.open]);
 
@@ -129,6 +127,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
       icon: typeof BotIcon;
     }[] = [
       { id: "models", label: t.settings.sections.models, icon: BotIcon },
+      {
+        id: "users",
+        label: t.settings.sections.users,
+        icon: UserCogIcon,
+      },
       {
         id: "account",
         label: t.settings.sections.account,
@@ -159,19 +162,18 @@ export function SettingsDialog(props: SettingsDialogProps) {
         label: t.settings.sections.subagents,
         icon: UsersRoundIcon,
       },
-      { id: "about", label: t.settings.sections.about, icon: InfoIcon },
     ];
-    // User management is meaningless (and confusing) for non-admins, so the
-    // entry point itself is hidden; the page still guards independently in
-    // case a stale dialog store ever activates the section.
-    if (isAdmin) {
-      items.splice(1, 0, {
-        id: "users",
-        label: t.settings.sections.users,
-        icon: UserCogIcon,
-      });
-    }
-    return items;
+    // User management, channels and subagents are admin-only, so the entry
+    // points are hidden from other roles; the pages still guard independently
+    // in case a stale dialog store ever activates one of these sections.
+    return isAdmin
+      ? items
+      : items.filter(
+          (item) =>
+            item.id !== "users" &&
+            item.id !== "channels" &&
+            item.id !== "subagents",
+        );
   }, [
     isAdmin,
     t.settings.sections.models,
@@ -182,15 +184,15 @@ export function SettingsDialog(props: SettingsDialogProps) {
     t.settings.sections.memory,
     t.settings.sections.subagents,
     t.settings.sections.notification,
-    t.settings.sections.about,
   ]);
   // A `?settings=<section>` deep link (or a stale dialog store) can activate
   // a section this user's nav does not offer — e.g. user management for a
   // non-admin — so fall back to the first available section instead of
   // rendering a panel with no highlighted entry. The base list above is
   // non-empty, so the fallback itself always resolves.
-  const activeId = sections.some((section) => section.id === activeSection)
-    ? activeSection
+  const normalizedActive = normalizeSettingsSection(activeSection);
+  const activeId = sections.some((section) => section.id === normalizedActive)
+    ? normalizedActive
     : sections[0]!.id;
   return (
     <Dialog
@@ -242,7 +244,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
               {activeId === "subagents" && <SubagentSettingsPage />}
               {activeId === "notification" && <NotificationSettingsPage />}
               {activeId === "channels" && <ChannelsSettingsPage />}
-              {activeId === "about" && <AboutSettingsPage />}
             </div>
           </ScrollArea>
         </div>

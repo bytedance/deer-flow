@@ -12,6 +12,8 @@ import { useInstallCapability } from "@/core/capabilities/hooks";
 import type { PluginManifest } from "@/core/capabilities/types";
 import { useI18n } from "@/core/i18n/hooks";
 
+import { catalogText } from "./plugin-catalog";
+
 /**
  * Returns null for input the URL parser rejects. Its TypeError message is the
  * browser's own wording, in English, so callers show their localized copy.
@@ -62,8 +64,7 @@ function ConfiguredPluginSettings({
           enabled: true,
           type: "http",
           url: url.toString(),
-          description:
-            plugin.description[locale] ?? plugin.description["en-US"],
+          description: catalogText(plugin.description, locale),
           ...(fields.authorization
             ? { headers: { Authorization: fields.authorization } }
             : {}),
@@ -83,7 +84,7 @@ function ConfiguredPluginSettings({
   return (
     <form className="space-y-4" onSubmit={(event) => void save(event)}>
       <p className="text-muted-foreground text-sm leading-6">
-        {plugin.setup[locale] ?? plugin.setup["en-US"]}
+        {catalogText(plugin.setup, locale)}
       </p>
       {Object.entries(plugin.config_schema.properties ?? {}).map(
         ([key, schema]) => (

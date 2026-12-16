@@ -2448,6 +2448,9 @@ export interface Translations {
       testButton: string;
       testTitle: string;
       testBody: string;
+      testSent: string;
+      testRateLimited: string;
+      testFailed: string;
       notSupported: string;
       disableNotification: string;
       channels: {
@@ -2507,10 +2510,16 @@ export interface Translations {
   login: {
     signInTitle: string;
     createAccountTitle: string;
+    tabLogin: string;
+    tabRegister: string;
+    brandSubtitle: string;
     email: string;
     emailPlaceholder: string;
     password: string;
     passwordPlaceholder: string;
+    showPassword: string;
+    hidePassword: string;
+    passwordMinLengthHint: string;
     rememberMe: string;
     rememberMeDescription: string;
     pleaseWait: string;

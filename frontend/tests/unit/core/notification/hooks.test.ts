@@ -101,7 +101,9 @@ describe("useNotification", () => {
     const { notifications, useNotification } = await loadNotificationHook();
     const { showNotification } = useNotification();
 
-    showNotification("Finished", { body: "Conversation finished" });
+    expect(
+      showNotification("Finished", { body: "Conversation finished" }),
+    ).toBe("sent");
 
     expect(notifications).toHaveLength(1);
     expect(notifications[0]?.title).toBe("Finished");
@@ -112,8 +114,8 @@ describe("useNotification", () => {
     const { notifications, useNotification } = await loadNotificationHook();
     const { showNotification } = useNotification();
 
-    showNotification("First");
-    showNotification("Second");
+    expect(showNotification("First")).toBe("sent");
+    expect(showNotification("Second")).toBe("rate-limited");
 
     expect(notifications.map((notification) => notification.title)).toEqual([
       "First",
@@ -128,8 +130,9 @@ describe("useNotification", () => {
     const { showNotification } = useNotification();
 
     expect(() => showNotification("Finished")).not.toThrow();
+    expect(showNotification("Finished")).toBe("sent");
 
-    expect(notifications).toHaveLength(0);
+    expect(notifications).toHaveLength(1);
     expect(warn).toHaveBeenCalledWith(
       "Notification could not be created:",
       expect.objectContaining({ message: ANDROID_CONSTRUCTOR_ERROR }),

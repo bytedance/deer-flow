@@ -324,7 +324,7 @@ describe("Header & Footer shell", () => {
       </LandingLocaleProvider>,
     );
 
-    expect(screen.getAllByText("DeerFlow").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("XIAOE").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByRole("button", { name: "Product" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Integrations" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Developers" })).toBeTruthy();

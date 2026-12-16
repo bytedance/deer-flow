@@ -1,5 +1,5 @@
-import { LandingPageClient } from "@/components/landing/landing-page-client";
+import { redirect } from "next/navigation";
 
-export default function LandingPage() {
-  return <LandingPageClient />;
+export default function HomePage() {
+  redirect("/login");
 }

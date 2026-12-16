@@ -88,7 +88,7 @@ type InspectorCopy = {
 const INSPECTOR_COPY: Record<Locale, InspectorCopy> = {
   "en-US": {
     railAriaLabel: "Skill loading progression steps",
-    skillsListAriaLabel: "DeerFlow skills",
+    skillsListAriaLabel: "XIAOE skills",
     mountPath: "/mnt/skills/",
     installedHeading: "Skill Registry",
     manifestOnlyLabel: "manifest",
@@ -230,7 +230,7 @@ const INSPECTOR_COPY: Record<Locale, InspectorCopy> = {
   },
   "zh-CN": {
     railAriaLabel: "技能加载三阶段进度",
-    skillsListAriaLabel: "DeerFlow 技能列表",
+    skillsListAriaLabel: "小易技能列表",
     mountPath: "/mnt/skills/",
     installedHeading: "技能注册表",
     manifestOnlyLabel: "仅清单",
